@@ -7,6 +7,8 @@ import { ExecutionLedgerRunConflictError } from '../../lib/ledger/execution-ledg
 import { createCanonicalJsonSha256Id } from '../content-id.js';
 
 const BODY_LIMIT = 64 * 1024;
+const TLS_HANDSHAKE_TIMEOUT_MS = 5_000;
+const RESPONSE_DRAIN_GRACE_MS = 1_000;
 
 /** @typedef {{workflowId: string, idempotencyKey: string, input: any, actor: {kind: string, id: string}}} WebhookStart */
 
@@ -184,12 +186,25 @@ export async function openWorkflowWebhookServer({
   const server =
     cert && key
       ? createHttpsServer(
-          { ...limits, cert: await readFile(cert), key: await readFile(key) },
+          {
+            ...limits,
+            handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS,
+            cert: await readFile(cert),
+            key: await readFile(key),
+          },
           handle,
         )
       : createHttpServer(limits, handle);
   server.maxConnections = 64;
   server.maxRequestsPerSocket = 1;
+  // HTTP's closeAllConnections() only knows about connections that reached
+  // the HTTP parser. Include sockets that are still negotiating TLS at drain.
+  /** @type {Set<import('node:net').Socket>} */
+  const connections = new Set();
+  server.on('connection', (socket) => {
+    connections.add(socket);
+    socket.once('close', () => connections.delete(socket));
+  });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(Number(configuredPort), host, () => {
@@ -201,8 +216,14 @@ export async function openWorkflowWebhookServer({
     port: Number(configuredPort),
     close: () =>
       new Promise((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
+        const deadline = setTimeout(() => {
+          for (const socket of connections) socket.destroy();
+        }, RESPONSE_DRAIN_GRACE_MS).unref();
+        server.close((error) => {
+          clearTimeout(deadline);
+          if (error) reject(error);
+          else resolve();
+        });
       }),
   };
 }

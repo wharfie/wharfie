@@ -230,9 +230,16 @@ describe('local resident activity service', () => {
     let dropped = false;
     /**
      * @param {() => Promise<void>} exercise
-     * @param {boolean} [dropReceipt]
+     * @param {{dropReceipt?: boolean, workerExecution?: typeof execution, expectedStatus?: number}} [options]
      */
-    const withWorker = async (exercise, dropReceipt = false) => {
+    const withWorker = async (
+      exercise,
+      {
+        dropReceipt = false,
+        workerExecution = execution,
+        expectedStatus = 202,
+      } = {},
+    ) => {
       const controller = new AbortController();
       // Cut the connection precisely after durable admission but before any
       // response bytes. Don't replay in the first process.
@@ -249,7 +256,7 @@ describe('local resident activity service', () => {
           )
         : undefined;
       const worker = runLocalResidentActivityService(
-        { ...stores, execution, signal: controller.signal },
+        { ...stores, execution: workerExecution, signal: controller.signal },
         env,
       );
       try {
@@ -261,7 +268,7 @@ describe('local resident activity service', () => {
               const response = await post(body).catch(() => null);
               if (!response && dropReceipt && dropped) return;
               if (response && response.status !== 503) {
-                expect(response.status).toBe(202);
+                expect(response.status).toBe(expectedStatus);
                 await response.body?.cancel();
                 return;
               }
@@ -277,9 +284,12 @@ describe('local resident activity service', () => {
         await worker;
       }
     };
-    await withWorker(async () => {
-      expect(dropped).toBe(true);
-    }, true);
+    await withWorker(
+      async () => {
+        expect(dropped).toBe(true);
+      },
+      { dropReceipt: true },
+    );
     let runId = '';
     let manualRunId = '';
     await withWorker(async () => {
@@ -324,6 +334,18 @@ describe('local resident activity service', () => {
       manualRunId = (await receipt.json()).runId;
       expect(runId).not.toBe(manualRunId);
     });
+    const upgraded = makeEmbeddedExecution(appId, {
+      workflows: {
+        investigate: { steps: [{ id: 'hold-after-upgrade', kind: 'signal' }] },
+      },
+      webhooks: execution.manifest.webhooks,
+    });
+    await withWorker(
+      async () => {
+        expect((await post(body)).status).toBe(409);
+      },
+      { workerExecution: upgraded, expectedStatus: 409 },
+    );
     await withExecutionLedger(
       async (ledger) => {
         expect(

@@ -51,6 +51,7 @@ these boundaries next to the version being tested.
 
 ## Maintainers and contributors
 
+- [Webhook-triggered workflows](guides/workflow-webhooks.md): start a named workflow with an authenticated POST (development checkout, after v0.0.17).
 - [Development validation](guides/development-validation.md): clean installs,
   required checks, and retained failure reports.
 - [Preview releases](guides/preview-release.md): package identity, provenance,

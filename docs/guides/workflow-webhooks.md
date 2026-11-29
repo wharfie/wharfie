@@ -41,8 +41,11 @@ curl -i http://127.0.0.1:8443/hooks/datadog \
 workflow has finished. Use `./my-app wharfie inspect --run-id <runId> --json`.
 Repeating the example against the same revision returns the same run ID, even
 after a worker restart. The delivery key is scoped to the application and
-route. Reusing it with different input or a different revision returns `409`;
-retry the original request after a lost response.
+route. After a lost response, retry with the original delivery ID and input.
+If a deploy happened in between, `409` can mean the earlier revision already
+started the run. Use `./my-app wharfie list --limit 10 --json` to find the run,
+then `inspect` it. A new delivery ID starts separate work.
+Reusing the same delivery ID with different input also returns `409`.
 
 Without `deliveryIdField`, the sender must provide an `Idempotency-Key`
 header. With it, the named top-level JSON field must contain the delivery ID
