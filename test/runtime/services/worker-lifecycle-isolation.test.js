@@ -13,7 +13,6 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { brotliCompressSync } from 'node:zlib';
 import { c } from 'tar';
 
@@ -44,6 +43,14 @@ jest.unstable_mockModule(NODE_SEA_IMPORT, () => ({
   },
   isSea: () => true,
 }));
+
+/**
+ * @param {ReadableStream<Uint8Array>} stream - Archive stream from tar.
+ * @returns {Promise<Buffer>} - Archive bytes.
+ */
+async function readTarStream(stream) {
+  return Buffer.from(await new Response(stream).arrayBuffer());
+}
 
 /**
  * @param {string} prefix
@@ -161,7 +168,7 @@ async function createIdentityExternalsTar(/** @type {string} */ identity) {
       'utf8',
     );
 
-    return await streamToBuffer(
+    return await readTarStream(
       c(
         {
           cwd: tmpRoot,

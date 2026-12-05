@@ -109,25 +109,6 @@ async function assertRegularMaterializedTree(root) {
 }
 
 /**
- * Feed exact in-memory tar bytes through one tar parser and await completion.
- * @param {any} stream - Tar parser/unpacker.
- * @param {Buffer} bytes - Exact integrity-checked archive.
- * @param {'end'|'close'} completionEvent - Successful terminal event.
- * @returns {Promise<void>}
- */
-async function consumeTarBytes(stream, bytes, completionEvent) {
-  await new Promise((resolve, reject) => {
-    stream.once('error', reject);
-    stream.once(completionEvent, resolve);
-    try {
-      stream.end(bytes);
-    } catch (error) {
-      reject(error);
-    }
-  });
-}
-
-/**
  * Validate the effective entries in exact package tar bytes before any path is
  * materialized. npm package archives must contain one canonical `package/`
  * tree composed only of regular files and directories.
@@ -139,9 +120,10 @@ async function validatePackageTarball(bytes, location) {
   /** @type {Map<string, 'file'|'directory'>} */
   const entries = new Map();
   let packageJsonSeen = false;
-  const parser = listTar({
+  await listTar({
+    input: bytes,
     strict: true,
-    onReadEntry(entry) {
+    onEntry(entry) {
       const rawPath = entry.path;
       if (
         typeof rawPath !== 'string' ||
@@ -210,7 +192,6 @@ async function validatePackageTarball(bytes, location) {
       }
     },
   });
-  await consumeTarBytes(parser, bytes, 'end');
 
   if (!packageJsonSeen) {
     throw new Error(
@@ -239,15 +220,15 @@ async function validatePackageTarball(bytes, location) {
  */
 async function extractPackageTarball(bytes, destination) {
   await mkdir(destination, { recursive: true, mode: 0o700 });
-  const unpacker = extractTar({
+  await extractTar({
     cwd: destination,
+    input: bytes,
     strip: 1,
     strict: true,
     preserveOwner: false,
     unlink: true,
     noMtime: true,
   });
-  await consumeTarBytes(unpacker, bytes, 'close');
 }
 
 /**
