@@ -12,7 +12,6 @@ import { readFileSync } from 'node:fs';
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { x } from 'tar';
 import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -1554,9 +1553,9 @@ async function ensureSandboxForName(
 
       if (externalsTar && externalsTar.length > 0) {
         let unsupportedEntryType = null;
-        const src = Readable.from([externalsTar]);
-        const extractor = x({
-          C: root,
+        await x({
+          cwd: root,
+          input: externalsTar,
           preserveOwner: false,
           preservePaths: false,
           strict: true,
@@ -1569,7 +1568,6 @@ async function ensureSandboxForName(
             return true;
           },
         });
-        await pipeline(src, extractor);
         if (unsupportedEntryType) {
           throw new Error(
             `External archive contains unsupported entry type '${unsupportedEntryType}'.`,

@@ -321,26 +321,6 @@ function parseGitTree(bytes, objectFormat) {
   return tree;
 }
 
-/**
- * Feed the same bounded in-memory tar bytes through a parser or unpacker and
- * await its successful terminal event.
- * @param {any} stream - Tar parser or unpacker.
- * @param {Buffer} bytes - Exact archive bytes.
- * @param {'end'|'close'} completionEvent - Expected successful terminal event.
- * @returns {Promise<void>}
- */
-async function consumeTarBytes(stream, bytes, completionEvent) {
-  await new Promise((resolve, reject) => {
-    stream.once('error', reject);
-    stream.once(completionEvent, resolve);
-    try {
-      stream.end(bytes);
-    } catch (error) {
-      reject(error);
-    }
-  });
-}
-
 /** @param {string} rawPath @param {'File'|'Directory'} type @returns {string} */
 function validateArchivePath(rawPath, type) {
   if (
@@ -398,9 +378,10 @@ async function validateSourceArchive(bytes, commitTree, objectFormat) {
   /** @type {Map<string, {hash: import('node:crypto').Hash, mode: '100644'|'100755', objectId?: string}>} */
   const archiveBlobs = new Map();
   let expandedBytes = 0;
-  const parser = listTar({
+  await listTar({
+    input: bytes,
     strict: true,
-    onReadEntry(entry) {
+    async onEntry(entry) {
       if (entry.type !== 'File' && entry.type !== 'Directory') {
         throw new Error(
           'AWS retained-storage host preflight source archive contains a non-regular entry.',
@@ -464,10 +445,8 @@ async function validateSourceArchive(bytes, commitTree, objectFormat) {
               : /** @type {'100644'} */ ('100644'),
         };
         archiveBlobs.set(logicalPath, observation);
-        entry.on('data', (chunk) => observation.hash.update(chunk));
-        entry.once('end', () => {
-          observation.objectId = observation.hash.digest('hex');
-        });
+        observation.hash.update(await entry.bytes());
+        observation.objectId = observation.hash.digest('hex');
       } else if (entry.mode !== 0o755) {
         throw new Error(
           'AWS retained-storage host preflight source archive directory mode is not canonical.',
@@ -475,7 +454,6 @@ async function validateSourceArchive(bytes, commitTree, objectFormat) {
       }
     },
   });
-  await consumeTarBytes(parser, bytes, 'end');
 
   for (const [logicalPath, type] of entries) {
     const components = logicalPath.split('/');
@@ -528,15 +506,15 @@ async function validateSourceArchive(bytes, commitTree, objectFormat) {
 
 /** @param {Buffer} bytes @param {string} destination @returns {Promise<void>} */
 async function extractSourceArchive(bytes, destination) {
-  const unpacker = extractTar({
+  await extractTar({
     cwd: destination,
+    input: bytes,
     strict: true,
     preserveOwner: false,
     noMtime: true,
     unlink: false,
     umask: 0o077,
   });
-  await consumeTarBytes(unpacker, bytes, 'close');
 }
 
 /**

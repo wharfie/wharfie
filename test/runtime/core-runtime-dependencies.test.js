@@ -7,7 +7,6 @@ import { once } from 'node:events';
 import { existsSync, lstatSync, readFileSync, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from '@jest/globals';
@@ -50,18 +49,11 @@ const itOnPosix = process.platform === 'win32' ? it.skip : it;
 const itOnLinux = process.platform === 'linux' ? it : it.skip;
 
 /**
- * The workspace installer may hardlink duplicate package bytes on Linux. The
- * frozen closure materializer produces independent regular files, so this
- * fixture must not let tar inherit installer-specific inode sharing.
+ * @param {ReadableStream<Uint8Array>} stream - Archive stream from tar.
+ * @returns {Promise<Buffer>} - Archive bytes.
  */
-class FileOnlyTarLinkCache extends Map {
-  get() {
-    return undefined;
-  }
-
-  set() {
-    return this;
-  }
+async function readTarStream(stream) {
+  return Buffer.from(await new Response(stream).arrayBuffer());
 }
 
 /**
@@ -195,7 +187,7 @@ async function makeClosureArchive(options = {}) {
   }
   return {
     directory,
-    archive: await streamToBuffer(
+    archive: await readTarStream(
       c(
         {
           cwd: directory,
@@ -367,7 +359,7 @@ async function makeMisdirectedPackageClosure(options = {}) {
   });
   return {
     directory,
-    archive: await streamToBuffer(
+    archive: await readTarStream(
       c(
         {
           cwd: directory,
@@ -420,18 +412,34 @@ async function makeInstalledLmdbClosureArchive(options = {}) {
       fsp.lstat(path.join(process.cwd(), packagePath)),
     ).resolves.toBeDefined();
   }
-  return await streamToBuffer(
-    c(
-      {
-        cwd: process.cwd(),
-        gzip: { level: 9 },
-        linkCache: new FileOnlyTarLinkCache(),
-        portable: true,
-        noMtime: true,
-      },
-      packagePaths,
-    ),
+  // The workspace installer may hardlink duplicate package bytes on Linux. The
+  // frozen closure materializer produces independent regular files, so archive
+  // fresh copies: tar writes a second path to one inode as a hard link.
+  const copyRoot = await fsp.mkdtemp(
+    path.join(os.tmpdir(), 'wharfie-core-runtime-installed-'),
   );
+  try {
+    for (const packagePath of packagePaths) {
+      await fsp.cp(
+        path.join(process.cwd(), packagePath),
+        path.join(copyRoot, packagePath),
+        { recursive: true, verbatimSymlinks: true },
+      );
+    }
+    return await readTarStream(
+      c(
+        {
+          cwd: copyRoot,
+          gzip: { level: 9 },
+          portable: true,
+          noMtime: true,
+        },
+        packagePaths,
+      ),
+    );
+  } finally {
+    await fsp.rm(copyRoot, { recursive: true, force: true });
+  }
 }
 
 /** @returns {Readonly<Record<string, any>>} - Minimal valid plan. */
