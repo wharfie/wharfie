@@ -19,8 +19,6 @@ import {
 import { createRequire } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 
 import { x } from 'tar';
 
@@ -659,8 +657,9 @@ function assertRuntimeTarget(manifest, embedded) {
  */
 async function extractCoreRuntimeDependencyArchive(archiveBytes, root) {
   let unsupportedEntryType = null;
-  const extractor = x({
-    C: root,
+  await x({
+    cwd: root,
+    input: archiveBytes,
     preserveOwner: false,
     preservePaths: false,
     strict: true,
@@ -673,7 +672,6 @@ async function extractCoreRuntimeDependencyArchive(archiveBytes, root) {
       return true;
     },
   });
-  await pipeline(Readable.from([archiveBytes]), extractor);
   if (unsupportedEntryType) {
     throw new Error(
       `Core runtime dependency archive contains unsupported entry type '${unsupportedEntryType}'.`,

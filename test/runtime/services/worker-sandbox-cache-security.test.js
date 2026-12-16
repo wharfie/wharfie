@@ -6,7 +6,6 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { c } from 'tar';
 
 import paths from '../../../src/core/lib/paths.js';
@@ -25,6 +24,10 @@ const testPaths = new Set();
 
 function makeName(/** @type {string} */ prefix) {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+}
+
+async function readTarStream(/** @type {ReadableStream<Uint8Array>} */ stream) {
+  return Buffer.from(await new Response(stream).arrayBuffer());
 }
 
 function startFrame(
@@ -115,7 +118,7 @@ async function createExternalArchive(
       await fsp.symlink('index.js', path.join(packageRoot, 'identity-link.js'));
     }
 
-    return await streamToBuffer(
+    return await readTarStream(
       c(
         {
           cwd: root,

@@ -256,6 +256,24 @@
     "typescript": "^5.0.4",
     "npm-install-checks": "8.0.0"
   },
+  "overrides": {
+    "file-entry-cache": {
+      "flat-cache": "^4.0.1"
+    },
+    "@jest/reporters": {
+      "glob": "^14.0.6"
+    },
+    "jest-config": {
+      "glob": "^14.0.6"
+    },
+    "jest-runtime": {
+      "glob": "^14.0.6"
+    },
+    "test-exclude": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.8"
+    }
+  },
   "peerDependencies": {
     "@wharfie/aws": "0.0.18"
   },
@@ -277,6 +295,6 @@
     "lmdb": "^3.5.11",
     "postject": "^1.0.0-alpha.6",
     "semver": "^7.6.3",
-    "tar": "^7.5.20"
+    "tar": "^8.1.3"
   }
 }

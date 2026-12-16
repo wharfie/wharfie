@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { c } from 'tar';
-import { buffer as streamToBuffer } from 'node:stream/consumers';
 
 import paths from '../../lib/paths.js';
 import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../runtime/application-revision.js';
@@ -175,16 +174,18 @@ class CoreRuntimeDependenciesResource extends BuildResource {
         );
       }
 
-      const archiveBytes = await streamToBuffer(
-        c(
-          {
-            cwd: closureDirectory,
-            gzip: { level: 9 },
-            portable: true,
-            noMtime: true,
-          },
-          ['.'],
-        ),
+      const archiveBytes = Buffer.from(
+        await new Response(
+          c(
+            {
+              cwd: closureDirectory,
+              gzip: { level: 9 },
+              portable: true,
+              noMtime: true,
+            },
+            ['.'],
+          ),
+        ).arrayBuffer(),
       );
       const archiveDigest = {
         algorithm: /** @type {'sha256'} */ ('sha256'),

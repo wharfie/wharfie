@@ -23,7 +23,6 @@ import { promises, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync } from 'node:zlib';
-import { buffer as streamToBuffer } from 'node:stream/consumers';
 
 const WHARFIE_PUBLIC_APP_SPECIFIER = '@wharfie/wharfie/app';
 
@@ -368,7 +367,9 @@ class FunctionResource extends BuildResource {
         },
         ['.'],
       );
-      const externalsTar = await streamToBuffer(stream);
+      const externalsTar = Buffer.from(
+        await new Response(stream).arrayBuffer(),
+      );
       return {
         externalsTar: externalsTar.toString('base64'),
         receipt,

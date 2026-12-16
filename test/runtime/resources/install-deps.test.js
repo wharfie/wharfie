@@ -152,14 +152,13 @@ async function loadInstaller(lock, onTarball) {
       'module.exports=1',
     );
     if (onTarball) await onTarball(entry, packageDirectory);
-    const chunks = [];
-    for await (const chunk of createTar(
-      { cwd: archiveDirectory, gzip: true, portable: true },
-      ['package'],
-    )) {
-      chunks.push(Buffer.from(chunk));
-    }
-    return Buffer.concat(chunks);
+    return Buffer.from(
+      await new Response(
+        createTar({ cwd: archiveDirectory, gzip: true, portable: true }, [
+          'package',
+        ]),
+      ).arrayBuffer(),
+    );
   }
   const tarball = jest.fn(tarballImpl);
   await jest.unstable_mockModule(

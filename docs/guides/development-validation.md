@@ -51,6 +51,26 @@ consumer failure instead of lowering the threshold or forcing dependency
 downgrades. Rerun the frozen dependency, native packaging, and provider-boundary
 checks whenever changing this dependency graph.
 
+On December 5, 2026, the v0.0.18 publication stopped at this gate: the core
+range `tar@^7.5.20` had high-severity advisories fixed only in tar 8. The core
+package now depends on `tar@^8.1.3`, whose promise and web-stream API replaced
+the stream calls in extraction, listing, and archive creation.
+
+## Development dependency overrides
+
+The root manifest's `overrides` cover development-only paths whose published
+ranges did not admit a patched version when they were added on December 5, 2026:
+
+| Override | Reason |
+| --- | --- |
+| `file-entry-cache` → `flat-cache@^4.0.1` | ESLint 8's cache otherwise pulls `rimraf` 3 and `glob` 7. `flat-cache` 4 keeps the same API without them. |
+| `@jest/reporters`, `jest-config`, `jest-runtime`, `test-exclude` → `glob@^14.0.6` | GHSA-c6wh-w8c3-cv3g affects every `glob` before 14.0.6. These callers use only `glob()` and `glob.sync()`. |
+| `test-exclude` → `minimatch@^11.0.8` | GHSA-c859-jr93-m5j4 affects `minimatch` 7.4.0 through 11.0.7. `test-exclude` calls only `minimatch()`. |
+
+They apply only in this checkout and never to a package consumer. Remove each
+override once its parent's own range admits a patched version, and keep
+`npm audit` at zero findings.
+
 Preview publication now enforces this separate release gate in the shared
 publisher before any GitHub or npm mutation, including finalization and recovery.
 It installs the exact core tarball alone into a new consumer with an empty root
