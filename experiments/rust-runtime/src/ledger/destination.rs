@@ -36,7 +36,9 @@ pub(super) fn bind(control: &Connection) -> Result<String> {
         .query_row("SELECT store_id FROM destination", [], |r| r.get(0))
         .optional()?;
     if let Some(id) = bound {
-        let state = open(control, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // A live put must let SQLite roll back a crashed writer before
+        // checking the binding. Only the interruption probe is read-only.
+        let state = open(control, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         ensure!(identity(&state)? == id, "application state was replaced");
         return Ok(id);
     }

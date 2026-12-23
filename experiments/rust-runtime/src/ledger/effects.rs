@@ -89,6 +89,7 @@ impl Effect {
 impl Run {
     fn validate_delivery(&self, d: &Delivery) -> Result<()> {
         let f = &d.request;
+        super::check_depth(&f.input.value)?;
         ensure!(
             self.manual()
                 && self.attempt_fence.as_ref() == Some(&d.fencing_token)

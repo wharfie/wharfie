@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{Read, Seek, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
     path::Path,
     process::{Command, ExitCode, ExitStatus, Stdio},
     thread,
@@ -17,22 +20,41 @@ const WORKER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/worker.cjs"));
 const MAX_FRAME: u64 = 1024 * 1024;
 const MAX_EVIDENCE: u64 = 5 * MAX_FRAME;
 
-// Catch configuration errors before admission or takeover. The directory
-// can still disappear after dispatch, so archiving is best effort in Node.
-pub fn check_archive() -> Result<()> {
-    if let Some(path) = env::var_os("WHARFIE_EVIDENCE_DIR") {
-        ensure!(
-            Path::new(&path).is_dir(),
-            "WHARFIE_EVIDENCE_DIR must be an existing directory"
-        );
+#[derive(Default)]
+pub struct Runner {
+    archive_args: Vec<String>,
+}
+
+impl Runner {
+    // Resolve symlinks and ".." once, before admission or takeover. Don't
+    // let the handler's working directory change where evidence is written.
+    pub fn from_env() -> Result<Self> {
+        let Some(path) = env::var_os("WHARFIE_EVIDENCE_DIR") else {
+            return Ok(Self::default());
+        };
+        let path =
+            fs::canonicalize(path).context("WHARFIE_EVIDENCE_DIR must be an existing directory")?;
+        let meta = path.metadata()?;
+        ensure!(meta.is_dir(), "WHARFIE_EVIDENCE_DIR must be a directory");
         tempfile::Builder::new()
             .prefix(".wharfie-evidence-")
-            .tempfile_in(path)
+            .tempfile_in(&path)
             .context("WHARFIE_EVIDENCE_DIR is not writable")?
             .close()
             .context("could not remove WHARFIE_EVIDENCE_DIR probe")?;
+        Ok(Self {
+            archive_args: vec![
+                path.to_str()
+                    .context("WHARFIE_EVIDENCE_DIR must be UTF-8")?
+                    .into(),
+                format!("{}:{}", meta.dev(), meta.ino()),
+            ],
+        })
     }
-    Ok(())
+
+    pub fn attempt(&self, frame: &Value) -> Result<Event> {
+        outcome(frame, exchange("attempt", &self.archive_args, frame)?, &[])
+    }
 }
 
 fn run_node(mode: &str, args: &[String], input: Stdio, output: Stdio) -> Result<ExitStatus> {
@@ -46,15 +68,18 @@ fn run_node(mode: &str, args: &[String], input: Stdio, output: Stdio) -> Result<
     // A real script avoids the OS argument-size limit on larger app bundles.
     let mut script = tempfile::Builder::new().suffix(".cjs").tempfile()?;
     script.write_all(WORKER)?;
-    let archive = matches!(mode, "attempt" | "manual")
-        .then(|| env::var_os("WHARFIE_EVIDENCE_DIR"))
-        .flatten();
-    let mut child = Command::new(node)
-        .env_clear()
+    let mut command = Command::new(node);
+    if mode == "cli" {
+        // Ordinary app commands inherit their environment, but the chosen
+        // Node binary must still load the bundled entry point directly.
+        command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+    } else {
+        command.env_clear();
+    }
+    let mut child = command
         .arg(script.path())
         .arg(mode)
         .args(args)
-        .args(archive)
         .stdin(input)
         .stdout(output)
         .spawn()
@@ -77,7 +102,7 @@ pub fn cli(args: &[String]) -> Result<ExitCode> {
 
 // Private, unnamed files allow bounded waits without pipe backpressure. A
 // failed, timed-out or malformed exchange never authorizes a second attempt.
-fn exchange<T: DeserializeOwned>(mode: &str, message: &Value) -> Result<T> {
+fn exchange<T: DeserializeOwned>(mode: &str, args: &[String], message: &Value) -> Result<T> {
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&input, message)?;
     let limit = if mode == "verify" {
@@ -88,7 +113,7 @@ fn exchange<T: DeserializeOwned>(mode: &str, message: &Value) -> Result<T> {
     ensure!(input.stream_position()? <= limit, "oversized request");
     input.rewind()?;
     let mut output = tempfile::tempfile()?;
-    let status = run_node(mode, &[], input.into(), output.try_clone()?.into())?;
+    let status = run_node(mode, args, input.into(), output.try_clone()?.into())?;
     ensure!(status.success(), "Node {mode} exited with {status}");
     ensure!(output.metadata()?.len() <= MAX_FRAME, "oversized reply");
     output.rewind()?;
@@ -96,12 +121,13 @@ fn exchange<T: DeserializeOwned>(mode: &str, message: &Value) -> Result<T> {
 }
 
 pub fn prepare(name: &str, args: &[String]) -> Result<Request> {
-    exchange("prepare", &json!({"name": name, "args": args}))
+    exchange("prepare", &[], &json!({"name": name, "args": args}))
 }
 
 pub fn prepare_workflow(name: &str, workflow: &str, input: Value) -> Result<Request> {
     exchange(
         "prepare",
+        &[],
         &json!({"name": name, "workflowId": workflow, "input": input}),
     )
 }
@@ -109,6 +135,7 @@ pub fn prepare_workflow(name: &str, workflow: &str, input: Value) -> Result<Requ
 pub fn prepare_activity(name: &str, activity: &str, input: Value) -> Result<Request> {
     exchange(
         "prepare",
+        &[],
         &json!({"name": name, "activityId": activity, "input": input}),
     )
 }
@@ -121,7 +148,10 @@ pub fn verify_evidence(path: &Path) -> Result<Value> {
         "expected a bounded evidence file"
     );
     let evidence = serde_json::from_reader(file.take(MAX_EVIDENCE + 1))?;
-    ensure!(exchange::<bool>("verify", &evidence)?, "invalid evidence");
+    ensure!(
+        exchange::<bool>("verify", &[], &evidence)?,
+        "invalid evidence"
+    );
     Ok(evidence)
 }
 
@@ -158,12 +188,14 @@ struct ActivityError {
     details: serde_json::Map<String, Value>,
 }
 
-pub fn attempt(frame: &Value) -> Result<Event> {
-    let attempt_id = frame["attemptId"].as_str().context("missing attempt ID")?;
-    outcome(attempt_id, exchange("attempt", frame)?, &[])
-}
-
 fn component(raw: Value, attempt_id: &str, sequence: usize) -> Result<Payload> {
+    // These values can be authored by the handler, independent of the
+    // admitted input. Check them before accepting a log prefix or terminal.
+    for key in ["fields", "result", "error"] {
+        if let Some(value) = raw.get(key) {
+            crate::ledger::check_depth(value)?;
+        }
+    }
     let frame: ComponentFrame = serde_json::from_value(raw)?;
     ensure!(
         frame.protocol == "wharfie.activity"
@@ -188,57 +220,59 @@ pub fn verify_log(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> 
 
 // A manual handler must receive the committed effect result before it can
 // continue. Keep the existing child deadline independent of this conversation.
-pub fn manual(frame: &Value, mut handle: impl FnMut(Delivery) -> Result<Value>) -> Result<Event> {
-    let (mut host, child) = UnixStream::pair()?;
-    host.set_read_timeout(Some(Duration::from_secs(30)))?;
-    host.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let input = OwnedFd::from(child.try_clone()?);
-    let output = OwnedFd::from(child);
-    thread::scope(|scope| {
-        let runner = thread::Builder::new().spawn_scoped(scope, move || {
-            run_node("manual", &[], input.into(), output.into())
-        })?;
-        let result = (|| {
-            send(&mut host, frame)?;
-            let mut exchanges = vec![];
-            let mut prefix_bytes = 0;
-            loop {
-                let mut header = [0; 4];
-                host.read_exact(&mut header)?;
-                let size = u32::from_be_bytes(header);
-                ensure!(u64::from(size) <= MAX_FRAME, "oversized worker message");
-                let mut bytes = vec![0; size as usize];
-                host.read_exact(&mut bytes)?;
-                if bytes.first() == Some(&b'[') {
-                    let frames = serde_json::from_slice(&bytes)?;
-                    let mut extra = [0];
-                    ensure!(host.read(&mut extra)? == 0, "data after transcript");
-                    return outcome(
-                        frame["attemptId"].as_str().context("missing attempt")?,
-                        frames,
-                        &exchanges,
-                    );
+impl Runner {
+    pub fn manual(
+        &self,
+        frame: &Value,
+        mut handle: impl FnMut(Delivery) -> Result<Value>,
+    ) -> Result<Event> {
+        let (mut host, child) = UnixStream::pair()?;
+        host.set_read_timeout(Some(Duration::from_secs(30)))?;
+        host.set_write_timeout(Some(Duration::from_secs(30)))?;
+        let input = OwnedFd::from(child.try_clone()?);
+        let output = OwnedFd::from(child);
+        thread::scope(|scope| {
+            let runner = thread::Builder::new().spawn_scoped(scope, move || {
+                run_node("manual", &self.archive_args, input.into(), output.into())
+            })?;
+            let result = (|| {
+                send(&mut host, frame)?;
+                let mut exchanges = vec![];
+                let mut prefix_bytes = 0;
+                loop {
+                    let mut header = [0; 4];
+                    host.read_exact(&mut header)?;
+                    let size = u32::from_be_bytes(header);
+                    ensure!(u64::from(size) <= MAX_FRAME, "oversized worker message");
+                    let mut bytes = vec![0; size as usize];
+                    host.read_exact(&mut bytes)?;
+                    if bytes.first() == Some(&b'[') {
+                        let frames = serde_json::from_slice(&bytes)?;
+                        let mut extra = [0];
+                        ensure!(host.read(&mut extra)? == 0, "data after transcript");
+                        return outcome(frame, frames, &exchanges);
+                    }
+                    let delivery: Delivery = serde_json::from_slice(&bytes)?;
+                    prefix_bytes += serde_json::to_vec(&delivery.logs)?.len() as u64
+                        + serde_json::to_vec(&delivery.request)?.len() as u64;
+                    ensure!(prefix_bytes < MAX_FRAME, "oversized activity transcript");
+                    let response = handle(delivery.clone())?;
+                    prefix_bytes += serde_json::to_vec(&response)?.len() as u64;
+                    send(&mut host, &response)?;
+                    exchanges.push((delivery, response));
                 }
-                let delivery: Delivery = serde_json::from_slice(&bytes)?;
-                prefix_bytes += serde_json::to_vec(&delivery.logs)?.len() as u64
-                    + serde_json::to_vec(&delivery.request)?.len() as u64;
-                ensure!(prefix_bytes < MAX_FRAME, "oversized activity transcript");
-                let response = handle(delivery.clone())?;
-                prefix_bytes += serde_json::to_vec(&response)?.len() as u64;
-                send(&mut host, &response)?;
-                exchanges.push((delivery, response));
-            }
-        })();
-        drop(host);
-        let status = runner
-            .join()
-            .map_err(|_| anyhow::anyhow!("worker panicked"))??;
-        ensure!(
-            status.success(),
-            "manual activity worker exited with {status}"
-        );
-        result
-    })
+            })();
+            drop(host);
+            let status = runner
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker panicked"))??;
+            ensure!(
+                status.success(),
+                "manual activity worker exited with {status}"
+            );
+            result
+        })
+    }
 }
 
 fn send(channel: &mut UnixStream, value: &Value) -> Result<()> {
@@ -266,19 +300,28 @@ pub fn recovered(
             && evidence["status"] == evidence["terminal"]["type"],
         "mismatched terminal"
     );
-    outcome(
-        start["attemptId"].as_str().context("missing attempt")?,
-        frames[1..].to_vec(),
-        exchanges,
-    )
+    outcome(start, frames[1..].to_vec(), exchanges)
 }
 
-fn outcome(attempt_id: &str, frames: Vec<Value>, exchanges: &[(Delivery, Value)]) -> Result<Event> {
+fn outcome(start: &Value, frames: Vec<Value>, exchanges: &[(Delivery, Value)]) -> Result<Event> {
+    let attempt_id = start["attemptId"].as_str().context("missing attempt ID")?;
     let count = frames.len();
     ensure!(
         count < 512 && serde_json::to_vec(&frames)?.len() as u64 <= MAX_FRAME,
         "oversized transcript"
     );
+    // The JS adapter checks the catalog and cap on both live and archived
+    // transcripts. A refused request has no host exchange. It may explain
+    // only the immediately following, correlated protocol failure.
+    let rejection = frames
+        .last()
+        .filter(|terminal| {
+            start["invocationId"] == "manual"
+                && terminal["type"] == "protocol-failed"
+                && terminal["error"]["code"] == "effect-handler-failed"
+        })
+        .and_then(|terminal| terminal["error"]["details"]["effectId"].as_str())
+        .map(str::to_owned);
     let mut logs = Vec::new();
     let (mut requested, mut answered, mut prefix_logs) = (0, 0, 0);
     for (index, raw) in frames.into_iter().enumerate() {
@@ -292,9 +335,20 @@ fn outcome(attempt_id: &str, frames: Vec<Value>, exchanges: &[(Delivery, Value)]
         }
         let sequence = index + 1 - answered;
         if raw["type"] == "effect-request" {
-            let (delivery, _) = exchanges
-                .get(requested)
-                .context("unexpected effect request")?;
+            let Some((delivery, _)) = exchanges.get(requested) else {
+                ensure!(
+                    index + 2 == count
+                        && answered == requested
+                        && raw["protocol"] == "wharfie.activity"
+                        && raw["protocolVersion"] == 1
+                        && raw["attemptId"] == attempt_id
+                        && raw["sequence"] == sequence
+                        && rejection.as_deref().is_some_and(|id| raw["effectId"] == id),
+                    "unexpected effect request"
+                );
+                crate::ledger::check_depth(&raw["input"])?;
+                continue;
+            };
             ensure!(
                 prefix_logs == delivery.logs.len()
                     && raw == serde_json::to_value(&delivery.request)?
@@ -345,7 +399,13 @@ mod tests {
             "protocol": "wharfie.activity", "protocolVersion": 1, "attemptId": "a",
             "sequence": 2, "type": "completed", "result": null
         });
-        let parse = |value| outcome("a", serde_json::from_value(value)?, &[]);
+        let parse = |value| {
+            outcome(
+                &json!({"attemptId":"a"}),
+                serde_json::from_value(value)?,
+                &[],
+            )
+        };
         let Event::Completed { result, logs } = parse(json!([log, done]))? else {
             bail!("expected completion")
         };

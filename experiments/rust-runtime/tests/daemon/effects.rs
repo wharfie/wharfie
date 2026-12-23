@@ -160,6 +160,108 @@ mod manual {
     }
 
     #[test]
+    fn handler_generated_payloads_cannot_make_retained_history_unreadable() -> Result<()> {
+        let app = App(tempfile::tempdir()?);
+        let run = |name, kind, depth| {
+            app.cmd(&[
+                "run",
+                "--name",
+                name,
+                "--activity",
+                "nested",
+                "--input",
+                &json!({"kind":kind,"depth":depth}).to_string(),
+            ])
+        };
+        // These depths fit on the wire but can overflow the ledger decoder.
+        for (kind, depth) in [("put", 123), ("log", 124), ("result", 65)] {
+            assert!(!run(kind, kind, depth).output()?.status.success());
+            let state = app.call(&["inspect", "--name", kind])?;
+            assert_eq!(state["status"], "UNCERTAIN");
+            assert_eq!(state["effects"], json!([]));
+        }
+        assert!(app.store("state").is_err());
+        let good = response(run("boundary", "put", 64).output()?, true)?;
+        assert_eq!(good["output"], true);
+        assert_eq!(app.call(&["output", "--name", "boundary"])?, good);
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_and_live_writes_recover_interrupted_sqlite_transactions() -> Result<()> {
+        use rusqlite::{OpenFlags, ffi};
+        use std::{env, process};
+
+        // Run the writer in a separate process so SQLite cannot clean up
+        // the rollback journal when the connection goes out of scope.
+        if let Some(path) = env::var_os("WHARFIE_TEST_SPILL_DB") {
+            let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.execute_batch(
+                "PRAGMA cache_size=1; BEGIN IMMEDIATE;
+                 CREATE TABLE uncommitted(value BLOB);
+                 INSERT INTO uncommitted VALUES (zeroblob(131072));",
+            )?;
+            process::exit(0);
+        }
+        let app = App::warm()?;
+        let interrupt = |kind| -> Result<()> {
+            let path = app.store(kind)?.path().unwrap().to_owned();
+            let status = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    thread::current().name().context("missing test name")?,
+                ])
+                .env("WHARFIE_TEST_SPILL_DB", &path)
+                .stdout(Stdio::null())
+                .status()?;
+            assert!(status.success());
+            let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let err = reader
+                .execute_batch("SELECT * FROM sqlite_schema")
+                .unwrap_err();
+            assert_eq!(
+                err.sqlite_error().unwrap().extended_code,
+                ffi::SQLITE_READONLY_ROLLBACK
+            );
+            Ok(())
+        };
+
+        let before = app.call(&["inspect", "--name", "warm"])?;
+        interrupt("app")?;
+        assert_eq!(app.call(&["worker-status"])?["epoch"], before["epoch"]);
+        interrupt("app")?;
+        assert_eq!(app.call(&["inspect", "--name", "warm"])?, before);
+        interrupt("state")?;
+        let input = json!([{"key":"new","value":"second"}]);
+        let next = response(app.save("run", "next", input).output()?, true)?;
+        assert_eq!(next["output"], json!([true]));
+        interrupt("state")?;
+        let queued = json!([{"key":"queued","value":"third"}]);
+        response(app.save("submit", "queued", queued).output()?, true)?;
+        let mut worker = app.worker(&[])?;
+        app.until("queued", "COMPLETED")?;
+        app.drain(&mut worker, "3")?;
+        assert_eq!(
+            app.call(&["output", "--name", "queued"])?["output"],
+            json!([true])
+        );
+        for kind in ["app", "state"] {
+            assert_eq!(
+                count(
+                    &app.store(kind)?,
+                    "SELECT count(*) FROM sqlite_schema WHERE name='uncommitted'"
+                )?,
+                0
+            );
+        }
+        assert_eq!(
+            count(&app.store("state")?, "SELECT count(*) FROM decisions")?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_archive_configuration_precedes_admission_and_worker_claims() -> Result<()> {
         let app = App(tempfile::tempdir()?);
         let missing = app.0.path().join("missing");
@@ -185,6 +287,82 @@ mod manual {
         assert_eq!(app.until("test", "READY")?, queued);
         assert!(!app.0.path().join("visits").exists());
         assert!(app.store("state").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unread_warning_cannot_block_the_terminal_when_the_archive_disappears() -> Result<()> {
+        use std::{
+            io::{ErrorKind, Write},
+            os::{fd::OwnedFd, unix::net::UnixStream},
+        };
+        let app = App(tempfile::tempdir()?);
+        let dir = app.0.path().join("archive");
+        fs::create_dir(&dir)?;
+        // Saturate stderr before launching the child and never drain it.
+        let (_reader, mut writer) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(0) => bail!("diagnostic socket closed"),
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        writer.set_nonblocking(false)?;
+        let mut run = Resident(
+            app.cmd(&[
+                "run",
+                "--name",
+                "gate",
+                "--activity",
+                "hold",
+                "--input",
+                r#""ok""#,
+            ])
+            .env("WHARFIE_EVIDENCE_DIR", &dir)
+            .stderr(OwnedFd::from(writer))
+            .spawn()?,
+        );
+        wait_for_entries(&app, 1)?;
+        fs::remove_dir(&dir)?;
+        fs::write(app.0.path().join("release"), "")?;
+        run.finish()?;
+        assert_eq!(app.call(&["output", "--name", "gate"])?["output"], "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_uses_the_checked_directory_and_rejects_replacement() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let app = App(tempfile::tempdir()?);
+        let root = app.0.path();
+        let dir = root.join("checked/archive");
+        let other = root.join("archive");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir(root.join("checked/child"))?;
+        fs::create_dir(&other)?;
+        symlink("checked/child", root.join("link"))?;
+        let mut worker = Resident(
+            app.cmd(&["worker"])
+                .env("WHARFIE_EVIDENCE_DIR", "link/../archive")
+                .spawn()?,
+        );
+        let first = app.start("first", "fixed", Value::Null)?;
+        app.until("first", "COMPLETED")?;
+        let id = first["attemptId"].as_str().context("missing attempt")?;
+        let path = dir.join(format!("{id}.json"));
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let evidence: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(evidence["terminal"]["attemptId"], id);
+        fs::rename(&dir, root.join("saved"))?;
+        symlink(&other, &dir)?;
+        app.start("second", "fixed", Value::Null)?;
+        app.until("second", "COMPLETED")?;
+        app.drain(&mut worker, "1")?;
+        assert_eq!(fs::read_dir(other)?.count(), 0);
+        assert_eq!(fs::read_dir(root.join("saved"))?.count(), 1);
         Ok(())
     }
 
@@ -262,6 +440,85 @@ mod manual {
             fs::read_to_string(app.0.path().join("visits"))?,
             "save\nsave\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_put_fails_the_activity_without_starting_another_write() -> Result<()> {
+        let app = App(tempfile::tempdir()?);
+        let invalid = json!([{"key":"","value":"never"}]);
+        let failed = response(app.save("run", "invalid", invalid).output()?, false)?;
+        assert_eq!(failed["status"], "FAILED");
+        assert_eq!(failed["error"]["code"], "effect-handler-failed");
+        assert_eq!(failed["effects"], json!([]));
+        assert!(app.store("state").is_err());
+
+        let inputs: Vec<_> = (0..17)
+            .map(|i| json!({"key":format!("k{i}"),"value":i}))
+            .collect();
+        let input = Value::Array(inputs);
+        let run = || app.save("run", "limit", input.clone()).output();
+        let failed = response(run()?, false)?;
+        assert_eq!(failed["status"], "FAILED");
+        assert_eq!(failed["error"]["details"]["effectId"], "put-16");
+        let effects = failed["effects"].as_array().unwrap();
+        assert_eq!(effects.len(), 16);
+        assert!(effects.iter().all(|effect| effect["status"] == "COMPLETED"));
+        assert_eq!(response(run()?, false)?, failed);
+        let state = app.store("state")?;
+        assert_eq!(count(&state, "SELECT count(*) FROM decisions")?, 16);
+        assert_eq!(
+            count(&state, "SELECT count(*) FROM entries WHERE key='k16'")?,
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(app.0.path().join("visits"))?,
+            "save\nsave\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_distinguishes_a_rejected_request_from_a_missing_receipt() -> Result<()> {
+        let app = App(tempfile::tempdir()?);
+        let input = json!([{"key":"first","value":"ok"},{"key":"","value":"rejected"}]);
+        response(app.save("submit", "partial", input).output()?, true)?;
+        let path = app.lose_terminal("partial")?;
+        let original: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(original["status"], "protocol-failed");
+        let wrong = app.0.path().join("wrong.json");
+        for change in ["eligible", "id", "ordinary-failure"] {
+            let mut candidate = original.clone();
+            let frames = candidate["frames"].as_array_mut().unwrap();
+            let last = frames.len() - 1;
+            match change {
+                "eligible" => frames[last - 1]["input"]["key"] = json!("unverified"),
+                "id" => frames[last - 1]["effectId"] = json!("other"),
+                _ => {
+                    frames[last]["type"] = json!("failed");
+                    candidate["terminal"] = frames[last].clone();
+                    candidate["status"] = json!("failed");
+                    candidate["transcript"]["terminalType"] = json!("failed");
+                }
+            }
+            fs::write(&wrong, serde_json::to_vec(&candidate)?)?;
+            assert!(
+                !app.reconcile("partial", &wrong).output()?.status.success(),
+                "accepted {change}"
+            );
+            app.until("partial", "UNCERTAIN")?;
+        }
+        let receipt = response(app.reconcile("partial", &path).output()?, true)?;
+        assert_eq!(receipt["run"]["status"], "FAILED");
+        assert_eq!(
+            receipt["run"]["effects"],
+            json!([{"effectId":"put-0","status":"COMPLETED"}])
+        );
+        assert_eq!(
+            count(&app.store("state")?, "SELECT count(*) FROM decisions")?,
+            1
+        );
+        assert_eq!(fs::read_to_string(app.0.path().join("visits"))?, "save\n");
         Ok(())
     }
 

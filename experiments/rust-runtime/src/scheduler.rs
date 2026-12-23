@@ -11,9 +11,9 @@ struct EffectCall {
     reply: mpsc::Sender<Result<Value>>,
 }
 
-struct Active {
+struct Active<'scope> {
     session: Box<Session>,
-    attempt: thread::JoinHandle<Result<Event>>,
+    attempt: thread::ScopedJoinHandle<'scope, Result<Event>>,
     calls: mpsc::Receiver<EffectCall>,
 }
 
@@ -35,14 +35,27 @@ pub fn serve(root: &Path, options: &[String]) -> Result<()> {
     }
     let limit = concurrency.unwrap_or(2);
     ensure!((1..=32).contains(&limit), "concurrency must be 1–32");
-    worker::check_archive()?;
+    let runner = worker::Runner::from_env()?;
     let mut db = Ledger::open(root, takeover.is_none())?;
     let epoch = db.acquire_worker(takeover)?;
     println!(
         "{}",
         json!({"status":"RUNNING", "epoch":epoch, "concurrency":limit})
     );
-    let mut active: Vec<Active> = Vec::with_capacity(limit);
+    // On loss of authority, drop all effect receivers first. The scope
+    // then keeps the child deadlines and reaping alive without accepting
+    // any more results from this epoch.
+    thread::scope(|scope| coordinate(scope, &runner, &mut db, epoch, limit))
+}
+
+fn coordinate<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    runner: &'scope worker::Runner,
+    db: &mut Ledger,
+    epoch: i64,
+    limit: usize,
+) -> Result<()> {
+    let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
     loop {
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
@@ -66,11 +79,11 @@ pub fn serve(root: &Path, options: &[String]) -> Result<()> {
             Work::Attempt(mut session, frame) => {
                 let manual = session.run.manual();
                 let (sender, calls) = mpsc::channel();
-                match thread::Builder::new().spawn(move || {
+                match thread::Builder::new().spawn_scoped(scope, move || {
                     if !manual {
-                        return worker::attempt(&frame);
+                        return runner.attempt(&frame);
                     }
-                    worker::manual(&frame, |delivery| {
+                    runner.manual(&frame, |delivery| {
                         let (reply, response) = mpsc::channel();
                         sender
                             .send(EffectCall { delivery, reply })

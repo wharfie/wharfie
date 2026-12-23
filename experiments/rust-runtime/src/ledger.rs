@@ -190,19 +190,38 @@ pub struct Run {
     reconciliations: BTreeMap<String, String>,
 }
 
+// A value that fits the wire parser can still exceed its recursion limit
+// once wrapped in an intent, a log batch or a reconciliation event.
+pub fn check_depth(value: &Value) -> Result<()> {
+    fn fits(value: &Value, remaining: usize) -> bool {
+        match value {
+            Value::Array(items) => remaining > 0 && items.iter().all(|v| fits(v, remaining - 1)),
+            Value::Object(fields) => {
+                remaining > 0 && fields.values().all(|v| fits(v, remaining - 1))
+            }
+            _ => true,
+        }
+    }
+    ensure!(fits(value, 64), "payload exceeds 64 levels of nesting");
+    Ok(())
+}
+
+pub fn normalize_payload(value: &mut Value) -> Result<()> {
+    check_depth(value)?;
+    normalize_numbers(value)
+}
+
 // A durable input must survive the JS boundary without changing its identity.
-// Normalize equivalent numbers and leave room for the ledger/frame envelopes.
-pub fn normalize_payload(value: &mut Value, depth: usize) -> Result<()> {
-    ensure!(depth <= 64, "payload exceeds 64 levels of nesting");
+fn normalize_numbers(value: &mut Value) -> Result<()> {
     match value {
         Value::Array(items) => {
             for item in items {
-                normalize_payload(item, depth + 1)?;
+                normalize_numbers(item)?;
             }
         }
         Value::Object(fields) => {
             for item in fields.values_mut() {
-                normalize_payload(item, depth + 1)?;
+                normalize_numbers(item)?;
             }
         }
         Value::Number(number) => {
@@ -227,7 +246,7 @@ pub fn normalize_payload(value: &mut Value, depth: usize) -> Result<()> {
 impl Run {
     fn new(name: &str, mut request: Request) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
-        normalize_payload(&mut request.input, 0)?;
+        normalize_payload(&mut request.input)?;
         ensure!(
             request.version == 4 && request.revision_id == REVISION && request.app_id == APP_ID,
             "workflow version or revision mismatch"
@@ -236,6 +255,15 @@ impl Run {
             (1..=64).contains(&request.steps.len()),
             "expected a workflow of 1–64 steps"
         );
+        for step in &request.steps {
+            if let Step::Activity {
+                input: Binding::Literal { value },
+                ..
+            } = step
+            {
+                check_depth(value)?;
+            }
+        }
         ensure!(
             request.workflow_id.is_some() == request.plan_id.is_some(),
             "invalid plan identity"
@@ -663,12 +691,11 @@ impl Ledger {
     }
 
     pub fn read_only(root: &Path) -> Result<Self> {
-        let db = Connection::open_with_flags(
-            database_path(root)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        check_store(&db)?;
-        Ok(Self(db))
+        // After a crash SQLite may have to roll back a hot journal before
+        // even the epoch can be read. Never create a store for inspection.
+        let reader = Self::open(root, false)?;
+        reader.0.execute_batch("PRAGMA query_only=ON;")?;
+        Ok(reader)
     }
 
     pub fn inspect(root: &Path, name: &str) -> Result<Run> {

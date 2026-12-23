@@ -51,7 +51,7 @@ impl Ledger {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())),
             "invalid signal ID"
         );
-        normalize_payload(&mut payload, 0)?;
+        normalize_payload(&mut payload)?;
         let encoded = serde_json::to_string(&payload)?;
         ensure!(encoded.len() <= 64 * 1024, "signal exceeds 64 KiB");
         let tx = self.0.transaction_with_behavior(Immediate)?;

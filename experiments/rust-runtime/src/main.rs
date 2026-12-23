@@ -43,7 +43,7 @@ fn now_ms() -> Result<u64> {
         .try_into()?)
 }
 
-fn drive(db: &mut Ledger, session: &mut Session) -> Result<()> {
+fn drive(db: &mut Ledger, session: &mut Session, runner: &worker::Runner) -> Result<()> {
     // Only a recovery can enter the driver with an already-started attempt.
     // Even if the old process is dead, its external outcome is unknown.
     if matches!(session.run.phase, Phase::Started) {
@@ -54,9 +54,9 @@ fn drive(db: &mut Ledger, session: &mut Session) -> Result<()> {
             Phase::Ready => {
                 let frame = db.begin_attempt(session, now_ms()?)?;
                 let result = if session.run.manual() {
-                    worker::manual(&frame, |delivery| db.effect(session, delivery))
+                    runner.manual(&frame, |delivery| db.effect(session, delivery))
                 } else {
-                    worker::attempt(&frame)
+                    runner.attempt(&frame)
                 };
                 let terminal = match result {
                     Ok(terminal) => terminal,
@@ -136,6 +136,7 @@ fn main() -> Result<ExitCode> {
         "{USAGE}"
     );
     let mut db;
+    let runner;
     let mut session = match (command.as_str(), rest) {
         ("inspect", []) => return report(&Ledger::inspect(&root, name)?, false),
         ("output", []) => return report(&Ledger::inspect(&root, name)?, true),
@@ -182,7 +183,7 @@ fn main() -> Result<ExitCode> {
                 [kind, id, input_flag, input] if input_flag == "--input" => {
                     let mut input = serde_json::from_str(input).context("invalid --input JSON")?;
                     // Reject unsafe integers before JSON.parse can round them.
-                    ledger::normalize_payload(&mut input, 0)?;
+                    ledger::normalize_payload(&mut input)?;
                     match kind.as_str() {
                         "--workflow" if command != "submit" => {
                             worker::prepare_workflow(name, id, input)?
@@ -195,23 +196,21 @@ fn main() -> Result<ExitCode> {
                 }
                 _ => bail!("{USAGE}"),
             };
-            if command == "run" {
-                worker::check_archive()?;
-            }
-            db = Ledger::open(&root, true)?;
             if command != "run" {
-                return report(&db.enqueue(name, request)?, false);
+                return report(&Ledger::open(&root, true)?.enqueue(name, request)?, false);
             }
+            runner = worker::Runner::from_env()?;
+            db = Ledger::open(&root, true)?;
             db.start(name, request)?
         }
         ("resume", [confirm, epoch]) if confirm == "--takeover" => {
-            worker::check_archive()?;
+            runner = worker::Runner::from_env()?;
             db = Ledger::open(&root, false)?;
             db.takeover(name, epoch.parse().context("expected an inspected epoch")?)?
         }
         _ => bail!("{USAGE}"),
     };
-    drive(&mut db, &mut session)?;
+    drive(&mut db, &mut session, &runner)?;
     report(&session.run, true)
 }
 

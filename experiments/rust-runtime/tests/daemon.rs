@@ -326,6 +326,34 @@ fn full_worker_fires_timers_and_drains_only_in_flight_attempts() -> Result<()> {
 
 #[cfg(wharfie_app = "typed-workflows")]
 #[test]
+fn live_takeover_keeps_the_old_runner_supervised_without_publishing_its_result() -> Result<()> {
+    let app = App(tempfile::tempdir()?);
+    app.start("gate", "gated", json!("once"))?;
+    let mut old = app.worker(&[])?;
+    wait_for_entries(&app, 1)?;
+    let mut replacement = app.worker(&["--takeover", "1"])?;
+    let interrupted = app.until("gate", "UNCERTAIN")?;
+    // The old coordinator must survive losing its next-work check while
+    // its child is blocked; releasing the gate lets it reap the child.
+    assert!(old.0.wait_timeout(Duration::from_millis(500))?.is_none());
+    fs::write(app.0.path().join("release"), "")?;
+    assert!(
+        !old.0
+            .wait_timeout(Duration::from_secs(10))?
+            .context("old runner did not exit")?
+            .success()
+    );
+    app.drain(&mut replacement, "2")?;
+    assert_eq!(app.call(&["inspect", "--name", "gate"])?, interrupted);
+    assert_eq!(fs::read_to_string(app.0.path().join("visits"))?, "once\n");
+    for file in fs::read_dir(app.0.path())? {
+        assert!(!file?.path().extension().is_some_and(|e| e == "cjs"));
+    }
+    Ok(())
+}
+
+#[cfg(wharfie_app = "typed-workflows")]
+#[test]
 fn killed_attempt_is_uncertain_but_unstarted_work_is_safe_to_dispatch() -> Result<()> {
     let app = App(tempfile::tempdir()?);
     app.start("interrupted", "gated", json!("entry"))?;

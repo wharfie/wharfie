@@ -83,8 +83,8 @@ impl Ledger {
         Ok(())
     }
 
-    // One short writer transaction selects and advances a single cursor.
-    // Timers remain eligible even when all activity slots are busy.
+    // Advance at most one due timer and claim at most one activity per turn.
+    // Neither backlog can starve the other, even with a single slot.
     pub fn next_work(&mut self, epoch: i64, capacity: bool) -> Result<Work> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let mode: String = tx
@@ -106,14 +106,11 @@ impl Ledger {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((name, due)) = &timer
-            && *due <= now
-        {
+        let due = timer.as_ref().filter(|(_, due)| *due <= now);
+        if let Some((name, _)) = due {
             let mut run = load(&tx, name)?.context("missing timed run")?;
             append(&tx, &mut run, Event::Fired, now)?;
             publish(&tx, &mut run, now)?;
-            tx.commit()?;
-            return Ok(Work::TimerFired);
         }
         if capacity {
             // Each successor goes to the back of the ready queue.
@@ -134,6 +131,10 @@ impl Ledger {
                 tx.commit()?;
                 return Ok(Work::Attempt(session, frame));
             }
+        }
+        if due.is_some() {
+            tx.commit()?;
+            return Ok(Work::TimerFired);
         }
         Ok(Work::Idle {
             next_due: timer.map(|(_, due)| due),

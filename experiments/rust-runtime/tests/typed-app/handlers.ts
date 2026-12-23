@@ -1,14 +1,53 @@
 import { appendFileSync, existsSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
-import type { ActivityHandler } from '@wharfie/wharfie/app';
+import { parseArgs } from 'node:util';
+import type { ActivityHandler, JsonValue } from '@wharfie/wharfie/app';
 
-export function help(): void {
-  process.stdout.write('Choose fixed, elapsed, gated or approval\n');
-}
+// A Commander-style export. Libraries can read argv during initialization,
+// before the host even calls parseAsync.
+const initialArgs = process.argv.slice(2);
+export const help = {
+  async parseAsync(argv: string[]): Promise<void> {
+    const { positionals } = parseArgs({ allowPositionals: true });
+    if (!positionals.length) {
+      process.stdout.write('Choose fixed, elapsed, gated or approval\n');
+      return;
+    }
+    const home = process.env.HOME;
+    process.stdout.write(
+      JSON.stringify({ initialArgs, argv, positionals, home }),
+    );
+  },
+};
 
 export function echoValue(value: unknown): unknown {
   return value;
 }
+
+// Exercise values generated after admission, when the ledger will wrap
+// them in a larger event than the activity's wire message.
+export const nested: ActivityHandler<{ depth: number; kind: string }> = async (
+  { depth, kind },
+  runtime,
+) => {
+  let value: JsonValue = true;
+  for (let i = 0; i < depth; i++) value = [value];
+  if (kind === 'log') {
+    runtime.logger.info('Nested', { value });
+    return true;
+  }
+  if (kind === 'put') {
+    const result = await runtime.effects.request({
+      effectId: 'nested',
+      capability: 'application-state',
+      operation: 'put-if-absent',
+      requestedReplayProperties: ['idempotent', 'transactional'],
+      input: { key: 'nested', value },
+    });
+    return result.inserted;
+  }
+  return value;
+};
 
 type Put = { key: string; value: string; effectId?: string };
 

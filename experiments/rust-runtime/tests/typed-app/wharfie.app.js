@@ -9,6 +9,9 @@ export default {
     echo: {
       entrypoint: { kind: 'node', path: './handlers.ts', export: 'echoValue' },
     },
+    nested: {
+      entrypoint: { kind: 'node', path: './handlers.ts', export: 'nested' },
+    },
     hold: {
       entrypoint: { kind: 'node', path: './handlers.ts', export: 'hold' },
     },

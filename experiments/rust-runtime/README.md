@@ -28,17 +28,26 @@ target/release/resumable-hello wharfie run --name greet -- Ada
 target/release/resumable-hello wharfie run --name greet --workflow hello-after-delay --input '{"name":"Ada"}'
 ```
 
-The first command prints `Hello, Ada!`. The second runs the existing
+The first command prints `Hello, Ada!`. Ordinary commands accept a function
+or a Commander-style `parseAsync` export. The app sees its own arguments and
+inherits the calling environment except for `NODE_OPTIONS` and `NODE_PATH`.
+The second command runs the existing
 [resumable-hello](../../examples/hello-world/showcase/resumable-hello)
 workflow with its 15-second timer. The third replays that same result.
-`--` passes all following arguments to the declared durable CLI mapper.
+`--` passes all following arguments to the declared durable CLI mapper as a
+frozen array. Mapper diagnostics go to stderr. Durable children run with a
+cleared environment.
 `--workflow ID --input JSON` selects a declared workflow directly, including
 on apps without a durable CLI. A run name is scoped to the app. Changing the
 workflow, revision or input under an existing name is a conflict.
 
-Activity and workflow `--input` values and signal `--payload` values are
-limited to 64 levels of nesting. Negative zero and integers outside the
-JavaScript safe range (±9,007,199,254,740,991) are rejected before admission.
+Inputs, workflow literals, signal payloads, managed values, log fields,
+results and errors are limited to 64 levels of nesting. This leaves space for
+the surrounding protocol and ledger records. If a handler exceeds this limit,
+the run can remain `UNCERTAIN` even if earlier writes completed. An over-limit
+transcript cannot resolve it. For `--input` and `--payload`, negative zero and
+integers outside the JavaScript safe range (±9,007,199,254,740,991) are
+rejected before admission.
 Use JSON strings for larger identifiers. `1` and `1.0` are the same input.
 
 ## Queue runs and deliver a signal
@@ -107,8 +116,10 @@ remaining queue. After a crash the mode remains `RUNNING` or `DRAINING`.
 Inspect `worker-status`, then use `wharfie worker --takeover EPOCH` with the
 observed epoch. This fences the old coordinator even if it is still alive.
 Any uncommitted `STARTED` attempts become `UNCERTAIN` in the same transaction
-as takeover. Other ready runs, deadlines and signal waits survive. A signal
-can be delivered with the worker offline.
+as takeover. A live worker that loses authority still supervises its children
+until they exit or reach their deadline, then exits without committing their
+results. Other ready runs, deadlines and signal waits survive. A signal can
+be delivered with the worker offline.
 
 ### Kill and resume a file check
 
@@ -182,9 +193,15 @@ the epoch from `worker-status` (`2` in this example), then `wait "$pid"`.
 The catalog contains only `application-state` / `put-if-absent`, with exact
 `{key, value}` input (256 KiB maximum, key 1–512 UTF-8 bytes) and requested
 properties `["idempotent","transactional"]`. Each direct attempt can issue
-up to 16 distinct effect IDs. The bridge serializes exchanges; at most one
-write per attempt can be unresolved. There is no queued effect delivery or
-automatic redelivery.
+up to 16 distinct effect IDs. Await each request before issuing the next.
+The bridge serializes exchanges; at most one write per attempt can be
+unresolved. There is no queued effect delivery or automatic redelivery.
+
+A catalog rejection or 17th request immediately followed by its matching
+protocol failure ends the activity as `FAILED`. Earlier committed writes
+stand. This exception cannot substitute for a missing reply to an eligible
+write. An ambiguous transcript, including overlapping requests around a
+rejection, can leave the activity `UNCERTAIN`.
 
 1. Rust checks the active attempt, fence, preceding logs, request and Wharfie
    destination ID. It commits `STARTED` for the effect with the exact request
@@ -225,15 +242,17 @@ replacement worker to `IDLE`. Choose the command based on the evidence:
   `NOT_APPLIED` is distinct from a successful `inserted: false`.
 - `reconcile` requires a complete, trusted Activity Protocol transcript.
   To capture one, set `WHARFIE_EVIDENCE_DIR` to an existing private directory.
-  `run`, `resume` and `worker` check that they can create a file there before
-  taking ownership. Configure the worker itself for queued runs.
-- Before reporting its terminal, the Node adapter tries to create
-  `<attemptId>.json` (mode `0600`) without overwriting an existing file.
-  A write failure after dispatch logs a warning on stderr and still reports
-  the activity outcome. In that case, or after a crash, there may be no
-  usable transcript. Use the `attemptId` from `inspect`. Files contain inputs,
-  logs, results and fences; the local operator is responsible for their
-  provenance.
+  `run`, `resume` and `worker` resolve and probe it before taking ownership.
+  Configure the worker itself for queued runs.
+- Before reporting its terminal, the Node adapter checks the directory's
+  device and inode, writes and syncs a private staging file, then hard-links
+  it to `<attemptId>.json` (mode `0600`). This publishes only complete files
+  and never replaces earlier evidence. Use a local filesystem with hard-link
+  support. A crash can leave a `.tmp` file; do not use it as evidence.
+- If archiving fails after dispatch, the adapter still reports the outcome
+  and tries to warn on stderr. There may be no usable transcript. Use the
+  `attemptId` from `inspect`. Files contain inputs, logs, results and fences;
+  the local operator is responsible for their provenance.
 - The transcript must match the original start, including its per-attempt
   nonce and epoch, ordered frames, every managed request and verified reply,
   terminal and validator snapshot. A `completed` report advances the output
@@ -249,22 +268,25 @@ Repurposing the ID within that run is a conflict.
 ## Execution and storage
 
 - `build.rs` invokes `prepare.mjs` to seal the app with Wharfie's revision
-  compiler. The bundle resolves CLI and activity module paths and export names
+  compiler. The revision includes a digest of the compiled worker and its
+  bundled dependencies before revision and plan IDs are injected. The
+  bundle resolves CLI and activity module paths and export names
   from the manifest. It supports linear plans of up to 64 activity, timer or
   signal steps with workflow input, literal and prior step bindings. A fired
   timer's output is `{scheduledAt, dueAt, firedAt}` in Unix milliseconds.
   An accepted signal's output is the delivered JSON value.
 - `worker.mjs` uses Wharfie's identity, input and Activity Protocol v1
   validators. Rust sends a `start`, checks component sequences and effect
-  exchanges, and accepts one terminal. Results can be any JSON value. Direct
-  attempts use a length-prefixed Unix socket pair for in-flight requests and
-  replies. The protocol reserves stdout. The start and subsequent transcript
+  exchanges, and accepts one terminal. Results can be any bounded JSON value.
+  Direct attempts use a length-prefixed Unix socket pair for in-flight requests
+  and replies. The protocol reserves stdout. The start and subsequent transcript
   are each limited to 1 MiB, with at most 512 frames including the start,
   a 5 MiB evidence file limit and a 30-second child deadline.
 - `src/scheduler.rs` runs one coordinator with 1–32 activity slots (default 2).
-  The coordinator checks due timers even at capacity and sends each ready
-  successor to the back of the queue. It polls SQLite at most 200 ms apart
-  while idle. Only physical attempts use worker threads.
+  Each turn can fire one due timer and claim one ready activity. Timers
+  still fire at capacity, and ready successors go to the back of the queue.
+  It polls SQLite at most 200 ms apart while idle. Only physical attempts
+  use worker threads.
 - `src/ledger.rs` stores bound requests, events, authority, an indexed pending
   queue and delivery receipts in `$WHARFIE_DATA_ROOT/rust-demo/app-<id>.sqlite3`.
   A `BEGIN IMMEDIATE` transaction guards each claim or mutation. `STARTED`
@@ -275,6 +297,10 @@ Repurposing the ID within that run is a conflict.
   acceptance also commits its receipt in that transaction. Replay folds the
   events with the live transition checks and verifies the pending entry.
   The worker never automatically retries an uncertain attempt.
+- `worker-status`, `inspect` and `output` allow SQLite to roll back an
+  interrupted transaction before querying an existing store. Live writes
+  likewise allow rollback in the bound destination. Neither path recreates
+  a missing bound database.
 
 Keep the original binary for recovery. Schema v4 binds each app database to
 one revision and refuses older app stores and the original
@@ -301,6 +327,7 @@ formatting, Clippy and the JS/TS bridge, and tests all four apps below.
 The selected app determines which integration tests Cargo compiles.
 
 ```sh
+node --test bridge.test.mjs
 cargo test --locked
 WHARFIE_APP_DIR="$PWD/tests/typed-app" cargo test --locked --test named --test daemon
 WHARFIE_APP_DIR="$PWD/../../test/fixtures/apps/workflow-crash" cargo test --locked --test daemon
@@ -309,8 +336,10 @@ hello="$PWD/../../examples/hello-world/showcase/resumable-hello/app"
 WHARFIE_APP_DIR="$hello" cargo test --locked --release --features bundled-node --target-dir target/hello --test crash -- --ignored --nocapture
 ```
 
-The TypeScript tests cover unsafe inputs, archive failures, full slots,
-draining, concurrent puts, duplicate effect IDs and lost terminal reports.
+The bridge test exercises a noisy durable mapper. The TypeScript tests cover
+CLI arguments, unsafe inputs, nested handler values, archive failures, full
+slots, draining, live takeover, SQLite rollback journals, concurrent puts,
+rejected effects, duplicate effect IDs and lost terminal reports.
 SQLite locks hold the worker on either side of a real destination commit
 for `SIGKILL`. Tests also remove or damage destination proof, interrupt
 finalization and substitute another store's transcript. The `workflow-crash`
@@ -329,14 +358,14 @@ retains both log entries and the final greeting.
 ### Local results
 
 Bundled arm64 macOS release builds, Rust 1.100.1 and Node 24.13.1.
-Each v4 example executable measured 40.96 MiB. RSS is a `ps` sample while idle,
+Each v4 example executable measured 40.98 MiB. RSS is a `ps` sample while idle,
 not peak memory while executing an activity.
 
 | Scenario                                 |   Waiting | After takeover |
 | ---------------------------------------- | --------: | -------------: |
-| Foreground `steady-file`, cold cache     | 41.41 MiB |       3.42 MiB |
-| Foreground `resumable-hello`, cold cache | 41.20 MiB |       3.44 MiB |
-| Worker, 32 signal waits, warm cache      |  3.69 MiB |       3.30 MiB |
+| Foreground `steady-file`, cold cache     | 41.73 MiB |       3.42 MiB |
+| Foreground `resumable-hello`, cold cache | 41.78 MiB |       3.44 MiB |
+| Worker, 32 signal waits, warm cache      |  3.88 MiB |       3.30 MiB |
 
 In the worker measurement, 32 `approval` runs waited while a separate
 `elapsed` workflow completed. No child processes were present at either

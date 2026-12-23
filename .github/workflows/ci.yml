@@ -131,6 +131,7 @@ jobs:
           node_modules/.bin/eslint --max-warnings=0 experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/wharfie.app.js
           node_modules/.bin/prettier --check experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/*.{ts,js} experiments/rust-runtime/README.md
           node_modules/.bin/tsc --strict --noEmit --module nodenext --target es2023 --types node experiments/rust-runtime/tests/typed-app/handlers.ts
+          node --test experiments/rust-runtime/bridge.test.mjs
       - name: install pinned Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
       - name: check formatting, lint and recover the bundled steady-file app

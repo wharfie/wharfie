@@ -1,7 +1,20 @@
 /* global WHARFIE_APP, WHARFIE_MODULES */
-import { readFileSync, readSync, writeFileSync, writeSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { runDeveloperCli } from '../../src/core/resources/builds/packaged-app-entry.js';
 import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
 import { normalizeApplicationStatePutIfAbsentRequest } from '../../src/core/runtime/effects/application-state.js';
@@ -52,7 +65,7 @@ async function prepare({ name, args, workflowId, activityId, input }) {
       path: cli.entrypoint.path,
       export: cli.durable.export,
     });
-    input = await map(args);
+    input = await map(Object.freeze([...args]));
   }
   const manual = activityId !== undefined;
   if (
@@ -149,6 +162,37 @@ function send(frame) {
   }
 }
 
+/**
+ * The adapter has already accepted this protocol frame. Check the narrower
+ * destination contract before asking Rust to start a physical effect.
+ * @param {any} frame - Protocol-valid effect request.
+ * @param {number} prior - Number of previously dispatched requests.
+ * @returns {boolean} - Whether the request is eligible for dispatch.
+ */
+function dispatchable(frame, prior) {
+  if (prior >= 16) return false;
+  try {
+    normalizeApplicationStatePutIfAbsentRequest(frame);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Only a pre-dispatch rejection can explain a final unanswered request.
+ * In particular a lost reply to an eligible write is not a rejection.
+ * @param {any[]} frames - Accepted component and host frames.
+ */
+function checkLastRequest(frames) {
+  const last = frames.at(-2);
+  if (
+    last?.type === 'effect-request' &&
+    dispatchable(last, frames.filter((f) => f.type === 'effect-result').length)
+  )
+    throw new Error('Missing managed effect result');
+}
+
 /** @param {any} evidence - Complete host evidence, never just a result. */
 function verify(evidence) {
   const { frames } = evidence;
@@ -160,6 +204,7 @@ function verify(evidence) {
     if (frame.type === 'effect-result') transcript.acceptHostFrame(frame);
     else transcript.acceptComponentFrame(frame);
   }
+  checkLastRequest(frames);
   const terminal = frames.at(-1);
   if (
     !['completed', 'failed', 'protocol-failed'].includes(terminal.type) ||
@@ -175,13 +220,41 @@ function verify(evidence) {
 }
 
 /**
+ * Publish only complete transcripts, without replacing prior evidence.
+ * @param {string} dir - Canonical directory checked by the resident.
+ * @param {string} identity - Device and inode at startup.
+ * @param {string} attemptId - Attempt being reported.
+ * @param {object} evidence - Accepted protocol transcript.
+ */
+function archive(dir, identity, attemptId, evidence) {
+  const stat = lstatSync(dir, { bigint: true });
+  if (!stat.isDirectory() || `${stat.dev}:${stat.ino}` !== identity)
+    throw new Error('Evidence directory changed');
+  const staged = join(dir, `.wharfie-${randomUUID()}.tmp`);
+  const fd = openSync(staged, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify(evidence));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    linkSync(staged, join(dir, `${attemptId}.json`));
+  } finally {
+    unlinkSync(staged);
+  }
+}
+
+/**
  * @returns {Promise<void>} - Dispatch one CLI, admission or activity request.
  */
 async function run() {
   const [, , mode, ...args] = process.argv;
+  // Never expose the internal mode or archive arguments to authored code.
+  process.argv = ['node', appId, ...(mode === 'cli' ? args : [])];
   if (mode === 'cli') {
-    const main = await binding(cli.entrypoint);
-    return main(['node', appId, ...args]);
+    const mod = await WHARFIE_MODULES[cli.entrypoint.path]();
+    return runDeveloperCli(mod, { cliExportName: cli.entrypoint.export });
   }
   const manual = mode === 'manual';
   const request = manual ? receive() : JSON.parse(readFileSync(0, 'utf8'));
@@ -191,7 +264,11 @@ async function run() {
     return;
   }
   if (mode === 'prepare') {
-    process.stdout.write(JSON.stringify(await prepare(request)));
+    // This one-shot process owns one JSON reply. Reserve stdout before
+    // importing the author's module, including for delayed diagnostics.
+    const reply = process.stdout.write.bind(process.stdout);
+    process.stdout.write = process.stderr.write.bind(process.stderr);
+    reply(JSON.stringify(await prepare(request)));
     return;
   }
   if (!manual && mode !== 'attempt') throw new Error('Unexpected worker mode');
@@ -205,6 +282,7 @@ async function run() {
   // checks the sequence before allowing a write, even if no terminal arrives.
   const logs = [];
   let lastRequest = 0;
+  let dispatched = 0;
   const evidence = await runNodeActivityAttempt({
     startFrame: request,
     handler: await binding(activities[request.activityId].entrypoint),
@@ -215,7 +293,8 @@ async function run() {
       : undefined,
     handleEffect: manual
       ? (frame) => {
-          normalizeApplicationStatePutIfAbsentRequest(frame);
+          if (!dispatchable(frame, dispatched))
+            throw new Error('Managed effect rejected before dispatch');
           const destinationEffectId = createManagedEffectDestinationId({
             appId,
             runId: request.runId,
@@ -229,6 +308,7 @@ async function run() {
             fencingToken: request.fencingToken,
           });
           lastRequest = frame.sequence;
+          dispatched++;
           return receive();
         }
       : undefined,
@@ -239,22 +319,21 @@ async function run() {
     Buffer.byteLength(JSON.stringify(frames)) > 1024 * 1024
   )
     throw new Error('Oversized activity transcript');
+  checkLastRequest(frames);
   if (args[0]) {
     try {
-      writeFileSync(
-        join(args[0], `${request.attemptId}.json`),
-        JSON.stringify(evidence),
-        {
-          mode: 0o600,
-          flag: 'wx',
-          flush: true,
-        },
-      );
+      archive(args[0], args[1], request.attemptId, evidence);
     } catch (error) {
-      // A failed optional copy must not suppress an accepted terminal.
-      console.error(
-        `Could not archive evidence for ${request.attemptId} (${error.code ?? 'write failed'})`,
-      );
+      // Do not queue an asynchronous console write: an undrained pipe
+      // would keep Node alive until the host discards the terminal.
+      try {
+        writeSync(
+          process.stderr.fd,
+          `Could not archive evidence for ${request.attemptId} (${error.code ?? 'write failed'})\n`,
+        );
+      } catch {
+        // A closed or full diagnostics pipe is also best effort.
+      }
     }
   }
   // The resident already has the start frame. Send every component frame,
@@ -264,6 +343,6 @@ async function run() {
 }
 
 run().catch((error) => {
-  console.error(error.message);
+  console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
 });

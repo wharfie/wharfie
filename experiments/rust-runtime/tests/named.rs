@@ -5,6 +5,35 @@ use serde_json::{Value, json};
 use std::process::Command;
 
 #[test]
+fn ordinary_cli_preserves_the_app_environment_and_argv_before_import() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_steady-file-rs"))
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("NODE_OPTIONS", "--require=not-part-of-the-app")
+        .args(["hello", "two words"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        actual,
+        json!({
+            "initialArgs":["hello","two words"],
+            "argv":["node","typed-workflows","hello","two words"],
+            "positionals":["hello","two words"],
+            "home":root.path(),
+        })
+    );
+    assert!(!root.path().join("rust-demo").exists());
+    Ok(())
+}
+
+#[test]
 fn named_workflows_bind_typescript_exports_and_cannot_repurpose_a_run() -> Result<()> {
     let root = tempfile::tempdir()?;
     let run = |name, workflow| {

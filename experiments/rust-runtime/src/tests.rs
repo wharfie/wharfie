@@ -7,6 +7,10 @@ fn prepare(name: &str, file: &str) -> Result<ledger::Request> {
     worker::prepare(name, &[file.to_owned()])
 }
 
+fn drive(db: &mut Ledger, session: &mut Session) -> Result<()> {
+    super::drive(db, session, &worker::Runner::default())
+}
+
 #[test]
 fn original_timer_and_baseline_survive_takeover_without_repeating_work() -> Result<()> {
     let root = tempdir()?;
@@ -16,7 +20,7 @@ fn original_timer_and_baseline_survive_takeover_without_repeating_work() -> Resu
     let mut first = Ledger::open(root.path(), true)?;
     let mut old = first.start("demo", prepare("demo", path)?)?;
     let frame = first.begin_attempt(&mut old, 100)?;
-    first.commit(&mut old, worker::attempt(&frame)?, 200)?;
+    first.commit(&mut old, worker::Runner::default().attempt(&frame)?, 200)?;
     let before = Ledger::inspect(root.path(), "demo")?.summary();
     assert_eq!(before["dueAtUnixMs"], 60_200);
     assert_eq!(before["eventCount"], 3);
@@ -110,6 +114,44 @@ fn a_known_handler_failure_is_terminal_and_releases_the_resident() -> Result<()>
     assert!(matches!(run.run.phase, Phase::Failed { .. }));
     let next = db.start("next", prepare("next", "other")?)?;
     assert!(next.run.epoch > run.run.epoch);
+    Ok(())
+}
+
+#[test]
+fn a_timer_backlog_cannot_starve_ready_work_or_require_an_activity_slot() -> Result<()> {
+    let root = tempdir()?;
+    let mut db = Ledger::open(root.path(), true)?;
+    for name in ["timer-1", "timer-2", "ready"] {
+        db.enqueue(name, prepare(name, "sample")?)?;
+    }
+    let epoch = db.acquire_worker(None)?;
+    // Claim both activities before publishing their overdue successors.
+    let Work::Attempt(mut first, _) = db.next_work(epoch, true)? else {
+        bail!("missing first run")
+    };
+    let Work::Attempt(mut second, _) = db.next_work(epoch, true)? else {
+        bail!("missing second run")
+    };
+    for session in [&mut first, &mut second] {
+        db.commit(
+            session,
+            Event::Completed {
+                result: Value::Null,
+                logs: vec![],
+            },
+            1,
+        )?;
+    }
+    assert_eq!(db.worker_status()?["timers"], 2);
+    let Work::Attempt(ready, _) = db.next_work(epoch, true)? else {
+        bail!("ready work starved")
+    };
+    assert_eq!(ready.run.summary()["name"], "ready");
+    assert_eq!(db.worker_status()?["timers"], 1);
+    assert!(matches!(db.next_work(epoch, false)?, Work::TimerFired));
+    let status = db.worker_status()?;
+    assert_eq!(status["timers"], 0);
+    assert_eq!(status["ready"], 2);
     Ok(())
 }
 
