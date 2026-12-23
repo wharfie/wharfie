@@ -1,0 +1,23 @@
+[package]
+name = "steady-file-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+bundled-node = ["dep:flate2", "dep:rustix"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+flate2 = { version = "1", optional = true }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["process"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+wait-timeout = "0.2"
+
+[profile.release]
+strip = true

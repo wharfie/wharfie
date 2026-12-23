@@ -1,0 +1,142 @@
+use super::{Event, Ledger, Session, append, load, publish, started};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior::Immediate};
+use serde_json::{Value, json};
+
+pub enum Work {
+    Attempt(Box<Session>, Value),
+    TimerFired,
+    Idle { next_due: Option<u64> },
+    Draining,
+}
+
+impl Ledger {
+    pub fn worker_status(&self) -> Result<Value> {
+        Ok(self.0.query_row(
+            "SELECT mode, epoch,
+                (SELECT count(*) FROM pending WHERE phase='READY'),
+                (SELECT count(*) FROM pending WHERE phase='STARTED'),
+                (SELECT count(*) FROM pending WHERE phase='WAITING'),
+                (SELECT count(*) FROM pending WHERE phase='SIGNAL_WAITING')
+             FROM authority WHERE slot=1",
+            [],
+            |row| {
+                Ok(json!({
+                    "status": row.get::<_, String>(0)?,
+                    "epoch": row.get::<_, i64>(1)?,
+                    "ready": row.get::<_, usize>(2)?,
+                    "started": row.get::<_, usize>(3)?,
+                    "timers": row.get::<_, usize>(4)?,
+                    "signals": row.get::<_, usize>(5)?,
+                }))
+            },
+        )?)
+    }
+
+    pub fn acquire_worker(&mut self, expected: Option<i64>) -> Result<i64> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let epoch = tx
+            .query_row(
+                "UPDATE authority SET epoch=epoch+1, mode='RUNNING'
+                 WHERE (mode='IDLE' AND ?1 IS NULL)
+                    OR (mode IN ('RUNNING','DRAINING') AND epoch=?1)
+                 RETURNING epoch",
+                [expected],
+                |row| row.get(0),
+            )
+            .context("worker unavailable or stale takeover; check worker-status")?;
+        // A racing old completion either committed before this transaction or
+        // will lose the epoch check. Never dispatch a second physical attempt.
+        let abandoned = tx
+            .prepare("SELECT name FROM pending WHERE phase='STARTED'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let now = crate::now_ms()?;
+        for name in abandoned {
+            let mut run = load(&tx, &name)?.context("missing started run")?;
+            let event = run.interrupted(&tx);
+            append(&tx, &mut run, event, now)?;
+            publish(&tx, &mut run, now)?;
+        }
+        tx.commit()?;
+        Ok(epoch)
+    }
+
+    pub fn request_stop(&self, epoch: i64) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE authority SET mode='DRAINING'
+             WHERE epoch=?1 AND mode IN ('RUNNING','DRAINING')",
+            [epoch],
+        )?;
+        ensure!(changed == 1, "stale or inactive worker");
+        Ok(())
+    }
+
+    pub fn release_worker(&self, epoch: i64) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE authority SET mode='IDLE'
+             WHERE epoch=?1 AND mode='DRAINING'
+               AND NOT EXISTS(SELECT 1 FROM pending WHERE phase='STARTED')",
+            [epoch],
+        )?;
+        ensure!(changed == 1, "stale worker or outstanding attempts");
+        Ok(())
+    }
+
+    // One short writer transaction selects and advances a single cursor.
+    // Timers remain eligible even when all activity slots are busy.
+    pub fn next_work(&mut self, epoch: i64, capacity: bool) -> Result<Work> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let mode: String = tx
+            .query_row(
+                "SELECT mode FROM authority WHERE epoch=?1 AND mode IN ('RUNNING','DRAINING')",
+                [epoch],
+                |r| r.get(0),
+            )
+            .context("worker lost coordinator authority")?;
+        if mode == "DRAINING" {
+            return Ok(Work::Draining);
+        }
+        let now = crate::now_ms()?;
+        let timer: Option<(String, u64)> = tx
+            .query_row(
+                "SELECT name, due_ms FROM pending
+                 WHERE phase='WAITING' ORDER BY due_ms, rowid LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((name, due)) = &timer
+            && *due <= now
+        {
+            let mut run = load(&tx, name)?.context("missing timed run")?;
+            append(&tx, &mut run, Event::Fired, now)?;
+            publish(&tx, &mut run, now)?;
+            tx.commit()?;
+            return Ok(Work::TimerFired);
+        }
+        if capacity {
+            // Each successor goes to the back of the ready queue.
+            let name: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM pending WHERE phase='READY' ORDER BY due_ms, rowid LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(name) = name {
+                let mut session = Box::new(Session {
+                    run: load(&tx, &name)?.context("missing ready run")?,
+                });
+                append(&tx, &mut session.run, started(&tx)?, now)?;
+                let frame = session.run.start_frame()?;
+                publish(&tx, &mut session.run, now)?;
+                tx.commit()?;
+                return Ok(Work::Attempt(session, frame));
+            }
+        }
+        Ok(Work::Idle {
+            next_due: timer.map(|(_, due)| due),
+        })
+    }
+}

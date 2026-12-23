@@ -1,0 +1,792 @@
+mod destination;
+mod effects;
+mod queue;
+mod reconcile;
+mod signals;
+
+pub use effects::Delivery;
+pub use queue::Work;
+pub use reconcile::Resolution;
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path};
+
+const REVISION: &str = include_str!(concat!(env!("OUT_DIR"), "/revision"));
+const APP_ID: &str = env!("WHARFIE_APP_ID");
+const SCHEMA: &str = "
+    PRAGMA user_version=4;
+    CREATE TABLE destination (
+        slot INTEGER PRIMARY KEY CHECK (slot=1), store_id TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE runs (
+        name TEXT PRIMARY KEY, request TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE authority (
+        slot INTEGER PRIMARY KEY CHECK (slot = 1),
+        revision TEXT NOT NULL, epoch INTEGER NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('IDLE', 'FOREGROUND', 'RUNNING', 'DRAINING')),
+        owner TEXT REFERENCES runs(name),
+        CHECK ((mode='FOREGROUND') = (owner IS NOT NULL))
+    ) STRICT;
+    CREATE TABLE events (
+        name TEXT REFERENCES runs(name), seq INTEGER, epoch INTEGER NOT NULL,
+        step INTEGER NOT NULL, observed_ms INTEGER NOT NULL,
+        event TEXT NOT NULL, PRIMARY KEY(name, seq)
+    ) STRICT;
+    CREATE TABLE pending (
+        name TEXT PRIMARY KEY REFERENCES runs(name), seq INTEGER NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('READY', 'STARTED', 'WAITING', 'SIGNAL_WAITING')),
+        due_ms INTEGER,
+        CHECK ((phase='WAITING') = (due_ms IS NOT NULL))
+    ) STRICT;
+    CREATE INDEX pending_by_phase ON pending(phase, due_ms);
+    CREATE TABLE deliveries (
+        delivery_id TEXT PRIMARY KEY, name TEXT NOT NULL REFERENCES runs(name),
+        signal_id TEXT NOT NULL, payload TEXT NOT NULL, observed_ms INTEGER NOT NULL,
+        receipt TEXT NOT NULL
+    ) STRICT;";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    version: u32,
+    app_id: String,
+    pub revision_id: String,
+    workflow_id: Option<String>,
+    plan_id: Option<String>,
+    pub run_id: String,
+    input: Value,
+    steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Step {
+    Activity {
+        id: String,
+        activity: String,
+        invocation_id: String,
+        attempt_id: String,
+        input: Binding,
+    },
+    Timer {
+        id: String,
+        timer_id: String,
+        delay_ms: u64,
+    },
+    Signal {
+        id: String,
+        signal_wait_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Binding {
+    WorkflowInput,
+    StepOutput { step: String },
+    Literal { value: Value },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityLog {
+    level: Level,
+    message: String,
+    fields: serde_json::Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Event {
+    Started {
+        nonce: String,
+    },
+    EffectStarted {
+        intent: Box<effects::Intent>,
+    },
+    EffectSettled {
+        effect_id: String,
+        decision: destination::Decision,
+        reconciliation_id: Option<String>,
+    },
+    Reconciled {
+        reconciliation_id: String,
+        evidence_digest: String,
+        evidence: Value,
+    },
+    Completed {
+        result: Value,
+        logs: Vec<ActivityLog>,
+    },
+    Waiting {
+        due_ms: u64,
+    },
+    Fired,
+    SignalWaiting,
+    SignalAccepted {
+        signal_id: String,
+        delivery_id: String,
+        payload: Value,
+    },
+    Failed {
+        error: Value,
+        logs: Vec<ActivityLog>,
+    },
+    Uncertain {
+        recovered: Option<destination::Decision>,
+    },
+}
+
+// Run and attempt IDs are deterministic across stores. A fresh nonce makes
+// even identical runs at the same epoch distinguishable to reconciliation.
+fn started(db: &Connection) -> Result<Event> {
+    Ok(Event::Started {
+        nonce: db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
+    })
+}
+
+#[derive(Clone)]
+pub enum Phase {
+    Ready,
+    Started,
+    Waiting { due_ms: u64 },
+    SignalWaiting,
+    Completed,
+    Failed { error: Value },
+    Uncertain,
+}
+
+#[derive(Clone)]
+pub struct Run {
+    name: String,
+    pub request: Request,
+    pub epoch: i64,
+    pub attempt_fence: Option<String>,
+    seq: usize,
+    cursor: usize,
+    pub phase: Phase,
+    outputs: BTreeMap<String, Value>,
+    log_count: usize,
+    effects: Vec<effects::Effect>,
+    reconciliations: BTreeMap<String, String>,
+}
+
+// A durable input must survive the JS boundary without changing its identity.
+// Normalize equivalent numbers and leave room for the ledger/frame envelopes.
+pub fn normalize_payload(value: &mut Value, depth: usize) -> Result<()> {
+    ensure!(depth <= 64, "payload exceeds 64 levels of nesting");
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                normalize_payload(item, depth + 1)?;
+            }
+        }
+        Value::Object(fields) => {
+            for item in fields.values_mut() {
+                normalize_payload(item, depth + 1)?;
+            }
+        }
+        Value::Number(number) => {
+            let n = number.as_f64().context("invalid JSON number")?;
+            ensure!(
+                n != 0.0 || !n.is_sign_negative(),
+                "negative zero in payload"
+            );
+            if n.fract() == 0.0 {
+                ensure!(
+                    n.abs() <= 9_007_199_254_740_991.0,
+                    "unsafe integer in payload"
+                );
+                *number = (n as i64).into();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl Run {
+    fn new(name: &str, mut request: Request) -> Result<Self> {
+        // Includes input from the application's durable CLI mapper.
+        normalize_payload(&mut request.input, 0)?;
+        ensure!(
+            request.version == 4 && request.revision_id == REVISION && request.app_id == APP_ID,
+            "workflow version or revision mismatch"
+        );
+        ensure!(
+            (1..=64).contains(&request.steps.len()),
+            "expected a workflow of 1–64 steps"
+        );
+        ensure!(
+            request.workflow_id.is_some() == request.plan_id.is_some(),
+            "invalid plan identity"
+        );
+        if request.workflow_id.is_none() {
+            ensure!(
+                matches!(request.steps.as_slice(), [Step::Activity {
+                id, activity, invocation_id, input: Binding::WorkflowInput, ..
+            }] if id == activity && invocation_id == "manual"),
+                "invalid manual activation"
+            );
+        }
+        Ok(Self {
+            name: name.into(),
+            request,
+            epoch: 0,
+            attempt_fence: None,
+            seq: 0,
+            cursor: 0,
+            phase: Phase::Ready,
+            outputs: BTreeMap::new(),
+            log_count: 0,
+            effects: vec![],
+            reconciliations: BTreeMap::new(),
+        })
+    }
+
+    pub fn manual(&self) -> bool {
+        self.request.workflow_id.is_none()
+    }
+
+    pub fn step(&self) -> Option<&Step> {
+        self.request.steps.get(self.cursor)
+    }
+
+    pub fn resolve<'a>(&'a self, input: &'a Binding) -> Result<&'a Value> {
+        match input {
+            Binding::WorkflowInput => Ok(&self.request.input),
+            Binding::StepOutput { step } => self.outputs.get(step).context("missing step output"),
+            Binding::Literal { value } => Ok(value),
+        }
+    }
+
+    pub fn output(&self) -> Result<&Value> {
+        let Some(Step::Activity { id, .. } | Step::Timer { id, .. } | Step::Signal { id, .. }) =
+            self.request.steps.last()
+        else {
+            bail!("missing final step");
+        };
+        self.outputs.get(id).context("missing final output")
+    }
+
+    fn stopped(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain
+        )
+    }
+
+    fn finish_step(&mut self, id: String, output: Value) -> Result<Phase> {
+        ensure!(
+            self.outputs.insert(id, output).is_none(),
+            "duplicate output"
+        );
+        self.cursor += 1;
+        Ok(if self.step().is_none() {
+            Phase::Completed
+        } else {
+            Phase::Ready
+        })
+    }
+
+    // The same transition checks apply to fresh commands and retained history.
+    fn apply(&mut self, event: Event, observed_ms: u64) -> Result<()> {
+        self.phase = match (&self.phase, self.step(), event) {
+            (Phase::Ready, Some(Step::Activity { attempt_id, .. }), Event::Started { nonce }) => {
+                ensure!(
+                    nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()),
+                    "invalid attempt nonce"
+                );
+                self.attempt_fence = Some(format!("{}:{attempt_id}:{nonce}", self.epoch));
+                Phase::Started
+            }
+            (Phase::Started, _, Event::EffectStarted { intent }) => {
+                self.begin_effect(*intent)?;
+                Phase::Started
+            }
+            (
+                Phase::Started,
+                _,
+                Event::EffectSettled {
+                    effect_id,
+                    decision,
+                    reconciliation_id: None,
+                },
+            ) => {
+                self.settle_effect(&effect_id, decision, false)?;
+                Phase::Started
+            }
+            (
+                Phase::Uncertain,
+                _,
+                Event::EffectSettled {
+                    effect_id,
+                    decision,
+                    reconciliation_id: Some(id),
+                },
+            ) => {
+                self.record_resolution(id, format!("effect:{effect_id}"))?;
+                self.settle_effect(&effect_id, decision, true)?;
+                Phase::Uncertain
+            }
+            (
+                Phase::Uncertain,
+                _,
+                Event::Reconciled {
+                    reconciliation_id,
+                    evidence_digest,
+                    evidence,
+                },
+            ) => {
+                ensure!(
+                    destination::digest(&evidence)? == evidence_digest,
+                    "retained transcript changed"
+                );
+                let terminal = self.verify_recovery(&evidence)?;
+                self.record_resolution(reconciliation_id, evidence_digest)?;
+                // Preserve the original Started and Uncertain events; fold the
+                // logical result at this new sequence without another dispatch.
+                self.phase = Phase::Started;
+                return self.apply(terminal, observed_ms);
+            }
+            (
+                Phase::Started,
+                Some(Step::Activity { id, .. }),
+                Event::Completed { result, logs },
+            ) => {
+                let id = id.clone();
+                self.ensure_settled()?;
+                self.log_count += logs.len();
+                self.finish_step(id, result)?
+            }
+            (Phase::Ready, Some(Step::Timer { delay_ms, .. }), Event::Waiting { due_ms }) => {
+                ensure!(
+                    *delay_ms > 0
+                        && due_ms <= 9_007_199_254_740_991
+                        && observed_ms.checked_add(*delay_ms) == Some(due_ms),
+                    "deadline does not match the declared delay"
+                );
+                Phase::Waiting { due_ms }
+            }
+            (Phase::Waiting { due_ms }, Some(Step::Timer { id, delay_ms, .. }), Event::Fired) => {
+                ensure!(observed_ms >= *due_ms, "timer is not due");
+                let output = json!({
+                    "scheduledAt": due_ms - delay_ms,
+                    "dueAt": due_ms,
+                    "firedAt": observed_ms,
+                });
+                self.finish_step(id.clone(), output)?
+            }
+            (Phase::Ready, Some(Step::Signal { .. }), Event::SignalWaiting) => Phase::SignalWaiting,
+            (
+                Phase::SignalWaiting,
+                Some(Step::Signal { id, .. }),
+                Event::SignalAccepted {
+                    signal_id,
+                    delivery_id,
+                    payload,
+                },
+            ) => {
+                ensure!(
+                    *id == signal_id && !delivery_id.is_empty(),
+                    "invalid signal acceptance"
+                );
+                self.finish_step(signal_id, payload)?
+            }
+            (Phase::Started, _, Event::Failed { error, logs }) => {
+                self.ensure_settled()?;
+                self.log_count += logs.len();
+                Phase::Failed { error }
+            }
+            (Phase::Started, _, Event::Uncertain { recovered }) => {
+                if let Some(decision) = recovered {
+                    let id = self
+                        .effects
+                        .last()
+                        .context("missing interrupted effect")?
+                        .intent
+                        .delivery
+                        .request
+                        .effect_id
+                        .clone();
+                    self.settle_effect(&id, decision, false)?;
+                }
+                Phase::Uncertain
+            }
+            _ => bail!("invalid workflow transition at step {}", self.cursor),
+        };
+        self.seq += 1;
+        Ok(())
+    }
+
+    fn status(&self) -> &'static str {
+        match self.phase {
+            Phase::Ready => "READY",
+            Phase::Started => "STARTED",
+            Phase::Waiting { .. } => "WAITING",
+            Phase::SignalWaiting => "SIGNAL_WAITING",
+            Phase::Completed => "COMPLETED",
+            Phase::Failed { .. } => "FAILED",
+            Phase::Uncertain => "UNCERTAIN",
+        }
+    }
+
+    fn due_ms(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Waiting { due_ms } => Some(due_ms),
+            _ => None,
+        }
+    }
+
+    pub fn summary(&self) -> Value {
+        let mut summary = json!({
+            "name": self.name, "runId": self.request.run_id, "revisionId": self.request.revision_id,
+            "appId": self.request.app_id, "workflowId": self.request.workflow_id, "planId": self.request.plan_id,
+            "epoch": self.epoch, "status": self.status(), "eventCount": self.seq,
+            "logCount": self.log_count,
+            "completedActivities": self.request.steps[..self.cursor].iter()
+                .filter(|step| matches!(step, Step::Activity { .. })).count(),
+        });
+        if self.manual() {
+            let Step::Activity { activity, .. } = &self.request.steps[0] else {
+                unreachable!()
+            };
+            summary["activityId"] = json!(activity);
+            summary["effects"] = self.effect_summary();
+        }
+        if let Some(step) = self.step() {
+            match step {
+                Step::Activity { id, attempt_id, .. } => {
+                    summary["step"] = json!(id);
+                    summary["attemptId"] = json!(attempt_id);
+                }
+                Step::Timer { id, timer_id, .. } => {
+                    summary["step"] = json!(id);
+                    summary["timerId"] = json!(timer_id);
+                    if let Phase::Waiting { due_ms } = self.phase {
+                        summary["dueAtUnixMs"] = json!(due_ms);
+                    }
+                }
+                Step::Signal { id, signal_wait_id } => {
+                    summary["step"] = json!(id);
+                    summary["signalId"] = json!(id);
+                    summary["signalWaitId"] = json!(signal_wait_id);
+                }
+            }
+        }
+        summary
+    }
+}
+
+pub struct Session {
+    pub run: Run,
+}
+
+pub struct Ledger(Connection);
+
+pub fn database_path(root: &Path) -> Result<std::path::PathBuf> {
+    // SQLite's NOFOLLOW checks every component, including macOS's /var
+    // alias. Resolve the caller's root but refuse links inside our store.
+    let dir = root.canonicalize()?.join("rust-demo");
+    ensure!(
+        !dir.join("control.sqlite3").try_exists()?,
+        "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
+    );
+    Ok(dir.join(format!("app-{APP_ID}.sqlite3")))
+}
+
+fn load(db: &Connection, name: &str) -> Result<Option<Run>> {
+    let request: Option<String> = db
+        .query_row("SELECT request FROM runs WHERE name=?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    let mut run = Run::new(name, serde_json::from_str(&request)?)?;
+    let mut statement = db.prepare(
+        "SELECT seq, epoch, step, observed_ms, event FROM events WHERE name=?1 ORDER BY seq",
+    )?;
+    let mut rows = statement.query([name])?;
+    while let Some(row) = rows.next()? {
+        let epoch: i64 = row.get(1)?;
+        ensure!(
+            row.get::<_, usize>(0)? == run.seq + 1
+                && epoch >= run.epoch
+                && row.get::<_, usize>(2)? == run.cursor,
+            "inconsistent event history"
+        );
+        run.epoch = epoch;
+        run.apply(
+            serde_json::from_str(&row.get::<_, String>(4)?)?,
+            row.get(3)?,
+        )?;
+    }
+    if !run.stopped() {
+        let epoch: i64 = db
+            .query_row(
+                "SELECT epoch FROM authority WHERE owner IS NULL OR owner=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .context("unfinished run without a coordinator")?;
+        ensure!(epoch >= run.epoch, "authority behind history");
+        run.epoch = epoch;
+    }
+    let pending = db
+        .query_row(
+            "SELECT seq, phase, due_ms FROM pending WHERE name=?1",
+            [name],
+            |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<u64>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let expected = (!run.stopped()).then(|| (run.seq, run.status().to_owned(), run.due_ms()));
+    ensure!(pending == expected, "queue disagrees with retained events");
+    Ok(Some(run))
+}
+
+fn append(db: &Connection, run: &mut Run, event: Event, now: u64) -> Result<()> {
+    db.execute(
+        "INSERT INTO events(name, seq, epoch, step, observed_ms, event)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            run.name,
+            run.seq + 1,
+            run.epoch,
+            run.cursor,
+            now,
+            serde_json::to_string(&event)?
+        ],
+    )?;
+    run.apply(event, now)
+}
+
+// The cursor, activation of a successor wait, and the indexed queue entry
+// are always published together, including at admission and signal delivery.
+fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
+    match (&run.phase, run.step()) {
+        (Phase::Ready, Some(Step::Timer { delay_ms, .. })) => {
+            let due_ms = now.checked_add(*delay_ms).context("timer overflow")?;
+            append(db, run, Event::Waiting { due_ms }, now)?;
+        }
+        (Phase::Ready, Some(Step::Signal { .. })) => append(db, run, Event::SignalWaiting, now)?,
+        _ => {}
+    }
+    db.execute("DELETE FROM pending WHERE name=?1", [&run.name])?;
+    if run.stopped() {
+        db.execute(
+            "UPDATE authority SET mode='IDLE', owner=NULL WHERE owner=?1 AND epoch=?2",
+            params![run.name, run.epoch],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO pending(name, seq, phase, due_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![run.name, run.seq, run.status(), run.due_ms()],
+        )?;
+    }
+    Ok(())
+}
+
+fn check_store(db: &Connection) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(
+        version == 4,
+        "incompatible store: use its original executable or a fresh WHARFIE_DATA_ROOT"
+    );
+    let revision: String =
+        db.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
+            r.get(0)
+        })?;
+    ensure!(
+        revision == REVISION,
+        "data root belongs to a different application revision"
+    );
+    Ok(())
+}
+
+impl Ledger {
+    pub fn open(root: &Path, create: bool) -> Result<Self> {
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        if create {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join("rust-demo"))?;
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let mut db = Connection::open_with_flags(database_path(root)?, flags)?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        if create {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let empty: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+                [],
+                |row| row.get(0),
+            )?;
+            if empty {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute(
+                    "INSERT INTO authority VALUES (1, ?1, 0, 'IDLE', NULL)",
+                    [REVISION],
+                )?;
+            }
+            tx.commit()?;
+        }
+        check_store(&db)?;
+        Ok(Self(db))
+    }
+
+    pub fn read_only(root: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(
+            database_path(root)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        check_store(&db)?;
+        Ok(Self(db))
+    }
+
+    pub fn inspect(root: &Path, name: &str) -> Result<Run> {
+        let mut db = Self::read_only(root)?;
+        let tx = db.0.transaction()?;
+        load(&tx, name)?.context("unknown run")
+    }
+
+    pub fn start(&mut self, name: &str, request: Request) -> Result<Session> {
+        self.admit(name, request, false)
+    }
+
+    pub fn enqueue(&mut self, name: &str, request: Request) -> Result<Run> {
+        Ok(self.admit(name, request, true)?.run)
+    }
+
+    fn admit(&mut self, name: &str, request: Request, queued: bool) -> Result<Session> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(run) = load(&tx, name)? {
+            ensure!(
+                run.request == request,
+                "run name conflicts with retained input or plan"
+            );
+            ensure!(
+                queued || run.stopped(),
+                "run already active; inspect before explicit takeover"
+            );
+            return Ok(Session { run });
+        }
+        let mut run = Run::new(name, request)?;
+        tx.execute(
+            "INSERT INTO runs VALUES (?1, ?2)",
+            params![name, serde_json::to_string(&run.request)?],
+        )?;
+        run.epoch = if queued {
+            tx.query_row("SELECT epoch FROM authority WHERE owner IS NULL", [], |r| {
+                r.get(0)
+            })
+            .context("a foreground run holds this store")?
+        } else {
+            tx.query_row(
+                "UPDATE authority SET epoch=epoch+1, mode='FOREGROUND', owner=?1
+                 WHERE mode='IDLE' AND NOT EXISTS(SELECT 1 FROM pending) RETURNING epoch",
+                [name],
+                |r| r.get(0),
+            )
+            .context("store is busy; use start to enqueue work for a worker")?
+        };
+        publish(&tx, &mut run, crate::now_ms()?)?;
+        tx.commit()?;
+        Ok(Session { run })
+    }
+
+    pub fn takeover(&mut self, name: &str, expected: i64) -> Result<Session> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut run = load(&tx, name)?.context("unknown run")?;
+        run.epoch = tx
+            .query_row(
+                "UPDATE authority SET epoch=epoch+1 WHERE owner=?1 AND epoch=?2 RETURNING epoch",
+                params![name, expected],
+                |r| r.get(0),
+            )
+            .context("stale or inactive coordinator; inspect again")?;
+        tx.commit()?;
+        Ok(Session { run })
+    }
+
+    pub fn refresh(&mut self, session: &mut Session) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let latest = load(&tx, &session.run.name)?.context("unknown run")?;
+        ensure!(latest.epoch == session.run.epoch, "stale coordinator");
+        session.run = latest;
+        Ok(())
+    }
+
+    pub fn commit(&mut self, session: &mut Session, event: Event, now: u64) -> Result<()> {
+        self.change(session, now, |_, _| Ok(event))
+    }
+
+    pub fn begin_attempt(&mut self, session: &mut Session, now: u64) -> Result<Value> {
+        self.change(session, now, |db, _| started(db))?;
+        session.run.start_frame()
+    }
+
+    pub fn abandon(&mut self, session: &mut Session, now: u64) -> Result<()> {
+        self.change(session, now, |db, run| Ok(run.interrupted(db)))
+    }
+
+    fn change(
+        &mut self,
+        session: &mut Session,
+        now: u64,
+        create_event: impl FnOnce(&Connection, &Run) -> Result<Event>,
+    ) -> Result<()> {
+        // Publish the next cursor only after SQLite commits the events and queue.
+        let mut run = session.run.clone();
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // BEGIN IMMEDIATE excludes all other writers from this check until
+        // commit, including a takeover concurrent with an activity response.
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authority, pending
+             WHERE (owner=?1 OR mode IN ('RUNNING', 'DRAINING')) AND epoch=?2
+               AND pending.name=?1 AND pending.seq=?3)",
+            params![run.name, run.epoch, run.seq],
+            |r| r.get(0),
+        )?;
+        ensure!(current, "stale coordinator; ledger mutation rejected");
+        let event = create_event(&tx, &run)?;
+        append(&tx, &mut run, event, now)?;
+        publish(&tx, &mut run, now)?;
+        tx.commit()?;
+        session.run = run;
+        Ok(())
+    }
+}
