@@ -149,6 +149,7 @@
     ],
     "ignorePatterns": [
       "dist/",
+      "experiments/rust-runtime/target/",
       "tmp/",
       "scratch/",
       "coverage/"
