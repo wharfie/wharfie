@@ -33,6 +33,11 @@ export async function rollbackSingleNodeDeployment(
   const unlock = await ports.acquireOperationLock(deploymentInstanceId);
   if (typeof unlock !== 'function')
     throw new Error('Invalid rollback operation lock.');
+  /** @type {Document|undefined} */
+  let result;
+  /** @type {unknown} */
+  let primaryError;
+  let failed = false;
   try {
     const store = ports.createJournalStore({
       appId,
@@ -90,6 +95,7 @@ export async function rollbackSingleNodeDeployment(
     const { requestId, converge } = await ports.prepareRemoteRollback({
       journal,
       dataRoot,
+      ...(replayed && operation === 'rollback' ? { verifyOnly: true } : {}),
     });
     if (
       typeof converge !== 'function' ||
@@ -103,10 +109,25 @@ export async function rollbackSingleNodeDeployment(
       );
     const outcome = await converge();
     if (
-      (outcome === 'source-retained' || outcome === 'not-started') &&
-      !replayed
+      !replayed &&
+      [
+        'source-retained',
+        'source-restored',
+        'source-unhealthy',
+        'not-started',
+      ].includes(outcome)
     ) {
       await commit(abandonSingleNodeDeploymentReleaseUpdate(journal));
+      if (outcome === 'source-restored') {
+        throw new Error(
+          'Rollback target failed activation and the healthy source was restored. Inspect the retained release before retrying.',
+        );
+      }
+      if (outcome === 'source-unhealthy') {
+        throw new Error(
+          'Rollback did not activate the retained release and the source is not healthy; inspect deployment status and run deployment recover.',
+        );
+      }
       throw new Error(
         outcome === 'source-retained'
           ? 'Rollback did not activate the retained release. The source is healthy; check unfinished work before retrying.'
@@ -127,7 +148,7 @@ export async function rollbackSingleNodeDeployment(
       await commit(settleSingleNodeDeploymentReleaseTransition(journal));
     }
     const { desired } = journal.release.current;
-    const result = Object.freeze({
+    result = Object.freeze({
       schemaVersion: 1,
       kind: 'wharfie.deployment.rollback',
       status: 'active',
@@ -144,8 +165,22 @@ export async function rollbackSingleNodeDeployment(
       replayed,
     });
     assertManifestIsSecretFree(result, 'singleNodeDeploymentRollback.result');
-    return result;
-  } finally {
-    await unlock();
+  } catch (error) {
+    failed = true;
+    primaryError = error;
   }
+  try {
+    await unlock();
+  } catch (cleanupError) {
+    if (failed) {
+      throw new AggregateError(
+        [primaryError, cleanupError],
+        'Single-node deployment rollback failed and local lock cleanup was incomplete.',
+        { cause: primaryError },
+      );
+    }
+    throw cleanupError;
+  }
+  if (failed) throw primaryError;
+  return /** @type {Document} */ (result);
 }

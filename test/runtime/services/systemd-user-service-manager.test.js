@@ -1977,6 +1977,66 @@ describe('systemd user service manager', () => {
     },
   );
 
+  it('repairs a crashed or disabled already-selected rollback target under its exact transition guard', async () => {
+    const harness = await createHarness();
+    const a = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const b = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    const inspect = () => harness.operator.status({ retainedTransition: true });
+    const guard = {
+      retainedTransition: (await inspect()).retainedTransition.next,
+    };
+    await expect(harness.operator.converge(guard)).resolves.toMatchObject({
+      activeArtifactId: a.activeArtifactId,
+      rollbackArtifactId: b.activeArtifactId,
+      health: 'healthy',
+    });
+
+    const read = harness.readRuntimeState.getMockImplementation();
+    harness.state.systemdMode = 'failed';
+    harness.state.repairRuntimeOnStartOnce = true;
+    harness.readRuntimeState.mockImplementationOnce(async () => ({
+      status: 'READY',
+      artifactId: a.activeArtifactId,
+      revisionId: REVISION_ID,
+      generation: 2,
+      ownerKind: 'resident',
+      ownerGeneration: 2,
+      session: 'absent',
+      currentOwner: true,
+    }));
+    await expect(inspect()).resolves.toMatchObject({
+      health: 'failed',
+      desiredConvergence: { disposition: 'conflict', basis: null },
+      retainedTransition: { last: guard.retainedTransition },
+    });
+    harness.readRuntimeState.mockImplementation(read);
+    await expect(harness.operator.converge(guard)).resolves.toMatchObject({
+      activeArtifactId: a.activeArtifactId,
+      rollbackArtifactId: b.activeArtifactId,
+      health: 'healthy',
+    });
+
+    harness.state.enabled = false;
+    await expect(harness.operator.converge(guard)).resolves.toMatchObject({
+      activeArtifactId: a.activeArtifactId,
+      rollbackArtifactId: b.activeArtifactId,
+      health: 'healthy',
+    });
+
+    const retainedSource = path.join(
+      harness.layout.releasesRoot,
+      b.activeArtifactId,
+      'app',
+    );
+    await fsp.chmod(retainedSource, 0o700);
+    await fsp.writeFile(retainedSource, 'corrupt');
+    harness.calls.length = 0;
+    await expect(harness.operator.converge(guard)).rejects.toThrow();
+    expect(systemdMutations(harness.calls)).toEqual([]);
+  }, 30_000);
+
   it('repairs a failed authorized source before converging a new target', async () => {
     const harness = await createHarness();
     const source = await inspectArtifactBytes(harness.artifactPath);

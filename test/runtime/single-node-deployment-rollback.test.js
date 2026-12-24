@@ -55,6 +55,7 @@ function setup(fault = '') {
     activeA: false,
     refused: false,
     paused: false,
+    restored: false,
     fault,
     midChangeError: false,
     /** @type {null | {outcome: string, candidate?: Document, crashed?: boolean}} */
@@ -80,7 +81,11 @@ function setup(fault = '') {
   });
   const admission = () => ({
     state: state.paused ? 'CLOSED' : 'OPEN',
-    version: state.paused ? 4 : state.activeA || state.refused ? 6 : 3,
+    version: state.paused
+      ? 4
+      : state.activeA || state.refused || state.restored
+        ? 6
+        : 3,
     revisionId: ref(state.activeA && !state.paused ? a : b).revisionId,
     drain: state.paused ? { transitionId: requestId, target: ref(a) } : null,
   });
@@ -124,15 +129,21 @@ function setup(fault = '') {
       value.installation.previousArtifactId = b.artifact.artifactId;
     if (state.fault === 'candidate') value.activation.rollback = ref(b);
     if (state.fault === 'owner') value.wiring.selection = 'conflicting';
-    value.activation.lastOutcome = state.refused
-      ? state.fault === 'restore-closed'
-        ? 'source-restored'
-        : 'source-retained'
-      : 'target-active';
+    value.activation.lastOutcome = state.restored
+      ? 'source-restored'
+      : state.refused
+        ? 'source-retained'
+        : 'target-active';
     value.retainedTransition = {
-      last: state.activeA || state.refused ? requestId : unrelatedId,
+      last:
+        state.activeA || state.refused || state.restored
+          ? requestId
+          : unrelatedId,
       next:
-        state.activeA || state.refused || state.fault === 'stale'
+        state.activeA ||
+        state.refused ||
+        state.restored ||
+        state.fault === 'stale'
           ? unrelatedId
           : requestId,
       pending: null,
@@ -140,17 +151,30 @@ function setup(fault = '') {
     if (state.fault === 'legacy') delete value.retainedTransition;
     if (state.fault === 'foreign' && state.activeA)
       value.retainedTransition.last = unrelatedId;
-    if (state.fault === 'mid-change') {
+    if (state.fault === 'mid-change' || state.fault === 'mid-change-stale') {
       value.activation.phase = 'QUIESCING';
       value.activation.action = 'update';
       value.activation.desired = ref(a);
-      value.desiredConvergence.basis = 'durable-change';
       value.retainedTransition.pending = requestId;
-      value.admission = {
-        ...admission(),
-        state: 'CLOSED',
-        drain: { transitionId: requestId, target: ref(a) },
-      };
+      value.admission =
+        state.fault === 'mid-change-stale'
+          ? {
+              ...admission(),
+              revisionId: null,
+            }
+          : {
+              ...admission(),
+              state: 'CLOSED',
+              drain: { transitionId: requestId, target: ref(a) },
+            };
+    }
+    if (
+      value.admission?.state === 'CLOSED' ||
+      state.fault === 'mid-change-stale'
+    ) {
+      value.health = 'degraded';
+      value.desiredConvergence.disposition = 'conflict';
+      value.desiredConvergence.basis = null;
     }
     if (state.activeA && state.fault === 'unhealthy') value.health = 'degraded';
     if (state.later) {
@@ -168,6 +192,23 @@ function setup(fault = '') {
         value.desiredConvergence.disposition = 'conflict';
         value.desiredConvergence.basis = null;
       }
+    }
+    if (state.activeA && state.fault === 'stopped') {
+      value.health = 'stopped';
+      value.systemd.activeState = 'inactive';
+      value.systemd.subState = 'dead';
+      value.runtime.status = 'STOPPED';
+      value.runtime.session = 'absent';
+      value.runtime.currentOwner = false;
+    }
+    if (state.fault === 'stale-session') {
+      value.health = 'degraded';
+      value.systemd.activeState = 'failed';
+      value.systemd.result = 'failed';
+      value.runtime.session = 'absent';
+      value.runtime.currentOwner = true;
+      value.desiredConvergence.disposition = 'conflict';
+      value.desiredConvergence.basis = null;
     }
     return value;
   };
@@ -234,7 +275,8 @@ function setup(fault = '') {
     }
     if (
       argv[3] !== 'converge' ||
-      state.journal.release.transition?.kind !== 'rollback'
+      (state.journal.release.transition?.kind !== 'rollback' &&
+        !state.journal.release.rollbackRequestId)
     ) {
       throw new Error('Mutation without rollback authority');
     }
@@ -253,14 +295,20 @@ function setup(fault = '') {
         }),
       });
     }
-    state.refused = ['refused', 'lost-refusal', 'restore-closed'].includes(
-      state.fault,
-    );
-    state.activeA = !state.refused;
     state.paused =
       ['target-closed', 'restore-closed'].includes(state.fault) &&
       state.mutations === 1;
-    if (state.fault === 'mid-change') state.fault = '';
+    state.refused = ['refused', 'lost-refusal'].includes(state.fault);
+    state.restored = ['source-restored', 'restore-closed'].includes(
+      state.fault,
+    );
+    state.activeA = !state.refused && !state.restored;
+    if (
+      ['mid-change', 'mid-change-stale', 'stopped', 'stale-session'].includes(
+        state.fault,
+      )
+    )
+      state.fault = '';
     if (state.fault.startsWith('lost'))
       return createProcessOutcome({
         exitCode: 255,
@@ -286,12 +334,12 @@ function setup(fault = '') {
               },
         requestStatus: state.activeA
           ? 'fulfilled'
-          : state.fault === 'restore-closed'
+          : state.restored
             ? 'failed'
             : 'refused',
         outcome: state.activeA
           ? 'target-active'
-          : state.fault === 'restore-closed'
+          : state.restored
             ? 'source-restored'
             : 'source-retained',
         activeArtifactId: current.artifact.artifactId,
@@ -705,4 +753,82 @@ describe('journal-backed deployment rollback', () => {
       await expect(invoke('rollback')).resolves.toMatchObject({ exit: 0 });
     },
   );
+
+  it.each(['stale-session', 'stopped'])(
+    'repairs an unhealthy settled rollback (%s) through recover while keeping rollback replay read-only',
+    async (fault) => {
+      const { state, invoke, a } = setup();
+      await expect(invoke('rollback')).resolves.toMatchObject({ exit: 0 });
+      const settled = state.journal;
+      state.fault = fault;
+      await expect(invoke('rollback')).resolves.toMatchObject({
+        exit: 1,
+        receipt: undefined,
+      });
+      expect(state.mutations).toBe(1);
+      await expect(invoke('recover')).resolves.toMatchObject({
+        exit: 0,
+        receipt: {
+          action: 'repair',
+          requestId,
+          artifactId: a.artifact.artifactId,
+        },
+      });
+      expect(state.journal).toBe(settled);
+      expect(state.mutations).toBe(2);
+    },
+  );
+
+  it.each(['stale-session', 'mid-change-stale'])(
+    'recovers a pending rollback after resident crash (%s)',
+    async (fault) => {
+      const { state, invoke, a } = setup(fault);
+      state.journal = prepareSingleNodeDeploymentReleaseRollback(
+        upgraded,
+        requestId,
+      );
+      if (fault === 'stale-session') state.activeA = true;
+      await expect(invoke('recover')).resolves.toMatchObject({
+        exit: 0,
+        receipt: {
+          action: 'rollback',
+          requestId,
+          artifactId: a.artifact.artifactId,
+        },
+      });
+      expect(state.journal.release.current).toEqual(a);
+      expect(state.journal.release.transition).toBeNull();
+      expect(state.mutations).toBe(1);
+    },
+  );
+
+  it('clears a terminated pending rollback when source became unhealthy after refusal', async () => {
+    const { state, invoke } = setup('stale-session');
+    state.refused = true;
+    state.journal = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      requestId,
+    );
+    const result = await invoke('recover');
+    expect(result.exit).toBe(1);
+    expect(String(result.failure)).toMatch(/source is not healthy/);
+    expect(state.journal.release).toEqual(upgraded.release);
+    expect(state.mutations).toBe(0);
+  });
+
+  it('reports failed target activation distinctly when source is restored', async () => {
+    const { state, invoke } = setup('source-restored');
+    const result = await invoke('rollback');
+    expect(result.exit).toBe(1);
+    expect(String(result.failure)).toMatch(/failed activation.*restored/);
+    expect(state.journal.release).toEqual(upgraded.release);
+  });
+
+  it('preserves the primary rollback failure when lock release also throws', async () => {
+    const { invoke, unlock } = setup('transport');
+    unlock.mockRejectedValueOnce(new Error('lock release failed'));
+    const result = await invoke('rollback');
+    expect(result.exit).toBe(1);
+    expect(result.failure).toBeInstanceOf(AggregateError);
+  });
 });

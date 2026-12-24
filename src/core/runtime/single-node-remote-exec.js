@@ -46,6 +46,10 @@ const MAX_BOOTSTRAP_IDENTITY_BYTES = 16 * 1024;
 const MAX_SERVICE_STATUS_BYTES = 256 * 1024;
 const INPUT_KEYS = new Set(['journal', 'dataRoot', 'argv']);
 const COORDINATOR_INSPECT_KEYS = new Set(['journal', 'dataRoot']);
+const ROLLBACK_OPTION_KEYS = new Set([
+  ...COORDINATOR_INSPECT_KEYS,
+  'verifyOnly',
+]);
 const COORDINATOR_TAKEOVER_KEYS = new Set([
   'journal',
   'dataRoot',
@@ -677,9 +681,21 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     async prepareRollback(value) {
       const input = snapshotExactObject(
         value,
-        COORDINATOR_INSPECT_KEYS,
+        value !== null &&
+          typeof value === 'object' &&
+          Object.hasOwn(value, 'verifyOnly')
+          ? ROLLBACK_OPTION_KEYS
+          : COORDINATOR_INSPECT_KEYS,
         'singleNodeRemoteRollback',
       );
+      if (
+        Object.hasOwn(input, 'verifyOnly') &&
+        typeof input.verifyOnly !== 'boolean'
+      ) {
+        throw new TypeError(
+          'singleNodeRemoteRollback.verifyOnly must be a boolean.',
+        );
+      }
       const journal = activeJournal(input);
       const runRemoteArgv = await connect(journal, input.dataRoot);
       return await inspectRetainedRollback(
@@ -712,6 +728,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
             'No exact rollback response. Check deployment status and run deployment recover if pending.',
           );
         },
+        { verifyOnly: input.verifyOnly === true },
       );
     },
     /**

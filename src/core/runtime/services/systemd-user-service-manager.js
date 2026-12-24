@@ -5947,11 +5947,13 @@ export function createSystemdUserServiceOperator(options = {}) {
           }
           await runtime.suspendControl();
           if (active) {
-            await verifyPhysicalSelection(context, {
-              appId: context.pair.runtime.appId,
-              current: current.selected,
-              previous: current.rollbackCandidate,
-            });
+            if (!hasSameReleaseReference(current.selected, target)) {
+              await verifyPhysicalSelection(context, {
+                appId: context.pair.runtime.appId,
+                current: current.selected,
+                previous: current.rollbackCandidate,
+              });
+            }
           } else {
             await readActivationRelease(context, current.transition.source);
             await readActivationRelease(context, target);

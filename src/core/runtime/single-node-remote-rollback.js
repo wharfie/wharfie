@@ -99,14 +99,18 @@ function assertOpen(status, desired, receipt) {
  * Only the returned operation may mutate the guest, after local intent commits.
  * @param {Document} journal - Active validated journal on the pinned connection.
  * @param {Run} run - Exact, bounded, bootstrap-authenticated SSH transport.
- * @returns {Promise<{requestId: string, converge: () => Promise<'active'|'source-retained'|'not-started'>}>} - Target-bound convergence.
+ * @param {{verifyOnly?: boolean}} [options] - A settled replay may verify but never restart the resident.
+ * @returns {Promise<{requestId: string, converge: () => Promise<'active'|'source-retained'|'source-restored'|'source-unhealthy'|'not-started'>}>} - Target-bound convergence.
  */
-export async function inspectRetainedRollback(journal, run) {
+export async function inspectRetainedRollback(journal, run, options = {}) {
   const { current, rollback, transition, rollbackRequestId } = journal.release;
   if (!rollback || (transition && transition.kind !== 'rollback')) {
     throw new Error('No exact rollback release is available.');
   }
   const settled = !!rollbackRequestId && !transition;
+  if (options.verifyOnly && !settled) {
+    throw new Error('Only a settled rollback can be verified as a replay.');
+  }
   const source = (settled ? rollback : current).desired;
   const target = (settled ? current : rollback).desired;
   const { artifactDirectory, remoteArtifactPath } =
@@ -194,6 +198,10 @@ export async function inspectRetainedRollback(journal, run) {
   function neverBegan(status) {
     return (
       !settled &&
+      status.admission?.state === 'OPEN' &&
+      status.admission.drain === null &&
+      (status.admission.revisionId === null ||
+        status.admission.revisionId === source.artifact.revisionId) &&
       status.schemaVersion === 3 &&
       status.kind === 'wharfie.service.status' &&
       status.appId === source.intent.appId &&
@@ -257,6 +265,11 @@ export async function inspectRetainedRollback(journal, run) {
       validateSingleNodeRemoteServiceStatus(before, target);
       return { requestId, converge: async () => 'active' };
     }
+    if (options.verifyOnly) {
+      throw new Error(
+        'Settled rollback release is not healthy; inspect deployment status and run deployment recover.',
+      );
+    }
   } else if (transition && before.activation?.action === 'update') {
     // A disconnected SSH child may have left the guest mid-change. The
     // service lock checks the durable transition source and target again.
@@ -274,12 +287,18 @@ export async function inspectRetainedRollback(journal, run) {
       ![source, target].some((desired) =>
         matches(before.activation.selected, desired),
       ) ||
+      ![source, target].some((desired) =>
+        matches(before.activation.desired, desired),
+      ) ||
       proof?.schemaVersion !== 1 ||
       proof.kind !== 'wharfie.service.desired-convergence' ||
       proof.appId !== before.appId ||
       proof.unit !== before.unit ||
-      proof.disposition !== 'authorized' ||
-      proof.basis !== 'durable-change' ||
+      !(
+        (proof.disposition === 'authorized' &&
+          proof.basis === 'durable-change') ||
+        (proof.disposition === 'conflict' && proof.basis === null)
+      ) ||
       !matches(proof.desired, target)
     ) {
       throw new Error('Remote transition conflicts with pending rollback.');
@@ -294,13 +313,6 @@ export async function inspectRetainedRollback(journal, run) {
     return { requestId, converge: async () => 'not-started' };
   } else {
     assertPair(before, source, target, target);
-    // Status V3's authorized durable-active proof verifies *both* immutable
-    // release records and installed bytes. Integrity covers only current.
-    if (before.desiredConvergence.disposition !== 'authorized') {
-      throw new Error(
-        'The current release is not in a settled state for rollback; check deployment status and run deployment recover first.',
-      );
-    }
     if (
       transition &&
       before.retainedTransition?.last === requestId &&
@@ -308,11 +320,24 @@ export async function inspectRetainedRollback(journal, run) {
         before.activation.lastOutcome,
       )
     ) {
+      // A closed managed handoff is unfinished even if activation has
+      // settled. Only the exact guarded guest operation may reopen it.
       if (!paused) {
-        // An interrupted refusal can also need its source reopened first.
+        if (before.health !== 'healthy') {
+          return { requestId, converge: async () => 'source-unhealthy' };
+        }
         validateSingleNodeRemoteServiceStatus(before, source, target);
-        return { requestId, converge: async () => 'source-retained' };
+        const outcome = /** @type {'source-retained'|'source-restored'} */ (
+          before.activation.lastOutcome
+        );
+        return { requestId, converge: async () => outcome };
       }
+    } else if (before.desiredConvergence.disposition !== 'authorized') {
+      // A new request needs proof of both immutable releases, not merely
+      // current integrity. Recovery checks the exact pending generation above.
+      throw new Error(
+        'The current release is not in a settled state for rollback; check deployment status and run deployment recover first.',
+      );
     } else if (paused || before.retainedTransition?.next !== requestId) {
       throw new Error('Guest selection changed since rollback was requested.');
     }
@@ -380,7 +405,7 @@ export async function inspectRetainedRollback(journal, run) {
           after.retainedTransition?.last === requestId &&
           after.activation.lastOutcome === receipt.outcome
         )
-          return 'source-retained';
+          return receipt.outcome;
       }
       if (
         result.exitCode !== 0 ||
