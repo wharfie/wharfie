@@ -1487,7 +1487,8 @@ describe('Function Activity Protocol v1 attempt execution', () => {
           requestedReplayProperties: ['idempotent'],
         });
       };`;
-    const onComponentFrame = jest.fn(() => {});
+    /** @type {Readonly<Record<string, any>>[]} */
+    const received = [];
     const handleEffect = jest.fn(async () => {
       throw new Error('Late effect was dispatched.');
     });
@@ -1496,13 +1497,18 @@ describe('Function Activity Protocol v1 attempt execution', () => {
         activityId,
         { codeString },
         startFrame(activityId, { deadlineUnixMs: Date.now() + 500 }),
-        { cancellationGraceMs: 1_000, onComponentFrame, handleEffect },
+        {
+          cancellationGraceMs: 1_000,
+          onComponentFrame(frame) {
+            received.push(frame);
+          },
+          handleEffect,
+        },
       ),
     ).rejects.toBeInstanceOf(ActivityAttemptEvidenceError);
-    expect(onComponentFrame).toHaveBeenCalledTimes(1);
-    expect(onComponentFrame).toHaveBeenCalledWith(
+    expect(received).toEqual([
       expect.objectContaining({ type: 'log', message: 'cleanup' }),
-    );
+    ]);
     expect(handleEffect).not.toHaveBeenCalled();
   });
 
