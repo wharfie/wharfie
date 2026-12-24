@@ -482,7 +482,7 @@ function isJavaScriptAstNode(value) {
  * @param {Record<string, any>} node - AST node.
  * @param {(child: Record<string, any>) => void} visit - Child visitor.
  */
-function forEachJavaScriptAstChild(node, visit) {
+export function forEachJavaScriptAstChild(node, visit) {
   for (const [key, value] of Object.entries(node)) {
     if (['comments', 'errors', 'loc', 'tokens'].includes(key)) continue;
     if (isJavaScriptAstNode(value)) {

@@ -3,8 +3,23 @@ import path from 'node:path';
 
 import { parse } from '@babel/parser';
 
+import { transform } from '../../core/lib/esbuild.js';
 import { assertLogicalId } from '../../core/runtime/logical-id.js';
-import { isSourcePathExcluded } from './compile-application-revision.js';
+import {
+  forEachJavaScriptAstChild,
+  isSourcePathExcluded,
+} from './compile-application-revision.js';
+
+const FUNCTION_NODE_TYPES = new Set([
+  'ArrowFunctionExpression',
+  'ClassMethod',
+  'ClassPrivateMethod',
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ObjectMethod',
+]);
+
+/** @typedef {Record<string, any>} AstNode */
 
 /**
  * Read only regular local inputs. Never load a manifest, follow a project
@@ -84,31 +99,40 @@ function sourcePath(entry) {
 }
 
 /**
- * Recognize direct function definitions only. A string, type declaration or
- * re-export cannot establish that the entrypoint is callable.
+ * Parse the JavaScript that packaging would keep. The transform sees only this
+ * text and drops TypeScript imports that are used solely as types.
  * @param {string} dir - Project root.
  * @param {string} file - Entry module.
- * @returns {Promise<Set<string>>} - Direct named function exports.
+ * @returns {Promise<import('@babel/types').Program>} - Parsed module.
  */
-async function functionExports(dir, file) {
+async function parseEntry(dir, file) {
   const text = await readInput(
     dir,
     file,
     'Check --entry and its parent directories.',
   );
-  let ast;
   try {
-    ast = parse(text, {
-      sourceType: 'module',
-      plugins: file.endsWith('ts') ? ['typescript'] : [],
+    const { code } = await transform(text, {
+      loader: file.endsWith('ts') ? 'ts' : 'js',
+      target: 'node24',
     });
+    return parse(code, { sourceType: 'module' }).program;
   } catch {
     throw new Error(
       'Cannot parse --entry. Check the JavaScript or TypeScript module syntax.',
     );
   }
+}
+
+/**
+ * Recognize direct function definitions only. A string, type declaration or
+ * re-export cannot establish that the entrypoint is callable.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @returns {Set<string>} - Direct named function exports.
+ */
+function functionExports(program) {
   const names = new Set();
-  for (const node of ast.program.body) {
+  for (const node of program.body) {
     if (node.type !== 'ExportNamedDeclaration') continue;
     const declaration = node.declaration;
     if (
@@ -138,6 +162,184 @@ async function functionExports(dir, file) {
 }
 
 /**
+ * @param {AstNode} node - AST root.
+ * @param {(node: AstNode) => boolean} matches - Node predicate.
+ * @returns {boolean} - Whether the root or any descendant matches.
+ */
+function containsNode(node, matches) {
+  if (matches(node)) return true;
+  let found = false;
+  forEachJavaScriptAstChild(node, (child) => {
+    found ||= containsNode(child, matches);
+  });
+  return found;
+}
+
+/**
+ * @param {AstNode} node - Candidate node.
+ * @returns {boolean} - Whether this is import.meta.
+ */
+function isImportMeta(node) {
+  return node.type === 'MetaProperty' && node.meta.name === 'import';
+}
+
+/**
+ * Wharfie imports this module to call main and again to run its activities.
+ * Refuse startup code that is certain to repeat the CLI or break the package.
+ * This does not prove that the module or its imports have no side effects.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ */
+function assertStartup(program) {
+  // Accept `const isMain = import.meta.main` and equivalent local helpers.
+  const guards = new Set();
+  for (const node of program.body) {
+    if (!containsNode(node, isImportMeta)) continue;
+    if (node.type === 'FunctionDeclaration') guards.add(node.id?.name);
+    if (node.type === 'VariableDeclaration') {
+      for (const { id } of node.declarations) {
+        if (id.type === 'Identifier') guards.add(id.name);
+      }
+    }
+  }
+
+  /**
+   * @param {AstNode} node - Code evaluated during import.
+   * @param {boolean} guarded - Whether a module identity check controls it.
+   * @param {boolean} topLevel - Whether await would suspend the module.
+   */
+  function visit(node, guarded, topLevel) {
+    if (FUNCTION_NODE_TYPES.has(node.type)) return;
+    if (
+      topLevel &&
+      (node.type === 'AwaitExpression' ||
+        (node.type === 'ForOfStatement' && node.await))
+    ) {
+      throw new Error(
+        'app package cannot bundle the top-level await in --entry. Move it into main or a separate launcher. A guarded startup call does not need await: if (import.meta.main) main();',
+      );
+    }
+    if (node.type === 'CallExpression' || node.type === 'NewExpression') {
+      const { callee } = node;
+      const name = callee.name ?? callee.property?.name;
+      if (callee.type === 'Identifier' && name === 'main' && !guarded) {
+        throw new Error(
+          'Importing --entry calls main, so a packaged app or worker would run the CLI an extra time. Move the call to a separate launcher or guard it: if (import.meta.main) main();',
+        );
+      }
+      if (
+        (name === 'fileURLToPath' || name === 'URL') &&
+        node.arguments.some(
+          (/** @type {AstNode} */ argument) =>
+            argument.type === 'MemberExpression' &&
+            isImportMeta(argument.object) &&
+            argument.property.name === 'url',
+        )
+      ) {
+        throw new Error(
+          'Importing --entry converts import.meta.url to a file location, which fails in a packaged executable. For a startup guard use if (import.meta.main) main(); and load JSON with a static import.',
+        );
+      }
+      // An immediately invoked function also runs during import.
+      if (FUNCTION_NODE_TYPES.has(callee.type)) {
+        visit(callee.body, guarded, false);
+      }
+    }
+
+    /** @type {AstNode | undefined} */
+    let condition;
+    if (node.type === 'LogicalExpression') condition = node.left;
+    if (node.type === 'IfStatement' || node.type === 'ConditionalExpression') {
+      condition = node.test;
+    }
+    const branchGuarded =
+      guarded ||
+      (condition !== undefined &&
+        containsNode(
+          condition,
+          (child) =>
+            isImportMeta(child) ||
+            (child.type === 'Identifier' && guards.has(child.name)),
+        ));
+    forEachJavaScriptAstChild(node, (child) =>
+      visit(child, child === condition ? guarded : branchGuarded, topLevel),
+    );
+  }
+
+  visit(program, false, true);
+}
+
+/**
+ * Packaging can lock npm packages for activities but not for the CLI module.
+ * Match declared dependencies so an import alias is never mistaken for one.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @param {Record<string, any>} metadata - Parsed package.json.
+ */
+function assertNoPackageImports(program, metadata) {
+  for (const node of program.body) {
+    if (
+      node.type !== 'ImportDeclaration' &&
+      node.type !== 'ExportNamedDeclaration' &&
+      node.type !== 'ExportAllDeclaration'
+    ) {
+      continue;
+    }
+    const specifier = node.source?.value;
+    if (!specifier || specifier === '@wharfie/wharfie/app') continue;
+    const name = /^(?:@[\w.-]+\/)?[\w.-]+/u.exec(specifier)?.[0];
+    if (
+      name &&
+      [
+        'dependencies',
+        'devDependencies',
+        'optionalDependencies',
+        'peerDependencies',
+      ].some((key) => Object.hasOwn(metadata[key] ?? {}, name))
+    ) {
+      throw new Error(
+        `--entry imports the npm package ${name}, but app package cannot include npm packages in a CLI module yet. Use an --entry that needs only local files and Node built-ins.`,
+      );
+    }
+  }
+}
+
+/**
+ * Create the manifest exclusively. A failed write must not leave a partial
+ * file that the next attempt would refuse to replace.
+ * @param {string} file - Manifest path.
+ * @param {string} source - Complete manifest source.
+ */
+async function createManifest(file, source) {
+  let handle;
+  try {
+    handle = await fs.open(file, 'wx');
+    await handle.writeFile(source);
+    await handle.close();
+  } catch (error) {
+    if (
+      !handle &&
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'EEXIST'
+    ) {
+      throw new Error(
+        'wharfie.app.js already exists. Use --print to review a proposed manifest and merge changes by hand.',
+      );
+    }
+    let remaining = '';
+    if (handle) {
+      await handle.close().catch(() => {});
+      await fs.rm(file, { force: true }).catch(() => {
+        remaining = ' Delete the incomplete wharfie.app.js before retrying.';
+      });
+    }
+    throw new Error(
+      `Could not create wharfie.app.js. Check directory permissions and free space, or use --print.${remaining}`,
+    );
+  }
+}
+
+/**
  * @param {{entry?: string, id?: string, durable?: string, print?: boolean}} options - Explicit source choices.
  * @param {string} [dir] - Project root.
  * @returns {Promise<{id: string, main: string, source: string}>} - New or previewed manifest.
@@ -164,12 +366,15 @@ export async function initApp(options, dir = process.cwd()) {
   const id = options.id ?? metadata.name;
   assertLogicalId(id, 'Choose --id (or use package.json name); the app ID');
   const file = sourcePath(options.entry ?? selectBin(metadata.bin));
-  const names = await functionExports(dir, file);
+  const program = await parseEntry(dir, file);
+  const names = functionExports(program);
   if (!names.has('main')) {
     throw new Error(
       'Point --entry at an import-safe module with export function main(argv = process.argv) or a main arrow function exported as a const. Keep startup calls in a separate launcher.',
     );
   }
+  assertStartup(program);
+  assertNoPackageImports(program, metadata);
 
   const main = `./${file}`;
   const task = options.durable;
@@ -205,25 +410,7 @@ export default defineApp({
 ${workflow}});
 `;
   if (!options.print) {
-    try {
-      await fs.writeFile(path.join(dir, 'wharfie.app.js'), source, {
-        flag: 'wx',
-      });
-    } catch (error) {
-      if (
-        error &&
-        typeof error === 'object' &&
-        'code' in error &&
-        error.code === 'EEXIST'
-      ) {
-        throw new Error(
-          'wharfie.app.js already exists. Use --print to review a proposed manifest and merge changes by hand.',
-        );
-      }
-      throw new Error(
-        'Could not create wharfie.app.js. Check directory permissions and free space, or use --print.',
-      );
-    }
+    await createManifest(path.join(dir, 'wharfie.app.js'), source);
   }
   return { id, main, source };
 }

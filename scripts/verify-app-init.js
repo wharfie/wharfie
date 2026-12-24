@@ -50,7 +50,13 @@ export function makeLabel(input: { name: string }) {
 export function main(argv = process.argv) {
   process.stdout.write(makeLabel(toDurableInput(argv.slice(2))) + '\\n');
 }
+if (import.meta.main) main();
 `,
+  );
+  // The same guarded module must work as the npm bin and run once packaged.
+  assert.equal(
+    runCommand(process.execPath, ['cli.ts', 'Ada'], command).stdout,
+    'Label: Ada\n',
   );
   runCommand(
     NPM_COMMAND,
@@ -84,9 +90,13 @@ export function main(argv = process.argv) {
     );
     assert.equal(app.cli.entrypoint.path, 'cli.ts');
     assert.equal(app.cli.durable?.workflow, durable ? 'task' : undefined);
-    const receipt = JSON.parse(
-      runCommand(cli, ['app', 'package', '.', '--json'], command).stdout,
+    const packaged = runCommand(
+      cli,
+      ['app', 'package', '.', '--json'],
+      command,
     );
+    assert.doesNotMatch(packaged.stderr, /empty-import-meta/u);
+    const receipt = JSON.parse(packaged.stdout);
     const binary = path.join(root, durable ? 'durable' : 'plain');
     renameSync(receipt.artifacts[0].path, binary);
     binaries.push(binary);

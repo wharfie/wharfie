@@ -28,7 +28,11 @@ reinstalls and review the npm changes before sharing your project.
 ## Package your CLI
 
 Use a package with `"type": "module"` and a source module that directly
-exports `main(argv)`. For example, here is `src/cli.ts` for a label printer:
+exports `main(argv)`. That module and everything it imports can use only
+local files and Node built-ins. Packaging **cannot include npm packages** such
+as `commander` in a CLI module yet.
+
+For example, here is `src/cli.ts` for a label printer:
 
 ```ts
 export function main(argv = process.argv) {
@@ -39,7 +43,15 @@ export function main(argv = process.argv) {
 Keep startup calls in your existing launcher. For example, a `bin.js` that
 imports `main` from `./src/cli.ts` and calls `main()` can still be your npm
 bin. Point Wharfie at the **module**, since it calls `main` with Node-style
-argv itself. An unconditional startup call in that module can run twice.
+argv itself.
+
+If your npm bin is the module itself, end it with this guard. Without one,
+the packaged app would run your CLI twice, and a workflow would run it on
+submission and again in the worker:
+
+```js
+if (import.meta.main) main();
+```
 
 ```sh
 "$wharfie" app init --entry ./src/cli.ts --id label-maker
@@ -81,9 +93,14 @@ app='/absolute/path/printed/by/package'
 - Init parses direct `export function` and `export const` function or arrow
   definitions, including async functions. For a default export, re-export or
   top-level script, expose a named function in an import-safe module first.
-  Init doesn't run code or check transitive imports. Review code before
-  running later commands; [portable module graph rules](application-structure.md)
-  still apply at package time.
+- Init refuses an entry that calls `main` on import without an `import.meta`
+  guard, uses top-level `await`, converts `import.meta.url` to a file location
+  on import, or imports a declared npm package. Each would repeat your CLI or
+  fail once packaged. A packaged executable has no module file, so load JSON
+  with `import data from './data.json' with { type: 'json' }`.
+- Init doesn't run code or check the modules your entry imports. The same
+  limits apply to them. Review code before running later commands;
+  [portable module graph rules](application-structure.md) still apply at package time.
 - `--print` writes only the proposed JavaScript to stdout. Otherwise init
   creates the manifest exclusively. It never updates your sources, dependencies
   or an existing manifest. Review and merge changes by hand.

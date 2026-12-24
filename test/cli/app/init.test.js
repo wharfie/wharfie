@@ -216,6 +216,127 @@ test.each([
   expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
 });
 
+test.each([
+  ['main();', /extra time/],
+  ['main().catch(console.error);', /extra time/],
+  ['process.exitCode = main();', /extra time/],
+  ['(async () => { await main(); })();', /extra time/],
+  ["if (process.env.NODE_ENV !== 'test') main();", /extra time/],
+  ['await main();', /top-level await/],
+  ['if (import.meta.main) await main();', /top-level await/],
+  ['const config = await Promise.resolve({});', /top-level await/],
+  [
+    "import { fileURLToPath } from 'node:url';\nif (process.argv[1] === fileURLToPath(import.meta.url)) main();",
+    /fails in a packaged executable/,
+  ],
+  [
+    "import * as url from 'node:url';\nif (process.argv[1] && url.fileURLToPath(import.meta.url) === process.argv[1]) main();",
+    /fails in a packaged executable/,
+  ],
+  [
+    "const metadata = new URL('./package.json', import.meta.url);",
+    /fails in a packaged executable/,
+  ],
+])(
+  'refuses startup code that packaging would repeat or break: %s',
+  async (startup, message) => {
+    write('cli.js', `export async function main() {}\n${startup}\n`);
+    for (const print of [false, true]) {
+      await expect(initApp({ print }, cwd)).rejects.toThrow(message);
+    }
+    expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+  },
+);
+
+test.each([
+  'if (import.meta.main) main();',
+  'import.meta.main && main().catch(console.error);',
+  'const isMain = import.meta.main;\nif (isMain) main();',
+  'function isMain() { return import.meta.main; }\nif (isMain()) main();',
+  "import { pathToFileURL } from 'node:url';\nif (import.meta.url === pathToFileURL(process.argv[1]).href) main();",
+  'export async function later() { await main(); }',
+])('accepts an npm bin with a safe startup guard: %s', async (startup) => {
+  write('cli.js', `export async function main() {}\n${startup}\n`);
+  await expect(initApp({ print: true }, cwd)).resolves.toMatchObject({
+    main: './cli.js',
+  });
+});
+
+test('refuses npm packages in the CLI module but accepts erased types and aliases', async () => {
+  write(
+    'package.json',
+    JSON.stringify({
+      ...metadata,
+      bin: 'cli.ts',
+      dependencies: { commander: '1.0.0', '@scope/tool': '1.0.0' },
+      devDependencies: { '@wharfie/wharfie': '1.0.0' },
+    }),
+  );
+  for (const statement of [
+    "import { Command } from 'commander'; new Command();",
+    "import 'commander/register';",
+    "export * from '@scope/tool';",
+  ]) {
+    write('cli.ts', `${statement}\nexport function main() {}\n`);
+    await expect(initApp({}, cwd)).rejects.toThrow(
+      /npm package (commander|@scope\/tool)/,
+    );
+  }
+  expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+  write(
+    'cli.ts',
+    `import { Command } from 'commander';
+import { readFile } from 'node:fs/promises';
+import { defineApp } from '@wharfie/wharfie/app';
+import { local } from './local.ts';
+import { alias } from '@/alias';
+export function main(command?: Command) { return [readFile, defineApp, local, alias, command]; }
+`,
+  );
+  await expect(initApp({ print: true }, cwd)).resolves.toMatchObject({
+    main: './cli.ts',
+  });
+});
+
+test('accepts syntax that packaging lowers', async () => {
+  write(
+    'cli.ts',
+    `function tag(value: any, context?: any) {}
+@tag class Label {}
+export const main = ((argv: string[]) => { new Label(); }) satisfies Function;
+`,
+  );
+  await expect(
+    initApp({ entry: 'cli.ts', print: true }, cwd),
+  ).resolves.toMatchObject({ main: './cli.ts' });
+});
+
+test('removes a partial manifest so a failed write can be retried', () => {
+  const failed = spawnSync(
+    '/bin/sh',
+    [
+      '-c',
+      'ulimit -f 0; exec "$@"',
+      'sh',
+      process.execPath,
+      path.join(repo, 'bin/wharfie'),
+      'app',
+      'init',
+    ],
+    {
+      cwd,
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: { HOME: root, PATH: process.env.PATH },
+    },
+  );
+  expect(failed.status).toBe(1);
+  expect(failed.stdout).toBe('');
+  expect(failed.stderr).toMatch(/Could not create.*free space/);
+  expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+  expect(app('init').status).toBe(0);
+}, 60_000);
+
 test('refuses incomplete or ambiguous workflow handoffs', async () => {
   write('cli.js', `${source}\nexport function work() {}`);
   await expect(initApp({ durable: 'work' }, cwd)).rejects.toThrow(
