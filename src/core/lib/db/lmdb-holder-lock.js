@@ -598,6 +598,34 @@ function lock(database, exclusive) {
 }
 
 /**
+ * A cold export must not follow a link or let SQLite recover a journal
+ * beside the lock. Inspect names without opening any existing descriptor.
+ * @param {string} dbRoot - Existing physical LMDB directory.
+ * @returns {{release: () => void}} - Exclusive, or refuse.
+ */
+export function acquireColdLmdbHolderLock(dbRoot) {
+  const file = join(dbRoot, LMDB_HOLDER_LOCK_FILE);
+  const stats = lstatSync(file, { throwIfNoEntry: false });
+  if (
+    (stats &&
+      (!stats.isFile() ||
+        stats.nlink !== 1 ||
+        stats.uid !== process.geteuid?.())) ||
+    ['-journal', '-wal', '-shm'].some((suffix) =>
+      lstatSync(file + suffix, { throwIfNoEntry: false }),
+    )
+  ) {
+    throw new LocalStoreLockError('Unsafe cold checkpoint lock.');
+  }
+  const holder = tryAcquireLmdbHolderLock(dbRoot, {
+    exclusive: true,
+    readOnly: false,
+  });
+  if (!holder) throw new LocalStoreLockError('No local holder lock.');
+  return holder;
+}
+
+/**
  * Take a store's holder lock without waiting.
  * @param {string} dbRoot - Canonical LMDB directory; must exist.
  * @param {{exclusive: boolean, readOnly: boolean, effectiveUid?: number}} options - Exclusive for a writable environment; whether a missing lock file may be tolerated on a read-only volume; and, for tests only, the effective uid to act as (default: this process's).

@@ -8,7 +8,9 @@ belong to your application. `<app> wharfie …` selects its operator commands.
 
 - [Create an app](#create-an-app) or [package it](#package-the-app).
 - [Start a workflow](#start-a-durable-workflow) or [run a local resident](#run-a-local-resident).
+- [Check worker readiness, outstanding work and schedules](operator-status.md).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
+- [Back up a stopped packaged app and restore it after machine loss](backup-restore.md).
 - [Inspect runs and output](#inspect-runs-and-output) or [reconcile an uncertain effect](#reconcile-an-uncertain-effect).
 - [Deploy on AWS or Hetzner](#try-the-experimental-deployment-lifecycle).
 
@@ -28,6 +30,13 @@ are deliberately kept off `latest`; see the
 as shorthand for `node ./bin/wharfie` from the repository root.
 
 ## Create an app
+
+With the development builder in an existing ESM npm project, run
+`wharfie app init [--entry <file>] [--id <id>] [--durable <export>] [--print]`.
+It uses the sole npm bin and package name by default. `--print` previews source
+even when a manifest exists. The CLI module can't import npm packages yet. See
+[Bring an existing CLI](existing-cli.md) for the supported export and startup
+shapes and the path to a one-step workflow.
 
 Create an ordinary module with a named `main` export:
 

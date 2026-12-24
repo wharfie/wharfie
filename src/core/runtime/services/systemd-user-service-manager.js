@@ -6,6 +6,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { getLocalAppStorageLayout } from '../../lib/config/local-app-storage-context.js';
+import { localPayloadStoreId } from '../../lib/config/local-payload-identity.js';
 import { createControlDBClient } from '../../lib/config/db.js';
 import {
   brandDBClient,
@@ -2409,17 +2410,6 @@ function classifyHealth(
     return 'stopped';
   }
   return 'degraded';
-}
-
-/**
- * @param {string} payloadPath - Canonical local payload root.
- * @returns {string} - Default logical payload-store identity.
- */
-function defaultPayloadStoreId(payloadPath) {
-  const digest = createHash('sha256')
-    .update(path.resolve(payloadPath), 'utf8')
-    .digest('hex');
-  return `payload-${digest.slice(0, 55)}`;
 }
 
 /**
@@ -5111,7 +5101,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         });
         const payloadStore = createPayloadStore({
           path: context.layout.payloadPath,
-          storeId: defaultPayloadStoreId(context.layout.payloadPath),
+          storeId: localPayloadStoreId(context.layout.payloadPath),
         });
         const ledger = createLedgerStore({
           db,
@@ -5476,6 +5466,40 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * A data root restored from a cold checkpoint keeps the ACTIVE selection but
+   * carries no releases, receipt or wiring. The invoking artifact may supply
+   * its own exact bytes there. Retained evidence is never replaced: an
+   * installation receipt or any existing release leaves repair to fail closed.
+   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
+   * @param {Readonly<{artifactId: string, revisionId: string}>} release - Invoking release already named by the ACTIVE selection.
+   * @returns {Promise<boolean>} - Whether the absent release was staged.
+   */
+  async function stageRestoredRelease(context, runtime, release) {
+    if (!(await isRestoredReleaseAbsent(context, release))) return false;
+    await runtime.driver.stageRelease({
+      appId: context.pair.runtime.appId,
+      release,
+    });
+    return true;
+  }
+
+  /**
+   * @param {{layout: Readonly<Record<string, string>>}} context - App context.
+   * @param {Readonly<{artifactId: string}>} release - Durable release reference.
+   * @returns {Promise<boolean>} - Whether neither a receipt nor this release exists.
+   */
+  async function isRestoredReleaseAbsent(context, release) {
+    return (
+      !(await lstatIfPresent(fsOps, context.layout.installationPath)) &&
+      !(await lstatIfPresent(
+        fsOps,
+        path.join(context.layout.releasesRoot, release.artifactId),
+      ))
+    );
+  }
+
+  /**
    * Reproject an intentionally uninstalled ACTIVE selection without changing
    * activation record version or selection generation. The retained release
    * is the only target accepted; switching artifacts is `update`.
@@ -5508,6 +5532,15 @@ export function createSystemdUserServiceOperator(options = {}) {
       if (!hasSameReleaseReference(current.selected, target)) {
         throw new Error(
           'A different activation release is selected; use service update.',
+        );
+      }
+      await stageRestoredRelease(context, runtime, target);
+      if (
+        current.rollbackCandidate &&
+        (await isRestoredReleaseAbsent(context, current.rollbackCandidate))
+      ) {
+        throw new Error(
+          `The retained rollback release ${current.rollbackCandidate.artifactId} is absent. Run service install from that exact SEA to stage it, then again from the selected SEA.`,
         );
       }
     }
@@ -5818,6 +5851,15 @@ export function createSystemdUserServiceOperator(options = {}) {
               { allowUninstalledTargetMismatch: true },
             );
             if (installation?.state !== 'uninstalled') {
+              if (
+                current.rollbackCandidate &&
+                hasSameReleaseReference(current.rollbackCandidate, target) &&
+                (await stageRestoredRelease(context, runtime, target))
+              ) {
+                throw new Error(
+                  'Staged the retained rollback release; no service was started. Run service install from the exact selected SEA to finish.',
+                );
+              }
               throw new Error(
                 installation?.state === 'installed'
                   ? 'A different activation release is selected; use service update.'
@@ -6796,7 +6838,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const report = await withOpenControlDB(db, async () => {
       const payloadStore = createPayloadStore({
         path: context.layout.payloadPath,
-        storeId: defaultPayloadStoreId(context.layout.payloadPath),
+        storeId: localPayloadStoreId(context.layout.payloadPath),
       });
       const ledger = createLedgerStore({
         db,

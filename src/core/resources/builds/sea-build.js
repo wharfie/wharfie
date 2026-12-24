@@ -1351,6 +1351,8 @@ class SeaBuild extends BaseResource {
         __WILLEM_BUILD_RECONCILE_TERMINATOR: '1', // injects this variable definition into the global scope
         'import.meta.url': '__filename',
         'import.meta.dirname': '__dirname',
+        // Wharfie, not the bundled module, is always the program entry.
+        'import.meta.main': 'false',
       },
     });
 

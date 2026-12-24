@@ -1,0 +1,482 @@
+import { constants, promises as fs } from 'node:fs';
+import path from 'node:path';
+
+import { parse } from '@babel/parser';
+
+import { transform } from '../../core/lib/esbuild.js';
+import { assertLogicalId } from '../../core/runtime/logical-id.js';
+import {
+  forEachJavaScriptAstChild,
+  isSourcePathExcluded,
+} from './compile-application-revision.js';
+
+const FUNCTION_NODE_TYPES = new Set([
+  'ArrowFunctionExpression',
+  'ClassMethod',
+  'ClassPrivateMethod',
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ObjectMethod',
+]);
+
+/** @typedef {Record<string, any>} AstNode */
+
+const MAX_INPUT_BYTES = 1024 * 1024;
+const INPUT_READ_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Read at most MAX_INPUT_BYTES UTF-8 bytes from an open file descriptor so
+ * files that grow after stat or report zero size cannot exceed the input cap.
+ * @param {import('node:fs/promises').FileHandle} handle - Open regular file.
+ * @returns {Promise<string>} - Bounded UTF-8 source text.
+ */
+async function readBoundedUtf8(handle) {
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let total = 0;
+  while (total <= MAX_INPUT_BYTES) {
+    const remaining = MAX_INPUT_BYTES - total + 1;
+    const chunk = Buffer.allocUnsafe(
+      Math.min(INPUT_READ_CHUNK_BYTES, remaining),
+    );
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > MAX_INPUT_BYTES) throw new Error();
+    chunks.push(chunk.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+/**
+ * Read only regular local inputs. Never load a manifest, follow a project
+ * symlink, run a package script or resolve imports to discover exports.
+ * @param {string} dir - Project root.
+ * @param {string} file - Validated project-relative path.
+ * @param {string} hint - Recovery instruction, without untrusted file contents.
+ * @param {boolean} [rejectExcluded] - Reject canonical on-disk paths excluded from packaged revisions.
+ * @returns {Promise<string>} - Source text.
+ */
+async function readInput(dir, file, hint, rejectExcluded = false) {
+  let excluded = false;
+  try {
+    const parts = file.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      if (
+        !(await fs.lstat(path.join(dir, ...parts.slice(0, i)))).isDirectory()
+      ) {
+        throw new Error();
+      }
+    }
+    const absolutePath = path.join(dir, file);
+    const fileStat = await fs.lstat(absolutePath, { bigint: true });
+    if (!fileStat.isFile()) throw new Error();
+    const noFollow =
+      typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    const nonBlock =
+      typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0;
+    const handle = await fs.open(
+      absolutePath,
+      constants.O_RDONLY | noFollow | nonBlock,
+    );
+    try {
+      const stat = await handle.stat({ bigint: true });
+      if (
+        !stat.isFile() ||
+        stat.dev !== fileStat.dev ||
+        stat.ino !== fileStat.ino ||
+        stat.size > BigInt(MAX_INPUT_BYTES)
+      ) {
+        throw new Error();
+      }
+      const [realDir, realFile] = await Promise.all([
+        fs.realpath(dir),
+        fs.realpath(absolutePath),
+      ]);
+      const realStat = await fs.lstat(realFile, { bigint: true });
+      if (realStat.dev !== stat.dev || realStat.ino !== stat.ino) {
+        throw new Error();
+      }
+      const realRelative = path
+        .relative(realDir, realFile)
+        .split(path.sep)
+        .join('/');
+      if (rejectExcluded && isSourcePathExcluded(realRelative)) {
+        excluded = true;
+        throw new Error();
+      }
+      if (realRelative !== file) throw new Error();
+      return await readBoundedUtf8(handle);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    if (excluded) {
+      throw new Error(
+        'This path is excluded from packaged revisions. Point --entry at source outside dist, tmp, coverage and dependency directories.',
+      );
+    }
+    throw new Error(
+      `${hint} Use the exact on-disk path to a regular file up to 1 MiB without symlinks.`,
+    );
+  }
+}
+
+/**
+ * @param {unknown} bin - npm bin declaration.
+ * @returns {string} - One unambiguous program, never a library main or script.
+ */
+function selectBin(bin) {
+  if (typeof bin === 'string') return bin;
+  if (bin && typeof bin === 'object' && !Array.isArray(bin)) {
+    const entries = Object.values(bin);
+    if (entries.length === 1 && typeof entries[0] === 'string')
+      return entries[0];
+  }
+  throw new Error(
+    'Expected one package.json bin. Select your CLI explicitly with --entry ./src/cli.ts.',
+  );
+}
+
+/**
+ * @param {string} entry - Candidate from --entry or package.json.
+ * @returns {string} - Source path safe in both a JS literal and shell examples.
+ */
+function sourcePath(entry) {
+  const file = entry.replace(/^\.\//u, '');
+  if (
+    !file
+      .split('/')
+      .every((part) => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/u.test(part)) ||
+    !/\.m?[jt]s$/u.test(file) ||
+    /\.d\.m?ts$/u.test(file)
+  ) {
+    throw new Error(
+      'Use --entry with a project-relative .js, .mjs, .ts or .mts source file, e.g. ./src/cli.ts (simple names, no traversal).',
+    );
+  }
+  if (isSourcePathExcluded(file)) {
+    throw new Error(
+      'This path is excluded from packaged revisions. Point --entry at source outside dist, tmp, coverage and dependency directories.',
+    );
+  }
+  return file;
+}
+
+/**
+ * Parse the JavaScript that packaging would keep. The transform sees only this
+ * text and drops TypeScript imports that are used solely as types.
+ * @param {string} dir - Project root.
+ * @param {string} file - Entry module.
+ * @returns {Promise<import('@babel/types').Program>} - Parsed module.
+ */
+async function parseEntry(dir, file) {
+  const text = await readInput(
+    dir,
+    file,
+    'Check --entry and its parent directories.',
+    true,
+  );
+  try {
+    const { code } = await transform(text, {
+      loader: file.endsWith('ts') ? 'ts' : 'js',
+      target: 'node24',
+    });
+    return parse(code, { sourceType: 'module' }).program;
+  } catch {
+    throw new Error(
+      'Cannot parse --entry. Check the JavaScript or TypeScript module syntax.',
+    );
+  }
+}
+
+/**
+ * Recognize direct function definitions only. A string, type declaration or
+ * re-export cannot establish that the entrypoint is callable.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @returns {Set<string>} - Direct named function exports.
+ */
+function functionExports(program) {
+  const names = new Set();
+  for (const node of program.body) {
+    if (node.type !== 'ExportNamedDeclaration') continue;
+    const declaration = node.declaration;
+    if (
+      declaration?.type === 'FunctionDeclaration' &&
+      declaration.id &&
+      !declaration.generator
+    ) {
+      names.add(declaration.id.name);
+    }
+    if (
+      declaration?.type === 'VariableDeclaration' &&
+      declaration.kind === 'const' &&
+      !declaration.declare
+    ) {
+      for (const { id, init } of declaration.declarations) {
+        if (
+          id.type === 'Identifier' &&
+          (init?.type === 'ArrowFunctionExpression' ||
+            (init?.type === 'FunctionExpression' && !init.generator))
+        ) {
+          names.add(id.name);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+/**
+ * @param {AstNode} node - AST root.
+ * @param {(node: AstNode) => boolean} matches - Node predicate.
+ * @returns {boolean} - Whether the root or any descendant matches.
+ */
+function containsNode(node, matches) {
+  if (matches(node)) return true;
+  let found = false;
+  forEachJavaScriptAstChild(node, (child) => {
+    found ||= containsNode(child, matches);
+  });
+  return found;
+}
+
+/**
+ * @param {AstNode} node - Candidate node.
+ * @returns {boolean} - Whether this is import.meta.
+ */
+function isImportMeta(node) {
+  return node.type === 'MetaProperty' && node.meta.name === 'import';
+}
+
+/**
+ * Wharfie imports this module to call main and again to run its activities.
+ * Refuse startup code that is certain to repeat the CLI or break the package.
+ * This does not prove that the module or its imports have no side effects.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ */
+function assertStartup(program) {
+  // Accept `const isMain = import.meta.main` and equivalent local helpers.
+  const guards = new Set();
+  for (const node of program.body) {
+    if (!containsNode(node, isImportMeta)) continue;
+    if (node.type === 'FunctionDeclaration') guards.add(node.id?.name);
+    if (node.type === 'VariableDeclaration') {
+      for (const { id } of node.declarations) {
+        if (id.type === 'Identifier') guards.add(id.name);
+      }
+    }
+  }
+
+  /**
+   * @param {AstNode} node - Code evaluated during import.
+   * @param {boolean} guarded - Whether a module identity check controls it.
+   * @param {boolean} topLevel - Whether await would suspend the module.
+   */
+  function visit(node, guarded, topLevel) {
+    if (FUNCTION_NODE_TYPES.has(node.type)) return;
+    if (
+      topLevel &&
+      (node.type === 'AwaitExpression' ||
+        (node.type === 'ForOfStatement' && node.await))
+    ) {
+      throw new Error(
+        'app package cannot bundle the top-level await in --entry. Move it into main or a separate launcher. A guarded startup call does not need await: if (import.meta.main) main();',
+      );
+    }
+    if (node.type === 'CallExpression' || node.type === 'NewExpression') {
+      const { callee } = node;
+      const name = callee.name ?? callee.property?.name;
+      if (callee.type === 'Identifier' && name === 'main' && !guarded) {
+        throw new Error(
+          'Importing --entry calls main, so a packaged app or worker would run the CLI an extra time. Move the call to a separate launcher or guard it: if (import.meta.main) main();',
+        );
+      }
+      if (
+        (name === 'fileURLToPath' || name === 'URL') &&
+        node.arguments.some(
+          (/** @type {AstNode} */ argument) =>
+            argument.type === 'MemberExpression' &&
+            isImportMeta(argument.object) &&
+            argument.property.name === 'url',
+        )
+      ) {
+        throw new Error(
+          'Importing --entry converts import.meta.url to a file location, which fails in a packaged executable. For a startup guard use if (import.meta.main) main(); and load JSON with a static import.',
+        );
+      }
+      // An immediately invoked function also runs during import.
+      if (FUNCTION_NODE_TYPES.has(callee.type)) {
+        visit(callee.body, guarded, false);
+      }
+    }
+
+    /** @type {AstNode | undefined} */
+    let condition;
+    if (node.type === 'LogicalExpression') condition = node.left;
+    if (node.type === 'IfStatement' || node.type === 'ConditionalExpression') {
+      condition = node.test;
+    }
+    const branchGuarded =
+      guarded ||
+      (condition !== undefined &&
+        containsNode(
+          condition,
+          (child) =>
+            isImportMeta(child) ||
+            (child.type === 'Identifier' && guards.has(child.name)),
+        ));
+    forEachJavaScriptAstChild(node, (child) =>
+      visit(child, child === condition ? guarded : branchGuarded, topLevel),
+    );
+  }
+
+  visit(program, false, true);
+}
+
+/**
+ * Packaging can lock npm packages for activities but not for the CLI module.
+ * Match declared dependencies so an import alias is never mistaken for one.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @param {Record<string, any>} metadata - Parsed package.json.
+ */
+function assertNoPackageImports(program, metadata) {
+  for (const node of program.body) {
+    if (
+      node.type !== 'ImportDeclaration' &&
+      node.type !== 'ExportNamedDeclaration' &&
+      node.type !== 'ExportAllDeclaration'
+    ) {
+      continue;
+    }
+    const specifier = node.source?.value;
+    if (!specifier || specifier === '@wharfie/wharfie/app') continue;
+    const name = /^(?:@[\w.-]+\/)?[\w.-]+/u.exec(specifier)?.[0];
+    if (
+      name &&
+      [
+        'dependencies',
+        'devDependencies',
+        'optionalDependencies',
+        'peerDependencies',
+      ].some((key) => Object.hasOwn(metadata[key] ?? {}, name))
+    ) {
+      throw new Error(
+        `--entry imports the npm package ${name}, but app package cannot include npm packages in a CLI module yet. Use an --entry that needs only local files and Node built-ins.`,
+      );
+    }
+  }
+}
+
+/**
+ * Create the manifest exclusively. A failed write must not leave a partial
+ * file that the next attempt would refuse to replace.
+ * @param {string} file - Manifest path.
+ * @param {string} source - Complete manifest source.
+ */
+async function createManifest(file, source) {
+  let handle;
+  try {
+    handle = await fs.open(file, 'wx');
+    await handle.writeFile(source);
+    await handle.close();
+  } catch (error) {
+    if (
+      !handle &&
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'EEXIST'
+    ) {
+      throw new Error(
+        'wharfie.app.js already exists. Use --print to review a proposed manifest and merge changes by hand.',
+      );
+    }
+    let remaining = '';
+    if (handle) {
+      await handle.close().catch(() => {});
+      await fs.rm(file, { force: true }).catch(() => {
+        remaining = ' Delete the incomplete wharfie.app.js before retrying.';
+      });
+    }
+    throw new Error(
+      `Could not create wharfie.app.js. Check directory permissions and free space, or use --print.${remaining}`,
+    );
+  }
+}
+
+/**
+ * @param {{entry?: string, id?: string, durable?: string, print?: boolean}} options - Explicit source choices.
+ * @param {string} [dir] - Project root.
+ * @returns {Promise<{id: string, main: string, source: string}>} - New or previewed manifest.
+ */
+export async function initApp(options, dir = process.cwd()) {
+  const text = await readInput(
+    dir,
+    'package.json',
+    'Run from an ESM npm project with a package.json.',
+  );
+  let metadata;
+  try {
+    metadata = JSON.parse(text);
+  } catch {
+    throw new Error(
+      'Fix the JSON syntax in package.json before running app init.',
+    );
+  }
+  if (metadata?.type !== 'module') {
+    throw new Error(
+      'Run app init in an ESM package with "type": "module" in package.json.',
+    );
+  }
+  const id = options.id ?? metadata.name;
+  assertLogicalId(id, 'Choose --id (or use package.json name); the app ID');
+  const file = sourcePath(options.entry ?? selectBin(metadata.bin));
+  const program = await parseEntry(dir, file);
+  const names = functionExports(program);
+  if (!names.has('main')) {
+    throw new Error(
+      'Point --entry at an import-safe module with export function main(argv = process.argv) or a main arrow function exported as a const. Keep startup calls in a separate launcher.',
+    );
+  }
+  assertStartup(program);
+  assertNoPackageImports(program, metadata);
+
+  const main = `./${file}`;
+  const task = options.durable;
+  if (
+    task !== undefined &&
+    (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(task) ||
+      task === 'main' ||
+      task === 'toDurableInput' ||
+      !names.has(task) ||
+      !names.has('toDurableInput'))
+  ) {
+    throw new Error(
+      'For --durable, directly export toDurableInput(args) and a separate activity function from the CLI module, e.g. export function work(input) and --durable work. Otherwise omit --durable.',
+    );
+  }
+  const workflow = task
+    ? `  durable: 'task',
+  activities: { task: { path: '${main}', export: '${task}' } },
+  workflows: {
+    task: {
+      steps: [
+        { id: 'task', kind: 'activity', activity: 'task', input: { kind: 'workflow-input' } },
+      ],
+    },
+  },
+`
+    : '';
+  const source = `import { defineApp } from '@wharfie/wharfie/app';
+
+export default defineApp({
+  id: '${id}',
+  main: '${main}',
+${workflow}});
+`;
+  if (!options.print) {
+    await createManifest(path.join(dir, 'wharfie.app.js'), source);
+  }
+  return { id, main, source };
+}
