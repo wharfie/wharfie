@@ -74,11 +74,15 @@ export async function advance({ mode }, runtime) {
       },
     );
     // Only the cooperative variant can close its transcript before grace ends.
-    await delay(
-      60_000,
-      undefined,
-      mode === 'expiry' ? { signal: runtime.signal } : {},
-    );
+    try {
+      await delay(
+        60_000,
+        undefined,
+        mode === 'expiry' ? { signal: runtime.signal } : {},
+      );
+    } finally {
+      if (runtime.signal.aborted) runtime.logger.info('deadline cleanup');
+    }
     throw new Error('Deadline did not stop this pass.');
   }
   if (mode === 'locked') {

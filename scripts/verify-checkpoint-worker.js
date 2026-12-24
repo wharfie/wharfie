@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { createControlDBClient } from '../src/core/lib/config/db.js';
+import { readLmdbHolderRecord } from '../src/core/lib/db/lmdb-holder-lock.js';
 import { createScheduleControl } from '../src/core/lib/db/tables/schedule-control.js';
 import { createWorkflowRunId } from '../src/core/lib/ledger/workflow-execution-contract.js';
 import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
@@ -552,6 +553,18 @@ async function exercise(root, artifact, mode) {
         assert.deepEqual(json(...retire), { ...retired, applied: false });
         assert.deepEqual(inspect(named.runId), retired.view);
         assert.equal(start().runStatus, 'RETIRED_UNKNOWN');
+        const cancel = json(
+          'wharfie',
+          'cancel',
+          '--run-id',
+          named.runId,
+          '--request-id',
+          'cancel-after-retirement',
+          '--json',
+        );
+        assert.equal(cancel.outcome, 'outcome-uncertain');
+        assert.equal(cancel.delivery, 'not-required');
+        assert.deepEqual(inspect(named.runId), retired.view);
         const output = json(
           'wharfie',
           'output',
@@ -587,6 +600,18 @@ async function exercise(root, artifact, mode) {
       assert.equal(attempt.diagnostic, undefined);
       assert.equal(view.invocations[0].terminalType, 'deadline-exceeded');
       assert.equal(output.terminal.type, 'deadline-exceeded');
+      const logs = json(
+        'wharfie',
+        'logs',
+        '--run-id',
+        named.runId,
+        '--attempt-id',
+        attempt.attemptId,
+        '--confirm-sensitive-output',
+        '--json',
+      );
+      assert.equal(logs.items.length, 1);
+      assert.equal(logs.items[0].message, 'deadline cleanup');
       assert.equal(
         output.terminal.error.details.deadlineUnixMs,
         attempt.deadlineUnixMs,
@@ -1229,16 +1254,30 @@ async function exerciseSupervision(root, artifact) {
     copyFileSync(profile, copy);
     refused([...args.slice(0, -1), copy]);
     assert.deepEqual(authority(), prior);
-    // Start replacement while the prior group still exists. The replacement,
-    // not the verifier, must wait for the lease-EOF shutdown to finish.
+    // Keep the group stopped until one replacement holds the store and the
+    // competing process has been refused. The winner must wait for lease EOF.
     const contenders = [launch(args), launch(args)];
-    process.kill(group, 'SIGCONT');
-    suspended = 0;
     await until(() => contenders.some(({ child }) => child.exitCode !== null));
     const loser = contenders.find(({ child }) => child.exitCode !== null);
     const winner = contenders.find(({ child }) => child.exitCode === null);
     assert.ok(loser && winner);
     assert.deepEqual(await loser.closed, [78, null]);
+    const { controlPath } = createLocalAppStorageLayout({
+      appId: 'checkpoint-worker',
+      dataRoot: env.WHARFIE_DATA_ROOT,
+    });
+    assert.equal(
+      readLmdbHolderRecord(join(controlPath, 'lmdb'))?.pid,
+      winner.child.pid,
+    );
+    assert.equal(readFileSync(profile, 'utf8'), retained);
+    process.kill(group, 'SIGCONT');
+    suspended = 0;
+    await until(
+      () =>
+        JSON.parse(readFileSync(profile, 'utf8')).record.pid ===
+        winner.child.pid,
+    );
     await until(() => inspect(runId).run.status === 'BLOCKED');
     assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' });
     const db = new DatabaseSync(join(cwd, 'helper.db'));
