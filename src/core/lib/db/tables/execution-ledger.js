@@ -114,6 +114,7 @@ import {
   parseExecutionLedgerReadyWorkSortKey,
 } from '../../ledger/ready-work.js';
 import { normalizeScheduleRunCause } from '../../ledger/schedule-occurrence.js';
+import { assertLocalAdmissionRevision } from '../../ledger/local-admission.js';
 import {
   MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID,
   assertInitialManagedEffectSuccessorRetryEligible,
@@ -243,6 +244,7 @@ const EVENT_TYPES = new Set([
   'workflow-activity-abandoned-before-start',
   'workflow-activity-became-uncertain',
   'workflow-activity-uncertainty-reconciled',
+  'workflow-activity-uncertainty-retired',
   'workflow-cancellation-requested',
   'workflow-timer-fired',
   'workflow-signal-accepted',
@@ -292,8 +294,11 @@ const SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES = new Set([
   'completed',
   'failed',
   'cancelled',
+  'deadline-exceeded',
   'protocol-failed',
 ]);
+// Only these statuses have an output terminal. Retirement ends scheduling,
+// but never invents an activity result.
 const TERMINAL_RUN_STATUSES = new Set([
   RunStatus.COMPLETED,
   RunStatus.FAILED,
@@ -685,9 +690,10 @@ function normalizeTerminalSummary(value, label) {
  * this ledger does not actually implement.
  * @param {unknown} value - Candidate reconciliation event payload.
  * @param {string} label - Human-readable value path.
+ * @param {Set<string>} terminalTypes - Outcomes implemented by the owning lifecycle.
  * @returns {{reconciliationId: string, invocationId: string, attemptId: string, generation: number, coordinatorEpoch: number, fencingToken: string, uncertaintyEventId: string, uncertaintySequence: number, verifier: {kind: 'wharfie.activity-protocol', protocol: string, protocolVersion: number}, evidenceRef: Readonly<import('../../../runtime/execution-payload.js').ExecutionPayloadReference>, terminal: {type: string, attemptId: string}, reason: any}} - Strict reconciliation proof reference.
  */
-function normalizeUncertainAttemptReconciliation(value, label) {
+function normalizeUncertainAttemptReconciliation(value, label, terminalTypes) {
   const reconciliation = cloneBoundedJsonObject(
     value,
     EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
@@ -730,7 +736,7 @@ function normalizeUncertainAttemptReconciliation(value, label) {
     reconciliation.terminal,
     `${label}.terminal`,
   );
-  if (!SUPPORTED_MANUAL_TERMINAL_TYPES.has(terminal.type)) {
+  if (!terminalTypes.has(terminal.type)) {
     throw new TypeError(`${label}.terminal.type is not supported.`);
   }
   return {
@@ -2482,6 +2488,23 @@ function normalizeObservedAt(value, label) {
 }
 
 /**
+ * Both append and fold derive the physical deadline from the immutable plan
+ * and the original start event. Neither a claim nor a receipt replay starts
+ * a new clock.
+ * @param {Record<string, any>} step - Verified activity step.
+ * @param {number} startedAt - Durable start observation.
+ * @returns {{deadlineUnixMs?: number}} - Exact optional attempt fields.
+ */
+function workflowStartDeadline(step, startedAt) {
+  if (step.timeoutMs === undefined) return {};
+  const deadlineUnixMs = startedAt + step.timeoutMs;
+  if (!Number.isSafeInteger(deadlineUnixMs)) {
+    throw new RangeError('Workflow activity deadline exceeds a safe integer.');
+  }
+  return { deadlineUnixMs };
+}
+
+/**
  * @param {string} invocationId - Invocation identity.
  * @param {string} attemptId - Attempt identity.
  * @returns {string} - Collision-free in-memory lookup key.
@@ -2756,6 +2779,7 @@ function normalizeAttemptSnapshot(attempt, runId) {
     ],
     [
       'startedAt',
+      'deadlineUnixMs',
       'terminal',
       'evidenceRef',
       'abandonment',
@@ -2836,6 +2860,14 @@ function normalizeAttemptSnapshot(attempt, runId) {
   }
   if (hasStartedAt) {
     normalizeObservedAt(value.startedAt, 'attempt projection startedAt');
+  }
+  if (
+    Object.hasOwn(value, 'deadlineUnixMs') &&
+    (!hasStartedAt ||
+      !Number.isSafeInteger(value.deadlineUnixMs) ||
+      value.deadlineUnixMs <= value.startedAt)
+  ) {
+    throw new ExecutionLedgerProjectionError(runId, 'invalid attempt deadline');
   }
   if (hasTerminal) {
     value.terminal = normalizeTerminalSummary(
@@ -3465,6 +3497,8 @@ function assertAttemptAdvance(prior, next, event, runId) {
     next.coordinatorEpoch !== prior.coordinatorEpoch ||
     next.fencingToken !== prior.fencingToken ||
     next.claimedAt !== prior.claimedAt ||
+    (event.type !== 'workflow-activity-started' &&
+      next.deadlineUnixMs !== prior.deadlineUnixMs) ||
     next.version !== prior.version + 1 ||
     next.lastSequence !== event.sequence ||
     next.updatedAt !== event.observed_at
@@ -3801,6 +3835,19 @@ function eventSnapshots(event, runId) {
       ['run', 'invocation', 'workflowCursor', 'attempt'],
       'event payload',
     );
+  } else if (event.type === 'workflow-activity-uncertainty-retired') {
+    assertExactKeys(
+      payload,
+      [
+        'run',
+        'invocation',
+        'workflowCursor',
+        'attempt',
+        'retirement',
+        'coordinatorAuthority',
+      ],
+      'event payload',
+    );
   } else if (event.type === 'workflow-activity-uncertainty-reconciled') {
     assertSnapshotKeys(
       payload,
@@ -3991,6 +4038,9 @@ function eventSnapshots(event, runId) {
         : normalizeUncertainAttemptReconciliation(
             payload.reconciliation,
             'event payload reconciliation',
+            event.type === 'workflow-activity-uncertainty-reconciled'
+              ? SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES
+              : SUPPORTED_MANUAL_TERMINAL_TYPES,
           );
   }
   if (Object.prototype.hasOwnProperty.call(payload, 'authorization')) {
@@ -4183,6 +4233,108 @@ function hasExactWorkflowActivityUncertaintyEventLink(input) {
     (unchangedSinceUncertainty || advancedOnlyByCancellation) &&
     sameSnapshot(uncertaintyAttempt, attempt),
   );
+}
+
+/**
+ * Validate the entire operator decision, including attestations, before
+ * checking receipts. Never infer a handoff from an error or elapsed time.
+ * @param {unknown} raw - Private operator record.
+ * @returns {Record<string, any>} - Exact bounded decision.
+ */
+export function normalizeWorkflowRetirement(raw) {
+  const value = cloneBoundedJsonObject(raw, 4096, 'workflow retirement');
+  assertExactKeys(
+    value,
+    [
+      'runId',
+      'requestId',
+      'expectedVersion',
+      'attemptId',
+      'uncertaintyEventId',
+      'effectCheckRef',
+      'reason',
+      'runnerStopped',
+      'helpersStopped',
+      'noTranscript',
+    ],
+    'workflow retirement',
+  );
+  assertWorkflowRunId(value.runId, 'retirement runId');
+  assertPositiveSafeInteger(value.expectedVersion, 'retirement version');
+  for (const key of ['attemptId', 'uncertaintyEventId', 'requestId']) {
+    assertOpaqueId(value[key], `retirement ${key}`);
+  }
+  assertOpaqueId(`retire:${value.requestId}`, 'retirement transition');
+  if (
+    value.runnerStopped !== true ||
+    value.helpersStopped !== true ||
+    value.noTranscript !== true ||
+    typeof value.reason !== 'string' ||
+    !value.reason.trim() ||
+    typeof value.effectCheckRef !== 'string' ||
+    !value.effectCheckRef.trim()
+  ) {
+    throw new TypeError(
+      'Retirement requires stopped runners and helpers, no transcript, an effect check and a reason.',
+    );
+  }
+  return value;
+}
+
+/**
+ * Both append and replay derive the one allowed change from the prior fold.
+ * Cancellation or rejected signals can advance the head after uncertainty;
+ * the physical attempt still pins its original event and generation.
+ * @param {Record<string, any>} state - Prior verified fold.
+ * @param {Record<string, any>} retirement - Normalized handoff.
+ * @param {number} sequence - Next event sequence.
+ * @param {number} observedAt - Observation of the operator decision.
+ * @returns {{run: Record<string, any>, invocation: Record<string, any>, workflowCursor: Record<string, any>, attempt: Record<string, any>}} - Exact snapshots.
+ */
+function deriveWorkflowRetirement(state, retirement, sequence, observedAt) {
+  const { run, workflowCursor } = state;
+  const invocation = state.invocations.get(workflowCursor?.invocationId);
+  const attempt =
+    invocation &&
+    getCurrentGenerationAttempt(state, invocation, retirement.runId);
+  const uncertainty = state.eventsBySequence
+    ? state.eventsBySequence.get(attempt?.lastSequence)
+    : state.events[attempt?.lastSequence - 1];
+  if (
+    !run ||
+    run.runId !== retirement.runId ||
+    run.trigger.kind !== 'workflow' ||
+    run.status !== RunStatus.BLOCKED ||
+    run.version !== retirement.expectedVersion ||
+    run.lastSequence + 1 !== sequence ||
+    observedAt < run.updatedAt ||
+    workflowCursor?.disposition !==
+      WorkflowCursorDisposition.ACTIVITY_UNCERTAIN ||
+    invocation?.status !== InvocationStatus.UNCERTAIN ||
+    attempt?.status !== AttemptStatus.ABANDONED ||
+    attempt.attemptId !== retirement.attemptId ||
+    uncertainty?.type !== 'workflow-activity-became-uncertain' ||
+    uncertainty.event_id !== retirement.uncertaintyEventId ||
+    !sameSnapshot(uncertainty.payload.attempt, attempt) ||
+    state.effects.size !== 0
+  ) {
+    throw new ExecutionLedgerConflictError(
+      retirement.runId,
+      'retirement requires the exact blocked workflow attempt, event and run version',
+    );
+  }
+  return {
+    run: {
+      ...run,
+      version: run.version + 1,
+      lastSequence: sequence,
+      updatedAt: observedAt,
+      status: RunStatus.RETIRED_UNKNOWN,
+    },
+    invocation,
+    workflowCursor,
+    attempt,
+  };
 }
 
 /**
@@ -5657,6 +5809,52 @@ async function applyEvent(
           : 0,
     );
 
+  if (event.type === 'workflow-activity-uncertainty-retired') {
+    try {
+      const retirement = normalizeWorkflowRetirement(event.payload.retirement);
+      const expected = deriveWorkflowRetirement(
+        state,
+        retirement,
+        event.sequence,
+        event.observed_at,
+      );
+      const digest = createTransitionRequestDigest(event.type, {
+        actor: event.actor,
+        retirement,
+      });
+      if (
+        !workflowCursor ||
+        !attempt ||
+        event.transition_id !== `retire:${retirement.requestId}` ||
+        event.request_digest !== digest ||
+        event.fence.coordinatorEpoch !==
+          event.payload.coordinatorAuthority.epoch ||
+        event.fence.invocationGeneration !== expected.attempt.generation ||
+        !sameSnapshot(expected.run, run) ||
+        !sameSnapshot(expected.invocation, invocation) ||
+        !sameSnapshot(expected.workflowCursor, workflowCursor) ||
+        !sameSnapshot(expected.attempt, attempt)
+      ) {
+        throw new Error('Retirement snapshot mismatch.');
+      }
+    } catch {
+      throw new ExecutionLedgerProjectionError(
+        runId,
+        'invalid workflow retirement',
+      );
+    }
+    state.run = run;
+    return;
+  }
+  if (
+    currentRun?.status === RunStatus.RETIRED_UNKNOWN &&
+    event.type !== 'workflow-signal-rejected'
+  ) {
+    throw new ExecutionLedgerProjectionError(
+      runId,
+      'retired workflow cannot advance',
+    );
+  }
   if (event.type === 'workflow-run-created') {
     const activationCount = [invocation, timer, signalWait].filter(
       Boolean,
@@ -6929,6 +7127,7 @@ async function applyEvent(
           status: AttemptStatus.STARTED,
           version: currentAttempt.version + 1,
           startedAt: event.observed_at,
+          ...workflowStartDeadline(currentStep, event.observed_at),
           updatedAt: event.observed_at,
           lastSequence: sequence,
         })
@@ -7083,6 +7282,7 @@ async function applyEvent(
           verifiedEvidence.terminal,
           verifiedEvidence.evidence,
           currentAttempt.cancellationRequest,
+          event.observed_at,
           'persisted workflow activity evidence',
         );
       } catch {
@@ -7257,6 +7457,7 @@ async function applyEvent(
           verifiedEvidence.terminal,
           verifiedEvidence.evidence,
           currentAttempt.cancellationRequest,
+          event.observed_at,
           'persisted failed workflow activity evidence',
         );
       } catch {
@@ -7314,7 +7515,7 @@ async function applyEvent(
           WorkflowCursorDisposition.ACTIVITY_RUNNING ||
         currentInvocation.status !== InvocationStatus.RUNNING ||
         currentAttempt.status !== AttemptStatus.STARTED ||
-        !['failed', 'cancelled', 'protocol-failed'].includes(terminal.type) ||
+        terminal.type === 'completed' ||
         event.type !==
           (terminal.type === 'cancelled'
             ? 'workflow-activity-cancelled'
@@ -7374,12 +7575,13 @@ async function applyEvent(
           verifiedEvidence.terminal,
           verifiedEvidence.evidence,
           currentAttempt.cancellationRequest,
+          currentAttempt.updatedAt,
           'persisted uncertain workflow activity evidence',
         );
       } catch {
         throw new ExecutionLedgerProjectionError(
           runId,
-          'uncertain workflow evidence lacks durable cancellation authority',
+          'uncertain workflow evidence lacks durable interruption authority',
         );
       }
       await assertAttemptEvidenceMatchesManagedEffects(
@@ -7518,9 +7720,7 @@ async function applyEvent(
         reconciliation.fencingToken !== currentAttempt.fencingToken ||
         event.fence.coordinatorEpoch !== reconciliation.coordinatorEpoch ||
         event.fence.invocationGeneration !== reconciliation.generation ||
-        !['completed', 'failed', 'cancelled', 'protocol-failed'].includes(
-          terminal.type,
-        ) ||
+        !SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES.has(terminal.type) ||
         terminal.attemptId !== currentAttempt.attemptId ||
         !hasSameCanonicalJson(reconciliation.terminal, terminalSummary) ||
         (completed &&
@@ -10346,6 +10546,7 @@ function assertSupportedManualTerminal(
  * @param {Record<string, any>} terminal - Verified Activity Protocol terminal.
  * @param {Record<string, any>} evidence - Fully verified attempt evidence.
  * @param {Record<string, any> | undefined} cancellationRequest - Exact request retained by the physical attempt before uncertainty.
+ * @param {number} reportedBy - Original terminal or abandonment time, never a later replay or reconciliation observation.
  * @param {string} label - Human-readable boundary label.
  * @returns {void}
  */
@@ -10353,6 +10554,7 @@ function assertSupportedWorkflowActivityTerminal(
   terminal,
   evidence,
   cancellationRequest,
+  reportedBy,
   label,
 ) {
   if (!SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES.has(terminal.type)) {
@@ -10371,6 +10573,28 @@ function assertSupportedWorkflowActivityTerminal(
   if (cancelFrames.length > 0 && !hasAuthorizedCancelFrame) {
     throw new TypeError(
       `${label} contains a host cancel frame, but workflow cancellation authority is not implemented.`,
+    );
+  }
+  const deadline = evidence.start.deadlineUnixMs;
+  if (terminal.type === 'deadline-exceeded') {
+    if (deadline === undefined || reportedBy < deadline) {
+      throw new TypeError(
+        `${label} claims expiry before the durable deadline.`,
+      );
+    }
+    if (cancelFrames.length > 0) {
+      throw new TypeError(
+        `${label} cannot replace host cancellation with expiry.`,
+      );
+    }
+  }
+  if (
+    deadline !== undefined &&
+    hasAuthorizedCancelFrame &&
+    cancellationRequest.requestedAt >= deadline
+  ) {
+    throw new TypeError(
+      `${label} cannot accept cancellation at or after the deadline.`,
     );
   }
   if (terminal.type === 'protocol-failed' && cancelFrames.length > 0) {
@@ -10412,6 +10636,9 @@ async function createLedgerAttemptStart(
       invocationId: invocation.invocationId,
       attemptId: attempt.attemptId,
       fencingToken: attempt.fencingToken,
+      ...(attempt.deadlineUnixMs === undefined
+        ? {}
+        : { deadlineUnixMs: attempt.deadlineUnixMs }),
       input: request.input,
       caller: { metadata: request.callerMetadata },
     },
@@ -10991,13 +11218,16 @@ export function createExecutionLedger({
    * mutation. Missing barrier state is the compatibility OPEN generation, so
    * bound and unbound current writers both lose atomically to a first close.
    * @param {string} appId - Application scope being admitted.
+   * @param {string} revisionId - Exact revision requesting fresh work.
    * @returns {Promise<import('../base.js').TransactionConditionCheck>} - Exact OPEN/absent fence.
    */
-  async function prepareCoordinatorAdmissionFence(appId) {
+  async function prepareCoordinatorAdmissionFence(appId, revisionId) {
     try {
-      return (
-        await coordinatorAdmissionBarrier.prepareFreshAdmission({ appId })
-      ).conditionCheck;
+      const admission = await coordinatorAdmissionBarrier.prepareFreshAdmission(
+        { appId },
+      );
+      assertLocalAdmissionRevision(admission.barrier, revisionId);
+      return admission.conditionCheck;
     } catch (error) {
       if (
         resolvedCoordinatorAuthority &&
@@ -12783,8 +13013,10 @@ export function createExecutionLedger({
       };
     }
 
-    const coordinatorAdmissionFence =
-      await prepareCoordinatorAdmissionFence(appId);
+    const coordinatorAdmissionFence = await prepareCoordinatorAdmissionFence(
+      appId,
+      revisionId,
+    );
     const admissionFence = await getLocalApplicationRunCreationFence({
       db,
       tableName: resolvedTableName,
@@ -12944,7 +13176,7 @@ export function createExecutionLedger({
       }
       await assertCurrentCoordinatorAuthority();
       if (raced) throw new ExecutionLedgerRunConflictError(runId);
-      await prepareCoordinatorAdmissionFence(appId);
+      await prepareCoordinatorAdmissionFence(appId, revisionId);
       await getLocalApplicationRunCreationFence({
         db,
         tableName: resolvedTableName,
@@ -13360,7 +13592,7 @@ export function createExecutionLedger({
 
     const coordinatorAdmissionFence =
       cause === undefined
-        ? await prepareCoordinatorAdmissionFence(appId)
+        ? await prepareCoordinatorAdmissionFence(appId, revisionId)
         : undefined;
     const admissionFence = await getLocalApplicationRunCreationFence({
       db,
@@ -13665,7 +13897,7 @@ export function createExecutionLedger({
         throw new ExecutionLedgerRunConflictError(runId);
       }
       if (!isConditionalCheckFailed(error)) throw error;
-      await prepareCoordinatorAdmissionFence(appId);
+      await prepareCoordinatorAdmissionFence(appId, revisionId);
       await getLocalApplicationRunCreationFence({
         db,
         tableName: resolvedTableName,
@@ -14639,6 +14871,7 @@ export function createExecutionLedger({
     }
     const coordinatorAdmissionFence = await prepareCoordinatorAdmissionFence(
       state.run.appId,
+      state.run.revisionId,
     );
     const admissionFence = await getLocalApplicationRunCreationFence({
       db,
@@ -14882,7 +15115,10 @@ export function createExecutionLedger({
         if (winner) return winner;
       }
       await assertCurrentCoordinatorAuthority();
-      await prepareCoordinatorAdmissionFence(state.run.appId);
+      await prepareCoordinatorAdmissionFence(
+        state.run.appId,
+        state.run.revisionId,
+      );
       await getLocalApplicationRunCreationFence({
         db,
         tableName: resolvedTableName,
@@ -16791,9 +17027,8 @@ export function createExecutionLedger({
         };
       }
       if (
-        [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED].includes(
-          durableState.run.status,
-        )
+        TERMINAL_RUN_STATUSES.has(durableState.run.status) ||
+        durableState.run.status === RunStatus.RETIRED_UNKNOWN
       ) {
         return {
           cursor,
@@ -17444,9 +17679,19 @@ export function createExecutionLedger({
       status: AttemptStatus.STARTED,
       version: attempt.version + 1,
       startedAt: common.observedAt,
+      ...workflowStartDeadline(verified.step, common.observedAt),
       updatedAt: common.observedAt,
       lastSequence: sequence,
     };
+    if (nextAttempt.deadlineUnixMs !== undefined) {
+      assertWorkflowStoppedAttemptClosureFits({
+        run: nextRun,
+        invocation: nextInvocation,
+        workflowCursor: nextWorkflowCursor,
+        attempt: nextAttempt,
+        label: 'markWorkflowActivityStarted',
+      });
+    }
     const event = createEventRecord(
       common.runId,
       sequence,
@@ -17923,7 +18168,7 @@ export function createExecutionLedger({
   /**
    * Commit one supported verified Activity Protocol terminal as the current
    * logical workflow step. Completed evidence atomically installs an output
-   * and optional successor; failed or protocol-failed evidence terminalizes
+   * and optional successor; verified failure or deadline evidence terminalizes
    * the workflow without either.
    * @param {{runId: string, invocationId: string, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, attemptId: string, fencingToken: string, generation: number, expectedVersion: number, transitionId: string, evidence: Record<string, any>, actor?: {kind: string, id: string}, coordinatorEpoch?: number, observedAt?: number}} options - Cursor-guarded verified terminal.
    * @returns {Promise<{applied: boolean, receipt: Record<string, any>, run: Record<string, any>, workflowCursor: Record<string, any>, invocation: Record<string, any>, attempt: Record<string, any>, outputRef?: Record<string, any>, nextInvocation?: Record<string, any>}>} - Compound terminal outcome.
@@ -18042,6 +18287,7 @@ export function createExecutionLedger({
         verifiedEvidence.terminal,
         verifiedEvidence.evidence,
         persistedAttempt.cancellationRequest,
+        existingEvent.observed_at,
         'commitVerifiedWorkflowActivityTerminal.evidence',
       );
       await assertAttemptEvidenceMatchesManagedEffects(
@@ -18219,6 +18465,7 @@ export function createExecutionLedger({
       verifiedEvidence.terminal,
       verifiedEvidence.evidence,
       attempt.cancellationRequest,
+      common.observedAt,
       'commitVerifiedWorkflowActivityTerminal.evidence',
     );
     await assertAttemptEvidenceMatchesManagedEffects(
@@ -18617,6 +18864,7 @@ export function createExecutionLedger({
         verifiedEvidence.terminal,
         verifiedEvidence.evidence,
         persistedAttempt.cancellationRequest,
+        persistedAttempt.updatedAt,
         'reconcileUncertainWorkflowActivityAttempt.evidence',
       );
       await assertAttemptEvidenceMatchesManagedEffects(
@@ -18811,6 +19059,7 @@ export function createExecutionLedger({
       verifiedEvidence.terminal,
       verifiedEvidence.evidence,
       attempt.cancellationRequest,
+      attempt.updatedAt,
       'reconcileUncertainWorkflowActivityAttempt.evidence',
     );
     await assertAttemptEvidenceMatchesManagedEffects(
@@ -18991,6 +19240,7 @@ export function createExecutionLedger({
         reason,
       },
       'reconcileUncertainWorkflowActivityAttempt.reconciliation',
+      SUPPORTED_WORKFLOW_ACTIVITY_TERMINAL_TYPES,
     );
     const successor = workflowSuccessorDigestView({
       nextInvocation: nextAdditionalInvocation,
@@ -23592,6 +23842,86 @@ export function createExecutionLedger({
   }
 
   /**
+   * Permanently close scheduling for an abandoned, transcript-less workflow
+   * without resolving the physical outcome. The operator's decision, not the
+   * current coordinator session or clock, identifies an exact retry.
+   * @param {{actor: {kind: string, id: string}, decision: Record<string, any>}} options - Confirmed private handoff.
+   * @returns {Promise<ReturnType<typeof transitionResult>>} - Applied or retained receipt.
+   */
+  async function retireUnknownWorkflowActivity(options) {
+    if (!resolvedCoordinatorAuthority) {
+      throw new Error(
+        'Workflow retirement requires exclusive coordinator authority.',
+      );
+    }
+    assertExactKeys(
+      options,
+      ['actor', 'decision'],
+      'workflow retirement request',
+    );
+    const actor = normalizeActor(options.actor);
+    const retirement = normalizeWorkflowRetirement(options.decision);
+    const { runId, requestId } = retirement;
+    const type = 'workflow-activity-uncertainty-retired';
+    const transitionId = `retire:${requestId}`;
+    const requestDigest = createTransitionRequestDigest(type, {
+      actor,
+      retirement,
+    });
+    await assertCurrentCoordinatorAuthority();
+    const state = await readVerifiedRun(runId);
+    if (!state) throw new ExecutionLedgerNotFoundError(runId);
+    if (state.run.appId !== resolvedCoordinatorAuthority.appId) {
+      throw new ExecutionLedgerConflictError(
+        runId,
+        'retirement authority scope mismatch',
+      );
+    }
+    const existing = assertMatchingReceipt(
+      state,
+      await getTransitionReceipt(db, resolvedTableName, runId, transitionId),
+      requestDigest,
+    );
+    if (existing) return await existingTransitionResult(state, existing);
+    const sequence = state.head.sequence + 1;
+    const observedAt = normalizeObservedAt(now(), 'workflow retirement time');
+    const snapshots = deriveWorkflowRetirement(
+      state,
+      retirement,
+      sequence,
+      observedAt,
+    );
+    const event = createEventRecord(
+      runId,
+      sequence,
+      transitionId,
+      requestDigest,
+      type,
+      observedAt,
+      actor,
+      {
+        coordinatorEpoch: resolvedCoordinatorAuthority.epoch,
+        invocationGeneration: snapshots.attempt.generation,
+      },
+      {
+        ...snapshots,
+        retirement,
+        coordinatorAuthority: resolvedCoordinatorAuthority,
+      },
+    );
+    return await appendOrReplay({
+      state,
+      runId,
+      transitionId,
+      requestDigest,
+      event,
+      nextRun: snapshots.run,
+      nextInvocation: snapshots.invocation,
+      nextWorkflowCursor: snapshots.workflowCursor,
+    });
+  }
+
+  /**
    * Create one ledger view over the same durable stores whose every mutation
    * is transactionally fenced by the supplied coordinator authority. Binding
    * is one-way so a caller cannot silently replace the identity held by an
@@ -23679,6 +24009,7 @@ export function createExecutionLedger({
     reconcileUncertainManagedEffect,
     reconcileUncertainManualAttempt,
     reconcileUncertainWorkflowActivityAttempt,
+    retireUnknownWorkflowActivity,
     reconcileManagedEffectSuccessor,
     repairReadyWork,
     rebuildRun,
@@ -23803,6 +24134,7 @@ export function prepareExecutionLedgerCoordinatorAuthorityBinding(
  * @property {(...args: any[]) => Promise<any>} abandonUnstartedWorkflowActivityAttempt - Safely releases one cursor-bound workflow claim that never started.
  * @property {(...args: any[]) => Promise<any>} markWorkflowActivityAttemptUncertain - Blocks one cursor-bound begun workflow attempt without retrying it.
  * @property {(...args: any[]) => Promise<any>} reconcileUncertainWorkflowActivityAttempt - Resolves one blocked workflow activity from exact supported terminal evidence while retaining its abandoned attempt.
+ * @property {(options: {actor: {kind: string, id: string}, decision: Record<string, any>}) => Promise<ReturnType<typeof transitionResult>>} retireUnknownWorkflowActivity - Ends scheduling under exclusive authority, retaining an abandoned attempt and its unknown outcome.
  * @property {(...args: any[]) => Promise<any>} authorizeManagedEffectSuccessorRetry - Atomically appends source authorization and creates one fresh effect-only retry run.
  * @property {(...args: any[]) => Promise<any>} startManagedEffectSuccessor - Atomically starts a successor's sole retained effect and authorizes one physical dispatch.
  * @property {(...args: any[]) => Promise<any>} commitManagedEffectSuccessorOutcome - Atomically closes a successor's sole started effect and aggregate terminal state.

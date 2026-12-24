@@ -38,6 +38,7 @@ const RUN_KINDS = new Set(['manual', 'workflow', 'effect-successor']);
 const ERROR_TERMINAL_TYPES = new Set([
   'failed',
   'cancelled',
+  'deadline-exceeded',
   'protocol-failed',
 ]);
 
@@ -148,7 +149,8 @@ function projectSnapshot(value) {
     typeof value.runKind !== 'string' ||
     !RUN_KINDS.has(value.runKind) ||
     typeof value.status !== 'string' ||
-    !Object.values(RunStatus).includes(/** @type {any} */ (value.status))
+    !Object.values(RunStatus).includes(/** @type {any} */ (value.status)) ||
+    (value.status === RunStatus.RETIRED_UNKNOWN && value.runKind !== 'workflow')
   ) {
     throw new TypeError(INVALID_OUTPUT);
   }
@@ -201,7 +203,9 @@ function isAllowedErrorTerminal(runKind, status, type) {
   if (status === RunStatus.CANCELLED) return type === 'cancelled';
   return (
     status === RunStatus.FAILED &&
-    (type === 'failed' || type === 'protocol-failed')
+    (type === 'failed' ||
+      type === 'protocol-failed' ||
+      (runKind === 'workflow' && type === 'deadline-exceeded'))
   );
 }
 

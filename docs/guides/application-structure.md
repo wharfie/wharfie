@@ -43,7 +43,7 @@ behavior:
   omit `path`; every activity may still override `path`, and an omitted
   `export` defaults to the activity ID only when that ID is a valid JavaScript
   export name;
-- shorthand activity entries use only `path`, `export`, and
+- shorthand activity entries use only `path`, `export`, `uncertainty`, and
   `externalPackages`; `defineApp()` expands them into the full Node entrypoint
   shape; and
 - `workflows`, `schedules`, and `targets` keep the same strict data contracts as
@@ -193,9 +193,9 @@ terminalizes unstarted work, persists before exact active-attempt delivery,
 and fences uncertain work against continuation.
 
 A schedule is also plain revision-bound data. It names one workflow from the
-same manifest, supplies static JSON input, and uses a canonical five-field UTC
-cron expression. The first policy surface is fixed to latest-only missed-run
-catch-up and overlap-allowing workflow runs:
+same manifest, supplies static JSON input, and uses a canonical five-field
+cron expression. The missed-run policy selects only the latest due time.
+With `overlap: 'allow'`, each observation can queue another run:
 
 ```js
 {
@@ -208,18 +208,59 @@ catch-up and overlap-allowing workflow runs:
 ```
 
 Each cron field is only `*` or a strictly ascending comma-separated numeric
-set. Ranges, steps, names, macros, seconds, timezones, and Sunday alias `7` are
+set. Ranges, steps, names, macros, seconds, inline zones and Sunday alias `7` are
 not accepted. A manifest may declare at most 128 schedules in 1 MiB, each
 static input is limited to 256 KiB, and the resident fails closed instead of
 partially evaluating a catch-up window longer than 527,040 minutes (366 days).
+
+For work that can run longer than its period, set `overlap: 'coalesce'`.
+Wharfie keeps one outstanding run per schedule. While it is queued, executing,
+waiting or blocked, later minutes form a single pending window. Once it settles,
+the worker admits the newest due minute and records the count and first and last
+times of the skipped slots. A blocked run needs reconciliation or retirement.
+Other schedules remain eligible. A long physical attempt still delays them;
+size the attempt budget to meet their latency requirements.
 
 The exact-revision resident observes schedules concurrently with its serial
 physical execution loop. A due occurrence advances its durable cursor and
 creates its ordinary workflow run in one owner- and activation-fenced
 transaction. Restart resumes the retained cursor and performs latest-only
-catch-up. Direct activity schedules, dynamic inputs, non-UTC timezones,
-schedule pause/resume controls, and managed-effect workflow successors remain
-later runtime slices.
+catch-up. Use [local admission controls](cli-reference.md#pause-drain-and-switch-revisions)
+to pause all new work and transfer calendars to another revision. Direct activity
+schedules and dynamic inputs are unsupported.
+
+### Choose a calendar and login behavior
+
+Omit `timeZone` for UTC. For a wall-clock schedule, pin a name from the
+target runtime's `Intl.supportedValuesOf('timeZone')` or `UTC`. The resident
+never infers the zone from `TZ` or the current machine settings. For example,
+this schedule runs at 08:30 in New York and requests one refresh at login:
+
+```js
+{
+  cron: '30 8 * * *',
+  timeZone: 'America/New_York',
+  workflow: 'scheduled-sync',
+  input: { source: 'morning' },
+  missed: 'latest',
+  overlap: 'coalesce',
+  runAtLogin: true,
+}
+```
+
+The earlier instant wins when a civil minute repeats. Missing minutes run
+at the first valid instant after the gap; coincident matches form one slot.
+Stored times and calendar occurrence IDs still use UTC. Changing the zone
+or login policy requires a reviewed reset at handoff.
+
+`runAtLogin: true` requires `overlap: 'coalesce'` and a macOS GUI resident.
+Omit it for calendar-only work. On the first eligible observation in that
+login, a due slot counts as the login refresh. Otherwise the worker admits
+one separate run. A pause or unresolved previous run defers the decision.
+The ledger records the login with the workflow, so replacing the worker or
+updating the app in the same session does not synthesize another login.
+The worker refuses an unverifiable GUI session. A foreground command never
+consumes a login. See [ADR 0048](../architecture/decisions/0048-calendar-and-login-observation.md).
 
 A `webhooks` entry exposes `POST /hooks/<id>` to start one declared workflow
 with the JSON body as input. The resident serves only explicitly enabled routes.
@@ -260,6 +301,69 @@ metadata separately from `input`, while `runtime.invocation` supplies immutable
 revision, run, invocation, attempt, and fencing identities. Activity Protocol
 v1 deliberately provides no injected resource handles; host-mediated effects
 remain available only through the closed `runtime.effects` contract.
+
+### Fence new writers after an uncertain attempt
+
+To enable exclusion, declare `uncertainty` on every activity. In shorthand:
+
+```js
+activities: {
+  ingest: { uncertainty: { writerGroup: 'pages' } },
+  compact: { uncertainty: { writerGroup: 'pages' } },
+  inspect: { uncertainty: 'read-only' },
+}
+```
+
+Put all activities that can write to the same destination in the same
+group. Use `read-only` only if module initialization, the activity and its
+descendants cannot change external state. These are trusted declarations.
+Omit the field everywhere to keep the existing scheduling behavior.
+
+The serial local resident leaves conflicting runs queued without an attempt.
+An offline durable activity run refuses the conflicting write. A fresh
+read-only run can still acquire the application lock and check the
+destination. It does not resolve the original uncertainty. An unknown
+revision fences every writer. Check effects under exclusion, then use
+[verified reconciliation or retirement](cli-reference.md#retire-an-unknown-workflow-outcome).
+Keep application-level locks for direct CLI calls and other writers.
+
+### Run a supervised local helper
+
+Prepared Node activities on macOS and Linux can use `runtime.helpers` to run
+one trusted, non-daemonizing program at a time. For example, a packaged app
+with a private `read-page` CLI entry point can call itself:
+
+```js
+if (!runtime.helpers) throw new Error('A prepared worker is required.');
+const text = await runtime.helpers.run({
+  executable: process.execPath,
+  args: ['read-page', 'next'],
+  env: { PATH: '' },
+  timeoutMs: 10_000,
+});
+const page = JSON.parse(text);
+```
+
+In a source worker `process.execPath` names Node, not a packaged app. Select
+the absolute executable and argument layout in trusted application code.
+Await each call. Supply an explicit string environment, with single-line
+values, and a positive integer timeout of at most 2,147,483,647 ms. The
+request allows 256 arguments and 64 KiB of program, argument and environment
+data. The working directory is private attempt scratch. The child has no
+stdin, inherits no application secrets by default, and receives literal
+arguments. Only a zero exit returns stdout (up to 512 KiB, decoded as UTF-8).
+Other outcomes reject with a bounded reason. Stderr is discarded. Neither
+stream is written to the transcript unless the activity explicitly logs or
+returns it.
+
+Wharfie supervises only programs launched through this API that keep all
+descendants in the same process group. The helper timeout is independent of
+the [workflow step budget](cli-reference.md#limit-one-workflow-activity).
+An interrupted helper can already have made external writes. Check the
+destination under exclusion before deciding what may run next. A helper does
+not supply a managed-effect receipt or retry permission.
+
+### Build and run
 
 Use `wharfie app manifest ./path/to/app` to inspect the compiled manifest,
 `wharfie app run sync --dir ./path/to/app` to invoke an activity locally, and

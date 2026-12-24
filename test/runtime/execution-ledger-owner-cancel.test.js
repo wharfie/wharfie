@@ -742,6 +742,129 @@ describe('execution-ledger local owner cancellation operator', () => {
     }
   }, 20000);
 
+  it('distinguishes a lost cancellation reply before and after durable acceptance', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-ack-'));
+    const configuration = createConfiguration(root, 'owner-ack-test');
+    const appId = 'owner-ack-demo';
+    const { db, ledger } = createLedger(configuration);
+    const ownership = createLedgerServiceOwnership({
+      db,
+      tableName: configuration.tableName,
+    });
+    const authority = createCoordinatorAuthority({
+      db,
+      tableName: configuration.tableName,
+    });
+    let owner, server, held;
+    /** @type {() => void} */
+    let release = () => {};
+    /** @type {() => void} */
+    let accepted = () => {};
+    const gate = new Promise((resolve) => {
+      release = () => resolve(undefined);
+    });
+    const committed = new Promise((resolve) => {
+      accepted = () => resolve(undefined);
+    });
+    try {
+      const runId = await seedRunnableWorkflowRun(ledger, {
+        appId,
+        idempotencyKey: 'lost-reply',
+      });
+      const other = await seedRunnableWorkflowRun(ledger, {
+        appId,
+        idempotencyKey: 'after-commit',
+      });
+      const competing = await seedRunnableWorkflowRun(ledger, {
+        appId,
+        idempotencyKey: 'different-request',
+      });
+      owner = await acquireLocalLedgerServiceSession({
+        appId,
+        ownership,
+        ownerKind: LedgerServiceOwnerKind.RESIDENT,
+        sessionRoot: configuration.sessionPath,
+      });
+      held = (
+        await authority.acquire({
+          appId,
+          coordinatorId: owner.sessionId,
+          requestId: 'acquire',
+        })
+      ).authority;
+      const residentLedger = ledger.bindCoordinatorAuthority(held);
+      let calls = 0;
+      server = await createLocalOwnerCommandServer({
+        session: owner.commandSession,
+        isCurrentOwner: async () => true,
+        handleCommand: async (command) => {
+          calls++;
+          if (command.request.runId === runId) await gate;
+          await requestWorkflowLedgerRunCancellation({
+            ledger: residentLedger,
+            runId: command.request.runId,
+            requestId:
+              command.request.runId === competing
+                ? 'other-request'
+                : command.requestId,
+            actor: { kind: 'local-owner-command', id: appId },
+          });
+          if (command.request.runId === runId) accepted();
+          throw new Error('private failure after committing the request');
+        },
+      });
+      const request = { runId, configuration, requestId: 'slow-cancel' };
+      const before = await externalCancellationResult({
+        ...request,
+        timeoutMs: 250,
+      });
+      release();
+      await committed;
+      const replay = await externalCancellationResult(request);
+      const after = await externalCancellationResult({
+        runId: other,
+        configuration,
+        requestId: 'lost-cancel',
+      });
+      const different = await externalCancellationResult({
+        runId: competing,
+        configuration,
+        requestId: 'not-retained',
+      });
+      expect(calls).toBe(3);
+      expect(replay).toMatchObject({
+        outcome: 'cancellation-requested',
+        delivery: 'not-required',
+        runStatus: 'CANCELLED',
+      });
+      expect(before).toMatchObject({
+        outcome: 'request-unavailable',
+        delivery: 'unconfirmed',
+      });
+      expect(after).toEqual({
+        ...replay,
+        runId: other,
+        requestId: 'lost-cancel',
+      });
+      expect(different).toMatchObject({
+        outcome: 'request-unavailable',
+        delivery: 'unconfirmed',
+        requestId: 'not-retained',
+      });
+      expect(
+        (await ledger.rebuildRun(competing))?.run.cancellationRequest,
+      ).toMatchObject({ requestId: 'other-request' });
+    } finally {
+      release();
+      await server?.close();
+      if (held)
+        await authority.release({ authority: held, requestId: 'release' });
+      await owner?.release();
+      await db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
+
   it('rejects owner activation statuses from a different lifecycle enum', async () => {
     const root = mkdtempSync(
       path.join(os.tmpdir(), 'wharfie-owner-cancel-status-'),
@@ -805,7 +928,7 @@ describe('execution-ledger local owner cancellation operator', () => {
           runId,
           requestId,
           outcome: 'request-unavailable',
-          delivery: 'not-delivered',
+          delivery: 'unconfirmed',
           runStatus: RunStatus.RUNNING,
           invocationStatus: InvocationStatus.RUNNABLE,
         });

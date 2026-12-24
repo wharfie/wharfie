@@ -170,7 +170,11 @@ function validateSignalCursorLifecycle(run, cursor) {
     activationKeys.length === 1 ? cursor[activationKeys[0]] : undefined;
   if (
     !contract ||
-    run.status !== contract.runStatus ||
+    (run.status !== contract.runStatus &&
+      !(
+        cursor.disposition === WorkflowCursorDisposition.ACTIVITY_UNCERTAIN &&
+        run.status === RunStatus.RETIRED_UNKNOWN
+      )) ||
     activationKeys.length !== 1 ||
     ('activationKey' in contract &&
       activationKeys[0] !== contract.activationKey) ||

@@ -1,8 +1,10 @@
+import { jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { setTimeout as realDelay } from 'node:timers/promises';
 
 import {
   AWS_RETAINED_STORAGE_HOST_PREFLIGHT_SEA_LINUX_NODE_ARCHIVE_SHA256,
@@ -820,20 +822,37 @@ describe('AWS retained-storage host preflight SEA Linux guest verifier', () => {
   });
 
   it('rejects within a second deadline when a killed child leaves an escaped pipe holder', async () => {
-    const started = Date.now();
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'guest-pipes-'));
+    const ready = path.join(root, 'ready');
+    const holder = `
+      require('node:fs').writeFileSync(process.env.READY, 'ready');
+      setTimeout(() => {}, 400);
+    `;
     const escapedPipeHolder = [
       "const {spawn}=process.getBuiltinModule('node:child_process');",
-      "const child=spawn(process.execPath,['-e','setTimeout(()=>{},400)'],",
+      `const child=spawn(process.execPath,['-e',${JSON.stringify(holder)}],`,
       "{detached:true,stdio:['ignore',1,2]});",
       'child.unref();',
       'setInterval(()=>{},1000);',
     ].join('');
 
-    await expect(
+    // The two Node startups can exceed 100 ms. Advance only the verifier's
+    // clock and only once the detached process actually owns both pipes.
+    jest.useFakeTimers({
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'performance',
+        'hrtime',
+      ],
+    });
+    const result =
       runAwsRetainedStorageHostPreflightSeaLinuxBoundedChildForTest({
         command: process.execPath,
         args: ['-e', escapedPipeHolder],
         environment: {
+          READY: ready,
           PATH: process.env.PATH || '/usr/bin:/bin',
           HOME: os.tmpdir(),
           TMPDIR: os.tmpdir(),
@@ -842,10 +861,30 @@ describe('AWS retained-storage host preflight SEA Linux guest verifier', () => {
         },
         timeoutMs: 100,
         forcedTerminationReapTimeoutMs: 50,
-      }),
-    ).rejects.toThrow(/did not close after forced termination/u);
-    expect(Date.now() - started).toBeLessThan(350);
-
-    await new Promise((resolve) => setTimeout(resolve, 450));
+      }).catch((error) => error);
+    try {
+      const deadline = performance.now() + 3000;
+      while (!(await fsp.readdir(root)).includes('ready')) {
+        if (performance.now() >= deadline) throw new Error('Holder not ready');
+        await realDelay(10);
+      }
+      await jest.advanceTimersByTimeAsync(149);
+      expect(await Promise.race([result, 'pending'])).toBe('pending');
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({
+        message: expect.stringMatching(
+          /did not close after forced termination/u,
+        ),
+        errors: [
+          expect.objectContaining({
+            message: expect.stringMatching(/wall-clock limit/u),
+          }),
+        ],
+      });
+    } finally {
+      await jest.advanceTimersByTimeAsync(150);
+      jest.useRealTimers();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
   });
 });

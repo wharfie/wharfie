@@ -6,6 +6,7 @@ import {
 } from '../../../runtime/content-id.js';
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
+import { isLocalAdmission } from '../../ledger/local-admission.js';
 import {
   assertLedgerOpaqueId,
   encodeLedgerKeySegment,
@@ -893,7 +894,7 @@ function createSuccessor(
  * barrier and coordinator authority must live in the same execution-ledger
  * table as every protected mutation. This store never deletes or resets a
  * barrier row; OPEN/CLOSED changes and CLOSED adoption always advance version.
- * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number}} options - Exact table dependencies.
+ * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number, localAdmission?: {requestId: string, conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}}} options - Exact table dependencies and optional trusted local schedule transaction.
  * @returns {Readonly<{
  *   get: (input: {appId: string}) => Promise<CoordinatorQuiescenceBarrierSnapshot | null>,
  *   prepareFreshAdmission: (input: {appId: string}) => Promise<Readonly<{barrier: CoordinatorQuiescenceBarrierSnapshot | null, conditionCheck: import('../base.js').TransactionConditionCheck}>>,
@@ -1093,13 +1094,40 @@ export function createCoordinatorQuiescenceBarrier(options) {
         barrier: successor,
       })
     );
+    // Only the holder can prepare these same-table cursor and ownership
+    // checks. The operator request never supplies database instructions.
+    const local = options.localAdmission;
+    // The local pause and selected revision are retained in the transition
+    // identity. A generic adopt/reopen (or a subsequent generic close) would
+    // erase that selection without checking or transferring the cursors.
+    // Keep read-only receipt replay above independent of the current owner.
+    if (
+      !local &&
+      (isLocalAdmission(predecessor) || isLocalAdmission(successor))
+    ) {
+      throw new TypeError('Local admission requires a schedule transaction.');
+    }
+    if (
+      local &&
+      (local.requestId !== stableRequestId ||
+        !isLocalAdmission(successor) ||
+        (predecessor?.state === 'CLOSED' && !isLocalAdmission(predecessor)))
+    ) {
+      throw new TypeError(
+        'Schedule transaction does not match the barrier request.',
+      );
+    }
     /** @type {unknown} */
     let writeError;
     try {
       await db.transactionWrite({
         tableName,
-        conditionChecks: [createCoordinatorAuthorityFence(authority)],
+        conditionChecks: [
+          createCoordinatorAuthorityFence(authority),
+          ...(local?.conditionChecks ?? []),
+        ],
         putRequests: [
+          ...(local?.putRequests ?? []),
           {
             keyName: KEY_NAME,
             sortKeyName: SORT_KEY_NAME,

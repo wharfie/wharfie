@@ -890,9 +890,7 @@ describe('wharfie ops run', () => {
       );
       expect(cancelled.status).toBe(0);
       expect(cancelled.stderr).toBe('');
-      const cancellationResponse = JSON.parse(
-        cancelled.stdout.trim().split('\n')[0],
-      );
+      const cancellationResponse = JSON.parse(cancelled.stdout);
       expect(cancellationResponse).toEqual({
         schemaVersion: 1,
         kind: 'wharfie.execution-ledger.cancel',

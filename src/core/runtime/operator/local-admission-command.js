@@ -1,0 +1,327 @@
+import { Command } from 'commander';
+import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import {
+  createLedgerServiceId,
+  createLedgerServiceLifecycle,
+  createLedgerServiceOwnership,
+} from '../../lib/db/tables/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
+import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
+import {
+  admissionRequestId,
+  localPause,
+  selectedLocalRevision,
+} from '../../lib/ledger/local-admission.js';
+import { createScheduleOccurrenceId } from '../../lib/ledger/schedule-occurrence.js';
+import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
+import { compareCanonicalStrings } from '../canonical-order.js';
+import {
+  getLocalServiceSessionPrincipalId,
+  getLocalServiceSessionScopeId,
+} from '../local-service-session.js';
+import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
+import {
+  SCHEDULE_MINUTE_MS,
+  SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
+  findDueScheduleOccurrences,
+  nearbyScheduleMinute,
+} from '../schedule-definition.js';
+import { LOCAL_ADMISSION_COMMAND } from '../services/local-admission.js';
+import { inspectLocalApplicationQuiescence } from '../services/local-application-quiescence.js';
+import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
+import {
+  resolveExecutionLedgerStoreConfiguration,
+  withExecutionLedger,
+} from './execution-ledger-store.js';
+import {
+  LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
+  sendLocalOwnerCommand,
+} from './local-owner-command.js';
+
+/**
+ * Never expose a sealed input or infer an admission from the cron expression.
+ * The last matching slot is shown only with its retained occurrence record.
+ * @param {ReturnType<typeof createScheduleControl>} store - Read-only schedule store.
+ * @param {import('../manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
+ * @param {number} minute - Observed UTC minute.
+ * @param {boolean} [carry] - The reviewed handoff preserves this calendar.
+ * @returns {Promise<Record<string, any>>} - Redacted scheduling evidence.
+ */
+export async function inspectScheduleWindow(
+  store,
+  binding,
+  minute,
+  carry = false,
+) {
+  const { appId, scheduleId, scheduleDefinition, definitionId } = binding;
+  const cursor = await store.getCursor({ appId, scheduleId });
+  const matches =
+    cursor?.definitionId === definitionId &&
+    cursor.revisionId === binding.revisionId;
+  const horizon = cursor && (matches || carry) ? cursor.horizon : minute;
+  const next = nearbyScheduleMinute(
+    scheduleDefinition,
+    Math.max(minute, horizon) + SCHEDULE_MINUTE_MS,
+    1,
+  );
+  const calendarMinute =
+    cursor && (matches || carry) && horizon > cursor.activationBoundary
+      ? nearbyScheduleMinute(scheduleDefinition, horizon, -1)
+      : null;
+  const previous =
+    cursor &&
+    calendarMinute !== null &&
+    calendarMinute > cursor.activationBoundary
+      ? calendarMinute
+      : null;
+  const lastWasLogin =
+    cursor?.loginOccurrenceId !== undefined &&
+    (previous === null || cursor.loginScheduledAt >= previous);
+  let last = null;
+  if (cursor && (matches || carry) && (lastWasLogin || previous !== null)) {
+    const occurrenceId = lastWasLogin
+      ? cursor.loginOccurrenceId
+      : createScheduleOccurrenceId({
+          appId,
+          scheduleId,
+          scheduledAt: /** @type {number} */ (previous),
+        });
+    const occurrence = await store.getOccurrence({ occurrenceId });
+    if (
+      !occurrence ||
+      occurrence.occurrenceId !== occurrenceId ||
+      occurrence.scheduleId !== scheduleId ||
+      occurrence.appId !== appId ||
+      occurrence.scheduledAt !==
+        (lastWasLogin ? cursor.loginScheduledAt : previous) ||
+      !!occurrence.cause.loginMode !== lastWasLogin ||
+      occurrence.definitionId !== cursor.definitionId
+    ) {
+      throw new Error('Cannot verify the last admitted schedule occurrence.');
+    }
+    last = {
+      scheduledAt: occurrence.scheduledAt,
+      runId: occurrence.runId,
+      skipped: occurrence.skipped,
+      ...(occurrence.cause.loginMode
+        ? { loginMode: occurrence.cause.loginMode }
+        : {}),
+    };
+  }
+  const overLimit =
+    minute - horizon >
+    SCHEDULE_MINUTE_MS * SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES;
+  const due =
+    !overLimit && minute > horizon
+      ? findDueScheduleOccurrences(scheduleDefinition, {
+          afterExclusiveMs: horizon,
+          throughInclusiveMs: minute,
+          minuteScanLimit: SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
+        })
+      : null;
+  return {
+    scheduleId,
+    timeZone: scheduleDefinition.timeZone ?? 'UTC',
+    runAtLogin: !!scheduleDefinition.runAtLogin,
+    revisionId: cursor?.revisionId ?? null,
+    horizon: cursor?.horizon ?? null,
+    binding: !cursor
+      ? 'inactive'
+      : matches
+        ? 'current'
+        : carry
+          ? 'transferable'
+          : 'different',
+    last,
+    due: due?.occurrences[0] ?? null,
+    earlierDueCount: due?.skipped?.count ?? 0,
+    overLimit,
+    next,
+  };
+}
+
+/**
+ * Inspect a retained pause even with the worker stopped. Mutations always
+ * require the live, exact resident. A lost reply never authorizes fallback to
+ * a direct store write or an unreviewed generation.
+ * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Selected sealed app.
+ * @param {'pause'|'resume'|'status'|'handoff'} action - Operation.
+ * @param {{ifVersion?: string, fromRevision?: string, resetSchedule?: string[]}} flags - Reviewed generation and handoff policy.
+ * @returns {Promise<Record<string, any>>} - Redacted report or receipt.
+ */
+async function operate(execution, action, flags) {
+  const { ifVersion: version, fromRevision, resetSchedule } = flags;
+  if (
+    action !== 'handoff' &&
+    (fromRevision !== undefined || resetSchedule !== undefined)
+  ) {
+    throw new TypeError(
+      'Only handoff accepts --from-revision and --reset-schedule.',
+    );
+  }
+  const { appId, revisionId } =
+    resolveManifestActivityExecutionIdentity(execution);
+  const configuration = resolveExecutionLedgerStoreConfiguration();
+  if (configuration.adapterName !== 'lmdb') {
+    throw new Error('Local admission requires LMDB.');
+  }
+  const serviceId = createLedgerServiceId({ appId });
+  if (action === 'status') {
+    if (version !== undefined) throw new TypeError('Status takes no version.');
+    const bindings = resolveManifestScheduleBindings(execution);
+    return await withExecutionLedger(
+      async (ledger, context) => {
+        const barrier = createCoordinatorQuiescenceBarrier(context);
+        const current = await barrier.get({ appId });
+        const paused = localPause(current);
+        const review = paused
+          ? await inspectScheduleHandoff(context, appId, paused, bindings)
+          : undefined;
+        const service = await createLedgerServiceLifecycle(context).get({
+          serviceId,
+        });
+        const quiescence = await inspectLocalApplicationQuiescence({
+          ledger,
+          appId,
+        });
+        const schedules = [];
+        const store = createScheduleControl(context);
+        const minute =
+          Math.floor(Date.now() / SCHEDULE_MINUTE_MS) * SCHEDULE_MINUTE_MS;
+        for (const binding of bindings) {
+          const carry =
+            review?.previous.has(binding.scheduleId) &&
+            !review.resetSchedules.includes(binding.scheduleId);
+          schedules.push(
+            await inspectScheduleWindow(store, binding, minute, carry),
+          );
+        }
+        if ((await barrier.get({ appId }))?.version !== current?.version) {
+          throw new Error('Admission changed during inspection. Retry status.');
+        }
+        return {
+          appId,
+          revisionId,
+          state: current?.state ?? 'OPEN',
+          version: current?.version ?? 0,
+          pausedRevisionId: paused?.revisionId ?? null,
+          selectedRevisionId: selectedLocalRevision(current),
+          resetSchedules: review?.resetSchedules ?? [],
+          lifecycle: service
+            ? { revisionId: service.revisionId, status: service.status }
+            : null,
+          quiescence,
+          schedules,
+        };
+      },
+      { configuration, readOnly: true },
+    );
+  }
+  if (
+    (action !== 'pause' && action !== 'resume' && action !== 'handoff') ||
+    version === undefined ||
+    !/^(0|[1-9]\d*)$/.test(version)
+  ) {
+    throw new TypeError(
+      'Use status, or pause/resume/handoff with --if-version <version>.',
+    );
+  }
+  const identity = { appId, revisionId, expectedVersion: Number(version) };
+  const request =
+    action === 'handoff'
+      ? {
+          ...identity,
+          action,
+          fromRevisionId: fromRevision ?? '',
+          resetSchedules: [...(resetSchedule ?? [])].sort(
+            compareCanonicalStrings,
+          ),
+        }
+      : { ...identity, action };
+  const requestId = admissionRequestId(request);
+  const sessionRoot = configuration.sessionPath;
+  const sessionId = await withExecutionLedger(
+    async (_ledger, context) => {
+      const owner = await createLedgerServiceOwnership(context).getOwnership({
+        serviceId,
+      });
+      const service = await createLedgerServiceLifecycle(context).get({
+        serviceId,
+      });
+      if (
+        !owner ||
+        owner.ownerKind !== 'resident' ||
+        owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
+        owner.principalId !== getLocalServiceSessionPrincipalId() ||
+        service?.sessionId !== owner.sessionId ||
+        service?.status !== 'READY' ||
+        service.revisionId !== revisionId
+      ) {
+        throw new Error(
+          'Admission changes require the ready local worker for this revision.',
+        );
+      }
+      return owner.sessionId;
+    },
+    { configuration, readOnly: true },
+  );
+  const receipt = await sendLocalOwnerCommand({
+    serviceId,
+    sessionId,
+    sessionRoot,
+    requestId,
+    command: LOCAL_ADMISSION_COMMAND,
+    request,
+    timeoutMs: LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
+  });
+  if (
+    receipt.appId !== appId ||
+    receipt.revisionId !== revisionId ||
+    receipt.state !== (action === 'pause' ? 'CLOSED' : 'OPEN') ||
+    !Number.isSafeInteger(receipt.version) ||
+    (receipt.version !== request.expectedVersion + 1 &&
+      !(action !== 'pause' && receipt.version === request.expectedVersion + 2))
+  ) {
+    throw new Error('Unverified admission receipt. Inspect status.');
+  }
+  return { appId, revisionId, state: receipt.state, version: receipt.version };
+}
+
+/**
+ * @param {{loadExecution: (options: Record<string, any>) => Promise<import('./durable-worker-command.js').DurableWorkerExecutionHandle>, includeDirOption?: boolean, processRef?: {exitCode: number | undefined}}} options - Source or embedded loader.
+ * @returns {Command} - Fresh operator command.
+ */
+export function createLocalAdmissionCommand(options) {
+  const command = new Command('admission')
+    .description('Inspect, pause, resume or hand off local workflow admission')
+    .argument('<action>', 'status, pause, resume or handoff')
+    .option('--if-version <version>', 'Exact version from admission status')
+    .option('--from-revision <id>', 'Paused source revision for handoff')
+    .option(
+      '--reset-schedule <ids...>',
+      'Accept new boundaries for exactly these changed schedules',
+    )
+    .option('--json', 'Print one compact JSON report');
+  if (options.includeDirOption)
+    command.option('--dir <dir>', 'Directory containing wharfie.app.js');
+  return command.action(async (action, flags) => {
+    try {
+      const result = await withOperatorStdoutReserved(async () => {
+        const loaded = await options.loadExecution(flags);
+        try {
+          return await operate(loaded.execution, action, flags);
+        } finally {
+          await loaded.cleanup?.();
+        }
+      });
+      console.log(JSON.stringify(result, null, flags.json ? 0 : 2));
+    } catch (error) {
+      console.error(
+        error instanceof Error
+          ? error.message
+          : 'Local admission operation failed.',
+      );
+      (options.processRef || process).exitCode = 1;
+    }
+  });
+}

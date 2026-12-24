@@ -1,0 +1,212 @@
+/* eslint-env jest */
+/* eslint-disable jsdoc/require-jsdoc */
+
+import { afterEach, expect, it } from '@jest/globals';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { prepareMacOSLoginAgent } from '../../scripts/macos-login-agent.js';
+import { createSha256Id } from '../../src/core/runtime/content-id.js';
+
+const itOnMac =
+  process.platform === 'darwin' && process.geteuid?.() ? it : it.skip;
+/** @type {string[]} */
+const owned = [];
+afterEach(() => {
+  for (const root of owned.splice(0))
+    rmSync(root, { recursive: true, force: true });
+});
+
+function fixture() {
+  const directory = realpathSync(
+    mkdtempSync(join(tmpdir(), "agent's $(false) test-")),
+  );
+  owned.push(directory);
+  const home = join(directory, 'home');
+  const appRoot = join(directory, 'app-data');
+  const dataRoot = join(directory, 'data');
+  for (const root of [home, appRoot, dataRoot])
+    mkdirSync(root, { mode: 0o700 });
+  const artifactIds = [
+    createSha256Id({ prefix: 'waf1', payload: readFileSync('/usr/bin/true') }),
+  ];
+  return {
+    directory,
+    label: 'io.wharfie.test',
+    appId: 'example',
+    appRootVariable: 'EXAMPLE_HOME',
+    home,
+    dataRoot,
+    appRoot,
+    artifactIds,
+  };
+}
+
+itOnMac(
+  'binds the agent and operator to the same literal paths and refuses a replaced volume or executable',
+  () => {
+    const options = fixture();
+    const { launcher, plist, binary } = prepareMacOSLoginAgent(options);
+    const definition = JSON.parse(
+      execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plist], {
+        encoding: 'utf8',
+      }),
+    );
+    expect(definition).toMatchObject({
+      ProgramArguments: ['/bin/sh', launcher, 'worker'],
+      LimitLoadToSessionType: 'Aqua',
+      RunAtLoad: true,
+      KeepAlive: false,
+      EnvironmentVariables: {
+        WHARFIE_DATA_ROOT: options.dataRoot,
+        EXAMPLE_HOME: options.appRoot,
+        HOME: options.home,
+      },
+    });
+    copyFileSync('/usr/bin/true', binary);
+    chmodSync(binary, 0o700);
+    const invoke = (
+      args = ['ops', 'list'],
+      env = definition.EnvironmentVariables,
+    ) =>
+      spawnSync('/bin/sh', [launcher, ...args], {
+        env,
+        encoding: 'utf8',
+        timeout: 3000,
+      }).status;
+    expect(invoke()).toBe(0);
+    expect(invoke(['worker'])).toBe(0);
+    expect(lstatSync(launcher).mode & 0o777).toBe(0o700);
+    expect(lstatSync(plist).mode & 0o777).toBe(0o600);
+    chmodSync(binary, 0o755);
+    expect(invoke()).toBe(78);
+    chmodSync(binary, 0o700);
+    const scratch = definition.EnvironmentVariables.TMPDIR;
+    const replaced = join(options.directory, 'old-scratch');
+    renameSync(scratch, replaced);
+    mkdirSync(scratch, { mode: 0o700 });
+    expect(invoke()).toBe(78);
+    rmSync(scratch, { recursive: true });
+    renameSync(replaced, scratch);
+    expect(invoke(['ops', 'worker'])).toBe(78);
+    expect(invoke(['ops', '--', 'worker'])).toBe(78);
+    expect(invoke(['ops', 'list'], { EXAMPLE_HOME: options.dataRoot })).toBe(
+      78,
+    );
+    const moved = join(options.directory, 'old');
+    renameSync(options.dataRoot, moved);
+    expect(invoke()).toBe(78);
+    mkdirSync(options.dataRoot, { mode: 0o700 });
+    expect(invoke(['worker'])).toBe(78);
+    expect(readdirSync(options.dataRoot)).toEqual([]);
+    rmSync(options.dataRoot, { recursive: true });
+    symlinkSync(moved, options.dataRoot);
+    expect(invoke()).toBe(78);
+    rmSync(options.dataRoot);
+    renameSync(moved, options.dataRoot);
+    expect(invoke()).toBe(0);
+    copyFileSync('/usr/bin/false', binary);
+    chmodSync(binary, 0o700);
+    expect(invoke()).toBe(78);
+    expect(invoke(['wharfie', 'worker', '--supervised', 'unused'])).toBe(78);
+  },
+);
+
+itOnMac(
+  'uses a private, minimal environment even when invoked from a shell',
+  () => {
+    const options = fixture();
+    const app = join(options.directory, 'app');
+    writeFileSync(app, '#!/bin/sh\n/usr/bin/env\n', { mode: 0o700 });
+    execFileSync('/usr/bin/codesign', ['--sign', '-', app], { timeout: 3000 });
+    const { launcher } = prepareMacOSLoginAgent({
+      ...options,
+      artifactIds: [
+        createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
+      ],
+    });
+    for (const args of [['ops', 'list'], ['worker']]) {
+      const output = execFileSync('/bin/sh', [launcher, ...args], {
+        env: {
+          PATH: '/wrong',
+          TMPDIR: '/wrong',
+          NODE_OPTIONS: 'private-sentinel',
+          OTHER: 'private-sentinel',
+        },
+        encoding: 'utf8',
+        timeout: 3000,
+      });
+      expect(output.trim().split('\n')).toEqual(
+        expect.arrayContaining([
+          `HOME=${options.home}`,
+          `WHARFIE_DATA_ROOT=${options.dataRoot}`,
+          `EXAMPLE_HOME=${options.appRoot}`,
+          `TMPDIR=${join(options.directory, 'tmp')}`,
+          'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
+        ]),
+      );
+      expect(output).not.toMatch(/wrong|private-sentinel/);
+    }
+  },
+);
+
+itOnMac(
+  'rejects the exact allowed bytes when the signing requirement fails',
+  () => {
+    const { launcher, binary } = prepareMacOSLoginAgent({
+      ...fixture(),
+      identityHash: 'A'.repeat(40),
+    });
+    copyFileSync('/usr/bin/true', binary);
+    chmodSync(binary, 0o700);
+    const result = spawnSync('/bin/sh', [launcher, 'ops', 'list'], {
+      env: {},
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    expect(result.status).toBe(78);
+    expect(result.stderr).toMatch(/^recovery-required:/);
+    expect(result.stderr).not.toContain('A'.repeat(40));
+  },
+);
+
+itOnMac(
+  'rejects private path and artifact policy errors before creating a profile',
+  () => {
+    const options = fixture();
+    for (const invalid of [
+      { artifactIds: [] },
+      { artifactIds: ['waf1_invalid'] },
+      { label: '../escape' },
+      { appRootVariable: 'WHARFIE_CONTROL_ROOT' },
+      { appRootVariable: 'X;false_HOME' },
+      { appRoot: options.appRoot + '/' },
+      { identityHash: '-' },
+    ]) {
+      expect(() =>
+        prepareMacOSLoginAgent({ ...options, ...invalid }),
+      ).toThrow();
+    }
+    chmodSync(options.dataRoot, 0o755);
+    expect(() => prepareMacOSLoginAgent(options)).toThrow(/owner-controlled/);
+    expect(readdirSync(options.directory).sort()).toEqual([
+      'app-data',
+      'data',
+      'home',
+    ]);
+  },
+);

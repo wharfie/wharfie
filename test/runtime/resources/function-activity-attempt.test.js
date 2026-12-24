@@ -6,13 +6,18 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { MessagePort } from 'node:worker_threads';
 
 import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
+import { transportDiagnosticFields } from '../../../src/core/runtime/activity-transport-diagnostic.js';
+import { localActivityWorkerGuard } from '../../../src/core/runtime/activity-worker-guard.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
 } from '../../../src/core/runtime/activity-protocol.js';
 import worker from '../../../src/core/lib/code-execution/worker.js';
+import { startActivityHelper } from '../../../src/core/lib/code-execution/activity-helper.js';
 import WharfieFunction, {
   ActivityAttemptEvidenceError,
   ActivityAttemptTransportError,
@@ -83,6 +88,48 @@ function deferred() {
     release = () => resolve(undefined);
   });
   return { promise, resolve: release };
+}
+
+/**
+ * Require a real rejection through the public exception wrapper, not just a
+ * matching string on the worker's local cause.
+ * @param {Promise<unknown>} execution - Attempt to observe.
+ * @param {Record<string, any>} expected - Required host observations.
+ * @param {typeof ActivityAttemptTransportError | typeof ActivityAttemptEvidenceError} [type] - Public error class.
+ */
+async function expectDiagnostic(
+  execution,
+  expected,
+  type = ActivityAttemptTransportError,
+) {
+  const error = await execution.catch((cause) => cause);
+  expect(error).toBeInstanceOf(type);
+  const { diagnostic } = transportDiagnosticFields(error);
+  expect(diagnostic).toEqual({
+    schemaVersion: 1,
+    elapsedMs: expect.any(Number),
+    ...expected,
+  });
+  expect(Number.isSafeInteger(diagnostic?.elapsedMs)).toBe(true);
+  expect(diagnostic?.elapsedMs).toBeGreaterThanOrEqual(0);
+}
+
+/**
+ * @param {(message: any) => boolean} matches - One host control to reject.
+ * @param {boolean} [drop] - Simulate a successful post with no delivery.
+ */
+function rejectControl(matches, drop = false) {
+  const post = MessagePort.prototype.postMessage;
+  jest.spyOn(MessagePort.prototype, 'postMessage').mockImplementation(
+    /** @this {MessagePort} */
+    function (/** @type {any} */ message, ...args) {
+      if (matches(message)) {
+        if (drop) return;
+        throw new Error('private-delivery-sentinel');
+      }
+      return Reflect.apply(post, this, [message, ...args]);
+    },
+  );
 }
 
 afterEach(async () => {
@@ -174,6 +221,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
             runtimeKeys: [
               'caller',
               'effects',
+              'helpers',
               'invocation',
               'logger',
               'signal',
@@ -189,6 +237,371 @@ describe('Function Activity Protocol v1 attempt execution', () => {
       expect(Object.isFrozen(evidence)).toBe(true);
     } finally {
       await fsp.rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it('keeps supervised helper output private and passes literal arguments and explicit environment only', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-helper-'));
+    const file = path.join(root, 'handler.js');
+    const name = 'helper-roundtrip';
+    const resource = new FunctionResource({
+      name,
+      properties: {
+        functionName: name,
+        entrypoint: { path: file, export: 'execute' },
+        buildTarget: currentBuildTarget(),
+      },
+    });
+    try {
+      await fsp.writeFile(
+        file,
+        `export async function execute(input, runtime) {
+          const run = runtime.helpers.run;
+          const request = {
+            executable: process.execPath,
+            args: ['-e', 'process.stderr.write(process.env.VALUE); process.stdout.write(JSON.stringify([process.argv[1], process.env.VALUE, process.env.HOME ?? null]))', '$(echo expanded)'],
+            env: { VALUE: 'private-value $HOME;=ok' },
+            timeoutMs: 5000,
+          };
+          const [arg, value, home] = JSON.parse(await run(request));
+          const errors = [];
+          for (const change of [
+            { executable: 'relative' },
+            { env: { VALUE: 'private-value\\nINJECTED=true' } },
+            { args: new Array(1) },
+            { args: Array(257).fill('x') },
+            { args: ['x'.repeat(65536)] },
+            { timeoutMs: 0 },
+            { timeoutMs: 2 ** 31 },
+            { args: ['-e', 'console.log(process.env.VALUE); process.exitCode = 17'] },
+            { args: ['-e', 'process.stdout.write("x".repeat(524289))'] },
+            { args: ['-e', 'setTimeout(() => {}, 5000)'], timeoutMs: 100 },
+          ]) {
+            try { await run({ ...request, ...change }); }
+            catch (error) { errors.push(error.message); }
+          }
+          return { arg, explicit: value === request.env.VALUE, home, errors };
+        }`,
+      );
+      const evidence = await WharfieFunction.runPreparedActivityAttempt(
+        name,
+        { codeString: await resource.esbuild() },
+        startFrame(name),
+      );
+      expect(evidence.terminal.result).toEqual({
+        arg: '$(echo expanded)',
+        explicit: true,
+        home: null,
+        errors: [
+          ...Array(7).fill('Activity helper: invalid.'),
+          'Activity helper: failed.',
+          'Activity helper: output-limit.',
+          'Activity helper: timeout.',
+        ],
+      });
+      expect(evidence.frames.map((frame) => frame.type)).toEqual([
+        'start',
+        'completed',
+      ]);
+      expect(JSON.stringify(evidence)).not.toContain('private-value');
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('withholds the launch lease if interruption crosses a pending group pin', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'helper-pin-'));
+    const marker = path.join(root, 'started');
+    const gate = deferred();
+    const pin = deferred();
+    let interrupted = false;
+    try {
+      const helper = startActivityHelper(
+        {
+          executable: process.execPath,
+          args: ['-e', "require('fs').writeFileSync('started', 'yes')"],
+          env: {},
+          timeoutMs: 5000,
+        },
+        root,
+        async () => {
+          pin.resolve();
+          await gate.promise;
+        },
+        () => interrupted,
+      );
+      await pin.promise;
+      interrupted = true;
+      gate.resolve();
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'interrupted',
+      });
+      await expect(fsp.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      gate.resolve();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an ordinary terminal racing an unawaited helper and reaps it', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'pending-helper-'));
+    const file = path.join(root, 'handler.js');
+    const marker = path.join(root, 'started');
+    const name = 'unawaited-helper';
+    const resource = new FunctionResource({
+      name,
+      properties: {
+        functionName: name,
+        entrypoint: { path: file, export: 'execute' },
+        buildTarget: currentBuildTarget(),
+      },
+    });
+    try {
+      await fsp.writeFile(
+        file,
+        `import { existsSync } from 'node:fs';
+        export async function execute(input, runtime) {
+          const request = {
+            executable: process.execPath,
+            args: ['-e', "require('fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 10000)", ${JSON.stringify(marker)}],
+            env: {}, timeoutMs: 8000,
+          };
+          runtime.helpers.run(request).catch(() => {});
+          await runtime.helpers.run(request).catch(() => {});
+          while (!existsSync(${JSON.stringify(marker)})) await new Promise(r => setTimeout(r, 10));
+          return 'unexpected success';
+        }`,
+      );
+      await expectDiagnostic(
+        WharfieFunction.runPreparedActivityAttempt(
+          name,
+          { codeString: await resource.esbuild() },
+          startFrame(name, { deadlineUnixMs: Date.now() + 4000 }),
+        ),
+        {
+          category: 'protocol-invalid',
+          stage: 'execution',
+          startFrame: 'sent',
+          terminalFrame: 'none',
+        },
+        ActivityAttemptEvidenceError,
+      );
+      const pid = Number(await fsp.readFile(marker, 'utf8'));
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])(
+    'reports a lost helper reply without using stdout as evidence (silent: %s)',
+    async (drop) => {
+      expect.hasAssertions();
+      const name = 'lost-helper-reply';
+      const symbol = getActivityAttemptProtocolSymbol(name);
+      const codeString = `
+      const execute = async ({transport}) => {
+        await transport.runHelper({
+          executable: process.execPath,
+          args: ['-e', 'console.log("private-output")'],
+          env: {}, timeoutMs: 5000,
+        });
+      };
+      execute.supportsHelpers = true;
+      globalThis[Symbol.for(${JSON.stringify(symbol)})] = execute;
+    `;
+      rejectControl(
+        (msg) => msg?.kind === 'activity-attempt-helper-result',
+        drop,
+      );
+      await expectDiagnostic(
+        WharfieFunction.runPreparedActivityAttempt(
+          name,
+          { codeString },
+          startFrame(name, { deadlineUnixMs: Date.now() + 9000 }),
+        ),
+        {
+          category: 'helper-delivery-failed',
+          stage: 'execution',
+          startFrame: 'sent',
+          terminalFrame: 'none',
+        },
+      );
+    },
+    15_000,
+  );
+
+  it('never grants a launch lease when group publication fails', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'pin-failure-'));
+    const guard = Object.assign(new AbortController(), {
+      beforeHelperStart: jest.fn(async () => {
+        throw new Error('private publication failure');
+      }),
+    });
+    const name = 'helper-publication-failure';
+    const marker = path.join(root, 'started');
+    const symbol = getActivityAttemptProtocolSymbol(name);
+    const codeString = `
+      const execute = ({transport}) => transport.runHelper({
+        executable: process.execPath,
+        args: ['-e', "require('fs').writeFileSync(process.argv[1], 'yes')", ${JSON.stringify(marker)}],
+        env: {}, timeoutMs: 5000,
+      });
+      execute.supportsHelpers = true;
+      globalThis[Symbol.for(${JSON.stringify(symbol)})] = execute;
+    `;
+    const before = new Set(worker._getOwnedSandboxRoots());
+    try {
+      await expectDiagnostic(
+        localActivityWorkerGuard.run(guard, () =>
+          WharfieFunction.runPreparedActivityAttempt(
+            name,
+            { codeString },
+            startFrame(name),
+          ),
+        ),
+        {
+          category: 'helper-termination-failed',
+          stage: 'execution',
+          startFrame: 'sent',
+          terminalFrame: 'none',
+          termination: 'failed',
+        },
+      );
+      expect(guard.beforeHelperStart).toHaveBeenCalledTimes(1);
+      expect(guard.signal.reason.code).toBe('worker-termination-unconfirmed');
+      await expect(fsp.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      for (const dir of worker._getOwnedSandboxRoots()) {
+        if (!before.has(dir))
+          await fsp.rm(dir, { recursive: true, force: true });
+      }
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reaps a TERM-resistant writer before returning from a wedged worker', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-writer-'));
+    const file = path.join(root, 'handler.js');
+    const marker = path.join(root, 'writing');
+    const lock = path.join(root, 'lock.db');
+    const db = new DatabaseSync(lock);
+    const name = 'helper-worker-wedge';
+    const controller = new AbortController();
+    const writer = `
+      const db = new (require('node:sqlite').DatabaseSync)(${JSON.stringify(lock)});
+      db.exec('BEGIN IMMEDIATE');
+      process.on('SIGTERM', () => {});
+      require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+      setTimeout(() => db.close(), 10000);
+    `;
+    const program = `
+      require('node:child_process').spawn(process.execPath,
+        ['-e', ${JSON.stringify(writer)}], {stdio: 'ignore'});
+    `;
+    try {
+      await fsp.writeFile(
+        file,
+        `export async function execute(input, runtime) {
+          runtime.helpers.run({
+            executable: process.execPath,
+            args: ['-e', ${JSON.stringify(program)}],
+            env: {},
+            timeoutMs: 8000,
+          }).catch(() => {});
+          while (true) {}
+        }`,
+      );
+      const resource = new FunctionResource({
+        name,
+        properties: {
+          functionName: name,
+          entrypoint: { path: file, export: 'execute' },
+          buildTarget: currentBuildTarget(),
+        },
+      });
+      const execution = WharfieFunction.runPreparedActivityAttempt(
+        name,
+        { codeString: await resource.esbuild() },
+        startFrame(name),
+        { signal: controller.signal, cancellationGraceMs: 25 },
+      );
+      const check = expectDiagnostic(execution, {
+        category: 'cancellation-grace-timeout',
+        stage: 'execution',
+        startFrame: 'sent',
+        terminalFrame: 'none',
+      });
+      try {
+        await waitForPath(marker, 5000);
+        expect(() => db.exec('BEGIN IMMEDIATE')).toThrow(/locked/);
+      } finally {
+        controller.abort();
+        await check;
+      }
+      db.exec('BEGIN IMMEDIATE; ROLLBACK');
+      const pid = Number(await fsp.readFile(marker, 'utf8'));
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+      db.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fences the coordinator and retains scratch if group absence cannot be established', async () => {
+    const name = 'helper-unknown';
+    const symbol = getActivityAttemptProtocolSymbol(name);
+    const codeString = `
+      const execute = async ({transport}) => {
+        await transport.runHelper({
+          executable: process.execPath, args: ['-e', ''], env: {}, timeoutMs: 5000,
+        });
+      };
+      execute.supportsHelpers = true;
+      globalThis[Symbol.for(${JSON.stringify(symbol)})] = execute;
+    `;
+    const guard = new AbortController();
+    const before = new Set(worker._getOwnedSandboxRoots());
+    const kill = process.kill;
+    let launched = false;
+    jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid < 0 && signal === 0) {
+        if (launched) {
+          throw Object.assign(new Error('private-probe-error'), {
+            code: 'EIO',
+          });
+        }
+        launched = true;
+      }
+      return kill(pid, signal);
+    });
+    try {
+      await expectDiagnostic(
+        localActivityWorkerGuard.run(guard, () =>
+          WharfieFunction.runPreparedActivityAttempt(
+            name,
+            { codeString },
+            startFrame(name),
+          ),
+        ),
+        {
+          category: 'helper-termination-failed',
+          stage: 'execution',
+          startFrame: 'sent',
+          terminalFrame: 'none',
+          termination: 'failed',
+        },
+      );
+      expect(guard.signal.reason.code).toBe('worker-termination-unconfirmed');
+      const retained = worker
+        ._getOwnedSandboxRoots()
+        .filter((root) => !before.has(root));
+      expect(retained).toHaveLength(1);
+      await fsp.access(retained[0]);
+      await fsp.rm(retained[0], { recursive: true });
+    } finally {
+      jest.restoreAllMocks();
     }
   });
 
@@ -471,6 +884,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
   });
 
   it('rejects malformed component frames instead of accepting bundle-supplied aggregate evidence', async () => {
+    expect.hasAssertions();
     const activityId = `fabricated-evidence-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
     )}`;
@@ -492,13 +906,20 @@ describe('Function Activity Protocol v1 attempt execution', () => {
         };
     `;
 
-    await expect(
+    await expectDiagnostic(
       WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString },
         startFrame(activityId),
       ),
-    ).rejects.toBeInstanceOf(ActivityAttemptEvidenceError);
+      {
+        category: 'protocol-invalid',
+        stage: 'execution',
+        startFrame: 'sent',
+        terminalFrame: 'none',
+      },
+      ActivityAttemptEvidenceError,
+    );
   });
 
   it('rejects lifecycle frames that bypass the authenticated runner closure', async () => {
@@ -590,19 +1011,171 @@ describe('Function Activity Protocol v1 attempt execution', () => {
   });
 
   it('bounds a bundle that never reports private wrapper readiness', async () => {
+    expect.hasAssertions();
     const activityId = `never-ready-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
     )}`;
 
-    await expect(
+    await expectDiagnostic(
       WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString: 'while (true) {}' },
         startFrame(activityId),
         { readyTimeoutMs: 25 },
       ),
-    ).rejects.toBeInstanceOf(ActivityAttemptTransportError);
+      {
+        category: 'ready-timeout',
+        stage: 'startup',
+        startFrame: 'not-sent',
+        terminalFrame: 'none',
+      },
+    );
   });
+
+  it('reports a missed deadline separately from cancellation grace', async () => {
+    expect.hasAssertions();
+    const activityId = 'unresponsive-deadline';
+    const symbol = getActivityAttemptProtocolSymbol(activityId);
+    const codeString = `globalThis[Symbol.for(${JSON.stringify(symbol)})] =
+      async () => { await new Promise(() => {}); };`;
+    await expectDiagnostic(
+      WharfieFunction.runPreparedActivityAttempt(
+        activityId,
+        { codeString },
+        startFrame(activityId, { deadlineUnixMs: Date.now() + 1000 }),
+        { cancellationGraceMs: 25 },
+      ),
+      {
+        category: 'deadline-exceeded',
+        stage: 'execution',
+        startFrame: 'sent',
+        terminalFrame: 'none',
+      },
+    );
+  });
+
+  it.each([
+    ['pre-cancel', 'cancel-delivery-failed', 'not-sent', 'dispatch'],
+    ['start', 'start-delivery-failed', 'unknown', 'dispatch'],
+    ['cancel', 'cancel-delivery-failed', 'sent', 'execution'],
+  ])(
+    'records only what the host knew when delivery of %s failed',
+    async (control, category, startFrameState, stage) => {
+      expect.hasAssertions();
+      const activityId = 'interrupted-dispatch';
+      const symbol = getActivityAttemptProtocolSymbol(activityId);
+      const codeString = `globalThis[Symbol.for(${JSON.stringify(symbol)})] =
+        async () => { await new Promise(() => {}); };`;
+      rejectControl(
+        (message) =>
+          (control === 'pre-cancel' &&
+            message?.kind === 'activity-attempt-pre-cancel') ||
+          (message?.kind === 'activity-attempt-host-frame' &&
+            message.frame.type === control),
+      );
+      await expectDiagnostic(
+        WharfieFunction.runPreparedActivityAttempt(
+          activityId,
+          { codeString },
+          startFrame(activityId),
+          {
+            signal: AbortSignal.abort(new Error('private-cancel-sentinel')),
+            cancellationGraceMs: 5000,
+          },
+        ),
+        {
+          category,
+          stage,
+          startFrame: startFrameState,
+          terminalFrame: 'none',
+        },
+      );
+    },
+  );
+
+  it('retains a failed effect reply while deferred host operations settle', async () => {
+    expect.hasAssertions();
+    const activityId = 'effect-reply';
+    const symbol = getActivityAttemptProtocolSymbol(activityId);
+    const codeString = `globalThis[Symbol.for(${JSON.stringify(symbol)})] =
+      async ({ startFrame, transport }) => {
+        await transport.onComponentFrame({
+          protocol: 'wharfie.activity', protocolVersion: 1,
+          type: 'effect-request', attemptId: startFrame.attemptId,
+          sequence: 1, effectId: 'request', capability: 'test-store',
+          operation: 'get', input: {}, requestedReplayProperties: ['idempotent'],
+        });
+        await new Promise(() => {});
+      };`;
+    rejectControl(
+      (message) => message?.kind === 'activity-attempt-effect-rejected',
+    );
+    await expectDiagnostic(
+      WharfieFunction.runPreparedActivityAttempt(
+        activityId,
+        { codeString },
+        startFrame(activityId, { deadlineUnixMs: Date.now() + 3000 }),
+        {
+          handleEffect: async () => {
+            throw new Error('private-effect-sentinel');
+          },
+        },
+      ),
+      {
+        category: 'effect-delivery-failed',
+        stage: 'execution',
+        startFrame: 'sent',
+        terminalFrame: 'none',
+      },
+      ActivityAttemptEvidenceError,
+    );
+  });
+
+  it.each(['ack-failed', 'component-sink-failed', 'runner-failed'])(
+    'rejects terminal evidence on %s even after accepting the frame',
+    async (category) => {
+      expect.hasAssertions();
+      const activityId = 'terminal-acknowledgement';
+      const symbol = getActivityAttemptProtocolSymbol(activityId);
+      const codeString = `globalThis[Symbol.for(${JSON.stringify(symbol)})] =
+        async ({ startFrame, transport }) => {
+          const frame = {
+            protocol: 'wharfie.activity', protocolVersion: 1,
+            type: 'completed', attemptId: startFrame.attemptId,
+            sequence: 1, result: 'private-terminal-sentinel',
+          };
+          await transport.onComponentFrame(frame);
+          ${category === 'runner-failed' ? 'await transport.onComponentFrame({ ...frame, sequence: 2 });' : ''}
+        };`;
+      if (category === 'ack-failed') {
+        rejectControl(
+          (message) => message?.kind === 'activity-attempt-component-ack',
+        );
+      }
+      const options =
+        category === 'component-sink-failed'
+          ? {
+              onComponentFrame: () => {
+                throw new Error('private-sink-sentinel');
+              },
+            }
+          : {};
+      await expectDiagnostic(
+        WharfieFunction.runPreparedActivityAttempt(
+          activityId,
+          { codeString },
+          startFrame(activityId),
+          options,
+        ),
+        {
+          category,
+          stage: 'closing',
+          startFrame: 'sent',
+          terminalFrame: 'accepted',
+        },
+      );
+    },
+  );
 
   it('records a host cancellation frame and returns only a verified cancelled terminal', async () => {
     const root = await fsp.mkdtemp(
@@ -634,21 +1207,24 @@ describe('Function Activity Protocol v1 attempt execution', () => {
       },
     });
     const controller = new AbortController();
-    const abortTimer = setTimeout(() => {
-      const error = new Error('requested by test');
-      Object.assign(error, {
-        code: 'test-cancelled',
-        details: { source: 'function-activity-attempt.test.js' },
-      });
-      controller.abort(error);
-    }, 25);
-
     try {
       const evidence = await WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString: await resource.esbuild() },
         startFrame(activityId),
-        { signal: controller.signal, cancellationGraceMs: 250 },
+        {
+          signal: controller.signal,
+          cancellationGraceMs: 250,
+          onComponentFrame: (frame) => {
+            if (frame.type !== 'log') return;
+            controller.abort(
+              Object.assign(new Error('requested by test'), {
+                code: 'test-cancelled',
+                details: { source: 'function-activity-attempt.test.js' },
+              }),
+            );
+          },
+        },
       );
 
       expect(evidence.status).toBe('cancelled');
@@ -668,7 +1244,6 @@ describe('Function Activity Protocol v1 attempt execution', () => {
       );
       expect(evidence.transcript.cancelRequested).toBe(true);
     } finally {
-      clearTimeout(abortTimer);
       await fsp.rm(root, { force: true, recursive: true });
     }
   });
@@ -709,7 +1284,9 @@ describe('Function Activity Protocol v1 attempt execution', () => {
         activityId,
         { codeString: await resource.esbuild() },
         startFrame(activityId),
-        { signal: controller.signal, cancellationGraceMs: 250 },
+        // This test needs time for a cold worker to load the bundle before
+        // receiving the pre-cancel. Wedged startup has a separate watchdog test.
+        { signal: controller.signal, cancellationGraceMs: 2000 },
       );
 
       expect(evidence.status).toBe('cancelled');
@@ -757,7 +1334,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
       const evidence = await WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString: await resource.esbuild() },
-        startFrame(activityId, { deadlineUnixMs: Date.now() + 100 }),
+        startFrame(activityId, { deadlineUnixMs: Date.now() + 1000 }),
         { cancellationGraceMs: 250 },
       );
 
@@ -884,6 +1461,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
   });
 
   it('treats a terminal without runner closure as transport uncertainty', async () => {
+    expect.hasAssertions();
     const activityId = `terminal-without-close-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
     )}`;
@@ -903,13 +1481,19 @@ describe('Function Activity Protocol v1 attempt execution', () => {
         };
     `;
 
-    await expect(
+    await expectDiagnostic(
       WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString },
         startFrame(activityId),
       ),
-    ).rejects.toBeInstanceOf(ActivityAttemptTransportError);
+      {
+        category: 'post-terminal-close-timeout',
+        stage: 'closing',
+        startFrame: 'sent',
+        terminalFrame: 'accepted',
+      },
+    );
   }, 15_000);
 
   it('terminates an uncooperative one-shot worker without affecting a concurrent attempt', async () => {
@@ -955,11 +1539,12 @@ describe('Function Activity Protocol v1 attempt execution', () => {
         }),
         { signal: controller.signal, cancellationGraceMs: 50 },
       );
-      // This expectation starts before the sibling attempt and is awaited below.
-      // eslint-disable-next-line jest/valid-expect
-      const blockedExpectation = expect(blocked).rejects.toBeInstanceOf(
-        ActivityAttemptTransportError,
-      );
+      const blockedExpectation = expectDiagnostic(blocked, {
+        category: 'cancellation-grace-timeout',
+        stage: 'execution',
+        startFrame: 'sent',
+        terminalFrame: 'none',
+      });
       await waitForPath(markerPath);
       controller.abort(new Error('stop'));
       const completed = WharfieFunction.runPreparedActivityAttempt(

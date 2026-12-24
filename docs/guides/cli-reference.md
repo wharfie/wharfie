@@ -124,10 +124,10 @@ arguments.
 A workflow contains one to 64 ordered `activity`, `timer`, or `signal` steps.
 Activity input is exactly the workflow input, a JSON literal, or one named
 earlier step's output. A schedule names one workflow in the same immutable
-revision, carries static JSON input, and uses a canonical five-field UTC cron
-expression. Its initial policies are fixed to `missed: 'latest'` and
-`overlap: 'allow'`. Each cron field is only `*` or a strictly ascending
-comma-separated numeric set; ranges, steps, names, macros, seconds, timezones,
+revision, carries static JSON input, and uses a canonical five-field cron
+expression (UTC unless `timeZone` is set). Use `missed: 'latest'` and either `overlap: 'allow'` or
+`overlap: 'coalesce'`. Each cron field is only `*` or a strictly ascending
+comma-separated numeric set; ranges, steps, names, macros, seconds, inline zones,
 and Sunday alias `7` are rejected. A manifest may declare at most 128 schedules
 in 1 MiB, each static input is limited to 256 KiB, and the resident fails closed
 instead of partially evaluating a catch-up window longer than 527,040 minutes
@@ -135,7 +135,8 @@ instead of partially evaluating a catch-up window longer than 527,040 minutes
 executing physical work serially; each due occurrence advances its cursor and
 admits its ordinary workflow run atomically. Branches and managed-effect
 workflow successors remain unsupported. See
-[Application Structure](./application-structure.md) for the exact shape.
+[calendar and login behavior](./application-structure.md#choose-a-calendar-and-login-behavior)
+for the exact shape, daylight-saving rules and opt-in macOS `runAtLogin`.
 
 The application ID, activity keys, and other logical IDs use lowercase kebab
 case: `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`, with at most 63 ASCII bytes. Wharfie
@@ -277,6 +278,37 @@ activation kind, and activation lifecycle fields. It does not echo inputs or
 internal payload references. Run-level cancellation is available after the
 workflow has been created.
 
+### Limit one workflow activity
+
+Set `timeoutMs` on an activity step in the v4 manifest to give each physical
+attempt a budget. For example:
+
+```js
+{
+  id: 'page',
+  kind: 'activity',
+  activity: 'read-page',
+  input: { kind: 'workflow-input' },
+  timeoutMs: 60_000,
+}
+```
+
+The budget is a positive safe integer in milliseconds. It starts at the
+durable `STARTED` event, includes worker startup and excludes time spent in
+the queue. The sealed plan fixes the budget. Handlers can check
+`runtime.invocation.deadlineUnixMs` and pass `runtime.signal` to cooperative
+operations. Grace, worker termination and cleanup can extend past the deadline.
+Omitting `timeoutMs` keeps the existing behavior.
+
+`inspect --json` shows the absolute `deadlineUnixMs` on each timed attempt.
+A verified expiry ends the run as `FAILED` with invocation
+`terminalType: "deadline-exceeded"`. No successor or retry is scheduled.
+`output --confirm-sensitive-output` includes the structured deadline error.
+If a worker ignores the signal and no verified transcript closes, the run
+stays `BLOCKED`: an attempt diagnostic of `deadline-exceeded` records a
+watchdog observation only. A timeout does not undo writes or stop arbitrary
+subprocesses.
+
 ## Run a packaged workflow in the foreground
 
 When the manifest declares `cli.durable`, the packaged top-level `run` command
@@ -300,6 +332,19 @@ closed until an operator retains the exact inspection, independently confirms
 replacement, and performs the explicit confirmed takeover-and-release.
 Packaged `start` remains admission-only, and packaged `worker` remains the
 explicit long-lived resident.
+
+When `run` hosts the workflow itself, it drives **only that name**, including
+its timers and recovery. It does not activate schedules, advance missed
+minutes, start webhook listeners or pick up other queued work. Another
+invocation can follow the same name, signal it or cancel it. Start a separate
+workflow or submit a manual activity after the temporary host exits, or use
+`wharfie worker` to serve the entire application.
+
+The temporary host still checks all unresolved writers. If another attempt
+fences the named workflow, the workflow stays queued and the host reports
+the conflict. If the named workflow itself becomes `BLOCKED`, `run` exits
+with status 1 so the operator can inspect and recover it. Neither outcome
+creates a terminal result.
 
 Direct packaged activity execution is now nested under `activity`:
 
@@ -396,6 +441,192 @@ and worker commands without any source-directory override:
   --idempotency-key <stable-workflow-key> --input '{"who":"cli-user"}'
 <app> wharfie worker
 ```
+
+### Pause, drain and switch revisions
+
+Use the **same local LMDB data root** for the worker and every command.
+`wharfie ops admission` accepts `--dir` for a prepared source checkout.
+The packaged form is `<app> wharfie admission` and uses its embedded revision.
+
+```bash
+wharfie ops admission status --dir ./path/to/app --json
+<app> wharfie admission status --json
+<app> wharfie admission pause --if-version <observed-version> --json
+<app> wharfie admission status --json
+```
+
+`status` reads an existing store, even when the worker is stopped. It reports
+the inspected revision, last recorded service lifecycle, admission state and
+version (zero before the first pause), outstanding runs and a bounded sample
+of blockers. `revisionId` identifies the inspecting build. `selectedRevisionId`
+identifies the revision allowed to admit new work after resume or handoff.
+It is null before selection and while paused. A recorded `READY` alone does
+not prove liveness. For each schedule, `horizon` is the last consumed UTC
+minute, `last` is an occurrence
+verified against the retained binding, `due` is the latest unconsumed minute,
+`earlierDueCount` counts older pending slots, and `next` is the next calendar
+match. Calendar times are Unix milliseconds. A null match is limited to the
+366-day search window. `overLimit` flags a recovery window too long to evaluate.
+`timeZone` reports the effective calendar and `runAtLogin` the login policy.
+`last.loginMode` and `inspect` distinguish a separate login run (`only`) from
+a calendar slot fulfilling both triggers (`catch-up`). The OS login token
+is private. `due` and `next` describe the calendar, not future logins.
+
+Changes require the exact ready worker. `pause` rejects fresh starts, activity
+submissions, webhook admissions and schedule mutations. Accepted work drains;
+signals, cancellation and exact replays remain available. A restart keeps
+admission closed. To continue on the same revision, run
+`<app> wharfie admission resume --if-version <paused-version> --json`.
+After a lost reply, inspect status. A replacement may have adopted the pause
+at a higher version without reopening it.
+
+For a local upgrade or rollback:
+
+1. Pause with the old worker running. Wait for `CLOSED` and
+   `quiescence.quiescent: true`. A `BLOCKED` attempt is still outstanding.
+   Inspect and resolve it before switching. Stop the old worker gracefully.
+2. Start the candidate worker on the same store. It checks quiescence and stays
+   paused. Inspect status with the candidate. Check `pausedRevisionId`, `version`,
+   the transferable horizons and the exact `resetSchedules` list.
+3. Authorize the switch from the candidate:
+
+   ```bash
+   <candidate> wharfie admission handoff --from-revision <pausedRevisionId> \
+     --if-version <version> --json
+   ```
+
+   If `resetSchedules` is nonempty, append `--reset-schedule <id> [more-ids...]`
+   only after reviewing every addition, removal or change to the cron, zone,
+   input, workflow name or policies. Changed and new calendars begin at the switch
+   minute, exclusively. Unchanged calendars carry the old horizon and admit
+   the latest missed slot once. Inspect the new worker's status and runs.
+
+Use the same procedure in reverse for rollback. Before handoff commits, the
+old revision can instead be restarted and resumed. After reopening, fresh
+work is pinned to the selected revision. Use binaries that support this
+protocol on both sides. Local pause and handoff support at most 94 distinct
+schedule names across the two revisions. This flow does not switch systemd
+units or migrate a revision-bound supervisor profile.
+
+### Supervise one packaged worker
+
+By default, an abrupt exit with an `ACTIVE` coordinator requires inspected
+recovery. For a local macOS or Linux worker with private LMDB storage, the
+same supervising process can opt into one-host recovery. Classify
+[every activity](application-structure.md#fence-new-writers-after-an-uncertain-attempt)
+and launch writing descendants only through
+[supervised helpers](application-structure.md#run-a-supervised-local-helper).
+Keep application-level write locks. Use a fixed absolute executable path,
+`WHARFIE_DATA_ROOT` and a private `0700` directory outside the application
+and its stores. Run the supervisor as the storage owner.
+
+From a Wharfie checkout, after confirming a clean initial state:
+
+```sh
+umask 077
+export WHARFIE_DATA_ROOT=/absolute/path/to/data
+mkdir -m 700 /absolute/path/to/private-session
+/bin/sh scripts/supervise-local-worker.sh /absolute/path/to/app \
+  --enroll-supervisor /absolute/path/to/private-session/worker.json
+```
+
+The [reference parent](../../scripts/supervise-local-worker.sh) starts
+`<app> wharfie worker --enroll-supervisor <file>` once. This creates a
+private `0600` profile and runs the worker. Only that **same parent** can
+restart it with `<app> wharfie worker --supervised <file>`. The script
+attempts this once after a killed child (shell status 137). Send `TERM` to
+the parent to request a drain. Configure the outer manager to leave the
+parent stopped on exit (no `KeepAlive` restart loop). This is separate from
+the installed Linux `service` commands.
+
+Restart requires the same boot, supervisor, revision and physical stores,
+the exact durable authority and readiness records, exclusive ownership and
+confirmed teardown of the old process, helper group and both endpoints.
+See [ADR 0046](../architecture/decisions/0046-supervised-local-resident-replacement.md).
+An abandoned attempt stays uncertain and conflicting writers stay queued.
+
+**Exit 78 (`recovery-required`): stop automatic relaunch.** Keep the same
+executable and root. Determine whether a healthy owner is still serving.
+If so, leave it in control. Otherwise confirm all prior runners and writing
+descendants have stopped, reacquire application exclusion and check writes.
+Keep the exact inspection in a private directory:
+
+```sh
+umask 077
+<app> wharfie coordinator inspect --json > authority.json
+```
+
+Only for an inspected, stranded `ACTIVE` authority, after confirming
+replacement, fence it and release the temporary successor:
+
+```sh
+<app> wharfie coordinator takeover --inspection-file authority.json \
+  --coordinator-id <fresh-temporary-id> --request-id <stable-request-id> \
+  --confirm-authority-replacement
+<app> wharfie coordinator inspect --json
+```
+
+For a lost reply replay the identical command and inspection. Confirm
+`RELEASED` before a fresh enrollment. Preserve old profiles for review;
+use a new profile name after a parent change, reboot, inspected takeover
+or revision swap. Never use enrollment to bypass a failed proof. Inspect
+blocked runs separately for [reconciliation or retirement](#retire-an-unknown-workflow-outcome).
+
+### Bind a macOS login worker
+
+The checkout includes a [reference LaunchAgent](../../scripts/macos-login-agent.js)
+for a single trusted user. It runs the supervisor above once per Aqua login.
+`RunAtLoad` starts the process; only schedules with `runAtLogin: true` request
+work on login. The worker records one login per schedule and GUI session. A
+restart or upgrade in that session does not trigger it again. See
+[calendar and login observation](../architecture/decisions/0048-calendar-and-login-observation.md).
+
+Prepare an empty deployment directory, a Wharfie data directory and an
+application data directory (all owned by the user, mode `0700`). Use physical
+absolute paths. Keep the scripts and logs private, outside the app source
+and both stores. From the checkout, with the reviewed package receipt's
+`artifactId` and the signing fingerprint used for that build:
+
+```js
+import { prepareMacOSLoginAgent } from './scripts/macos-login-agent.js';
+
+const { launcher, plist, binary } = prepareMacOSLoginAgent({
+  directory: '/absolute/private/deployment',
+  label: 'io.example.worker',
+  appId: 'example',
+  home: '/absolute/user/home',
+  dataRoot: '/absolute/private/wharfie-data',
+  appRoot: '/absolute/private/example-data',
+  appRootVariable: 'EXAMPLE_HOME',
+  artifactIds: [process.env.ARTIFACT_ID],
+  identityHash: process.env.SIGNING_FINGERPRINT,
+});
+```
+
+This prepares files only. Review the plist with `plutil -lint` and inspect
+the launcher before loading it. Stage a private, single-link `0700` copy of
+the executable and rename it to `binary` (`app` in the deployment directory).
+The launcher checks the exact bytes and signature on every start, including
+a supervised replacement. Omitting `identityHash` still checks the artifact
+and signature but allows ad-hoc builds. Those do not establish a stable
+[signing identity](#package-the-app).
+
+Load the reviewed plist in the user's `gui/<uid>` domain. It requests a
+90-second shutdown allowance and leaves the job stopped on exit. Run
+`/absolute/private/deployment/launch.sh ops admission status --json` and
+`launch.sh ops list --json` against the same worker. The launcher binds
+`HOME`, `WHARFIE_DATA_ROOT`, the named app root, private `TMPDIR` and system
+`PATH`; it rejects conflicting root settings and replaced directories with
+exit 78. Use `ops` for packaged operator commands, not for starting a worker.
+
+For a planned switch, allow both exact artifact IDs in the reviewed profile.
+[Pause and drain](#pause-drain-and-switch-revisions), signal the parent with
+`TERM`, confirm `STOPPED` and `RELEASED`, then unload the agent. Replace the
+executable by rename at the same path, reload, inspect and hand off. Rollback
+uses the same sequence. A new parent gets a new enrollment file. Keep prior
+witnesses for recovery. If a pin fails, inspect the deployment before trying
+again. Check application permissions from the actual login job on each build;
+matching signatures alone do not prove access.
 
 ## Manage a Linux service
 
@@ -549,7 +780,7 @@ rows as framework-owned continuations without Activity Protocol or authored
 code dispatch. A timer's persisted deadline is not recomputed after restart;
 if no matching resident is running, it remains waiting until one resumes.
 There is no public timer-fire command. Managed-effect workflow successors,
-schedule pause/resume controls, multi-host leases, and heartbeats remain
+per-schedule pause, multi-host leases and heartbeats remain
 unsupported. The reserved framework-only `CONTINUATION` row remains
 fail-closed repair authority, not a signal queue or user-code dispatch
 request.
@@ -572,6 +803,8 @@ wharfie ops output --app-id <app-id> --run-id <run-id> \
   --confirm-sensitive-output [--json]
 wharfie ops inspect --run-id <run-id>
 wharfie ops recover --run-id <run-id> --confirm-runner-stopped
+wharfie ops retire-unknown --run-id <run-id> --decision-file <decision.json> \
+  --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript [--json]
 wharfie ops reconcile --run-id <run-id> --reconciliation-id <stable-id> \
   --evidence-file <host-transcript.json> --confirm-runner-stopped [--reason <text>]
 wharfie ops reconcile-effect --run-id <run-id> --effect-id <effect-id> --reconciliation-id <stable-id> --confirm-runner-stopped
@@ -590,6 +823,8 @@ directly under its reserved operator namespace:
   --confirm-sensitive-output [--json]
 <app> wharfie inspect --run-id <run-id>
 <app> wharfie recover --run-id <run-id> --confirm-runner-stopped
+<app> wharfie retire-unknown --run-id <run-id> --decision-file <decision.json> \
+  --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript [--json]
 <app> wharfie reconcile --run-id <run-id> --reconciliation-id <stable-id> \
   --evidence-file <host-transcript.json> --confirm-runner-stopped [--reason <text>]
 <app> wharfie reconcile-effect --run-id <run-id> --effect-id <effect-id> --reconciliation-id <stable-id> --confirm-runner-stopped
@@ -614,7 +849,61 @@ Human and JSON listing omit payloads, evidence, fencing tokens, and filesystem
 paths.
 
 `inspect` identifies every historical physical attempt without revealing its
-fence. Pass the exact app/run/attempt IDs to source `logs`, or the run/attempt
+fence. For an abandoned attempt, `inspect --json` can include an optional
+`attempts[].diagnostic` in the v8 run view. For example:
+
+```json
+{
+  "schemaVersion": 1,
+  "category": "ready-timeout",
+  "stage": "startup",
+  "startFrame": "not-sent",
+  "terminalFrame": "none",
+  "elapsedMs": 5032
+}
+```
+
+`startFrame` describes the host send, not handler execution. A bundle can run
+initializers before `ready`, and `sent` does not establish receipt. Likewise,
+`terminalFrame: "buffered"` or `"accepted"` does not establish a closed,
+verified transcript. For example, `post-terminal-close-timeout` means the
+wrapper did not finish in time. A normal handler exception with a verified
+terminal is `FAILED`, not a transport failure.
+
+`elapsedMs` measures time from sandbox preparation to the host observation.
+When available, `exitClass` distinguishes `zero` from `nonzero`, and
+`interruption: "resident-drain"` identifies an expired workflow shutdown
+allowance. A recovered `STARTED` attempt reports unknown frames; older
+transport failures without a specific observation report `transport-unknown`.
+These diagnostics never authorize retry or reconciliation. Worker stdout and
+stderr are drained privately; use the framed activity logger for retained logs.
+
+If the wrapper closed and the host confirmed worker exit, an error removing
+private scratch produces one `[worker:cleanup]` warning on the host's stderr.
+The original transcript still goes through normal verification and ledger
+fencing. The warning is separate from retained activity logs and `inspect`.
+Removal has a five-second wait limit of its own and may finish later.
+
+`worker-termination-failed` and `worker-termination-timeout` mean the host
+could not confirm worker exit. If a different failure came first, the diagnostic
+keeps its original category and adds `termination: "failed"` or `"timeout"`.
+After an unsuccessful stop or five seconds without confirmation, the local
+resident stops accepting work and reports a failure to its supervisor. The
+local coordinator stays `ACTIVE` even if the thread later exits. A native call
+may keep the process alive. Stop the old process and its helpers, then use
+the inspected coordinator takeover procedure before starting a replacement.
+Takeover alone does not resolve an uncertain attempt.
+
+For [supervised helpers](application-structure.md#run-a-supervised-local-helper)
+the host also requires confirmation that the helper's process group has
+disappeared. A lost confirmation fences the local coordinator just like a
+lost worker exit. `helper-launch-failed`, `helper-delivery-failed` and
+`helper-termination-failed` distinguish transport failures from the exit
+status of a program. After host death verify group exit and reacquire the
+application's own write lock before an inspected handoff. A killed parent
+alone does not exclude a writing descendant.
+
+Pass the exact app/run/attempt IDs to source `logs`, or the run/attempt
 IDs to the packaged command. Source log inspection does not load current app
 source; the packaged command uses its embedded app identity. Both require
 `--confirm-sensitive-output` before opening storage because messages and fields
@@ -682,6 +971,47 @@ newly applied. `cancel` instead emits a redacted schema-v1 cancellation result
 containing the request ID, outcome, delivery state, and safe lifecycle statuses.
 Without `--json`, these commands use the compact human-oriented table and
 message format shown above.
+
+## Retire an unknown workflow outcome
+
+Use `reconcile` when a verified host transcript is available. Otherwise, to
+end scheduling for one **blocked workflow activity**:
+
+1. Stop admission and all runners and writing descendants. Check the external
+   destination under exclusion. Preserve a private reference to that check.
+   Resolve stranded coordinator ownership through inspected takeover first.
+2. Use `inspect --run-id <run-id> --json`. Check the run is `BLOCKED`, the
+   invocation `UNCERTAIN` and the current attempt `ABANDONED`. Copy the run
+   version, attempt ID and the `uncertaintyEventId` from the corresponding
+   `workflow-activity-became-uncertain` history item.
+3. Write one private regular JSON file (mode `0600`, owned by the operator,
+   one link, no symlink, at most 4096 bytes including the decision's bounded
+   representation). For example, substituting the inspected values:
+
+   ```json
+   {
+     "runId": "<run-id>",
+     "expectedVersion": 4,
+     "attemptId": "<attempt-id>",
+     "uncertaintyEventId": "<uncertainty-event-id>",
+     "requestId": "handoff-01",
+     "effectCheckRef": "verification-01",
+     "reason": "Verified destination under lock; original result unavailable"
+   }
+   ```
+
+4. Run the `retire-unknown` command above with all three confirmations.
+   The command requires exclusive local LMDB ownership. For a lost reply,
+   use the identical decision, request ID and operator identity. The JSON
+   reply contains `applied` and a verified `view`. Replay reports `false`.
+   If the head changed before the decision, inspect and review it again.
+
+`RETIRED_UNKNOWN` ends scheduling and removes this run as an upgrade
+blocker. It does not supply a terminal, redispatch work, undo a write or
+authorize a managed-effect retry. Earlier outputs remain readable; the
+attempt and uncertain cursor are retained. Inspection shows the handoff
+identities and time; the private reason and check reference remain in the
+ledger. Verify both upgrade and rollback readers support this status.
 
 ## Reconcile an uncertain effect
 
@@ -776,8 +1106,10 @@ workflow attempt requires the matching earlier durable cancellation request
 on that exact attempt and the corresponding host cancellation frame and
 reason. A cancellation recorded only after a workflow attempt became uncertain
 prevents continuation but cannot authorize a historical cancelled transcript.
-`deadline-exceeded` evidence remains unsupported until a persisted deadline
-decision exists.
+Only a workflow activity with a persisted deadline can reconcile
+`deadline-exceeded`. Its exact deadline must occur no later than abandonment
+and no host cancel frame may have been accepted. Time passing after loss of
+the reporter cannot establish expiry.
 
 The V10 ledger carries forward cancellation by the active local owner. During
 `wharfie ops run`, the first `SIGINT` or `SIGTERM` becomes a durable request
@@ -793,9 +1125,13 @@ wharfie ops cancel --run-id <run-id> --request-id <stable-request-id>
 
 Reuse the same request ID after a lost response. For a manual run, the owner
 persists durable intent before delivery and reports `delivery: "started"` only
-after that handoff begins. A timeout, stale or moved owner, unavailable
-endpoint, inactive or wrong run, idle resident, or resident executing another
-manual run reports no delivery and never falls back to a direct ledger write.
+after that handoff begins. After a timeout, dropped or invalid reply, or
+handler failure, the client rereads the exact run once. Only the matching
+durable request establishes acceptance. `delivery: "unconfirmed"` means
+the client cannot establish physical delivery; the handler may still be
+running. Inspect the run before retrying. No transport failure triggers
+another signal or a fallback ledger write. A moved owner, inactive or wrong
+run, idle resident, or resident executing another manual run refuses delivery.
 The local transport is deliberately unsupported on Windows.
 
 That active-attempt-only restriction remains deliberate for manual runs. A
@@ -819,7 +1155,7 @@ historical log retrieval is available through `logs`, and explicitly confirmed
 exact-run logical output retrieval is available through `output` while
 `inspect` stays redacted. The same resident observes exact-revision schedules
 and performs latest-only catch-up after a restart. Managed-effect workflow
-successors and schedule pause/resume inspection remain unsupported. Live log
+successors remain unsupported. Use `admission status` for local schedules. Live log
 tail, search, and redaction remain absent. The manual bounded
 recovery and reconciliation paths have prior real subprocess and relocated-SEA
 crash coverage across request, start, destination commit, payload publication,
@@ -890,6 +1226,17 @@ Packaging creates target-specific Node SEA executables. Target machines do not
 need a preinstalled Node runtime, container runtime, or hosted Wharfie service.
 Add `--self-deployable` when the operator SEA should carry an authenticated
 Linux x64 glibc SEA for the packaged deployment command.
+
+For consistent macOS identity across releases, pass
+`--macos-signing-identity <fingerprint>` to `wharfie app package`. Use the
+full 40-hex certificate fingerprint from `security find-identity -v -p codesigning`,
+not a name, shortened hash or password. Select at least one Darwin target.
+The exact matching identity signs `io.wharfie.app.<app-id>`. A missing or
+ambiguous identity, a failed signature check or a mismatched artifact record
+stops publication. There is no ad-hoc fallback for a pin. Without this option
+the signing identifier remains derived from the unsigned executable bytes.
+Keep credentials out of the manifest. Compare `codesign -d -r-` on the old,
+new and rollback binaries and test actual access in the intended login session.
 
 By default, success writes a human summary. With `--json`, it writes exactly
 one schema-version 1 `wharfie.application.package` JSON receipt. Its
@@ -1037,11 +1384,11 @@ replacement and independently verified cleanup.
 
 ## Manifest and packaging limits
 
-The v4 manifest exposes the bounded plain-data workflow and UTC schedule
+The v4 manifest exposes the bounded plain-data workflow and calendar schedule
 definitions above. Its public start and operator commands handle activity,
 persisted timer, and current-wait signal continuations, while the exact-revision
 resident admits due scheduled workflow runs. Branches, an early-signal inbox,
-managed-effect workflow successors, schedule pause/resume controls, arbitrary
+managed-effect workflow successors, per-schedule pause, arbitrary
 packaging assets, signing credentials, and other build secrets remain
 unsupported.
 External activity packages must be pinned as exact descriptors such as

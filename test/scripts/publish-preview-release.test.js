@@ -135,29 +135,40 @@ function companionPackageMetadata() {
   };
 }
 
-function packLocalPackage(packageRoot) {
-  const outputDir = mkdtempSync(
-    path.join(os.tmpdir(), 'wharfie-publisher-real-pack-'),
-  );
+function packLocalPackages(outputDir) {
   const command = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const stdout = execFileSync(
     command,
-    ['pack', '--json', '--ignore-scripts', '--pack-destination', outputDir],
+    [
+      'pack',
+      './',
+      './packages/aws',
+      '--offline',
+      '--json',
+      '--ignore-scripts',
+      '--pack-destination',
+      outputDir,
+    ],
     {
-      cwd: packageRoot,
+      cwd: process.cwd(),
       env: { ...process.env, npm_config_cache: path.join(outputDir, 'cache') },
       encoding: 'utf8',
       maxBuffer: 20 * 1024 * 1024,
-      timeout: 120_000,
+      timeout: 25_000,
     },
   );
   const results = JSON.parse(stdout);
-  if (!Array.isArray(results) || results.length !== 1) {
-    throw new Error('npm pack did not produce one local package.');
+  if (!Array.isArray(results) || results.length !== 2) {
+    throw new Error('npm pack did not produce both local packages.');
   }
+  const read = (name) => {
+    const entry = results.find((item) => item.name === name);
+    if (!entry) throw new Error(`npm pack did not produce ${name}.`);
+    return readFileSync(path.join(outputDir, entry.filename));
+  };
   return {
-    outputDir,
-    bytes: readFileSync(path.join(outputDir, results[0].filename)),
+    coreTarball: read('@wharfie/wharfie'),
+    companionTarball: read('@wharfie/aws'),
   };
 }
 
@@ -1100,22 +1111,20 @@ describe('preview publication reconciliation', () => {
     expect(candidate.assets).toHaveLength(6);
   });
 
+  // This integration case launches npm and compresses the full workspace.
+  // Bound the subprocess inside the test budget, including time for cleanup.
   it('accepts the real npm pack archive format for both workspace packages', async () => {
-    const core = packLocalPackage(process.cwd());
-    const companion = packLocalPackage(
-      path.join(process.cwd(), 'packages', 'aws'),
+    const outputDir = mkdtempSync(
+      path.join(os.tmpdir(), 'wharfie-publisher-real-pack-'),
     );
-    roots.push(core.outputDir, companion.outputDir);
-    const artifactDir = writeCandidate({
-      coreTarball: core.bytes,
-      companionTarball: companion.bytes,
-    });
+    roots.push(outputDir);
+    const artifactDir = writeCandidate(packLocalPackages(outputDir));
     roots.push(artifactDir);
 
     await expect(
       loadPreviewReleaseCandidate(artifactDir, { expectedCommit: COMMIT }),
     ).resolves.toMatchObject({ npmArtifact: { package: '@wharfie/wharfie' } });
-  });
+  }, 30_000);
 
   it('rejects a release candidate without the AWS companion handoff', async () => {
     const artifactDir = writeCandidate({ companion: false });

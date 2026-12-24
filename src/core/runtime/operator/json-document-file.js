@@ -39,16 +39,26 @@ function sameFileObservation(before, after) {
  * included in an error.
  * @param {unknown} filePath - Host path to the JSON document.
  * @param {string} [label] - Human-readable document label.
+ * @param {{privateFile?: boolean}} [options] - Require a single-link owner-only operator decision.
  * @returns {Promise<Record<string, any>>} - Parsed JSON object.
  */
 export async function readOperatorJsonObjectFile(
   filePath,
   label = 'operator JSON document',
+  options = {},
 ) {
   const path = requireFilePath(filePath, label);
+  const privateFile = options.privateFile === true;
+  const limit = privateFile ? 4096 : OPERATOR_JSON_DOCUMENT_MAX_BYTES;
+  const owner = privateFile ? process.geteuid?.() : undefined;
+  if (privateFile && (!fsConstants.O_NOFOLLOW || owner === undefined)) {
+    throw new Error(`${label} requires local file ownership checks.`);
+  }
   const handle = await open(
     path,
-    fsConstants.O_RDONLY | fsConstants.O_NONBLOCK,
+    fsConstants.O_RDONLY |
+      fsConstants.O_NONBLOCK |
+      (privateFile ? fsConstants.O_NOFOLLOW : 0),
   );
   /** @type {unknown} */
   let primaryError;
@@ -61,12 +71,15 @@ export async function readOperatorJsonObjectFile(
       throw new Error(`${label} file must be a regular file.`);
     }
     if (
-      before.size < 0n ||
-      before.size > BigInt(OPERATOR_JSON_DOCUMENT_MAX_BYTES)
+      privateFile &&
+      (before.nlink !== 1n ||
+        before.uid !== BigInt(owner ?? -1) ||
+        (before.mode & 0o7777n) !== 0o600n)
     ) {
-      throw new RangeError(
-        `${label} file must not exceed ${OPERATOR_JSON_DOCUMENT_MAX_BYTES} bytes.`,
-      );
+      throw new Error(`${label} requires a private mode 0600 file.`);
+    }
+    if (before.size < 0n || before.size > BigInt(limit)) {
+      throw new RangeError(`${label} file must not exceed ${limit} bytes.`);
     }
 
     const bytes = Buffer.alloc(Number(before.size));

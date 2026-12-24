@@ -7,6 +7,7 @@ import {
 } from '../../lib/db/tables/execution-ledger.js';
 import {
   WorkflowCursorDisposition,
+  assertWorkflowRunId,
   createWorkflowRunId,
 } from '../../lib/ledger/workflow-execution-contract.js';
 import {
@@ -18,6 +19,9 @@ import {
 } from '../../lib/db/tables/ledger-service-lifecycle.js';
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
 import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
+import { ResidentWorkerDrainExpired } from '../activity-transport-diagnostic.js';
+import { localActivityWorkerGuard } from '../activity-worker-guard.js';
+import { createLocalWriterFence } from '../local-writer-fence.js';
 import { assertArtifactId } from '../artifact-record.js';
 import {
   assertApplicationStateStoreIsolation,
@@ -73,6 +77,13 @@ import {
 } from '../local-store-host.js';
 import { LocalStoreWaitAbortedError } from '../../lib/db/lmdb-holder-lock.js';
 import { createLedgerService } from './ledger-service.js';
+import {
+  LOCAL_ADMISSION_COMMAND,
+  changeLocalAdmission,
+  checkLocalWorkerSelection,
+} from './local-admission.js';
+import { openLocalResidentSupervision } from './local-resident-supervision.js';
+import { reconstructResidentExecutionHistory } from './resident-execution-reconstruction.js';
 import { runResidentScheduleObserver } from './resident-schedule-observer.js';
 import { openWorkflowWebhookServer } from './workflow-webhook-server.js';
 
@@ -85,7 +96,7 @@ export const RESIDENT_ACTIVITY_DEFAULT_POLL_INTERVAL_MS = 1_000;
 export const RESIDENT_ACTIVITY_DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 export const RESIDENT_ACTIVITY_READY_WORK_LIMIT = 50;
 
-/** @typedef {{kind: 'manual', runId: string} | {kind: 'workflow', runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}} | {kind: 'timer', runId: string, workflowId: string, planId: string, timerId: string, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}}} ResidentRunnableWork */
+/** @typedef {{kind: 'manual', runId: string, activityId: string} | {kind: 'workflow', runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}} | {kind: 'timer', runId: string, workflowId: string, planId: string, timerId: string, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}}} ResidentRunnableWork */
 
 /**
  * @param {unknown} value - Candidate abort signal.
@@ -699,7 +710,11 @@ async function resolveRunnableLocator(options) {
         invocation.status === InvocationStatus.RUNNABLE &&
         invocation.updatedAt === options.row.availableAt
       ) {
-        return { kind: 'manual', runId: view.run.runId };
+        return {
+          kind: 'manual',
+          runId: view.run.runId,
+          activityId: invocation.activityId,
+        };
       }
       await repairStaleReadyWorkLocator(options);
       return null;
@@ -786,7 +801,11 @@ async function resolveRunnableLocator(options) {
       invocation.activityId === recoveringManual.activityId &&
       invocation.generation === recoveringManual.generation &&
       invocation.status === InvocationStatus.RUNNABLE
-      ? { kind: 'manual', runId: view.run.runId }
+      ? {
+          kind: 'manual',
+          runId: view.run.runId,
+          activityId: invocation.activityId,
+        }
       : null;
   }
 
@@ -959,9 +978,11 @@ async function resolveRunnableLocator(options) {
  * every candidate is rebuilt and all execution authority comes from the
  * ordinary cursor-guarded claim inside its dedicated runner.
  * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Ready-work inputs.
+ * @param {import('../local-writer-fence.js').LocalWriterFence | undefined} writerFence - Optional uncertainty policy.
+ * @param {string | undefined} foregroundRunId - Restrict even recovery and stale locator repair to this workflow.
  * @returns {Promise<ResidentRunnableWork | null>} - Next runnable activation.
  */
-async function findRunnableWork(options) {
+async function findRunnableWork(options, writerFence, foregroundRunId) {
   /** @type {string | undefined} */
   let cursor;
   do {
@@ -975,10 +996,29 @@ async function findRunnableWork(options) {
     if (options.signal?.aborted) return null;
     for (const row of ready.items) {
       if (options.signal?.aborted) return null;
+      if (foregroundRunId !== undefined && row.runId !== foregroundRunId) {
+        continue;
+      }
       // Deliberately serial: one held local owner performs at most one physical
       // attempt at a time in this first persistent-worker vertical.
       // eslint-disable-next-line no-await-in-loop
       const work = await resolveRunnableLocator({ ...options, row });
+      if (writerFence && row.kind === 'RECOVERY') {
+        await writerFence.refresh(row.runId);
+      }
+      if (
+        writerFence &&
+        work &&
+        work.kind !== 'timer' &&
+        !writerFence.allows(work.activityId)
+      ) {
+        if (foregroundRunId !== undefined) {
+          throw new Error(
+            'An unresolved writer prevents this workflow activity. The run remains queued.',
+          );
+        }
+        continue;
+      }
       if (work) return work;
     }
     cursor = ready.nextCursor;
@@ -991,7 +1031,7 @@ async function findRunnableWork(options) {
  * resident owner. It hosts the authenticated submission/cancellation endpoint,
  * consumes exact ready work serially, and drains an active attempt during
  * graceful shutdown.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: typeof runPersistedDurableManifestWorkflowActivity, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
+ * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: typeof runPersistedDurableManifestWorkflowActivity, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration.
  * @returns {Promise<Readonly<{processed: number}>>} - Graceful drain summary.
  */
@@ -1023,6 +1063,10 @@ export async function runResidentActivityWorker(
     );
   }
   const binding = resolveManifestActivityExecutionBinding(options.execution);
+  const { foregroundRunId } = options;
+  if (foregroundRunId !== undefined) {
+    assertWorkflowRunId(foregroundRunId, 'foregroundRunId');
+  }
   if (options.artifactId !== undefined) {
     assertArtifactId(options.artifactId, 'resident activity worker artifactId');
   }
@@ -1037,9 +1081,12 @@ export async function runResidentActivityWorker(
   }
   const externalSignal = resolveOptionalAbortSignal(options.signal);
   const workerCancellation = new AbortController();
-  const signal = externalSignal
-    ? AbortSignal.any([externalSignal, workerCancellation.signal])
-    : workerCancellation.signal;
+  const workerGuard = localActivityWorkerGuard.getStore();
+  const signal = AbortSignal.any([
+    workerCancellation.signal,
+    ...(externalSignal ? [externalSignal] : []),
+    ...(workerGuard ? [workerGuard.signal] : []),
+  ]);
   if (options.onReady !== undefined && typeof options.onReady !== 'function') {
     throw new TypeError(
       'Resident activity worker onReady must be a function when provided.',
@@ -1055,6 +1102,10 @@ export async function runResidentActivityWorker(
   }
   const pollIntervalMs = resolvePollInterval(options.pollIntervalMs);
   const drainTimeoutMs = resolveDrainTimeout(options.drainTimeoutMs);
+  const writerFence = await createLocalWriterFence(
+    options.ledger,
+    binding.identity,
+  );
   const runActivity =
     options.runActivity || runPersistedDurableManifestActivity;
   const runWorkflowActivity =
@@ -1133,6 +1184,23 @@ export async function runResidentActivityWorker(
   };
   /** @type {unknown} */
   let scheduleObserverError;
+  // Order local pause/resume commands with schedule observations, not with
+  // physical attempts. A close must not turn a prepared schedule transaction
+  // into a worker failure. The durable generation still fences every start.
+  let admissionTail = Promise.resolve();
+  /**
+   * @template T
+   * @param {() => Promise<T>} operation - One observation or barrier change.
+   * @returns {Promise<T>} - The operation's own result.
+   */
+  function serializeAdmission(operation) {
+    const result = admissionTail.then(operation);
+    admissionTail = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
   const scheduleObserverDone = Promise.resolve()
     .then(
       async () =>
@@ -1142,6 +1210,8 @@ export async function runResidentActivityWorker(
           ...(artifactId === undefined ? {} : { artifactId }),
           controlContext: options.controlContext,
           ownership: options.owner.ownership,
+          serializeAdmission,
+          ...(foregroundRunId === undefined ? {} : { ownershipOnly: true }),
           signal,
           onWorkflowReady: wake,
           onReady: () => settleScheduleReady(true),
@@ -1190,6 +1260,42 @@ export async function runResidentActivityWorker(
    * @returns {Promise<Record<string, any>>} - Redacted command response.
    */
   const handleOwnerCommand = async (command) => {
+    // A second CLI may follow the same run or deliver its signal/cancel.
+    // Do not trust an envelope requestId as proof of the target.
+    if (foregroundRunId !== undefined) {
+      const target =
+        command.command === RESIDENT_WORKFLOW_START_COMMAND
+          ? createWorkflowRunId({
+              appId: binding.identity.appId,
+              idempotencyKey: command.request.idempotencyKey,
+            })
+          : command.command === RESIDENT_WORKFLOW_SIGNAL_COMMAND ||
+              command.command === EXECUTION_LEDGER_CANCEL_OWNER_COMMAND
+            ? command.request.runId
+            : undefined;
+      if (target !== foregroundRunId) {
+        throw new Error('Foreground owner only accepts its named workflow.');
+      }
+    }
+    if (command.command === LOCAL_ADMISSION_COMMAND) {
+      return await serializeAdmission(async () => {
+        if (
+          !acceptingCommands ||
+          !(await stillOwnsService()) ||
+          signal.aborted
+        ) {
+          throw new Error('Resident not available for admission changes.');
+        }
+        return await changeLocalAdmission({
+          ledger: options.ledger,
+          controlContext: options.controlContext,
+          execution: binding.execution,
+          ownership: options.owner.ownership,
+          request: command.request,
+          requestId: command.requestId,
+        });
+      });
+    }
     if (command.command === RESIDENT_ACTIVITY_SUBMIT_COMMAND) {
       const request = normalizeSubmitRequest(command.request);
       if (
@@ -1402,7 +1508,7 @@ export async function runResidentActivityWorker(
         scheduleReady,
         signal,
       );
-      if (!signal.aborted && schedulesReady) {
+      if (!signal.aborted && schedulesReady && foregroundRunId === undefined) {
         webhookServer = await openWorkflowWebhookServer({
           webhooks: binding.identity.manifest.webhooks,
           env: webhookEnv,
@@ -1426,23 +1532,27 @@ export async function runResidentActivityWorker(
     }
     while (!signal.aborted) {
       wakePending = false;
-      const work = await findRunnableWork({
-        ledger: options.ledger,
-        appId: binding.identity.appId,
-        revisionId: binding.identity.revisionId,
-        manifestIdentity: binding.identity,
-        recoverActivity,
-        recoverWorkflowActivity,
-        recoverManagedEffects,
-        controlContext: options.controlContext,
-        ...(options.applicationStateConfiguration === undefined
-          ? {}
-          : {
-              applicationStateConfiguration:
-                options.applicationStateConfiguration,
-            }),
-        ...(signal === undefined ? {} : { signal }),
-      });
+      const work = await findRunnableWork(
+        {
+          ledger: options.ledger,
+          appId: binding.identity.appId,
+          revisionId: binding.identity.revisionId,
+          manifestIdentity: binding.identity,
+          recoverActivity,
+          recoverWorkflowActivity,
+          recoverManagedEffects,
+          controlContext: options.controlContext,
+          ...(options.applicationStateConfiguration === undefined
+            ? {}
+            : {
+                applicationStateConfiguration:
+                  options.applicationStateConfiguration,
+              }),
+          ...(signal === undefined ? {} : { signal }),
+        },
+        writerFence,
+        foregroundRunId,
+      );
       if (signal?.aborted) break;
       if (work) {
         const { runId } = work;
@@ -1480,16 +1590,7 @@ export async function runResidentActivityWorker(
           if (drainTimer || attemptCancellation.signal.aborted) return;
           drainTimer = setTimeout(() => {
             attemptCancellation.abort(
-              Object.assign(
-                new Error(
-                  `Resident shutdown drain expired for durable run ${runId}.`,
-                ),
-                {
-                  name: 'ResidentWorkerDrainExpired',
-                  code: 'resident-worker-drain-expired',
-                  details: { runId, drainTimeoutMs },
-                },
-              ),
+              new ResidentWorkerDrainExpired(runId, drainTimeoutMs),
             );
           }, drainTimeoutMs);
         };
@@ -1560,6 +1661,7 @@ export async function runResidentActivityWorker(
             });
             processed += 1;
           }
+          if (writerFence && !signal.aborted) await writerFence.refresh(runId);
         } finally {
           signal?.removeEventListener('abort', requestBoundedDrain);
           if (drainTimer) clearTimeout(drainTimer);
@@ -1637,7 +1739,7 @@ export async function runResidentActivityWorker(
  * attempt drain. After the bounded grace period, manual work uses its durable
  * cancellation path while workflow work is physically interrupted and then
  * settles conservatively without inventing cancellation authority.
- * @param {{execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, onStoreHeld?: 'refuse'|'wait'}} options - Local resident service request. While another process holds the store, a resident refuses at once (LocalServiceSessionActiveError), or, when onStoreHeld is 'wait', waits a bounded time first.
+ * @param {{execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, onStoreHeld?: 'refuse'|'wait', supervision?: import('./local-resident-supervision.js').LocalSupervisorRequest}} options - Local resident service request. While another process holds the store, a resident refuses at once (LocalServiceSessionActiveError), or, when onStoreHeld is 'wait', waits a bounded time first.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration; foreground drivers pass an empty environment.
  * @returns {Promise<Readonly<{processed: number}>>} - Worker drain summary.
  */
@@ -1647,6 +1749,15 @@ export async function runLocalResidentActivityService(
 ) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('runLocalResidentActivityService requires options.');
+  }
+  const { foregroundRunId } = options;
+  if (foregroundRunId !== undefined) {
+    assertWorkflowRunId(foregroundRunId, 'foregroundRunId');
+    if (options.supervision !== undefined) {
+      throw new TypeError(
+        'A foreground run cannot take over a supervised worker.',
+      );
+    }
   }
   const binding = resolveManifestActivityExecutionBinding(options.execution);
   if (options.artifactId !== undefined) {
@@ -1679,9 +1790,21 @@ export async function runLocalResidentActivityService(
     applicationStateConfiguration,
     configuration,
   );
+  const supervision = options.supervision
+    ? await openLocalResidentSupervision({
+        request: options.supervision,
+        identity: binding.identity,
+        configuration,
+        destination: applicationStateConfiguration,
+      })
+    : undefined;
 
   return await withExecutionLedger(
     async (ledger, controlContext) => {
+      // The exclusive native holder is already held. Inspect before any new
+      // session can replace the prior durable owner or publish STARTING.
+      const predecessor = await supervision?.inspect(controlContext);
+      await checkLocalWorkerSelection(ledger, controlContext, binding.identity);
       const lifecycle = createLedgerServiceLifecycle({
         db: controlContext.db,
         tableName: controlContext.tableName,
@@ -1739,7 +1862,8 @@ export async function runLocalResidentActivityService(
           coordinatorId: owner.sessionId,
           ledger,
           context: controlContext,
-          handler: async (boundLedger) => {
+          ...(predecessor ? { predecessor } : {}),
+          handler: async (boundLedger, authority) => {
             if (signal?.aborted) return Object.freeze({ processed: 0 });
             try {
               applicationStateReadiness =
@@ -1757,12 +1881,28 @@ export async function runLocalResidentActivityService(
               throw error;
             }
             if (signal?.aborted) return Object.freeze({ processed: 0 });
+            if (supervision) {
+              await reconstructResidentExecutionHistory({
+                ledger: boundLedger,
+                appId: binding.identity.appId,
+                currentRevisionId: binding.identity.revisionId,
+                coordinatorAuthority: authority,
+                signal,
+              });
+              if (signal?.aborted) return Object.freeze({ processed: 0 });
+              await supervision.arm(
+                authority,
+                applicationStateReadiness,
+                owner.ownership,
+              );
+            }
             // Preparation precedes worker construction: its schedule observer
             // can admit work before the command endpoint publishes READY.
             return await runResidentActivityWorker(
               {
                 ledger: boundLedger,
                 execution: binding.execution,
+                ...(foregroundRunId === undefined ? {} : { foregroundRunId }),
                 ...(artifactId === undefined ? {} : { artifactId }),
                 controlContext,
                 owner,

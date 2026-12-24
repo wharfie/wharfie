@@ -1,3 +1,5 @@
+import { inspectTransportDiagnostic } from '../activity-transport-diagnostic.js';
+
 /**
  * The operator view deliberately exposes lifecycle identity and integrity
  * information, but not author inputs, caller metadata, terminal results,
@@ -27,6 +29,9 @@ function triggerSummary(trigger) {
                 definitionId: trigger.cause.definitionId,
                 occurrenceId: trigger.cause.occurrenceId,
                 scheduledAt: trigger.cause.scheduledAt,
+                ...(trigger.cause.loginMode
+                  ? { loginMode: trigger.cause.loginMode }
+                  : {}),
               },
             }
           : {}),
@@ -90,6 +95,10 @@ function cancellationSummary(request) {
  */
 export function createExecutionLedgerOperatorView(view) {
   const run = view.run;
+  const retirement = view.events.find(
+    (/** @type {Record<string, any>} */ event) =>
+      event.type === 'workflow-activity-uncertainty-retired',
+  );
   return {
     schemaVersion: EXECUTION_LEDGER_OPERATOR_VIEW_SCHEMA_VERSION,
     kind: 'wharfie.execution-ledger.run',
@@ -104,6 +113,17 @@ export function createExecutionLedgerOperatorView(view) {
       lastSequence: run.lastSequence,
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
+      ...(retirement
+        ? {
+            retirement: {
+              requestId: retirement.payload.retirement.requestId,
+              uncertaintyEventId:
+                retirement.payload.retirement.uncertaintyEventId,
+              attemptId: retirement.payload.retirement.attemptId,
+              retiredAt: retirement.observed_at,
+            },
+          }
+        : {}),
       ...(run.cancellationRequest
         ? { cancellationRequest: cancellationSummary(run.cancellationRequest) }
         : {}),
@@ -113,6 +133,9 @@ export function createExecutionLedgerOperatorView(view) {
         invocationId: invocation.invocationId,
         activityId: invocation.activityId,
         status: invocation.status,
+        ...(invocation.terminal?.type === 'deadline-exceeded'
+          ? { terminalType: 'deadline-exceeded' }
+          : {}),
         generation: invocation.generation,
         version: invocation.version,
         lastSequence: invocation.lastSequence,
@@ -132,19 +155,26 @@ export function createExecutionLedgerOperatorView(view) {
       }),
     ),
     attempts: view.attempts.map(
-      (/** @type {Record<string, any>} */ attempt) => ({
-        invocationId: attempt.invocationId,
-        attemptId: attempt.attemptId,
-        status: attempt.status,
-        generation: attempt.generation,
-        version: attempt.version,
-        claimedAt: attempt.claimedAt,
-        ...(attempt.startedAt === undefined
-          ? {}
-          : { startedAt: attempt.startedAt }),
-        updatedAt: attempt.updatedAt,
-        lastSequence: attempt.lastSequence,
-      }),
+      (/** @type {Record<string, any>} */ attempt) => {
+        const diagnostic = inspectTransportDiagnostic(attempt);
+        return {
+          invocationId: attempt.invocationId,
+          attemptId: attempt.attemptId,
+          status: attempt.status,
+          generation: attempt.generation,
+          version: attempt.version,
+          claimedAt: attempt.claimedAt,
+          ...(attempt.startedAt === undefined
+            ? {}
+            : { startedAt: attempt.startedAt }),
+          ...(attempt.deadlineUnixMs === undefined
+            ? {}
+            : { deadlineUnixMs: attempt.deadlineUnixMs }),
+          updatedAt: attempt.updatedAt,
+          lastSequence: attempt.lastSequence,
+          ...(diagnostic ? { diagnostic } : {}),
+        };
+      },
     ),
     effects: (view.effects || []).map(
       (/** @type {Record<string, any>} */ effect) => ({
@@ -236,6 +266,9 @@ export function createExecutionLedgerOperatorView(view) {
       type: event.type,
       observedAt: event.observed_at,
       actor: event.actor,
+      ...(event.type === 'workflow-activity-became-uncertain'
+        ? { uncertaintyEventId: event.event_id }
+        : {}),
     })),
     ...(view.workflowCursor
       ? { workflowCursor: workflowCursorSummary(view.workflowCursor) }
@@ -259,6 +292,7 @@ export function formatExecutionLedgerOperatorRows(view) {
       const attempt = attempts.get(
         `${invocation.invocationId}:${invocation.generation}`,
       );
+      const diagnostic = attempt && inspectTransportDiagnostic(attempt);
       return {
         run_id: view.run.runId,
         app_id: view.run.appId,
@@ -280,6 +314,16 @@ export function formatExecutionLedgerOperatorRows(view) {
         attempt_generation: invocation.generation,
         attempt_id: attempt?.attemptId || '',
         attempt_status: attempt?.status || '',
+        ...(invocation.terminal?.type === 'deadline-exceeded'
+          ? { terminal_type: 'deadline-exceeded' }
+          : {}),
+        ...(attempt?.deadlineUnixMs === undefined
+          ? {}
+          : { deadline_unix_ms: attempt.deadlineUnixMs }),
+        ...(diagnostic ? { attempt_diagnostic: diagnostic.category } : {}),
+        ...(diagnostic?.termination
+          ? { worker_termination: diagnostic.termination }
+          : {}),
         cancellation_request: view.run.cancellationRequest?.requestId || '',
         event_count: view.events.length,
       };

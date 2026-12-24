@@ -45,6 +45,7 @@ export const EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS = 16;
 export const RunStatus = Object.freeze({
   RUNNING: 'RUNNING',
   BLOCKED: 'BLOCKED',
+  RETIRED_UNKNOWN: 'RETIRED_UNKNOWN',
   COMPLETED: 'COMPLETED',
   FAILED: 'FAILED',
   CANCELLED: 'CANCELLED',
@@ -751,11 +752,9 @@ export function verifyManagedEffectOutcome(
       `${label} verifier input`,
     ),
   );
-  const verified = registration.verify(verifierInput);
-  if (
-    verified !== true ||
-    (verified && typeof verified === 'object' && 'then' in verified)
-  ) {
+  // Only a synchronous boolean true substantiates the outcome. A thenable
+  // fails this check without reading any of its properties.
+  if (registration.verify(verifierInput) !== true) {
     throw new TypeError(`${label} was not substantiated by its verifier.`);
   }
 }
@@ -811,11 +810,7 @@ export function verifyManagedEffectReconciliationEvidence(
       `${label} verifier input`,
     ),
   );
-  const verified = registration.verify(verifierInput);
-  if (
-    verified !== true ||
-    (verified && typeof verified === 'object' && 'then' in verified)
-  ) {
+  if (registration.verify(verifierInput) !== true) {
     throw new TypeError(`${label} was not substantiated by its verifier.`);
   }
 }

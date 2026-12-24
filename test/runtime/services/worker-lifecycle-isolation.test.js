@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as threads from 'node:worker_threads';
 import { brotliCompressSync } from 'node:zlib';
 import { c } from 'tar';
 
@@ -58,6 +59,22 @@ async function readTarStream(stream) {
  */
 function makeName(prefix) {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+}
+
+function deferred() {
+  /** @type {(value: void) => void} */
+  let accept;
+  /** @type {(reason: Error) => void} */
+  let refuse;
+  const promise = new Promise((resolve, reject) => {
+    accept = resolve;
+    refuse = reject;
+  });
+  return {
+    promise,
+    resolve: () => accept(),
+    reject: (/** @type {Error} */ reason) => refuse(reason),
+  };
 }
 
 function startFrame(
@@ -192,12 +209,273 @@ beforeEach(() => {
 afterEach(async () => {
   const { default: sandboxWorker } = await import(WORKER_IMPORT);
   await sandboxWorker._destroyWorker();
-  sandboxWorker._clearSandboxCache();
+  await sandboxWorker._clearSandboxCache();
   jest.restoreAllMocks();
   jest.resetModules();
 });
 
 describe('sandbox worker lifecycle isolation', () => {
+  it.each([
+    ['Worker', 'worker-start-failed'],
+    ['MessageChannel', 'transport-open-failed'],
+  ])(
+    'keeps the first failure if %s and cleanup both fail',
+    async (boundary, category) => {
+      const activityName = makeName('startup-failure');
+      seaAssets.set(
+        activityName,
+        createFunctionAsset(activityName, 'unreachable'),
+      );
+      const remove = jest.fn(async (/** @type {string} */ root) => {
+        await fsp.rm(root, { recursive: true, force: true });
+        throw new Error('private-cleanup-sentinel');
+      });
+      jest.unstable_mockModule('node:fs/promises', () => ({
+        ...fsp,
+        default: fsp,
+        rm: remove,
+      }));
+      jest.unstable_mockModule('node:worker_threads', () => ({
+        ...threads,
+        [boundary]: class {
+          constructor() {
+            throw new Error('private-bootstrap-sentinel');
+          }
+        },
+      }));
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+        const { transportDiagnosticFields } =
+          await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+        const error = await WharfieFunction.runActivityAttempt(
+          activityName,
+          startFrame(activityName),
+        ).catch((/** @type {unknown} */ cause) => cause);
+        expect(transportDiagnosticFields(error).diagnostic).toEqual({
+          schemaVersion: 1,
+          category,
+          stage: 'setup',
+          startFrame: 'not-sent',
+          terminalFrame: 'none',
+          elapsedMs: expect.any(Number),
+        });
+        expect(remove).toHaveBeenCalledTimes(1);
+        expect(logged).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(logged.mock.calls)).not.toMatch(
+          /private-.*-sentinel/,
+        );
+      } finally {
+        jest.unstable_unmockModule('node:worker_threads');
+        jest.unstable_unmockModule('node:fs/promises');
+      }
+    },
+  );
+
+  it('returns the closed evidence and warns once when scratch removal fails', async () => {
+    const activityName = makeName('worker-cleanup');
+    seaAssets.set(
+      activityName,
+      createFunctionAsset(activityName, 'private-result'),
+    );
+    const remove = jest.fn(async (/** @type {string} */ root) => {
+      await fsp.rm(root, { recursive: true, force: true });
+      throw new Error(`private-cleanup-sentinel: ${root}`);
+    });
+    jest.unstable_mockModule('node:fs/promises', () => ({
+      ...fsp,
+      default: fsp,
+      rm: remove,
+    }));
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+      const result = await WharfieFunction.runActivityAttempt(
+        activityName,
+        startFrame(activityName),
+      );
+      expect(result).toMatchObject({
+        status: 'completed',
+        terminal: { type: 'completed', result: 'private-result' },
+        transcript: { terminalType: 'completed' },
+      });
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(logged.mock.calls).toEqual([
+        ['[worker:cleanup] Could not remove the private activity sandbox.'],
+      ]);
+      const { default: sandboxWorker } = await import(WORKER_IMPORT);
+      expect(sandboxWorker._getOwnedSandboxRoots()).toEqual([]);
+    } finally {
+      jest.unstable_unmockModule('node:fs/promises');
+    }
+  });
+
+  it(
+    'bounds a stuck scratch removal and observes its late rejection just once',
+    async () => {
+      const activityName = makeName('slow-removal');
+      seaAssets.set(activityName, createFunctionAsset(activityName, 'done'));
+      const removal = deferred();
+      const remove = jest.fn(async (/** @type {string} */ root) => {
+        await fsp.rm(root, { recursive: true, force: true });
+        return removal.promise;
+      });
+      jest.unstable_mockModule('node:fs/promises', () => ({
+        ...fsp,
+        default: fsp,
+        rm: remove,
+      }));
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+        const { default: sandboxWorker } = await import(WORKER_IMPORT);
+        await expect(
+          WharfieFunction.runActivityAttempt(
+            activityName,
+            startFrame(activityName),
+          ),
+        ).resolves.toMatchObject({ status: 'completed' });
+        expect(sandboxWorker._getOwnedSandboxRoots()).toEqual([]);
+        removal.reject(new Error('late-private-removal-error'));
+        await sandboxWorker._clearSandboxCache();
+        expect(remove).toHaveBeenCalledTimes(1);
+        expect(logged.mock.calls).toEqual([
+          ['[worker:cleanup] Could not remove the private activity sandbox.'],
+        ]);
+      } finally {
+        removal.resolve();
+        jest.unstable_unmockModule('node:fs/promises');
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'clears a live worker without rethrowing or duplicating its scratch failure',
+    async () => {
+      const activityName = makeName('clear-in-flight');
+      seaAssets.set(activityName, createFunctionAsset(activityName, 'done'));
+      const remove = jest.fn(async (/** @type {string} */ root) => {
+        await fsp.rm(root, { recursive: true, force: true });
+        throw new Error('private-removal-failure');
+      });
+      jest.unstable_mockModule('node:fs/promises', () => ({
+        ...fsp,
+        default: fsp,
+        rm: remove,
+      }));
+      const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+        const { default: sandboxWorker } = await import(WORKER_IMPORT);
+        const { transportDiagnosticFields } =
+          await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+        const entered = deferred();
+        const result = WharfieFunction.runActivityAttempt(
+          activityName,
+          startFrame(activityName),
+          {
+            onComponentFrame() {
+              entered.resolve();
+              return new Promise(() => {});
+            },
+          },
+        ).catch((/** @type {unknown} */ error) =>
+          transportDiagnosticFields(error),
+        );
+        await entered.promise;
+        await Promise.all([
+          sandboxWorker._clearSandboxCache(),
+          sandboxWorker._clearSandboxCache(),
+        ]);
+        await expect(result).resolves.toMatchObject({
+          diagnostic: {
+            category: 'worker-terminated',
+            terminalFrame: 'accepted',
+          },
+        });
+        expect(remove).toHaveBeenCalledTimes(1);
+        expect(logged).toHaveBeenCalledTimes(1);
+        expect(sandboxWorker._getOwnedSandboxRoots()).toEqual([]);
+      } finally {
+        jest.unstable_unmockModule('node:fs/promises');
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it('uses the observed exit if the termination reply is lost after exit', async () => {
+    const name = makeName('lost-termination-reply');
+    seaAssets.set(name, createFunctionAsset(name, 'done'));
+    const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+    const { default: sandboxWorker } = await import(WORKER_IMPORT);
+    const terminate = threads.Worker.prototype.terminate;
+    jest.spyOn(threads.Worker.prototype, 'terminate').mockImplementationOnce(
+      /** @this {threads.Worker} */
+      async function () {
+        await terminate.call(this);
+        throw new Error('private-termination-sentinel');
+      },
+    );
+    await expect(
+      WharfieFunction.runActivityAttempt(name, startFrame(name)),
+    ).resolves.toMatchObject({ status: 'completed' });
+    expect(sandboxWorker._getOwnedSandboxRoots()).toEqual([]);
+  });
+
+  it.each(['reject', 'resolve-without-exit', 'timeout'])(
+    'withholds closed evidence and scratch until the worker actually exits (%s)',
+    async (mode) => {
+      const activityName = makeName('failed-termination');
+      seaAssets.set(
+        activityName,
+        createFunctionAsset(activityName, 'private-result'),
+      );
+      const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+      const { default: sandboxWorker } = await import(WORKER_IMPORT);
+      const { transportDiagnosticFields } =
+        await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+      const terminate = threads.Worker.prototype.terminate;
+      /** @type {threads.Worker[]} */
+      const workers = [];
+      jest.spyOn(threads.Worker.prototype, 'terminate').mockImplementationOnce(
+        /** @this {threads.Worker} */
+        async function () {
+          workers.push(this);
+          if (mode === 'timeout') return new Promise(() => {});
+          if (mode === 'reject')
+            throw new Error('private-termination-sentinel');
+          return 1;
+        },
+      );
+      try {
+        const error = await WharfieFunction.runActivityAttempt(
+          activityName,
+          startFrame(activityName),
+        ).catch((/** @type {unknown} */ cause) => cause);
+        expect(transportDiagnosticFields(error).diagnostic).toEqual({
+          schemaVersion: 1,
+          category:
+            mode === 'timeout'
+              ? 'worker-termination-timeout'
+              : 'worker-termination-failed',
+          stage: 'cleanup',
+          startFrame: 'sent',
+          terminalFrame: 'accepted',
+          elapsedMs: expect.any(Number),
+        });
+        expect(workers).toHaveLength(1);
+        const roots = sandboxWorker._getOwnedSandboxRoots();
+        expect(roots).toHaveLength(1);
+        await sandboxWorker._clearSandboxCache();
+        expect((await fsp.stat(roots[0])).isDirectory()).toBe(true);
+      } finally {
+        for (const worker of workers) await terminate.call(worker);
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it.each([
     [
       'an archive whose bytes do not match its digest',

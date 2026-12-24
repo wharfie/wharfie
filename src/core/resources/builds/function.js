@@ -10,6 +10,7 @@ import {
   getActivityAttemptProtocolSymbol,
   runNodeActivityAttempt,
 } from '../../runtime/activity-attempt.js';
+import { inheritTransportDiagnostic } from '../../runtime/activity-transport-diagnostic.js';
 import {
   ActivityProtocolTranscriptValidator,
   validateActivityProtocolComponentFrame,
@@ -82,6 +83,7 @@ export class ActivityAttemptEvidenceError extends ActivityAttemptProtocolError {
   constructor(message, details = {}, options = {}) {
     super('activity-attempt-evidence-invalid', message, details, options);
     this.name = 'ActivityAttemptEvidenceError';
+    inheritTransportDiagnostic(this, options.cause);
   }
 }
 
@@ -102,6 +104,7 @@ export class ActivityAttemptTransportError extends Error {
     this.start = start;
     this.attemptId = start.attemptId;
     this.cause = cause;
+    inheritTransportDiagnostic(this, cause);
   }
 }
 

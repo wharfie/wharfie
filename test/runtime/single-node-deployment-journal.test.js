@@ -1840,6 +1840,8 @@ describe('single-node deployment journal persistence', () => {
   it('accepts a non-writable 0755 shared root while keeping journal-owned paths private', async () => {
     const { store, dataRoot } = await makeStore();
     await mkdir(dataRoot, { mode: 0o755 });
+    // The shared-root precondition must also hold under a private 0077 umask.
+    await chmod(dataRoot, 0o755);
 
     await store.prepareStorage();
 

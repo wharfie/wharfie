@@ -16,6 +16,7 @@ import {
 import { assertWorkflowPlanId } from './workflow-execution-contract.js';
 
 export const SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION = 1;
+const LOGIN_CAUSE_SCHEMA_VERSION = 2;
 export const SCHEDULE_DEFINITION_ID_SCHEMA_VERSION = 1;
 export const SCHEDULE_DEFINITION_ID_DOMAIN = 'wharfie:schedule-definition:v1';
 export const SCHEDULE_OCCURRENCE_ID_DOMAIN = 'wharfie:schedule-occurrence:v1';
@@ -31,6 +32,10 @@ const SCHEDULE_CAUSE_KEYS = Object.freeze([
   'occurrenceId',
   'scheduledAt',
 ]);
+
+/**
+ * @typedef {Readonly<{schemaVersion: 1|2, kind: 'schedule', scheduleId: string, definitionId: string, occurrenceId: string, scheduledAt: number, loginMode?: 'only'|'catch-up', loginSessionId?: string}>} ScheduleCause
+ */
 
 /**
  * Require one plain object to contain exactly the named data fields.
@@ -184,8 +189,10 @@ export function createScheduleOccurrenceId(value) {
  * Create the authoritative causal identity embedded in a scheduled workflow
  * run. The definition digest remains revision-bound while occurrence identity
  * deliberately stays app/schedule/minute-bound.
- * @param {{appId: string, scheduleId: string, definitionId: string, scheduledAt: number}} value - Cause inputs.
- * @returns {Readonly<{schemaVersion: 1, kind: 'schedule', scheduleId: string, definitionId: string, occurrenceId: string, scheduledAt: number}>} - Frozen schedule cause.
+ * A login with no missed calendar minute has its own session-bound identity.
+ * Catch-up always keeps the calendar minute's ordinary occurrence identity.
+ * @param {{appId: string, scheduleId: string, definitionId: string, scheduledAt: number, loginMode?: 'only'|'catch-up', loginSessionId?: string}} value - Cause inputs.
+ * @returns {ScheduleCause} - Frozen schedule cause.
  */
 export function createScheduleRunCause(value) {
   const input = cloneBoundedJsonObject(
@@ -193,9 +200,16 @@ export function createScheduleRunCause(value) {
     SCHEDULE_OCCURRENCE_MAX_BYTES,
     'schedule run cause input',
   );
+  const login = Object.hasOwn(input, 'loginMode');
   assertExactKeys(
     input,
-    ['appId', 'scheduleId', 'definitionId', 'scheduledAt'],
+    [
+      'appId',
+      'scheduleId',
+      'definitionId',
+      'scheduledAt',
+      ...(login ? ['loginMode', 'loginSessionId'] : []),
+    ],
     'schedule run cause input',
   );
   assertLogicalId(input.appId, 'schedule run cause input.appId');
@@ -208,16 +222,42 @@ export function createScheduleRunCause(value) {
     input.scheduledAt,
     'schedule run cause input.scheduledAt',
   );
+  if (login) {
+    if (input.loginMode !== 'only' && input.loginMode !== 'catch-up') {
+      throw new TypeError('Invalid schedule login mode.');
+    }
+    assertDomainSeparatedSha256Id(
+      input.loginSessionId,
+      'wls1',
+      'schedule login session',
+    );
+  }
   return Object.freeze({
-    schemaVersion: SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION,
+    schemaVersion: login
+      ? LOGIN_CAUSE_SCHEMA_VERSION
+      : SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION,
     kind: /** @type {'schedule'} */ ('schedule'),
     scheduleId: input.scheduleId,
     definitionId: input.definitionId,
-    occurrenceId: createScheduleOccurrenceId({
-      appId: input.appId,
-      scheduleId: input.scheduleId,
-      scheduledAt,
-    }),
+    ...(login
+      ? { loginMode: input.loginMode, loginSessionId: input.loginSessionId }
+      : {}),
+    occurrenceId:
+      input.loginMode === 'only'
+        ? createCanonicalJsonSha256Id({
+            domain: 'wharfie:schedule-login-occurrence:v1',
+            prefix: SCHEDULE_OCCURRENCE_ID_PREFIX,
+            value: {
+              appId: input.appId,
+              scheduleId: input.scheduleId,
+              loginSessionId: input.loginSessionId,
+            },
+          })
+        : createScheduleOccurrenceId({
+            appId: input.appId,
+            scheduleId: input.scheduleId,
+            scheduledAt,
+          }),
     scheduledAt,
   });
 }
@@ -228,7 +268,7 @@ export function createScheduleRunCause(value) {
  * between schedules or nominal minutes.
  * @param {unknown} value - Candidate cause.
  * @param {{appId: string, label?: string}} options - Enclosing run scope.
- * @returns {Readonly<{schemaVersion: 1, kind: 'schedule', scheduleId: string, definitionId: string, occurrenceId: string, scheduledAt: number}>} - Frozen normalized cause.
+ * @returns {ScheduleCause} - Frozen normalized cause.
  */
 export function normalizeScheduleRunCause(value, options) {
   const label = options?.label || 'schedule run cause';
@@ -238,13 +278,21 @@ export function normalizeScheduleRunCause(value, options) {
     SCHEDULE_OCCURRENCE_MAX_BYTES,
     label,
   );
-  assertExactKeys(cause, SCHEDULE_CAUSE_KEYS, label);
+  const login = cause.schemaVersion === LOGIN_CAUSE_SCHEMA_VERSION;
+  assertExactKeys(
+    cause,
+    login
+      ? [...SCHEDULE_CAUSE_KEYS, 'loginMode', 'loginSessionId']
+      : SCHEDULE_CAUSE_KEYS,
+    label,
+  );
   if (
-    cause.schemaVersion !== SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION ||
+    (!login &&
+      cause.schemaVersion !== SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION) ||
     cause.kind !== 'schedule'
   ) {
     throw new TypeError(
-      `${label} must be a schemaVersion ${SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION} schedule cause.`,
+      `${label} must be a schemaVersion 1 schedule cause or a schemaVersion 2 login cause.`,
     );
   }
   assertLogicalId(cause.scheduleId, `${label}.scheduleId`);
@@ -254,24 +302,21 @@ export function normalizeScheduleRunCause(value, options) {
     cause.scheduledAt,
     `${label}.scheduledAt`,
   );
-  const expected = createScheduleOccurrenceId({
+  const expected = createScheduleRunCause({
     appId: options.appId,
     scheduleId: cause.scheduleId,
+    definitionId: cause.definitionId,
     scheduledAt,
+    ...(login
+      ? { loginMode: cause.loginMode, loginSessionId: cause.loginSessionId }
+      : {}),
   });
-  if (cause.occurrenceId !== expected) {
+  if (cause.occurrenceId !== expected.occurrenceId) {
     throw new TypeError(
       `${label}.occurrenceId does not bind its application, schedule, and scheduledAt.`,
     );
   }
-  return Object.freeze({
-    schemaVersion: SCHEDULE_OCCURRENCE_CAUSE_SCHEMA_VERSION,
-    kind: /** @type {'schedule'} */ ('schedule'),
-    scheduleId: cause.scheduleId,
-    definitionId: cause.definitionId,
-    occurrenceId: cause.occurrenceId,
-    scheduledAt,
-  });
+  return expected;
 }
 
 export default {

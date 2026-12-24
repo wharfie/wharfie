@@ -13,6 +13,16 @@ import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityFence,
 } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+import {
+  admissionRequestId,
+  localPause,
+} from '../../../src/core/lib/ledger/local-admission.js';
+import {
+  changeLocalAdmission,
+  checkLocalWorkerSelection,
+} from '../../../src/core/runtime/services/local-admission.js';
+import { inspectScheduleHandoff } from '../../../src/core/lib/db/tables/local-schedule-handoff.js';
 import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import {
   LocalApplicationActivationAction,
@@ -27,7 +37,10 @@ import {
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
 } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
-import { createScheduleControl } from '../../../src/core/lib/db/tables/schedule-control.js';
+import {
+  createScheduleControl,
+  scheduleCursorFence,
+} from '../../../src/core/lib/db/tables/schedule-control.js';
 import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
 import { createScheduleRunCause } from '../../../src/core/lib/ledger/schedule-occurrence.js';
 import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
@@ -42,6 +55,12 @@ import {
   createApplicationRevision,
 } from '../../../src/core/runtime/application-revision.js';
 import { resolveManifestScheduleBindings } from '../../../src/core/runtime/manifest-schedule-binding.js';
+import { inspectScheduleWindow } from '../../../src/core/runtime/operator/local-admission-command.js';
+import { createExecutionLedgerOperatorView } from '../../../src/core/runtime/operator/execution-ledger-view.js';
+import {
+  requestWorkflowLedgerRunCancellation,
+  runWorkflowLedgerActivity,
+} from '../../../src/core/runtime/workflow-ledger-run.js';
 import {
   ResidentScheduleOwnershipLostError,
   createResidentScheduleObserver,
@@ -219,15 +238,18 @@ function digest(value) {
 
 /**
  * @param {string} [cron]
- * @returns {{binding: Readonly<Record<string, any>>, execution: EmbeddedExecution}}
+ * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true}} [changes]
+ * @returns {{binding: import('../../../src/core/runtime/manifest-schedule-binding.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
  */
-function createExecutionContext(cron = '* * * * *') {
+function createExecutionContext(cron = '* * * * *', changes = {}) {
   const scheduleDefinition = Object.freeze({
     cron,
+    ...(changes.timeZone ? { timeZone: changes.timeZone } : {}),
+    ...(changes.runAtLogin ? { runAtLogin: true } : {}),
     workflow: WORKFLOW_ID,
-    input: Object.freeze({ requestedBy: 'schedule' }),
+    input: Object.freeze({ requestedBy: changes.input ?? 'schedule' }),
     missed: 'latest',
-    overlap: 'allow',
+    overlap: changes.overlap ?? 'allow',
   });
   const contract = {
     schemaVersion: 4,
@@ -249,12 +271,27 @@ function createExecutionContext(cron = '* * * * *') {
     },
     schedules: {
       [SCHEDULE_ID]: scheduleDefinition,
+      ...Object.fromEntries(
+        (changes.extraSchedules ?? []).map((id) => [id, scheduleDefinition]),
+      ),
+      ...(changes.second
+        ? {
+            independent: {
+              ...scheduleDefinition,
+              cron: '5 * * * *',
+              input: {},
+            },
+          }
+        : {}),
     },
   };
   const revision = createApplicationRevision({
     contract,
     inputs: {
-      source: { format: SOURCE_TREE_INPUT_FORMAT, digest: digest('source') },
+      source: {
+        format: SOURCE_TREE_INPUT_FORMAT,
+        digest: digest(changes.source ?? 'source'),
+      },
       dependencies: {
         format: DEPENDENCY_LOCK_INPUT_FORMAT,
         digest: digest('dependencies'),
@@ -276,7 +313,10 @@ function createExecutionContext(cron = '* * * * *') {
       },
     },
   });
-  const binding = resolveManifestScheduleBindings(execution)[0];
+  const binding = resolveManifestScheduleBindings(execution).find(
+    (item) => item.scheduleId === SCHEDULE_ID,
+  );
+  if (!binding) throw new Error('Missing fixture schedule.');
   return { binding, execution };
 }
 
@@ -358,7 +398,1293 @@ function expectedOccurrence(binding, scheduledAt) {
   };
 }
 
+/**
+ * @typedef {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} AdmissionChange
+ * @param {ReturnType<typeof createHarness>} harness
+ * @param {EmbeddedExecution} execution
+ * @param {Awaited<ReturnType<ReturnType<typeof createCoordinatorAuthority>['acquire']>>['authority']} [predecessor]
+ * @param {string} [loginSessionId]
+ */
+async function selectResident(harness, execution, predecessor, loginSessionId) {
+  const ownership = await claimResident(harness.ownershipStore);
+  const authority = createCoordinatorAuthority(harness.controlContext);
+  const request = {
+    appId: APP_ID,
+    coordinatorId: ownership.sessionId,
+    requestId: `acquire:${ownership.sessionId}`,
+  };
+  const acquired = predecessor
+    ? await authority.takeover({
+        ...request,
+        observedAuthority: predecessor,
+        confirmAuthorityReplacement: true,
+      })
+    : await authority.acquire(request);
+  const ledger = harness.ledger.bindCoordinatorAuthority(acquired.authority);
+  const options = {
+    ledger,
+    ownership,
+    execution,
+    ...(loginSessionId ? { readLoginSession: () => loginSessionId } : {}),
+    controlContext: harness.controlContext,
+  };
+  const revisionId = execution.embeddedRevision.runtime.revisionId;
+  /**
+   * @param {AdmissionChange['action']} action
+   * @param {number} expectedVersion
+   * @param {number} minute
+   * @param {{fromRevisionId?: string, resetSchedules?: string[], db?: import('../../../src/core/lib/db/base.js').DBClient}} [overrides]
+   */
+  function change(action, expectedVersion, minute, overrides = {}) {
+    const identity = { appId: APP_ID, revisionId, expectedVersion };
+    const intent =
+      action === 'handoff'
+        ? {
+            ...identity,
+            action,
+            fromRevisionId: overrides.fromRevisionId ?? '',
+            resetSchedules: overrides.resetSchedules ?? [],
+          }
+        : { ...identity, action };
+    return changeLocalAdmission({
+      ...options,
+      controlContext: {
+        ...harness.controlContext,
+        db: overrides.db ?? harness.db,
+      },
+      request: intent,
+      requestId: admissionRequestId(intent),
+      now: () => minute * MINUTE,
+    });
+  }
+  return {
+    ...options,
+    revisionId,
+    change,
+    observer: createResidentScheduleObserver(options),
+    async stop() {
+      await releaseResident(harness.ownershipStore, ownership);
+      return acquired.authority;
+    },
+  };
+}
+
 describe('resident schedule observer', () => {
+  test('admits a login only once, coalesces missed cron slots, and keeps the session across an upgrade', async () => {
+    const harness = createHarness();
+    const calendar = {
+      runAtLogin: /** @type {const} */ (true),
+      overlap: /** @type {const} */ ('coalesce'),
+    };
+    const first = createExecutionContext('10,20,30 * * * *', calendar);
+    const session = `wls1_${digest('session-a').value}`;
+    const a = await selectResident(
+      harness,
+      first.execution,
+      undefined,
+      session,
+    );
+    await expect(
+      a.observer.observe({ observedAt: ACTIVATION_AT }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    const runs = async () =>
+      (await harness.ledger.listRuns({ appId: APP_ID })).items;
+    const initial = await harness.ledger.getRun((await runs())[0].runId);
+    if (!initial) throw new Error('Missing initial login workflow.');
+    expect(initial.trigger.cause).toMatchObject({
+      loginMode: 'only',
+      scheduledAt: 2 * MINUTE,
+    });
+    const cursor = await harness.scheduleControl.getCursor({
+      appId: APP_ID,
+      scheduleId: SCHEDULE_ID,
+    });
+    expect(cursor).toMatchObject({
+      horizon: 2 * MINUTE,
+      loginOccurrenceId: initial.trigger.cause.occurrenceId,
+    });
+    const info = await inspectScheduleWindow(
+      harness.scheduleControl,
+      first.binding,
+      2 * MINUTE,
+    );
+    expect(info).toMatchObject({
+      runAtLogin: true,
+      last: { loginMode: 'only', runId: initial.runId },
+    });
+    expect(JSON.stringify(info)).not.toContain(session);
+    const rebuilt = await harness.ledger.rebuildRun(initial.runId);
+    if (!rebuilt) throw new Error('Missing login history.');
+    const view = createExecutionLedgerOperatorView(rebuilt);
+    expect(view.run.trigger.cause.loginMode).toBe('only');
+    expect(JSON.stringify(view)).not.toContain(session);
+    const restart = await selectResident(
+      harness,
+      first.execution,
+      await a.stop(),
+      session,
+    );
+    await expect(
+      restart.observer.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 0 });
+    await requestWorkflowLedgerRunCancellation({
+      ledger: restart.ledger,
+      runId: initial.runId,
+      requestId: 'settle-login',
+    });
+    await restart.observer.observe({ observedAt: 4 * MINUTE });
+    expect(
+      await inspectScheduleWindow(
+        harness.scheduleControl,
+        first.binding,
+        4 * MINUTE,
+      ),
+    ).toMatchObject({ last: { loginMode: 'only', runId: initial.runId } });
+    await restart.change('pause', 0, 4);
+    const second = createExecutionContext('10,20,30 * * * *', {
+      ...calendar,
+      source: 'replacement',
+    });
+    const b = await selectResident(
+      harness,
+      second.execution,
+      await restart.stop(),
+      session,
+    );
+    await b.change('handoff', 1, 5, { fromRevisionId: restart.revisionId });
+    await expect(
+      b.observer.observe({ observedAt: 6 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0 });
+    expect(await runs()).toHaveLength(1);
+    const newSession = `wls1_${digest('session-b').value}`;
+    const relogin = await selectResident(
+      harness,
+      second.execution,
+      await b.stop(),
+      newSession,
+    );
+    await expect(
+      relogin.observer.observe({ observedAt: 25 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    const latest = expectedOccurrence(second.binding, 20 * MINUTE);
+    const receipt = await harness.scheduleControl.getOccurrence({
+      occurrenceId: latest.cause.occurrenceId,
+    });
+    expect(receipt).toMatchObject({
+      runId: latest.runId,
+      cause: { loginMode: 'catch-up' },
+      skipped: { count: 1, firstScheduledAtMs: 10 * MINUTE },
+    });
+    expect(await runs()).toHaveLength(2);
+    await requestWorkflowLedgerRunCancellation({
+      ledger: relogin.ledger,
+      runId: latest.runId,
+      requestId: 'settle-catch-up',
+    });
+    const after = await selectResident(
+      harness,
+      second.execution,
+      await relogin.stop(),
+      newSession,
+    );
+    await expect(
+      after.observer.observe({ observedAt: 26 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 1 });
+    await expect(
+      after.observer.observe({ observedAt: 30 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    const next = await harness.ledger.getRun(
+      expectedOccurrence(second.binding, 30 * MINUTE).runId,
+    );
+    expect(next?.trigger.cause).not.toHaveProperty('loginMode');
+    expect(
+      await inspectScheduleWindow(
+        harness.scheduleControl,
+        second.binding,
+        30 * MINUTE,
+      ),
+    ).toMatchObject({ last: { runId: next?.runId } });
+    expect(await runs()).toHaveLength(3);
+  });
+
+  test('commit loss preserves a single login, and a missing index after cursor advancement blocks another dispatch', async () => {
+    const harness = createHarness();
+    const { execution } = createExecutionContext('3 * * * *', {
+      runAtLogin: true,
+      overlap: 'coalesce',
+    });
+    const session = `wls1_${digest('same-login').value}`;
+    const owner = await selectResident(harness, execution, undefined, session);
+    const authority = owner.ledger.getCoordinatorAuthority();
+    if (!authority) throw new Error('Missing authority.');
+    let lost = false;
+    let removeIndex = false;
+    const db = {
+      ...harness.db,
+      async transactionWrite(
+        /** @type {Parameters<typeof harness.db.transactionWrite>[0]} */ params,
+      ) {
+        await harness.db.transactionWrite(params);
+        if (
+          params.putRequests?.some((item) =>
+            String(item.record.sort_key).endsWith(session),
+          )
+        ) {
+          lost = true;
+          throw new Error('lost login reply');
+        }
+      },
+      async get(/** @type {Parameters<typeof harness.db.get>[0]} */ params) {
+        if (removeIndex && String(params.sortKeyValue).endsWith(session))
+          return undefined;
+        return await harness.db.get(params);
+      },
+    };
+    const ledger = createExecutionLedger({
+      db,
+      tableName: TABLE_NAME,
+      payloadStore: harness.payloadStore,
+    }).bindCoordinatorAuthority(authority);
+    const resident = () =>
+      createResidentScheduleObserver({
+        ...owner,
+        ledger,
+        controlContext: { db, tableName: TABLE_NAME },
+      });
+    const one = resident();
+    await one.observe({ observedAt: ACTIVATION_AT });
+    expect(lost).toBe(true);
+    const [entry] = (await ledger.listRuns({ appId: APP_ID })).items;
+    await requestWorkflowLedgerRunCancellation({
+      ledger,
+      runId: entry.runId,
+      requestId: 'settle',
+    });
+    const two = resident();
+    await expect(
+      two.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    removeIndex = true;
+    await expect(
+      resident().observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toThrow(/index/);
+    expect((await ledger.listRuns({ appId: APP_ID })).items).toHaveLength(2);
+  });
+
+  test.each(['before', 'after'])(
+    'a lost catch-up login index %s handoff cannot admit a second login',
+    async (when) => {
+      const harness = createHarness();
+      const calendar = {
+        overlap: /** @type {const} */ ('coalesce'),
+        runAtLogin: /** @type {const} */ (true),
+      };
+      const first = createExecutionContext('3,5 * * * *', calendar);
+      const session = `wls1_${digest('catch-up').value}`;
+      const login = await selectResident(
+        harness,
+        first.execution,
+        undefined,
+        session,
+      );
+      const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+      await harness.scheduleControl.activate({
+        ...schedule,
+        revisionId: login.revisionId,
+        definitionId: first.binding.definitionId,
+        owner: login.ownership,
+        observedAt: ACTIVATION_AT,
+      });
+      await login.observer.observe({ observedAt: 4 * MINUTE });
+      const receipt = await harness.scheduleControl.getLoginOccurrence({
+        ...schedule,
+        sessionId: session,
+      });
+      if (!receipt) throw new Error('Missing fixture login.');
+      expect(receipt.cause.loginMode).toBe('catch-up');
+      await requestWorkflowLedgerRunCancellation({
+        ledger: login.ledger,
+        runId: receipt.runId,
+        requestId: 'settle-catch-up',
+      });
+      await login.change('pause', 0, 4);
+      const barrier = createCoordinatorQuiescenceBarrier(
+        harness.controlContext,
+      );
+      const closed = await barrier.get({ appId: APP_ID });
+      const cursor = await harness.scheduleControl.getCursor(schedule);
+      if (!cursor) throw new Error('Missing fixture cursor.');
+      const next = createExecutionContext('3,5 * * * *', {
+        ...calendar,
+        source: 'upgrade',
+      });
+      const replacement = await selectResident(
+        harness,
+        next.execution,
+        await login.stop(),
+        session,
+      );
+      const switchRevision = () =>
+        replacement.change('handoff', 1, 5, {
+          fromRevisionId: login.revisionId,
+        });
+      if (when === 'after') {
+        await switchRevision();
+        // A past login corroborates the session index. It is not a fresh
+        // occurrence of the new definition, even at the exclusive boundary.
+        expect(
+          await inspectScheduleWindow(
+            harness.scheduleControl,
+            next.binding,
+            5 * MINUTE,
+          ),
+        ).toMatchObject({
+          last: null,
+          due: 5 * MINUTE,
+          binding: 'current',
+        });
+      }
+      await harness.db.transactionWrite({
+        tableName: TABLE_NAME,
+        deleteRequests: [
+          {
+            keyName: 'run_id',
+            keyValue: scheduleCursorFence(cursor).keyValue,
+            sortKeyName: 'sort_key',
+            sortKeyValue: `schedule-control/v1/login/${session}`,
+          },
+        ],
+      });
+      expect(
+        await harness.scheduleControl.getLoginOccurrence({
+          ...schedule,
+          sessionId: session,
+        }),
+      ).toBeNull();
+      // The next missed minute has a different ordinary occurrence ID. Reopening
+      // here would let it satisfy the *same* session for a second time.
+      if (when === 'before') {
+        await expect(switchRevision()).rejects.toThrow(/index/);
+        expect(await barrier.get({ appId: APP_ID })).toEqual(closed);
+        expect(await harness.scheduleControl.getCursor(schedule)).toEqual(
+          cursor,
+        );
+      } else {
+        await expect(
+          replacement.observer.observe({ observedAt: 5 * MINUTE }),
+        ).rejects.toThrow(/index/);
+      }
+      expect(
+        (await harness.ledger.listRuns({ appId: APP_ID })).items,
+      ).toHaveLength(1);
+    },
+  );
+
+  test('a paused login waits for prior work, and distinct sessions in one minute have distinct runs', async () => {
+    const harness = createHarness();
+    const { execution } = createExecutionContext('15 3 * * 0', {
+      runAtLogin: true,
+      overlap: 'coalesce',
+    });
+    const first = `wls1_${digest('first').value}`;
+    const second = `wls1_${digest('next').value}`;
+    const a = await selectResident(harness, execution, undefined, first);
+    await a.observer.observe({ observedAt: ACTIVATION_AT });
+    const runs = async () =>
+      (await harness.ledger.listRuns({ appId: APP_ID })).items;
+    const original = (await runs())[0];
+    await a.change('pause', 0, 2);
+    const b = await selectResident(harness, execution, await a.stop(), second);
+    await expect(
+      b.observer.observe({ observedAt: ACTIVATION_AT + 10 }),
+    ).resolves.toMatchObject({ admitted: 0 });
+    await b.change('resume', 1, 2);
+    await expect(
+      b.observer.observe({ observedAt: ACTIVATION_AT + 20 }),
+    ).resolves.toMatchObject({ admitted: 0 });
+    await requestWorkflowLedgerRunCancellation({
+      ledger: b.ledger,
+      runId: original.runId,
+      requestId: 'finish',
+    });
+    await expect(
+      b.observer.observe({ observedAt: ACTIVATION_AT + 30 }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    const c = await selectResident(harness, execution, await b.stop(), first);
+    await expect(
+      c.observer.observe({ observedAt: ACTIVATION_AT + 40 }),
+    ).resolves.toMatchObject({ admitted: 0 });
+    expect(new Set((await runs()).map((run) => run.runId)).size).toBe(2);
+  });
+
+  test('a repeated wall time is not admitted again on restart, clock rollback or handoff', async () => {
+    const harness = createHarness();
+    const cron = '30 1 * * *';
+    const ny = createExecutionContext(cron, {
+      timeZone: 'America/New_York',
+      overlap: 'coalesce',
+    });
+    const one = await selectResident(harness, ny.execution);
+    const first = Date.parse('2026-11-01T05:30Z');
+    const second = first + 60 * MINUTE;
+    await one.observer.observe({ observedAt: first - MINUTE });
+    await expect(
+      one.observer.observe({ observedAt: first }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    const { runId } = expectedOccurrence(ny.binding, first);
+    await requestWorkflowLedgerRunCancellation({
+      ledger: one.ledger,
+      runId,
+      requestId: 'settled',
+    });
+    const next = await selectResident(harness, ny.execution, await one.stop());
+    for (const observedAt of [first - MINUTE, first, second, first, second]) {
+      await expect(
+        next.observer.observe({ observedAt }),
+      ).resolves.toMatchObject({ admitted: 0 });
+    }
+    expect(
+      await inspectScheduleWindow(harness.scheduleControl, ny.binding, second),
+    ).toMatchObject({
+      timeZone: 'America/New_York',
+      horizon: second,
+      last: { scheduledAt: first, runId },
+      due: null,
+      next: Date.parse('2026-11-02T06:30Z'),
+    });
+    await next.change('pause', 0, second / MINUTE);
+    const west = createExecutionContext(cron, {
+      timeZone: 'America/Los_Angeles',
+      overlap: 'coalesce',
+    });
+    expect(west.binding.definitionId).not.toBe(ny.binding.definitionId);
+    const replacement = await selectResident(
+      harness,
+      west.execution,
+      await next.stop(),
+    );
+    const source = { fromRevisionId: next.revisionId };
+    await expect(
+      replacement.change('handoff', 1, second / MINUTE, source),
+    ).rejects.toThrow(/boundaries/);
+    await replacement.change('handoff', 1, second / MINUTE, {
+      ...source,
+      resetSchedules: [SCHEDULE_ID],
+    });
+    const pacific = Date.parse('2026-11-01T08:30Z');
+    await expect(
+      replacement.observer.observe({ observedAt: pacific + 60 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    expect(
+      await inspectScheduleWindow(
+        harness.scheduleControl,
+        west.binding,
+        pacific + 60 * MINUTE,
+      ),
+    ).toMatchObject({
+      timeZone: 'America/Los_Angeles',
+      last: { scheduledAt: pacific, skipped: null },
+      due: null,
+    });
+    expect(
+      (await harness.ledger.listRuns({ appId: APP_ID })).items,
+    ).toHaveLength(2);
+  });
+
+  test.each(['allow', 'coalesce'])(
+    'bounds outstanding work only for opt-in coalescing: %s',
+    async (overlap) => {
+      const harness = createHarness();
+      const ownership = await claimResident(harness.ownershipStore);
+      const { binding, execution } = createExecutionContext('* * * * *', {
+        overlap: overlap === 'allow' ? 'allow' : 'coalesce',
+        second: true,
+      });
+      const options = {
+        ledger: harness.ledger,
+        execution,
+        controlContext: harness.controlContext,
+        ownership,
+      };
+      const observer = createResidentScheduleObserver(options);
+      await observer.observe({ observedAt: ACTIVATION_AT });
+      await observer.observe({ observedAt: 3 * MINUTE });
+      await observer.observe({ observedAt: 4 * MINUTE });
+      const replacement = createResidentScheduleObserver(options);
+      await replacement.observe({ observedAt: 5 * MINUTE });
+      await replacement.observe({ observedAt: 6 * MINUTE });
+      const history = await harness.ledger.listRuns({ appId: APP_ID });
+      expect(history.items).toHaveLength(overlap === 'allow' ? 5 : 2);
+      const initial = expectedOccurrence(binding, 3 * MINUTE);
+      const pending = await inspectScheduleWindow(
+        harness.scheduleControl,
+        binding,
+        6 * MINUTE,
+      );
+      if (overlap === 'allow') {
+        expect(pending).toMatchObject({ horizon: 6 * MINUTE, due: null });
+        return;
+      }
+      expect(pending).toMatchObject({
+        last: { scheduledAt: 3 * MINUTE, runId: initial.runId },
+        horizon: 3 * MINUTE,
+        due: 6 * MINUTE,
+        earlierDueCount: 2,
+        next: 7 * MINUTE,
+      });
+      expect(JSON.stringify(pending)).not.toContain('requestedBy');
+      await requestWorkflowLedgerRunCancellation({
+        ledger: harness.ledger,
+        runId: initial.runId,
+        requestId: 'finish-active',
+      });
+      await expect(
+        replacement.observe({ observedAt: 6 * MINUTE + 1 }),
+      ).resolves.toMatchObject({ admitted: 1 });
+      const latest = expectedOccurrence(binding, 6 * MINUTE);
+      expect(
+        await harness.scheduleControl.getOccurrence({
+          occurrenceId: latest.cause.occurrenceId,
+        }),
+      ).toMatchObject({
+        scheduledAt: 6 * MINUTE,
+        skipped: {
+          count: 2,
+          firstScheduledAtMs: 4 * MINUTE,
+          lastScheduledAtMs: 5 * MINUTE,
+        },
+      });
+      expect(
+        (await harness.ledger.listRuns({ appId: APP_ID })).items,
+      ).toHaveLength(3);
+    },
+  );
+
+  test('keeps a sparse coalescing cursor at its blocked slot until audited retirement', async () => {
+    const harness = createHarness();
+    const { binding, execution } = createExecutionContext('3,8,16 * * * *', {
+      overlap: 'coalesce',
+    });
+    const first = await selectResident(harness, execution);
+    await first.observer.observe({ observedAt: ACTIVATION_AT });
+    await first.observer.observe({ observedAt: 6 * MINUTE });
+    const { runId } = expectedOccurrence(binding, 3 * MINUTE);
+    const ready = await first.ledger.rebuildRun(runId);
+    if (!ready?.workflowCursor) throw new Error('Missing scheduled workflow.');
+    const { continuationId, version, stepId, stepIndex } = ready.workflowCursor;
+    const { invocationId, generation, activityId } = ready.invocations[0];
+    const result = await runWorkflowLedgerActivity({
+      ledger: first.ledger,
+      appId: APP_ID,
+      revisionId: binding.revisionId,
+      runId,
+      workflowId: WORKFLOW_ID,
+      planId: binding.planId,
+      invocationId,
+      generation,
+      activityId,
+      cursor: { continuationId, version, stepId, stepIndex },
+      async executeAttempt() {
+        throw new Error('lost response');
+      },
+    });
+    expect(result.run.status).toBe('BLOCKED');
+    const next = await selectResident(harness, execution, await first.stop());
+    for (const minute of [4, 7, 8, 17]) {
+      await expect(
+        next.observer.observe({ observedAt: minute * MINUTE }),
+      ).resolves.toMatchObject({ advanced: 0, admitted: 0 });
+    }
+    expect(
+      await inspectScheduleWindow(
+        harness.scheduleControl,
+        binding,
+        17 * MINUTE,
+      ),
+    ).toMatchObject({
+      horizon: 3 * MINUTE,
+      due: 16 * MINUTE,
+      earlierDueCount: 1,
+      next: 63 * MINUTE,
+    });
+    await next.change('pause', 0, 17);
+    await expect(
+      checkLocalWorkerSelection(harness.ledger, harness.controlContext, {
+        appId: APP_ID,
+        revisionId: REVISION_B,
+      }),
+    ).rejects.toThrow(/not quiescent/);
+    await next.change('resume', 1, 17);
+    const blocked = await next.ledger.rebuildRun(runId);
+    if (!blocked) throw new Error('Missing blocked run.');
+    const retired = await next.ledger.retireUnknownWorkflowActivity({
+      actor: { kind: 'local', id: 'operator' },
+      decision: {
+        runId,
+        requestId: 'retire-blocked-slot',
+        expectedVersion: blocked.run.version,
+        attemptId: blocked.attempts[0].attemptId,
+        uncertaintyEventId: blocked.events.at(-1)?.event_id,
+        reason: 'no transcript',
+        effectCheckRef: 'private-check',
+        runnerStopped: true,
+        helpersStopped: true,
+        noTranscript: true,
+      },
+    });
+    expect(retired.run.status).toBe('RETIRED_UNKNOWN');
+    await expect(
+      next.observer.observe({ observedAt: 17 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    const latest = expectedOccurrence(binding, 16 * MINUTE);
+    expect(
+      await harness.scheduleControl.getOccurrence({
+        occurrenceId: latest.cause.occurrenceId,
+      }),
+    ).toMatchObject({
+      throughInclusive: 16 * MINUTE,
+      skipped: { count: 1, firstScheduledAtMs: 8 * MINUTE },
+    });
+    expect((await harness.ledger.rebuildRun(runId))?.attempts).toEqual(
+      blocked.attempts,
+    );
+    await requestWorkflowLedgerRunCancellation({
+      ledger: next.ledger,
+      runId: latest.runId,
+      requestId: 'done',
+    });
+    await expect(
+      next.observer.observe({ observedAt: 19 * MINUTE }),
+    ).resolves.toMatchObject({ advanced: 1, admitted: 0 });
+    await expect(
+      next.observer.observe({ observedAt: 63 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+  });
+
+  test.each(['absent', 'workflow', 'run', 'window'])(
+    'refuses to admit after unverifiable coalesced evidence: %s',
+    async (fault) => {
+      const harness = createHarness();
+      const { binding, execution } = createExecutionContext(undefined, {
+        overlap: 'coalesce',
+      });
+      const owner = await selectResident(harness, execution);
+      await owner.observer.observe({ observedAt: ACTIVATION_AT });
+      await owner.observer.observe({ observedAt: 3 * MINUTE });
+      const slot = expectedOccurrence(binding, 3 * MINUTE);
+      await requestWorkflowLedgerRunCancellation({
+        ledger: owner.ledger,
+        runId: slot.runId,
+        requestId: 'finish',
+      });
+      const db = {
+        ...harness.db,
+        async get(/** @type {Parameters<typeof harness.db.get>[0]} */ params) {
+          const row = await harness.db.get(params);
+          if (
+            row?.record_kind !== 'schedule-occurrence' ||
+            row.occurrence_id !== slot.cause.occurrenceId
+          )
+            return row;
+          if (fault === 'absent') return undefined;
+          if (fault === 'workflow')
+            return { ...row, workflow_id: 'another-workflow' };
+          if (fault === 'window')
+            return {
+              ...row,
+              through_inclusive: 4 * MINUTE,
+              scanned_minute_count: 2,
+              created_at: 4 * MINUTE,
+            };
+          return row;
+        },
+      };
+      const authority = owner.ledger.getCoordinatorAuthority();
+      if (!authority) throw new Error('Missing authority.');
+      const ledger = createExecutionLedger({
+        db,
+        tableName: TABLE_NAME,
+        payloadStore: harness.payloadStore,
+      }).bindCoordinatorAuthority(authority);
+      const observer = createResidentScheduleObserver({
+        ...owner,
+        controlContext: { ...harness.controlContext, db },
+        ledger:
+          fault === 'run' ? { ...ledger, getRun: async () => null } : ledger,
+      });
+      await expect(
+        observer.observe({ observedAt: 6 * MINUTE }),
+      ).rejects.toThrow(/preceding schedule occurrence/);
+      expect(
+        (await harness.ledger.listRuns({ appId: APP_ID })).items,
+      ).toHaveLength(1);
+      expect(
+        await harness.scheduleControl.getCursor({
+          appId: APP_ID,
+          scheduleId: SCHEDULE_ID,
+        }),
+      ).toMatchObject({ horizon: 3 * MINUTE });
+    },
+  );
+
+  test('does not reopen a coordinator recovery barrier as a local pause', async () => {
+    const harness = createHarness();
+    const { execution } = createExecutionContext();
+    const owner = await selectResident(harness, execution);
+    await owner.observer.observe({ observedAt: ACTIVATION_AT });
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const authority = owner.ledger.getCoordinatorAuthority();
+    if (!authority) throw new Error('Missing authority.');
+    const closed = await barrier.close({
+      authority,
+      predecessor: null,
+      requestId: 'snapshot-seal',
+    });
+    await expect(owner.change('resume', 1, 4)).rejects.toThrow(
+      /coordinator recovery/,
+    );
+    await expect(
+      owner.observer.observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toThrow(/coordinator recovery/);
+    expect(await barrier.get({ appId: APP_ID })).toEqual(closed.barrier);
+    expect(
+      (await harness.ledger.listRuns({ appId: APP_ID })).items,
+    ).toHaveLength(0);
+  });
+
+  test('generic barrier transitions cannot discard a local pause or its selected revision', async () => {
+    const harness = createHarness();
+    const { execution } = createExecutionContext();
+    const owner = await selectResident(harness, execution);
+    await owner.observer.observe({ observedAt: ACTIVATION_AT });
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const authority = owner.ledger.getCoordinatorAuthority();
+    if (!authority) throw new Error('Missing authority.');
+    await expect(
+      barrier.close({
+        authority,
+        predecessor: null,
+        requestId: 'local-admission:pause:unbound',
+      }),
+    ).rejects.toThrow(/local admission/i);
+    await owner.change('pause', 0, 3);
+    const paused = await barrier.get({ appId: APP_ID });
+    if (!paused) throw new Error('Missing pause.');
+    await expect(
+      barrier.reopen({
+        authority,
+        predecessor: paused,
+        requestId: 'recovery-reopen',
+      }),
+    ).rejects.toThrow(/local admission/i);
+    expect(await barrier.get({ appId: APP_ID })).toEqual(paused);
+
+    const next = await selectResident(harness, execution, await owner.stop());
+    const replacement = next.ledger.getCoordinatorAuthority();
+    if (!replacement) throw new Error('Missing replacement.');
+    await expect(
+      barrier.adopt({
+        authority: replacement,
+        predecessor: paused,
+        requestId: 'recovery-adopt',
+      }),
+    ).rejects.toThrow(/local admission/i);
+    await next.change('resume', 1, 4);
+    const selected = await barrier.get({ appId: APP_ID });
+    await expect(
+      barrier.close({
+        authority: replacement,
+        predecessor: selected,
+        requestId: 'recovery-close',
+      }),
+    ).rejects.toThrow(/local admission/i);
+    expect(await barrier.get({ appId: APP_ID })).toEqual(selected);
+    await expect(
+      checkLocalWorkerSelection(harness.ledger, harness.controlContext, {
+        appId: APP_ID,
+        revisionId: REVISION_B,
+      }),
+    ).rejects.toThrow(/selected local/);
+  });
+
+  test('racing observation invalidates a prepared pause and a lost close reply retains the winning cursor', async () => {
+    const harness = createHarness();
+    const { execution } = createExecutionContext(undefined, {
+      overlap: 'coalesce',
+    });
+    const owner = await selectResident(harness, execution);
+    await owner.observer.observe({ observedAt: ACTIVATION_AT });
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const race = {
+      ...harness.db,
+      async transactionWrite(
+        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+      ) {
+        await owner.observer.observe({ observedAt: 3 * MINUTE });
+        await harness.db.transactionWrite(params);
+      },
+    };
+    await expect(owner.change('pause', 0, 3, { db: race })).rejects.toThrow();
+    expect(await barrier.get({ appId: APP_ID })).toBeNull();
+    const lostReply = {
+      ...harness.db,
+      async transactionWrite(
+        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+      ) {
+        await harness.db.transactionWrite(params);
+        throw new Error('lost close response');
+      },
+    };
+    await expect(
+      owner.change('pause', 0, 4, { db: lostReply }),
+    ).resolves.toMatchObject({ version: 1, state: 'CLOSED' });
+    const pause = localPause(await barrier.get({ appId: APP_ID }));
+    if (!pause) throw new Error('Missing durable pause.');
+    const review = await inspectScheduleHandoff(
+      harness.controlContext,
+      APP_ID,
+      pause,
+      resolveManifestScheduleBindings(execution),
+    );
+    expect(review.previous.get(SCHEDULE_ID)?.horizon).toBe(3 * MINUTE);
+    const changed = {
+      ...harness.db,
+      async transactionWrite(
+        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+      ) {
+        await harness.db.update({
+          tableName: TABLE_NAME,
+          keyName: 'run_id',
+          sortKeyName: 'sort_key',
+          keyValue: review.fence.keyValue,
+          sortKeyValue: review.fence.sortKeyValue,
+          updates: [{ property: ['watermark'], propertyValue: '{}' }],
+        });
+        await harness.db.transactionWrite(params);
+      },
+    };
+    await expect(
+      owner.change('resume', 1, 5, { db: changed }),
+    ).rejects.toThrow();
+    await expect(owner.change('resume', 1, 5)).rejects.toThrow(
+      /Invalid local admission watermark/,
+    );
+    expect(await barrier.get({ appId: APP_ID })).toMatchObject({
+      state: 'CLOSED',
+      version: 1,
+    });
+  });
+
+  test('resuming requires the exact cursors captured at pause', async () => {
+    const harness = createHarness();
+    const { execution } = createExecutionContext();
+    const owner = await selectResident(harness, execution);
+    await owner.observer.observe({ observedAt: ACTIVATION_AT });
+    await owner.change('pause', 0, 3);
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const closed = await barrier.get({ appId: APP_ID });
+    const db = {
+      ...harness.db,
+      async transactionWrite(
+        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+      ) {
+        // Lose the durable cursor after the operator has reviewed the watermark.
+        const cursor = await harness.scheduleControl.getCursor({
+          appId: APP_ID,
+          scheduleId: SCHEDULE_ID,
+        });
+        if (!cursor) throw new Error('Missing cursor.');
+        await harness.db.transactionWrite({
+          tableName: TABLE_NAME,
+          deleteRequests: [scheduleCursorFence(cursor)],
+        });
+        await harness.db.transactionWrite(params);
+      },
+    };
+    await expect(owner.change('resume', 1, 6, { db })).rejects.toThrow();
+    expect(await barrier.get({ appId: APP_ID })).toEqual(closed);
+    expect(
+      await harness.scheduleControl.getCursor({
+        appId: APP_ID,
+        scheduleId: SCHEDULE_ID,
+      }),
+    ).toBeNull();
+  });
+
+  test.each(['resume', 'handoff'])(
+    'a restart cannot silently reset a lost cursor after %s',
+    async (action) => {
+      const harness = createHarness();
+      const original = createExecutionContext().execution;
+      const first = await selectResident(harness, original);
+      await first.observer.observe({ observedAt: ACTIVATION_AT });
+      await first.change('pause', 0, 3);
+      const selected =
+        action === 'resume'
+          ? first
+          : await selectResident(
+              harness,
+              createExecutionContext('* * * * *', { source: 'replacement' })
+                .execution,
+              await first.stop(),
+            );
+      if (action === 'resume') await selected.change('resume', 1, 4);
+      else
+        await selected.change('handoff', 1, 4, {
+          fromRevisionId: first.revisionId,
+        });
+      const scope = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+      const cursor = await harness.scheduleControl.getCursor(scope);
+      if (!cursor) throw new Error('Missing fixture cursor.');
+      expect(cursor.horizon).toBe(2 * MINUTE);
+      const predecessor = await selected.stop();
+      await harness.db.transactionWrite({
+        tableName: TABLE_NAME,
+        deleteRequests: [scheduleCursorFence(cursor)],
+      });
+      const restart = await selectResident(
+        harness,
+        selected.execution,
+        predecessor,
+      );
+      // Re-activating at minute six would discard four unobserved slots.
+      await expect(
+        restart.observer.observe({ observedAt: 6 * MINUTE }),
+      ).rejects.toThrow(/cursor/);
+      expect(await harness.scheduleControl.getCursor(scope)).toBeNull();
+      expect(
+        (await harness.ledger.listRuns({ appId: APP_ID })).items,
+      ).toHaveLength(0);
+    },
+  );
+
+  test('drains through a local admission pause and catches up only after explicit reopen', async () => {
+    const harness = createHarness();
+    const { binding, execution } = createExecutionContext();
+    const first = await selectResident(harness, execution);
+    const { observer, ledger } = first;
+    await observer.observe({ observedAt: ACTIVATION_AT });
+    const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+    const before = await harness.scheduleControl.getCursor(schedule);
+    const closed = await first.change('pause', 0, 2);
+    expect(await first.change('pause', 0, 3)).toEqual(closed);
+    await expect(
+      observer.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({
+      admitted: 0,
+      advanced: 0,
+    });
+    const second = await selectResident(harness, execution, await first.stop());
+    const fresh = second.observer;
+    await expect(
+      observer.observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toBeInstanceOf(ResidentScheduleOwnershipLostError);
+    await expect(
+      fresh.observe({ observedAt: 4 * MINUTE }),
+    ).resolves.toMatchObject({
+      admitted: 0,
+      advanced: 0,
+    });
+    expect(await harness.scheduleControl.getCursor(schedule)).toEqual(before);
+    expect((await ledger.listRuns({ appId: APP_ID })).items).toEqual([]);
+    const resumed = await second.change('resume', 1, 5);
+    expect(resumed).toMatchObject({ version: 3, state: 'OPEN' });
+    expect(await second.change('resume', 1, 5)).toEqual(resumed);
+    await expect(second.change('pause', 0, 5)).rejects.toThrow(/changed/);
+    await expect(
+      fresh.observe({ observedAt: 5 * MINUTE }),
+    ).resolves.toMatchObject({
+      admitted: 1,
+      advanced: 0,
+    });
+    const latest = expectedOccurrence(binding, 5 * MINUTE);
+    expect((await ledger.listRuns({ appId: APP_ID })).items).toMatchObject([
+      { runId: latest.runId },
+    ]);
+    expect(
+      await harness.scheduleControl.getOccurrence({
+        occurrenceId: latest.cause.occurrenceId,
+      }),
+    ).toMatchObject({
+      skipped: { count: 2 },
+      windowAfterExclusive: 2 * MINUTE,
+    });
+  });
+
+  test('the 94-schedule transaction limit counts removed as well as added calendars before adoption', async () => {
+    const harness = createHarness();
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const extraSchedules = Array.from({ length: 93 }, (_, i) => `daily-${i}`);
+    const { execution } = createExecutionContext(undefined, { extraSchedules });
+    const first = await selectResident(harness, execution);
+    await first.observer.observe({ observedAt: ACTIVATION_AT });
+    await first.change('pause', 0, 3);
+    await first.change('resume', 1, 3);
+    await first.change('pause', 2, 3);
+    const closed = await barrier.get({ appId: APP_ID });
+    const tooMany = await selectResident(
+      harness,
+      createExecutionContext(undefined, {
+        extraSchedules: [...extraSchedules.slice(1), 'new-name'],
+      }).execution,
+      await first.stop(),
+    );
+    await expect(
+      tooMany.change('handoff', 3, 4, {
+        fromRevisionId: first.revisionId,
+        resetSchedules: ['daily-0', 'new-name'],
+      }),
+    ).rejects.toThrow(/94 distinct schedules/);
+    expect(await barrier.get({ appId: APP_ID })).toEqual(closed);
+    expect(
+      await harness.scheduleControl.getCursor({
+        appId: APP_ID,
+        scheduleId: 'new-name',
+      }),
+    ).toBeNull();
+    const next = await selectResident(
+      harness,
+      createExecutionContext(undefined, { extraSchedules, source: 'upgrade' })
+        .execution,
+      await tooMany.stop(),
+    );
+    await expect(
+      next.change('handoff', 3, 5, { fromRevisionId: first.revisionId }),
+    ).resolves.toMatchObject({ state: 'OPEN', version: 5 });
+    for (const scheduleId of [SCHEDULE_ID, ...extraSchedules]) {
+      expect(
+        await harness.scheduleControl.getCursor({ appId: APP_ID, scheduleId }),
+      ).toMatchObject({ horizon: 2 * MINUTE, revisionId: next.revisionId });
+    }
+  });
+
+  test('handoff and rollback preserve the closed watermark, reject outstanding work and fence the old revision', async () => {
+    const harness = createHarness();
+    const a = createExecutionContext('* * * * *', { overlap: 'coalesce' });
+    const b = createExecutionContext('* * * * *', {
+      overlap: 'coalesce',
+      source: 'upgraded',
+    });
+    const old = await selectResident(harness, a.execution);
+    const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+    await old.observer.observe({ observedAt: ACTIVATION_AT });
+    await old.observer.observe({ observedAt: 3 * MINUTE });
+    await old.change('pause', 0, 3);
+    const select = () =>
+      checkLocalWorkerSelection(
+        harness.ledger,
+        harness.controlContext,
+        b.binding,
+      );
+    await expect(select()).rejects.toThrow(/nonterminal|quiescent/i);
+    const first = expectedOccurrence(a.binding, 3 * MINUTE);
+    await requestWorkflowLedgerRunCancellation({
+      ledger: old.ledger,
+      runId: first.runId,
+      requestId: 'cancel-first',
+    });
+    await select();
+    const candidate = await selectResident(
+      harness,
+      b.execution,
+      await old.stop(),
+    );
+    await candidate.observer.observe({ observedAt: 5 * MINUTE });
+    await expect(candidate.change('resume', 1, 5)).rejects.toThrow(
+      /exact paused/,
+    );
+    expect(await harness.scheduleControl.getCursor(schedule)).toMatchObject({
+      horizon: 3 * MINUTE,
+      revisionId: old.revisionId,
+    });
+    const swap = { fromRevisionId: old.revisionId };
+    const switched = await candidate.change('handoff', 1, 6, swap);
+    expect(switched).toMatchObject({
+      version: 3,
+      state: 'OPEN',
+      revisionId: candidate.revisionId,
+    });
+    expect(await candidate.change('handoff', 1, 7, swap)).toEqual(switched);
+    await expect(
+      checkLocalWorkerSelection(
+        harness.ledger,
+        harness.controlContext,
+        a.binding,
+      ),
+    ).rejects.toThrow(/selected local/);
+    await expect(
+      harness.scheduleControl.activate({
+        ...schedule,
+        revisionId: old.revisionId,
+        definitionId: a.binding.definitionId,
+        owner: candidate.ownership,
+        observedAt: 7 * MINUTE,
+      }),
+    ).rejects.toThrow(/selected local/);
+    await expect(
+      harness.ledger.createWorkflowRun({
+        appId: APP_ID,
+        runId: createWorkflowRunId({
+          appId: APP_ID,
+          idempotencyKey: 'late-start',
+        }),
+        revisionId: old.revisionId,
+        workflowId: WORKFLOW_ID,
+        definition: a.binding.workflowPlanPayload.definition,
+        input: {},
+        callerMetadata: {},
+        transitionId: 'late-start',
+        actor: { kind: 'operator', id: 'tester' },
+      }),
+    ).rejects.toThrow(/selected local/);
+    // Crash after the atomic switch and before the first poll.
+    const next = await selectResident(
+      harness,
+      b.execution,
+      await candidate.stop(),
+    );
+    await expect(
+      next.observer.observe({ observedAt: 7 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    await expect(
+      next.observer.observe({ observedAt: 7 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0 });
+    const latest = expectedOccurrence(b.binding, 7 * MINUTE);
+    expect(
+      await harness.scheduleControl.getOccurrence({
+        occurrenceId: latest.cause.occurrenceId,
+      }),
+    ).toMatchObject({
+      revisionId: next.revisionId,
+      skipped: { count: 3 },
+      windowAfterExclusive: 3 * MINUTE,
+    });
+    await requestWorkflowLedgerRunCancellation({
+      ledger: next.ledger,
+      runId: latest.runId,
+      requestId: 'cancel-second',
+    });
+    await next.change('pause', 3, 7);
+    const rollback = await selectResident(
+      harness,
+      a.execution,
+      await next.stop(),
+    );
+    await rollback.change('handoff', 4, 10, {
+      fromRevisionId: next.revisionId,
+    });
+    await rollback.observer.observe({ observedAt: 10 * MINUTE });
+    const restored = expectedOccurrence(a.binding, 10 * MINUTE);
+    expect(
+      await harness.scheduleControl.getOccurrence({
+        occurrenceId: restored.cause.occurrenceId,
+      }),
+    ).toMatchObject({
+      revisionId: old.revisionId,
+      skipped: { count: 2 },
+      windowAfterExclusive: 7 * MINUTE,
+    });
+    expect(
+      (await harness.ledger.listRuns({ appId: APP_ID })).items,
+    ).toHaveLength(3);
+  });
+
+  test('requires exact reset names, stays closed on interrupted adoption and reconciles a lost compound reply', async () => {
+    const harness = createHarness();
+    const a = createExecutionContext(undefined, { second: true });
+    const b = createExecutionContext(undefined, {
+      second: true,
+      input: 'new-input',
+    });
+    const old = await selectResident(harness, a.execution);
+    await old.observer.observe({ observedAt: ACTIVATION_AT });
+    await old.change('pause', 0, 2);
+    const barrier = createCoordinatorQuiescenceBarrier(harness.controlContext);
+    const pause = localPause(await barrier.get({ appId: APP_ID }));
+    if (!pause) throw new Error('Missing pause');
+    const report = await inspectScheduleHandoff(
+      harness.controlContext,
+      APP_ID,
+      pause,
+      resolveManifestScheduleBindings(b.execution),
+    );
+    expect(report.resetSchedules).toEqual([SCHEDULE_ID]);
+    const candidate = await selectResident(
+      harness,
+      b.execution,
+      await old.stop(),
+    );
+    const source = { fromRevisionId: old.revisionId };
+    await expect(candidate.change('handoff', 1, 4, source)).rejects.toThrow(
+      /boundaries/,
+    );
+    await expect(
+      candidate.change('handoff', 1, 4, {
+        ...source,
+        resetSchedules: ['independent', SCHEDULE_ID],
+      }),
+    ).rejects.toThrow(/boundaries/);
+    const swap = { ...source, resetSchedules: [SCHEDULE_ID] };
+    const fault = (/** @type {boolean} */ after) => ({
+      ...harness.db,
+      async transactionWrite(
+        /** @type {import('../../../src/core/lib/db/base.js').TransactionWriteParams} */ params,
+      ) {
+        const reopened = params.putRequests?.some(
+          (item) => item.record.last_action === 'reopen',
+        );
+        if (!reopened || after) await harness.db.transactionWrite(params);
+        if (reopened) throw new Error('simulated interruption');
+      },
+    });
+    await expect(
+      candidate.change('handoff', 1, 4, { ...swap, db: fault(false) }),
+    ).rejects.toThrow();
+    expect(await barrier.get({ appId: APP_ID })).toMatchObject({
+      version: 2,
+      state: 'CLOSED',
+      lastAction: 'adopt',
+    });
+    expect(
+      await harness.scheduleControl.getCursor({
+        appId: APP_ID,
+        scheduleId: SCHEDULE_ID,
+      }),
+    ).toMatchObject({ horizon: 2 * MINUTE, revisionId: old.revisionId });
+    const replacement = await selectResident(
+      harness,
+      b.execution,
+      await candidate.stop(),
+    );
+    await expect(
+      replacement.change('handoff', 2, 6, { ...swap, db: fault(true) }),
+    ).resolves.toMatchObject({ state: 'OPEN', version: 4 });
+    expect(
+      await harness.scheduleControl.getCursor({
+        appId: APP_ID,
+        scheduleId: SCHEDULE_ID,
+      }),
+    ).toMatchObject({
+      horizon: 6 * MINUTE,
+      revisionId: replacement.revisionId,
+    });
+    expect(
+      await harness.scheduleControl.getCursor({
+        appId: APP_ID,
+        scheduleId: 'independent',
+      }),
+    ).toMatchObject({
+      horizon: 2 * MINUTE,
+      revisionId: replacement.revisionId,
+    });
+    await expect(
+      replacement.observer.observe({ observedAt: 6 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    await expect(
+      replacement.observer.observe({ observedAt: 7 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+  });
+
   test.each([
     {
       label: 'due occurrence admission',
@@ -1171,9 +2497,14 @@ describe('resident schedule observer', () => {
     });
   });
 
-  test.each(['embedded', 'prepared-source'])(
-    'composes the real observer and worker over one vanilla control store with %s execution',
-    async (executionKind) => {
+  test.each([
+    { executionKind: 'embedded', foreground: false },
+    { executionKind: 'prepared-source', foreground: false },
+    { executionKind: 'embedded', foreground: true },
+    { executionKind: 'prepared-source', foreground: true },
+  ])(
+    'keeps schedule ownership and dispatch scoped on $executionKind (foreground: $foreground)',
+    async ({ executionKind, foreground }) => {
       const harness = createHarness();
       const ownership = await claimResident(harness.ownershipStore);
       const { binding, execution: embeddedExecution } =
@@ -1194,14 +2525,45 @@ describe('resident schedule observer', () => {
         owner: ownership,
         observedAt: currentMinute - 2 * MINUTE,
       });
+      const schedule = { appId: APP_ID, scheduleId: SCHEDULE_ID };
+      const before = await harness.scheduleControl.getCursor(schedule);
+      const queue = async (
+        /** @type {string} */ key,
+        /** @type {number} */ observedAt,
+      ) => {
+        const runId = createWorkflowRunId({
+          appId: APP_ID,
+          idempotencyKey: key,
+        });
+        await harness.ledger.createWorkflowRun({
+          runId,
+          appId: APP_ID,
+          revisionId: binding.revisionId,
+          workflowId: WORKFLOW_ID,
+          definition: binding.workflowPlanPayload.definition,
+          input: { requestedBy: key },
+          callerMetadata: {},
+          transitionId: 'start',
+          actor: { kind: 'operator', id: 'test' },
+          observedAt,
+        });
+        return runId;
+      };
+      let foregroundRunId;
+      if (foreground) {
+        await queue('earlier-unrelated-run', currentMinute - 2);
+        foregroundRunId = await queue('named-run', currentMinute - 1);
+      }
       const controller = new AbortController();
       let workflowDispatches = 0;
       let commandServerClosed = false;
+      let dispatched;
 
       await expect(
         runResidentActivityWorker({
           ledger: harness.ledger,
           execution,
+          foregroundRunId,
           controlContext: {
             ...harness.controlContext,
             adapterName: 'vanilla',
@@ -1220,6 +2582,7 @@ describe('resident schedule observer', () => {
           },
           runWorkflowActivity: async (request) => {
             workflowDispatches += 1;
+            dispatched = request.runId;
             expect(request).toMatchObject({
               workflowId: WORKFLOW_ID,
               planId: binding.planId,
@@ -1255,6 +2618,12 @@ describe('resident schedule observer', () => {
 
       expect(workflowDispatches).toBe(1);
       expect(commandServerClosed).toBe(true);
+      if (foreground) {
+        expect({
+          dispatched,
+          cursor: await harness.scheduleControl.getCursor(schedule),
+        }).toEqual({ dispatched: foregroundRunId, cursor: before });
+      }
       expect(sourceVerifications).toBe(
         executionKind === 'prepared-source' ? 1 : 0,
       );

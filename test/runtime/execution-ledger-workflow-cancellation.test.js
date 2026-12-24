@@ -18,6 +18,7 @@ import {
 } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
 
 const APP_ID = 'workflow-cancellation-app';
@@ -571,6 +572,112 @@ for (const adapter of getAdapterMatrix()) {
         expect((await ledger.getEvents(runId)).at(-1)).toMatchObject({
           type: 'workflow-activity-cancelled',
         });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test.each(['before', 'at'])(
+      'enforces cancellation precedence for a request %s the deadline',
+      async (when) => {
+        const label = `${adapter.name}-cancel-${when}-deadline`;
+        const harness = await createHarness(adapter, label);
+        try {
+          const { ledger } = harness;
+          const { runId, created } = await createWorkflow(ledger, label, [
+            { ...FIRST_STEP, timeoutMs: 50 },
+            SECOND_STEP,
+          ]);
+          const claimed = await claimWorkflow(
+            ledger,
+            runId,
+            created,
+            label,
+            BASE_TIME + 1,
+          );
+          const started = await startWorkflow(
+            ledger,
+            runId,
+            claimed,
+            label,
+            BASE_TIME + 2,
+          );
+          const deadline = started.startFrame.deadlineUnixMs;
+          const intent = await ledger.requestWorkflowRunCancellation(
+            cancellationRequest(
+              runId,
+              started,
+              `${label}-cancel`,
+              when === 'before' ? deadline - 1 : deadline,
+            ),
+          );
+          const cancel = cancelledEvidence(
+            started.startFrame,
+            CANCELLATION_REASON,
+          );
+          const expired = await runNodeActivityAttempt({
+            startFrame: started.startFrame,
+            now: () => deadline,
+            handler: () => null,
+          });
+          const commit = (/** @type {Record<string, any>} */ evidence) =>
+            ledger.commitVerifiedWorkflowActivityTerminal(
+              terminalRequest(
+                runId,
+                intent,
+                `${label}-end`,
+                evidence,
+                deadline + 10,
+              ),
+            );
+          if (when === 'before') {
+            await expect(
+              commit({
+                ...expired,
+                frames: [expired.start, cancel.frames[1], expired.terminal],
+                transcript: { ...expired.transcript, cancelRequested: true },
+              }),
+            ).rejects.toThrow(/cannot replace host cancellation/i);
+            await expect(commit(cancel)).resolves.toMatchObject({
+              run: { status: RunStatus.CANCELLED },
+            });
+          } else {
+            await expect(commit(cancel)).rejects.toThrow(
+              /at or after the deadline/i,
+            );
+            await expect(commit(expired)).resolves.toMatchObject({
+              run: { status: RunStatus.FAILED },
+              invocation: { terminal: { type: 'deadline-exceeded' } },
+            });
+          }
+          expect((await ledger.rebuildRun(runId))?.invocations).toHaveLength(1);
+        } finally {
+          await harness.cleanup();
+        }
+      },
+    );
+
+    test('refuses an overflowing deadline before the durable start', async () => {
+      const label = `${adapter.name}-deadline-overflow`;
+      const harness = await createHarness(adapter, label);
+      try {
+        const { ledger } = harness;
+        const { runId, created } = await createWorkflow(ledger, label, [
+          { ...FIRST_STEP, timeoutMs: 10 },
+        ]);
+        const claimed = await claimWorkflow(
+          ledger,
+          runId,
+          created,
+          label,
+          BASE_TIME + 1,
+        );
+        await expect(
+          startWorkflow(ledger, runId, claimed, label, Number.MAX_SAFE_INTEGER),
+        ).rejects.toThrow(/deadline exceeds a safe integer/i);
+        expect((await ledger.rebuildRun(runId))?.attempts).toEqual([
+          claimed.attempt,
+        ]);
       } finally {
         await harness.cleanup();
       }

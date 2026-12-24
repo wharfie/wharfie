@@ -3,6 +3,7 @@ import { open } from 'node:fs/promises';
 import { TextDecoder } from 'node:util';
 
 import { assertApplicationRevisionId } from '../application-revision.js';
+import { readOperatorJsonObjectFile } from './json-document-file.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
@@ -17,6 +18,7 @@ import {
   RunStatus,
   WorkflowSignalWaitStatus,
   WorkflowTimerStatus,
+  normalizeWorkflowRetirement,
 } from '../../lib/db/tables/execution-ledger.js';
 import {
   LedgerServiceOwnerKind,
@@ -85,7 +87,10 @@ import {
   withExecutionLedgerCoordinatorAuthority,
   withLocalLedgerServiceMutationOwnership,
 } from './execution-ledger-store.js';
-import { sendLocalOwnerCommand } from './local-owner-command.js';
+import {
+  LocalOwnerCommandError,
+  sendLocalOwnerCommand,
+} from './local-owner-command.js';
 import {
   createExecutionLedgerEffectReconciliationOperatorView,
   createExecutionLedgerEffectSuccessorOperatorView,
@@ -165,7 +170,7 @@ export class ExecutionLedgerOperatorScopeError extends Error {
 
 /**
  * @param {unknown} value - Candidate durable run ID.
- * @param {'inspect'|'recover'|'reconcile'|'reconcile-effect'|'retry-effect'|'cancel'} command - Operator command.
+ * @param {'inspect'|'recover'|'retire-unknown'|'reconcile'|'reconcile-effect'|'retry-effect'|'cancel'} command - Operator command.
  * @returns {string} - Exact requested run ID.
  */
 function requireRunId(value, command) {
@@ -528,6 +533,7 @@ const OwnerCancellationOutcome = Object.freeze({
 
 /** @typedef {'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain'|'owner-not-ready'|'owner-moved'|'owner-unreachable'|'auth-failed'|'request-unavailable'} OwnerCancellationOutcomeValue */
 /** @typedef {'started'|'not-delivered'|'not-required'} OwnerCancellationDelivery */
+/** @typedef {OwnerCancellationDelivery|'unconfirmed'} OperatorCancellationDelivery */
 
 const OWNER_CANCELLATION_OUTCOMES = new Set(
   Object.values(OwnerCancellationOutcome),
@@ -1667,6 +1673,9 @@ export async function recoverStoppedManagedEffectsAtOperatorBoundary(options) {
  * @returns {'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain'|undefined} - Local no-delivery classification.
  */
 function classifyNonDeliverableCancellation(view) {
+  if (view.run.status === RunStatus.RETIRED_UNKNOWN) {
+    return OwnerCancellationOutcome.OUTCOME_UNCERTAIN;
+  }
   if (isTerminalRun(view.run)) {
     if (view.run.trigger?.kind === 'workflow' && view.run.cancellationRequest) {
       return OwnerCancellationOutcome.CANCELLATION_REQUESTED;
@@ -1689,7 +1698,7 @@ function classifyNonDeliverableCancellation(view) {
  * Return only the status information an external operator needs. Reasons,
  * transcripts, payload references, endpoint paths, session IDs, and fences
  * never leave the current owner or read-only control layer through this API.
- * @param {{runId: string, requestId: string, outcome: OwnerCancellationOutcomeValue, delivery: OwnerCancellationDelivery, runStatus?: unknown, invocationStatus?: unknown, activationKind?: unknown, activationStatus?: unknown}} input - Candidate public cancellation response.
+ * @param {{runId: string, requestId: string, outcome: OwnerCancellationOutcomeValue, delivery: OperatorCancellationDelivery, runStatus?: unknown, invocationStatus?: unknown, activationKind?: unknown, activationStatus?: unknown}} input - Candidate public cancellation response.
  * @returns {Readonly<{schemaVersion: 1, kind: 'wharfie.execution-ledger.cancel', runId: string, requestId: string, outcome: string, delivery: string, runStatus?: string, invocationStatus?: string, activationKind?: string, activationStatus?: string}>} - Redacted response.
  */
 function createCancellationOperatorResponse(input) {
@@ -1698,12 +1707,15 @@ function createCancellationOperatorResponse(input) {
       'Local owner returned an unsupported cancellation outcome.',
     );
   }
-  if (!OWNER_CANCELLATION_DELIVERIES.has(input.delivery)) {
+  if (
+    input.delivery !== 'unconfirmed' &&
+    !OWNER_CANCELLATION_DELIVERIES.has(input.delivery)
+  ) {
     throw new TypeError(
       'Local owner returned an unsupported cancellation delivery state.',
     );
   }
-  /** @type {{schemaVersion: 1, kind: 'wharfie.execution-ledger.cancel', runId: string, requestId: string, outcome: OwnerCancellationOutcomeValue, delivery: OwnerCancellationDelivery, runStatus?: string, invocationStatus?: string, activationKind?: string, activationStatus?: string}} */
+  /** @type {{schemaVersion: 1, kind: 'wharfie.execution-ledger.cancel', runId: string, requestId: string, outcome: OwnerCancellationOutcomeValue, delivery: OperatorCancellationDelivery, runStatus?: string, invocationStatus?: string, activationKind?: string, activationStatus?: string}} */
   const response = {
     schemaVersion: /** @type {const} */ (1),
     kind: /** @type {const} */ ('wharfie.execution-ledger.cancel'),
@@ -2193,11 +2205,38 @@ export async function cancelExecutionLedgerRun(options) {
         getCancellationActivation(preflight)?.status,
     });
   } catch (error) {
+    // The handler can outlive the socket, or fail after committing. Do not
+    // send again, acquire authority, or infer a physical signal from intent.
+    // Only the exact retained request can establish durable acceptance here.
+    const ambiguous =
+      error instanceof LocalOwnerCommandError
+        ? error.deliveryUnconfirmed
+        : error instanceof Error &&
+          'code' in error &&
+          error.code === 'local-owner-command-response';
+    if (ambiguous) {
+      const current = await inspectExecutionLedgerRun({
+        runId: preflight.run.runId,
+        expectedAppId: preflight.run.appId,
+        configuration,
+      }).catch(() => null);
+      if (current && current.run.cancellationRequest?.requestId === requestId) {
+        return createCancellationOperatorResponse({
+          runId: current.run.runId,
+          requestId,
+          outcome: OwnerCancellationOutcome.CANCELLATION_REQUESTED,
+          delivery: isTerminalRun(current.run) ? 'not-required' : 'unconfirmed',
+          runStatus: current.run.status,
+          invocationStatus: getCancellationInvocation(current)?.status,
+          ...cancellationActivationResponseFields(current),
+        });
+      }
+    }
     return createCancellationOperatorResponse({
       runId: preflight.run.runId,
       requestId,
       outcome: classifyOwnerCommandError(error),
-      delivery: 'not-delivered',
+      delivery: ambiguous ? 'unconfirmed' : 'not-delivered',
       runStatus: preflight.run.status,
       invocationStatus: getCancellationInvocation(preflight)?.status,
       ...cancellationActivationResponseFields(preflight),
@@ -2438,6 +2477,63 @@ export async function recoverExecutionLedgerRun(options) {
             recovery,
             view,
           };
+        },
+      }),
+    { configuration },
+  );
+}
+
+/**
+ * A local, source-free handoff. No owner routing, inferred head, or automatic
+ * rebase: the exact reviewed decision must still match under exclusive ownership.
+ * @param {{runId: string, decision: Record<string, any>, expectedAppId?: string, actor?: {kind: string, id: string}, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} options - Operator request.
+ * @returns {Promise<{applied: boolean, view: Record<string, any>}>} - Verified post-decision state.
+ */
+export async function retireUnknownExecutionLedgerRun(options) {
+  const configuration =
+    options.configuration || resolveExecutionLedgerStoreConfiguration();
+  if (configuration.adapterName !== 'lmdb') {
+    throw new Error(
+      'Workflow retirement requires exclusive local LMDB ownership.',
+    );
+  }
+  const actor = resolveRecoveryOperatorActor(options.actor);
+  const runId = requireRunId(options.runId, 'retire-unknown');
+  const decision = cloneBoundedJsonObject(
+    options.decision,
+    4096,
+    'retirement decision',
+  );
+  if (decision.runId !== runId) {
+    throw new Error('Retirement decision does not match the requested run.');
+  }
+  const preflight = await inspectExecutionLedgerRun({
+    runId,
+    expectedAppId: options.expectedAppId,
+    configuration,
+  });
+  if (!preflight || preflight.run.trigger.kind !== 'workflow') {
+    throw new Error('Retirement requires an existing workflow run.');
+  }
+  return await withExecutionLedger(
+    async (unboundLedger, context) =>
+      await withDirectOperatorMutationAuthority({
+        appId: preflight.run.appId,
+        ledger: unboundLedger,
+        context,
+        handler: async (ledger) => {
+          const result = await ledger.retireUnknownWorkflowActivity({
+            actor,
+            decision,
+          });
+          const view = await ledger.rebuildRun(runId);
+          if (!view || view.run.status !== RunStatus.RETIRED_UNKNOWN) {
+            throw new Error(
+              'Retirement could not be verified. Reuse the same decision.',
+            );
+          }
+          assertExpectedApp(view, preflight.run.appId);
+          return { applied: result.applied, view };
         },
       }),
     { configuration },
@@ -3239,6 +3335,11 @@ function isUndeliveredCancellation(response) {
  * @returns {string} - Human-readable safe outcome message.
  */
 function cancellationMessage(response) {
+  if (response.delivery === 'unconfirmed') {
+    return response.outcome === OwnerCancellationOutcome.CANCELLATION_REQUESTED
+      ? 'Cancellation is durably recorded; delivery to the active attempt is unconfirmed. Inspect the run.'
+      : 'Cancellation delivery is unconfirmed. Inspect the run and reuse the same request ID if retrying.';
+  }
   if (isDeliveredCancellation(response)) {
     return `Cancellation request ${response.requestId} was durably accepted and delivery to the active attempt began.`;
   }
@@ -3319,7 +3420,7 @@ function resolveOutput(provided) {
  * Create fresh exact-run leaf commands. Source and packaged parents must never
  * share Commander instances because addCommand reparents its child.
  * @param {CreateExecutionLedgerOperatorCommandsOptions} [options] - Host behavior.
- * @returns {{inspectCommand: Command, recoverCommand: Command, reconcileCommand: Command, reconcileEffectCommand: Command, retryEffectCommand: Command, cancelCommand: Command}} - Fresh commands.
+ * @returns {{inspectCommand: Command, recoverCommand: Command, retireUnknownCommand: Command, reconcileCommand: Command, reconcileEffectCommand: Command, retryEffectCommand: Command, cancelCommand: Command}} - Fresh commands.
  */
 export function createExecutionLedgerOperatorCommands(options = {}) {
   const output = resolveOutput(options.output);
@@ -3412,6 +3513,91 @@ export function createExecutionLedgerOperatorCommands(options = {}) {
         }
         output.table(formatExecutionLedgerOperatorRows(result.view));
         output.success(recoveryMessage(result.recovery));
+      } catch (error) {
+        output.failure(error);
+        process.exitCode = 1;
+      }
+    });
+
+  const retireUnknownCommand = new Command('retire-unknown')
+    .description(
+      'End scheduling for an uncertain workflow without declaring its outcome',
+    )
+    .option('--run-id <runId>', 'Exact inspected workflow run ID')
+    .option('--decision-file <path>', 'Private JSON decision from the operator')
+    .option(
+      '--confirm-runner-stopped',
+      'Confirm every prior runner has stopped',
+    )
+    .option(
+      '--confirm-helpers-stopped',
+      'Confirm all writing descendants have stopped',
+    )
+    .option(
+      '--confirm-no-transcript',
+      'Confirm no verified transcript is available',
+    )
+    .option('--json', 'Write a redacted machine-readable retirement view')
+    .action(async (commandOptions) => {
+      try {
+        const runId = requireRunId(commandOptions.runId, 'retire-unknown');
+        if (
+          commandOptions.confirmRunnerStopped !== true ||
+          commandOptions.confirmHelpersStopped !== true ||
+          commandOptions.confirmNoTranscript !== true ||
+          !commandOptions.decisionFile
+        ) {
+          throw new Error(
+            'retire-unknown requires --decision-file, --confirm-runner-stopped, --confirm-helpers-stopped and --confirm-no-transcript.',
+          );
+        }
+        const identity = await resolveIdentity();
+        let decision;
+        try {
+          const record = await readOperatorJsonObjectFile(
+            commandOptions.decisionFile,
+            'retirement decision',
+            { privateFile: true },
+          );
+          if (
+            Object.keys(record).some((key) =>
+              ['runnerStopped', 'helpersStopped', 'noTranscript'].includes(key),
+            )
+          ) {
+            throw new Error(
+              'Confirmations must be supplied on the command line.',
+            );
+          }
+          decision = normalizeWorkflowRetirement({
+            ...record,
+            runnerStopped: true,
+            helpersStopped: true,
+            noTranscript: true,
+          });
+        } catch {
+          throw new Error(
+            'retire-unknown requires a private mode 0600 JSON decision file without confirmation flags.',
+          );
+        }
+        const result = await retireUnknownExecutionLedgerRun({
+          runId,
+          decision,
+          expectedAppId: identity?.appId,
+          ...(identity?.revisionId
+            ? { actor: { kind: 'packaged-operator', id: identity.revisionId } }
+            : {}),
+        });
+        if (commandOptions.json === true) {
+          output.json({
+            applied: result.applied,
+            view: createExecutionLedgerOperatorView(result.view),
+          });
+          return;
+        }
+        output.table(formatExecutionLedgerOperatorRows(result.view));
+        output.success(
+          'Scheduling retired. The physical outcome remains unknown.',
+        );
       } catch (error) {
         output.failure(error);
         process.exitCode = 1;
@@ -3740,7 +3926,7 @@ export function createExecutionLedgerOperatorCommands(options = {}) {
           process.exitCode = 1;
           return;
         }
-        output.success(message);
+        if (commandOptions.json !== true) output.success(message);
       } catch (error) {
         output.failure(error);
         process.exitCode = 1;
@@ -3750,6 +3936,7 @@ export function createExecutionLedgerOperatorCommands(options = {}) {
   return {
     inspectCommand,
     recoverCommand,
+    retireUnknownCommand,
     reconcileCommand,
     reconcileEffectCommand,
     retryEffectCommand,

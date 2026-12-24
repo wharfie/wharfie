@@ -181,7 +181,8 @@ describe('LMDB read-only observer mode', () => {
       const control = join(root, 'control');
       mkdirSync(join(control, 'lmdb'), { recursive: true, mode: 0o700 });
       const foreign = join(root, 'foreign');
-      writeFileSync(foreign, 'unchanged', { mode: 0o640 });
+      writeFileSync(foreign, 'unchanged', { mode: 0o600 });
+      chmodSync(foreign, 0o640);
       const link = join(control, 'lmdb', name);
       symlinkSync(foreign, link);
       const originalUmask = process.umask();
@@ -200,7 +201,8 @@ describe('LMDB read-only observer mode', () => {
     temporaryDirectories.push(root);
     runFreshNativeModeProbe(root, false);
     const foreign = join(root, 'foreign');
-    writeFileSync(foreign, 'unchanged', { mode: 0o640 });
+    writeFileSync(foreign, 'unchanged', { mode: 0o600 });
+    chmodSync(foreign, 0o640);
     const lock = join(root, 'lmdb', 'lock.mdb');
     unlinkSync(lock);
     symlinkSync(foreign, lock);

@@ -88,6 +88,7 @@
     "verify:magnetic-first-run": "node ./scripts/verify-magnetic-first-run.js",
     "verify:provider-boundary": "node ./scripts/verify-provider-boundary.js",
     "verify:package:sea": "node ./scripts/verify-package-sea.js",
+    "verify:checkpoint-worker": "node ./scripts/verify-checkpoint-worker.js",
     "verify:release:preview": "node ./scripts/build-preview-release.js --check",
     "verify:release:recipient": "node ./scripts/verify-preview-recipient.js",
     "build:release:preview": "node ./scripts/build-preview-release.js",

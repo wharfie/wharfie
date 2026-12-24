@@ -261,6 +261,29 @@ function assertStoreOwner(dbRoot, effectiveUid) {
 }
 
 /**
+ * Identify an existing private lock for local supervisor continuity. This
+ * neither acquires the lock nor proves that the caller currently holds it.
+ * Never open a descriptor here: closing it would release the process's locks.
+ * @param {string} dbRoot - Canonical LMDB directory.
+ * @returns {Readonly<string[]>} - Physical identity for a private witness.
+ */
+export function readLmdbHolderLockIdentity(dbRoot) {
+  const uid = process.geteuid?.();
+  assertStoreOwner(dbRoot, uid);
+  const file = join(dbRoot, LMDB_HOLDER_LOCK_FILE);
+  const stats = lstatSync(file, { bigint: true });
+  if (
+    !stats.isFile() ||
+    stats.nlink !== 1n ||
+    stats.uid !== BigInt(uid ?? -1) ||
+    (stats.mode & 0o077n) !== 0n
+  ) {
+    throw new LocalStoreLockError('Expected a private local store lock.');
+  }
+  return Object.freeze([file, String(stats.dev), String(stats.ino)]);
+}
+
+/**
  * Refuse to create a store inside another user's directory tree. Called
  * before a writable open creates a missing LMDB directory (and any missing
  * parents): the nearest directory that already exists on the way up decides.
@@ -682,6 +705,7 @@ export default {
   assertMayCreateLocalStore,
   waitForLocalStore,
   describeLmdbHolder,
+  readLmdbHolderLockIdentity,
   readLmdbHolderRecord,
   tryAcquireLmdbHolderLock,
 };

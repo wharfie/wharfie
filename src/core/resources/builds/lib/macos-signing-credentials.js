@@ -3,6 +3,7 @@
  * @property {string} certificateBase64 - Base64-encoded PKCS #12 certificate.
  * @property {string} certificatePassword - PKCS #12 password.
  * @property {string} keychainPassword - Temporary keychain password.
+ * @property {string} [identityHash] - Exact public certificate fingerprint for per-app signing.
  */
 
 /**
@@ -27,7 +28,20 @@ function normalizeMacOSSigningCredentials(credentials) {
     return EMPTY_MACOS_SIGNING_CREDENTIALS;
   }
 
+  const { identityHash } = credentials;
+  if (
+    identityHash !== undefined &&
+    (typeof identityHash !== 'string' ||
+      !/^[a-fA-F0-9]{40}$/.test(identityHash))
+  ) {
+    throw new TypeError(
+      'macOS signing requires a full 40-hex certificate fingerprint.',
+    );
+  }
   return Object.freeze({
+    ...(identityHash === undefined
+      ? {}
+      : { identityHash: identityHash.toUpperCase() }),
     certificateBase64:
       typeof credentials.certificateBase64 === 'string'
         ? credentials.certificateBase64

@@ -28,6 +28,7 @@ import {
 } from './package-verification.js';
 import {
   parsePackageSeaReceipt,
+  verifierChildStatuses,
   verifyPackageSeaArtifactHandoff,
 } from './package-sea-verification.js';
 import { createPackageSeaScheduleRestartProof } from './package-sea-schedule-restart-proof.js';
@@ -150,6 +151,12 @@ const SEA_STOPPED_ATTEMPT_RECOVERY_REASON = Object.freeze({
   phase: 'after-runner-exclusion',
   message:
     'The prior runner stopped after durable attempt start; its physical activity outcome is unknown.',
+});
+const SEA_STOPPED_ATTEMPT_DIAGNOSTIC = Object.freeze({
+  schemaVersion: 1,
+  category: 'operator-recovery-after-start',
+  startFrame: 'unknown',
+  terminalFrame: 'unknown',
 });
 const SEA_WORKFLOW_ID = 'portable-linear';
 const SEA_TIMER_SIGNAL_WORKFLOW_ID = 'portable-timer-signal';
@@ -2070,9 +2077,11 @@ function assertManagedEffectOperatorRedaction(
   expected,
 ) {
   for (const attempt of view.attempts) {
+    const recovered = attempt.status === 'ABANDONED';
     assert.deepEqual(Object.keys(attempt).sort(), [
       'attemptId',
       'claimedAt',
+      ...(recovered ? ['diagnostic'] : []),
       'generation',
       'invocationId',
       'lastSequence',
@@ -2081,6 +2090,9 @@ function assertManagedEffectOperatorRedaction(
       'updatedAt',
       'version',
     ]);
+    if (recovered) {
+      assert.deepEqual(attempt.diagnostic, SEA_STOPPED_ATTEMPT_DIAGNOSTIC);
+    }
   }
   assert.equal(view.effects.length, fixture.effects.length);
   const rowsByEffectId = new Map(
@@ -3896,6 +3908,7 @@ function assertSeaCrashRecoveryView(serialized, view, scenario, expected) {
   assert.equal(view.invocations[0].status, 'UNCERTAIN');
   assert.equal(view.attempts.length, 1);
   assert.equal(view.attempts[0].status, 'ABANDONED');
+  assert.deepEqual(view.attempts[0].diagnostic, SEA_STOPPED_ATTEMPT_DIAGNOSTIC);
   const expectedRecovery = {
     action: scenario.recoveryAction,
     changed: true,
@@ -5853,6 +5866,9 @@ function createExpectedSeaOperatorRunView(
         : { startedAt: attempt.startedAt }),
       updatedAt: attempt.updatedAt,
       lastSequence: attempt.lastSequence,
+      ...(attempt.abandonment?.kind === 'operator-recovery-after-start'
+        ? { diagnostic: SEA_STOPPED_ATTEMPT_DIAGNOSTIC }
+        : {}),
     })),
     effects: raw.effects.map((effect) => ({
       invocationId: effect.invocationId,
@@ -8996,6 +9012,100 @@ async function packageAndVerifyRelocatedSeaScheduleRestart(options) {
 }
 
 /**
+ * Read through the relocated CLI after the reporting process has exited.
+ * @param {string} artifactPath - Moved SEA.
+ * @param {Record<string, any>} context - Isolated workflow case.
+ * @returns {Record<string, any>} - Public redacted run.
+ */
+function inspectSeaWorkflow(artifactPath, context) {
+  const { stdout, stderr } = runCommand(
+    artifactPath,
+    ['wharfie', 'inspect', '--run-id', context.runId, '--json'],
+    { cwd: context.caseRoot, env: context.environment, capture: true },
+  );
+  for (const secret of [
+    context.secret,
+    context.callerSecret,
+    context.markerDirectory,
+  ]) {
+    assert.equal((stdout + stderr).includes(secret), false);
+  }
+  return JSON.parse(stdout);
+}
+
+/**
+ * Exercise real worker startup, handler failure and transport loss without a
+ * test seam in the runtime. Only the generated fixture consumes the fault flag.
+ * @param {Parameters<typeof createRelocatedSeaWorkflowCase>[0]} options - Matrix inputs.
+ * @param {'ready-timeout'|'worker-error'|'handler-failure'} fault - Fixture behavior.
+ */
+async function verifySeaWorkflowDiagnostic(options, fault) {
+  const context = await createRelocatedSeaWorkflowCase(options, fault);
+  const service = spawnResidentService(options.artifactPath, {
+    cwd: context.caseRoot,
+    env: {
+      ...context.environment,
+      WHARFIE_SEA_VERIFIER_ATTEMPT_FAULT: fault,
+      WHARFIE_SEA_VERIFIER_PRIVATE: context.callerSecret,
+    },
+    args: ['wharfie', 'worker'],
+  });
+  try {
+    await waitForDurableRun(
+      { read: async () => await context.fixture.readRun(context.runId) },
+      (snapshot) => snapshot && snapshot.run.status !== 'RUNNING',
+      service,
+      fault,
+    );
+    assert.deepEqual(await signalResidentService(service, 'SIGTERM'), {
+      code: 0,
+      signal: null,
+    });
+    const output = service.getOutput();
+    for (const secret of [
+      context.secret,
+      context.callerSecret,
+      context.markerDirectory,
+    ]) {
+      assert.equal((output.stdout + output.stderr).includes(secret), false);
+    }
+    const view = inspectSeaWorkflow(options.artifactPath, context);
+    const beforeStart = fault === 'ready-timeout';
+    assert.equal(
+      existsSync(path.join(context.markerDirectory, 'entered')),
+      !beforeStart,
+    );
+    assert.equal(view.attempts.length, 1);
+    const [attempt] = view.attempts;
+    if (fault === 'handler-failure') {
+      assert.equal(view.run.status, 'FAILED');
+      assert.equal(attempt.status, 'FAILED');
+      assert.equal(attempt.diagnostic, undefined);
+    } else {
+      assert.equal(view.run.status, 'BLOCKED');
+      assert.equal(attempt.status, 'ABANDONED');
+      assert.ok(Number.isSafeInteger(attempt.diagnostic.elapsedMs));
+      if (beforeStart) assert.ok(attempt.diagnostic.elapsedMs >= 4_900);
+      assert.deepEqual(attempt.diagnostic, {
+        schemaVersion: 1,
+        category: fault,
+        stage: beforeStart ? 'startup' : 'execution',
+        startFrame: beforeStart ? 'not-sent' : 'sent',
+        terminalFrame: 'none',
+        elapsedMs: attempt.diagnostic.elapsedMs,
+      });
+    }
+    assert.deepEqual(
+      await context.fixture.listReadyWork(options.appId, options.revisionId),
+      [],
+    );
+  } finally {
+    await stopResidentServiceForCleanup(service);
+    rmSync(context.caseRoot, { recursive: true, force: true });
+  }
+}
+
+/**
  * Prove public workflow start, resident execution, conservative recovery, and
  * response-loss reconciliation through one relocated SEA with no Node on PATH.
  * @param {{artifactPath: string, appId: string, cleanEnvironment: Record<string, string>, installedPackageRoot: string, revisionId: string, root: string, wharfieBin: string, appDirectory: string}} options - Matrix inputs.
@@ -9005,6 +9115,10 @@ async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
   rmSync(options.root, { recursive: true, force: true });
   mkdirSync(options.root, { recursive: true, mode: 0o700 });
   try {
+    await verifySeaWorkflowDiagnostic(options, 'ready-timeout');
+    await verifySeaWorkflowDiagnostic(options, 'worker-error');
+    await verifySeaWorkflowDiagnostic(options, 'handler-failure');
+
     // Source public start and packaged public replay share one stable request
     // identity. The relocated SEA then consumes that source-created run.
     const cross = await createRelocatedSeaWorkflowCase(
@@ -9104,7 +9218,7 @@ async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         capture: true,
         env: cancelled.environment,
       }).stdout.trim();
-      assert.deepEqual(parseFirstJsonLine(cancellationText), {
+      assert.deepEqual(JSON.parse(cancellationText), {
         schemaVersion: 1,
         kind: 'wharfie.execution-ledger.cancel',
         runId: cancelled.runId,
@@ -9164,10 +9278,7 @@ async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
         capture: true,
         env: cancelled.environment,
       }).stdout.trim();
-      assert.deepEqual(
-        parseFirstJsonLine(replayText),
-        parseFirstJsonLine(cancellationText),
-      );
+      assert.deepEqual(JSON.parse(replayText), JSON.parse(cancellationText));
       assert.deepEqual(
         await cancelled.fixture.readRun(cancelled.runId),
         cancelledRun,
@@ -9333,6 +9444,16 @@ async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
       });
       const blocked = await started.fixture.readRun(started.runId);
       assert.ok(blocked);
+      assert.deepEqual(
+        inspectSeaWorkflow(options.artifactPath, started).attempts[0]
+          .diagnostic,
+        {
+          schemaVersion: 1,
+          category: 'resident-restart-after-start',
+          startFrame: 'unknown',
+          terminalFrame: 'unknown',
+        },
+      );
       assert.equal(blocked.run.status, 'BLOCKED');
       assert.equal(blocked.run.version, 4);
       assert.equal(blocked.workflowCursor.disposition, 'ACTIVITY_UNCERTAIN');
@@ -9712,36 +9833,22 @@ function retainSeaFailure(error) {
 }
 
 /**
- * A healthy run takes about five minutes. Past this bound, report what every
- * process is doing and fail, rather than hang until the CI job is cancelled
- * without a log.
+ * Report the stuck phase and the verifier's own resources. Never dump the
+ * host's command lines or socket paths into the job log.
  */
 const VERIFY_PACKAGE_SEA_TIMEOUT_MS = Number(
   process.env.WHARFIE_VERIFY_PACKAGE_SEA_TIMEOUT_MS || 25 * 60 * 1000,
 );
 const verificationWatchdog = setTimeout(() => {
   const message = `Package SEA verification exceeded ${VERIFY_PACKAGE_SEA_TIMEOUT_MS}ms in phase '${verificationPhase}'.`;
+  const snapshot = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,etime=,stat='], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  const children = verifierChildStatuses(snapshot.stdout || '', process.pid);
   process.stderr.write(
-    `${message} Observer control-store reads: ${JSON.stringify(observerControlReads)}. Process and socket snapshot follows.\n`,
+    `${message} Observer control-store reads: ${JSON.stringify(observerControlReads)}. Active resources: ${JSON.stringify(process.getActiveResourcesInfo())}.\nVerifier children (pid ppid elapsed state):\n${children.join('\n')}\n`,
   );
-  const socketDirectory = `/tmp/wharfie-${process.getuid?.() ?? 'local'}`;
-  for (const [command, args] of /** @type {Array<[string, string[]]>} */ ([
-    process.platform === 'linux'
-      ? ['ps', ['-ef', '--forest']]
-      : ['ps', ['-A', '-o', 'pid,ppid,etime,stat,command']],
-    ['ls', ['-la', socketDirectory]],
-    process.platform === 'linux'
-      ? ['ss', ['-xap']]
-      : ['lsof', ['-nP', '-U', '-a', '-u', String(process.getuid?.() ?? '')]],
-  ])) {
-    const result = spawnSync(command, args, {
-      encoding: 'utf8',
-      timeout: 10_000,
-    });
-    process.stderr.write(
-      `--- ${command} ${args.join(' ')}\n${result.stdout || ''}${result.stderr || ''}${result.error ? String(result.error) : ''}\n`,
-    );
-  }
   retainSeaFailure(new Error(message));
   spawnSync('pkill', ['-KILL', '-P', String(process.pid)], { timeout: 10_000 });
   // The awaited step is stuck by definition, so throwing cannot unwind it.
@@ -9917,6 +10024,7 @@ try {
     path.join(sourceDirectory, 'activity.ts'),
     `import { closeSync, fsyncSync, openSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { parentPort } from 'node:worker_threads';
 import { open } from 'lmdb';
 
 type GreetInput = { name?: string };
@@ -10015,10 +10123,27 @@ export async function greet(
   }
 }
 
+const fault = process.env.WHARFIE_SEA_VERIFIER_ATTEMPT_FAULT;
+if (fault === 'ready-timeout') {
+  console.error(process.env.WHARFIE_SEA_VERIFIER_PRIVATE);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+}
+
 export async function workflowStep(input: WorkflowStepInput = {}) {
   const ordinal = Number.isSafeInteger(input.ordinal) ? input.ordinal! : 1;
   if (ordinal < 1 || !input.markerDirectory) {
     throw new Error('workflowStep requires a positive ordinal and markerDirectory');
+  }
+  if (fault) {
+    writeDurableMarker(join(input.markerDirectory, 'entered'), { ordinal });
+    console.log(input.secret);
+    console.error(input.markerDirectory);
+    parentPort?.postMessage({ type: 'fatal', error: process.env.WHARFIE_SEA_VERIFIER_PRIVATE });
+    if (fault === 'worker-error') {
+      queueMicrotask(() => { throw new Error(input.secret); });
+      await new Promise(() => {});
+    }
+    throw new Error(input.secret);
   }
   const dispatchLogPath =
     process.env.WHARFIE_SEA_VERIFIER_WORKFLOW_DISPATCH_LOG;

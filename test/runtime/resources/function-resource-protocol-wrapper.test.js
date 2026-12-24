@@ -211,6 +211,10 @@ describe('FunctionResource Activity Protocol v1 bundle wrapper', () => {
       },
       {
         ...newTransport(),
+        runHelper: 'not-a-function',
+      },
+      {
+        ...newTransport(),
         forceTerminate: false,
       },
     ]) {

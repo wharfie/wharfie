@@ -28,7 +28,7 @@ const OCCURRENCE_SEARCH_OPTION_KEYS = [
  * @typedef {{name: UtcCronFieldName, minimum: number, maximum: number}} UtcCronFieldSpec
  * @typedef {{wildcard: boolean, values: Set<number>}} ParsedUtcCronField
  * @typedef {{minute: ParsedUtcCronField, hour: ParsedUtcCronField, dayOfMonth: ParsedUtcCronField, month: ParsedUtcCronField, dayOfWeek: ParsedUtcCronField}} ParsedUtcCronExpression
- * @typedef {{cron: string, workflow: string, input: any, missed: 'latest', overlap: 'allow'}} ScheduleDefinition
+ * @typedef {{cron: string, timeZone?: string, runAtLogin?: true, workflow: string, input: any, missed: 'latest', overlap: 'allow'|'coalesce'}} ScheduleDefinition
  * @typedef {{count: number, firstScheduledAtMs: number, lastScheduledAtMs: number}} SkippedScheduleOccurrences
  * @typedef {{occurrences: readonly number[], skipped: Readonly<SkippedScheduleOccurrences> | null, scannedMinuteCount: number}} DueScheduleOccurrenceResult
  */
@@ -198,19 +198,40 @@ export function validateScheduleDefinition(
     SCHEDULE_DEFINITIONS_MAX_BYTES,
     valuePath,
   );
-  assertExactKeys(definition, SCHEDULE_DEFINITION_KEYS, valuePath);
+  const zoned = Object.hasOwn(definition, 'timeZone');
+  const login = Object.hasOwn(definition, 'runAtLogin');
+  assertExactKeys(
+    definition,
+    [
+      ...SCHEDULE_DEFINITION_KEYS,
+      ...(zoned ? ['timeZone'] : []),
+      ...(login ? ['runAtLogin'] : []),
+    ],
+    valuePath,
+  );
+  if (zoned) assertTimeZone(definition.timeZone, `${valuePath}.timeZone`);
+  if (
+    login &&
+    (definition.runAtLogin !== true || definition.overlap !== 'coalesce')
+  ) {
+    throw new TypeError(
+      `${valuePath}.runAtLogin requires true and overlap 'coalesce'.`,
+    );
+  }
 
   const cron = validateUtcCronExpression(definition.cron, `${valuePath}.cron`);
   assertLogicalId(definition.workflow, `${valuePath}.workflow`);
   if (definition.missed !== 'latest') {
     throw new TypeError(`${valuePath}.missed must be 'latest'.`);
   }
-  if (definition.overlap !== 'allow') {
-    throw new TypeError(`${valuePath}.overlap must be 'allow'.`);
+  if (definition.overlap !== 'allow' && definition.overlap !== 'coalesce') {
+    throw new TypeError(`${valuePath}.overlap must be 'allow' or 'coalesce'.`);
   }
 
   return {
     cron,
+    ...(zoned ? { timeZone: definition.timeZone } : {}),
+    ...(login ? { runAtLogin: /** @type {const} */ (true) } : {}),
     workflow: definition.workflow,
     input: cloneBoundedJsonValue(
       definition.input,
@@ -218,7 +239,7 @@ export function validateScheduleDefinition(
       `${valuePath}.input`,
     ),
     missed: 'latest',
-    overlap: 'allow',
+    overlap: definition.overlap,
   };
 }
 
@@ -306,6 +327,174 @@ function matchesUtcCronMinute(cron, scheduledAtMs) {
   return true;
 }
 
+/** @type {Set<string> | undefined} */
+let calendars;
+
+/**
+ * Pin the name from the target Node/ICU zone list. Never silently default
+ * to the executing process's TZ, accept numeric offsets or rewrite aliases.
+ * @param {unknown} zone - Manifest calendar.
+ * @param {string} label - Human-readable field.
+ * @returns {asserts zone is string}
+ */
+function assertTimeZone(zone, label) {
+  calendars ??= new Set(['UTC', ...Intl.supportedValuesOf('timeZone')]);
+  if (typeof zone !== 'string' || !calendars.has(zone)) {
+    throw new TypeError(
+      `${label} must name a canonical IANA time zone supported by this runtime.`,
+    );
+  }
+}
+
+/**
+ * Build a per-scan UTC-minute predicate. UTC remains the cursor and
+ * occurrence key space. For a named zone we only project the calendar
+ * fields. Neither scan direction nor a restart needs a remembered offset.
+ * @param {ScheduleDefinition} definition - Validated static schedule.
+ * @returns {(at: number) => boolean} - One due decision per real minute.
+ */
+function calendarMatcher(definition) {
+  const cron = parseUtcCronExpression(
+    definition.cron,
+    'schedule definition.cron',
+  );
+  const { timeZone } = definition;
+  if (timeZone === undefined || timeZone === 'UTC') {
+    return (at) => matchesUtcCronMinute(cron, at);
+  }
+  assertTimeZone(timeZone, 'schedule definition.timeZone');
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    timeZoneName: 'longOffset',
+    year: 'numeric',
+  });
+  const dayMs = 1440 * SCHEDULE_MINUTE_MS;
+
+  /**
+   * @param {number} at - UTC minute.
+   * @returns {number} - UTC offset in milliseconds, at minute precision.
+   */
+  function offset(at) {
+    const label = formatter
+      .formatToParts(at)
+      .find((part) => part.type === 'timeZoneName')?.value;
+    if (label === 'GMT') return 0;
+    const parts = /^GMT([+-])([0-9]{2}):([0-9]{2})$/.exec(label ?? '');
+    if (!parts) throw new RangeError('Unsupported sub-minute calendar offset.');
+    return (
+      (parts[1] === '-' ? -1 : 1) *
+      (Number(parts[2]) * 60 + Number(parts[3])) *
+      SCHEDULE_MINUTE_MS
+    );
+  }
+
+  /** @typedef {{before: number, after: number, at: number, repeatedUntil: number}} OffsetSpans */
+
+  /**
+   * Post-epoch IANA rules change at most once per UTC day. Search for
+   * that minute instead of formatting every minute of a year-long scan.
+   * @param {number} start - Start of a UTC day.
+   * @returns {OffsetSpans} - Offset spans.
+   */
+  function spans(start) {
+    const before = offset(start - SCHEDULE_MINUTE_MS);
+    let end = Math.min(
+      start + dayMs - SCHEDULE_MINUTE_MS,
+      SCHEDULE_MAX_UTC_TIMESTAMP_MS,
+    );
+    const after = offset(end);
+    if (before === after)
+      return { before, after, at: Infinity, repeatedUntil: -Infinity };
+    let low = start;
+    while (low < end) {
+      const mid =
+        low +
+        Math.floor((end - low) / (2 * SCHEDULE_MINUTE_MS)) * SCHEDULE_MINUTE_MS;
+      if (offset(mid) === before) low = mid + SCHEDULE_MINUTE_MS;
+      else end = mid;
+    }
+    return {
+      before,
+      after,
+      at: low,
+      repeatedUntil: low + Math.max(0, before - after),
+    };
+  }
+
+  /** @type {{start: number, today: OffsetSpans, previousFoldEnd: number} | undefined} */
+  let cached;
+  return (at) => {
+    const start = Math.floor(at / dayMs) * dayMs;
+    if (cached?.start !== start) {
+      const previous =
+        cached?.start === start - dayMs ? cached.today : spans(start - dayMs);
+      cached = {
+        start,
+        today: spans(start),
+        previousFoldEnd: previous.repeatedUntil,
+      };
+    }
+    const change = cached.today;
+    // The earlier UTC instant wins every repeated civil minute, even
+    // when the caller starts looking in the second half of a fold.
+    if (
+      at < cached.previousFoldEnd ||
+      (at >= change.at && at < change.repeatedUntil)
+    )
+      return false;
+    if (at === change.at && change.after > change.before) {
+      // Missing civil minutes all map to this first valid instant.
+      // A normal match here shares its occurrence, never a second run.
+      for (
+        let missed = at + change.before;
+        missed < at + change.after;
+        missed += SCHEDULE_MINUTE_MS
+      ) {
+        if (matchesUtcCronMinute(cron, missed)) return true;
+      }
+    }
+    const wall = at + (at < change.at ? change.before : change.after);
+    if (wall > SCHEDULE_MAX_UTC_TIMESTAMP_MS)
+      throw new RangeError('Calendar minute exceeds the supported date range.');
+    return matchesUtcCronMinute(cron, wall);
+  };
+}
+
+/**
+ * Search at most one supported recovery window in either direction for
+ * inspection. A cron match is a calendar slot, not evidence of admission.
+ * @param {ScheduleDefinition} definition - Validated manifest schedule.
+ * @param {number} from - First candidate UTC minute, inclusive.
+ * @param {1|-1} direction - Forward or backward.
+ * @param {number} [limit] - Maximum minute count to inspect.
+ * @returns {number | null} - Matching minute, or none in the bounded window.
+ */
+export function nearbyScheduleMinute(
+  definition,
+  from,
+  direction,
+  limit = SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
+) {
+  assertUtcTimestamp(from, 'schedule search minute');
+  if (
+    from % SCHEDULE_MINUTE_MS ||
+    (direction !== 1 && direction !== -1) ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES
+  ) {
+    throw new TypeError('Invalid schedule minute search.');
+  }
+  const matches = calendarMatcher(definition);
+  let candidate = from;
+  for (let i = 0; i < limit; i += 1) {
+    if (candidate < 0 || candidate > SCHEDULE_MAX_UTC_TIMESTAMP_MS) break;
+    if (matches(candidate)) return candidate;
+    candidate += direction * SCHEDULE_MINUTE_MS;
+  }
+  return null;
+}
+
 /**
  * Find due UTC minute occurrences in one fully bounded recovery window.
  *
@@ -373,10 +562,7 @@ export function findDueScheduleOccurrences(definitionValue, optionsValue) {
     );
   }
 
-  const cron = parseUtcCronExpression(
-    definition.cron,
-    'schedule definition.cron',
-  );
+  const matches = calendarMatcher(definition);
   let dueCount = 0;
   /** @type {number | undefined} */
   let firstDueMs;
@@ -390,7 +576,7 @@ export function findDueScheduleOccurrences(definitionValue, optionsValue) {
     index < scannedMinuteCount;
     index += 1, candidateMs += SCHEDULE_MINUTE_MS
   ) {
-    if (!matchesUtcCronMinute(cron, candidateMs)) continue;
+    if (!matches(candidateMs)) continue;
     dueCount += 1;
     firstDueMs ??= candidateMs;
     lastSkippedMs = latestDueMs;

@@ -575,6 +575,57 @@ describe('shared execution-ledger operator boundary', () => {
     }
   });
 
+  it('projects only bounded host observations and keeps legacy or malformed transport facts unknown', () => {
+    const diagnostic = {
+      schemaVersion: 1,
+      category: 'worker-exit',
+      stage: 'execution',
+      startFrame: 'sent',
+      terminalFrame: 'none',
+      exitClass: 'nonzero',
+      elapsedMs: 42,
+    };
+    const secret = 'private-transport-sentinel';
+    const candidates = [
+      { ...diagnostic, stack: secret, cause: { stdout: secret }, path: secret },
+      undefined,
+      { ...diagnostic, schemaVersion: 2 },
+      { ...diagnostic, category: secret },
+      { ...diagnostic, stage: secret },
+      { ...diagnostic, startFrame: secret },
+      { ...diagnostic, terminalFrame: secret },
+      { ...diagnostic, exitClass: secret },
+      { ...diagnostic, termination: secret },
+      { ...diagnostic, elapsedMs: -1 },
+      { ...diagnostic, elapsedMs: Number.MAX_SAFE_INTEGER + 1 },
+    ];
+    const view = createExecutionLedgerOperatorView({
+      run: { status: 'BLOCKED', trigger: { kind: 'manual' } },
+      invocations: [],
+      events: [],
+      attempts: candidates.map((value) => ({
+        status: 'ABANDONED',
+        startedAt: 0,
+        abandonment: {
+          kind: 'local-attempt-uncertain',
+          phase: 'runtime-dispatch',
+          error: { code: 'activity-attempt-transport-failed', message: secret },
+          diagnostic: value,
+        },
+      })),
+    });
+    expect(view.attempts[0].diagnostic).toEqual(diagnostic);
+    for (const attempt of view.attempts.slice(1)) {
+      expect(attempt.diagnostic).toEqual({
+        schemaVersion: 1,
+        category: 'transport-unknown',
+        startFrame: 'unknown',
+        terminalFrame: 'unknown',
+      });
+    }
+    expect(JSON.stringify(view)).not.toContain(secret);
+  });
+
   it('exposes cancellation ordering while redacting its reason', () => {
     const requestedAt = 1_700_000_000_000;
     const view = createExecutionLedgerOperatorView({
@@ -1470,6 +1521,15 @@ describe('shared execution-ledger operator boundary', () => {
       });
 
       expect(existsSync(missingStorePath)).toBe(false);
+      if (!result) throw new Error('Expected stopped-effect recovery.');
+      expect(
+        createExecutionLedgerOperatorView(result.view).attempts[0].diagnostic,
+      ).toEqual({
+        schemaVersion: 1,
+        category: 'operator-recovery-after-start',
+        startFrame: 'unknown',
+        terminalFrame: 'unknown',
+      });
       expect(result).toMatchObject({
         recovery: {
           action: 'settled-managed-effect-set',

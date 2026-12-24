@@ -11,6 +11,7 @@ import { c } from 'tar';
 import paths from '../../../src/core/lib/paths.js';
 import sandboxWorker from '../../../src/core/lib/code-execution/worker.js';
 import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
+import { transportDiagnosticFields } from '../../../src/core/runtime/activity-transport-diagnostic.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
@@ -267,18 +268,28 @@ describe('worker sandbox cache security', () => {
     );
     const before = sandboxWorker._getOwnedSandboxRoots();
 
-    await expect(
-      sandboxWorker.runActivityAttemptInSandbox(
-        name,
-        codeString,
-        startFrame(name, 'attempt-symlink'),
-        {
-          externalsTar: archive,
-          externalBundleDigest,
-          entrypointSymbol,
-        },
-      ),
-    ).rejects.toThrow(/unsupported entry type|symbolic link/i);
+    const attempt = sandboxWorker.runActivityAttemptInSandbox(
+      name,
+      codeString,
+      startFrame(name, 'attempt-symlink'),
+      {
+        externalsTar: archive,
+        externalBundleDigest,
+        entrypointSymbol,
+      },
+    );
+    await expect(attempt).rejects.toThrow(
+      /unsupported entry type|symbolic link/i,
+    );
+    const error = await attempt.catch((cause) => cause);
+    expect(transportDiagnosticFields(error).diagnostic).toEqual({
+      schemaVersion: 1,
+      category: 'sandbox-setup-failed',
+      stage: 'setup',
+      startFrame: 'not-sent',
+      terminalFrame: 'none',
+      elapsedMs: expect.any(Number),
+    });
 
     expect(sandboxWorker._getOwnedSandboxRoots()).toEqual(before);
   });

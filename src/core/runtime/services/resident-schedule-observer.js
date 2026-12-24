@@ -9,12 +9,19 @@ import {
   createLedgerServiceOwnership,
 } from '../../lib/db/tables/ledger-service-lifecycle.js';
 import { assertCoordinatorAuthorityCurrent } from '../../lib/db/tables/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
   LocalApplicationAdmissionClosedError,
   getLocalApplicationRunCreationFence,
   getLocalApplicationServiceStartFence,
 } from '../../lib/db/tables/local-application-activation.js';
 import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
+import {
+  RunStatus,
+  hasSameCanonicalJson,
+} from '../../lib/ledger/execution-ledger-contract.js';
+import { readMacOSLoginSession } from './macos-login-session.js';
+import { assertDomainSeparatedSha256Id } from '../content-id.js';
 import {
   createScheduleDefinitionId,
   createScheduleRunCause,
@@ -36,8 +43,13 @@ import {
   SCHEDULE_MINUTE_MS,
   SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
   findDueScheduleOccurrences,
+  nearbyScheduleMinute,
   validateScheduleDefinition,
 } from '../schedule-definition.js';
+import {
+  assertLocalAdmissionRevision,
+  localPause,
+} from '../../lib/ledger/local-admission.js';
 
 export const RESIDENT_SCHEDULE_DEFAULT_POLL_INTERVAL_MS = 1_000;
 export const RESIDENT_SCHEDULE_MAX_POLL_INTERVAL_MS = 60_000;
@@ -307,7 +319,7 @@ function normalizeScheduleBindings(value) {
 /**
  * Build one stateful observer over schedules derived from an exact sealed
  * source or packaged execution.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>}} options
+ * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, ownershipOnly?: boolean, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>, readLoginSession?: () => string}} options
  */
 export function createResidentScheduleObserver(options) {
   if (
@@ -346,14 +358,31 @@ export function createResidentScheduleObserver(options) {
     );
   }
   const artifactId = options.artifactId;
+  // A foreground driver needs the same continuing ownership, activation and
+  // runtime checks but cannot even initialize a schedule's first horizon.
   const scheduleBindings = normalizeScheduleBindings(
-    resolveManifestScheduleBindings(executionBinding.execution),
+    options.ownershipOnly
+      ? []
+      : resolveManifestScheduleBindings(executionBinding.execution),
   );
   const ownership = normalizeOwnership(
     options.ownership,
     executionBinding.identity.appId,
   );
   const coordinatorAuthority = options.ledger.getCoordinatorAuthority?.();
+  const pendingLogin = new Set(
+    scheduleBindings
+      .filter((binding) => binding.scheduleDefinition.runAtLogin)
+      .map((binding) => binding.scheduleId),
+  );
+  const sessionId = pendingLogin.size
+    ? (options.readLoginSession ?? readMacOSLoginSession)()
+    : undefined;
+  if (pendingLogin.size) {
+    if (!coordinatorAuthority)
+      throw new Error('runAtLogin requires coordinator authority.');
+    assertDomainSeparatedSha256Id(sessionId, 'wls1');
+  }
   if (
     coordinatorAuthority !== undefined &&
     coordinatorAuthority.appId !== executionBinding.identity.appId
@@ -363,6 +392,7 @@ export function createResidentScheduleObserver(options) {
     );
   }
   const tableName = options.controlContext.tableName.trim();
+  const admission = createCoordinatorQuiescenceBarrier(options.controlContext);
   const scheduleControl = createScheduleControl({
     db: options.controlContext.db,
     tableName,
@@ -431,6 +461,19 @@ export function createResidentScheduleObserver(options) {
       }
       throw error;
     }
+    if (coordinatorAuthority && scheduleBindings.length > 0) {
+      const barrier = await admission.get({ appId: ownership.appId });
+      assertLocalAdmissionRevision(
+        barrier,
+        executionBinding.identity.revisionId,
+      );
+      if (localPause(barrier)) {
+        // A restarted resident must verify the runtime before READY even
+        // when it has no permission to activate or advance a schedule.
+        if (!initialized) await verifyExecutionRuntime();
+        return false;
+      }
+    }
     return !signal?.aborted;
   }
 
@@ -438,6 +481,27 @@ export function createResidentScheduleObserver(options) {
   async function activate(observedAt) {
     for (const binding of scheduleBindings) {
       if (signal?.aborted) return false;
+      if (sessionId && pendingLogin.has(binding.scheduleId)) {
+        const previous = await scheduleControl.getLoginOccurrence({
+          appId: binding.appId,
+          scheduleId: binding.scheduleId,
+          sessionId,
+        });
+        if (previous) {
+          const run = await options.ledger.getRun(previous.runId);
+          if (
+            !run ||
+            run.appId !== binding.appId ||
+            run.revisionId !== previous.revisionId ||
+            run.trigger?.workflowId !== previous.workflowId ||
+            run.trigger.planId !== previous.planId ||
+            !hasSameCanonicalJson(run.trigger.cause, previous.cause)
+          ) {
+            throw new Error('Cannot verify the prior login run.');
+          }
+          pendingLogin.delete(binding.scheduleId);
+        }
+      }
       // Canonical and bounded by the strict manifest schedule count.
       // eslint-disable-next-line no-await-in-loop
       const result = await scheduleControl.activate({
@@ -448,6 +512,15 @@ export function createResidentScheduleObserver(options) {
         owner: ownership,
         observedAt,
       });
+      const receipt = await scheduleControl.getCursorLogin(result.cursor);
+      if (
+        (result.cursor.loginOccurrenceId &&
+          !binding.scheduleDefinition.runAtLogin) ||
+        (receipt?.cause.loginSessionId === sessionId &&
+          pendingLogin.has(binding.scheduleId))
+      ) {
+        throw new Error('Cannot verify the current schedule login cursor.');
+      }
       cacheCursor(binding, result.cursor);
     }
     initialized = true;
@@ -484,6 +557,69 @@ export function createResidentScheduleObserver(options) {
       );
     }
     return cacheCursor(binding, cursor);
+  }
+
+  /**
+   * A coalescing cursor stops *at* the admitted slot until that run is
+   * terminal. Empty windows may only advance after that check. Thus the
+   * pending slot is derived from the unconsumed window, including on restart:
+   * no mutable, superseded queue entries and no scan of past runs.
+   * @param {Readonly<Record<string, any>>} binding
+   * @param {Readonly<Record<string, any>>} cursor
+   */
+  async function awaitingPrevious(binding, cursor) {
+    const { horizon } = cursor;
+    const loginAtHorizon = cursor.loginScheduledAt === horizon;
+    if (
+      !loginAtHorizon &&
+      (horizon === cursor.activationBoundary ||
+        nearbyScheduleMinute(binding.scheduleDefinition, horizon, -1, 1) ===
+          null)
+    ) {
+      return false;
+    }
+    const occurrenceId = loginAtHorizon
+      ? cursor.loginOccurrenceId
+      : createScheduleRunCause({
+          appId: binding.appId,
+          scheduleId: binding.scheduleId,
+          definitionId: binding.definitionId,
+          scheduledAt: horizon,
+        }).occurrenceId;
+    const receipt = await scheduleControl.getOccurrence({ occurrenceId });
+    const run = receipt && (await options.ledger.getRun(receipt.runId));
+    if (
+      !receipt ||
+      receipt.occurrenceId !== occurrenceId ||
+      receipt.appId !== binding.appId ||
+      receipt.scheduleId !== binding.scheduleId ||
+      receipt.scheduledAt !== horizon ||
+      !!receipt.cause.loginMode !== loginAtHorizon ||
+      receipt.definitionId !== binding.definitionId ||
+      receipt.revisionId !== binding.revisionId ||
+      receipt.workflowId !== binding.workflowId ||
+      receipt.planId !== binding.planId ||
+      receipt.windowAfterExclusive < cursor.activationBoundary ||
+      receipt.throughInclusive !== horizon ||
+      receipt.createdAt !== cursor.updatedAt ||
+      !run ||
+      run.runId !== receipt.runId ||
+      run.appId !== binding.appId ||
+      run.revisionId !== binding.revisionId ||
+      run.trigger?.workflowId !== binding.workflowId ||
+      run.trigger?.planId !== binding.planId ||
+      !hasSameCanonicalJson(run.trigger.cause, receipt.cause)
+    ) {
+      throw new Error(
+        `Cannot verify preceding schedule occurrence: ${binding.scheduleId}`,
+      );
+    }
+    return ![
+      RunStatus.COMPLETED,
+      RunStatus.FAILED,
+      RunStatus.CANCELLED,
+      RunStatus.RETIRED_UNKNOWN,
+    ].includes(run.status);
   }
 
   /**
@@ -529,7 +665,9 @@ export function createResidentScheduleObserver(options) {
       }
     } else if (
       scheduleBindings.some(
-        (binding) => throughInclusive > requireCursor(binding).horizon,
+        (binding) =>
+          throughInclusive > requireCursor(binding).horizon ||
+          pendingLogin.has(binding.scheduleId),
       )
     ) {
       await verifyExecutionRuntime();
@@ -547,13 +685,21 @@ export function createResidentScheduleObserver(options) {
     for (const binding of scheduleBindings) {
       if (signal?.aborted) break;
       const cursor = requireCursor(binding);
-      if (throughInclusive <= cursor.horizon) continue;
+      const login = pendingLogin.has(binding.scheduleId);
+      if (
+        (!login && throughInclusive <= cursor.horizon) ||
+        observedAt < cursor.updatedAt
+      )
+        continue;
+      const coalesce = binding.scheduleDefinition.overlap === 'coalesce';
+      // eslint-disable-next-line no-await-in-loop
+      if (coalesce && (await awaitingPrevious(binding, cursor))) continue;
       const due = findDueScheduleOccurrences(binding.scheduleDefinition, {
         afterExclusiveMs: cursor.horizon,
         throughInclusiveMs: throughInclusive,
         minuteScanLimit: SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
       });
-      if (due.occurrences.length === 0) {
+      if (!login && due.occurrences.length === 0) {
         // Each schedule is independently authoritative.
         // eslint-disable-next-line no-await-in-loop
         const result = await scheduleControl.advance({
@@ -566,12 +712,18 @@ export function createResidentScheduleObserver(options) {
         if (result.applied) advanced += 1;
         continue;
       }
-      const scheduledAt = due.occurrences[0];
+      const scheduledAt = due.occurrences[0] ?? throughInclusive;
       const cause = createScheduleRunCause({
         appId: binding.appId,
         scheduleId: binding.scheduleId,
         definitionId: binding.definitionId,
         scheduledAt,
+        ...(login
+          ? {
+              loginSessionId: sessionId,
+              loginMode: due.occurrences.length ? 'catch-up' : 'only',
+            }
+          : {}),
       });
       const runId = createWorkflowRunId({
         appId: binding.appId,
@@ -581,7 +733,7 @@ export function createResidentScheduleObserver(options) {
       const scheduleAdmission = await scheduleControl.prepareWorkflowAdmission({
         expectedCursor: cursor,
         scheduledAt,
-        throughInclusive,
+        throughInclusive: coalesce ? scheduledAt : throughInclusive,
         skipped: due.skipped,
         workflowId: binding.workflowId,
         planId: binding.planId,
@@ -622,6 +774,7 @@ export function createResidentScheduleObserver(options) {
         );
       }
       cacheCursor(binding, nextCursor);
+      if (login) pendingLogin.delete(binding.scheduleId);
       if (outcome.applied) admitted += 1;
       else replayed += 1;
       // Wake-up is only a local optimization. The ready-work row committed in
@@ -680,7 +833,7 @@ async function waitForPoll(signal, pollIntervalMs) {
 
 /**
  * Observe schedules independently from serial physical activity execution.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, signal: AbortSignal, pollIntervalMs?: number, now?: () => number, wait?: (signal: AbortSignal, pollIntervalMs: number) => void | Promise<void>, onWorkflowReady?: () => void | Promise<void>, onReady?: () => void | Promise<void>}} options
+ * @param {Parameters<typeof createResidentScheduleObserver>[0] & {signal: AbortSignal, pollIntervalMs?: number, now?: () => number, wait?: (signal: AbortSignal, pollIntervalMs: number) => void | Promise<void>, onReady?: () => void | Promise<void>, serializeAdmission?: <T>(operation: () => Promise<T>) => Promise<T>}} options
  */
 export async function runResidentScheduleObserver(options) {
   const signal = /** @type {AbortSignal} */ (
@@ -701,6 +854,7 @@ export async function runResidentScheduleObserver(options) {
     );
   }
   const observer = createResidentScheduleObserver(options);
+  const observe = () => observer.observe({ observedAt: now() });
   let observations = 0;
   let admitted = 0;
   let replayed = 0;
@@ -709,7 +863,9 @@ export async function runResidentScheduleObserver(options) {
   while (!signal.aborted) {
     // The clock is injected and validated at the exact observation boundary.
     // eslint-disable-next-line no-await-in-loop
-    const result = await observer.observe({ observedAt: now() });
+    const result = await (options.serializeAdmission
+      ? options.serializeAdmission(observe)
+      : observe());
     observations += 1;
     admitted += result.admitted;
     replayed += result.replayed;

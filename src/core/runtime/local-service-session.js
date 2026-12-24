@@ -601,9 +601,29 @@ function probeLocalEndpoint(endpoint) {
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadline);
       socket?.destroy();
       resolve(result);
     };
+
+    // Use one absolute deadline: a partial identity must not keep a probe
+    // alive indefinitely. After a stall, timers may run before a queued
+    // connect or error. Give pending I/O one turn, without retrying or
+    // inferring absence from a timeout.
+    const deadline = setTimeout(() => {
+      setImmediate(() => {
+        finish(
+          connected
+            ? { kind: 'active' }
+            : {
+                kind: 'unknown',
+                error: new Error(
+                  'Timed out while probing an occupied local endpoint.',
+                ),
+              },
+        );
+      });
+    }, LOCAL_ENDPOINT_PROBE_TIMEOUT_MS);
 
     try {
       socket = net.createConnection(endpoint);
@@ -640,19 +660,6 @@ function probeLocalEndpoint(endpoint) {
           finish({ kind: 'unknown', error });
         }
       });
-      socket.once('timeout', () => {
-        finish(
-          connected
-            ? { kind: 'active' }
-            : {
-                kind: 'unknown',
-                error: new Error(
-                  'Timed out while probing an occupied local endpoint.',
-                ),
-              },
-        );
-      });
-      socket.setTimeout(LOCAL_ENDPOINT_PROBE_TIMEOUT_MS);
     } catch (error) {
       finish({ kind: 'unknown', error });
     }
@@ -687,6 +694,22 @@ export async function probeLocalServiceSession(options) {
       ? { processId: probe.processId }
       : {}),
   });
+}
+
+/**
+ * Verify both exact endpoints before replacing a supervised local owner.
+ * A live or unclassifiable command listener is a veto even if the liveness
+ * listener is already gone. Do not send any command or unlink a socket.
+ * @param {{serviceId: string, sessionId: string, sessionRoot: string}} options - Retained owner.
+ * @returns {Promise<boolean>} - Both listeners are demonstrably absent.
+ */
+export async function localSessionEndpointsAbsent(options) {
+  const session = normalizeServiceSessionOptions(options);
+  const probes = await Promise.all([
+    probeLocalEndpoint(getLocalServiceSessionEndpoint(session)),
+    probeLocalEndpoint(getLocalServiceSessionOwnerCommandEndpoint(session)),
+  ]);
+  return probes.every((probe) => probe.kind === 'absent');
 }
 
 /**

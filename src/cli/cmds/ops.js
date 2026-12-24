@@ -1,6 +1,8 @@
 import { Command } from 'commander';
 
 import { createExecutionLedgerOperatorCommands } from '../../core/runtime/operator/execution-ledger-operator.js';
+import { createLocalAdmissionCommand } from '../../core/runtime/operator/local-admission-command.js';
+import { loadPreparedDurableExecution } from '../app/load-durable-execution.js';
 import { createSourceCoordinatorAuthorityCommand } from './ops_cmds/coordinator.js';
 import { createSourceExecutionLedgerHistoryCommand } from './ops_cmds/list.js';
 import { createSourceExecutionLedgerActivityLogCommand } from './ops_cmds/logs.js';
@@ -20,6 +22,7 @@ export function createSourceOpsCommand() {
   const {
     inspectCommand,
     recoverCommand,
+    retireUnknownCommand,
     reconcileCommand,
     reconcileEffectCommand,
     retryEffectCommand,
@@ -34,6 +37,7 @@ export function createSourceOpsCommand() {
     .addCommand(createSourceCoordinatorAuthorityCommand())
     .addCommand(inspectCommand)
     .addCommand(recoverCommand)
+    .addCommand(retireUnknownCommand)
     .addCommand(reconcileCommand)
     .addCommand(reconcileEffectCommand)
     .addCommand(retryEffectCommand)
@@ -42,5 +46,11 @@ export function createSourceOpsCommand() {
     .addCommand(createSourceDurableRunCommand())
     .addCommand(createSourceDurableWorkflowStartCommand())
     .addCommand(createSourceDurableSubmitCommand())
+    .addCommand(
+      createLocalAdmissionCommand({
+        loadExecution: loadPreparedDurableExecution,
+        includeDirOption: true,
+      }),
+    )
     .addCommand(createSourceDurableWorkerCommand());
 }

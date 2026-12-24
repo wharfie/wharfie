@@ -21,6 +21,14 @@ import {
   serializeActivityAttemptError,
 } from '../../runtime/activity-attempt.js';
 import {
+  recordTransportFailure,
+  recordUnconfirmedTermination,
+} from '../../runtime/activity-transport-diagnostic.js';
+import {
+  localActivityWorkerGuard,
+  WorkerTerminationUnconfirmed,
+} from '../../runtime/activity-worker-guard.js';
+import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
@@ -33,6 +41,7 @@ import {
 // @ts-ignore
 // eslint-disable-next-line import/default
 import workerSource from './runner.worker.js';
+import { startActivityHelper } from './activity-helper.js';
 
 import paths from '../paths.js';
 const VM_PATH = join(paths.temp, 'vms');
@@ -42,6 +51,8 @@ const require = createRequire(import.meta.url);
 let nextId = 1;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
+const ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS = 5_000;
+const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
 
 /**
  * @typedef WorkerState
@@ -50,6 +61,8 @@ const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
  * @property {string} name - Activity name.
  * @property {Sandbox} sandbox - Private filesystem root owned by this worker.
  * @property {Worker} worker - Worker instance.
+ * @property {import('../../runtime/activity-worker-guard.js').LocalActivityWorkerGuard | undefined} guard - Exact local coordinator session that started this worker.
+ * @property {import('./activity-helper.js').ActivityHelper | null} helper - One private process group, held until confirmed gone.
  * @property {Map<number, PendingActivityAttempt>} activityAttempts - Framed Activity Protocol attempts awaiting completion.
  * @property {Map<number, PendingActivityAttempt>} closingActivityAttempts - Terminal attempts kept until their dedicated worker exits.
  * @property {number} activeExecutions - Number of active framed attempt calls.
@@ -57,10 +70,13 @@ const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
  * @property {boolean} terminating - Whether termination has started.
  * @property {boolean} exited - Whether the worker has exited.
  * @property {Promise<void> | null} terminationPromise - Active termination.
+ * @property {Promise<void> | null} disposalPromise - Best-effort scratch removal started by the exit event.
  */
 
 /**
+ * @typedef {import('../../runtime/activity-transport-diagnostic.js').TransportFailureCategory} TransportFailureCategory
  * @typedef PendingActivityAttempt
+ * @property {number} openedAt - Monotonic host time before sandbox setup.
  * @property {(value: any) => void} resolve - Resolve verified host-collected evidence.
  * @property {(error: any) => void} reject - Reject transport/evidence failure.
  * @property {Readonly<Record<string, any>>} start - Host-accepted start frame.
@@ -75,6 +91,7 @@ const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
  * @property {import('node:worker_threads').MessagePort} port - Private host/runner Activity Protocol port, never exposed to bundle code.
  * @property {string} transportAuth - Opaque per-attempt authenticator required on runner lifecycle messages.
  * @property {number} nextHostControlSequence - Next authenticated host-to-runner control sequence.
+ * @property {{sequence: number, timer: ReturnType<typeof setTimeout>} | null} helperDelivery - Private result awaiting the matching runner acknowledgement.
  * @property {((frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>) | null} onComponentFrame - Ordered host-owned component-frame sink.
  * @property {{frame: Readonly<Record<string, any>>, sequence: number} | null} pendingComponentDelivery - The one accepted frame awaiting sink settlement and acknowledgement.
  * @property {((request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>) | null} handleEffect - Host-owned managed-effect handler.
@@ -224,6 +241,10 @@ function cleanupPendingActivityAttempt(attempt) {
   // Arbitrary host sinks cannot be cancelled. Clearing the identity makes any
   // later settlement inert after worker exit, forced termination, or failure.
   attempt.pendingComponentDelivery = null;
+  if (attempt.helperDelivery) {
+    clearTimeout(attempt.helperDelivery.timer);
+    attempt.helperDelivery = null;
+  }
   if (attempt.readyTimer) {
     clearTimeout(attempt.readyTimer);
     attempt.readyTimer = null;
@@ -286,24 +307,32 @@ function stopActivityAttemptInterruptionWatchdogs(attempt) {
 /**
  * @param {WorkerState} state - Worker state.
  * @param {Error} error - Rejection error.
+ * @param {TransportFailureCategory} category - Failure observed by the host.
+ * @param {number} [exitCode] - Worker exit code when observed.
  * @returns {void}
  */
-function rejectPendingActivityAttempts(state, error) {
+function rejectPendingActivityAttempts(state, error, category, exitCode) {
   for (const [id] of [...state.activityAttempts.entries()]) {
-    failActivityAttempt(state, id, error, false);
+    failActivityAttempt(state, id, error, {
+      forceTerminate: false,
+      category,
+      exitCode,
+    });
   }
 }
 
 /**
  * @param {WorkerState} state - Worker state.
  * @param {Error} error - Rejection error.
+ * @param {TransportFailureCategory} category - Failure observed by the host.
+ * @param {number} [exitCode] - Worker exit code when observed.
  * @returns {void}
  */
-function rejectClosingActivityAttempts(state, error) {
+function rejectClosingActivityAttempts(state, error, category, exitCode) {
   for (const attempt of state.closingActivityAttempts.values()) {
     cleanupPendingActivityAttempt(attempt);
     closeActivityAttemptPort(attempt);
-    attempt.reject(error);
+    attempt.reject(recordTransportFailure(error, category, attempt, exitCode));
   }
   state.closingActivityAttempts.clear();
 }
@@ -331,44 +360,61 @@ function detachSandbox(sandbox) {
 }
 
 /**
- * Remove one private sandbox root. Cleanup is idempotent so worker exit and an
- * explicit destroy can safely converge on the same operation.
- * @param {Sandbox} sandbox - Sandbox to clean.
+ * A detached root is never reused. Release its in-memory ownership even on
+ * failure; a long-running resident must not retain a path per failed removal.
+ * @param {string} root - Private root with no live worker.
  * @returns {Promise<void>}
  */
-async function cleanupSandbox(sandbox) {
-  if (!sandbox.cleanupPromise) {
-    sandbox.cleanupPromise = rm(sandbox.root, {
-      force: true,
-      recursive: true,
-      maxRetries: 3,
-      retryDelay: 10,
-    });
+async function discardSandboxRoot(root) {
+  try {
+    await waitForWorkerOperation(
+      rm(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 10 }),
+      ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS,
+    );
+  } catch {
+    console.error(
+      '[worker:cleanup] Could not remove the private activity sandbox.',
+    );
+  } finally {
+    ownedSandboxRoots.delete(root);
   }
-  await sandbox.cleanupPromise;
-  ownedSandboxRoots.delete(sandbox.root);
+}
+
+class WorkerOperationTimeout extends Error {}
+
+/**
+ * Bound the host wait without assuming the underlying operation stopped.
+ * Promise.race also observes a late rejection after timeout.
+ * @param {Promise<unknown>} operation - Worker shutdown or scratch removal.
+ * @param {number} timeoutMs - This phase's independent allowance.
+ */
+async function waitForWorkerOperation(operation, timeoutMs) {
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  try {
+    await Promise.race([
+      operation,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new WorkerOperationTimeout()),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
- * Detach and remove the filesystem root owned by a worker.
- * @param {WorkerState} state - Worker state.
- * @returns {Promise<void>}
+ * @param {Sandbox} sandbox - Detached scratch with no live worker.
+ * @returns {Promise<void>} - Removal failure or delay is a warning only.
  */
-async function cleanupWorkerSandbox(state) {
-  detachSandbox(state.sandbox);
-  await cleanupSandbox(state.sandbox);
-}
-
-/**
- * Run worker cleanup from an event callback without creating an unhandled
- * rejection.
- * @param {WorkerState} state - Worker state.
- * @returns {void}
- */
-function cleanupWorkerSandboxInBackground(state) {
-  cleanupWorkerSandbox(state).catch((error) => {
-    console.error('[worker:cleanup]', error);
-  });
+function discardSandbox(sandbox) {
+  // The exit listener and a concurrent cache clear share one deadline and
+  // one warning. Neither retries a removal that may still be in progress.
+  sandbox.cleanupPromise ??= discardSandboxRoot(sandbox.root);
+  return sandbox.cleanupPromise;
 }
 
 /**
@@ -388,6 +434,7 @@ async function terminateWorkerState(state, options = {}) {
   }
 
   state.terminating = true;
+  state.helper?.stop();
   removeWorkerState(state);
   detachSandbox(state.sandbox);
 
@@ -395,20 +442,29 @@ async function terminateWorkerState(state, options = {}) {
     rejectPendingActivityAttempts(
       state,
       new Error('Sandbox activity attempt worker was terminated.'),
+      'worker-terminated',
     );
-  }
-
-  if (state.exited) {
-    await cleanupSandbox(state.sandbox);
-    return;
   }
 
   state.terminationPromise = (async () => {
     try {
-      await state.worker.terminate();
-    } finally {
-      await cleanupSandbox(state.sandbox);
+      if (!state.exited) {
+        await waitForWorkerOperation(
+          state.worker.terminate(),
+          ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS,
+        );
+      }
+      if (!state.exited) throw new WorkerTerminationUnconfirmed();
+    } catch (error) {
+      if (!state.exited) {
+        state.guard?.abort(new WorkerTerminationUnconfirmed());
+        state.worker.unref();
+        throw error;
+      }
     }
+    // Only the exit listener disposes of the worker's scratch. A filesystem
+    // error cannot invalidate a closed transcript or mask a transport failure.
+    await state.disposalPromise;
   })();
   await state.terminationPromise;
 }
@@ -431,12 +487,19 @@ function createActivityAttemptEvidenceError(message, cause) {
  * @param {WorkerState} state - Worker state.
  * @param {number} id - Transport session ID.
  * @param {Error} error - Attempt failure.
- * @param {boolean} [forceTerminate] - Whether to immediately terminate this dedicated worker.
+ * @param {{forceTerminate?: boolean, category?: TransportFailureCategory, exitCode?: number}} [options] - Failure site and termination policy.
  * @returns {void}
  */
-function failActivityAttempt(state, id, error, forceTerminate = true) {
+function failActivityAttempt(
+  state,
+  id,
+  error,
+  { forceTerminate = true, category = 'protocol-invalid', exitCode } = {},
+) {
   const attempt = state.activityAttempts.get(id);
   if (!attempt) return;
+  recordTransportFailure(error, category, attempt, exitCode);
+  state.helper?.stop();
   if (!attempt.effectController.signal.aborted) {
     try {
       attempt.effectController.abort(error);
@@ -494,7 +557,15 @@ function closeVerifiedActivityAttempt(state, id, attempt) {
         'Could not close the verified activity attempt worker.',
       );
       /** @type {Error & {cause?: unknown}} */ (error).cause = cause;
-      attempt.reject(error);
+      attempt.reject(
+        recordTransportFailure(
+          error,
+          cause instanceof WorkerOperationTimeout
+            ? 'worker-termination-timeout'
+            : 'worker-termination-failed',
+          attempt,
+        ),
+      );
     },
   );
 }
@@ -519,6 +590,7 @@ function armActivityAttemptReadyWatchdog(state, id, attempt) {
       new Error(
         `The activity runner did not become ready within ${attempt.readyTimeoutMs}ms.`,
       ),
+      { category: 'ready-timeout' },
     );
   }, attempt.readyTimeoutMs);
 }
@@ -554,6 +626,7 @@ function armActivityAttemptDeadlineWatchdog(state, id, attempt) {
       armActivityAttemptDeadlineWatchdog(state, id, attempt);
       return;
     }
+    state.helper?.stop();
     if (!attempt.effectController.signal.aborted) {
       try {
         attempt.effectController.abort(
@@ -586,7 +659,11 @@ function armActivityAttemptForcedTermination(state, id, attempt, message) {
   attempt.cancellationTimer = setTimeout(() => {
     attempt.cancellationTimer = null;
     if (state.activityAttempts.get(id) !== attempt || attempt.terminal) return;
-    failActivityAttempt(state, id, new Error(message));
+    failActivityAttempt(state, id, new Error(message), {
+      category: attempt.cancelRequested
+        ? 'cancellation-grace-timeout'
+        : 'deadline-exceeded',
+    });
   }, attempt.cancellationGraceMs);
 }
 
@@ -616,6 +693,7 @@ function armActivityAttemptTerminalWatchdog(state, id, attempt) {
       new Error(
         'The activity worker delivered a terminal frame but did not close its framed attempt.',
       ),
+      { category: 'post-terminal-close-timeout' },
     );
   }, DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS);
 }
@@ -649,6 +727,7 @@ function requestActivityAttemptCancellation(state, id, reason) {
     });
     attempt.frames.push(cancel);
     attempt.cancelRequested = true;
+    state.helper?.stop();
     if (!attempt.effectController.signal.aborted) {
       try {
         attempt.effectController.abort(reason);
@@ -683,6 +762,7 @@ function requestActivityAttemptCancellation(state, id, reason) {
         'The activity host could not deliver its cancellation frame.',
         cause,
       ),
+      { category: 'cancel-delivery-failed' },
     );
   }
 }
@@ -706,6 +786,7 @@ function sendActivityAttemptStart(state, id, attempt) {
     );
     return;
   }
+  let deliveringStart = false;
   try {
     if (attempt.pendingCancel) {
       sendAuthenticatedActivityAttemptControl(attempt, {
@@ -714,12 +795,14 @@ function sendActivityAttemptStart(state, id, attempt) {
         reason: attempt.pendingCancel.reason,
       });
     }
-    attempt.startSent = true;
+    deliveringStart = true;
     sendAuthenticatedActivityAttemptControl(attempt, {
       kind: 'activity-attempt-host-frame',
       id,
       frame: attempt.start,
     });
+    deliveringStart = false;
+    attempt.startSent = true;
     if (attempt.pendingCancel) {
       const cancel = attempt.pendingCancel;
       attempt.pendingCancel = null;
@@ -732,7 +815,11 @@ function sendActivityAttemptStart(state, id, attempt) {
   } catch (cause) {
     const error = new Error('Could not start activity attempt.');
     /** @type {Error & {cause?: unknown}} */ (error).cause = cause;
-    failActivityAttempt(state, id, error);
+    failActivityAttempt(state, id, error, {
+      category: deliveringStart
+        ? 'start-delivery-failed'
+        : 'cancel-delivery-failed',
+    });
   }
 }
 
@@ -799,10 +886,22 @@ function deliverAcceptedActivityAttemptComponent(state, id, attempt, frame) {
       'The activity runner emitted a component frame before its prior frame was acknowledged.',
     );
   }
-  if (!attempt.onComponentFrame) {
-    acknowledgeActivityAttemptComponent(state, id, attempt, frame);
-    return;
-  }
+  const acknowledge = () => {
+    try {
+      acknowledgeActivityAttemptComponent(state, id, attempt, frame);
+    } catch (cause) {
+      failActivityAttempt(
+        state,
+        id,
+        new Error(
+          'The activity host could not acknowledge an accepted component frame.',
+          { cause },
+        ),
+        { category: 'ack-failed' },
+      );
+    }
+  };
+  if (!attempt.onComponentFrame) return acknowledge();
 
   const pending = {
     frame,
@@ -824,15 +923,7 @@ function deliverAcceptedActivityAttemptComponent(state, id, attempt, frame) {
         // effect to settle. It must not be superseded by a late successful
         // component delivery.
         if (attempt.deferredFailure) return;
-        try {
-          acknowledgeActivityAttemptComponent(state, id, attempt, frame);
-        } catch (cause) {
-          const error = new Error(
-            'The activity host could not acknowledge an accepted component frame.',
-          );
-          /** @type {Error & {cause?: unknown}} */ (error).cause = cause;
-          failActivityAttempt(state, id, error);
-        }
+        acknowledge();
       },
       (cause) => {
         if (
@@ -855,7 +946,9 @@ function deliverAcceptedActivityAttemptComponent(state, id, attempt, frame) {
           'The activity component-frame sink rejected an accepted frame.',
         );
         /** @type {Error & {cause?: unknown}} */ (error).cause = cause;
-        failActivityAttempt(state, id, error);
+        failActivityAttempt(state, id, error, {
+          category: 'component-sink-failed',
+        });
       },
     );
 }
@@ -914,7 +1007,9 @@ function settleActivityAttemptEffectOperations(state, id, attempt) {
   if (attempt.deferredFailure) {
     const failure = attempt.deferredFailure;
     attempt.deferredFailure = null;
-    failActivityAttempt(state, id, failure.error, failure.forceTerminate);
+    failActivityAttempt(state, id, failure.error, {
+      forceTerminate: failure.forceTerminate,
+    });
     return;
   }
   if (attempt.pendingTerminal) {
@@ -1000,6 +1095,7 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
           'The activity host could not report its effect-handler failure.',
           cause,
         );
+        recordTransportFailure(error, 'effect-delivery-failed', attempt);
         attempt.deferredFailure ||= { error, forceTerminate: true };
       }
     })
@@ -1011,6 +1107,105 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
   // has run. No host handler may outlive the DB/catalog lifetime of its caller.
   operation.catch(() => {});
   attempt.effectOperations.set(effectId, operation);
+}
+
+/**
+ * Helper requests use private runner controls, never protocol evidence or a
+ * managed-effect identity. Keep ownership in the host even if the runner dies.
+ * @param {WorkerState} state - One-shot worker.
+ * @param {number} id - Private session.
+ * @param {PendingActivityAttempt} attempt - Exact running attempt.
+ * @param {Record<string, any>} request - Private program request.
+ */
+function beginActivityHelper(state, id, attempt, request) {
+  if (
+    !attempt.startSent ||
+    attempt.finished ||
+    attempt.terminal ||
+    attempt.pendingTerminal ||
+    attempt.helperDelivery ||
+    state.helper ||
+    state.terminating ||
+    state.exited
+  ) {
+    failActivityAttempt(
+      state,
+      id,
+      createActivityAttemptEvidenceError('Unexpected activity helper request.'),
+    );
+    return;
+  }
+  // A request may cross an interruption in flight. The adapter's abort
+  // signal settles its waiter; never admit another command in that interval.
+  const interrupted = () =>
+    attempt.cancelRequested ||
+    attempt.effectController.signal.aborted ||
+    (attempt.start.deadlineUnixMs !== undefined &&
+      Date.now() >= attempt.start.deadlineUnixMs);
+  if (interrupted()) return;
+  let helper;
+  try {
+    helper = startActivityHelper(
+      request,
+      state.sandbox.root,
+      state.guard?.beforeHelperStart,
+      interrupted,
+    );
+  } catch {
+    failActivityAttempt(
+      state,
+      id,
+      new Error('Activity helper launch failed.'),
+      {
+        category: 'helper-launch-failed',
+      },
+    );
+    return;
+  }
+  state.helper = helper;
+  helper.closed.then(
+    (result) => {
+      state.helper = null;
+      if (state.activityAttempts.get(id) !== attempt || interrupted()) return;
+      try {
+        const sequence = attempt.nextHostControlSequence;
+        sendAuthenticatedActivityAttemptControl(attempt, {
+          kind: 'activity-attempt-helper-result',
+          id,
+          result,
+        });
+        // postMessage can succeed on a closed port. Even an untimed activity
+        // must not hang indefinitely after its bounded helper has exited.
+        attempt.helperDelivery = {
+          sequence,
+          timer: setTimeout(() => {
+            if (attempt.helperDelivery?.sequence !== sequence || interrupted())
+              return;
+            failActivityAttempt(
+              state,
+              id,
+              new Error('Helper delivery was not acknowledged.'),
+              { category: 'helper-delivery-failed' },
+            );
+          }, DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS),
+        };
+      } catch {
+        failActivityAttempt(state, id, new Error('Helper delivery failed.'), {
+          category: 'helper-delivery-failed',
+        });
+      }
+    },
+    () => {
+      // Retain the rejected barrier for worker exit and scratch disposal.
+      state.guard?.abort(new WorkerTerminationUnconfirmed());
+      failActivityAttempt(
+        state,
+        id,
+        new Error('Activity helper exit unconfirmed.'),
+        { category: 'helper-termination-failed' },
+      );
+    },
+  );
 }
 
 /**
@@ -1044,7 +1239,9 @@ function handleAuthenticatedActivityAttemptPortMessage(
       state.closingActivityAttempts.delete(id);
       cleanupPendingActivityAttempt(attempt);
       closeActivityAttemptPort(attempt);
-      attempt.reject(error);
+      attempt.reject(
+        recordTransportFailure(error, 'protocol-invalid', attempt),
+      );
     }
     return;
   }
@@ -1059,6 +1256,8 @@ function handleAuthenticatedActivityAttemptPortMessage(
 function handleActivityAttemptMessage(state, msg) {
   const recognizedKinds = new Set([
     'activity-attempt-ready',
+    'activity-attempt-helper',
+    'activity-attempt-helper-ack',
     'activity-attempt-component-frame',
     'activity-attempt-finished',
     'activity-attempt-failed',
@@ -1074,14 +1273,38 @@ function handleActivityAttemptMessage(state, msg) {
     cleanupPendingActivityAttempt(closingAttempt);
     closeActivityAttemptPort(closingAttempt);
     closingAttempt.reject(
-      createActivityAttemptEvidenceError(
-        'The activity runner emitted a late framed message after its terminal frame.',
+      recordTransportFailure(
+        createActivityAttemptEvidenceError(
+          'The activity runner emitted a late framed message after its terminal frame.',
+        ),
+        'protocol-invalid',
+        closingAttempt,
       ),
     );
     return true;
   }
   const attempt = state.activityAttempts.get(id);
   if (!attempt) return true;
+
+  if (msg.kind === 'activity-attempt-helper') {
+    beginActivityHelper(state, id, attempt, msg.request);
+    return true;
+  }
+
+  if (msg.kind === 'activity-attempt-helper-ack') {
+    const delivery = attempt.helperDelivery;
+    if (!delivery || delivery.sequence !== msg.controlSequence) {
+      failActivityAttempt(
+        state,
+        id,
+        createActivityAttemptEvidenceError('Invalid helper acknowledgement.'),
+      );
+    } else {
+      clearTimeout(delivery.timer);
+      attempt.helperDelivery = null;
+    }
+    return true;
+  }
 
   if (msg.kind === 'activity-attempt-ready') {
     if (attempt.ready || attempt.finished) {
@@ -1182,6 +1405,14 @@ function handleActivityAttemptMessage(state, msg) {
         componentType === 'deadline-exceeded' ||
         componentType === 'protocol-failed';
       if (isTerminal) {
+        if (
+          (state.helper || attempt.helperDelivery) &&
+          componentType !== 'cancelled' &&
+          componentType !== 'deadline-exceeded'
+        ) {
+          throw new Error('Activity returned with a pending helper.');
+        }
+        state.helper?.stop();
         if (attempt.effectOperations.size > 0) {
           const snapshot = attempt.transcript.snapshot();
           if (
@@ -1253,12 +1484,22 @@ function handleActivityAttemptMessage(state, msg) {
   }
 
   if (msg.kind === 'activity-attempt-force-terminate') {
+    // The wrapper may request termination after either form of interruption.
+    // A request alone is not proof that the host cancelled this attempt.
+    const deadlinePassed =
+      attempt.start.deadlineUnixMs !== undefined &&
+      Date.now() >= attempt.start.deadlineUnixMs;
     failActivityAttempt(
       state,
       id,
-      new Error(
-        'The activity worker requested forced termination after bounded cancellation grace.',
-      ),
+      new Error('The activity worker requested forced termination.'),
+      {
+        category: attempt.cancelRequested
+          ? 'cancellation-grace-timeout'
+          : deadlinePassed
+            ? 'deadline-exceeded'
+            : 'runner-failed',
+      },
     );
     return true;
   }
@@ -1271,6 +1512,7 @@ function handleActivityAttemptMessage(state, msg) {
         ? `The activity runner failed: ${msg.error}`
         : 'The activity runner failed before producing verifiable evidence.',
     ),
+    { category: 'runner-failed' },
   );
   return true;
 }
@@ -1282,6 +1524,8 @@ function handleActivityAttemptMessage(state, msg) {
  * @returns {WorkerState | null} - Worker state, or null when the sandbox was invalidated.
  */
 function ensureWorker(name, codeString, sandbox) {
+  const guard = localActivityWorkerGuard.getStore();
+  guard?.signal.throwIfAborted();
   const activityKey = getActivityKey(name, codeString);
   const key = sandbox.key;
   if (sandboxes.get(key) !== sandbox) return null;
@@ -1315,6 +1559,8 @@ function ensureWorker(name, codeString, sandbox) {
     name,
     sandbox,
     worker: w,
+    guard,
+    helper: null,
     activityAttempts: new Map(),
     closingActivityAttempts: new Map(),
     activeExecutions: 0,
@@ -1322,28 +1568,23 @@ function ensureWorker(name, codeString, sandbox) {
     terminating: false,
     exited: false,
     terminationPromise: null,
+    disposalPromise: null,
   };
   workers.set(key, state);
 
-  // forward stdio once
-  w.stdout.setEncoding('utf8');
-  w.stderr.setEncoding('utf8');
-  w.stdout.on('data', (c) => process.stdout.write(`[worker:${name}] ${c}`));
-  w.stderr.on('data', (c) => process.stderr.write(`[worker:${name}] ${c}`));
+  // Only the framed logger is a supported activity log channel. Drain raw
+  // streams without mixing authored output into service logs or CLI JSON.
+  w.stdout.resume();
+  w.stderr.resume();
 
-  w.on('message', (msg) => {
-    // fatal diagnostics from worker (uncaught/unhandled)
-    if (msg && msg.type === 'fatal') {
-      console.error('[worker:fatal]', msg.error);
-    }
-  });
-
-  w.on('error', (err) => {
-    rejectPendingActivityAttempts(state, err);
-    rejectClosingActivityAttempts(state, err);
+  w.on('error', (cause) => {
+    const error = new Error('The activity worker reported an uncaught error.', {
+      cause,
+    });
+    rejectPendingActivityAttempts(state, error, 'worker-error');
+    rejectClosingActivityAttempts(state, error, 'worker-error');
     removeWorkerState(state);
     detachSandbox(state.sandbox);
-    cleanupWorkerSandboxInBackground(state);
   });
 
   w.on('exit', (code) => {
@@ -1354,6 +1595,8 @@ function ensureWorker(name, codeString, sandbox) {
         new Error(
           `Activity attempt worker exited with code ${code} before completing its framed transcript.`,
         ),
+        'worker-exit',
+        code,
       );
     }
     if (!state.terminating && state.closingActivityAttempts.size > 0) {
@@ -1362,11 +1605,19 @@ function ensureWorker(name, codeString, sandbox) {
         new Error(
           `Activity attempt worker exited with code ${code} while closing its framed transcript.`,
         ),
+        'worker-exit',
+        code,
       );
     }
     removeWorkerState(state);
     detachSandbox(state.sandbox);
-    cleanupWorkerSandboxInBackground(state);
+    const helper = state.helper;
+    helper?.stop();
+    state.disposalPromise = helper
+      ? helper.closed.then(() => discardSandbox(state.sandbox))
+      : discardSandbox(state.sandbox);
+    // A late exit can follow an already reported termination timeout.
+    state.disposalPromise.catch(() => {});
   });
 
   return state;
@@ -1461,8 +1712,7 @@ async function createFreshSandboxRoot(key) {
     }
     return root;
   } catch (error) {
-    await rm(root, { recursive: true, force: true });
-    ownedSandboxRoots.delete(root);
+    await discardSandboxRoot(root);
     throw error;
   }
 }
@@ -1601,7 +1851,7 @@ async function ensureSandboxForName(
       return sandbox;
     } catch (error) {
       detachSandbox(sandbox);
-      await cleanupSandbox(sandbox);
+      await discardSandbox(sandbox);
       throw error;
     }
   })();
@@ -1766,17 +2016,32 @@ async function runActivityAttemptInSandbox(
     );
   }
 
-  const materializedExternals = await materializeExternalBundle(externalsTar);
-  const externalBundleDigest = getExternalBundleDigest(materializedExternals);
-  if (expectedDigest !== undefined && expectedDigest !== externalBundleDigest) {
-    throw new Error(
-      'External bundle digest does not match externalsTar bytes.',
-    );
-  }
-
+  const openedAt = performance.now();
   // A physical attempt gets an isolated sandbox/worker even for identical
   // bundle bytes. This makes host-enforced Worker.terminate() precisely scoped.
   const isolationId = randomUUID();
+  let materializedExternals;
+  let externalBundleDigest;
+  try {
+    materializedExternals = await materializeExternalBundle(externalsTar);
+    externalBundleDigest = getExternalBundleDigest(materializedExternals);
+    if (
+      expectedDigest !== undefined &&
+      expectedDigest !== externalBundleDigest
+    ) {
+      throw new Error(
+        'External bundle digest does not match externalsTar bytes.',
+      );
+    }
+  } catch (error) {
+    throw recordTransportFailure(
+      error instanceof Error
+        ? error
+        : new Error('Activity bundle preparation failed.', { cause: error }),
+      'sandbox-setup-failed',
+      { openedAt },
+    );
+  }
   /** @type {Sandbox} */
   let sb;
   /** @type {WorkerState} */
@@ -1792,7 +2057,13 @@ async function runActivityAttemptInSandbox(
       );
     } catch (error) {
       if (error instanceof SandboxPreparationInvalidatedError) continue;
-      throw error;
+      throw recordTransportFailure(
+        error instanceof Error
+          ? error
+          : new Error('Activity sandbox preparation failed.', { cause: error }),
+        'sandbox-setup-failed',
+        { openedAt },
+      );
     }
 
     try {
@@ -1802,20 +2073,28 @@ async function runActivityAttemptInSandbox(
       state.activeExecutions += 1;
       break;
     } catch (error) {
+      const failure = recordTransportFailure(
+        new Error('Activity worker startup failed.', { cause: error }),
+        'worker-start-failed',
+        { openedAt },
+      );
       detachSandbox(sb);
-      await cleanupSandbox(sb);
-      throw error;
+      await discardSandbox(sb);
+      throw failure;
     }
   }
 
   const id = nextId++;
-  const { port1, port2 } = new MessageChannel();
-  const transportAuth = randomUUID();
   /** @type {PendingActivityAttempt | null} */
   let attempt = null;
+  /** @type {unknown} */
+  let failure;
   try {
+    const transportAuth = randomUUID();
+    const { port1, port2 } = new MessageChannel();
     return await new Promise((resolve, reject) => {
       attempt = {
+        openedAt,
         resolve,
         reject,
         start,
@@ -1830,6 +2109,7 @@ async function runActivityAttemptInSandbox(
         port: port1,
         transportAuth,
         nextHostControlSequence: 1,
+        helperDelivery: null,
         onComponentFrame: onComponentFrame || null,
         pendingComponentDelivery: null,
         handleEffect: handleEffect || null,
@@ -1865,6 +2145,7 @@ async function runActivityAttemptInSandbox(
           new Error(
             'The private Activity Protocol port could not decode a message.',
           ),
+          { category: 'protocol-invalid' },
         );
       });
       armActivityAttemptReadyWatchdog(state, id, pendingAttempt);
@@ -1909,9 +2190,22 @@ async function runActivityAttemptInSandbox(
           'Could not open framed activity attempt worker transport.',
         );
         /** @type {Error & {cause?: unknown}} */ (error).cause = cause;
-        failActivityAttempt(state, id, error);
+        failActivityAttempt(state, id, error, {
+          category: 'transport-open-failed',
+        });
       }
     });
+  } catch (error) {
+    failure = attempt
+      ? error
+      : recordTransportFailure(
+          new Error('Could not create the private activity channel.', {
+            cause: error,
+          }),
+          'transport-open-failed',
+          { openedAt },
+        );
+    throw failure;
   } finally {
     const pending = state.activityAttempts.get(id);
     if (pending) {
@@ -1920,7 +2214,17 @@ async function runActivityAttemptInSandbox(
       closeActivityAttemptPort(pending);
     }
     state.activeExecutions -= 1;
-    await terminateWorkerState(state, { force: true });
+    // Termination may already have been awaited by closeVerifiedActivityAttempt.
+    // A second rejection of that promise must not erase the first failure site.
+    const termination = terminateWorkerState(state, { force: true });
+    if (failure === undefined) await termination;
+    else
+      await termination.catch((error) =>
+        recordUnconfirmedTermination(
+          failure,
+          error instanceof WorkerOperationTimeout ? 'timeout' : 'failed',
+        ),
+      );
   }
 }
 
@@ -1960,8 +2264,8 @@ async function destroyWorker(name, codeString, externalBundleDigest) {
 }
 
 /**
- * Invalidate every cached/preparing sandbox, terminate its worker, and wait
- * until every filesystem root from the old generation is gone.
+ * Invalidate cached/preparing sandboxes, terminate their workers, and wait
+ * for bounded disposal. A worker detached for shutdown owns its root until exit.
  * @returns {Promise<void>}
  */
 async function clearSandboxCache() {
@@ -1985,9 +2289,7 @@ async function clearSandboxCache() {
       }
     }
 
-    await Promise.all(
-      [...new Set(cachedSandboxes)].map((sandbox) => cleanupSandbox(sandbox)),
-    );
+    await Promise.all([...new Set(cachedSandboxes)].map(discardSandbox));
   })();
 
   sandboxClearPromise = operation;

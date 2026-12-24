@@ -657,6 +657,34 @@ describe('local application systemd activation convergence', () => {
     expect(harness.state.held).toBe(false);
   });
 
+  it('permits update and rollback only after the blocked workflow is retired', async () => {
+    const harness = await createHarness();
+    const service = harness.createService();
+    await install(harness);
+    const blocked = { ...blocker('unknown'), status: 'BLOCKED' };
+    harness.state.quiescencePages.push([blocked]);
+    const update = () => service.update({ appId: APP_ID, target: RELEASE_B });
+    await expect(update()).resolves.toMatchObject({
+      reason: 'durable-work',
+      activation: { selected: RELEASE_A },
+    });
+    const retired = {
+      ...blocked,
+      status: 'RETIRED_UNKNOWN',
+      version: 2,
+      lastSequence: 2,
+    };
+    harness.ledger.listRuns.mockResolvedValue({ items: [retired] });
+    await expect(update()).resolves.toMatchObject({
+      requestStatus: LocalApplicationSystemdActivationRequestStatus.FULFILLED,
+      activation: { selected: RELEASE_B },
+    });
+    await expect(service.rollback({ appId: APP_ID })).resolves.toMatchObject({
+      requestStatus: LocalApplicationSystemdActivationRequestStatus.FULFILLED,
+      activation: { selected: RELEASE_A },
+    });
+  });
+
   it('recovers source-retained settlement after abort committed before the caller crashed', async () => {
     const harness = await createHarness();
     await install(harness);

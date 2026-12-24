@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { getAdapterMatrix } from '../helpers/db-adapters.js';
+import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
+import { inspectLocalApplicationQuiescence } from '../../src/core/runtime/services/local-application-quiescence.js';
 import {
   AttemptStatus,
   ExecutionLedgerConflictError,
@@ -29,7 +31,12 @@ import {
   WORKFLOW_OUTPUT_PAYLOAD_SCHEMA,
   createWorkflowRunId,
 } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
+import { requestWorkflowLedgerRunCancellation } from '../../src/core/runtime/workflow-ledger-run.js';
+import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+import { projectExecutionLedgerRunOutput } from '../../src/core/runtime/operator/execution-ledger-run-output-command.js';
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import { EXECUTION_LEDGER_SCHEMA_VERSION } from '../../src/core/lib/ledger/execution-ledger-contract.js';
 import {
@@ -280,7 +287,7 @@ async function createClaimedWorkflow(
  * @param {string} runId - Workflow run ID.
  * @param {string} label - Transition identity prefix.
  * @param {Record<string, any>} [definition] - Static workflow definition.
- * @returns {Promise<{created: Record<string, any>, claimed: Record<string, any>, started: Record<string, any>}>} STARTED workflow authority.
+ * @returns {Promise<{created: Record<string, any>, claimed: Record<string, any>, started: Record<string, any>, startRequest: Record<string, any>}>} STARTED workflow authority.
  */
 async function createStartedWorkflow(
   ledger,
@@ -294,7 +301,7 @@ async function createStartedWorkflow(
     label,
     definition,
   );
-  const started = await ledger.markWorkflowActivityStarted({
+  const startRequest = {
     runId,
     invocationId: claimed.invocation.invocationId,
     cursor: cursorGuard(claimed.workflowCursor),
@@ -305,9 +312,10 @@ async function createStartedWorkflow(
     transitionId: `${label}-start`,
     actor: ACTOR,
     observedAt: BASE_OBSERVED_AT + 2,
-  });
+  };
+  const started = await ledger.markWorkflowActivityStarted(startRequest);
   expect(started.dispatchAuthorized).toBe(true);
-  return { created, claimed, started };
+  return { created, claimed, started, startRequest };
 }
 
 /**
@@ -550,6 +558,496 @@ async function corruptReadyWorkVersion(db, tableName, ready) {
 
 for (const adapter of getAdapterMatrix()) {
   describe(`${adapter.name} workflow activity resilience`, () => {
+    test('retires only an exact uncertainty under authority and replays a lost reply without creating an outcome', async () => {
+      const tableName = `retirement-${adapter.name}`;
+      const harness = await createHarness(adapter, tableName);
+      const runId = workflowRunId(tableName);
+      const { db, payloadStore } = harness;
+      try {
+        const ledger = createLedger(db, tableName, payloadStore);
+        const { started, uncertain } = await createUncertainWorkflow(
+          ledger,
+          runId,
+          tableName,
+        );
+        const before = await ledger.rebuildRun(runId);
+        if (!before) throw new Error('Missing uncertain workflow.');
+        const inspect = () =>
+          inspectLocalApplicationQuiescence({ ledger, appId: APP_ID });
+        expect(await inspect()).toMatchObject({
+          quiescent: false,
+          blockers: [{ runId, status: 'BLOCKED' }],
+        });
+        const actor = { kind: 'local', id: 'operator' };
+        const decision = {
+          runId,
+          requestId: 'handoff-1',
+          expectedVersion: uncertain.run.version,
+          attemptId: started.attempt.attemptId,
+          uncertaintyEventId: uncertain.receipt.event_id,
+          reason: 'private-operator-note',
+          effectCheckRef: 'private-destination-check',
+          runnerStopped: true,
+          helpersStopped: true,
+          noTranscript: true,
+        };
+        const request = { actor, decision };
+        const view = createExecutionLedgerOperatorView(before);
+        expect(view.history.at(-1).uncertaintyEventId).toBe(
+          decision.uncertaintyEventId,
+        );
+        await expect(
+          ledger.retireUnknownWorkflowActivity(request),
+        ).rejects.toThrow(/authority/);
+        const owners = createCoordinatorAuthority({ db, tableName });
+        const { authority } = await owners.acquire({
+          appId: APP_ID,
+          coordinatorId: 'local-operator',
+          requestId: 'first-owner',
+        });
+        const bound = ledger.bindCoordinatorAuthority(authority);
+        for (const invalid of [
+          { runnerStopped: false },
+          { helpersStopped: false },
+          { noTranscript: false },
+          { effectCheckRef: '' },
+          { reason: '  ' },
+          { expectedVersion: decision.expectedVersion - 1 },
+          { attemptId: 'another-attempt' },
+          { uncertaintyEventId: 'another-event' },
+          { terminal: { type: 'completed' } },
+        ]) {
+          await expect(
+            bound.retireUnknownWorkflowActivity({
+              actor,
+              decision: { ...decision, ...invalid },
+            }),
+          ).rejects.toThrow();
+        }
+        expect(await ledger.rebuildRun(runId)).toEqual(before);
+        const losingReply = createLedger(
+          {
+            ...db,
+            async transactionWrite(params) {
+              await db.transactionWrite(params);
+              throw new Error('lost retirement reply');
+            },
+          },
+          tableName,
+          payloadStore,
+        ).bindCoordinatorAuthority(authority);
+        await expect(
+          losingReply.retireUnknownWorkflowActivity(request),
+        ).rejects.toThrow('lost retirement reply');
+        await owners.release({ authority, requestId: 'release-first' });
+        const replacement = await owners.acquire({
+          appId: APP_ID,
+          coordinatorId: 'replacement',
+          requestId: 'second-owner',
+        });
+        const reopened = createLedger(
+          db,
+          tableName,
+          payloadStore,
+        ).bindCoordinatorAuthority(replacement.authority);
+        const replay = await reopened.retireUnknownWorkflowActivity(request);
+        expect(replay).toMatchObject({
+          applied: false,
+          run: { status: 'RETIRED_UNKNOWN' },
+          attempt: uncertain.attempt,
+        });
+        for (const conflict of [
+          { requestId: 'another-request' },
+          { effectCheckRef: 'different' },
+          { reason: 'different' },
+        ]) {
+          await expect(
+            reopened.retireUnknownWorkflowActivity({
+              actor,
+              decision: { ...decision, ...conflict },
+            }),
+          ).rejects.toThrow();
+        }
+        await expect(
+          reopened.reconcileUncertainWorkflowActivityAttempt({
+            ...(await workflowReconciliationRequest(
+              ledger,
+              runId,
+              started,
+              uncertain,
+              'late',
+              { ok: true },
+            )),
+            expectedVersion: replay.run.version,
+          }),
+        ).rejects.toThrow();
+        const after = await reopened.rebuildRun(runId);
+        if (!after) throw new Error('Missing retired workflow.');
+        expect(after.attempts).toEqual(before.attempts);
+        expect(after.invocations).toEqual(before.invocations);
+        expect(after.workflowCursor).toEqual(before.workflowCursor);
+        expect(after.events.slice(0, -1)).toEqual(before.events);
+        expect(after.events.at(-1)).toMatchObject({
+          type: 'workflow-activity-uncertainty-retired',
+          actor,
+          payload: { retirement: decision },
+        });
+        const redacted = createExecutionLedgerOperatorView(after);
+        expect(redacted.run.retirement).toMatchObject({
+          requestId: decision.requestId,
+          attemptId: decision.attemptId,
+          uncertaintyEventId: decision.uncertaintyEventId,
+        });
+        expect(JSON.stringify(redacted)).not.toContain('private-');
+        expect(await inspect()).toMatchObject({
+          quiescent: true,
+          nonterminalRunCount: 0,
+        });
+        expect((await listReadyWork(reopened)).items).toEqual([]);
+        const scope = { appId: APP_ID, runId };
+        expect(
+          projectExecutionLedgerRunOutput(
+            await reopened.readRunOutput(scope),
+            scope,
+          ),
+        ).toMatchObject({
+          snapshot: { status: 'RETIRED_UNKNOWN' },
+          outputs: [],
+          terminal: null,
+        });
+        await requestWorkflowLedgerRunCancellation({
+          ledger: reopened,
+          runId,
+          requestId: 'too-late',
+        });
+        expect(await reopened.rebuildRun(runId)).toEqual(after);
+        const signal = await deliverWorkflowLedgerSignal({
+          ...scope,
+          ledger: reopened,
+          signalId: 'resume',
+          deliveryId: 'late',
+          payload: {},
+        });
+        expect(signal.outcome).toBe('rejected');
+        const retained = await reopened.rebuildRun(runId);
+        expect(retained).toMatchObject({
+          run: { status: 'RETIRED_UNKNOWN' },
+          attempts: before.attempts,
+          workflowCursor: before.workflowCursor,
+        });
+        expect(retained?.events.at(-1).type).toBe('workflow-signal-rejected');
+        expect((await listReadyWork(reopened)).items).toEqual([]);
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('fences takeover during retirement and rejects a rehashed decision for the wrong uncertainty', async () => {
+      const tableName = `retirement-race-${adapter.name}`;
+      const harness = await createHarness(adapter, tableName);
+      const runId = workflowRunId(tableName);
+      const { db, payloadStore } = harness;
+      try {
+        const ledger = createLedger(db, tableName, payloadStore);
+        const { started, uncertain } = await createUncertainWorkflow(
+          ledger,
+          runId,
+          tableName,
+        );
+        await requestWorkflowLedgerRunCancellation({
+          ledger,
+          runId,
+          requestId: 'stop-after-loss',
+        });
+        const before = await ledger.rebuildRun(runId);
+        if (!before) throw new Error('Missing blocked run.');
+        expect(before.run.version).toBeGreaterThan(uncertain.run.version);
+        const actor = { kind: 'local', id: 'operator' };
+        const decision = {
+          runId,
+          requestId: 'retire-after-stop',
+          expectedVersion: before.run.version,
+          attemptId: started.attempt.attemptId,
+          uncertaintyEventId: uncertain.receipt.event_id,
+          reason: 'stopped',
+          effectCheckRef: 'domain-check',
+          runnerStopped: true,
+          helpersStopped: true,
+          noTranscript: true,
+        };
+        const owners = createCoordinatorAuthority({ db, tableName });
+        const { authority } = await owners.acquire({
+          appId: APP_ID,
+          coordinatorId: 'first',
+          requestId: 'acquire-first',
+        });
+        const stale = createLedger(
+          {
+            ...db,
+            async transactionWrite(params) {
+              await owners.takeover({
+                appId: APP_ID,
+                coordinatorId: 'second',
+                requestId: 'takeover',
+                observedAuthority: authority,
+                confirmAuthorityReplacement: true,
+              });
+              return await db.transactionWrite(params);
+            },
+          },
+          tableName,
+          payloadStore,
+        ).bindCoordinatorAuthority(authority);
+        await expect(
+          stale.retireUnknownWorkflowActivity({ actor, decision }),
+        ).rejects.toThrow();
+        expect(await ledger.rebuildRun(runId)).toEqual(before);
+        const next = await owners.get({ appId: APP_ID });
+        if (next?.coordinatorId !== 'second') throw new Error('No takeover.');
+        const bound = ledger.bindCoordinatorAuthority(next);
+        await bound.retireUnknownWorkflowActivity({ actor, decision });
+        const retired = await ledger.rebuildRun(runId);
+        expect(retired?.run.cancellationRequest).toEqual(
+          before.run.cancellationRequest,
+        );
+        const event = retired?.events.at(-1);
+        if (!event) throw new Error('Missing retirement.');
+        const retirement = { ...decision, uncertaintyEventId: 'wrong' };
+        const forged = {
+          ...event,
+          payload: { ...event.payload, retirement },
+          request_digest: transitionDigest(event.type, { actor, retirement }),
+        };
+        const updates = [
+          { property: ['event_id'], propertyValue: eventIdFor(forged) },
+          {
+            property: ['request_digest'],
+            propertyValue: forged.request_digest,
+          },
+        ];
+        const key = {
+          tableName,
+          keyName: 'run_id',
+          keyValue: runId,
+          sortKeyName: 'sort_key',
+        };
+        await db.update({
+          ...key,
+          sortKeyValue: getEventSortKey(event.sequence),
+          updates: [
+            ...updates,
+            { property: ['payload'], propertyValue: forged.payload },
+          ],
+        });
+        await db.update({
+          ...key,
+          sortKeyValue: getTransitionSortKey(event.transition_id),
+          updates,
+        });
+        await expect(ledger.rebuildRun(runId)).rejects.toThrow(
+          /invalid workflow retirement/,
+        );
+        await expect(
+          bound.retireUnknownWorkflowActivity({ actor, decision }),
+        ).rejects.toBeInstanceOf(ExecutionLedgerProjectionError);
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test.each(['direct', 'recovered'])(
+      'binds a %s deadline to STARTED and never dispatches a successor',
+      async (path) => {
+        const label = `deadline-${path}-${adapter.name}`;
+        const harness = await createHarness(adapter, label);
+        const runId = workflowRunId(label);
+        try {
+          const ledger = createLedger(harness.db, label, harness.payloadStore);
+          const { claimed, started, startRequest } =
+            await createStartedWorkflow(ledger, runId, label, {
+              steps: [
+                { ...TWO_ACTIVITY_DEFINITION.steps[0], timeoutMs: 500 },
+                TWO_ACTIVITY_DEFINITION.steps[1],
+              ],
+            });
+          const deadlineUnixMs = BASE_OBSERVED_AT + 502;
+          expect(claimed.attempt).not.toHaveProperty('deadlineUnixMs');
+          expect(started.attempt.deadlineUnixMs).toBe(deadlineUnixMs);
+          expect(started.startFrame.deadlineUnixMs).toBe(deadlineUnixMs);
+          const evidence = await runNodeActivityAttempt({
+            startFrame: started.startFrame,
+            now: () => deadlineUnixMs,
+            handler: () => 'should never start',
+          });
+          expect(evidence.status).toBe('deadline-exceeded');
+          const direct = {
+            ...workflowSuccessRequest(runId, started, `${label}-end`, null),
+            evidence,
+            observedAt: deadlineUnixMs,
+          };
+          await expect(
+            ledger.commitVerifiedWorkflowActivityTerminal({
+              ...direct,
+              observedAt: deadlineUnixMs - 1,
+            }),
+          ).rejects.toThrow(/before.*deadline/i);
+          await expectStartedAuthority(ledger, runId, started);
+          let result;
+          if (path === 'recovered') {
+            const uncertain = await ledger.markWorkflowActivityAttemptUncertain(
+              {
+                ...workflowUncertaintyRequest(runId, started, `${label}-lost`),
+                observedAt: deadlineUnixMs + 1,
+              },
+            );
+            expect(uncertain.run.status).toBe(RunStatus.BLOCKED);
+            const request = {
+              ...(await workflowReconciliationRequest(
+                ledger,
+                runId,
+                started,
+                uncertain,
+                `${label}-recover`,
+                null,
+              )),
+              evidence,
+              observedAt: deadlineUnixMs + 1000,
+            };
+            await expect(
+              ledger.reconcileUncertainWorkflowActivityAttempt({
+                ...request,
+                evidence: completedEvidence(
+                  { ...started.startFrame, deadlineUnixMs: deadlineUnixMs + 1 },
+                  null,
+                ),
+              }),
+            ).rejects.toThrow(/start must match/i);
+            result =
+              await ledger.reconcileUncertainWorkflowActivityAttempt(request);
+            expect(result.attempt).toEqual(uncertain.attempt);
+            await expect(
+              ledger.reconcileUncertainWorkflowActivityAttempt(request),
+            ).resolves.toMatchObject({
+              applied: false,
+              receipt: result.receipt,
+            });
+          } else {
+            result =
+              await ledger.commitVerifiedWorkflowActivityTerminal(direct);
+            await expect(
+              ledger.commitVerifiedWorkflowActivityTerminal({
+                ...direct,
+                observedAt: deadlineUnixMs + 1000,
+              }),
+            ).resolves.toMatchObject({
+              applied: false,
+              receipt: result.receipt,
+            });
+          }
+          expect(result).toMatchObject({
+            applied: true,
+            run: { status: RunStatus.FAILED },
+            workflowCursor: { disposition: 'FAILED', outputs: [] },
+            invocation: { terminal: { type: 'deadline-exceeded' } },
+          });
+          const reopened = createLedger(
+            harness.db,
+            label,
+            harness.payloadStore,
+          );
+          const rebuilt = await reopened.rebuildRun(runId);
+          if (!rebuilt) throw new Error('Expected a retained workflow.');
+          const view = createExecutionLedgerOperatorView(rebuilt);
+          expect(view.invocations).toMatchObject([
+            { terminalType: 'deadline-exceeded' },
+          ]);
+          expect(view.attempts).toMatchObject([
+            {
+              status:
+                path === 'direct'
+                  ? AttemptStatus.FAILED
+                  : AttemptStatus.ABANDONED,
+              deadlineUnixMs,
+            },
+          ]);
+          expect(JSON.stringify(view)).not.toContain('ActivityDeadlineError');
+          const scope = { appId: APP_ID, runId };
+          expect(
+            projectExecutionLedgerRunOutput(
+              await reopened.readRunOutput(scope),
+              scope,
+            ),
+          ).toMatchObject({
+            outputs: [],
+            terminal: {
+              type: 'deadline-exceeded',
+              error: { details: { deadlineUnixMs } },
+            },
+          });
+          expect((await listReadyWork(reopened)).items).toEqual([]);
+          await expect(
+            reopened.markWorkflowActivityStarted({
+              ...startRequest,
+              observedAt: deadlineUnixMs + 2000,
+            }),
+          ).resolves.toMatchObject({
+            applied: false,
+            dispatchAuthorized: false,
+            startFrame: started.startFrame,
+          });
+        } finally {
+          await harness.cleanup();
+        }
+      },
+    );
+
+    test('cannot turn a pre-deadline loss into expiry by waiting to reconcile', async () => {
+      const label = `early-loss-${adapter.name}`;
+      const harness = await createHarness(adapter, label);
+      const runId = workflowRunId(label);
+      try {
+        const ledger = createLedger(harness.db, label, harness.payloadStore);
+        const { started, uncertain } = await createUncertainWorkflow(
+          ledger,
+          runId,
+          label,
+          { steps: [{ ...TWO_ACTIVITY_DEFINITION.steps[0], timeoutMs: 500 }] },
+        );
+        const request = await workflowReconciliationRequest(
+          ledger,
+          runId,
+          started,
+          uncertain,
+          `${label}-resolve`,
+          { accepted: true },
+        );
+        const observedAt = started.startFrame.deadlineUnixMs + 10_000;
+        const evidence = await runNodeActivityAttempt({
+          startFrame: started.startFrame,
+          handler: () => null,
+          now: () => observedAt,
+        });
+        await expect(
+          ledger.reconcileUncertainWorkflowActivityAttempt({
+            ...request,
+            evidence,
+            observedAt,
+          }),
+        ).rejects.toThrow(/before.*deadline/i);
+        expect((await ledger.rebuildRun(runId))?.run.status).toBe('BLOCKED');
+        // A valid earlier completion can still be recovered after the clock
+        // passes the deadline. Only the reporter observed frame arrival.
+        await expect(
+          ledger.reconcileUncertainWorkflowActivityAttempt({
+            ...request,
+            observedAt,
+          }),
+        ).resolves.toMatchObject({ run: { status: RunStatus.COMPLETED } });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
     test.each(['ordinary-success', 'uncertain-reconciliation'])(
       'rejects unauthorized workflow cancel evidence before and after %s authority is retained',
       async (path) => {

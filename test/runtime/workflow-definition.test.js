@@ -23,6 +23,7 @@ describe('static workflow definition codec', () => {
             id: 'prepare',
             kind: 'activity',
             activity: 'prepare',
+            timeoutMs: 30_000,
             input: { kind: 'workflow-input' },
           },
           { id: 'pause', kind: 'timer', delayMs: 1_000 },
@@ -104,6 +105,30 @@ describe('static workflow definition codec', () => {
         })),
       }),
     ).toThrow(`at most ${WORKFLOW_MAX_STEPS} steps`);
+  });
+
+  it('accepts only positive integer activity budgets, never caller deadlines', () => {
+    const step = {
+      kind: 'activity',
+      id: 'step',
+      activity: 'work',
+      input: { kind: 'workflow-input' },
+    };
+    for (const timeoutMs of [null, '1', 0, -1, 1.5, 2 ** 53]) {
+      expect(() => validateWorkflowStep({ ...step, timeoutMs })).toThrow(
+        /timeoutMs must be a positive safe integer/i,
+      );
+    }
+    for (const invalid of [
+      { ...step, deadlineUnixMs: 123 },
+      { ...step, timeoutMs: 1, extra: true },
+      { kind: 'timer', id: 'wait', delayMs: 1, timeoutMs: 1 },
+      { kind: 'signal', id: 'approval', timeoutMs: 1 },
+    ]) {
+      expect(() => validateWorkflowStep(invalid)).toThrow(
+        /must contain exactly/i,
+      );
+    }
   });
 
   it('rejects workflow data beyond the encoded manifest byte bound', () => {

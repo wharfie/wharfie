@@ -4,6 +4,8 @@ import { createExecutionLedgerActivityLogCommand } from '../../../runtime/operat
 import { createExecutionLedgerHistoryCommand } from '../../../runtime/operator/execution-ledger-history-command.js';
 import { createExecutionLedgerOperatorCommands } from '../../../runtime/operator/execution-ledger-operator.js';
 import { createExecutionLedgerRunOutputCommand } from '../../../runtime/operator/execution-ledger-run-output-command.js';
+import { createLocalAdmissionCommand } from '../../../runtime/operator/local-admission-command.js';
+import { loadEmbeddedDurableExecution } from './lib/durable-execution.js';
 import { readEmbeddedRevisionRuntimePair } from '../lib/revision-runtime-assets.js';
 import { createPackagedCoordinatorAuthorityCommand } from './control_cmds/coordinator.js';
 import { createPackagedDurableWorkflowRunCommand } from './control_cmds/foreground-run.js';
@@ -36,6 +38,7 @@ export function createProgram(options = {}) {
   const {
     inspectCommand,
     recoverCommand,
+    retireUnknownCommand,
     reconcileCommand,
     reconcileEffectCommand,
     retryEffectCommand,
@@ -218,12 +221,20 @@ export function createProgram(options = {}) {
     .addCommand(startCommand)
     .addCommand(submitCommand)
     .addCommand(workerCommand)
+    .addCommand(
+      createLocalAdmissionCommand({
+        loadExecution:
+          options.loadDurableWorkerExecution ?? loadEmbeddedDurableExecution,
+        processRef: options.processRef,
+      }),
+    )
     .addCommand(listCommand)
     .addCommand(logsCommand)
     .addCommand(outputCommand)
     .addCommand(coordinatorCommand)
     .addCommand(inspectCommand)
     .addCommand(recoverCommand)
+    .addCommand(retireUnknownCommand)
     .addCommand(reconcileCommand)
     .addCommand(reconcileEffectCommand)
     .addCommand(retryEffectCommand)

@@ -243,6 +243,10 @@ class FunctionResource extends BuildResource {
           typeof transport === 'object' &&
           !Array.isArray(transport) &&
           Object.prototype.hasOwnProperty.call(transport, 'handleEffect');
+        const hasHelper =
+          transport !== null &&
+          typeof transport === 'object' &&
+          Object.prototype.hasOwnProperty.call(transport, 'runHelper');
         if (
           transport === null ||
           typeof transport !== 'object' ||
@@ -251,15 +255,16 @@ class FunctionResource extends BuildResource {
           !Object.prototype.hasOwnProperty.call(transport, 'onComponentFrame') ||
           !Object.prototype.hasOwnProperty.call(transport, 'signal') ||
           !Object.prototype.hasOwnProperty.call(transport, 'forceTerminate') ||
-          Object.keys(transport).length !== (hasEffectHandler ? 4 : 3)
+          Object.keys(transport).length !== 3 + Number(hasEffectHandler) + Number(hasHelper)
         ) {
           throw new TypeError(${JSON.stringify(
-            `Activity '${functionName}' protocol wrapper requires a runner-owned transport with exactly { onComponentFrame, signal, forceTerminate } and an optional own handleEffect.`,
+            `Activity '${functionName}' protocol wrapper requires a runner-owned transport with exactly { onComponentFrame, signal, forceTerminate } and optional own handleEffect and runHelper.`,
           )});
         }
         if (
           typeof transport.onComponentFrame !== 'function' ||
           (hasEffectHandler && typeof transport.handleEffect !== 'function') ||
+          (hasHelper && typeof transport.runHelper !== 'function') ||
           typeof transport.forceTerminate !== 'function' ||
           transport.signal === null ||
           typeof transport.signal !== 'object' ||
@@ -274,11 +279,13 @@ class FunctionResource extends BuildResource {
           startFrame: request.startFrame,
           handler: entrypoint,
           onComponentFrame: transport.onComponentFrame,
+          ...(hasHelper ? { runHelper: transport.runHelper } : {}),
           ...(hasEffectHandler ? { handleEffect: transport.handleEffect } : {}),
           signal: transport.signal,
           forceTerminate: transport.forceTerminate,
         });
       };
+      runActivityAttempt.supportsHelpers = true;
       globalThis[Symbol.for(${JSON.stringify(activityAttemptSymbol)})] = runActivityAttempt;
     `;
     const resolveDir = dirname(inputs.entrypoint.path);

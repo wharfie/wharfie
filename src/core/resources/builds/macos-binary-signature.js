@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { promises } from 'node:fs';
 
 import { execFileOutput, runCmd } from '../../lib/cmd.js';
+import { assertLogicalId } from '../../runtime/logical-id.js';
 import BaseResource from '../base-resource.js';
 import {
   getMacOSSigningCredentials,
@@ -53,6 +54,7 @@ export function parseCodeSigningIdentities(output) {
 /**
  * @typedef MacOSBinarySignatureProperties
  * @property {string | function(): string} binaryPath - binaryPath.
+ * @property {string} [appId] - Logical app identity from the sealed manifest.
  * @property {string | function(): string} [entitlements] - entitlements.
  */
 
@@ -62,7 +64,7 @@ export function parseCodeSigningIdentities(output) {
  * @property {string} [parent] - parent.
  * @property {import('../reconcilable.js').default.Status} [status] - status.
  * @property {import('../reconcilable.js').default[]} [dependsOn] - dependsOn.
- * @property {{ certificateBase64?: string, certificatePassword?: string, keychainPassword?: string } | (() => { certificateBase64?: string, certificatePassword?: string, keychainPassword?: string })} [credentials] - Ephemeral signing credentials or provider.
+ * @property {Partial<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials> | import('./lib/macos-signing-credentials.js').MacOSSigningCredentialsProvider} [credentials] - Ephemeral signing credentials or provider.
  * @property {MacOSBinarySignatureProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
  */
 
@@ -90,7 +92,7 @@ class MacOSBinarySignature extends BaseResource {
   }
 
   /**
-   * @returns {Readonly<{ certificateBase64: string, certificatePassword: string, keychainPassword: string }>} - credentials.
+   * @returns {Readonly<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials>} - credentials.
    */
   getMacOSSigningCredentials() {
     return getMacOSSigningCredentials(this);
@@ -165,19 +167,35 @@ class MacOSBinarySignature extends BaseResource {
   }
 
   /**
-   * Resolve the public details of the single imported signing identity.
-   * @param {string} keychainPath - keychainPath.
+   * A host keychain must have exactly one match for an explicit pin.
+   * Imports must still contain exactly one valid signing identity.
+   * @param {string} [keychainPath] - Isolated keychain for an imported certificate.
    * @returns {Promise<CodeSigningIdentity>} - Public identity details.
    */
   async resolveCodeSigningIdentityDetails(keychainPath) {
+    const { identityHash } = this.getMacOSSigningCredentials();
+    if (!keychainPath && !identityHash) {
+      throw new Error('Host signing requires a certificate fingerprint.');
+    }
     const { stdout } = await execFileOutput('security', [
       'find-identity',
       '-v',
       '-p',
       'codesigning',
-      keychainPath,
+      ...(keychainPath ? [keychainPath] : []),
     ]);
     const identities = parseCodeSigningIdentities(stdout);
+    if (!keychainPath) {
+      const matches = identities.filter(
+        (identity) => identity.hash === identityHash,
+      );
+      if (matches.length !== 1) {
+        throw new Error(
+          'Expected exactly one valid identity matching the macOS signing fingerprint.',
+        );
+      }
+      return matches[0];
+    }
     if (identities.length === 0) {
       throw new Error(
         'No valid codesigning identity was imported into the temporary keychain.',
@@ -186,6 +204,11 @@ class MacOSBinarySignature extends BaseResource {
     if (identities.length > 1) {
       throw new Error(
         `Expected exactly one codesigning identity in the temporary keychain, found ${identities.length}.`,
+      );
+    }
+    if (identityHash && identities[0].hash !== identityHash) {
+      throw new Error(
+        'Imported macOS signing certificate does not match the selected fingerprint.',
       );
     }
     return identities[0];
@@ -242,8 +265,12 @@ class MacOSBinarySignature extends BaseResource {
     }
     const beforeSigningBytes = await promises.readFile(binaryPath);
     generationBuild.getSuccessfulBuildEvidence(beforeSigningBytes);
-    const codeSigningIdentifier =
-      createCodeSigningIdentifier(beforeSigningBytes);
+    const { identityHash } = credentials;
+    const appId = this.get('appId', '');
+    if (identityHash) assertLogicalId(appId, 'macOS signing appId');
+    const codeSigningIdentifier = identityHash
+      ? `io.wharfie.app.${appId}`
+      : createCodeSigningIdentifier(beforeSigningBytes);
     const signingDir = await promises.mkdtemp(
       join(tmpdir(), 'wharfie-macos-signing-'),
     );
@@ -260,52 +287,47 @@ class MacOSBinarySignature extends BaseResource {
       await promises.chmod(signingDir, 0o700);
       await this.writeEntitlements(entitlementsPath);
 
-      if (!hasSigningCredentials) {
-        await runCmd('codesign', [
-          '--force',
-          '--deep',
-          '--verify',
-          '--options',
-          'runtime',
-          '--identifier',
-          codeSigningIdentifier,
-          '--sign',
-          '-',
-          '--entitlements',
-          entitlementsPath,
-          binaryPath,
-        ]);
-        signingResult = { mode: 'ad-hoc' };
-      } else {
+      if (hasSigningCredentials) {
         await promises.writeFile(
           certificatePath,
           Buffer.from(credentials.certificateBase64, 'base64'),
           { mode: 0o600 },
         );
         await this.setupMacKeychain(keychainPath, certificatePath);
-        const identity =
-          await this.resolveCodeSigningIdentityDetails(keychainPath);
+      }
+      const identity =
+        hasSigningCredentials || identityHash
+          ? await this.resolveCodeSigningIdentityDetails(
+              hasSigningCredentials ? keychainPath : undefined,
+            )
+          : undefined;
+      await runCmd('codesign', [
+        '--force',
+        '--deep',
+        '--verify',
+        '--options',
+        'runtime',
+        '--identifier',
+        codeSigningIdentifier,
+        '--sign',
+        identity?.hash ?? '-',
+        '--entitlements',
+        entitlementsPath,
+        ...(hasSigningCredentials ? ['--keychain', keychainPath] : []),
+        binaryPath,
+      ]);
+      if (identityHash) {
+        // Check the actual signature before advancing the build evidence.
         await runCmd('codesign', [
-          '--force',
-          '--deep',
           '--verify',
-          '--options',
-          'runtime',
-          '--identifier',
-          codeSigningIdentifier,
-          '--sign',
-          identity.hash,
-          '--entitlements',
-          entitlementsPath,
-          '--keychain',
-          keychainPath,
+          '--strict',
+          `-R=identifier "${codeSigningIdentifier}" and certificate leaf = H"${identityHash}"`,
           binaryPath,
         ]);
-        signingResult = {
-          mode: 'identity',
-          signer: `${identity.name} [${identity.hash}]`,
-        };
       }
+      signingResult = identity
+        ? { mode: 'identity', signer: `${identity.name} [${identity.hash}]` }
+        : { mode: 'ad-hoc' };
     } catch (error) {
       signingError = error;
     }

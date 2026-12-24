@@ -234,6 +234,7 @@ function createActivityAttemptHostTransport(value, id, auth) {
  * @property {boolean} cancelled - Whether the host sent its one cancellation frame.
  * @property {boolean} finished - Whether the wrapper settled.
  * @property {boolean} effectsAvailable - Whether the host explicitly advertised a managed-effect handler.
+ * @property {{resolve: (value: string) => void, reject: (error: Error) => void} | null} helper - Single in-flight private helper.
  * @property {boolean} componentTerminal - Whether a terminal component frame was emitted.
  * @property {Map<number, {resolve: () => void, reject: (error: Error) => void, effectId?: string}>} componentAcks - Component frame delivery acknowledgements.
  * @property {Map<string, {request: Record<string, any>, claimed: boolean, settled: boolean, promise: Promise<unknown>, resolve: (value: unknown) => void, reject: (error: Error) => void}>} effectResults - Correlated host effect results.
@@ -594,6 +595,31 @@ function receiveActivityAttemptPreCancellation(msg) {
 }
 
 /**
+ * @param {ActivityAttemptRunnerSession} session - Active authenticated session.
+ * @param {unknown} request - Program and arguments, validated by the host.
+ * @returns {Promise<string>} - Private bounded stdout, never a protocol frame.
+ */
+function runActivityHelper(session, request) {
+  if (
+    session.helper ||
+    session.finished ||
+    session.cancelled ||
+    session.componentTerminal
+  ) {
+    return rejectPrivatePromise(new Error('Activity helper unavailable.'));
+  }
+  return new PromiseIntrinsic((resolve, reject) => {
+    session.helper = { resolve, reject };
+    try {
+      session.transport.send({ kind: 'activity-attempt-helper', request });
+    } catch {
+      session.helper = null;
+      reject(new Error('Invalid activity helper request.'));
+    }
+  });
+}
+
+/**
  * @param {Record<string, any>} msg - Open message.
  * @returns {Promise<void>} - Completion after readiness/failure is sent.
  */
@@ -642,6 +668,7 @@ async function openActivityAttempt(msg) {
       cancelled: false,
       finished: false,
       effectsAvailable,
+      helper: null,
       componentTerminal: false,
       componentAcks: new Map(),
       effectResults: new Map(),
@@ -662,6 +689,19 @@ async function openActivityAttempt(msg) {
         receiveActivityAttemptComponentAck(controlMessage);
       } else if (controlMessage.kind === 'activity-attempt-effect-rejected') {
         receiveActivityAttemptEffectRejection(controlMessage);
+      } else if (controlMessage.kind === 'activity-attempt-helper-result') {
+        const pending = session.helper;
+        if (!pending || session.finished || session.componentTerminal) return;
+        // Confirm receipt before resuming authored code. The next request or
+        // ordinary terminal must follow this ACK on the same ordered port.
+        session.transport.send({
+          kind: 'activity-attempt-helper-ack',
+          controlSequence: controlMessage.controlSequence,
+        });
+        session.helper = null;
+        const result = controlMessage.result;
+        if (result.ok) pending.resolve(result.stdout);
+        else pending.reject(new Error(`Activity helper: ${result.reason}.`));
       }
     });
     transport.on('messageerror', () => {
@@ -721,6 +761,8 @@ function receiveActivityAttemptHostFrame(msg) {
         throw new Error('Activity attempt wrapper was not ready at start.');
       }
       session.started = true;
+      const supportsHelpers =
+        /** @type {any} */ (session.entrypoint).supportsHelpers === true;
       const execution = applyIntrinsic(
         promiseResolveIntrinsic,
         PromiseIntrinsic,
@@ -730,6 +772,13 @@ function receiveActivityAttemptHostFrame(msg) {
             transport: {
               onComponentFrame: (/** @type {unknown} */ componentFrame) =>
                 deliverActivityAttemptComponentFrame(session, componentFrame),
+              // Old sealed wrappers require exactly their original fields.
+              ...(supportsHelpers
+                ? {
+                    runHelper: (/** @type {unknown} */ request) =>
+                      runActivityHelper(session, request),
+                  }
+                : {}),
               ...(session.effectsAvailable
                 ? {
                     handleEffect: (
