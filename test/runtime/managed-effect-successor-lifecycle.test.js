@@ -45,6 +45,7 @@ import { createLocalWriterFence } from '../../src/core/runtime/local-writer-fenc
 import { executeManagedEffectSuccessorRun } from '../../src/core/runtime/managed-effect-successor.js';
 import { MANUAL_LEDGER_INVOCATION_ID } from '../../src/core/runtime/manual-ledger-run.js';
 import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
 
 const APP_ID = 'successor-lifecycle';
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
@@ -944,6 +945,16 @@ describe('managed-effect successor dedicated lifecycle', () => {
       'effect-successor-started',
       'effect-successor-terminal',
     ]);
+    // Success of the chain never settles its source, so operators still see
+    // that uncertain run as blocked work.
+    await expect(
+      summarizeOperatorWork(harness.ledger, APP_ID),
+    ).resolves.toMatchObject({
+      scanned: 3,
+      nonterminal: 1,
+      blocked: 1,
+      blockers: [{ runId: source.runId, kind: 'manual', state: 'blocked' }],
+    });
   });
 
   test('rejects a rehashed interruption that rewrites invocation generation', async () => {

@@ -26,6 +26,7 @@ import {
   getLocalServiceSessionScopeId,
   localSessionEndpointsAbsent,
 } from '../local-service-session.js';
+import { isLocalStoreHostClient } from '../local-store-host.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
 import { RESIDENT_STATUS_COMMAND } from '../services/resident-activity-worker.js';
@@ -170,7 +171,13 @@ async function observeResident(ledger, context, appId) {
     );
     // An unanswered challenge alone is ambiguous, including for old builds.
     // Check both listeners without unlinking either or acting on a saved PID.
-    if (!reply && process.platform !== 'win32')
+    // A live store host is a process at work on this store, such as a
+    // replacement still inspecting this owner. Never call that stranded.
+    if (
+      !reply &&
+      process.platform !== 'win32' &&
+      !isLocalStoreHostClient(context.db)
+    )
       absent = await localSessionEndpointsAbsent(session).catch(() => false);
   }
   const service = await createLedgerServiceLifecycle(context).get({

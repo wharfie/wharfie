@@ -110,6 +110,9 @@ export function prepareMacOSLoginAgent(options) {
     identityHash === undefined
       ? ''
       : `${quote(`-R=identifier "io.wharfie.app.${appId}" and certificate leaf = H"${identityHash}"`)} `;
+  const run = `/usr/bin/env -i ${Object.entries(environment)
+    .map(([name, value]) => quote(`${name}=${value}`))
+    .join(' ')}`;
   const script = `#!/bin/sh
 set -eu
 umask 077
@@ -137,7 +140,7 @@ case "\${1-}" in
     report=$(/usr/bin/mktemp ./tmp/health.XXXXXXXX) || refuse
     trap '/bin/rm -f "$report"' EXIT
     result=0
-    /bin/sh ${quote(launcher)} ops doctor --require-supervisor --json >"$report" || result=$?
+    ${run} ${quote(binary)} wharfie doctor --require-supervisor --json >"$report" || result=$?
     case "$result" in 0|2) ;; *) exit "$result" ;; esac
     [ -s "$report" ] && [ ! -L ./health.json ] && [ ! -d ./health.json ] || refuse
     /bin/mv -f "$report" ./health.json
@@ -161,9 +164,7 @@ case "\${1-}" in
     ;;
   *) refuse ;;
 esac
-exec /usr/bin/env -i ${Object.entries(environment)
-    .map(([name, value]) => quote(`${name}=${value}`))
-    .join(' ')} "$@"
+exec ${run} "$@"
 `;
   const definition = {
     Label: label,
@@ -180,10 +181,13 @@ exec /usr/bin/env -i ${Object.entries(environment)
   };
   // Separate jobs: the observer must outlive a stopped supervisor, and must
   // never restart it. A periodic check publishes just the latest observation.
+  // Without a live host it reads the store directly and excludes a writer, so
+  // never start it at login beside the worker.
   const monitor = {
     ...definition,
     Label: `${label}.doctor`,
     ProgramArguments: ['/bin/sh', launcher, 'monitor'],
+    RunAtLoad: false,
     StartInterval: 300,
     StandardOutPath: '/dev/null',
     StandardErrorPath: '/dev/null',

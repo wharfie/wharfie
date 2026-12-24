@@ -37,6 +37,7 @@ import { readOperatorJsonObjectFile } from '../operator/json-document-file.js';
 
 /**
  * @typedef {{file: string, enroll: boolean}} LocalSupervisorRequest
+ * @typedef {{machine: string, boot: string, parent: string}} Host
  * @typedef {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} Authority
  * @typedef {import('../../lib/db/tables/application-state-readiness.js').ApplicationStateReadinessRecord} Readiness
  * @typedef {ReturnType<typeof import('../operator/execution-ledger-store.js').resolveExecutionLedgerStoreConfiguration>} Configuration
@@ -116,8 +117,10 @@ function query(executable, args) {
 
 /**
  * A machine token alone is insufficient: PID probes must be made in the
- * original boot and PID namespace, under the same supervising parent.
- * @returns {{machine: string, boot: string, parent: string}} - Local scope.
+ * original boot and PID namespace, under the same supervising parent. Return
+ * the parent PID that was checked, for live comparison only. Reading it again
+ * could select a reaper that adopted this process after the check.
+ * @returns {{host: Host, parentPid: number}} - Persistable local scope and its live parent.
  */
 function observeHost() {
   let host;
@@ -162,9 +165,12 @@ function observeHost() {
   ]);
   if (!supervisor || process.ppid !== parent) refuse();
   return {
-    machine: digest([process.platform, host, namespace, process.geteuid?.()]),
-    boot: digest(boot),
-    parent: digest([parent, supervisor]),
+    host: {
+      machine: digest([process.platform, host, namespace, process.geteuid?.()]),
+      boot: digest(boot),
+      parent: digest([parent, supervisor]),
+    },
+    parentPid: parent,
   };
 }
 
@@ -250,7 +256,7 @@ function gone(target) {
  * Separate boot from physical death. An unobserved reboot also loses the
  * supervising process: require inspection instead of trusting a fresh parent.
  * @param {Record<string, any>} record - Validated private witness.
- * @param {ReturnType<typeof observeHost>} current - Observed OS scope.
+ * @param {Host} current - Observed OS scope.
  * @param {(target: number) => boolean} [absent] - Conservative process probe.
  * @returns {boolean} - Whether the resident is gone and any group ID is safe to probe.
  */
@@ -272,7 +278,7 @@ function stoppedResident(record, current, absent = gone) {
 
 /**
  * @param {Record<string, any>} record - Validated private witness.
- * @param {ReturnType<typeof observeHost>} current - Observed OS scope.
+ * @param {Host} current - Observed OS scope.
  * @param {(target: number) => boolean} [absent] - Conservative process probe.
  * @returns {boolean} - Whether both the resident and its entire group are gone.
  */
@@ -312,8 +318,7 @@ export async function openLocalResidentSupervision(options) {
   ) {
     refuse();
   }
-  const host = observeHost();
-  const parentPid = process.ppid;
+  const { host, parentPid } = observeHost();
   const scope = digest([
     appId,
     revisionId,

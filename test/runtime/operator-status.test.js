@@ -411,6 +411,30 @@ describe('packaged operator status', () => {
     });
   });
 
+  test('diagnoses an interrupted service activation without changing it', async () => {
+    const { layout, status, processRef } = fixture();
+    await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await withExecutionLedger(async (_ledger, context) => {
+          await createLocalApplicationActivation(context).beginInstall({
+            appId,
+            target: { revisionId, artifactId: `waf1_${'A'.repeat(43)}` },
+          });
+        }),
+    );
+    const dataPath = join(layout.controlPath, 'lmdb', 'data.mdb');
+    const before = readFileSync(dataPath);
+    const report = JSON.parse(await status(true, 'doctor'));
+    expect(processRef.exitCode).toBe(2);
+    expect(report).toMatchObject({
+      ownerProbe: 'none',
+      recorded: { activation: { selectedRevisionId: null } },
+      issues: expect.arrayContaining(['activation-incomplete']),
+    });
+    expect(readFileSync(dataPath).equals(before)).toBe(true);
+  });
+
   test('refuses a damaged store with no partial report or path disclosure', async () => {
     const { layout, dataRoot, status, log, error, processRef } = fixture();
     const directory = join(layout.controlPath, 'lmdb');
@@ -576,6 +600,18 @@ describe('packaged operator status', () => {
       expect(diagnosis.nextSteps).toContainEqual(
         expect.objectContaining({ code: 'check-supervisor', argv: null }),
       );
+      reply = {
+        appId,
+        revisionId,
+        foregroundRunId: runId,
+        activeWork: null,
+        supervision: 'unmanaged',
+      };
+      expect(JSON.parse(await status(true, 'doctor'))).toMatchObject({
+        readiness: 'FOREGROUND_ONLY',
+        ownerProbe: 'responding',
+        issues: ['foreground-only'],
+      });
     } finally {
       await server.close();
       await localSession.release();

@@ -68,7 +68,8 @@ and the [remote recovery guide](remote-recovery.md).
 | Field                                               | Meaning                                                                                                                              |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `appId`, `revisionId`, `observedAt`, `controlStore` | Inspecting build, calendar observation time, `present` or `absent`                                                                   |
-| `readiness`, `serving`                              | Scope above; `null` if unknown, otherwise `revisionId`, nullable `foregroundRunId` and nullable `activeWork` (`kind`, `runId`)       |
+| `readiness`, `serving`                              | Scope above; `null` if unknown, otherwise `revisionId`, `supervision`, nullable `foregroundRunId` and `activeWork` (`kind`, `runId`) |
+| `ownerProbe`                                        | `responding`, `endpoints-absent`, `unknown` or `none` (no recorded owner). Never proof that a worker exited                          |
 | `recorded`                                          | Nullable `lifecycle` (`status`, `revisionId`, `updatedAt`), `coordinatorStatus` and `activation` (`phase`, `selectedRevisionId`)     |
 | `admission`                                         | `state`, `version`, `selectedRevisionId`, `pausedRevisionId`; `null` without a store                                                 |
 | `work`                                              | `scanned`, `nonterminal`, `blocked`, `waiting.signal`, `waiting.timer`, `runnable`, `inProgress`, `blockers` and `blockersTruncated` |
@@ -113,8 +114,9 @@ its original supervising parent. `lost` needs inspection. `unmanaged` and
 This check does not attest to systemd or any other external service manager.
 
 - `stranded-owner`: the matching local resident still has recorded `READY`
-  and `ACTIVE`, but both exact session listeners are absent. `unconfirmed-owner`
-  includes timeouts, other principals and older or draining workers.
+  and `ACTIVE`, but both exact session listeners are absent and no live process
+  is serving the store. `unconfirmed-owner` includes timeouts, other principals,
+  older or draining workers and a replacement still checking its predecessor.
   `recorded-stopped` requires a released coordinator and no owner.
   None authorizes replacement. Check the supervisor and follow the
   [inspected recovery procedure](cli-reference.md#supervise-one-packaged-worker)
@@ -123,16 +125,34 @@ This check does not attest to systemd or any other external service manager.
   `supervisor-unconfirmed`, `revision-mismatch`, `activation-incomplete`,
   `admission-closed` and `blocked-work` are independent findings. Timer and
   signal waits are ordinary durable work.
+- `blocked-work` counts every retained `BLOCKED` run, including older ones. A
+  source run stays blocked after `retry-effect`, even when its successor
+  completes, so this finding can remain on a serving worker. Inspect the runs
+  and compare all `issues`, rather than alerting on `healthy` alone.
 - `calendar-unbound` or `calendar-behind` means an open, matching resident
   lacks a current binding or has an unconsumed prior minute or scan overflow.
   A tick in the current minute is allowed. This checks admission, not whether
   a provider returned fresh data.
 
 On macOS, `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
-After the worker is ready, optionally bootstrap that **second** plist in the
-same Aqua domain. It runs the pinned `doctor --require-supervisor --json`
-every five minutes independently of the worker and terminal. It atomically
-replaces `health.json` (0600) for exit 0 or 2, never restarts a worker, and
-keeps the previous observation on probe error. Check the `<label>.doctor`
-job's exit status and `observedAt`: treat missing, future or older-than-two-
-interval reports as unknown. Boot out both labels when ending a trial.
+Optionally bootstrap that **second** plist in the same Aqua domain. It runs
+the pinned `doctor --require-supervisor --json` every five minutes
+independently of the worker and terminal. Loading it does not run a check, so
+it cannot compete with a worker starting at login. Once the worker is ready,
+request the first report instead of waiting for the interval:
+
+```sh
+launchctl kickstart "gui/$(id -u)/<label>.doctor"
+```
+
+The job atomically replaces `health.json` (0600) for exit 0 or 2, never
+restarts a worker, and keeps the previous observation on probe error. Check
+the `<label>.doctor` job's exit status and `observedAt`: treat missing, future
+or older-than-two-interval reports as unknown.
+
+With no live worker, a check reads the store directly and excludes a starting
+writer until it finishes. A worker that cannot open the store within 10
+seconds exits 78. Each check also reads the whole retained history. Boot out
+the monitor before a planned stop, switch or recovery, and time a manual
+`doctor` first if that history is large. Boot out both labels when ending a
+trial.
