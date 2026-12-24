@@ -4247,7 +4247,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Expose only the revision fence and managed request, never the pause
    * watermark or coordinator credentials. No barrier means unpinned OPEN.
    * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} barrier - Exact admission observation.
-   * @returns {Promise<Readonly<Record<string, any>>>} - Admission proof.
+   * @returns {Readonly<Record<string, any>>} - Admission proof.
    */
   function projectAdmission(barrier) {
     const pause = localPause(barrier);
