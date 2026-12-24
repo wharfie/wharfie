@@ -22,7 +22,10 @@ import {
   createLedgerServiceSessionId,
 } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../../src/core/lib/db/tables/local-application-activation.js';
-import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
+import {
+  createScheduleControl,
+  scheduleCursorFence,
+} from '../../src/core/lib/db/tables/schedule-control.js';
 import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
@@ -558,79 +561,75 @@ describe('packaged operator status', () => {
     const serviceId = createLedgerServiceId({ appId });
     const sessionId = createLedgerServiceSessionId();
     const [binding] = resolveManifestScheduleBindings(execution);
-    let cursorRecordKey;
-    await withLocalAppStorageLayout(layout, async () => {
-      await withExecutionLedger(async (ledger, context) => {
-        const { ownership } = await createLedgerServiceOwnership(
-          context,
-        ).claimOwnership({
-          serviceId,
-          appId,
-          scopeId: 'pause-scope',
-          principalId: 'pause-principal',
-          sessionId,
-          ownerKind: 'resident',
-          expected: null,
-          claimedAt: now - 3 * minute,
-        });
-        const { authority } = await createCoordinatorAuthority(context).acquire(
-          {
+    const cursorRecordKey = await withLocalAppStorageLayout(
+      layout,
+      async () => {
+        return await withExecutionLedger(async (ledger, context) => {
+          const { ownership } = await createLedgerServiceOwnership(
+            context,
+          ).claimOwnership({
+            serviceId,
+            appId,
+            scopeId: 'pause-scope',
+            principalId: 'pause-principal',
+            sessionId,
+            ownerKind: 'resident',
+            expected: null,
+            claimedAt: now - 3 * minute,
+          });
+          const { authority } = await createCoordinatorAuthority(
+            context,
+          ).acquire({
             appId,
             coordinatorId: sessionId,
             requestId: 'acquire-pause',
             observedAt: now - 3 * minute,
-          },
-        );
-        const bound = ledger.bindCoordinatorAuthority(authority);
-        const schedules = createScheduleControl({
-          ...context,
-          coordinatorAuthority: authority,
+          });
+          const bound = ledger.bindCoordinatorAuthority(authority);
+          const schedules = createScheduleControl({
+            ...context,
+            coordinatorAuthority: authority,
+          });
+          await schedules.activate({
+            appId,
+            revisionId,
+            scheduleId: binding.scheduleId,
+            definitionId: binding.definitionId,
+            owner: ownership,
+            observedAt: now - 3 * minute,
+          });
+          const request = {
+            appId,
+            revisionId,
+            expectedVersion: 0,
+            action: /** @type {const} */ ('pause'),
+          };
+          await changeLocalAdmission({
+            ledger: bound,
+            controlContext: context,
+            execution,
+            ownership,
+            requestId: admissionRequestId(request),
+            request,
+            now: () => now - 2 * minute,
+          });
+          const expectedCursor = await schedules.getCursor({
+            appId,
+            scheduleId: binding.scheduleId,
+          });
+          if (!expectedCursor) throw new Error('Missing fixture cursor.');
+          const { keyName, keyValue, sortKeyName, sortKeyValue } =
+            scheduleCursorFence(expectedCursor);
+          return {
+            tableName: context.tableName,
+            keyName,
+            keyValue,
+            sortKeyName,
+            sortKeyValue,
+          };
         });
-        await schedules.activate({
-          appId,
-          revisionId,
-          scheduleId: binding.scheduleId,
-          definitionId: binding.definitionId,
-          owner: ownership,
-          observedAt: now - 3 * minute,
-        });
-        const request = {
-          appId,
-          revisionId,
-          expectedVersion: 0,
-          action: /** @type {const} */ ('pause'),
-        };
-        await changeLocalAdmission({
-          ledger: bound,
-          controlContext: context,
-          execution,
-          ownership,
-          requestId: admissionRequestId(request),
-          request,
-          now: () => now - 2 * minute,
-        });
-        const expectedCursor = await schedules.getCursor({
-          appId,
-          scheduleId: binding.scheduleId,
-        });
-        const partition = (
-          await import('../../src/core/runtime/content-id.js')
-        ).createCanonicalJsonSha256Id({
-          domain: 'wharfie:schedule-control-cursor:v1',
-          prefix: 'wscp',
-          value: { appId, scheduleId: binding.scheduleId },
-          valuePath: 'schedule cursor partition',
-        });
-        cursorRecordKey = {
-          tableName: context.tableName,
-          keyName: 'run_id',
-          keyValue: partition,
-          sortKeyName: 'sort_key',
-          sortKeyValue: 'schedule-control/v1/cursor',
-        };
-        expect(expectedCursor).not.toBeNull();
-      });
-    });
+      },
+    );
 
     // Sanity check: unmodified paused store reports cleanly.
     const clean = JSON.parse(await status());
@@ -642,7 +641,7 @@ describe('packaged operator status', () => {
     // Remove the schedule cursor out-of-band while the pause barrier remains CLOSED.
     await withLocalAppStorageLayout(layout, async () => {
       await withExecutionLedger(async (_ledger, context) => {
-        await context.db.remove(/** @type {any} */ (cursorRecordKey));
+        await context.db.remove(cursorRecordKey);
       });
     });
     processRef.exitCode = 0;
@@ -1257,7 +1256,9 @@ describe('packaged operator status', () => {
 
   test('validates --dir strictly on the source operator status command', async () => {
     const { layout, log, error, processRef } = fixture();
-    const loadExecution = jest.fn(async () => ({ execution }));
+    const loadExecution = jest.fn(
+      async (/** @type {Record<string, any>} */ _flags) => ({ execution }),
+    );
     const makeCommand = () =>
       createOperatorStatusCommand({
         loadExecution,
