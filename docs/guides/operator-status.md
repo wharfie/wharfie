@@ -65,15 +65,15 @@ and the [remote recovery guide](remote-recovery.md).
 `--json` emits one `wharfie.operator-status` document, `schemaVersion: 1`,
 `authority: "none"`. Times are Unix milliseconds. The stable fields are:
 
-| Field | Meaning |
-| --- | --- |
-| `appId`, `revisionId`, `observedAt`, `controlStore` | Inspecting build, calendar observation time, `present` or `absent` |
-| `readiness`, `serving` | Scope above; `null` if unknown, otherwise `revisionId`, nullable `foregroundRunId` and nullable `activeWork` (`kind`, `runId`) |
-| `recorded` | Nullable `lifecycle` (`status`, `revisionId`, `updatedAt`), `coordinatorStatus` and `activation` (`phase`, `selectedRevisionId`) |
-| `admission` | `state`, `version`, `selectedRevisionId`, `pausedRevisionId`; `null` without a store |
-| `work` | `scanned`, `nonterminal`, `blocked`, `waiting.signal`, `waiting.timer`, `runnable`, `inProgress`, `blockers` and `blockersTruncated` |
-| `schedules[]` | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `due`, `earlierDueCount`, `overLimit`, `next` |
-| `nextSteps[]` | `code`, human `message` and `argv` (read-only arguments after `wharfie ops` or `<app> wharfie`, or `null` for a manual check) |
+| Field                                               | Meaning                                                                                                                              |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `appId`, `revisionId`, `observedAt`, `controlStore` | Inspecting build, calendar observation time, `present` or `absent`                                                                   |
+| `readiness`, `serving`                              | Scope above; `null` if unknown, otherwise `revisionId`, nullable `foregroundRunId` and nullable `activeWork` (`kind`, `runId`)       |
+| `recorded`                                          | Nullable `lifecycle` (`status`, `revisionId`, `updatedAt`), `coordinatorStatus` and `activation` (`phase`, `selectedRevisionId`)     |
+| `admission`                                         | `state`, `version`, `selectedRevisionId`, `pausedRevisionId`; `null` without a store                                                 |
+| `work`                                              | `scanned`, `nonterminal`, `blocked`, `waiting.signal`, `waiting.timer`, `runnable`, `inProgress`, `blockers` and `blockersTruncated` |
+| `schedules[]`                                       | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `due`, `earlierDueCount`, `overLimit`, `next`                 |
+| `nextSteps[]`                                       | `code`, human `message` and `argv` (read-only arguments after `wharfie ops` or `<app> wharfie`, or `null` for a manual check)        |
 
 Run source follow-ups from the app directory. Treat `argv` as separate
 arguments, and keep any coordinator inspection private. The report omits
