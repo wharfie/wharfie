@@ -115,6 +115,12 @@ do not replace the pin or manually swap guest files. If the guest refuses the
 change because work is unfinished and confirms B is still healthy, let that
 work finish before retrying.
 
+When no managed handoff is needed, B does not need to be healthy. Wharfie
+first tries to restart it. If that fails, rollback can proceed only after
+proving B is stopped, with no unfinished work or held coordinator authority.
+Recover the coordinator as above if necessary. A pinned revision switch still
+needs B to run so that it can close admission and capture the schedule cursors.
+
 If the guest rejects the request before starting it, Wharfie clears the request
 and reports that rollback did not start. The deployment stays settled on B, so
 updates and the coordinator commands above remain available. A lost response is

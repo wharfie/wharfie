@@ -19,6 +19,10 @@ import {
   selectedLocalRevision,
 } from '../../lib/ledger/local-admission.js';
 import {
+  CoordinatorAuthorityStatus,
+  createCoordinatorAuthority,
+} from '../../lib/db/tables/coordinator-authority.js';
+import {
   LedgerServiceLifecycleStatus,
   LedgerServiceOwnerKind,
   createLedgerServiceId,
@@ -67,11 +71,14 @@ import {
   parseSystemdUserServiceReleasePruneTombstoneName,
 } from './systemd-user-service-release-prune.js';
 import { createLocalApplicationSystemdActivation } from './local-application-systemd-activation.js';
-import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
 import {
   ServiceDrainRefusedError,
   drainSystemdService,
 } from './systemd-service-drain.js';
+import {
+  assertLocalApplicationQuiescent,
+  inspectLocalApplicationQuiescence,
+} from './local-application-quiescence.js';
 
 const SERVICE_RESULT_SCHEMA_VERSION = 1;
 const SERVICE_STATUS_SCHEMA_VERSION = 3;
@@ -5649,6 +5656,59 @@ export function createSystemdUserServiceOperator(options = {}) {
     }
   }
 
+  /**
+   * An ordinary change requires a healthy source, so a release that cannot
+   * start could never be left. Only for the exact retained rollback, accept
+   * proof that the unhealthy source is stopped, owes no durable work and holds
+   * no coordinator authority. Its successor could not start past a retained
+   * coordinator, and this source could not be restored either. Every refusal
+   * leaves the ACTIVE selection and the request unused.
+   * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
+   * @param {Readonly<Record<string, any>>} current - Exact ACTIVE activation matched to the request.
+   * @param {unknown} cause - Why the source could not be made healthy.
+   * @returns {Promise<void>} - Resolves once the exact change is durable.
+   */
+  async function beginRollbackFromUnhealthySource(
+    context,
+    runtime,
+    current,
+    cause,
+  ) {
+    const appId = context.pair.runtime.appId;
+    const assertQuiescent = async () =>
+      assertLocalApplicationQuiescent(
+        await inspectLocalApplicationQuiescence({
+          ledger: runtime.ledger,
+          appId,
+        }),
+      );
+    await verifyPhysicalSelection(context, {
+      appId,
+      current: current.selected,
+      previous: current.rollbackCandidate,
+    });
+    await assertQuiescent();
+    await runtime.driver.stopService({ appId });
+    await runtime.driver.proveServiceInactive({ appId });
+    await assertQuiescent();
+    const authority = await createCoordinatorAuthority(runtime.control).get({
+      appId,
+    });
+    if (authority?.status === CoordinatorAuthorityStatus.ACTIVE) {
+      throw new Error(
+        'The stopped release still holds coordinator authority; recover the coordinator before rollback.',
+        { cause },
+      );
+    }
+    await runtime.activation.beginChange({
+      appId,
+      action: LocalApplicationActivationAction.UPDATE,
+      source: current.selected,
+      target: current.rollbackCandidate,
+    });
+  }
+
   /** @returns {Promise<Record<string, any>>} - Installation receipt. */
   async function install() {
     const context = await resolveContext();
@@ -5832,10 +5892,19 @@ export function createSystemdUserServiceOperator(options = {}) {
             // update resumes the exact change and reports refusal/restoration.
             // Generic convergence could start another change after recovery.
             if (active) {
-              await prepareActiveSourceForUpdate(context, runtime, current, {
-                repairAuthorizedSource: true,
-                repairRecoveryRemediation: CONVERGE_RECOVERY_REMEDIATION,
-              });
+              try {
+                await prepareActiveSourceForUpdate(context, runtime, current, {
+                  repairAuthorizedSource: true,
+                  repairRecoveryRemediation: CONVERGE_RECOVERY_REMEDIATION,
+                });
+              } catch (error) {
+                await beginRollbackFromUnhealthySource(
+                  context,
+                  runtime,
+                  current,
+                  error,
+                );
+              }
             }
             result = await runtime.coordinator.update({ appId, target });
           }
