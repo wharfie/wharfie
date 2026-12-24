@@ -138,13 +138,18 @@ same data root and run:
 Recovery follows the recorded request even when invoked through B. If the
 guest reached `ACTIVE` before the handoff finished, recovery reopens only
 that request's pause. Settlement requires a healthy A, open admission and
-verified retained B. If A failed or the switch was refused, the controller
-clears the request only after proving healthy, open B with A still retained.
-Save the `requestId` from the receipt. After settlement, repeating
-`rollback` verifies A and returns the same ID with `replayed: true`; it cannot
-select B again. Only a subsequent successful update to another release enables
-a new rollback. Use `deployment update --drain` with B to intentionally redeploy B
-when admission is pinned.
+verified retained B. If the guest refused the switch or restored B after A
+failed, recovery checks that exact outcome, B's open admission and the retained
+pair. If B has since stopped or crashed, the controller clears the finished
+request and reports the unhealthy source. Inspect `deployment status` and run
+`deployment recover` again to repair B.
+
+Save the `requestId` from the receipt. After success, repeating `rollback`
+only verifies A and returns the same ID with `replayed: true`. It cannot
+restart a stopped A or select B again. Use `deployment recover` to repair A.
+Only a subsequent successful update to another release enables a new rollback.
+Use `deployment update --drain` with B to intentionally redeploy B when
+admission is pinned.
 
 ## Reproduce the recovery proof
 

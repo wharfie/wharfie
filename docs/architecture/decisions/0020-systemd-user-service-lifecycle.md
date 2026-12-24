@@ -264,16 +264,16 @@ activation state machine. One invocation may recover a prior transition and
 then make one attempt to request the invoking release, but it never reports
 success unless that exact release is independently healthy. A non-fulfilled
 receipt remains a nonzero command result and is safe for a durable host
-reconciler to retry after the reported blocker changes. Convergence never
-expresses or recovers rollback; an ambiguous rollback still requires
-`service recover`.
+reconciler to retry after the reported blocker changes. Ordinary convergence
+never expresses or recovers a directional `service rollback`; an ambiguous
+local rollback still requires `service recover`.
 
 Controller-side `deployment rollback` is the one caller that fences `converge`
 to the retained transition ID. When no managed admission handoff is needed,
-that exact request may leave a source that
-cannot become healthy: the coordinator proves it inactive, finds every run
-terminal, and requires released coordinator authority before recording the
-change. Every other change still requires a healthy source.
+that exact request may leave a source that cannot become healthy. The
+coordinator proves it inactive, finds every run terminal and verifies that
+no coordinator holds authority before recording the change. Every other
+change still requires a healthy source.
 
 Lifecycle mutations are serialized with a per-UID, per-installation abstract
 Linux Unix socket. Kernel bind is the cross-process exclusion primitive and
