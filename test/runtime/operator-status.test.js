@@ -14,6 +14,7 @@ import { join } from 'node:path';
 
 import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
 import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
@@ -45,6 +46,7 @@ import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest
 import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
 import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
 import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
+import { createOperatorStatusCommand } from '../../src/core/runtime/operator/operator-status-command.js';
 import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
 import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
 import { RESIDENT_STATUS_COMMAND } from '../../src/core/runtime/services/resident-activity-worker.js';
@@ -747,5 +749,511 @@ describe('packaged operator status', () => {
         appId,
       ),
     ).rejects.toThrow(/Unverified status run page/i);
+  });
+
+  test('reports FOREGROUND_ONLY with both inspect-foreground and check-service when activation is ACTIVE', async () => {
+    if (process.platform === 'win32') return;
+    const { layout, status, error, processRef } = fixture();
+    const serviceId = createLedgerServiceId({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    const runId = createWorkflowRunId({
+      appId,
+      idempotencyKey: 'foreground-run',
+    });
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (ledger, context) => {
+        await ledger.createWorkflowRun({
+          appId,
+          revisionId,
+          workflowId: 'wait',
+          definition: contract.workflows.wait,
+          runId,
+          transitionId: 'create',
+          input: {},
+          callerMetadata: {},
+        });
+        await createLedgerServiceOwnership(context).claimOwnership({
+          serviceId,
+          appId,
+          scopeId: getLocalServiceSessionScopeId({
+            sessionRoot: layout.sessionPath,
+          }),
+          principalId: getLocalServiceSessionPrincipalId(),
+          sessionId,
+          ownerKind: 'resident',
+          expected: null,
+          claimedAt: now,
+        });
+        const lifecycle = createLedgerServiceLifecycle(context);
+        const started = await lifecycle.start({
+          serviceId,
+          appId,
+          revisionId,
+          sessionId,
+          observedAt: now,
+        });
+        await lifecycle.markReady({
+          serviceId,
+          sessionId,
+          generation: started.lifecycle.generation,
+          observedAt: now,
+        });
+        await createCoordinatorAuthority(context).acquire({
+          appId,
+          coordinatorId: sessionId,
+          requestId: 'acquire-foreground-test',
+          observedAt: now,
+        });
+        const activation = createLocalApplicationActivation(context);
+        const begun = await activation.beginInstall({
+          appId,
+          target: { revisionId, artifactId: `waf1_${'A'.repeat(43)}` },
+        });
+        const transitionId = begun.activation.transition.transitionId;
+        await activation.markQuiescent({ appId, transitionId });
+        await activation.markSelected({
+          appId,
+          transitionId,
+          destination: 'target',
+        });
+        await activation.markActivating({ appId, transitionId });
+        await activation.completeActivation({ appId, transitionId });
+      });
+    });
+
+    const localSession = await acquireLocalServiceSession({
+      serviceId,
+      sessionId,
+      sessionRoot: layout.sessionPath,
+    });
+    const server = await createLocalOwnerCommandServer({
+      session: localSession,
+      handleCommand: async (command) =>
+        command.command === RESIDENT_STATUS_COMMAND
+          ? {
+              appId,
+              revisionId,
+              foregroundRunId: runId,
+              activeWork: null,
+            }
+          : { outcome: 'request-unavailable' },
+    });
+    try {
+      const report = JSON.parse(await status());
+      expect(processRef.exitCode).toBe(0);
+      expect(error).not.toHaveBeenCalled();
+      expect(report).toMatchObject({
+        readiness: 'FOREGROUND_ONLY',
+        serving: {
+          revisionId,
+          foregroundRunId: runId,
+          activeWork: null,
+        },
+        recorded: {
+          activation: { phase: 'ACTIVE', selectedRevisionId: revisionId },
+        },
+      });
+      expect(
+        report.nextSteps.map((/** @type {any} */ step) => ({
+          code: step.code,
+          argv: step.argv,
+        })),
+      ).toEqual([
+        { code: 'inspect-run', argv: ['inspect', '--run-id', runId, '--json'] },
+        {
+          code: 'inspect-foreground',
+          argv: ['inspect', '--run-id', runId, '--json'],
+        },
+        { code: 'check-service', argv: ['service', 'status', '--json'] },
+      ]);
+    } finally {
+      await server.close();
+      await localSession.release();
+    }
+  });
+
+  test('emits check-revision and handoff schedule bindings when inspecting a paused store with a candidate revision', async () => {
+    const { layout, log, error, processRef } = fixture();
+    const pausedContract = {
+      ...contract,
+      schedules: {
+        minute: contract.schedules.minute,
+        changed: {
+          cron: '0 * * * *',
+          workflow: 'wait',
+          input: {},
+          missed: 'latest',
+          overlap: 'allow',
+        },
+        removed: {
+          cron: '30 * * * *',
+          workflow: 'wait',
+          input: {},
+          missed: 'latest',
+          overlap: 'allow',
+        },
+      },
+    };
+    const candidateContract = {
+      ...contract,
+      schedules: {
+        minute: contract.schedules.minute,
+        changed: {
+          cron: '5 * * * *',
+          workflow: 'wait',
+          input: {},
+          missed: 'latest',
+          overlap: 'allow',
+        },
+        added: {
+          cron: '15 * * * *',
+          workflow: 'wait',
+          input: {},
+          missed: 'latest',
+          overlap: 'allow',
+        },
+      },
+    };
+    const pausedRevision = createApplicationRevision({
+      contract: pausedContract,
+      inputs: {
+        source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
+        dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
+        runtime: { format: RUNTIME_INPUT_FORMAT, digest },
+      },
+    });
+    const candidateRevision = createApplicationRevision({
+      contract: candidateContract,
+      inputs: {
+        source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
+        dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
+        runtime: { format: RUNTIME_INPUT_FORMAT, digest },
+      },
+    });
+    /** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */
+    const pausedExecution = {
+      kind: 'embedded',
+      manifest: { ...pausedContract, targets: [target] },
+      embeddedRevision: {
+        revision: pausedRevision,
+        runtime: {
+          schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
+          kind: ARTIFACT_RUNTIME_KIND,
+          appId,
+          revisionId: pausedRevision.revisionId,
+          target,
+        },
+      },
+    };
+    /** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */
+    const candidateExecution = {
+      kind: 'embedded',
+      manifest: { ...candidateContract, targets: [target] },
+      embeddedRevision: {
+        revision: candidateRevision,
+        runtime: {
+          schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
+          kind: ARTIFACT_RUNTIME_KIND,
+          appId,
+          revisionId: candidateRevision.revisionId,
+          target,
+        },
+      },
+    };
+
+    const serviceId = createLedgerServiceId({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (ledger, context) => {
+        const { ownership } = await createLedgerServiceOwnership(
+          context,
+        ).claimOwnership({
+          serviceId,
+          appId,
+          scopeId: 'candidate-scope',
+          principalId: 'candidate-principal',
+          sessionId,
+          ownerKind: 'resident',
+          expected: null,
+          claimedAt: now - 3 * minute,
+        });
+        const { authority } = await createCoordinatorAuthority(context).acquire(
+          {
+            appId,
+            coordinatorId: sessionId,
+            requestId: 'acquire-candidate-pause',
+            observedAt: now - 3 * minute,
+          },
+        );
+        const lifecycle = createLedgerServiceLifecycle(context);
+        const started = await lifecycle.start({
+          serviceId,
+          appId,
+          revisionId: pausedRevision.revisionId,
+          sessionId,
+          observedAt: now - 3 * minute,
+        });
+        const ready = await lifecycle.markReady({
+          serviceId,
+          sessionId,
+          generation: started.lifecycle.generation,
+          observedAt: now - 3 * minute,
+        });
+        const schedules = createScheduleControl({
+          ...context,
+          coordinatorAuthority: authority,
+        });
+        for (const binding of resolveManifestScheduleBindings(
+          pausedExecution,
+        )) {
+          await schedules.activate({
+            appId,
+            revisionId: pausedRevision.revisionId,
+            scheduleId: binding.scheduleId,
+            definitionId: binding.definitionId,
+            owner: ownership,
+            observedAt: now - 3 * minute,
+          });
+        }
+        const request = {
+          appId,
+          revisionId: pausedRevision.revisionId,
+          expectedVersion: 0,
+          action: /** @type {const} */ ('pause'),
+        };
+        await changeLocalAdmission({
+          ledger: ledger.bindCoordinatorAuthority(authority),
+          controlContext: context,
+          execution: pausedExecution,
+          ownership,
+          requestId: admissionRequestId(request),
+          request,
+          now: () => now - 2 * minute,
+        });
+        const stopping = await lifecycle.markStopping({
+          serviceId,
+          sessionId,
+          generation: ready.lifecycle.generation,
+          observedAt: now - minute,
+        });
+        await lifecycle.markStopped({
+          serviceId,
+          sessionId,
+          generation: stopping.lifecycle.generation,
+          observedAt: now - minute,
+        });
+      });
+    });
+
+    jest.spyOn(Date, 'now').mockReturnValue(now);
+    const program = createProgram({
+      loadDurableWorkerExecution: async () => ({
+        execution: candidateExecution,
+      }),
+      processRef,
+    });
+    await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await program.parseAsync(['status', '--json'], { from: 'user' }),
+    );
+    expect(processRef.exitCode).toBe(0);
+    expect(error).not.toHaveBeenCalled();
+    const report = JSON.parse(String(log.mock.calls[0]?.[0]));
+    expect(report).toMatchObject({
+      revisionId: candidateRevision.revisionId,
+      readiness: 'UNKNOWN',
+      serving: null,
+      recorded: {
+        lifecycle: { status: 'STOPPED', revisionId: pausedRevision.revisionId },
+      },
+      admission: {
+        state: 'CLOSED',
+        version: 1,
+        selectedRevisionId: null,
+        pausedRevisionId: pausedRevision.revisionId,
+      },
+      schedules: [
+        {
+          scheduleId: 'added',
+          binding: 'inactive',
+          cursorRevisionId: null,
+          due: null,
+          next: expect.any(Number),
+        },
+        {
+          scheduleId: 'changed',
+          binding: 'different',
+          cursorRevisionId: pausedRevision.revisionId,
+          due: null,
+          next: expect.any(Number),
+        },
+        {
+          scheduleId: 'minute',
+          binding: 'transferable',
+          cursorRevisionId: pausedRevision.revisionId,
+          due: now,
+          earlierDueCount: 2,
+          next: now + minute,
+        },
+      ],
+    });
+    expect(
+      report.nextSteps.map((/** @type {any} */ step) => ({
+        code: step.code,
+        argv: step.argv,
+      })),
+    ).toEqual([
+      { code: 'check-owner', argv: ['coordinator', 'inspect', '--json'] },
+      { code: 'check-revision', argv: ['status', '--json'] },
+      { code: 'check-admission', argv: ['admission', 'status', '--json'] },
+    ]);
+  });
+
+  test('emits check-recovery rather than check-admission for a non-local closed barrier', async () => {
+    const { layout, status, error, processRef } = fixture();
+    const serviceId = createLedgerServiceId({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    const [binding] = resolveManifestScheduleBindings(execution);
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (_ledger, context) => {
+        const { ownership } = await createLedgerServiceOwnership(
+          context,
+        ).claimOwnership({
+          serviceId,
+          appId,
+          scopeId: 'recovery-scope',
+          principalId: 'recovery-principal',
+          sessionId,
+          ownerKind: 'resident',
+          expected: null,
+          claimedAt: now - 3 * minute,
+        });
+        const { authority } = await createCoordinatorAuthority(context).acquire(
+          {
+            appId,
+            coordinatorId: sessionId,
+            requestId: 'acquire-recovery',
+            observedAt: now - 3 * minute,
+          },
+        );
+        await createScheduleControl({
+          ...context,
+          coordinatorAuthority: authority,
+        }).activate({
+          appId,
+          revisionId,
+          scheduleId: binding.scheduleId,
+          definitionId: binding.definitionId,
+          owner: ownership,
+          observedAt: now - 3 * minute,
+        });
+        await createCoordinatorQuiescenceBarrier(context).close({
+          authority,
+          requestId: 'recovery-close-1',
+          predecessor: null,
+          observedAt: now - 2 * minute,
+        });
+      });
+    });
+
+    jest.spyOn(Date, 'now').mockReturnValue(now);
+    const report = JSON.parse(await status());
+    expect(processRef.exitCode).toBe(0);
+    expect(error).not.toHaveBeenCalled();
+    expect(report).toMatchObject({
+      admission: {
+        state: 'CLOSED',
+        version: 1,
+        selectedRevisionId: null,
+        pausedRevisionId: null,
+      },
+      schedules: [{ scheduleId: 'minute', binding: 'current', due: now }],
+    });
+    expect(
+      report.nextSteps.map((/** @type {any} */ step) => ({
+        code: step.code,
+        argv: step.argv,
+      })),
+    ).toEqual([
+      { code: 'check-owner', argv: ['coordinator', 'inspect', '--json'] },
+      { code: 'check-recovery', argv: null },
+    ]);
+  });
+
+  test('keeps terminal control sequences and newlines inert in run IDs', async () => {
+    const { layout, status, error, processRef } = fixture();
+    const unsafeRunId = 'bad-\u001b[31m\n\r\u2028run';
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (ledger) => {
+        await ledger.createManualRun({
+          appId,
+          revisionId,
+          runId: unsafeRunId,
+          invocationId: 'main',
+          activityId: 'work',
+          input: {},
+          callerMetadata: {},
+          transitionId: 'create-unsafe',
+        });
+      });
+    });
+
+    const raw = await status(true);
+    const human = await status(false);
+    expect(processRef.exitCode).toBe(0);
+    expect(error).not.toHaveBeenCalled();
+    expect(JSON.parse(raw).work.blockers[0].runId).toBe(unsafeRunId);
+    expect(
+      ['\u001b', '\r', '\n', '\u2028', '\u2029'].some((char) =>
+        raw.includes(char),
+      ),
+    ).toBe(false);
+    expect(
+      ['\u001b', '\r', '\u2028', '\u2029'].some((char) => human.includes(char)),
+    ).toBe(false);
+    expect(human).toContain('\\u001b[31m\\n\\r\\u2028run');
+  });
+
+  test('validates --dir strictly on the source operator status command', async () => {
+    const { layout, log, error, processRef } = fixture();
+    const loadExecution = jest.fn(async () => ({ execution }));
+    const makeCommand = () =>
+      createOperatorStatusCommand({
+        loadExecution,
+        includeDirOption: true,
+        processRef,
+      })
+        .exitOverride()
+        .configureOutput({ writeOut: () => {}, writeErr: () => {} });
+
+    await expect(
+      makeCommand().parseAsync(['--dir', ''], { from: 'user' }),
+    ).rejects.toThrow(/--dir must be specified once/i);
+    await expect(
+      makeCommand().parseAsync(['--dir', '/tmp/a', '--dir', '/tmp/b'], {
+        from: 'user',
+      }),
+    ).rejects.toThrow(/--dir must be specified once/i);
+    await expect(
+      makeCommand().parseAsync(['--dir', 'a\0b'], { from: 'user' }),
+    ).rejects.toThrow(/--dir must be specified once/i);
+    expect(loadExecution).not.toHaveBeenCalled();
+
+    await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await makeCommand().parseAsync(['--dir', './app', '--json'], {
+          from: 'user',
+        }),
+    );
+    expect(loadExecution).toHaveBeenCalledWith({ dir: './app', json: true });
+    expect(processRef.exitCode).toBe(0);
+    expect(error).not.toHaveBeenCalled();
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+      controlStore: 'absent',
+      appId,
+      revisionId,
+    });
   });
 });

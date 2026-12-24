@@ -1,9 +1,30 @@
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import { readOperatorStatus } from './operator-status.js';
 import { renderTerminalSafeJson } from './terminal-safe-json.js';
 
+const DIRECTORY_MAX_BYTES = 4096;
+
 /** @typedef {{code: string, message: string, argv: string[] | null}} NextStep */
+
+/**
+ * @param {string} value - Current CLI value.
+ * @param {string | undefined} previous - Previous value.
+ * @returns {string} - App directory.
+ */
+function parseDirectory(value, previous) {
+  if (
+    previous !== undefined ||
+    value.length === 0 ||
+    value.includes('\0') ||
+    Buffer.byteLength(value, 'utf8') > DIRECTORY_MAX_BYTES
+  ) {
+    throw new InvalidArgumentError(
+      `--dir must be specified once as a nonempty path of at most ${DIRECTORY_MAX_BYTES} bytes.`,
+    );
+  }
+  return value;
+}
 
 /**
  * Only suggest reads. In particular an unanswered probe cannot distinguish
@@ -65,21 +86,24 @@ function nextSteps(status, source) {
   if (
     [
       serving?.revisionId,
+      recorded.lifecycle?.revisionId,
       activation?.selectedRevisionId,
       admission?.selectedRevisionId,
+      admission?.pausedRevisionId,
+      ...status.schedules.map((row) => row.cursorRevisionId),
     ].some((id) => id && id !== revisionId)
   )
     steps.push({
       code: 'check-revision',
       message:
-        'Repeat status with the serving or selected revision to check its calendars.',
+        'Repeat status with the serving, selected, or paused revision to check its calendars.',
       argv: ['status', '--json'],
     });
   if (
     activation &&
     (activation.phase !== 'ACTIVE' ||
-      !serving ||
-      activation.selectedRevisionId !== serving.revisionId)
+      status.readiness !== 'READY' ||
+      activation.selectedRevisionId !== serving?.revisionId)
   )
     steps.push({
       code: 'check-service',
@@ -177,7 +201,11 @@ export function createOperatorStatusCommand(options) {
     .allowExcessArguments(false)
     .option('--json', 'Print one compact JSON report');
   if (source)
-    command.option('--dir <dir>', 'Directory containing wharfie.app.js');
+    command.option(
+      '--dir <dir>',
+      'Directory containing wharfie.app.js',
+      parseDirectory,
+    );
   return command.action(async (flags) => {
     try {
       const status = await withOperatorStdoutReserved(async () => {
