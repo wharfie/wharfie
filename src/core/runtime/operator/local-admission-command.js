@@ -205,6 +205,7 @@ async function operate(execution, action, flags) {
           state: current?.state ?? 'OPEN',
           version: current?.version ?? 0,
           pausedRevisionId: paused?.revisionId ?? null,
+          ...(paused?.drain ? { serviceDrain: paused.drain } : {}),
           selectedRevisionId: selectedLocalRevision(current),
           resetSchedules: review?.resetSchedules ?? [],
           lifecycle: service
@@ -238,36 +239,56 @@ async function operate(execution, action, flags) {
           ),
         }
       : { ...identity, action };
-  const requestId = admissionRequestId(request);
-  const sessionRoot = configuration.sessionPath;
-  const sessionId = await withExecutionLedger(
-    async (_ledger, context) => {
-      const owner = await createLedgerServiceOwnership(context).getOwnership({
-        serviceId,
-      });
-      const service = await createLedgerServiceLifecycle(context).get({
-        serviceId,
-      });
-      if (
-        !owner ||
-        owner.ownerKind !== 'resident' ||
-        owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
-        owner.principalId !== getLocalServiceSessionPrincipalId() ||
-        service?.sessionId !== owner.sessionId ||
-        service?.status !== 'READY' ||
-        service.revisionId !== revisionId
-      ) {
-        throw new Error(
-          'Admission changes require the ready local worker for this revision.',
-        );
-      }
-      return owner.sessionId;
-    },
+  return await withExecutionLedger(
+    async (_ledger, context) =>
+      await sendResidentAdmissionChange(
+        context,
+        configuration.sessionPath,
+        request,
+      ),
     { configuration, readOnly: true },
   );
+}
+
+/**
+ * @param {{db: import('../../lib/db/base.js').DBClient, tableName: string}} context - Exact control store.
+ * @param {string} sessionRoot - Packaged or source session root.
+ * @param {import('../../lib/ledger/local-admission.js').AdmissionChange} request - Reviewed intent.
+ * @param {string} [artifactId] - Required installed artifact for service changes.
+ * @returns {Promise<Record<string, any>>} - Authenticated generation receipt.
+ */
+export async function sendResidentAdmissionChange(
+  context,
+  sessionRoot,
+  request,
+  artifactId,
+) {
+  const { appId, revisionId, action } = request;
+  const requestId = admissionRequestId(request);
+  const serviceId = createLedgerServiceId({ appId });
+  const owner = await createLedgerServiceOwnership(context).getOwnership({
+    serviceId,
+  });
+  const service = await createLedgerServiceLifecycle(context).get({
+    serviceId,
+  });
+  if (
+    !owner ||
+    owner.ownerKind !== 'resident' ||
+    owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
+    owner.principalId !== getLocalServiceSessionPrincipalId() ||
+    service?.sessionId !== owner.sessionId ||
+    service?.status !== 'READY' ||
+    (artifactId !== undefined && service.artifactId !== artifactId) ||
+    service.revisionId !== revisionId
+  ) {
+    throw new Error(
+      'Admission changes require the ready local worker for this revision.',
+    );
+  }
   const receipt = await sendLocalOwnerCommand({
     serviceId,
-    sessionId,
+    sessionId: owner.sessionId,
     sessionRoot,
     requestId,
     command: LOCAL_ADMISSION_COMMAND,

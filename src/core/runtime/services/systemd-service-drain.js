@@ -1,0 +1,290 @@
+import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import { createLocalApplicationActivationTransitionId } from '../../lib/db/tables/local-application-activation.js';
+import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
+import {
+  admissionRequestId,
+  localPause,
+  selectedLocalRevision,
+} from '../../lib/ledger/local-admission.js';
+import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
+import { sendResidentAdmissionChange } from '../operator/local-admission-command.js';
+import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
+
+/**
+ * @typedef {{artifactId: string, revisionId: string}} Release
+ * @typedef {Readonly<Record<string, any>>} Activation
+ * @typedef {import('../../lib/ledger/local-admission.js').AdmissionChange} Change
+ * @typedef {import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} Pair
+ * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string}} Context
+ * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
+ */
+
+/**
+ * @param {Release} a - Exact selection.
+ * @param {Release} b - Requested release.
+ * @returns {boolean} - Whether the revision and artifact both match.
+ */
+function same(a, b) {
+  return a.artifactId === b.artifactId && a.revisionId === b.revisionId;
+}
+
+/**
+ * Hold the service operation lock throughout. The holder publishes the
+ * ordinary QUIESCING transition *with* the pause. The ordinary activation
+ * coordinator owns every stop, selection, start and restoration thereafter.
+ * ACTIVE alone is insufficient: a crash can leave the admission half closed.
+ * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
+ * @returns {Promise<Activation>} - Activation result, including pending blockers.
+ */
+export async function drainSystemdService(options) {
+  const { runtime, pair, target, sessionRoot, fromArtifactId, recover } =
+    options;
+  const { control, activation, driver, coordinator, ledger } = runtime;
+  const { appId } = pair.runtime;
+  const barrier = createCoordinatorQuiescenceBarrier(control);
+  const operation = recover ? 'recover' : 'update';
+  const send = options.send ?? sendResidentAdmissionChange;
+  let current = await activation.get({ appId });
+  let generation = await barrier.get({ appId });
+  let pause = localPause(generation);
+  const resuming = !!pause;
+  if (!current || (pause && !pause.drain)) {
+    throw new Error(
+      'Drain requires an installed service without an independent admission pause.',
+    );
+  }
+
+  // Never infer a successful change from an RPC result (or retry a lost
+  // message against a new version). Require the durable exact successor.
+  const change = async (
+    /** @type {Change} */ request,
+    /** @type {string} */ artifactId,
+  ) => {
+    const receipt = await send(control, sessionRoot, request, artifactId);
+    const observed = await barrier.get({ appId });
+    const id = admissionRequestId(request);
+    if (
+      !observed ||
+      observed.version !== receipt.version ||
+      observed.lastRequestId !==
+        (request.action === 'pause'
+          ? `${id}:${localPause(observed)?.watermarkId}`
+          : id)
+    ) {
+      throw new Error('Service admission changed. Retry the exact drain.');
+    }
+    return observed;
+  };
+
+  const ensureHealthy = async (/** @type {Release} */ release) => {
+    await runtime.suspendControl();
+    const outcome = await driver.activateRelease({ appId, release });
+    if (outcome.status !== 'healthy')
+      throw new Error('Drain could not start the exact selected service.');
+    await driver.verifyActiveRelease({ appId, release });
+  };
+
+  if (!pause) {
+    if (recover || current.phase !== 'ACTIVE' || !current.selected) {
+      throw new Error(
+        'Drain requires the exact ACTIVE source or its own pending transition.',
+      );
+    }
+    const source = current.selected;
+    const selected = selectedLocalRevision(generation);
+    if (selected !== null && selected !== source.revisionId) {
+      throw new Error('Service selection disagrees with admission.');
+    }
+    if (same(source, target)) {
+      await ensureHealthy(source);
+      return {
+        operation,
+        activation: current,
+        requestStatus: 'fulfilled',
+        settledOutcome: 'target-active',
+        reason: null,
+      };
+    }
+    if (fromArtifactId && fromArtifactId !== source.artifactId) {
+      throw new Error('Drain source differs from the committed release.');
+    }
+    await runtime.suspendControl();
+    await driver.stageRelease({ appId, release: target });
+    await driver.verifyRelease({ appId, release: target });
+    await ensureHealthy(source);
+    const transitionId = createLocalApplicationActivationTransitionId({
+      appId,
+      action: 'update',
+      source,
+      target,
+      sourceRecordVersion: current.recordVersion,
+      sourceSelectionGeneration: current.selectionGeneration,
+    });
+    generation = await change(
+      {
+        action: 'pause',
+        appId,
+        revisionId: source.revisionId,
+        expectedVersion: generation?.version ?? 0,
+        drain: { transitionId, target },
+      },
+      source.artifactId,
+    );
+    pause = localPause(generation);
+    current = await activation.get({ appId });
+  }
+
+  const drain = pause?.drain;
+  const transition = current?.transition;
+  if (
+    !generation ||
+    !pause ||
+    !drain ||
+    !current ||
+    (transition ?? current.lastTransition)?.transitionId !==
+      drain.transitionId ||
+    (transition &&
+      (transition.action !== 'update' ||
+        !same(transition.target, drain.target) ||
+        transition.source?.revisionId !== pause.revisionId))
+  ) {
+    throw new Error('Service drain does not match the durable activation.');
+  }
+  const forward = same(target, drain.target);
+  const source =
+    transition?.source ??
+    (current.lastTransition.outcome === 'target-active'
+      ? current.rollbackCandidate
+      : current.selected);
+  if (
+    !source ||
+    source.revisionId !== pause.revisionId ||
+    (!forward && (!same(target, source) || (!recover && !fromArtifactId))) ||
+    (fromArtifactId &&
+      fromArtifactId !== (forward ? source : drain.target).artifactId)
+  ) {
+    throw new Error(
+      'Retry the drain from the exact target or recover the exact source.',
+    );
+  }
+  let reason = null;
+  const beforeStop =
+    current.phase === 'QUIESCING' && same(current.desired, drain.target);
+  if (beforeStop) {
+    if (forward) {
+      const bindings = resolveManifestScheduleBindings({
+        kind: 'embedded',
+        manifest: pair.revision.contract,
+        embeddedRevision: pair,
+      });
+      const review = await inspectScheduleHandoff(
+        control,
+        appId,
+        pause,
+        bindings,
+      );
+      if (review.resetSchedules.length) reason = 'schedule-reset-required';
+    }
+    if (!forward || reason) {
+      // Source recovery is explicit and possible only while selection still
+      // belongs to A. Prove it healthy before releasing either fence.
+      await ensureHealthy(source);
+      current = (
+        await activation.abortChange({
+          appId,
+          transitionId: drain.transitionId,
+        })
+      ).activation;
+    } else {
+      const deadline = options.now() + options.timeoutMs;
+      let checkSource = resuming;
+      for (;;) {
+        const report = await inspectLocalApplicationQuiescence({
+          ledger,
+          appId,
+          drainingRevisionId: source.revisionId,
+        });
+        if (report.quiescent) break;
+        const blocked = report.blockers.some(
+          (run) =>
+            run.status === 'BLOCKED' || run.revisionId !== source.revisionId,
+        );
+        const remaining = deadline - options.now();
+        if (blocked || remaining <= 0) {
+          return {
+            operation,
+            activation: current,
+            requestStatus: 'pending',
+            settledOutcome: 'in-flight',
+            reason: blocked ? 'drain-blocked' : 'drain-timeout',
+            quiescence: report,
+          };
+        }
+        // A previous updater may have gone away while A was stopped. Start
+        // only its proven projection when there is still work to dispatch.
+        if (checkSource) {
+          await ensureHealthy(source);
+          checkSource = false;
+          continue;
+        }
+        // Do not monopolize LMDB if systemd restarts A during the wait.
+        await runtime.suspendControl();
+        await options.wait(Math.min(options.pollIntervalMs, remaining));
+      }
+    }
+  }
+  if (current.phase !== 'ACTIVE') {
+    if (!forward && !same(current.desired, source)) {
+      throw new Error(
+        'Source selection already changed. Finish the exact target drain first.',
+      );
+    }
+    const result = await coordinator.recover({ appId });
+    if (result.requestStatus !== 'fulfilled') return { ...result, operation };
+    current = result.activation;
+  }
+  const outcome = current.lastTransition?.outcome;
+  const release = outcome === 'target-active' ? drain.target : source;
+  if (
+    current.phase !== 'ACTIVE' ||
+    current.lastTransition?.transitionId !== drain.transitionId ||
+    !same(current.selected, release) ||
+    (!forward && !same(release, source))
+  ) {
+    throw new Error('Drain did not settle the exact requested activation.');
+  }
+  await ensureHealthy(release);
+  const identity = {
+    appId,
+    revisionId: release.revisionId,
+    expectedVersion: generation.version,
+    drain,
+  };
+  const opened = await change(
+    release.revisionId === pause.revisionId
+      ? { ...identity, action: 'resume' }
+      : {
+          ...identity,
+          action: 'handoff',
+          fromRevisionId: pause.revisionId,
+          resetSchedules: [],
+        },
+    release.artifactId,
+  );
+  if (selectedLocalRevision(opened) !== release.revisionId) {
+    throw new Error('Drain did not reopen the selected revision.');
+  }
+  await driver.verifyActiveRelease({ appId, release });
+  const fulfilled = recover || same(target, release);
+  return {
+    operation,
+    activation: current,
+    reason,
+    requestStatus: fulfilled
+      ? 'fulfilled'
+      : outcome === 'source-restored'
+        ? 'failed'
+        : 'refused',
+    settledOutcome: fulfilled && !recover ? 'target-active' : outcome,
+  };
+}

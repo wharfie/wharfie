@@ -648,6 +648,83 @@ function observedAt(value, now, label) {
 }
 
 /**
+ * Build the same exact successor for ordinary and resident-initiated changes.
+ * @param {Record<string, any>} current - Observed activation.
+ * @param {string} action - Validated update or rollback.
+ * @param {{artifactId: string, revisionId: string}} target - Desired release.
+ * @param {number} timestamp - Monotonic observation.
+ */
+function changeRecord(current, action, target, timestamp) {
+  const source = readStoredRelease(current, 'selected', 'selected', false);
+  if (!source || current.phase !== LocalApplicationActivationPhase.ACTIVE) {
+    throw new LocalApplicationActivationConflictError(
+      current.app_id,
+      'expected active source',
+    );
+  }
+  const transitionId = createLocalApplicationActivationTransitionId({
+    appId: current.app_id,
+    action,
+    source,
+    target,
+    sourceRecordVersion: current.record_version,
+    sourceSelectionGeneration: current.selection_generation,
+  });
+  return replaceRecord(
+    current,
+    {
+      phase: LocalApplicationActivationPhase.QUIESCING,
+      desired_artifact_id: target.artifactId,
+      desired_revision_id: target.revisionId,
+      transition_id: transitionId,
+      transition_action: action,
+      transition_source_record_version: current.record_version,
+      transition_source_selection_generation: current.selection_generation,
+      transition_source_artifact_id: source.artifactId,
+      transition_source_revision_id: source.revisionId,
+      transition_target_artifact_id: target.artifactId,
+      transition_target_revision_id: target.revisionId,
+      transition_started_at: timestamp,
+    },
+    timestamp,
+  );
+}
+
+/**
+ * Replace the activation check in the resident's pause transaction with an
+ * exact CAS of that same record. No interval exists in which a pause can be
+ * mistaken for an operator pause or recovered against a different target.
+ * @param {{db: import('../base.js').DBClient, tableName: string, appId: string, revisionId: string, artifactId: string, target: {artifactId: string, revisionId: string}, transitionId: string, observedAt: number}} input - Resident identity and exact transition.
+ * @returns {Promise<import('../base.js').TransactionPutRequest>}
+ */
+export async function prepareLocalDrainActivation(input) {
+  const current = await readStored(input.db, input.tableName, input.appId);
+  if (
+    !current ||
+    current.selected_revision_id !== input.revisionId ||
+    current.selected_artifact_id !== input.artifactId
+  ) {
+    throw new Error('Drain requires the exact installed resident.');
+  }
+  const record = changeRecord(
+    current,
+    'update',
+    normalizeRelease(input.target, 'drain.target'),
+    Math.max(current.updated_at, input.observedAt),
+  );
+  normalizeStorageRecord(record, input.appId);
+  if (record.transition_id !== input.transitionId) {
+    throw new Error('Drain does not match the exact activation generation.');
+  }
+  return {
+    keyName: KEY_NAME,
+    sortKeyName: SORT_KEY_NAME,
+    record,
+    conditions: replacementConditions(current),
+  };
+}
+
+/**
  * Create the durable local application activation state machine.
  * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number}} options - Store dependencies.
  * @returns {Readonly<Record<string, Function>>} - Activation operations.
@@ -926,32 +1003,7 @@ export function createLocalApplicationActivation({
       current.updated_at,
       observedAt(options.observedAt, now, 'beginChange.observedAt'),
     );
-    const transitionId = createLocalApplicationActivationTransitionId({
-      appId: options.appId,
-      action,
-      source,
-      target,
-      sourceRecordVersion: current.record_version,
-      sourceSelectionGeneration: current.selection_generation,
-    });
-    const record = replaceRecord(
-      current,
-      {
-        phase: LocalApplicationActivationPhase.QUIESCING,
-        desired_artifact_id: target.artifactId,
-        desired_revision_id: target.revisionId,
-        transition_id: transitionId,
-        transition_action: action,
-        transition_source_record_version: current.record_version,
-        transition_source_selection_generation: current.selection_generation,
-        transition_source_artifact_id: source.artifactId,
-        transition_source_revision_id: source.revisionId,
-        transition_target_artifact_id: target.artifactId,
-        transition_target_revision_id: target.revisionId,
-        transition_started_at: timestamp,
-      },
-      timestamp,
-    );
+    const record = changeRecord(current, action, target, timestamp);
     return await write(options.appId, current, record);
   }
 

@@ -2239,6 +2239,30 @@ describe('systemd user service manager', () => {
     });
   });
 
+  it('re-proves the exact already installed guest on a drain retry without bouncing it', async () => {
+    const harness = await createHarness();
+    const installed = await harness.operator.install();
+    harness.calls.length = 0;
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: `waf1_${'A'.repeat(43)}`,
+      }),
+    ).resolves.toMatchObject({
+      action: 'update',
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+      health: 'healthy',
+      activeArtifactId: installed.activeArtifactId,
+      admission: { state: 'OPEN', version: 0 },
+    });
+    expect(
+      harness.calls.some((/** @type {{args:string[]}} */ call) =>
+        ['start', 'stop', 'restart'].includes(call.args[1]),
+      ),
+    ).toBe(false);
+  });
+
   it('refuses an update while durable source work remains nonterminal', async () => {
     let blocked = false;
     const harness = await createHarness({

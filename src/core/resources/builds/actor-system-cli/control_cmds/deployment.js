@@ -1138,6 +1138,10 @@ export function createPackagedDeploymentCommand(options = {}) {
     .description(
       "Activate this SEA's exact embedded release on one existing node",
     )
+    .option(
+      '--drain',
+      'Pause guest admission and wait for accepted work before updating',
+    )
     .requiredOption(
       '--deployment-instance <instance-id>',
       'Exact durable deployment instance identity',
@@ -1188,6 +1192,7 @@ export function createPackagedDeploymentCommand(options = {}) {
           );
         }
         const result = await coordinator.update({
+          ...(commandOptions.drain ? { drain: true } : {}),
           desired: authority.desired,
           revision: authority.pair.revision,
           artifactRecord: authority.payload.artifactRecord,

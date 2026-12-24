@@ -15,7 +15,7 @@ import {
  * @typedef {{db: import('../base.js').DBClient, tableName: string}} Context
  * @typedef {{appId: string, revisionId: string, version: number, schedules: {scheduleId: string, policyId: string, cursor: Readonly<Record<string, any>>}[]}} Watermark
  * @typedef {{conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}} Changes
- * @typedef {{appId: string, revisionId: string, owner: Readonly<Record<string, any>>, context: Context, bindings: Readonly<Binding[]>}} Selection
+ * @typedef {{appId: string, revisionId: string, owner: Readonly<Record<string, any>>, context: Context, bindings: Readonly<Binding[]>, activationChange?: import('../base.js').TransactionPutRequest}} Selection
  * @typedef {{resetSchedules: string[], previous: Map<string, Readonly<Record<string, any>>>, fence: import('../base.js').TransactionConditionCheck}} HandoffReview
  */
 
@@ -67,6 +67,12 @@ function watermarkKey(appId, id) {
  */
 export async function localTransitionChecks(selection) {
   const { context, appId, revisionId, owner } = selection;
+  if (selection.activationChange) {
+    return {
+      conditionChecks: [scheduleOwnerFence(owner, appId)],
+      putRequests: [selection.activationChange],
+    };
+  }
   return {
     conditionChecks: [
       scheduleOwnerFence(owner, appId),

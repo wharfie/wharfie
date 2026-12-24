@@ -232,6 +232,55 @@ function createRequest(target) {
 }
 
 describe('provider-neutral single-node deployment update', () => {
+  it.each([false, true])(
+    'persists the drain across a lost reply and pins the guest predecessor (restore: %s)',
+    async (restore) => {
+      const fixture = await createSingleNodeStatusAuthorityFixture();
+      const initial = createSingleNodeStatusActiveJournal(fixture);
+      const target = createTarget(fixture, 'v2-drain');
+      const harness = createHarness(fixture, initial, {
+        failActivationCalls: 1,
+      });
+      const coordinator = createSingleNodeDeploymentUpdateCoordinator(
+        harness.dependencies,
+      );
+      await expect(
+        coordinator.update({ ...createRequest(target).value, drain: true }),
+      ).rejects.toThrow(/lost remote/);
+      expect(harness.getJournal().release.transition.drain).toBe(true);
+      expect(harness.getJournal().release.current.desired).toEqual(
+        fixture.desired,
+      );
+      await expect(
+        coordinator.update(createRequest(target).value),
+      ).rejects.toThrow(/different release transition/);
+      expect(harness.getActivationCalls()).toBe(1);
+      const recovery = restore
+        ? {
+            ...fixture,
+            observation: {
+              artifactId: fixture.artifactRecord.artifactId,
+              byteDigest: fixture.artifactRecord.byteDigest,
+              size: fixture.artifactRecord.size,
+            },
+          }
+        : target;
+      await expect(
+        coordinator.recover(createRequest(recovery).value),
+      ).resolves.toMatchObject({
+        status: 'active',
+        artifactId: recovery.desired.artifact.artifactId,
+      });
+      expect(
+        harness.getActivationRequests().map((r) => r.drainFromArtifactId),
+      ).toEqual([
+        fixture.desired.artifact.artifactId,
+        (restore ? target : fixture).desired.artifact.artifactId,
+      ]);
+      expect(harness.getJournal().release.transition).toBeNull();
+    },
+  );
+
   it('settles a new exact release without provider authority', async () => {
     const fixture = await createSingleNodeStatusAuthorityFixture();
     const initial = createSingleNodeStatusActiveJournal(fixture);

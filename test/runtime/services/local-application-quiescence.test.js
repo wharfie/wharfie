@@ -41,6 +41,30 @@ function runItem(
 }
 
 describe('local application quiescence', () => {
+  it('surfaces stalled drain work beyond the bounded running sample', async () => {
+    const limit = LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT;
+    const pages = [
+      {
+        items: Array.from({ length: limit }, (_, i) =>
+          runItem(i, RunStatus.RUNNING),
+        ),
+        nextCursor: 'last',
+      },
+      { items: [runItem(limit, RunStatus.BLOCKED)] },
+    ];
+    const report = await inspectLocalApplicationQuiescence({
+      ledger: { listRuns: async () => pages.shift() },
+      appId: APP_ID,
+      drainingRevisionId: REVISION_A,
+    });
+    expect(report.blockers).toHaveLength(limit);
+    expect(report.blockerCount).toBe(limit + 1);
+    expect(report.blockers.at(-1)).toMatchObject({
+      status: 'BLOCKED',
+      runId: `run-${limit}`,
+    });
+  });
+
   it('fully pages verified history, counts every blocker, and deeply freezes a bounded redacted sample', async () => {
     const statuses = [
       RunStatus.COMPLETED,
