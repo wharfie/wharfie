@@ -54,6 +54,7 @@ function setup(fault = '') {
     refused: false,
     paused: false,
     fault,
+    midChangeError: false,
     commits: 0,
     mutations: 0,
   };
@@ -109,8 +110,12 @@ function setup(fault = '') {
     if (state.fault === 'no-admission') delete value.admission;
     if (state.fault === 'lost-peer' && state.activeA)
       value.activation.rollback = null;
-    if (state.fault === 'conflict')
+    if (state.fault === 'conflict' || state.fault === 'source-crashed') {
       value.desiredConvergence.disposition = 'conflict';
+      value.desiredConvergence.basis = null;
+    }
+    if (['unstartable', 'source-crashed'].includes(state.fault))
+      value.health = 'failed';
     if (state.fault === 'previous')
       value.installation.previousArtifactId = b.artifact.artifactId;
     if (state.fault === 'candidate') value.activation.rollback = ref(b);
@@ -195,6 +200,18 @@ function setup(fault = '') {
     state.mutations++;
     expect(argv[5]).toBe(state.journal.release.rollbackRequestId);
     if (state.fault === 'transport') throw new Error('private SSH diagnostics');
+    if (state.fault === 'unstartable' || state.midChangeError) {
+      return createProcessOutcome({
+        exitCode: 1,
+        stdout: JSON.stringify({
+          schemaVersion: 1,
+          kind: 'wharfie.service.error',
+          action: 'converge',
+          code: 'systemd-user-service-active-reinstall-recovery-required',
+          message: 'private guest diagnostics',
+        }),
+      });
+    }
     state.refused = ['refused', 'lost-refusal', 'restore-closed'].includes(
       state.fault,
     );
@@ -539,6 +556,59 @@ describe('journal-backed deployment rollback', () => {
       expect(state.commits).toBe(0);
     },
   );
+
+  it.each(['rollback', 'recover'])(
+    'clears a request the guest rejected before starting it during %s',
+    async (operation) => {
+      const { state, invoke } = setup('unstartable');
+      if (operation === 'recover')
+        state.journal = prepareSingleNodeDeploymentReleaseRollback(
+          upgraded,
+          requestId,
+        );
+      const rejected = await invoke(operation);
+      expect(rejected).toMatchObject({ exit: 1, receipt: undefined });
+      expect(String(rejected.failure)).toMatch(/did not start/);
+      expect(String(rejected.failure)).not.toContain('private guest');
+      expect(state.mutations).toBe(1);
+      // A pending request would refuse updates and coordinator recovery.
+      expect(state.journal.release).toEqual(upgraded.release);
+      state.fault = '';
+      await expect(invoke('rollback')).resolves.toMatchObject({
+        exit: 0,
+        receipt: { requestId },
+      });
+    },
+  );
+
+  it('clears a pending request when its source crashed before the guest began', async () => {
+    const { state, invoke } = setup('source-crashed');
+    await expect(invoke('rollback')).resolves.toMatchObject({ exit: 1 });
+    expect(state.commits).toBe(0);
+    state.journal = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      requestId,
+    );
+    await expect(invoke('recover')).resolves.toMatchObject({ exit: 1 });
+    expect(state.journal.release).toEqual(upgraded.release);
+    expect(state.mutations).toBe(0);
+  });
+
+  it('keeps a request pending when the guest failed after beginning it', async () => {
+    const { state, invoke } = setup('mid-change');
+    state.journal = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      requestId,
+    );
+    state.midChangeError = true;
+    await expect(invoke('recover')).resolves.toMatchObject({ exit: 1 });
+    expect(state.journal.release.transition.kind).toBe('rollback');
+    state.midChangeError = false;
+    await expect(invoke('recover')).resolves.toMatchObject({
+      exit: 0,
+      receipt: { requestId },
+    });
+  });
 
   it.each(['refused', 'lost-refusal'])(
     'clears only a proven %s and leaves a usable rollback slot',

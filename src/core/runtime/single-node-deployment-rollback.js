@@ -102,10 +102,15 @@ export async function rollbackSingleNodeDeployment(
         prepareSingleNodeDeploymentReleaseRollback(journal, requestId),
       );
     const outcome = await converge();
-    if (outcome === 'source-retained' && !replayed) {
+    if (
+      (outcome === 'source-retained' || outcome === 'not-started') &&
+      !replayed
+    ) {
       await commit(abandonSingleNodeDeploymentReleaseUpdate(journal));
       throw new Error(
-        'Rollback did not activate the retained release. The source is healthy; check unfinished work before retrying.',
+        outcome === 'source-retained'
+          ? 'Rollback did not activate the retained release. The source is healthy; check unfinished work before retrying.'
+          : 'Rollback did not start and is no longer pending. The current release is still selected; check deployment status, unfinished work and coordinator authority before retrying.',
       );
     }
     if (outcome !== 'active')

@@ -115,6 +115,11 @@ do not replace the pin or manually swap guest files. If the guest refuses the
 change because work is unfinished and confirms B is still healthy, let that
 work finish before retrying.
 
+If the guest rejects the request before starting it, Wharfie clears the request
+and reports that rollback did not start. The deployment stays settled on B, so
+updates and the coordinator commands above remain available. A lost response is
+different: the request stays pending until recovery establishes its result.
+
 If the controller dies or loses its response, inspect `deployment status` using
 the same arguments. For `resume-rollback`, start a fresh controller with the
 same data root and run:

@@ -100,7 +100,7 @@ function assertOpen(status, desired, receipt) {
  * Only the returned operation may mutate the guest, after local intent commits.
  * @param {Document} journal - Active validated journal on the pinned connection.
  * @param {Run} run - Exact, bounded, bootstrap-authenticated SSH transport.
- * @returns {Promise<{requestId: string, converge: () => Promise<'active'|'source-retained'>}>} - Target-bound convergence.
+ * @returns {Promise<{requestId: string, converge: () => Promise<'active'|'source-retained'|'not-started'>}>} - Target-bound convergence.
  */
 export async function inspectRetainedRollback(journal, run) {
   const { current, rollback, transition, rollbackRequestId } = journal.release;
@@ -185,6 +185,29 @@ export async function inspectRetainedRollback(journal, run) {
     requestId,
     'retained rollback transition',
   );
+  /**
+   * The request ID includes the guest record version. While it is still the
+   * next permitted change of the exact ACTIVE source, this request has changed
+   * nothing on the guest, whatever the health of that source.
+   * @param {Document} status - Guest observation taken under its service lock.
+   * @returns {boolean} - Whether the local request can be cleared.
+   */
+  function neverBegan(status) {
+    return (
+      !settled &&
+      status.schemaVersion === 3 &&
+      status.kind === 'wharfie.service.status' &&
+      status.appId === source.intent.appId &&
+      status.unit === `wharfie-${source.intent.appId}.service` &&
+      status.activation?.phase === 'ACTIVE' &&
+      status.activation.action === null &&
+      matches(status.activation.selected, source) &&
+      matches(status.activation.rollback, target) &&
+      status.retainedTransition?.pending === null &&
+      status.retainedTransition.next === requestId
+    );
+  }
+
   /** @param {Document} status - Final guest observation. */
   function confirmTarget(status) {
     assertPair(status, target, source, target);
@@ -255,6 +278,14 @@ export async function inspectRetainedRollback(journal, run) {
     ) {
       throw new Error('Remote transition conflicts with pending rollback.');
     }
+  } else if (
+    transition &&
+    neverBegan(before) &&
+    before.desiredConvergence?.disposition === 'conflict'
+  ) {
+    // The source changed after intent committed, so the guest will not accept
+    // this request. Clear it: a pending one also blocks coordinator recovery.
+    return { requestId, converge: async () => 'not-started' };
   } else {
     assertPair(before, source, target, target);
     if (
@@ -293,6 +324,16 @@ export async function inspectRetainedRollback(journal, run) {
         throw new Error(
           'Rollback did not prove the selected admission revision.',
         );
+      }
+      if (
+        result.exitCode === 1 &&
+        receipt.kind === 'wharfie.service.error' &&
+        receipt.action === 'converge' &&
+        neverBegan(await observe())
+      ) {
+        // The guest process has exited without beginning the change. Only a
+        // lost response stays pending.
+        return 'not-started';
       }
       if (
         result.exitCode === 1 &&
