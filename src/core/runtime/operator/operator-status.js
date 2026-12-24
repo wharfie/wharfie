@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { createCoordinatorAuthority } from '../../lib/db/tables/coordinator-authority.js';
@@ -12,11 +12,14 @@ import {
 import { createLocalApplicationActivation } from '../../lib/db/tables/local-application-activation.js';
 import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
 import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
+import { hasSameCanonicalJson } from '../../lib/ledger/execution-ledger-contract.js';
 import {
   isLocalAdmission,
   localPause,
   selectedLocalRevision,
 } from '../../lib/ledger/local-admission.js';
+import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+import { assertWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import {
   getLocalServiceSessionPrincipalId,
@@ -54,6 +57,74 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @property {import('./operator-status-work.js').WorkSummary} work - All revisions of this app.
  * @property {Calendar[]} schedules - Calendar projections for the inspecting build.
  */
+
+/**
+ * @param {unknown} value - Candidate JSON object.
+ * @returns {value is Record<string, any>} - Whether value is a plain object.
+ */
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * @param {Record<string, any>} value - Candidate object.
+ * @param {string[]} keys - Exact supported keys.
+ * @returns {boolean} - Whether the object has exactly those keys.
+ */
+function hasExactKeys(value, keys) {
+  const actual = Object.keys(value);
+  return (
+    actual.length === keys.length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+  );
+}
+
+/**
+ * @param {(candidate: unknown) => unknown} validator - Identity assertion.
+ * @param {unknown} value - Candidate identity.
+ * @returns {value is string} - Whether the identity is valid.
+ */
+function isValidId(validator, value) {
+  try {
+    validator(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Confirm that the local control volume itself is absent rather than damaged,
+ * inaccessible, missing its table, or pointing through a broken symbolic link.
+ * @param {string} controlPath - Resolved LMDB control root.
+ * @returns {Promise<boolean>} - Whether the volume is cleanly absent.
+ */
+async function isControlVolumeAbsent(controlPath) {
+  let root;
+  try {
+    root = await lstat(controlPath);
+  } catch (cause) {
+    return /** @type {NodeJS.ErrnoException} */ (cause).code === 'ENOENT';
+  }
+  if (root.isSymbolicLink()) {
+    try {
+      const target = await stat(controlPath);
+      if (!target.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  } else if (!root.isDirectory()) {
+    return false;
+  }
+  try {
+    await lstat(join(controlPath, 'lmdb'));
+    return false;
+  } catch (cause) {
+    return /** @type {NodeJS.ErrnoException} */ (cause).code === 'ENOENT';
+  }
+}
 
 /**
  * A successful read through the store host alone is not an application
@@ -101,7 +172,13 @@ async function observeResident(ledger, context, appId) {
   const unknown = { serving: null, ...recorded };
   if (
     !owner ||
-    !reply ||
+    !isPlainObject(reply) ||
+    !hasExactKeys(reply, [
+      'appId',
+      'revisionId',
+      'foregroundRunId',
+      'activeWork',
+    ]) ||
     reply.appId !== appId ||
     service?.status !== 'READY' ||
     service.sessionId !== owner.sessionId ||
@@ -113,10 +190,13 @@ async function observeResident(ledger, context, appId) {
 
   const { foregroundRunId, activeWork } = reply;
   if (
-    (foregroundRunId !== null && typeof foregroundRunId !== 'string') ||
+    (foregroundRunId !== null &&
+      !isValidId(assertWorkflowRunId, foregroundRunId)) ||
     (activeWork !== null &&
-      (!['manual', 'workflow', 'timer'].includes(activeWork?.kind) ||
-        typeof activeWork.runId !== 'string' ||
+      (!isPlainObject(activeWork) ||
+        !hasExactKeys(activeWork, ['kind', 'runId']) ||
+        !['manual', 'workflow', 'timer'].includes(activeWork.kind) ||
+        !isValidId(assertLedgerOpaqueId, activeWork.runId) ||
         (foregroundRunId !== null && activeWork.runId !== foregroundRunId)))
   )
     return unknown;
@@ -176,6 +256,17 @@ async function observe(execution, ledger, context) {
   const activation =
     context && (await createLocalApplicationActivation(context).get({ appId }));
   const store = context && createScheduleControl(context);
+  if (store && review) {
+    for (const [scheduleId, expectedCursor] of review.previous.entries()) {
+      const currentCursor = await store.getCursor({ appId, scheduleId });
+      if (
+        !currentCursor ||
+        !hasSameCanonicalJson(currentCursor, expectedCursor)
+      ) {
+        throw new Error('Paused schedule cursor changed or disappeared.');
+      }
+    }
+  }
   const observedAt = Date.now();
   const minute =
     Math.floor(observedAt / SCHEDULE_MINUTE_MS) * SCHEDULE_MINUTE_MS;
@@ -263,12 +354,8 @@ export async function readOperatorStatus(execution) {
       throw error;
     // The adapter also uses this code for malformed data files, inaccessible
     // paths and missing tables. Only a missing volume is an empty history.
-    try {
-      await lstat(join(configuration.controlPath, 'lmdb'));
-    } catch (cause) {
-      if (/** @type {NodeJS.ErrnoException} */ (cause).code === 'ENOENT')
-        return await observe(execution, null, null);
-    }
+    if (await isControlVolumeAbsent(configuration.controlPath))
+      return await observe(execution, null, null);
     throw error;
   }
 }

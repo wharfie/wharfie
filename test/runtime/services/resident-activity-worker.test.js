@@ -1597,6 +1597,9 @@ describe('resident activity worker', () => {
       await expect(
         send(RESIDENT_STATUS_COMMAND, { appId, runId }),
       ).rejects.toThrow(/unavailable/);
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, /** @type {any} */ (null)),
+      ).rejects.toThrow(/unavailable/);
       const start = {
         appId,
         revisionId,

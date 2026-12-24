@@ -1266,6 +1266,9 @@ export async function runResidentActivityWorker(
     if (command.command === RESIDENT_STATUS_COMMAND) {
       const { appId, revisionId } = binding.identity;
       if (
+        !command.request ||
+        typeof command.request !== 'object' ||
+        Array.isArray(command.request) ||
         Object.keys(command.request).length !== 1 ||
         command.request.appId !== appId ||
         signal.aborted ||

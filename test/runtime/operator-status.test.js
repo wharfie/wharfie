@@ -6,19 +6,23 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
+import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import {
   createLedgerServiceId,
+  createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
 } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../../src/core/lib/db/tables/local-application-activation.js';
 import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
+import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
 import {
@@ -32,9 +36,18 @@ import {
   SOURCE_TREE_INPUT_FORMAT,
 } from '../../src/core/runtime/application-revision.js';
 import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+import {
+  acquireLocalServiceSession,
+  getLocalServiceSessionPrincipalId,
+  getLocalServiceSessionScopeId,
+} from '../../src/core/runtime/local-service-session.js';
 import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
 import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
 import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
+import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
+import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
+import { RESIDENT_STATUS_COMMAND } from '../../src/core/runtime/services/resident-activity-worker.js';
 
 const appId = 'status-test';
 const target = Object.freeze({
@@ -353,5 +366,386 @@ describe('packaged operator status', () => {
     expect(log).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledTimes(1);
     expect(String(error.mock.calls[0][0])).not.toContain(dataRoot);
+  });
+
+  test('refuses a broken symbolic link at the control root rather than reporting an absent store', async () => {
+    const { layout, dataRoot, status, log, error, processRef } = fixture();
+    mkdirSync(layout.stateRoot, { recursive: true });
+    symlinkSync(join(dataRoot, 'missing-target'), layout.controlPath);
+    await status();
+    expect(processRef.exitCode).toBe(1);
+    expect(log).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(String(error.mock.calls[0][0])).not.toContain(dataRoot);
+  });
+
+  test('treats malformed status probe replies as UNKNOWN without aborting the report', async () => {
+    if (process.platform === 'win32') return;
+    const { layout, status, error, processRef } = fixture();
+    const serviceId = createLedgerServiceId({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    const runId = createWorkflowRunId({ appId, idempotencyKey: 'probe-run' });
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (ledger, context) => {
+        await ledger.createWorkflowRun({
+          appId,
+          revisionId,
+          workflowId: 'wait',
+          definition: contract.workflows.wait,
+          runId,
+          transitionId: 'create',
+          input: {},
+          callerMetadata: {},
+        });
+        await createLedgerServiceOwnership(context).claimOwnership({
+          serviceId,
+          appId,
+          scopeId: getLocalServiceSessionScopeId({
+            sessionRoot: layout.sessionPath,
+          }),
+          principalId: getLocalServiceSessionPrincipalId(),
+          sessionId,
+          ownerKind: 'resident',
+          expected: null,
+          claimedAt: now,
+        });
+        const lifecycle = createLedgerServiceLifecycle(context);
+        const started = await lifecycle.start({
+          serviceId,
+          appId,
+          revisionId,
+          sessionId,
+          observedAt: now,
+        });
+        await lifecycle.markReady({
+          serviceId,
+          sessionId,
+          generation: started.lifecycle.generation,
+          observedAt: now,
+        });
+        await createCoordinatorAuthority(context).acquire({
+          appId,
+          coordinatorId: sessionId,
+          requestId: 'acquire-probe-test',
+          observedAt: now,
+        });
+      });
+    });
+
+    const localSession = await acquireLocalServiceSession({
+      serviceId,
+      sessionId,
+      sessionRoot: layout.sessionPath,
+    });
+    /** @type {Record<string, any>} */
+    let reply = {
+      appId,
+      revisionId,
+      foregroundRunId: null,
+      activeWork: null,
+    };
+    const server = await createLocalOwnerCommandServer({
+      session: localSession,
+      handleCommand: async (command) =>
+        command.command === RESIDENT_STATUS_COMMAND
+          ? reply
+          : { outcome: 'request-unavailable' },
+    });
+    try {
+      const malformedReplies = [
+        { appId, revisionId, foregroundRunId: '', activeWork: null },
+        {
+          appId,
+          revisionId,
+          foregroundRunId: null,
+          activeWork: { kind: 'manual', runId: '' },
+        },
+        {
+          appId,
+          revisionId,
+          foregroundRunId: null,
+          activeWork: { kind: 'workflow', runId, extra: true },
+        },
+        {
+          appId,
+          revisionId,
+          foregroundRunId: null,
+          activeWork: null,
+          extra: true,
+        },
+      ];
+      for (const candidate of malformedReplies) {
+        reply = candidate;
+        processRef.exitCode = 0;
+        const report = JSON.parse(await status());
+        expect(processRef.exitCode).toBe(0);
+        expect(error).not.toHaveBeenCalled();
+        expect(report).toMatchObject({
+          readiness: 'UNKNOWN',
+          serving: null,
+          recorded: {
+            lifecycle: { status: 'READY', revisionId },
+            coordinatorStatus: 'ACTIVE',
+          },
+          work: { nonterminal: 1, waiting: { signal: 1, timer: 0 } },
+        });
+      }
+      reply = {
+        appId,
+        revisionId,
+        foregroundRunId: null,
+        activeWork: { kind: 'workflow', runId },
+      };
+      const verified = JSON.parse(await status());
+      expect(verified).toMatchObject({
+        readiness: 'READY',
+        serving: {
+          revisionId,
+          foregroundRunId: null,
+          activeWork: { kind: 'workflow', runId },
+        },
+      });
+    } finally {
+      await server.close();
+      await localSession.release();
+    }
+  });
+
+  test('fails closed when a paused schedule cursor disappears or drifts from its watermark', async () => {
+    const { layout, status, log, error, processRef } = fixture();
+    const serviceId = createLedgerServiceId({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    const [binding] = resolveManifestScheduleBindings(execution);
+    let cursorRecordKey;
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (ledger, context) => {
+        const { ownership } = await createLedgerServiceOwnership(
+          context,
+        ).claimOwnership({
+          serviceId,
+          appId,
+          scopeId: 'pause-scope',
+          principalId: 'pause-principal',
+          sessionId,
+          ownerKind: 'resident',
+          expected: null,
+          claimedAt: now - 3 * minute,
+        });
+        const { authority } = await createCoordinatorAuthority(context).acquire(
+          {
+            appId,
+            coordinatorId: sessionId,
+            requestId: 'acquire-pause',
+            observedAt: now - 3 * minute,
+          },
+        );
+        const bound = ledger.bindCoordinatorAuthority(authority);
+        const schedules = createScheduleControl({
+          ...context,
+          coordinatorAuthority: authority,
+        });
+        await schedules.activate({
+          appId,
+          revisionId,
+          scheduleId: binding.scheduleId,
+          definitionId: binding.definitionId,
+          owner: ownership,
+          observedAt: now - 3 * minute,
+        });
+        const request = {
+          appId,
+          revisionId,
+          expectedVersion: 0,
+          action: /** @type {const} */ ('pause'),
+        };
+        await changeLocalAdmission({
+          ledger: bound,
+          controlContext: context,
+          execution,
+          ownership,
+          requestId: admissionRequestId(request),
+          request,
+          now: () => now - 2 * minute,
+        });
+        const expectedCursor = await schedules.getCursor({
+          appId,
+          scheduleId: binding.scheduleId,
+        });
+        const partition = (
+          await import('../../src/core/runtime/content-id.js')
+        ).createCanonicalJsonSha256Id({
+          domain: 'wharfie:schedule-control-cursor:v1',
+          prefix: 'wscp',
+          value: { appId, scheduleId: binding.scheduleId },
+          valuePath: 'schedule cursor partition',
+        });
+        cursorRecordKey = {
+          tableName: context.tableName,
+          keyName: 'run_id',
+          keyValue: partition,
+          sortKeyName: 'sort_key',
+          sortKeyValue: 'schedule-control/v1/cursor',
+        };
+        expect(expectedCursor).not.toBeNull();
+      });
+    });
+
+    // Sanity check: unmodified paused store reports cleanly.
+    const clean = JSON.parse(await status());
+    expect(clean.admission).toMatchObject({
+      state: 'CLOSED',
+      pausedRevisionId: revisionId,
+    });
+
+    // Remove the schedule cursor out-of-band while the pause barrier remains CLOSED.
+    await withLocalAppStorageLayout(layout, async () => {
+      await withExecutionLedger(async (_ledger, context) => {
+        await context.db.remove(/** @type {any} */ (cursorRecordKey));
+      });
+    });
+    processRef.exitCode = 0;
+    await status();
+    expect(processRef.exitCode).toBe(1);
+    expect(log).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
+  test('summarizeOperatorWork classifies effect successors and fails closed on corrupt or cyclic pages', async () => {
+    const baseItem = {
+      runId: 'succ-1',
+      appId,
+      revisionId,
+      kind: 'effect-successor',
+      status: 'RUNNING',
+    };
+    const validSummary = await summarizeOperatorWork(
+      /** @type {any} */ ({
+        listRuns: async () => ({
+          items: [
+            baseItem,
+            { ...baseItem, runId: 'succ-2' },
+            {
+              runId: 'done-1',
+              appId,
+              revisionId,
+              kind: 'manual',
+              status: 'COMPLETED',
+            },
+          ],
+        }),
+        rebuildRun: async (/** @type {string} */ id) => ({
+          run: {
+            runId: id,
+            appId,
+            revisionId,
+            status: 'RUNNING',
+            trigger: { kind: 'effect-successor' },
+          },
+          invocations: [{ status: id === 'succ-1' ? 'RUNNABLE' : 'RUNNING' }],
+        }),
+      }),
+      appId,
+    );
+    expect(validSummary).toMatchObject({
+      scanned: 3,
+      nonterminal: 2,
+      runnable: 1,
+      inProgress: 1,
+      blocked: 0,
+    });
+
+    // Cursor-less running workflow must fail closed instead of falling back to invocations.
+    await expect(
+      summarizeOperatorWork(
+        /** @type {any} */ ({
+          listRuns: async () => ({
+            items: [
+              {
+                runId: 'wf-no-cursor',
+                appId,
+                revisionId,
+                kind: 'workflow',
+                status: 'RUNNING',
+              },
+            ],
+          }),
+          rebuildRun: async () => ({
+            run: {
+              runId: 'wf-no-cursor',
+              appId,
+              revisionId,
+              status: 'RUNNING',
+              trigger: { kind: 'workflow' },
+            },
+            invocations: [{ status: 'RUNNABLE' }],
+          }),
+        }),
+        appId,
+      ),
+    ).rejects.toThrow(/workflow activation/i);
+
+    // Non-workflow with unexpected invocation status must fail closed.
+    await expect(
+      summarizeOperatorWork(
+        /** @type {any} */ ({
+          listRuns: async () => ({
+            items: [
+              {
+                runId: 'man-bad',
+                appId,
+                revisionId,
+                kind: 'manual',
+                status: 'RUNNING',
+              },
+            ],
+          }),
+          rebuildRun: async () => ({
+            run: {
+              runId: 'man-bad',
+              appId,
+              revisionId,
+              status: 'RUNNING',
+              trigger: { kind: 'manual' },
+            },
+            invocations: [{ status: 'COMPLETED' }],
+          }),
+        }),
+        appId,
+      ),
+    ).rejects.toThrow(/invocation state/i);
+
+    // Repeated cursor or cross-app item must fail closed.
+    await expect(
+      summarizeOperatorWork(
+        /** @type {any} */ ({
+          listRuns: async () => ({
+            items: [
+              {
+                runId: 'other-run',
+                appId: 'other-app',
+                revisionId,
+                kind: 'manual',
+                status: 'COMPLETED',
+              },
+            ],
+          }),
+          rebuildRun: async () => null,
+        }),
+        appId,
+      ),
+    ).rejects.toThrow(/Unverified status run/i);
+
+    await expect(
+      summarizeOperatorWork(
+        /** @type {any} */ ({
+          listRuns: async () => ({
+            items: [],
+            nextCursor: 'loop-cursor',
+          }),
+          rebuildRun: async () => null,
+        }),
+        appId,
+      ),
+    ).rejects.toThrow(/Unverified status run page/i);
   });
 });
