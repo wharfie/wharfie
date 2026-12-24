@@ -13,9 +13,6 @@ import { fileURLToPath } from 'node:url';
 import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import { hasOpenLmdbEnvironment } from '../../../src/core/lib/db/adapters/lmdb.js';
 import { createControlDBClient } from '../../../src/core/lib/config/db.js';
-import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
-import { admissionRequestId } from '../../../src/core/lib/ledger/local-admission.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
@@ -416,11 +413,8 @@ async function createHarness(options = {}) {
   const controlDBClient = options.useProductionControlDB
     ? createControlDBClient
     : createTestControlDBClient;
-  /**
-   * @param {Readonly<Record<string, string>>} target - Exact packaged target.
-   * @param {string} [revisionId] - Invoking executable's embedded revision.
-   */
-  const createOperatorForTarget = (target, revisionId = REVISION_ID) =>
+  /** @param {Readonly<Record<string, string>>} target - Exact packaged target. */
+  const createOperatorForTarget = (target, overrides = {}) =>
     createSystemdUserServiceOperator({
       platform: options.platform || 'linux',
       architecture: target.architecture,
@@ -476,9 +470,10 @@ async function createHarness(options = {}) {
       execute,
       readRuntimeState,
       readEmbeddedRevisionRuntimePair: async () => ({
-        revision: { revisionId },
-        runtime: { appId: APP_ID, revisionId, target },
+        revision: { revisionId: REVISION_ID },
+        runtime: { appId: APP_ID, revisionId: REVISION_ID, target },
       }),
+      ...overrides,
     });
   const operator = createOperatorForTarget(options.target || TARGET);
   return {
@@ -4114,9 +4109,20 @@ describe('systemd user service manager', () => {
   });
 
   it('can stage a different rollback revision without moving the restored admission pin', async () => {
+    const { createCoordinatorAuthority } =
+      await import('../../../src/core/lib/db/tables/coordinator-authority.js');
+    const { createCoordinatorQuiescenceBarrier } =
+      await import('../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js');
+    const { admissionRequestId } =
+      await import('../../../src/core/lib/ledger/local-admission.js');
     const harness = await createHarness();
     const revisionId = `wrv1_${Buffer.alloc(32, 7).toString('base64url')}`;
-    const selected = harness.createOperatorForTarget(TARGET, revisionId);
+    const selected = harness.createOperatorForTarget(TARGET, {
+      readEmbeddedRevisionRuntimePair: async () => ({
+        revision: { revisionId },
+        runtime: { appId: APP_ID, revisionId, target: TARGET },
+      }),
+    });
     await harness.operator.install();
     await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
     await selected.update();
