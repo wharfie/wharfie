@@ -1,10 +1,13 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { jest } from '@jest/globals';
 import { Command } from 'commander';
 
 import { createProgram } from '../../src/cli/entry.js';
@@ -221,4 +224,116 @@ describe('CLI entrypoint', () => {
       }
     }
   });
+
+  test('skips preAction path creation only for app init', async () => {
+    /** @type {string[]} */
+    const calls = [];
+    const originalConfigDir = process.env.CONFIG_DIR;
+    const originalCwd = process.cwd();
+    const originalExitCode = process.exitCode;
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'wharfie-entry-init-'));
+    const testConfig = path.join(tempDir, 'config');
+    writeFileSync(
+      path.join(tempDir, 'package.json'),
+      JSON.stringify({ name: 'probe-cli', type: 'module', bin: 'cli.js' }),
+    );
+    writeFileSync(path.join(tempDir, 'cli.js'), 'export function main() {}\n');
+
+    const program = createProgram({
+      pathsModule: {
+        config: testConfig,
+        createWharfiePaths: async () => {
+          calls.push('paths');
+        },
+      },
+    });
+    program.addCommand(
+      new Command('init').action(() => {
+        calls.push(`other-init:${process.env.CONFIG_DIR}`);
+      }),
+    );
+
+    const stdoutSpy = jest
+      .spyOn(process.stdout, 'write')
+      .mockImplementation(() => true);
+    try {
+      delete process.env.CONFIG_DIR;
+      process.chdir(tempDir);
+      await program.parseAsync(['node', 'wharfie', 'app', 'init', '--print']);
+      expect(calls).toEqual([]);
+      expect(process.env.CONFIG_DIR).toBeUndefined();
+
+      await program.parseAsync(['node', 'wharfie', 'init']);
+      expect(calls).toEqual(['paths', `other-init:${testConfig}`]);
+      expect(process.env.CONFIG_DIR).toBe(testConfig);
+    } finally {
+      stdoutSpy.mockRestore();
+      process.chdir(originalCwd);
+      process.exitCode = originalExitCode;
+      if (originalConfigDir === undefined) {
+        delete process.env.CONFIG_DIR;
+      } else {
+        process.env.CONFIG_DIR = originalConfigDir;
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('runs app init without blocking on an open non-TTY stdin pipe', async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'wharfie-entry-stdin-'));
+    const configDir = path.join(tempDir, 'config');
+    writeFileSync(
+      path.join(tempDir, 'package.json'),
+      JSON.stringify({ name: 'probe-cli', type: 'module', bin: 'cli.js' }),
+    );
+    writeFileSync(path.join(tempDir, 'cli.js'), 'export function main() {}\n');
+
+    try {
+      const result = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [binPath, 'app', 'init', '--print'],
+          {
+            cwd: tempDir,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: {
+              HOME: tempDir,
+              CONFIG_DIR: configDir,
+              PATH: process.env.PATH,
+              WHARFIE_DISABLE_UPDATE_CHECK: '1',
+            },
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => {
+          stdout += String(chunk);
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += String(chunk);
+        });
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('wharfie app init blocked waiting for stdin EOF'));
+        }, 15_000);
+        child.on('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        child.on('exit', (code) => {
+          clearTimeout(timer);
+          resolve({ code, stdout, stderr });
+        });
+      });
+
+      expect(result).toEqual({
+        code: 0,
+        stdout: expect.stringContaining("id: 'probe-cli'"),
+        stderr: '',
+      });
+      expect(existsSync(configDir)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

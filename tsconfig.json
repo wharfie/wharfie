@@ -36,6 +36,7 @@
     "scripts/run-aws-host-retained-storage-host-preflight-sea-linux-docker.js",
     "scripts/sea-inspector.js",
     "scripts/verify-package-contents.js",
+    "scripts/verify-app-init.js",
     "scripts/verify-magnetic-first-run.js",
     "scripts/verify-provider-boundary.js",
     "scripts/verify-provider-free-sea.js",
