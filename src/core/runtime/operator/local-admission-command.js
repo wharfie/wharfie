@@ -41,7 +41,7 @@ import {
 /**
  * Never expose a sealed input or infer an admission from the cron expression.
  * The last matching slot is shown only with its retained occurrence record.
- * @param {ReturnType<typeof createScheduleControl>} store - Read-only schedule store.
+ * @param {ReturnType<typeof createScheduleControl> | null} store - Read-only schedule store, or confirmed absent.
  * @param {import('../manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
  * @param {number} minute - Observed UTC minute.
  * @param {boolean} [carry] - The reviewed handoff preserves this calendar.
@@ -54,7 +54,7 @@ export async function inspectScheduleWindow(
   carry = false,
 ) {
   const { appId, scheduleId, scheduleDefinition, definitionId } = binding;
-  const cursor = await store.getCursor({ appId, scheduleId });
+  const cursor = await store?.getCursor({ appId, scheduleId });
   const matches =
     cursor?.definitionId === definitionId &&
     cursor.revisionId === binding.revisionId;
@@ -78,7 +78,12 @@ export async function inspectScheduleWindow(
     cursor?.loginOccurrenceId !== undefined &&
     (previous === null || cursor.loginScheduledAt >= previous);
   let last = null;
-  if (cursor && (matches || carry) && (lastWasLogin || previous !== null)) {
+  if (
+    store &&
+    cursor &&
+    (matches || carry) &&
+    (lastWasLogin || previous !== null)
+  ) {
     const occurrenceId = lastWasLogin
       ? cursor.loginOccurrenceId
       : createScheduleOccurrenceId({

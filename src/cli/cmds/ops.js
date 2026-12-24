@@ -2,6 +2,7 @@ import { Command } from 'commander';
 
 import { createExecutionLedgerOperatorCommands } from '../../core/runtime/operator/execution-ledger-operator.js';
 import { createLocalAdmissionCommand } from '../../core/runtime/operator/local-admission-command.js';
+import { createOperatorStatusCommand } from '../../core/runtime/operator/operator-status-command.js';
 import { loadPreparedDurableExecution } from '../app/load-durable-execution.js';
 import { createSourceCoordinatorAuthorityCommand } from './ops_cmds/coordinator.js';
 import { createSourceExecutionLedgerHistoryCommand } from './ops_cmds/list.js';
@@ -31,6 +32,12 @@ export function createSourceOpsCommand() {
 
   return new Command('ops')
     .description('Durable execution-ledger operator commands')
+    .addCommand(
+      createOperatorStatusCommand({
+        loadExecution: loadPreparedDurableExecution,
+        includeDirOption: true,
+      }),
+    )
     .addCommand(createSourceExecutionLedgerHistoryCommand())
     .addCommand(createSourceExecutionLedgerActivityLogCommand())
     .addCommand(createSourceExecutionLedgerRunOutputCommand())

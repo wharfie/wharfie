@@ -29,7 +29,9 @@ export function createProgram(options = {}) {
   program.addCommand(createSourceAppCommand());
   program.addCommand(createSourceOpsCommand());
 
-  program.hook('preAction', async () => {
+  program.hook('preAction', async (_program, command) => {
+    // Status can inspect an uninitialized machine without creating CLI roots.
+    if (command.parent?.name() === 'ops' && command.name() === 'status') return;
     await pathsModule.createWharfiePaths();
     process.env.CONFIG_DIR = pathsModule.config;
   });
