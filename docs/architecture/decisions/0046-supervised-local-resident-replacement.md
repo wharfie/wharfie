@@ -40,7 +40,11 @@ and restoration of the whole control store are outside this contract.
    the exclusive control-store holder, match the exact authority and
    adoption, preflight destination identity and authority floor, require
    kernel-confirmed absence of both PID and group and prove both session
-   endpoints absent. A changed boot or parent, stale proof, reused PID,
+   endpoints absent. For a killed resident, the parent may start its one
+   replacement while the pinned helper group is still handling lease EOF.
+   After confirming resident death, allow up to five seconds for that group
+   to disappear under the exclusive lock. Only `ESRCH` proves absence.
+   A changed boot or parent, stale proof, reused PID,
    uncertain probe or replaced store requires inspection. A clean release
    requires no retained service owner and uses ordinary acquisition.
 4. For `ACTIVE`, require the matching durable resident owner. Verify local

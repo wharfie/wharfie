@@ -12,18 +12,34 @@ const STOP_TIMEOUT_MS = 5_000;
 // process signals a remembered PID. The command cannot inherit the lease,
 // private status pipe (fd 3) or environment input (fd 4). Never interpolate
 // authored values into this program.
+//
+// The host learns that a command ended only from the status pipe, which the
+// leader also holds open. So one subshell always waits and reports, even if
+// the command sends TERM to its whole group. It catches TERM instead of
+// ignoring it: a command inherits an ignored signal, but not a caught one. A
+// nested subshell sets the environment and becomes the command. A shell may
+// exit there instead of exporting a readonly name. That is a status too.
 const SUPERVISOR = String.raw`
 IFS= read -r start || exit 1
 [ "$start" = start ] || exit 1
 (
-  while IFS= read -r item <&4; do
-    if [ -z "$item" ]; then
-      "$@" 3>&- 4<&-
-      printf '%d\n' "$?" >&3
-      exit
-    fi
-    export "$item" || exit 1
-  done
+  trap : TERM
+  (
+    while IFS= read -r item <&4; do
+      if [ -z "$item" ]; then
+        # The executable is absolute. Only a deferred assignment can precede
+        # it, kept in the shell's positional parameters until the last read.
+        case "$1" in item=*) export "$1" || exit 125; shift ;; esac
+        exec "$@" 4<&-
+      fi
+      case "$item" in
+        item=*) set -- "$item" "$@" ;;
+        *) export "$item" || exit 125 ;;
+      esac
+    done
+    exit 125
+  ) 3>&-
+  printf '%d\n' "$?" >&3
 ) </dev/null &
 trap '' TERM
 IFS= read -r stop || :
@@ -93,11 +109,15 @@ function normalizeRequest(request) {
  * A reaped leader alone says nothing about a grandchild still holding a lock.
  * Only ESRCH proves absence. Allow the system reaper time to collect orphans.
  * @param {number} pid - Original detached leader.
- * @param {number} until - Monotonic confirmation deadline.
+ * @param {{until?: number, parentPid?: number}} options - Existing monotonic deadline or the surviving supervisor to monitor during replacement.
  * @returns {Promise<void>}
  */
-async function confirmGroupExit(pid, until) {
+export async function confirmGroupExit(
+  pid,
+  { until = performance.now() + STOP_TIMEOUT_MS, parentPid },
+) {
   for (;;) {
+    if (parentPid !== undefined && process.ppid !== parentPid) break;
     try {
       process.kill(-pid, 0);
     } catch (error) {
@@ -144,6 +164,13 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
       stdio: ['pipe', 'pipe', 'ignore', 'pipe', 'pipe'],
     },
   );
+  if (!child.stdio) {
+    // Out of descriptors, Node returns a child without pipes and emits the
+    // error on a later tick. Nothing was launched. Consume that event, which
+    // would otherwise end the host, and report no OS detail.
+    child.once('error', () => {});
+    throw new Error('Activity helper launch failed.');
+  }
   const [lease, stdout, , status, environment] =
     /** @type {[import('node:stream').Writable, import('node:stream').Readable, null, import('node:stream').Readable, import('node:stream').Writable]} */ (
       child.stdio
@@ -239,7 +266,7 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
         resolve({ ok: false, reason: 'failed' });
         return;
       }
-      confirmGroupExit(child.pid, until).then(() => {
+      confirmGroupExit(child.pid, { until }).then(() => {
         if (exitStatus !== '0\n') failure ??= 'failed';
         resolve(
           failure

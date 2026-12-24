@@ -542,6 +542,8 @@ the installed Linux `service` commands.
 Restart requires the same boot, supervisor, revision and physical stores,
 the exact durable authority and readiness records, exclusive ownership and
 confirmed teardown of the old process, helper group and both endpoints.
+After a killed worker exits, the replacement allows up to five seconds
+for its helper group to finish shutting down. It never signals a saved PID.
 See [ADR 0046](../architecture/decisions/0046-supervised-local-resident-replacement.md).
 An abandoned attempt stays uncertain and conflicting writers stay queued.
 

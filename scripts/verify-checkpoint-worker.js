@@ -1225,33 +1225,28 @@ async function exerciseSupervision(root, artifact) {
       writeFileSync(profile, retained);
       locked.close();
     }
-    process.kill(group, 'SIGCONT');
-    suspended = 0;
-    await until(() => {
-      try {
-        process.kill(-group, 0);
-      } catch (error) {
-        return /** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH';
-      }
-      return false;
-    });
-    const db = new DatabaseSync(join(cwd, 'helper.db'));
-    try {
-      db.exec('BEGIN IMMEDIATE; ROLLBACK');
-    } finally {
-      db.close();
-    }
     const copy = join(cwd, 'copy.json');
     copyFileSync(profile, copy);
     refused([...args.slice(0, -1), copy]);
     assert.deepEqual(authority(), prior);
+    // Start replacement while the prior group still exists. The replacement,
+    // not the verifier, must wait for the lease-EOF shutdown to finish.
     const contenders = [launch(args), launch(args)];
+    process.kill(group, 'SIGCONT');
+    suspended = 0;
     await until(() => contenders.some(({ child }) => child.exitCode !== null));
     const loser = contenders.find(({ child }) => child.exitCode !== null);
     const winner = contenders.find(({ child }) => child.exitCode === null);
     assert.ok(loser && winner);
     assert.deepEqual(await loser.closed, [78, null]);
     await until(() => inspect(runId).run.status === 'BLOCKED');
+    assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' });
+    const db = new DatabaseSync(join(cwd, 'helper.db'));
+    try {
+      db.exec('BEGIN IMMEDIATE; ROLLBACK');
+    } finally {
+      db.close();
+    }
     const replacement = authority();
     assert.equal(replacement.status, 'ACTIVE');
     assert.equal(replacement.epoch, prior.epoch + 1);

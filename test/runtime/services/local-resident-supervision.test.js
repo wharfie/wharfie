@@ -135,9 +135,15 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
   // Only simulate the previous host disappearing. The endpoints, control
   // authority, adoption records, destination and on-disk profile are real.
   const kill = process.kill;
+  const groupProbes = /** @type {string[]} */ ([]);
   const probe = jest
     .spyOn(process, 'kill')
     .mockImplementation((pid, signal) => {
+      if (pid === -0x7fffffff && signal === 0 && groupProbes.length) {
+        const state = groupProbes.shift();
+        if (state === 'alive') return true;
+        throw Object.assign(new Error('reaping'), { code: state });
+      }
       if ((pid === process.pid || pid === -0x7fffffff) && signal === 0) {
         throw Object.assign(new Error('gone'), { code: 'ESRCH' });
       }
@@ -223,14 +229,25 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
           await expect((await open()).inspect(context)).rejects.toThrow(
             /proof/,
           );
-          await localActivityWorkerGuard.run(new AbortController(), () =>
-            clean.arm(authority, readiness, second.ownership),
+          await localActivityWorkerGuard.run(
+            new AbortController(),
+            async () => {
+              await clean.arm(authority, readiness, second.ownership);
+              const pin =
+                localActivityWorkerGuard.getStore()?.beforeHelperStart;
+              if (!pin) throw new Error('Missing helper launch barrier.');
+              await pin(0x7fffffff);
+            },
           );
           await expect((await open()).inspect(context)).rejects.toThrow(
             /proof/,
           );
           await second.commandSession.release();
+          // The replacement can arrive between lease EOF and the host OS
+          // reaping the last helper descendant. Only ESRCH proves exit.
+          groupProbes.push('alive', 'EPERM', 'ESRCH');
           const observed = await (await open()).inspect(context);
+          expect(groupProbes).toEqual([]);
           if (!observed) throw new Error('Expected an ACTIVE predecessor.');
           expect(() =>
             consumeSupervisedPredecessor(observed, { ...context }),

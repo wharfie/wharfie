@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 
+import { confirmGroupExit } from '../../lib/code-execution/activity-helper.js';
 import { getLocalAppStorageLayout } from '../../lib/config/local-app-storage-context.js';
 import { readLmdbHolderLockIdentity } from '../../lib/db/lmdb-holder-lock.js';
 import {
@@ -251,9 +252,9 @@ function gone(target) {
  * @param {Record<string, any>} record - Validated private witness.
  * @param {ReturnType<typeof observeHost>} current - Observed OS scope.
  * @param {(target: number) => boolean} [absent] - Conservative process probe.
- * @returns {boolean} - Whether physical teardown is proved in this scope.
+ * @returns {boolean} - Whether the resident is gone and any group ID is safe to probe.
  */
-export function stoppedSupervisedOwner(record, current, absent = gone) {
+function stoppedResident(record, current, absent = gone) {
   return (
     record.machine === current.machine &&
     record.boot === current.boot &&
@@ -265,8 +266,20 @@ export function stoppedSupervisedOwner(record, current, absent = gone) {
     (record.group === null ||
       (Number.isSafeInteger(record.group) &&
         record.group > 1 &&
-        record.group <= 0x7fffffff &&
-        absent(-record.group)))
+        record.group <= 0x7fffffff))
+  );
+}
+
+/**
+ * @param {Record<string, any>} record - Validated private witness.
+ * @param {ReturnType<typeof observeHost>} current - Observed OS scope.
+ * @param {(target: number) => boolean} [absent] - Conservative process probe.
+ * @returns {boolean} - Whether both the resident and its entire group are gone.
+ */
+export function stoppedSupervisedOwner(record, current, absent = gone) {
+  return (
+    stoppedResident(record, current, absent) &&
+    (record.group === null || absent(-record.group))
   );
 }
 
@@ -407,7 +420,19 @@ export async function openLocalResidentSupervision(options) {
             digest(owner) !== prior.ownerId) ||
         adopted.coordinatorId !== current.coordinatorId ||
         adopted.authorityId !== current.authorityId ||
-        adopted.epoch !== current.epoch ||
+        adopted.epoch !== current.epoch
+      ) {
+        refuse();
+      }
+      // The surviving parent can replace a killed worker before its helper
+      // group finishes lease-EOF shutdown. Wait only for that exact group
+      // after proving the resident is gone, never for a live resident.
+      if (!released && prior.group !== null) {
+        if (!stoppedResident(prior, host)) refuse();
+        await confirmGroupExit(prior.group, { parentPid });
+        if (prior.volume !== volume()) refuse();
+      }
+      if (
         !stoppedSupervisedOwner(prior, host) ||
         !(await localSessionEndpointsAbsent({
           serviceId,
