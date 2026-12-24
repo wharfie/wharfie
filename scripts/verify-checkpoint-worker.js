@@ -21,7 +21,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { createControlDBClient } from '../src/core/lib/config/db.js';
-import { readLmdbHolderRecord } from '../src/core/lib/db/lmdb-holder-lock.js';
+import {
+  LocalStoreBusyError,
+  readLmdbHolderRecord,
+  tryAcquireLmdbHolderLock,
+} from '../src/core/lib/db/lmdb-holder-lock.js';
 import { createScheduleControl } from '../src/core/lib/db/tables/schedule-control.js';
 import { createWorkflowRunId } from '../src/core/lib/ledger/workflow-execution-contract.js';
 import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
@@ -1266,8 +1270,8 @@ async function exerciseSupervision(root, artifact) {
     copyFileSync(profile, copy);
     refused([...args.slice(0, -1), copy]);
     assert.deepEqual(authority(), prior);
-    // Keep the group stopped until one replacement holds the store and the
-    // competing process has been refused. The winner must wait for lease EOF.
+    // Keep the lease watcher stopped until one replacement holds the store
+    // and the competing process has been refused.
     const contenders = [launch(args), launch(args)];
     await until(() => contenders.some(({ child }) => child.exitCode !== null));
     const loser = contenders.find(({ child }) => child.exitCode !== null);
@@ -1278,9 +1282,22 @@ async function exerciseSupervision(root, artifact) {
       appId: 'checkpoint-worker',
       dataRoot: env.WHARFIE_DATA_ROOT,
     });
-    assert.equal(
-      readLmdbHolderRecord(join(controlPath, 'lmdb'))?.pid,
-      winner.child.pid,
+    const store = join(controlPath, 'lmdb');
+    // Host endpoint contention can refuse the other process before the
+    // winner opens LMDB. Wait for its record, then prove actual exclusion.
+    assert.ok(winner.child.pid);
+    await until(() => {
+      assert.equal(winner.child.exitCode, null);
+      assert.equal(winner.child.signalCode, null);
+      return readLmdbHolderRecord(store)?.pid === winner.child.pid;
+    });
+    assert.throws(
+      () =>
+        tryAcquireLmdbHolderLock(store, {
+          exclusive: false,
+          readOnly: true,
+        })?.release(),
+      LocalStoreBusyError,
     );
     assert.equal(readFileSync(profile, 'utf8'), retained);
     process.kill(group, 'SIGCONT');
