@@ -10,6 +10,7 @@ belong to your application. `<app> wharfie …` selects its operator commands.
 - [Start a workflow](#start-a-durable-workflow) or [run a local resident](#run-a-local-resident).
 - [Check worker readiness, outstanding work and schedules](operator-status.md).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
+- [Back up a stopped packaged app and restore it after machine loss](backup-restore.md).
 - [Inspect runs and output](#inspect-runs-and-output) or [reconcile an uncertain effect](#reconcile-an-uncertain-effect).
 - [Deploy on AWS or Hetzner](#try-the-experimental-deployment-lifecycle).
 

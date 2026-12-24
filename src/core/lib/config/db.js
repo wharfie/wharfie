@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import paths from '../paths.js';
@@ -10,6 +10,7 @@ import {
 import { assertDomainSeparatedSha256Id } from '../../runtime/content-id.js';
 import { assertLogicalId } from '../../runtime/logical-id.js';
 import { getLocalAppStorageLayout } from './local-app-storage-context.js';
+import { localPayloadStoreId } from './local-payload-identity.js';
 
 export const DYNAMODB_RVN_COORDINATOR_AUTHORITY_PROFILE = 'dynamodb-rvn-v1';
 export const COORDINATOR_AUTHORITY_MAX_TIMER_MS = 2_147_483_647;
@@ -429,11 +430,10 @@ export function resolveExecutionPayloadStoreId(
   if (configured && String(configured).trim()) {
     return String(configured).trim();
   }
-  const digest = createHash('sha256')
-    .update(resolve(payloadPath), 'utf8')
-    .digest('hex');
-  // `payload-` plus 55 hex characters is the 63-character logical-ID limit.
-  return `payload-${digest.slice(0, 55)}`;
+  return localPayloadStoreId(
+    payloadPath,
+    getLocalAppStorageLayout()?.payloadPath === payloadPath,
+  );
 }
 
 /**

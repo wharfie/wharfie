@@ -337,6 +337,8 @@ describe('LMDB open choke point', () => {
     //   exclusive lock between stop and start) and drops it before every
     //   systemctl stop and start.
     // - systemd-user-service-manager readRuntimeState: read-only, routes.
+    // - cold-checkpoint-history: read-only on a private copy, never on
+    //   the source (which is copied under an exclusive holder lock).
     expect(
       countBySourceFile(
         /\b(?:createControlDBClient|createControlDB|createDB)\((?!\s*\))/g,
@@ -344,6 +346,7 @@ describe('LMDB open choke point', () => {
     ).toEqual({
       // The definition, plus the reroute after a lost host (read-only).
       'src/core/lib/config/db.js': 2,
+      'src/core/runtime/cold-checkpoint-history.js': 1,
       'src/core/runtime/operator/coordinator-authority-command.js': 1,
       'src/core/runtime/operator/execution-ledger-store.js': 3,
       'src/core/runtime/services/systemd-user-service-manager.js': 4,
