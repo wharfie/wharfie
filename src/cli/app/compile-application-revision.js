@@ -317,10 +317,13 @@ function createSourceExcludedPaths(appDir, options = {}) {
 
 /**
  * @param {string} logicalPath - Canonical app-relative path.
- * @param {Set<string>} excludedPaths - Exact excluded files/directories.
+ * @param {Set<string>} [excludedPaths] - Exact excluded files/directories.
  * @returns {boolean} - Whether the path is excluded by itself or an ancestor.
  */
-function isSourcePathExcluded(logicalPath, excludedPaths) {
+export function isSourcePathExcluded(
+  logicalPath,
+  excludedPaths = SOURCE_ALWAYS_EXCLUDED_PATHS,
+) {
   for (const excludedPath of excludedPaths) {
     if (
       logicalPath === excludedPath ||

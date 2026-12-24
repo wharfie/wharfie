@@ -29,7 +29,8 @@ export function createProgram(options = {}) {
   program.addCommand(createSourceAppCommand());
   program.addCommand(createSourceOpsCommand());
 
-  program.hook('preAction', async () => {
+  program.hook('preAction', async (_, command) => {
+    if (command.name() === 'init') return;
     await pathsModule.createWharfiePaths();
     process.env.CONFIG_DIR = pathsModule.config;
   });
@@ -54,7 +55,8 @@ export async function main(argv = process.argv) {
     return;
   }
 
-  if (!process.stdin.isTTY) {
+  const initializing = argv[2] === 'app' && argv[3] === 'init';
+  if (!initializing && !process.stdin.isTTY) {
     process.env.stdin = '';
     process.stdin.on('readable', () => {
       const chunk = process.stdin.read();

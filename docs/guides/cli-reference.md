@@ -29,6 +29,12 @@ as shorthand for `node ./bin/wharfie` from the repository root.
 
 ## Create an app
 
+With the development builder in an existing ESM npm project, run
+`wharfie app init [--entry <file>] [--id <id>] [--durable <export>] [--print]`.
+It uses the sole npm bin and package name by default. `--print` previews source
+even when a manifest exists. See [Bring an existing CLI](existing-cli.md) for
+the supported export shapes and the path to a one-step workflow.
+
 Create an ordinary module with a named `main` export:
 
 ```js
