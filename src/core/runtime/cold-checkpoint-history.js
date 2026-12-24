@@ -1,4 +1,5 @@
-import { lstatSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import {
   APPLICATION_STATE_TABLE_NAME,
   createApplicationStateDBClient,
@@ -44,8 +45,38 @@ import { validateExecutionPayloadReference } from './execution-payload.js';
 
 export const MAX_CHECKPOINT_PAYLOADS = 50000;
 
+// The local payload store publishes `.<payloadId>.<pid>.<uuid>.tmp` by link.
+const PAYLOAD_TEMPORARY = /^\.[^/]+\.\d+\.[0-9a-f-]{36}\.tmp$/;
+
 /** Only fixed messages from this boundary are safe to show on refusal. */
 export class CheckpointRefusal extends Error {}
+
+/**
+ * A worker killed between linking a payload and removing its temporary name
+ * leaves one harmless extra link forever. Accept it only when every extra link
+ * is such a name in the same directory; any other alias is still refused.
+ * @param {string} file - Content-addressed payload path.
+ * @param {import('node:fs').Stats} stats - Observation of that path.
+ * @returns {void} - Refuses anything except an owned, unaliased payload.
+ */
+export function checkPayloadFile(file, stats) {
+  let links = stats.nlink;
+  if (stats.isFile() && links > 1) {
+    const directory = dirname(file);
+    for (const name of readdirSync(directory)) {
+      if (name === basename(file) || !PAYLOAD_TEMPORARY.test(name)) continue;
+      const leftover = lstatSync(join(directory, name), {
+        throwIfNoEntry: false,
+      });
+      if (leftover?.dev === stats.dev && leftover.ino === stats.ino) links -= 1;
+    }
+  }
+  if (!stats.isFile() || links !== 1 || stats.uid !== process.geteuid?.()) {
+    throw new CheckpointRefusal(
+      'Expected owned regular payload files without links.',
+    );
+  }
+}
 
 /**
  * Holders alone cannot distinguish a clean stop from a killed coordinator.
@@ -177,6 +208,11 @@ export async function verifyColdHistory(layout, identity, hasState) {
     storeId: payloadStoreId,
   });
   const payloads = new Set();
+  /**
+   * The ledger redacts every payload read failure. Retain our own refusal.
+   * @type {unknown}
+   */
+  let refusal;
   const db = await createControlDBClient('lmdb', {
     path: layout.controlPath,
     readOnly: true,
@@ -194,17 +230,16 @@ export async function verifyColdHistory(layout, identity, hasState) {
         },
         async readBytes(value) {
           const reference = validateExecutionPayloadReference(value);
-          const stats = lstatSync(store.getPath(reference));
-          if (
-            !stats.isFile() ||
-            stats.nlink !== 1 ||
-            stats.uid !== process.geteuid?.()
-          ) {
-            throw new CheckpointRefusal('Unsafe payload file.');
-          }
-          payloads.add(reference.digest.value);
-          if (payloads.size > MAX_CHECKPOINT_PAYLOADS) {
-            throw new CheckpointRefusal('Checkpoint payload limit exceeded.');
+          const file = store.getPath(reference);
+          try {
+            checkPayloadFile(file, lstatSync(file));
+            payloads.add(reference.digest.value);
+            if (payloads.size > MAX_CHECKPOINT_PAYLOADS) {
+              throw new CheckpointRefusal('Checkpoint payload limit exceeded.');
+            }
+          } catch (error) {
+            if (error instanceof CheckpointRefusal) refusal ??= error;
+            throw error;
           }
           return await store.readBytes(reference);
         },
@@ -271,12 +306,19 @@ export async function verifyColdHistory(layout, identity, hasState) {
         },
       },
     });
+    if (history.unsettledEffects) {
+      throw new CheckpointRefusal(
+        'Reconcile unsettled application-state effects before backup.',
+      );
+    }
     assertSettledApplicationStateHistory(history);
     return {
       payloadStoreId,
       payloads: [...payloads].sort(),
       runs: history.visitedRuns,
     };
+  } catch (error) {
+    throw refusal ?? error;
   } finally {
     await db.close();
   }

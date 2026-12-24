@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -396,6 +397,65 @@ it('recovers a completed run before any application-state store was needed', asy
       { readOnly: true },
     ),
   );
+});
+
+it('backs up past a killed payload publisher and a never-used state directory, but no other alias', async () => {
+  const source = layout('original');
+  await withLocalAppStorageLayout(source, () =>
+    withExecutionLedger((ledger, context) =>
+      withExecutionLedgerCoordinatorAuthority({
+        appId,
+        ledger,
+        context,
+        coordinatorId: 'one-shot',
+        async handler(bound) {
+          await bound.createWorkflowRun({
+            runId,
+            appId,
+            revisionId,
+            actor,
+            transitionId: 'admit',
+            workflowId: 'timer-only',
+            input: {},
+            callerMetadata: {},
+            definition: { steps: [{ id: 'wait', kind: 'timer', delayMs: 10 }] },
+          });
+        },
+      }),
+    ),
+  );
+  // `service` commands create this directory before any resident starts.
+  mkdirSync(source.applicationStatePath, { mode: 0o700 });
+  // Local publication links its temporary name, then a SIGKILL skips cleanup.
+  const dir = join(source.payloadPath, 'sha256');
+  const payload = join(dir, readdirSync(dir)[0]);
+  linkSync(
+    payload,
+    join(
+      dir,
+      `.payload.4242.${'0'.repeat(8)}-0000-4000-8000-${'0'.repeat(12)}.tmp`,
+    ),
+  );
+  const alias = join(dir, 'alias');
+  linkSync(payload, alias);
+  await expect(backup()).rejects.toThrow(/payload files without links/);
+  unlinkSync(alias);
+  const receipt = await backup();
+  await restore(receipt.manifestSha256);
+  const target = layout('fresh');
+  expect(existsSync(target.applicationStatePath)).toBe(false);
+  for (const name of readdirSync(join(target.payloadPath, 'sha256'))) {
+    expect(name).not.toMatch(/tmp/);
+    expect(lstatSync(join(target.payloadPath, 'sha256', name)).nlink).toBe(1);
+  }
+});
+
+it('reports an oversized healthy store as a limit, not as corruption', async () => {
+  await seed();
+  const data = join(layout('original').controlPath, 'lmdb/data.mdb');
+  truncateSync(data, 512 * 1024 ** 2 + 1);
+  await expect(backup()).rejects.toThrow(/size limit exceeded/);
+  expect(readdirSync(root)).toEqual(['original']);
 });
 
 it('requires all explicit confirmations and an explicit destination', async () => {

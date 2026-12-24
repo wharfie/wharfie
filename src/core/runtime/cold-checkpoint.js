@@ -28,6 +28,7 @@ import { APPLICATION_STATE_SNAPSHOT_MAX_BYTES } from './application-state-snapsh
 import {
   CheckpointRefusal,
   MAX_CHECKPOINT_PAYLOADS,
+  checkPayloadFile,
   verifyColdHistory,
 } from './cold-checkpoint-history.js';
 import { EXECUTION_PAYLOAD_MAX_BYTES } from './execution-payload.js';
@@ -47,11 +48,17 @@ const READ_FLAGS =
  * @typedef {{size: number, digest: string}} Part
  * @typedef {{createdAt: number, payloadStoreId: string, control: Part, state: Part | null, payloads: Part[]}} Contents
  * @typedef {{identity: Identity, layout: Layout, file: string}} Request
+ * @typedef {{manifestSha256: string, createdAt: number, runs: number}} Receipt
  */
 
 /** @returns {never} - Redacted integrity refusal. */
 function invalid() {
   throw new CheckpointRefusal('Invalid, incomplete or corrupt checkpoint.');
+}
+
+/** @returns {never} - A healthy source that version 1 cannot carry. */
+function tooLarge() {
+  throw new CheckpointRefusal('Checkpoint size limit exceeded.');
 }
 
 /**
@@ -71,7 +78,7 @@ function checkParent(path) {
     (stats.mode & 0o022) !== 0
   ) {
     throw new CheckpointRefusal(
-      'Use an absolute physical path under a directory you own.',
+      'Use an absolute physical path under a directory you own and others cannot write.',
     );
   }
 }
@@ -127,22 +134,19 @@ function checkFile(stats) {
 /**
  * @param {string} file - Source file.
  * @param {number} max - Inclusive size bound.
+ * @param {(stats: import('node:fs').Stats) => void} [check] - File policy.
  * @returns {{fd: number, size: number}} - Checked, held descriptor.
  */
-function openSource(file, max) {
+function openSource(file, max, check = checkFile) {
   const entry = lstatSync(file);
-  checkFile(entry);
+  check(entry);
   const fd = openSync(file, READ_FLAGS);
   try {
     const stats = fstatSync(fd);
-    checkFile(stats);
-    if (
-      stats.dev !== entry.dev ||
-      stats.ino !== entry.ino ||
-      !stats.size ||
-      stats.size > max
-    )
+    check(stats);
+    if (stats.dev !== entry.dev || stats.ino !== entry.ino || !stats.size)
       invalid();
+    if (stats.size > max) tooLarge();
     return { fd, size: stats.size };
   } catch (error) {
     closeSync(fd);
@@ -264,7 +268,7 @@ function encode(identity, contents) {
       payloads: contents.payloads,
     }),
   );
-  if (bytes.length > MAX_MANIFEST) invalid();
+  if (bytes.length > MAX_MANIFEST) tooLarge();
   return bytes;
 }
 
@@ -272,10 +276,10 @@ function encode(identity, contents) {
  * @param {number} fd - Empty private archive.
  * @param {Request} request - Exact source scope.
  * @param {boolean} hasState - Whether the application volume exists.
- * @returns {Promise<{manifestSha256: string, createdAt: number, runs: number}>} - Public export evidence.
+ * @returns {Promise<Receipt>} - Public export evidence.
  */
 async function writeArchive(fd, { identity, layout }, hasState) {
-  const { payloadStoreId, payloads, runs } = await verifyColdHistory(
+  const { payloadStoreId, payloads, ...evidence } = await verifyColdHistory(
     layout,
     identity,
     hasState,
@@ -285,13 +289,14 @@ async function writeArchive(fd, { identity, layout }, hasState) {
   /**
    * @param {string} file - Exact source.
    * @param {number} max - Maximum length.
+   * @param {(stats: import('node:fs').Stats) => void} [check] - File policy.
    * @returns {Part} - Emitted descriptor.
    */
-  function append(file, max) {
-    const source = openSource(file, max);
+  function append(file, max, check) {
+    const source = openSource(file, max, check);
     try {
       total += source.size;
-      if (total > MAX_ARCHIVE) invalid();
+      if (total > MAX_ARCHIVE) tooLarge();
       return copy(source.fd, 0, source.size, fd);
     } finally {
       closeSync(source.fd);
@@ -305,15 +310,15 @@ async function writeArchive(fd, { identity, layout }, hasState) {
       ? append(join(layout.applicationStatePath, 'lmdb/data.mdb'), MAX_STORE)
       : null,
     payloads: payloads.map((digest) => {
-      const part = append(
-        join(layout.payloadPath, 'sha256', digest),
-        EXECUTION_PAYLOAD_MAX_BYTES,
+      const file = join(layout.payloadPath, 'sha256', digest);
+      const part = append(file, EXECUTION_PAYLOAD_MAX_BYTES, (stats) =>
+        checkPayloadFile(file, stats),
       );
       if (part.digest !== digest) invalid();
       return part;
     }),
   });
-  if (total + manifest.length + 4 > MAX_ARCHIVE) invalid();
+  if (total + manifest.length + 4 > MAX_ARCHIVE) tooLarge();
   const trailer = Buffer.alloc(4);
   trailer.writeUInt32BE(manifest.length);
   writeFileSync(fd, manifest);
@@ -322,7 +327,7 @@ async function writeArchive(fd, { identity, layout }, hasState) {
   return {
     manifestSha256: createHash('sha256').update(manifest).digest('hex'),
     createdAt,
-    runs,
+    ...evidence,
   };
 }
 
@@ -353,7 +358,11 @@ export async function backupColdCheckpoint(request) {
   let stage;
   try {
     control = hold(layout.controlPath);
-    const hasState = directory(layout.applicationStatePath);
+    // Service management creates this directory before first use. Without an
+    // LMDB root nothing was stored; retained evidence still rejects a loss.
+    const hasState =
+      directory(layout.applicationStatePath) &&
+      directory(join(layout.applicationStatePath, 'lmdb'));
     if (hasState) state = hold(layout.applicationStatePath);
     if (directory(layout.payloadPath))
       directory(join(layout.payloadPath, 'sha256'));
@@ -517,7 +526,7 @@ function unpack(fd, contents, layout) {
  * tree. One rename publishes all stores together; never merge or auto-resume
  * an interrupted attempt (even an empty reservation).
  * @param {Request & {manifestSha256: string}} request - Fresh explicit root and trusted export receipt.
- * @returns {Promise<{manifestSha256: string, createdAt: number, runs: number}>} - Restored, still stopped.
+ * @returns {Promise<Receipt>} - Restored, still stopped.
  */
 export async function restoreColdCheckpoint(request) {
   const { identity, layout, file, manifestSha256 } = request;
