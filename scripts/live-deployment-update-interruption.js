@@ -10,6 +10,7 @@ import { createDeploymentOpenSshTransport } from '../src/core/runtime/deployment
 import { readDeploymentSshHostKey } from '../src/core/runtime/deployment-ssh-host-key.js';
 import { createDeploymentSshIdentityStore } from '../src/core/runtime/deployment-ssh-identity.js';
 import {
+  prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   validateSingleNodeDeploymentJournal,
 } from '../src/core/runtime/single-node-deployment-journal.js';
@@ -136,8 +137,8 @@ async function readProcessCommand(pid) {
 
 /**
  * Hold the submitting controller when its exact target-status SSH child starts.
- * Production starts this child only after convergence has returned and proved
- * the target active. Waiting for that frontier avoids stopping the controller
+ * Require the pending journal to distinguish the post-convergence child
+ * from rollback's read-only preflight. Waiting for that frontier avoids stopping the controller
  * while convergence still depends on its stdin or pipe progress, and lets it
  * release the guest service lock before the independent observer needs that
  * lock. SIGSTOP affects only our controller, so the local journal cannot settle
@@ -236,12 +237,13 @@ export async function interruptLiveDeploymentUpdate(
     assert.equal(prior.phase, 'active');
     assert.equal(prior.release.transition, null);
     assert.ok(prior.release.current?.activation && prior.sshHost);
-    const pending = prepareSingleNodeDeploymentReleaseUpdate(
-      prior,
-      options.targetDesired,
-    );
-    assert.ok(pending.release.transition);
-    const target = pending.release.transition.target.desired;
+    const rollback = options.rollback === true;
+    let pending = rollback
+      ? prior
+      : prepareSingleNodeDeploymentReleaseUpdate(prior, options.targetDesired);
+    const target = rollback
+      ? prior.release.rollback.desired
+      : pending.release.transition.target.desired;
     sameJson(await options.readJournal(), prior);
     diagnostic.faultStage = 'read-identity';
     const identity = await (
@@ -298,6 +300,7 @@ export async function interruptLiveDeploymentUpdate(
         'wharfie',
         'service',
         'status',
+        ...(rollback ? ['--retained-transition'] : []),
         '--json',
       ],
       stdin: null,
@@ -314,7 +317,7 @@ export async function interruptLiveDeploymentUpdate(
       [
         'wharfie',
         'deployment',
-        'update',
+        rollback ? 'rollback' : 'update',
         '--deployment-instance',
         prior.deploymentInstanceId,
         '--data-root',
@@ -401,6 +404,16 @@ export async function interruptLiveDeploymentUpdate(
           continue;
         diagnostic.faultStage = 'read-child-command';
         if ((await command(candidate.pid)) !== expectedCommand) continue;
+        if (rollback) {
+          const snapshot = await options.readJournal();
+          if (snapshot.journalId === prior.journalId) continue;
+          pending = prepareSingleNodeDeploymentReleaseRollback(
+            prior,
+            snapshot.release.rollbackRequestId,
+          );
+          sameJson(snapshot, pending);
+          if ((await command(candidate.pid)) !== expectedCommand) continue;
+        }
         checkRunning();
         diagnostic.faultStage = 'pause-controller';
         signalProcess(pid, 'SIGSTOP');

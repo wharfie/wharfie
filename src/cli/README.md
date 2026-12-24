@@ -272,7 +272,8 @@ log tail/search remain unsupported.
 
 Package a cloud-capable operator SEA with `wharfie app package
 --self-deployable`. Its packaged deployment surface deliberately has only
-AWS and Hetzner preview, apply, status, update, recover, exec, coordinator, and destroy:
+AWS and Hetzner preview, apply, status, update, rollback, recover, exec,
+coordinator, and destroy:
 
 ```text
 <app> wharfie deployment preview --deployment <logical-id> --provider aws --region <region> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
@@ -281,6 +282,7 @@ AWS and Hetzner preview, apply, status, update, recover, exec, coordinator, and 
 <app> wharfie deployment apply --deployment <logical-id> --provider hetzner --location <name> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
 <next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
 <app> wharfie deployment coordinator inspect --deployment-instance <id> [--data-root <absolute>] [--json]
@@ -324,18 +326,22 @@ installed release while allowing an unhealthy resident. Takeover reads the
 inspection from a local controller file, sends it as bounded stdin, and retains
 the existing authority protocol's exact request replay. It neither stops a
 healthy replacement nor admits ordinary application execution before readiness.
-Pending deployment updates must be settled first. Follow the
+Pending deployment updates or rollbacks must be settled first. Follow the
 [remote recovery procedure](../../docs/guides/remote-recovery.md), then run
 `deployment recover` to restore service readiness.
 
 Update derives its target from the invoking SEA's authenticated embedded Linux
 payload. It leaves the committed release authoritative until exact remote
 activation evidence is durable, then promotes the target and retains one
-rollback release. Recover selects its action entirely from journal state: it
-can resume initial apply, resume an exact update, repair the committed release,
-restore the committed release and abandon a failed update target, resume
-destroy, or report a destroyed deployment as a no-op. Neither command accepts
-a provider, placement, machine, access, host, credential, or artifact selector.
+rollback release. Rollback verifies that previous release on the pinned guest
+and records its exact activation request. It requires a settled deployment;
+repeating it verifies the same result until the next update settles.
+Recover selects its action entirely from journal state: it
+can resume initial apply, resume an exact update or rollback, repair the
+committed release, restore the committed release and abandon a failed update
+target, resume destroy, or report a destroyed deployment as a no-op. None of
+these commands accepts a provider, placement, machine, access, host, credential,
+or artifact selector.
 
 Destroy authenticates only the embedded app identity, then uses the exact
 deployment instance and durable local authority without decoding the embedded

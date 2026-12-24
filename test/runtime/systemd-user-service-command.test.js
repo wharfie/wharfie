@@ -230,6 +230,25 @@ function makeOperator() {
 }
 
 describe('packaged systemd user service command', () => {
+  it('passes the retained transition fence through only the guarded deployment operations', async () => {
+    const operator = makeOperator();
+    const requestId = `wlat_${Buffer.alloc(32, 4).toString('base64url')}`;
+    for (const args of [
+      ['status', '--retained-transition'],
+      ['converge', '--retained-transition', requestId],
+    ]) {
+      const command = createSystemdUserServiceCommand({
+        loadOperator: () => operator,
+        output: { json: jest.fn() },
+      });
+      await command.parseAsync(['node', 'service', ...args, '--json']);
+    }
+    expect(operator.status).toHaveBeenCalledWith({ retainedTransition: true });
+    expect(operator.converge).toHaveBeenCalledWith({
+      retainedTransition: requestId,
+    });
+  });
+
   it('scopes --drain to update and reports a paused timeout with explicit retry guidance', async () => {
     const update = jest.fn(async (/** @type {{drain: boolean}} */ _input) =>
       makeResult('update', {

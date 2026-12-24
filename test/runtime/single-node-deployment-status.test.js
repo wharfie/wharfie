@@ -22,6 +22,7 @@ import {
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournal,
   prepareSingleNodeDeploymentMutation,
+  prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentDeletion,
@@ -282,8 +283,7 @@ function makeProvisionedJournal() {
   return advanceSingleNodeDeploymentJournal(journal, 'provisioned');
 }
 
-function remoteActivationEvidence() {
-  const desired = authority.desired;
+function remoteActivationEvidence(desired = authority.desired) {
   const remotePath = `${SINGLE_NODE_DEPLOYMENT_ROOT}/${desired.deploymentInstanceId}/artifacts/${desired.artifact.artifactId}/app-sea`;
   const payload = sortCanonicalJsonValue({
     schemaVersion: SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
@@ -473,6 +473,35 @@ describe('single-node deployment status receipt', () => {
       status: 'degraded',
       reason: 'provider-conflict',
       nextAction: 'investigate-conflict',
+    });
+  });
+
+  it('directs an interrupted rollback to recovery even when its target is already healthy', () => {
+    const { desired } = createSingleNodeStatusUpdateTarget(
+      authority,
+      'status-v2',
+    );
+    const updated = settleSingleNodeDeploymentReleaseTransition(
+      recordSingleNodeDeploymentActivation(
+        prepareSingleNodeDeploymentReleaseUpdate(makeActiveJournal(), desired),
+        remoteActivationEvidence(desired),
+      ),
+    );
+    const journal = prepareSingleNodeDeploymentReleaseRollback(
+      updated,
+      `wlat_${sha256Base64Url('rollback')}`,
+    );
+    const receipt = createSingleNodeDeploymentStatus({
+      journal,
+      providerObservation: providerObservation(journal),
+      guestObservation: healthyGuest(authority.desired),
+    });
+    expect(validateSingleNodeDeploymentStatus(receipt)).toMatchObject({
+      status: 'recovery-required',
+      reason: 'journal-behind-effects',
+      nextAction: 'resume-rollback',
+      journal: { releaseTransition: 'rollback' },
+      deployment: { desiredRevisionId: authority.desired.desiredRevisionId },
     });
   });
 

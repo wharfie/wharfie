@@ -93,12 +93,19 @@ async function followBlockers(options, blockers, remaining) {
  * ordinary QUIESCING transition *with* the pause. The ordinary activation
  * coordinator owns every stop, selection, start and restoration thereafter.
  * ACTIVE alone is insufficient: a crash can leave the admission half closed.
- * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
+ * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, retainedTransition?: string, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
  * @returns {Promise<Activation>} - Activation result, including pending blockers.
  */
 export async function drainSystemdService(options) {
-  const { runtime, pair, target, sessionRoot, fromArtifactId, recover } =
-    options;
+  const {
+    runtime,
+    pair,
+    target,
+    sessionRoot,
+    fromArtifactId,
+    recover,
+    retainedTransition,
+  } = options;
   const { control, activation, driver, coordinator, ledger } = runtime;
   const { appId } = pair.runtime;
   const barrier = createCoordinatorQuiescenceBarrier(control);
@@ -158,6 +165,9 @@ export async function drainSystemdService(options) {
       throw new Error('Service selection disagrees with admission.');
     }
     if (same(source, target)) {
+      if (retainedTransition) {
+        throw new Error('Retained drain no longer has its exact source.');
+      }
       await ensureHealthy(source);
       return {
         operation,
@@ -170,10 +180,6 @@ export async function drainSystemdService(options) {
     if (fromArtifactId && fromArtifactId !== source.artifactId) {
       throw new Error('Drain source differs from the committed release.');
     }
-    await runtime.suspendControl();
-    await driver.stageRelease({ appId, release: target });
-    await driver.verifyRelease({ appId, release: target });
-    await ensureHealthy(source);
     const transitionId = createLocalApplicationActivationTransitionId({
       appId,
       action: 'update',
@@ -182,6 +188,16 @@ export async function drainSystemdService(options) {
       sourceRecordVersion: current.recordVersion,
       sourceSelectionGeneration: current.selectionGeneration,
     });
+    if (retainedTransition && retainedTransition !== transitionId) {
+      throw new Error(
+        'Retained drain conflicts with the activation generation.',
+      );
+    }
+    await runtime.suspendControl();
+    if (!retainedTransition)
+      await driver.stageRelease({ appId, release: target });
+    await driver.verifyRelease({ appId, release: target });
+    await ensureHealthy(source);
     const before = generation;
     try {
       generation = await change(
@@ -230,6 +246,9 @@ export async function drainSystemdService(options) {
     !pause ||
     !drain ||
     !current ||
+    (retainedTransition &&
+      (drain.transitionId !== retainedTransition ||
+        !same(target, drain.target))) ||
     (transition ?? current.lastTransition)?.transitionId !==
       drain.transitionId ||
     (transition &&

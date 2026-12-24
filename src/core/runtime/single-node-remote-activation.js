@@ -509,7 +509,7 @@ function decodeRemoteArtifactRootEntries(bytesValue) {
  * @param {number} expectedSize - Desired artifact byte length.
  * @returns {boolean} - Whether one exact reusable entry is present.
  */
-function decodeRemoteArtifactEntry(bytesValue, expectedSize) {
+export function decodeRemoteArtifactEntry(bytesValue, expectedSize) {
   const bytes = outputBytes(bytesValue, 'remote artifact entry');
   if (bytes.byteLength > MAX_REMOTE_ARTIFACT_ENTRY_BYTES) {
     throw new Error(
@@ -621,10 +621,10 @@ function assertBootstrapIdentity(actual, expected) {
 /**
  * @param {Record<string, any>} result - Decoded converge receipt.
  * @param {Readonly<Record<string, any>>} desired - Exact desired state.
- * @param {boolean} drain - Require the guest's managed drain proof.
+ * @param {boolean} [drain] - Require the guest's managed drain proof.
  * @returns {void}
  */
-function assertConvergeResult(result, desired, drain) {
+export function assertConvergeResult(result, desired, drain = false) {
   if (
     result.schemaVersion !== 1 ||
     result.kind !== 'wharfie.service.result' ||
@@ -786,9 +786,14 @@ function isDesiredRelease(value, desired) {
  * desired release still binds the invoking SEA to the journal's artifact.
  * @param {Record<string, any>} status - Decoded service status.
  * @param {Readonly<Record<string, any>>} desired - Exact desired state.
+ * @param {Readonly<Record<string, any>>} [invocation] - Verified wrapper used to inspect the selected release.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
  */
-export function validateSingleNodeRemoteServiceIdentity(status, desired) {
+export function validateSingleNodeRemoteServiceIdentity(
+  status,
+  desired,
+  invocation = desired,
+) {
   const unit = `wharfie-${desired.intent.appId}.service`;
   const wiring = status.wiring;
   const installation = status.installation;
@@ -842,7 +847,7 @@ export function validateSingleNodeRemoteServiceIdentity(status, desired) {
     (convergence.disposition === 'authorized'
       ? convergence.basis !== 'durable-active'
       : convergence.basis !== null) ||
-    !isDesiredRelease(convergence.desired, desired)
+    !isDesiredRelease(convergence.desired, invocation)
   ) {
     throw new Error(
       'Remote service status did not prove the exact installed release authority.',
@@ -859,10 +864,19 @@ export function validateSingleNodeRemoteServiceIdentity(status, desired) {
 /**
  * @param {Record<string, any>} status - Decoded service status.
  * @param {Readonly<Record<string, any>>} desired - Exact desired state.
+ * @param {Readonly<Record<string, any>>} [invocation] - Verified wrapper used to inspect the selected release.
  * @returns {{appId: string, unit: string, health: 'healthy', activeArtifactId: string, activeRevisionId: string}} - Safe healthy status projection.
  */
-export function validateSingleNodeRemoteServiceStatus(status, desired) {
-  const identity = validateSingleNodeRemoteServiceIdentity(status, desired);
+export function validateSingleNodeRemoteServiceStatus(
+  status,
+  desired,
+  invocation = desired,
+) {
+  const identity = validateSingleNodeRemoteServiceIdentity(
+    status,
+    desired,
+    invocation,
+  );
   if (
     status.desiredConvergence.disposition !== 'authorized' ||
     status.desiredConvergence.basis !== 'durable-active' ||
@@ -890,7 +904,7 @@ export function validateSingleNodeRemoteServiceStatus(status, desired) {
  * @param {string} expectedHex - Expected lowercase hex SHA-256.
  * @returns {void}
  */
-function assertRemoteDigest(output, path, expectedHex) {
+export function assertRemoteDigest(output, path, expectedHex) {
   let text;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(output);

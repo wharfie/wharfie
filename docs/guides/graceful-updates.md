@@ -90,7 +90,17 @@ restart cannot reset progress to the current minute.
 A drain that paused admission pins the revision it reopens. That includes A
 after a schedule refusal, a restoration or an abandoned drain. Once admission
 pins a revision, use `service update --drain` or `deployment update --drain` for
-further revision switches, including returning to a prior executable.
+further updates. To return to the retained deployment release, run:
+
+```sh
+./app-b wharfie deployment rollback --deployment-instance "$instance" \
+  --data-root "$journal_root" --json
+```
+
+Rollback automatically hands the schedule cursors back to A when admission
+is pinned to B. It needs no local A executable or extra flag. If interrupted,
+use [deployment recover](remote-recovery.md#roll-back-a-settled-deployment)
+to finish that request, including reopening admission.
 
 Success requires an independently healthy exact selection **and** open
 admission. The guest also has to prove the exact installed artifact through

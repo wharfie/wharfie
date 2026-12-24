@@ -9,6 +9,7 @@ import {
 } from '../../src/core/runtime/content-id.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
+  prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   validateSingleNodeDeploymentJournalSuccessor,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
@@ -237,6 +238,49 @@ function createRequest(target) {
 }
 
 describe('provider-neutral single-node deployment update', () => {
+  it('rejects ordinary, drained and restore-current paths before they can consume a pending rollback', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const initial = createHarness(
+      fixture,
+      createSingleNodeStatusActiveJournal(fixture),
+    );
+    const b = createTarget(fixture, 'drained');
+    await createSingleNodeDeploymentUpdateCoordinator(
+      initial.dependencies,
+    ).update({
+      ...createRequest(b).value,
+      drain: true,
+    });
+    const pending = prepareSingleNodeDeploymentReleaseRollback(
+      initial.getJournal(),
+      `wlat_${sha256Base64Url('reverse')}`,
+    );
+    const harness = createHarness(fixture, pending);
+    const coordinator = createSingleNodeDeploymentUpdateCoordinator(
+      harness.dependencies,
+    );
+    const a = {
+      ...fixture,
+      observation: {
+        artifactId: fixture.artifactRecord.artifactId,
+        byteDigest: fixture.artifactRecord.byteDigest,
+        size: fixture.artifactRecord.size,
+      },
+    };
+    await expect(coordinator.update(createRequest(a).value)).rejects.toThrow(
+      /rollback is pending/,
+    );
+    await expect(
+      coordinator.update({ ...createRequest(a).value, drain: true }),
+    ).rejects.toThrow(/rollback is pending/);
+    await expect(coordinator.recover(createRequest(b).value)).rejects.toThrow(
+      /rollback is pending/,
+    );
+    expect(harness.events).not.toContain('identity');
+    expect(harness.getActivationCalls()).toBe(0);
+    expect(harness.getJournal()).toBe(pending);
+  });
+
   it.each([false, true])(
     'persists the drain across a lost reply and pins the guest predecessor (restore: %s)',
     async (restore) => {

@@ -718,7 +718,13 @@ export function createSystemdUserServiceCommand(options = {}) {
     const actionCommand = new Command(action.name)
       .description(action.description)
       .option('--json', 'Write one machine-readable result object');
-    if (action.name === 'update') {
+    if (action.name === 'converge') {
+      actionCommand.addOption(
+        new Option('--retained-transition <id>').hideHelp(),
+      );
+    } else if (action.name === 'status') {
+      actionCommand.addOption(new Option('--retained-transition').hideHelp());
+    } else if (action.name === 'update') {
       actionCommand
         .option(
           '--drain',
@@ -751,18 +757,20 @@ export function createSystemdUserServiceCommand(options = {}) {
                       confirmation: commandOptions.confirmDataLoss,
                     },
                   ]
-                : action.name === 'update' &&
-                    (commandOptions.drain ||
-                      commandOptions.drainFrom !== undefined)
-                  ? [
-                      {
-                        drain: commandOptions.drain === true,
-                        ...(commandOptions.drainFrom !== undefined
-                          ? { fromArtifactId: commandOptions.drainFrom }
-                          : {}),
-                      },
-                    ]
-                  : []),
+                : commandOptions.retainedTransition !== undefined
+                  ? [{ retainedTransition: commandOptions.retainedTransition }]
+                  : action.name === 'update' &&
+                      (commandOptions.drain ||
+                        commandOptions.drainFrom !== undefined)
+                    ? [
+                        {
+                          drain: commandOptions.drain === true,
+                          ...(commandOptions.drainFrom !== undefined
+                            ? { fromArtifactId: commandOptions.drainFrom }
+                            : {}),
+                        },
+                      ]
+                    : []),
             ),
             action.name,
           );

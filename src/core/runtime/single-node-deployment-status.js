@@ -112,6 +112,7 @@ const NEXT_ACTIONS = new Set([
   'resume-destroy',
   'repair-activation',
   'resume-update',
+  'resume-rollback',
   'investigate-conflict',
 ]);
 const JOURNAL_PHASES = new Set([
@@ -401,13 +402,13 @@ function validateJournalProjection(value, valuePath) {
   }
   if (
     journal.releaseTransition !== null &&
-    !['install', 'update'].includes(journal.releaseTransition)
+    !['install', 'update', 'rollback'].includes(journal.releaseTransition)
   ) {
     throw new TypeError(`${valuePath}.releaseTransition is unsupported.`);
   }
   if (
     (journal.releaseTransition === 'install' && journal.phase === 'active') ||
-    (journal.releaseTransition === 'update' &&
+    (['update', 'rollback'].includes(journal.releaseTransition) &&
       !['active', 'destroying', 'destroyed'].includes(journal.phase))
   ) {
     throw new Error(`${valuePath}.releaseTransition conflicts with its phase.`);
@@ -747,19 +748,24 @@ function deriveDisposition(phase, releaseTransition, providerState, guest) {
     guest.state === 'observed' &&
     service?.health === 'healthy' &&
     service.desiredMatches === true;
-  if (phase === 'active' && releaseTransition === 'update') {
+  if (
+    phase === 'active' &&
+    (releaseTransition === 'update' || releaseTransition === 'rollback')
+  ) {
+    const nextAction =
+      releaseTransition === 'rollback' ? 'resume-rollback' : 'resume-update';
     if (healthyDesired) {
       return Object.freeze({
         status: 'recovery-required',
         reason: 'journal-behind-effects',
-        nextAction: 'resume-update',
+        nextAction,
       });
     }
     if (guest.state === 'observed' && service?.health === 'healthy') {
       return Object.freeze({
         status: 'converging',
         reason: null,
-        nextAction: 'resume-update',
+        nextAction,
       });
     }
     const reason =
@@ -773,7 +779,7 @@ function deriveDisposition(phase, releaseTransition, providerState, guest) {
     return Object.freeze({
       status: 'recovery-required',
       reason,
-      nextAction: 'resume-update',
+      nextAction,
     });
   }
   if (phase === 'provisioned' || phase === 'activating') {

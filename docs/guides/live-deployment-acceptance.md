@@ -123,18 +123,19 @@ The run:
    the first committed activity must be unchanged. The two markers bind the
    activities to opposite sides of the reboot, and the final file comparison
    must match the known input bytes.
-10. Performs a normal A-to-B update after A's work completes. It checks B's
+10. Runs `deployment update --drain` from B after A's work completes. It checks B's
     selected artifact, distinct ordinary CLI result, and unchanged A run history,
     output, and physical activity markers on the same host.
 11. Starts a new durable run under B and verifies completion with B's one-second
     timer and one physical marker per activity.
-12. Starts an update from B back to A, then pauses that owned controller when its
+12. Runs B's `deployment rollback` to return to A, then pauses that controller when its
     exact guest `service status` SSH child starts after successful convergence.
     The guest must be running A while the controller journal still records
     current B and pending A. After independently observing both states, the
     runner kills and reaps the owned
     controller process group.
-13. Uses a fresh A controller's `deployment recover` to settle A. Both completed
+13. Uses a fresh B controller's `deployment recover` to settle A. Repeating
+    `deployment rollback` must verify A under the same request ID. Both completed
     run histories, outputs, and activity markers must survive. Replaying recovery
     must return `repair` and keep A selected.
 14. Uses the original A executable's packaged `wharfie deployment destroy`, then

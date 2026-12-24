@@ -426,6 +426,9 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
       }
 
       const transition = journal.release.transition;
+      if (transition?.kind === 'rollback') {
+        throw new Error('A rollback is pending; run deployment recover first.');
+      }
       const targetsCurrent = sameJson(targetDesired, priorRelease.desired);
       const targetsTransition =
         transition !== null &&

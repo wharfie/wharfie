@@ -314,10 +314,10 @@ export function createLiveDeploymentUpdateAcceptance(
       let hostB = /** @type {Document} */ ({});
       let settledB = /** @type {Document} */ ({});
       await phase('upgrade-a-to-b', async () => {
-        const updated = await operator(
+        const updated = await call(
           'B',
           'upgrade-a-to-b',
-          'update',
+          ['update', '--drain', ...selectors, '--json'],
           600_000,
         );
         assertActiveReceipt(updated, 'B', 'wharfie.deployment.update');
@@ -435,11 +435,16 @@ export function createLiveDeploymentUpdateAcceptance(
         });
       });
 
+      /** @type {string} */
+      let rollbackRequestId;
       await phase('restore-update-interrupted', async () => {
         const prior = assertJournal(await readJournal(), 'B', null, 'A');
         same(prior, settledB);
-        const executable = path.join(options.workspace, 'app');
-        await options.verifyExecutable(executable, state.artifactRecord);
+        const executable = path.join(options.workspace, 'app-next');
+        await options.verifyExecutable(
+          executable,
+          state.nextRelease.artifactRecord,
+        );
         receipt('restore-update-intent.json', {
           current: liveDeploymentReleaseReceipt(prior),
           targetArtifactId: state.guestArtifactId,
@@ -450,7 +455,7 @@ export function createLiveDeploymentUpdateAcceptance(
           env: options.env,
           dataRoot: options.dataRoot,
           journal: prior,
-          targetDesired: original.release.current.desired,
+          rollback: true,
           readJournal,
           signal: options.signal,
           observeTarget: async (
@@ -543,6 +548,9 @@ export function createLiveDeploymentUpdateAcceptance(
         assert.equal(interrupted.targetRevisionId, state.guestRevisionId);
         receipt('restore-update-interrupted.json', interrupted);
         const unsettled = assertJournal(await readJournal(), 'B', 'A', 'A');
+        assert.equal(unsettled.release.transition.kind, 'rollback');
+        rollbackRequestId = unsettled.release.rollbackRequestId;
+        assert.ok(rollbackRequestId);
         assert.equal(interrupted.schemaVersion, 1);
         assert.equal(
           interrupted.kind,
@@ -566,7 +574,7 @@ export function createLiveDeploymentUpdateAcceptance(
 
       await phase('restore-a-recovery', async () => {
         const restored = await operator(
-          'A',
+          'B',
           'restore-a-recovery',
           'recover',
           600_000,
@@ -575,10 +583,27 @@ export function createLiveDeploymentUpdateAcceptance(
           restored,
           'A',
           'wharfie.deployment.recover',
-          'update',
+          'rollback',
         );
+        assert.equal(restored.requestId, rollbackRequestId);
         receipt('restore-a-recovery.json', restored);
         const journal = assertJournal(await readJournal(), 'A', null, 'B');
+        assert.equal(journal.release.rollbackRequestId, rollbackRequestId);
+        const repeated = await operator(
+          'B',
+          'rollback-replay',
+          'rollback',
+          600_000,
+        );
+        assertActiveReceipt(repeated, 'A', 'wharfie.deployment.rollback');
+        assert.equal(repeated.requestId, restored.requestId);
+        assert.equal(repeated.replayed, true);
+        assert.equal(
+          repeated.priorArtifactId,
+          state.nextRelease.guestArtifactId,
+        );
+        same(await readJournal(), journal);
+        receipt('rollback-replay.json', repeated);
         receipt(
           'release-a-restored-journal.json',
           liveDeploymentReleaseReceipt(journal),
@@ -631,6 +656,7 @@ export function createLiveDeploymentUpdateAcceptance(
           'wharfie.deployment.recover',
           'repair',
         );
+        assert.equal(replay.requestId, rollbackRequestId);
         same(assertJournal(await readJournal(), 'A', null, 'B'), journal);
         same(await host.readMarkers(proof.inputPath), expectedMarkers);
         receipt('restore-a-replay.json', replay);
