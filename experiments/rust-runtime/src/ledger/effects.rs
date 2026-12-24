@@ -1,0 +1,327 @@
+use super::{
+    APP_ID, Event, Ledger, Phase, Run, Session, Step,
+    destination::{self, Decision},
+};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Delivery {
+    pub logs: Vec<Value>,
+    pub request: RequestFrame,
+    pub destination_effect_id: String,
+    fencing_token: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RequestFrame {
+    protocol: String,
+    protocol_version: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    attempt_id: String,
+    sequence: usize,
+    pub effect_id: String,
+    capability: String,
+    operation: String,
+    pub input: Put,
+    requested_replay_properties: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Put {
+    pub key: String,
+    pub value: Value,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intent {
+    pub delivery: Delivery,
+    pub store_id: String,
+    pub run_id: String,
+}
+
+#[derive(Clone)]
+pub(super) struct Effect {
+    pub intent: Intent,
+    pub decision: Option<Decision>,
+}
+
+// Cross-check the bridge's createManagedEffectDestinationId against the
+// resident's own identity, never an arbitrary destination key from the wire.
+fn destination_id(run_id: &str, effect_id: &str) -> Result<String> {
+    let identity = json!({
+        "appId": APP_ID, "effectId": effect_id, "invocationId": "manual",
+        "runId": run_id, "schemaVersion": 8,
+    });
+    let digest = Sha256::new()
+        .chain_update(b"wharfie:execution-ledger-destination-effect:v8\0")
+        .chain_update(serde_json::to_vec(&identity)?)
+        .finalize();
+    Ok(format!("wfx_{}", URL_SAFE_NO_PAD.encode(digest)))
+}
+
+impl Effect {
+    fn reply(&self) -> Result<Value> {
+        let frame = &self.intent.delivery.request;
+        let decision = self.decision.as_ref().context("unresolved effect")?;
+        let inserted = decision.inserted.context("effect was permanently closed")?;
+        Ok(json!({
+            "protocol":"wharfie.activity", "protocolVersion":1, "type":"effect-result",
+            "attemptId":frame.attempt_id, "effectId":frame.effect_id, "ok":true,
+            "result":{"inserted":inserted},
+            "substantiatedReplayProperties":["idempotent","transactional"],
+            "evidence":{"kind":"rust-demo-put-if-absent", "version":1,
+                        "destinationEffectId":self.intent.delivery.destination_effect_id,
+                        "receiptDigest":decision.digest}
+        }))
+    }
+}
+
+impl Run {
+    fn validate_delivery(&self, d: &Delivery) -> Result<()> {
+        let f = &d.request;
+        super::check_depth(&f.input.value)?;
+        ensure!(
+            self.manual()
+                && self.attempt_fence.as_ref() == Some(&d.fencing_token)
+                && matches!(self.step(), Some(Step::Activity { attempt_id, .. }) if attempt_id == &f.attempt_id),
+            "effect does not match manual attempt"
+        );
+        ensure!(
+            f.protocol == "wharfie.activity"
+                && f.protocol_version == 1
+                && f.kind == "effect-request"
+                && f.capability == "application-state"
+                && f.operation == "put-if-absent"
+                && f.requested_replay_properties == ["idempotent", "transactional"]
+                && (1..=512).contains(&f.input.key.len())
+                && (1..=512).contains(&f.effect_id.len())
+                && serde_json::to_vec(&f.input)?.len() <= 256 * 1024
+                && d.destination_effect_id == destination_id(&self.request.run_id, &f.effect_id)?
+                && (1..512).contains(&f.sequence),
+            "unsupported managed effect"
+        );
+        ensure!(
+            self.effects.len() < 16
+                && self.effects.iter().all(|e| {
+                    let prior = &e.intent.delivery;
+                    e.decision.is_some()
+                        && prior.request.sequence < f.sequence
+                        && prior.request.effect_id != f.effect_id
+                        && prior.destination_effect_id != d.destination_effect_id
+                }),
+            "duplicate, out of order or excessive effect"
+        );
+        let previous = self
+            .effects
+            .last()
+            .map_or(0, |e| e.intent.delivery.request.sequence);
+        ensure!(
+            previous + d.logs.len() + 1 == f.sequence,
+            "missing component frames before effect"
+        );
+        for (index, log) in d.logs.iter().enumerate() {
+            crate::worker::verify_log(log, &f.attempt_id, previous + index + 1)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_effect(&mut self, intent: Intent) -> Result<()> {
+        ensure!(
+            self.request.run_id == intent.run_id,
+            "effect belongs to another run"
+        );
+        self.validate_delivery(&intent.delivery)?;
+        self.effects.push(Effect {
+            intent,
+            decision: None,
+        });
+        Ok(())
+    }
+
+    // One synchronous exchange can be outstanding. Never redispatch it on
+    // takeover. Failure to corroborate it must not block unrelated runs.
+    pub(super) fn interrupted(&self, db: &Connection) -> Event {
+        let recovered = self
+            .effects
+            .last()
+            .filter(|e| e.decision.is_none())
+            .and_then(|effect| {
+                destination::recover(db, &effect.intent).unwrap_or_else(|_| {
+                    eprintln!(
+                        "Could not verify destination receipt for {}; effect remains UNCERTAIN",
+                        self.request.run_id
+                    );
+                    None
+                })
+            });
+        Event::Uncertain { recovered }
+    }
+
+    pub(super) fn settle_effect(
+        &mut self,
+        id: &str,
+        decision: Decision,
+        recovery: bool,
+    ) -> Result<()> {
+        let effect = self.effects.last_mut().context("no started effect")?;
+        ensure!(
+            effect.intent.delivery.request.effect_id == id && effect.decision.is_none(),
+            "effect is not pending"
+        );
+        ensure!(
+            recovery || decision.inserted.is_some(),
+            "unexpected negative closure"
+        );
+        decision.verify(&effect.intent)?;
+        effect.decision = Some(decision);
+        Ok(())
+    }
+
+    pub(super) fn ensure_settled(&self) -> Result<()> {
+        ensure!(
+            self.effects
+                .iter()
+                .all(|e| e.decision.as_ref().is_some_and(|d| d.inserted.is_some())),
+            "activity has no verified outcome for every effect"
+        );
+        Ok(())
+    }
+
+    pub(super) fn verify_recovery(&self, evidence: &Value) -> Result<Event> {
+        let exchanges = self
+            .effects
+            .iter()
+            .map(|effect| Ok((effect.intent.delivery.clone(), effect.reply()?)))
+            .collect::<Result<Vec<_>>>()?;
+        crate::worker::recovered(&self.start_frame()?, evidence, &exchanges)
+    }
+
+    pub(super) fn effect_summary(&self) -> Value {
+        Value::Array(
+            self.effects
+                .iter()
+                .map(|effect| {
+                    let status = match &effect.decision {
+                        Some(d) if d.inserted.is_some() => "COMPLETED",
+                        Some(_) => "NOT_APPLIED",
+                        None if matches!(self.phase, Phase::Started) => "STARTED",
+                        None => "UNCERTAIN",
+                    };
+                    json!({"effectId":effect.intent.delivery.request.effect_id, "status":status})
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Ledger {
+    pub fn effect(&mut self, session: &mut Session, delivery: Delivery) -> Result<Value> {
+        self.record_effect(session, delivery)?;
+        self.deliver_effect(session)
+    }
+
+    fn record_effect(&mut self, session: &mut Session, delivery: Delivery) -> Result<()> {
+        // The start is durable before the destination is allowed to act.
+        self.change(session, crate::now_ms()?, |db, run| {
+            ensure!(matches!(run.phase, Phase::Started), "not a manual attempt");
+            run.validate_delivery(&delivery)?;
+            let store_id = destination::bind(db)?;
+            Ok(Event::EffectStarted {
+                intent: Box::new(Intent {
+                    delivery,
+                    store_id,
+                    run_id: run.request.run_id.clone(),
+                }),
+            })
+        })
+    }
+
+    fn deliver_effect(&mut self, session: &mut Session) -> Result<Value> {
+        // The second fence stays held across the independent destination
+        // commit. A crash can lose the report, never the destination receipt.
+        self.change(session, crate::now_ms()?, |db, run| {
+            let effect = run
+                .effects
+                .last()
+                .filter(|e| e.decision.is_none())
+                .context("no outstanding effect")?;
+            Ok(Event::EffectSettled {
+                effect_id: effect.intent.delivery.request.effect_id.clone(),
+                decision: destination::decide(db, &effect.intent, destination::Action::Deliver)?,
+                reconciliation_id: None,
+            })
+        })?;
+        session
+            .run
+            .effects
+            .last()
+            .context("missing committed effect")?
+            .reply()
+    }
+}
+
+#[cfg(all(test, wharfie_app = "steady-file-demo"))]
+#[test]
+fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut old = Ledger::open(root.path(), true)?;
+    let request = crate::worker::prepare_activity("test", "capture", Value::Null)?;
+    let mut session = old.start("test", request)?;
+    let frame = old.begin_attempt(&mut session, 1)?;
+    let delivery = json!({
+        "request": {
+            "protocol":"wharfie.activity", "protocolVersion":1, "type":"effect-request",
+            "attemptId":frame["attemptId"], "sequence":1, "effectId":"save",
+            "capability":"application-state", "operation":"put-if-absent",
+            "requestedReplayProperties":["idempotent","transactional"],
+            "input":{"key":"x","value":"v"}
+        },
+        "logs": [],
+        "fencingToken":frame["fencingToken"],
+        "destinationEffectId":destination_id(&session.run.request.run_id, "save")?
+    });
+    for field in ["fencingToken", "destinationEffectId", "sequence"] {
+        let mut wrong = delivery.clone();
+        match field {
+            "sequence" => wrong["request"]["sequence"] = json!(2),
+            "destinationEffectId" => {
+                wrong[field] = json!(destination_id(&session.run.request.run_id, "other")?)
+            }
+            _ => wrong[field] = json!("stale"),
+        }
+        assert!(
+            old.effect(&mut session, serde_json::from_value(wrong)?)
+                .is_err()
+        );
+    }
+    assert!(
+        !root
+            .path()
+            .join(format!("rust-demo/state-{APP_ID}.sqlite3"))
+            .exists()
+    );
+    old.record_effect(&mut session, serde_json::from_value(delivery.clone())?)?;
+    let mut new = Ledger::open(root.path(), false)?;
+    let mut replacement = new.takeover("test", session.run.epoch)?;
+    assert!(old.deliver_effect(&mut session).is_err());
+    assert!(
+        old.record_effect(&mut session, serde_json::from_value(delivery)?)
+            .is_err()
+    );
+    new.abandon(&mut replacement, crate::now_ms()?)?;
+    let result = new.reconcile("test", "close", super::Resolution::Effect("save".into()))?;
+    assert_eq!(result["run"]["effects"][0]["status"], "NOT_APPLIED");
+    let intent = &session.run.effects[0].intent;
+    assert!(destination::decide(&old.0, intent, destination::Action::Deliver).is_err());
+    Ok(())
+}
