@@ -6,6 +6,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { getLocalAppStorageLayout } from '../../lib/config/local-app-storage-context.js';
+import { localPayloadStoreId } from '../../lib/config/local-payload-identity.js';
 import { createControlDBClient } from '../../lib/config/db.js';
 import {
   brandDBClient,
@@ -2390,17 +2391,6 @@ function classifyHealth(
     return 'stopped';
   }
   return 'degraded';
-}
-
-/**
- * @param {string} payloadPath - Canonical local payload root.
- * @returns {string} - Default logical payload-store identity.
- */
-function defaultPayloadStoreId(payloadPath) {
-  const digest = createHash('sha256')
-    .update(path.resolve(payloadPath), 'utf8')
-    .digest('hex');
-  return `payload-${digest.slice(0, 55)}`;
 }
 
 /**
@@ -5035,7 +5025,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         });
         const payloadStore = createPayloadStore({
           path: context.layout.payloadPath,
-          storeId: defaultPayloadStoreId(context.layout.payloadPath),
+          storeId: localPayloadStoreId(context.layout.payloadPath),
         });
         const ledger = createLedgerStore({
           db,
@@ -6245,7 +6235,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const report = await withOpenControlDB(db, async () => {
       const payloadStore = createPayloadStore({
         path: context.layout.payloadPath,
-        storeId: defaultPayloadStoreId(context.layout.payloadPath),
+        storeId: localPayloadStoreId(context.layout.payloadPath),
       });
       const ledger = createLedgerStore({
         db,

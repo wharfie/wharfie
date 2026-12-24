@@ -7,6 +7,7 @@ import { createExecutionLedgerRunOutputCommand } from '../../../runtime/operator
 import { createLocalAdmissionCommand } from '../../../runtime/operator/local-admission-command.js';
 import { loadEmbeddedDurableExecution } from './lib/durable-execution.js';
 import { readEmbeddedRevisionRuntimePair } from '../lib/revision-runtime-assets.js';
+import { createPackagedCheckpointCommand } from './control_cmds/checkpoint.js';
 import { createPackagedCoordinatorAuthorityCommand } from './control_cmds/coordinator.js';
 import { createPackagedDurableWorkflowRunCommand } from './control_cmds/foreground-run.js';
 import { createPackagedManifestCommand } from './control_cmds/manifest.js';
@@ -231,6 +232,20 @@ export function createProgram(options = {}) {
     .addCommand(listCommand)
     .addCommand(logsCommand)
     .addCommand(outputCommand)
+    .addCommand(
+      createPackagedCheckpointCommand(
+        'backup',
+        resolveExpectedIdentity,
+        options.processRef,
+      ),
+    )
+    .addCommand(
+      createPackagedCheckpointCommand(
+        'restore',
+        resolveExpectedIdentity,
+        options.processRef,
+      ),
+    )
     .addCommand(coordinatorCommand)
     .addCommand(inspectCommand)
     .addCommand(recoverCommand)
