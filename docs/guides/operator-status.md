@@ -75,6 +75,9 @@ Run source follow-ups from the app directory. Treat `argv` as separate
 arguments, and keep any coordinator inspection private. The report omits
 payloads, logs, caller metadata, paths, session IDs and fences.
 
+Each read verifies the app's whole retained run history, like `admission
+status`, so it slows as that history grows. Poll sparingly.
+
 Exit zero means the observation succeeded, even for `UNKNOWN`, blocked
 work or an absent store. A verification or storage failure returns nonzero
 without a partial document. The command reads verified pages through the
