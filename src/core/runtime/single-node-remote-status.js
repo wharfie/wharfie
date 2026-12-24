@@ -248,11 +248,17 @@ function succeeded(value) {
  * Project only bounded release and health evidence from a status-V3 response.
  * The complete manager receipt intentionally stays on the guest.
  * @param {unknown} value
- * @param {Readonly<Record<string, any>>} invocationDesired
+ * @param {Readonly<Record<string, any>>} committedDesired
  * @param {Readonly<Record<string, any>>} effectiveDesired
+ * @param {Readonly<Record<string, any>>} [invocationDesired]
  * @returns {Readonly<{health: string, activeArtifactId: string|null, activeRevisionId: string|null, desiredMatches: boolean}>}
  */
-function projectServiceStatus(value, invocationDesired, effectiveDesired) {
+function projectServiceStatus(
+  value,
+  committedDesired,
+  effectiveDesired,
+  invocationDesired = committedDesired,
+) {
   const status = cloneBoundedJsonObject(
     value,
     MAX_SERVICE_STATUS_BYTES,
@@ -290,6 +296,11 @@ function projectServiceStatus(value, invocationDesired, effectiveDesired) {
     convergenceDesired.revisionId,
     'singleNodeRemoteStatus service status.desiredConvergence.desired.revisionId',
   );
+  const matchedConvergenceDesired = [invocationDesired, effectiveDesired].find(
+    (desired) =>
+      convergenceDesired.artifactId === desired.artifact.artifactId &&
+      convergenceDesired.revisionId === desired.artifact.revisionId,
+  );
   if (
     convergence.schemaVersion !== 1 ||
     convergence.kind !== 'wharfie.service.desired-convergence' ||
@@ -299,11 +310,7 @@ function projectServiceStatus(value, invocationDesired, effectiveDesired) {
     (convergence.disposition === 'authorized'
       ? !DESIRED_CONVERGENCE_BASES.has(convergence.basis)
       : convergence.basis !== null) ||
-    ![invocationDesired, effectiveDesired].some(
-      (desired) =>
-        convergenceDesired.artifactId === desired.artifact.artifactId &&
-        convergenceDesired.revisionId === desired.artifact.revisionId,
-    )
+    matchedConvergenceDesired === undefined
   ) {
     throw new Error(
       'singleNodeRemoteStatus desired convergence does not match durable authority.',
@@ -357,13 +364,21 @@ function projectServiceStatus(value, invocationDesired, effectiveDesired) {
   const desiredMatches =
     activeArtifactId === effectiveDesired.artifact.artifactId &&
     activeRevisionId === effectiveDesired.artifact.revisionId;
-  const invocationMatches =
-    activeArtifactId === invocationDesired.artifact.artifactId &&
-    activeRevisionId === invocationDesired.artifact.revisionId;
+  const committedMatches =
+    activeArtifactId === committedDesired.artifact.artifactId &&
+    activeRevisionId === committedDesired.artifact.revisionId;
   if (status.health === 'healthy' && desiredMatches) {
-    validateSingleNodeRemoteServiceStatus(status, effectiveDesired);
-  } else if (status.health === 'healthy' && invocationMatches) {
-    validateSingleNodeRemoteServiceStatus(status, invocationDesired);
+    validateSingleNodeRemoteServiceStatus(
+      status,
+      effectiveDesired,
+      matchedConvergenceDesired,
+    );
+  } else if (status.health === 'healthy' && committedMatches) {
+    validateSingleNodeRemoteServiceStatus(
+      status,
+      committedDesired,
+      matchedConvergenceDesired,
+    );
   }
   return Object.freeze({
     health: status.health,
@@ -450,10 +465,16 @@ export function createSingleNodeRemoteStatusInspector(dependencies) {
         );
       }
       const effectiveDesired = getSingleNodeDeploymentEffectiveDesired(journal);
+      const invocationRelease =
+        journal.release.transition?.kind === 'rollback' &&
+        journal.release.rollback !== null
+          ? journal.release.rollback
+          : currentRelease;
 
       const address = journal.sshHost.address;
       const fingerprint = journal.sshHost.fingerprint;
-      const remoteArtifactPath = currentRelease.activation.artifact.remotePath;
+      const remoteArtifactPath =
+        invocationRelease.activation.artifact.remotePath;
       /** @type {Readonly<Record<string, any>>} */
       let identity;
       /** @type {Readonly<Record<string, string>>} */
@@ -477,7 +498,9 @@ export function createSingleNodeRemoteStatusInspector(dependencies) {
         const expectedDigest = journal.providerIntent.intent.cloudInitDigest;
         if (
           cloudInit.digest.algorithm !== expectedDigest.algorithm ||
-          cloudInit.digest.value !== expectedDigest.value
+          cloudInit.digest.value !== expectedDigest.value ||
+          invocationRelease.activation.bootstrap.sshPublicKeyFingerprint !==
+            identity.publicKeyFingerprint
         ) {
           return observation('invalid', address, fingerprint, null);
         }
@@ -599,6 +622,7 @@ export function createSingleNodeRemoteStatusInspector(dependencies) {
           ),
           currentRelease.desired,
           effectiveDesired,
+          invocationRelease.desired,
         );
         return observation('observed', address, fingerprint, service);
       } catch {

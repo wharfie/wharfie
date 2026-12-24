@@ -4,10 +4,14 @@ import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/single-node-cloud-init.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
+  prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
+  recordSingleNodeDeploymentActivation,
+  settleSingleNodeDeploymentReleaseTransition,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeRemoteStatusInspector } from '../../src/core/runtime/single-node-remote-status.js';
 import {
+  activationEvidence,
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
@@ -223,6 +227,140 @@ describe('single-node remote status inspection', () => {
         currentRelease.activation.artifact.remotePath,
       );
     }
+
+    const activeTargetFromSourceWrapper = /** @type {Record<string, any>} */ (
+      createHealthySingleNodeServiceStatus({
+        ...fixture,
+        desired: target.desired,
+      })
+    );
+    activeTargetFromSourceWrapper.desiredConvergence.desired = {
+      artifactId: fixture.desired.artifact.artifactId,
+      revisionId: fixture.desired.artifact.revisionId,
+    };
+    const runRealGuest = createRemoteRun()
+      .mockResolvedValueOnce(
+        createProcessOutcome({
+          stdout: JSON.stringify(fixture.bootstrapIdentity),
+        }),
+      )
+      .mockResolvedValueOnce(
+        createProcessOutcome({
+          stdout: JSON.stringify(activeTargetFromSourceWrapper),
+        }),
+      );
+    const realHarness = makeHarness(fixture, runRealGuest);
+    await expect(
+      realHarness.inspector.inspect({ journal, dataRoot: DATA_ROOT }),
+    ).resolves.toMatchObject({
+      state: 'observed',
+      service: {
+        health: 'healthy',
+        activeArtifactId: target.desired.artifact.artifactId,
+        desiredMatches: true,
+      },
+    });
+  });
+
+  it('invokes the retained rollback wrapper during a pending rollback and observes both source and target health', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const target = createSingleNodeStatusUpdateTarget(fixture, 'status-v2');
+    const upgraded = settleSingleNodeDeploymentReleaseTransition(
+      recordSingleNodeDeploymentActivation(
+        prepareSingleNodeDeploymentReleaseUpdate(
+          createSingleNodeStatusActiveJournal(fixture),
+          target.desired,
+        ),
+        activationEvidence({ ...fixture, ...target }),
+      ),
+    );
+    const pendingRollback = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      `wlat_${sha256Base64Url('remote status rollback')}`,
+    );
+    const retainedPath =
+      upgraded.release.rollback.activation.artifact.remotePath;
+
+    const sourceHealthyFromRetainedWrapper =
+      /** @type {Record<string, any>} */ (
+        createHealthySingleNodeServiceStatus({
+          ...fixture,
+          desired: target.desired,
+        })
+      );
+    sourceHealthyFromRetainedWrapper.desiredConvergence.desired = {
+      artifactId: fixture.desired.artifact.artifactId,
+      revisionId: fixture.desired.artifact.revisionId,
+    };
+    const targetHealthyFromRetainedWrapper =
+      createHealthySingleNodeServiceStatus(fixture);
+
+    for (const [serviceStatus, activeArtifactId, desiredMatches] of [
+      [
+        sourceHealthyFromRetainedWrapper,
+        target.desired.artifact.artifactId,
+        false,
+      ],
+      [
+        targetHealthyFromRetainedWrapper,
+        fixture.desired.artifact.artifactId,
+        true,
+      ],
+    ]) {
+      const runRemoteArgv = createRemoteRun()
+        .mockResolvedValueOnce(
+          createProcessOutcome({
+            stdout: JSON.stringify(fixture.bootstrapIdentity),
+          }),
+        )
+        .mockResolvedValueOnce(
+          createProcessOutcome({ stdout: JSON.stringify(serviceStatus) }),
+        );
+      const harness = makeHarness(fixture, runRemoteArgv);
+      await expect(
+        harness.inspector.inspect({
+          journal: pendingRollback,
+          dataRoot: DATA_ROOT,
+        }),
+      ).resolves.toMatchObject({
+        state: 'observed',
+        service: {
+          health: 'healthy',
+          activeArtifactId,
+          desiredMatches,
+        },
+      });
+      expect(runRemoteArgv.mock.calls[1][0].argv[0]).toBe(retainedPath);
+    }
+
+    const mismatchedConvergence = createHealthySingleNodeServiceStatus(fixture);
+    mismatchedConvergence.desiredConvergence.desired = {
+      artifactId: target.desired.artifact.artifactId,
+      revisionId: target.desired.artifact.revisionId,
+    };
+    const runMismatched = createRemoteRun()
+      .mockResolvedValueOnce(
+        createProcessOutcome({
+          stdout: JSON.stringify(fixture.bootstrapIdentity),
+        }),
+      )
+      .mockResolvedValueOnce(
+        createProcessOutcome({
+          stdout: JSON.stringify(mismatchedConvergence),
+        }),
+      );
+    const mismatchedHarness = makeHarness(fixture, runMismatched);
+    await expect(
+      mismatchedHarness.inspector.inspect({
+        journal: pendingRollback,
+        dataRoot: DATA_ROOT,
+      }),
+    ).resolves.toEqual({
+      state: 'invalid',
+      address: fixture.publicIpv4,
+      hostKeyFingerprint: fixture.hostKeyFingerprint,
+      service: null,
+    });
   });
 
   it('does not inspect a guest before the first release is committed', async () => {
