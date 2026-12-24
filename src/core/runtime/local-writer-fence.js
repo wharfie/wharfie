@@ -41,11 +41,18 @@ export async function createLocalWriterFence(ledger, identity) {
       throw new Error('Could not verify local writer exclusion.');
     }
     const blocked = view.run.status === RunStatus.BLOCKED;
+    // Authorization already reserves a destination write before the successor
+    // has a STARTED attempt. Its group cannot be inferred from the source.
+    const successor = view.run.trigger.kind === 'effect-successor';
     const started = view.attempts.find(
       (/** @type {Record<string, any>} */ attempt) =>
         attempt.status === AttemptStatus.STARTED,
     );
-    if (!blocked && !started) {
+    if (
+      !blocked &&
+      !started &&
+      !(successor && view.run.status === RunStatus.RUNNING)
+    ) {
       held.delete(runId);
       return;
     }
@@ -56,8 +63,7 @@ export async function createLocalWriterFence(ledger, identity) {
           : item.status === InvocationStatus.UNCERTAIN,
     );
     const policy =
-      view.run.revisionId === revisionId &&
-      view.run.trigger.kind !== 'effect-successor'
+      view.run.revisionId === revisionId && !successor
         ? policies.get(invocation?.activityId)
         : undefined;
     if (policy === 'read-only') held.delete(runId);

@@ -90,3 +90,59 @@ it('fences an earlier queued writer before recovering a later STARTED row, inclu
   expect(fence.allows('compact')).toBe(true);
   await expect(fence.refresh('other')).rejects.toThrow(/exclusion/);
 });
+
+it('fences all writer groups for an unresolved effect-successor even before its attempt starts', async () => {
+  const successor = {
+    run: {
+      appId,
+      revisionId,
+      runId: 'successor-1',
+      trigger: { kind: 'effect-successor' },
+      status: 'RUNNING',
+    },
+    invocations: [
+      {
+        invocationId: 'manual',
+        activityId: '__wharfie_managed_effect_successor__',
+        status: 'RUNNABLE',
+      },
+    ],
+    attempts: /** @type {Array<{invocationId: string, status: string}>} */ ([]),
+  };
+  const ledger = /** @type {any} */ ({
+    getCoordinatorAuthority: () => ({ appId }),
+    listRuns: async () => ({ items: [successor.run] }),
+    rebuildRun: async () => successor,
+  });
+  const fence = await createLocalWriterFence(ledger, {
+    appId,
+    revisionId,
+    manifest,
+  });
+  if (!fence) throw new Error('Expected a guarded session.');
+  expect(fence.allows('ingest')).toBe(false);
+  expect(fence.allows('compact')).toBe(false);
+  expect(fence.allows('notify')).toBe(false);
+  expect(fence.allows('inspect')).toBe(true);
+
+  successor.attempts = [{ invocationId: 'manual', status: 'STARTED' }];
+  await fence.refresh('successor-1');
+  expect(fence.allows('ingest')).toBe(false);
+  expect(fence.allows('notify')).toBe(false);
+  expect(fence.allows('inspect')).toBe(true);
+
+  successor.run.status = 'BLOCKED';
+  successor.attempts = [{ invocationId: 'manual', status: 'ABANDONED' }];
+  await fence.refresh('successor-1');
+  expect(fence.allows('ingest')).toBe(false);
+  expect(fence.allows('notify')).toBe(false);
+
+  for (const terminal of ['COMPLETED', 'FAILED', 'CANCELLED']) {
+    successor.run.status = terminal;
+    successor.attempts = [];
+    await fence.refresh('successor-1');
+    expect(fence.allows('ingest')).toBe(true);
+    expect(fence.allows('notify')).toBe(true);
+    expect(fence.allows('inspect')).toBe(true);
+  }
+});
