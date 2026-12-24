@@ -11114,7 +11114,7 @@ function createAttemptId(runId, invocationId, generation) {
  * Create a provider-neutral append-only execution ledger over one transactional
  * DB table. It intentionally does not provide leases or a general workflow
  * interpreter; it atomically advances a finite activity/timer/signal plan.
- * @param {{db: DBClient, tableName: string, payloadStore: {putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot, effectEvidenceVerifiers?: {kind: string, version: number, verify: (input: Record<string, any>) => boolean}[], now?: () => number}} options - Store dependencies.
+ * @param {{db: DBClient, tableName: string, payloadStore: {putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, coordinatorAuthority?: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot, transactionFences?: import('../base.js').TransactionConditionCheck[], effectEvidenceVerifiers?: {kind: string, version: number, verify: (input: Record<string, any>) => boolean}[], now?: () => number}} options - Store dependencies.
  * @returns {ExecutionLedgerStore} - Durable ledger API.
  */
 export function createExecutionLedger({
@@ -11122,6 +11122,7 @@ export function createExecutionLedger({
   tableName,
   payloadStore,
   coordinatorAuthority,
+  transactionFences,
   effectEvidenceVerifiers,
   now = () => Date.now(),
 }) {
@@ -11146,6 +11147,12 @@ export function createExecutionLedger({
     throw new TypeError('createExecutionLedger now must be a function.');
   }
   const resolvedTableName = tableName.trim();
+  // A dispatch-scoped view may only add conditions, never replace the
+  // coordinator or attempt comparisons. Keep recovery on the original view.
+  if (transactionFences !== undefined && !coordinatorAuthority) {
+    throw new TypeError('Additional ledger fences require bound authority.');
+  }
+  const additionalFences = structuredClone(transactionFences ?? []);
   const resolvedCoordinatorAuthority =
     coordinatorAuthority === undefined
       ? undefined
@@ -11181,7 +11188,10 @@ export function createExecutionLedger({
    * @returns {Promise<void>} - Resolves only after the guarded transaction commits.
    */
   async function transactionWrite(params, appId) {
-    const conditionChecks = [...(params.conditionChecks || [])];
+    const conditionChecks = [
+      ...(params.conditionChecks || []),
+      ...additionalFences,
+    ];
     if (resolvedCoordinatorAuthority) {
       if (resolvedCoordinatorAuthority.appId !== appId) {
         throw new TypeError(

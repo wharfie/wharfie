@@ -1,0 +1,440 @@
+import { CONDITION_TYPE } from '../../lib/db/base.js';
+import {
+  assertCoordinatorAuthorityToken,
+  createCoordinatorAuthorityFence,
+} from '../../lib/db/tables/coordinator-authority.js';
+import { createCoordinatorQuiescenceAdmissionFence } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import {
+  EXECUTION_LEDGER_SCHEMA_VERSION,
+  assertExactKeys,
+  assertPositiveSafeInteger,
+  deepFreezeJson,
+  hasSameCanonicalJson,
+} from '../../lib/ledger/execution-ledger-contract.js';
+import { assertLocalAdmissionRevision } from '../../lib/ledger/local-admission.js';
+import { getAttemptProjectionSortKey } from '../../lib/ledger/record-key.js';
+import {
+  assertWorkflowInvocationId,
+  assertWorkflowRunId,
+} from '../../lib/ledger/workflow-execution-contract.js';
+import { assertApplicationRevisionId } from '../application-revision.js';
+import {
+  assertDomainSeparatedSha256Id,
+  assertSha256Base64Url,
+  createCanonicalJsonSha256Id,
+} from '../content-id.js';
+import { cloneBoundedJsonObject } from '../json-value.js';
+import { assertLogicalId } from '../logical-id.js';
+
+/** @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string}} Control */
+/** @typedef {import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthorityToken} Authority */
+/** @typedef {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} Barrier */
+/** @typedef {{runtime: string, platform: string, architecture: string}} Capabilities */
+/** @typedef {{appId: string, deploymentId: string, revisionId: string, activityId: string, nodeId: string, workerPin: string, coordinatorPin: string, required: Capabilities}} Grant */
+/** @typedef {{authority: Authority, barrier: Barrier, generation: number, challenge: string, start: Readonly<Record<string, any>>}} Assignment */
+/** @typedef {{authority: Authority, generation: number, grantId: string, runId: string, invocationId: string, challenge: string}} Placement */
+/** @typedef {Placement & {barrier: Barrier, attemptId: string, fencingToken: string, assignmentId: string}} Lease */
+
+/**
+ * The only placement vocabulary in v1. Capabilities describe the actual host,
+ * not the list of available build targets in its manifest.
+ * @returns {Capabilities} - Concrete worker advertisement.
+ */
+export function trustedNodeCapabilities() {
+  return Object.freeze({
+    runtime: `node-${process.versions.node.split('.')[0]}`,
+    platform: process.platform,
+    architecture: process.arch,
+  });
+}
+
+/**
+ * @param {unknown} value - Out-of-band operator policy, never peer input.
+ * @returns {Grant} - Independently owned, closed grant.
+ */
+export function validateGrant(value) {
+  const grant = cloneBoundedJsonObject(value, 4096, 'node grant');
+  assertExactKeys(
+    grant,
+    [
+      'appId',
+      'deploymentId',
+      'revisionId',
+      'activityId',
+      'nodeId',
+      'workerPin',
+      'coordinatorPin',
+      'required',
+    ],
+    'node grant',
+  );
+  for (const field of ['appId', 'deploymentId', 'nodeId', 'activityId']) {
+    assertLogicalId(grant[field], field);
+  }
+  assertApplicationRevisionId(grant.revisionId);
+  assertSha256Base64Url(grant.workerPin, 'worker certificate pin');
+  assertSha256Base64Url(grant.coordinatorPin, 'coordinator certificate pin');
+  const required = grant.required;
+  assertExactKeys(
+    required,
+    ['platform', 'architecture', 'runtime'],
+    'placement',
+  );
+  if (
+    grant.workerPin === grant.coordinatorPin ||
+    required.runtime !== 'node-24' ||
+    !['linux', 'darwin'].includes(required.platform) ||
+    !['arm64', 'x64'].includes(required.architecture)
+  ) {
+    throw new TypeError('Unsupported trusted node identity or placement.');
+  }
+  return deepFreezeJson(grant);
+}
+
+/**
+ * @param {string} prefix - Identity type.
+ * @param {unknown} value - Exact input.
+ * @returns {string} - Public digest.
+ */
+function id(prefix, value) {
+  return createCanonicalJsonSha256Id({
+    prefix,
+    domain: `wharfie:trusted-node:${prefix}:v1`,
+    value,
+  });
+}
+
+/**
+ * @param {Grant} grant - Pinned enrollment.
+ * @returns {string} - Credential-free identity.
+ */
+export function grantId(grant) {
+  return id('wtng1', grant);
+}
+
+/**
+ * Bind the attempt token in the ledger to one enrolled worker and TLS
+ * conversation. Recompute it independently on issuance and redemption.
+ * @param {Placement} placement - Assignment coordinates.
+ * @returns {string} - Attempt fence.
+ */
+export function nodeAttemptToken({
+  authority,
+  generation,
+  grantId,
+  runId,
+  invocationId,
+  challenge,
+}) {
+  assertSha256Base64Url(challenge, 'node challenge');
+  return id('wtnf1', {
+    authority,
+    generation,
+    grantId,
+    runId,
+    invocationId,
+    challenge,
+  });
+}
+
+/**
+ * @param {Grant} grant - Local policy.
+ * @param {Assignment} assignment - Authenticated dispatch.
+ * @returns {Lease} - No user input or credentials.
+ */
+export function assignmentLease(grant, assignment) {
+  assertExactKeys(
+    assignment,
+    ['authority', 'barrier', 'generation', 'challenge', 'start'],
+    'node assignment',
+  );
+  const { start, authority, barrier, generation } = assignment;
+  if (
+    start.activityId !== grant.activityId ||
+    start.revisionId !== grant.revisionId
+  ) {
+    throw new Error('Node assignment does not match enrollment.');
+  }
+  return {
+    authority,
+    barrier,
+    generation,
+    challenge: assignment.challenge,
+    grantId: grantId(grant),
+    runId: start.runId,
+    invocationId: start.invocationId,
+    attemptId: start.attemptId,
+    fencingToken: start.fencingToken,
+    assignmentId: id('wtna1', assignment),
+  };
+}
+
+const keys = { keyName: 'run_id', sortKeyName: 'sort_key' };
+const absent = [
+  { conditionType: CONDITION_TYPE.NOT_EXISTS, propertyName: 'sort_key' },
+];
+
+/**
+ * @param {Grant} grant - Application registry.
+ * @param {string} sortKey - Item.
+ * @returns {{run_id: string, sort_key: string}} - Isolated keys.
+ */
+function key(grant, sortKey) {
+  return { run_id: id('wtnp1', { appId: grant.appId }), sort_key: sortKey };
+}
+
+/**
+ * @param {Record<string, string | number>} record - Flat record.
+ * @param {string} tableName - Control table.
+ * @returns {import('../../lib/db/base.js').GetParams} - Strong read.
+ */
+function readKey(record, tableName) {
+  return {
+    ...keys,
+    tableName,
+    keyValue: String(record.run_id),
+    sortKeyValue: String(record.sort_key),
+    consistentRead: true,
+  };
+}
+
+/**
+ * @param {Record<string, string | number>} record - Flat, exact portable conditions.
+ * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Same-table check.
+ */
+function check(record) {
+  const { run_id, sort_key, ...fields } = record;
+  return {
+    ...keys,
+    keyValue: String(run_id),
+    sortKeyValue: String(sort_key),
+    conditions: Object.entries(fields).map(([propertyName, propertyValue]) => ({
+      conditionType: CONDITION_TYPE.EQUALS,
+      propertyName,
+      propertyValue,
+    })),
+  };
+}
+
+/**
+ * @param {Grant} grant - Exact approval.
+ * @returns {Record<string, string>} - Immutable identity and mutable status.
+ */
+function active(grant) {
+  return {
+    ...key(grant, `node:${grant.nodeId}`),
+    grant_id: grantId(grant),
+    status: 'ACTIVE',
+    deployment_id: grant.deploymentId,
+    revision_id: grant.revisionId,
+    activity_id: grant.activityId,
+    worker_pin: grant.workerPin,
+    coordinator_pin: grant.coordinatorPin,
+    ...grant.required,
+  };
+}
+
+/**
+ * @param {Grant} grant - Pinned node.
+ * @param {Authority} authority - Current operator.
+ * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Epoch fence.
+ */
+function authorityCheck(grant, authority) {
+  if (grant.appId !== authority.appId)
+    throw new Error('Node authority scope mismatch.');
+  return createCoordinatorAuthorityFence(authority);
+}
+
+/**
+ * An operator enrolls a specific leaf certificate once, out of band. Neither
+ * a tombstone nor the independent certificate reservation is ever recycled.
+ * @param {Control} control - Same table as the ledger.
+ * @returns {{enroll: (grant: Grant, authority: Authority) => Promise<void>, revoke: (grant: Grant, authority: Authority) => Promise<void>, inspect: (grant: Grant) => Promise<string>}} - Explicit node administration.
+ */
+export function createTrustedNodeRegistry({ db, tableName }) {
+  return Object.freeze({
+    /**
+     * @param {Grant} value - Approved grant.
+     * @param {Authority} authority - Current operator authority.
+     */
+    async enroll(value, authority) {
+      const grant = validateGrant(value);
+      const conditionChecks = [authorityCheck(grant, authority)];
+      const deployment = {
+        ...key(grant, 'deployment'),
+        deployment_id: grant.deploymentId,
+      };
+      const enrollment = active(grant);
+      const putRequests = [
+        enrollment,
+        {
+          ...key(grant, `certificate:${grant.workerPin}`),
+          grant_id: grantId(grant),
+        },
+      ].map((record) => ({ ...keys, record, conditions: absent }));
+      // One ledger application lineage cannot be routed into a second deployment.
+      if (await db.get(readKey(deployment, tableName))) {
+        conditionChecks.push(check(deployment));
+      } else {
+        putRequests.push({ ...keys, record: deployment, conditions: absent });
+      }
+      await db.transactionWrite({ tableName, conditionChecks, putRequests });
+    },
+    /**
+     * @param {Grant} value - Exact approval to retire.
+     * @param {Authority} authority - Current operator authority.
+     */
+    async revoke(value, authority) {
+      const grant = validateGrant(value);
+      const record = active(grant);
+      await db.transactionWrite({
+        tableName,
+        conditionChecks: [authorityCheck(grant, authority)],
+        putRequests: [
+          {
+            ...keys,
+            record: { ...record, status: 'REVOKED' },
+            conditions: check(record).conditions,
+          },
+        ],
+      });
+    },
+    /**
+     * @param {Grant} value - Expected exact approval.
+     * @returns {Promise<string>} - Strong enrollment state.
+     */
+    async inspect(value) {
+      const grant = validateGrant(value);
+      const record = active(grant);
+      const observed = await db.get(readKey(record, tableName));
+      if (!observed) return 'ABSENT';
+      if (hasSameCanonicalJson(observed, record)) return 'ACTIVE';
+      if (hasSameCanonicalJson(observed, { ...record, status: 'REVOKED' }))
+        return 'REVOKED';
+      throw new Error('Trusted node grant mismatch.');
+    },
+  });
+}
+
+/**
+ * @param {Grant} grant - Exact approval.
+ * @param {Barrier} barrier - Observed OPEN generation.
+ * @returns {import('../../lib/db/base.js').TransactionConditionCheck[]} - Extra dispatch fences.
+ */
+export function placementChecks(grant, barrier) {
+  const admission = createCoordinatorQuiescenceAdmissionFence({
+    appId: grant.appId,
+    barrier,
+  });
+  assertLocalAdmissionRevision(barrier, grant.revisionId);
+  return [check(active(grant)), admission];
+}
+
+/**
+ * @param {Grant} grant - Enrolled identity.
+ * @param {Lease} lease - Exact assignment.
+ * @param {string} status - CAS phase.
+ * @returns {Record<string,string|number>} - Audit row.
+ */
+function leaseRecord(grant, lease, status) {
+  return {
+    ...key(grant, `dispatch:${lease.attemptId}`),
+    grant_id: lease.grantId,
+    assignment_id: lease.assignmentId,
+    epoch: lease.authority.epoch,
+    generation: lease.generation,
+    status,
+    lease_id: id('wtnl1', lease),
+  };
+}
+
+/**
+ * @param {Grant} grant - Expected approval.
+ * @param {Lease} lease - Exact issued lease.
+ * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Additional log and terminal fence.
+ */
+export function consumedLeaseCheck(grant, lease) {
+  return check(leaseRecord(grant, lease, 'CONSUMED'));
+}
+
+/**
+ * Only one consume can win, even after reconnect or a lost acknowledgement.
+ * Both phases compare the live STARTED projection in the ledger transaction
+ * domain. An epoch or generation number in a TLS message alone grants nothing.
+ * @param {Control} control - Exact control domain.
+ * @param {Grant} policy - Independently provisioned enrollment.
+ * @param {Lease} value - Bounded dispatch coordinates.
+ * @param {'issue'|'consume'} phase - Coordinator publication or node redemption.
+ * @returns {Promise<string>} - Exact assignment acknowledgement after confirmed write.
+ */
+export async function advanceNodeLease(
+  { db, tableName },
+  policy,
+  value,
+  phase,
+) {
+  const grant = validateGrant(policy);
+  const lease = /** @type {Lease} */ (
+    cloneBoundedJsonObject(value, 16384, 'trusted lease')
+  );
+  assertExactKeys(
+    lease,
+    [
+      'authority',
+      'barrier',
+      'generation',
+      'challenge',
+      'grantId',
+      'runId',
+      'invocationId',
+      'attemptId',
+      'fencingToken',
+      'assignmentId',
+    ],
+    'trusted lease',
+  );
+  assertWorkflowRunId(lease.runId);
+  assertWorkflowInvocationId(lease.invocationId);
+  assertDomainSeparatedSha256Id(lease.attemptId, 'wla');
+  assertDomainSeparatedSha256Id(lease.assignmentId, 'wtna1');
+  assertDomainSeparatedSha256Id(lease.fencingToken, 'wtnf1');
+  assertPositiveSafeInteger(lease.generation, 'generation');
+  const authority = assertCoordinatorAuthorityToken(lease.authority);
+  if (
+    lease.grantId !== grantId(grant) ||
+    nodeAttemptToken(lease) !== lease.fencingToken ||
+    !hasSameCanonicalJson(lease.authority, authority) ||
+    (phase !== 'issue' && phase !== 'consume')
+  )
+    throw new TypeError('Invalid trusted node lease.');
+  const issued = leaseRecord(grant, lease, 'ISSUED');
+  await db.transactionWrite({
+    tableName,
+    conditionChecks: [
+      authorityCheck(grant, authority),
+      ...placementChecks(grant, lease.barrier),
+      check({
+        run_id: lease.runId,
+        sort_key: getAttemptProjectionSortKey(lease.attemptId),
+        record_type: 'execution_ledger_attempt_projection',
+        schema_version: EXECUTION_LEDGER_SCHEMA_VERSION,
+        invocation_id: lease.invocationId,
+        attempt_id: lease.attemptId,
+        status: 'STARTED',
+        generation: lease.generation,
+        fencing_token: lease.fencingToken,
+        coordinator_epoch: authority.epoch,
+        revision_id: grant.revisionId,
+      }),
+    ],
+    putRequests: [
+      {
+        ...keys,
+        record:
+          phase === 'issue' ? issued : leaseRecord(grant, lease, 'CONSUMED'),
+        conditions: phase === 'issue' ? absent : check(issued).conditions,
+      },
+    ],
+  });
+  return lease.assignmentId;
+}
