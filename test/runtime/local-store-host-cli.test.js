@@ -295,12 +295,24 @@ describe('operator reads while a resident hosts its control store', () => {
             {
               code: 'check-revision',
               message: expect.any(String),
-              argv: ['status', '--json'],
+              argv: null,
             },
           ]),
         });
         expect(controlStoreOpens(fixture)).toEqual([]);
         expect(doctor(2).issues).toEqual(['revision-mismatch']);
+        // A paused holder cannot serve the ledger. Blaming the data root here
+        // would send the operator away from the process that is still alive.
+        worker.child.kill('SIGSTOP');
+        try {
+          expect(status).toThrow(
+            /another process holds the local control store.*does not prove that it exited/,
+          );
+        } finally {
+          worker.child.kill('SIGCONT');
+        }
+        expect(status().readiness).toBe('READY');
+        expect(controlStoreOpens(fixture)).toEqual([]);
         worker.child.kill('SIGKILL');
         await worker.exited;
         const retained = status();

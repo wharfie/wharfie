@@ -1,4 +1,7 @@
-import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
+import {
+  InvocationStatus,
+  RunStatus,
+} from '../../lib/ledger/execution-ledger-contract.js';
 import { WorkflowCursorDisposition } from '../../lib/ledger/workflow-execution-contract.js';
 import {
   LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT,
@@ -20,13 +23,25 @@ import {
  */
 function classify(view) {
   if (view.run.status === RunStatus.BLOCKED) return 'blocked';
-  const cursor = view.workflowCursor;
-  if (cursor) {
+  const kind = view.run.trigger?.kind;
+  if (kind === 'workflow') {
+    const cursor = view.workflowCursor;
+    if (!cursor) {
+      throw new Error('Missing running workflow activation.');
+    }
     switch (cursor.disposition) {
       case WorkflowCursorDisposition.SIGNAL_WAITING:
         return 'signal';
-      case WorkflowCursorDisposition.TIMER_WAITING:
-        return 'timer';
+      case WorkflowCursorDisposition.TIMER_WAITING: {
+        const timer = view.timers.find(
+          (/** @type {Record<string, any>} */ item) =>
+            item.timerId === cursor.timerId,
+        );
+        if (!timer) throw new Error('Unverified status timer.');
+        // The dispatcher treats an elapsed timer as ready work. Reporting it
+        // as still waiting would hide a run that only lacks a worker.
+        return timer.dueAt <= Date.now() ? 'runnable' : 'timer';
+      }
       case WorkflowCursorDisposition.ACTIVITY_RUNNABLE:
         return 'runnable';
       case WorkflowCursorDisposition.ACTIVITY_RUNNING:
@@ -35,11 +50,16 @@ function classify(view) {
         throw new Error('Unrecognized running workflow activation.');
     }
   }
-  return view.invocations.some(
-    (/** @type {Record<string, any>} */ item) => item.status === 'RUNNABLE',
-  )
-    ? 'runnable'
-    : 'inProgress';
+  if (kind !== 'manual' && kind !== 'effect-successor') {
+    throw new Error('Unrecognized running run kind.');
+  }
+  if (!Array.isArray(view.invocations) || view.invocations.length !== 1) {
+    throw new Error('Unrecognized running invocation state.');
+  }
+  const [invocation] = view.invocations;
+  if (invocation?.status === InvocationStatus.RUNNABLE) return 'runnable';
+  if (invocation?.status === InvocationStatus.RUNNING) return 'inProgress';
+  throw new Error('Unrecognized running invocation state.');
 }
 
 /**
@@ -60,6 +80,8 @@ export async function summarizeOperatorWork(ledger, appId) {
   const priority = ['blocked', 'signal', 'timer', 'inProgress', 'runnable'];
   /** @type {Blocker[]} */
   const blockers = [];
+  const seenRunIds = new Set();
+  const seenCursors = new Set();
   let scanned = 0;
   let nonterminal = 0;
   let cursor;
@@ -70,7 +92,23 @@ export async function summarizeOperatorWork(ledger, appId) {
       limit: LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE,
       ...(cursor === undefined ? {} : { cursor }),
     });
+    if (
+      !page ||
+      !Array.isArray(page.items) ||
+      page.items.length > LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE
+    ) {
+      throw new Error('Unverified status run page.');
+    }
     for (const item of page.items) {
+      if (
+        !item ||
+        item.appId !== appId ||
+        typeof item.runId !== 'string' ||
+        seenRunIds.has(item.runId)
+      ) {
+        throw new Error('Unverified status run.');
+      }
+      seenRunIds.add(item.runId);
       scanned++;
       if (
         item.status !== RunStatus.RUNNING &&
@@ -82,7 +120,8 @@ export async function summarizeOperatorWork(ledger, appId) {
         !view ||
         view.run.runId !== item.runId ||
         view.run.appId !== appId ||
-        view.run.revisionId !== item.revisionId
+        view.run.revisionId !== item.revisionId ||
+        view.run.trigger?.kind !== item.kind
       ) {
         throw new Error('Unverified status run.');
       }
@@ -107,6 +146,17 @@ export async function summarizeOperatorWork(ledger, appId) {
       );
       if (blockers.length > LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT)
         blockers.pop();
+    }
+    if (page.nextCursor !== undefined) {
+      if (
+        page.items.length === 0 ||
+        typeof page.nextCursor !== 'string' ||
+        page.nextCursor.length === 0 ||
+        seenCursors.has(page.nextCursor)
+      ) {
+        throw new Error('Unverified status run page.');
+      }
+      seenCursors.add(page.nextCursor);
     }
     cursor = page.nextCursor;
   } while (cursor !== undefined);

@@ -1586,17 +1586,25 @@ describe('resident activity worker', () => {
         /** @type {Record<string, any>} */ request,
       ) => await handleCommand({ command, requestId: runId, request }, {});
       await expect(send(RESIDENT_STATUS_COMMAND, { appId })).resolves.toEqual({
-        supervision: 'unmanaged',
         appId,
         revisionId,
         foregroundRunId: runId,
         activeWork: null,
       });
       await expect(
+        send(RESIDENT_STATUS_COMMAND, { appId, includeSupervision: true }),
+      ).resolves.toMatchObject({ supervision: 'unmanaged' });
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, { appId, includeSupervision: 'yes' }),
+      ).rejects.toThrow(/unavailable/);
+      await expect(
         send(RESIDENT_STATUS_COMMAND, { appId: 'other' }),
       ).rejects.toThrow(/unavailable/);
       await expect(
         send(RESIDENT_STATUS_COMMAND, { appId, runId }),
+      ).rejects.toThrow(/unavailable/);
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, /** @type {any} */ (null)),
       ).rejects.toThrow(/unavailable/);
       const start = {
         appId,

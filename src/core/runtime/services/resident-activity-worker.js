@@ -1265,27 +1265,34 @@ export async function runResidentActivityWorker(
     // Only the accepting owner knows its actual scope and current dispatch.
     if (command.command === RESIDENT_STATUS_COMMAND) {
       const { appId, revisionId } = binding.identity;
+      const extended = command.request?.includeSupervision === true;
       if (
-        Object.keys(command.request).length !== 1 ||
+        !command.request ||
+        typeof command.request !== 'object' ||
+        Array.isArray(command.request) ||
+        Object.keys(command.request).length !== (extended ? 2 : 1) ||
         command.request.appId !== appId ||
         signal.aborted ||
         !acceptingCommands
       ) {
         throw new Error('Resident status unavailable.');
       }
-      return {
+      // Older operators verify the exact four-field response.
+      const status = {
         appId,
         revisionId,
-        supervision: !workerGuard?.supervisorAttached
-          ? 'unmanaged'
-          : workerGuard.supervisorAttached()
-            ? 'attached'
-            : 'lost',
         foregroundRunId: foregroundRunId ?? null,
         activeWork: activeRunId
           ? { runId: activeRunId, kind: activeWorkKind }
           : null,
       };
+      if (!extended) return status;
+      const supervision = !workerGuard?.supervisorAttached
+        ? 'unmanaged'
+        : workerGuard.supervisorAttached()
+          ? 'attached'
+          : 'lost';
+      return { ...status, supervision };
     }
     // A second CLI may follow the same run or deliver its signal/cancel.
     // Do not trust an envelope requestId as proof of the target.

@@ -1,9 +1,31 @@
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
+import { LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE } from '../local-store-host.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import { readOperatorStatus } from './operator-status.js';
 import { renderTerminalSafeJson } from './terminal-safe-json.js';
 
+const DIRECTORY_MAX_BYTES = 4096;
+
 /** @typedef {{code: string, message: string, argv: string[] | null}} NextStep */
+
+/**
+ * @param {string} value - Current CLI value.
+ * @param {string | undefined} previous - Previous value.
+ * @returns {string} - App directory.
+ */
+function parseDirectory(value, previous) {
+  if (
+    previous !== undefined ||
+    value.length === 0 ||
+    value.includes('\0') ||
+    Buffer.byteLength(value, 'utf8') > DIRECTORY_MAX_BYTES
+  ) {
+    throw new InvalidArgumentError(
+      `--dir must be specified once as a nonempty path of at most ${DIRECTORY_MAX_BYTES} bytes.`,
+    );
+  }
+  return value;
+}
 
 /**
  * Only suggest reads. In particular an unanswered probe cannot distinguish
@@ -67,21 +89,25 @@ function nextSteps(status, source) {
   if (
     [
       serving?.revisionId,
+      recorded.lifecycle?.revisionId,
       activation?.selectedRevisionId,
       admission?.selectedRevisionId,
+      admission?.pausedRevisionId,
+      ...status.schedules.map((row) => row.cursorRevisionId),
     ].some((id) => id && id !== revisionId)
   )
     steps.push({
       code: 'check-revision',
       message:
-        'Repeat status with the serving or selected revision to check its calendars.',
-      argv: ['status', '--json'],
+        'Repeat status with the serving, selected, or paused revision to check its calendars.',
+      // Only another build can answer. The same argv here repeats this report.
+      argv: null,
     });
   if (
     activation &&
     (activation.phase !== 'ACTIVE' ||
-      !serving ||
-      activation.selectedRevisionId !== serving.revisionId)
+      status.readiness !== 'READY' ||
+      activation.selectedRevisionId !== serving?.revisionId)
   )
     steps.push({
       code: 'check-service',
@@ -233,6 +259,32 @@ function formatStatus(status, steps, source) {
 }
 
 /**
+ * Name the failed check without repeating an adapter or loader message, which
+ * can contain local paths. A paused or stuck holder must not be reported as a
+ * bad data root: that invites a second worker or an unsafe recovery.
+ * @param {unknown} error - Failed observation.
+ * @param {boolean} loaded - Whether the application itself was verified.
+ * @param {boolean} source - Source command syntax.
+ * @returns {string} - Fixed operator guidance.
+ */
+function failureMessage(error, loaded, source) {
+  if (!loaded)
+    return source
+      ? 'Unable to load the application for status. Check --dir, wharfie.app.js and its dependencies, then retry.'
+      : 'Unable to load the embedded application for status. Verify this executable, then retry.';
+  switch (/** @type {{code?: unknown} | undefined} */ (error)?.code) {
+    case 'local-store-host-read':
+    case 'local-store-hosted':
+    case 'local-store-busy':
+      return 'Unable to read operator status: another process holds the local control store and did not serve this read. It may be starting, stopping, paused or stuck. Check the worker or supervisor, then retry. This does not prove that it exited.';
+    case LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE:
+      return 'Unable to read operator status: the process holding the local control store uses an incompatible Wharfie version. Retry with the build that runs the worker.';
+    default:
+      return 'Unable to verify operator status. Check the application and local LMDB data root, then retry.';
+  }
+}
+
+/**
  * @param {{loadExecution: (flags: Record<string, any>) => Promise<import('./durable-worker-command.js').DurableWorkerExecutionHandle>, includeDirOption?: boolean, processRef?: {exitCode: number | undefined}}} options - Source or embedded loader.
  * @param {'status'|'doctor'} [mode] - Descriptive status or resident health check.
  * @returns {Command} - Fresh operator leaf.
@@ -254,11 +306,17 @@ export function createOperatorStatusCommand(options, mode = 'status') {
       'Require an attached local supervisor',
     );
   if (source)
-    command.option('--dir <dir>', 'Directory containing wharfie.app.js');
+    command.option(
+      '--dir <dir>',
+      'Directory containing wharfie.app.js',
+      parseDirectory,
+    );
   return command.action(async (flags) => {
+    let appLoaded = false;
     try {
       const status = await withOperatorStdoutReserved(async () => {
         const loaded = await options.loadExecution(flags);
+        appLoaded = true;
         try {
           return await readOperatorStatus(loaded.execution);
         } finally {
@@ -308,10 +366,8 @@ export function createOperatorStatusCommand(options, mode = 'status') {
           ? renderTerminalSafeJson({ ...status, nextSteps: steps })
           : formatStatus(status, steps, source),
       );
-    } catch {
-      console.error(
-        'Unable to verify operator status. Check the application and local LMDB data root, then retry.',
-      );
+    } catch (error) {
+      console.error(failureMessage(error, appLoaded, source));
       (options.processRef ?? process).exitCode = 1;
     }
   });
