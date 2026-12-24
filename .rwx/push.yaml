@@ -70,7 +70,8 @@ tasks:
         fs.rmSync(root, { recursive: true, force: true });
       }
       NODE
-      WHARFIE_SERVICE_TEST_TMPDIR=/dev/shm npm run test
+      # Recycle workers between suites before retained ESM graphs exhaust the heap.
+      WHARFIE_SERVICE_TEST_TMPDIR=/dev/shm npm run test -- --workerIdleMemoryLimit=512MB
 
   - key: typecheck
     use: npm-install
