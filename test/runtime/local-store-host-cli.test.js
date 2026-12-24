@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { afterAll, describe, expect, test } from '@jest/globals';
@@ -359,8 +360,10 @@ describe('operator reads while a resident hosts its control store', () => {
         );
         const hostExit = once(host, 'close');
         try {
-          const [ready] = await once(host.stdout, 'data');
-          expect(JSON.parse(String(ready))).toMatchObject({ ready: true });
+          const { value } = await createInterface({ input: host.stdout })
+            [Symbol.asyncIterator]()
+            .next();
+          expect(JSON.parse(value ?? 'null')).toMatchObject({ ready: true });
           const hosted = doctor(2);
           expect(hosted).toMatchObject({
             ownerProbe: 'unknown',

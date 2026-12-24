@@ -26,7 +26,10 @@ import {
   getLocalServiceSessionScopeId,
   localSessionEndpointsAbsent,
 } from '../local-service-session.js';
-import { isLocalStoreHostClient } from '../local-store-host.js';
+import {
+  isLocalStoreHostClient,
+  yieldToLocalStoreHost,
+} from '../local-store-host.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
 import { RESIDENT_STATUS_COMMAND } from '../services/resident-activity-worker.js';
@@ -43,7 +46,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
 
 /**
  * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger
- * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, sessionPath: string}} Context
+ * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, controlPath: string, sessionPath: string}} Context
  * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null, supervision: 'attached'|'unmanaged'|'lost'|'unknown'}} Serving
  * @typedef {'responding'|'endpoints-absent'|'unknown'|'none'} OwnerProbe
  * @typedef {{revisionId: string, status: string, updatedAt: number}} Lifecycle
@@ -299,7 +302,12 @@ async function observe(execution, ledger, context) {
     context && pause
       ? await inspectScheduleHandoff(context, appId, pause, bindings)
       : undefined;
-  const work = await summarizeOperatorWork(ledger, appId);
+  // The scan grows with retained history. Give way to a starting worker.
+  const giveWay = async () => {
+    if (context)
+      await yieldToLocalStoreHost({ storePath: context.controlPath });
+  };
+  const work = await summarizeOperatorWork(ledger, appId, giveWay);
   const activation =
     context && (await createLocalApplicationActivation(context).get({ appId }));
   // A starting resident activates its schedules before it can answer READY.
@@ -355,6 +363,9 @@ async function observe(execution, ledger, context) {
   }
   if (barrier && (await barrier.get({ appId }))?.version !== current?.version)
     throw new Error('Admission changed during inspection.');
+  // Even one page can overlap a replacement. Check after the final read
+  // rather than report its predecessor as stranded while a new host waits.
+  await giveWay();
   return {
     schemaVersion: 1,
     kind: 'wharfie.operator-status',

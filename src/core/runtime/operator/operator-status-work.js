@@ -67,9 +67,10 @@ function classify(view) {
  * signal waits even if many newer queued runs precede them in the directory.
  * @param {Pick<Ledger, 'listRuns'|'rebuildRun'> | null} ledger - Existing ledger, or confirmed absent.
  * @param {string} appId - Application scope.
+ * @param {() => Promise<void>} [beforeNextPage] - May reject to abandon a long scan.
  * @returns {Promise<WorkSummary>} - Redacted observations, not a quiescence proof.
  */
-export async function summarizeOperatorWork(ledger, appId) {
+export async function summarizeOperatorWork(ledger, appId, beforeNextPage) {
   const counts = {
     blocked: 0,
     signal: 0,
@@ -157,6 +158,7 @@ export async function summarizeOperatorWork(ledger, appId) {
         throw new Error('Unverified status run page.');
       }
       seenCursors.add(page.nextCursor);
+      await beforeNextPage?.();
     }
     cursor = page.nextCursor;
   } while (cursor !== undefined);

@@ -143,8 +143,8 @@ On macOS, `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
 Optionally bootstrap that **second** plist in the same Aqua domain. It runs
 the pinned `doctor --require-supervisor --json` every five minutes
 independently of the worker and terminal. Loading it does not run a check, so
-it cannot compete with a worker starting at login. Once the worker is ready,
-request the first report instead of waiting for the interval:
+the first one does not start beside a worker at login. Once the worker is
+ready, request that report instead of waiting for the interval:
 
 ```sh
 launchctl kickstart "gui/$(id -u)/<label>.doctor"
@@ -155,9 +155,10 @@ restarts a worker, and keeps the previous observation on probe error. Check
 the `<label>.doctor` job's exit status and `observedAt`: treat missing, future
 or older-than-two-interval reports as unknown.
 
-With no live worker, a check reads the store directly and excludes a starting
-writer until it finishes. A worker that cannot open the store within 10
-seconds exits 78. Each check also reads the whole retained history. Boot out
-the monitor before a planned stop, switch or recovery, and time a manual
-`doctor` first if that history is large. Boot out both labels when ending a
-trial.
+With no live worker, a check reads the store directly and keeps a starting
+worker waiting. It looks for one between pages of up to 100 runs and again
+before reporting. If it finds one, it stops with exit 1 and no report, so a
+later check has to observe the new worker. This makes a conflict unlikely, not
+impossible: a worker still exits 78 if it cannot open the store within 10
+seconds. Boot out the monitor before a planned stop, switch or recovery, and
+both labels when ending a trial.

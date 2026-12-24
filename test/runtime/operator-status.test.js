@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +12,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
 import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
@@ -27,6 +30,7 @@ import {
   scheduleCursorFence,
 } from '../../src/core/lib/db/tables/schedule-control.js';
 import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
+import { getEventSortKey } from '../../src/core/lib/ledger/record-key.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
 import {
@@ -45,6 +49,7 @@ import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
 } from '../../src/core/runtime/local-service-session.js';
+import { findLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
 import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
 import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
 import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
@@ -111,6 +116,10 @@ const execution = {
   },
 };
 const minute = 60_000;
+const STORE_HOST = fileURLToPath(
+  new URL('../fixtures/local-store-host-child.js', import.meta.url),
+);
+const testOnUnix = process.platform === 'win32' ? test.skip : test;
 const now = Date.UTC(2026, 10, 25, 13, 25);
 
 /** @type {string[]} */
@@ -214,6 +223,51 @@ async function seedRuns(ledger) {
       runId: `queued-${index}`,
     });
   return runId;
+}
+
+/**
+ * Run the doctor once natively while another process waits to host the store,
+ * then again once that process serves it.
+ * @param {ReturnType<typeof fixture>['layout']} layout
+ * @param {{waiting: () => Promise<void>, serving: () => Promise<void>}} checks
+ */
+async function besideWaitingHost(layout, { waiting, serving }) {
+  const storePath = layout.controlPath;
+  /** @type {import('node:child_process').ChildProcessWithoutNullStreams | undefined} */
+  let host;
+  /** @type {Promise<unknown> | undefined} */
+  let exited;
+  try {
+    // An open native read keeps the host waiting after it binds its endpoint.
+    // The doctor shares that read, exactly as it would hold its own.
+    await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await withExecutionLedger(
+          async () => {
+            host = spawn(process.execPath, [STORE_HOST, storePath, '0']);
+            exited = once(host, 'close');
+            const deadline = Date.now() + 5_000;
+            while ((await findLocalStoreHost({ storePath })) === undefined) {
+              if (host.exitCode !== null || Date.now() >= deadline)
+                throw new Error('Replacement did not bind.');
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            await waiting();
+          },
+          { readOnly: true },
+        ),
+    );
+    if (!host) throw new Error('Expected a waiting store host.');
+    const { value } = await createInterface({ input: host.stdout })
+      [Symbol.asyncIterator]()
+      .next();
+    expect(JSON.parse(value ?? 'null')).toMatchObject({ ready: true });
+    await serving();
+  } finally {
+    host?.stdin.end('stop\n');
+    await exited;
+  }
 }
 
 describe('packaged operator status', () => {
@@ -434,6 +488,106 @@ describe('packaged operator status', () => {
     });
     expect(readFileSync(dataPath).equals(before)).toBe(true);
   });
+
+  testOnUnix(
+    'abandons a paged native scan before its next page while a host waits for the store',
+    async () => {
+      const { dataRoot, layout, status, log, error, processRef } = fixture();
+      await withLocalAppStorageLayout(
+        layout,
+        async () =>
+          await withExecutionLedger(async (ledger, { db, tableName }) => {
+            // Damage a run beyond the first page, so only a scan that stops
+            // there can still name the waiting process.
+            await db.remove({
+              tableName,
+              keyName: 'run_id',
+              keyValue: await seedRuns(ledger),
+              sortKeyName: 'sort_key',
+              sortKeyValue: getEventSortKey(1),
+            });
+          }),
+      );
+      const failure = async () => {
+        await status(true, 'doctor');
+        expect(processRef.exitCode).toBe(1);
+        expect(log).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledTimes(1);
+        const message = String(error.mock.calls[0][0]);
+        expect(message).not.toContain(dataRoot);
+        return message;
+      };
+      await besideWaitingHost(layout, {
+        waiting: async () =>
+          expect(await failure()).toMatch(/It may be starting.*then retry/),
+        // Reads through the serving host never yield to it.
+        serving: async () => expect(await failure()).toMatch(/LMDB data root/),
+      });
+    },
+    60_000,
+  );
+
+  testOnUnix(
+    'never reports a stranded owner while its replacement waits, even after a single page',
+    async () => {
+      const { layout, status, log, processRef } = fixture();
+      await withLocalAppStorageLayout(
+        layout,
+        async () =>
+          await withExecutionLedger(async (_ledger, context) => {
+            const session = {
+              serviceId: createLedgerServiceId({ appId }),
+              sessionId: createLedgerServiceSessionId(),
+            };
+            await createLedgerServiceOwnership(context).claimOwnership({
+              ...session,
+              appId,
+              scopeId: getLocalServiceSessionScopeId({
+                sessionRoot: layout.sessionPath,
+              }),
+              principalId: getLocalServiceSessionPrincipalId(),
+              ownerKind: 'resident',
+              expected: null,
+              claimedAt: now,
+            });
+            const lifecycle = createLedgerServiceLifecycle(context);
+            const { generation } = (
+              await lifecycle.start({
+                ...session,
+                appId,
+                revisionId,
+                observedAt: now,
+              })
+            ).lifecycle;
+            await lifecycle.markReady({
+              ...session,
+              generation,
+              observedAt: now,
+            });
+            await createCoordinatorAuthority(context).acquire({
+              appId,
+              coordinatorId: session.sessionId,
+              requestId: 'acquire-stranded',
+              observedAt: now,
+            });
+          }),
+      );
+      const issues = async () =>
+        JSON.parse(await status(true, 'doctor')).issues;
+      expect(await issues()).toEqual(['stranded-owner']);
+      await besideWaitingHost(layout, {
+        waiting: async () => {
+          await status(true, 'doctor');
+          expect(processRef.exitCode).toBe(1);
+          expect(log).not.toHaveBeenCalled();
+        },
+        serving: async () =>
+          expect(await issues()).toEqual(['unconfirmed-owner']),
+      });
+      expect(await issues()).toEqual(['stranded-owner']);
+    },
+    60_000,
+  );
 
   test('refuses a damaged store with no partial report or path disclosure', async () => {
     const { layout, dataRoot, status, log, error, processRef } = fixture();

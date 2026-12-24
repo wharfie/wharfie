@@ -212,8 +212,21 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
               await enrollment.arm(authority, readiness, first.ownership);
               initial = readFileSync(file, 'utf8');
               const { record } = JSON.parse(initial);
-              expect(record.parent).toMatch(/^[a-f0-9]{64}$/);
-              expect(Object.values(record)).not.toContain(parentPid);
+              // The exact profile: the parent appears only as a digest.
+              const hash = expect.stringMatching(/^[a-f0-9]{64}$/);
+              expect(record).toEqual({
+                version: 1,
+                scope: hash,
+                machine: hash,
+                boot: hash,
+                parent: hash,
+                volume: hash,
+                ownerId: hash,
+                readinessId: readiness.record_digest,
+                pid: process.pid,
+                group: null,
+                authority: expect.objectContaining({ status: 'ACTIVE' }),
+              });
               expect(guard?.supervisorAttached?.()).toBe(true);
               parent.mockReturnValue(adopted);
               expect(guard?.supervisorAttached?.()).toBe(false);
