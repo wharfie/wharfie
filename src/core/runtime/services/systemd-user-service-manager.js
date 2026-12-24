@@ -5756,7 +5756,8 @@ export function createSystemdUserServiceOperator(options = {}) {
             );
           // Repeat the controller's read-only preflight under the service lock.
           // Never recover an unrelated change, install absent bytes, or switch
-          // back to a source that was already retired by this request.
+          // back to a source that was already retired by this request. The
+          // latest settled transition can only repair the release it selected.
           const id = guard.retainedTransition;
           assertLocalApplicationActivationTransitionId(id);
           const { appId } = context.pair.runtime;
@@ -5780,8 +5781,9 @@ export function createSystemdUserServiceOperator(options = {}) {
               ? current.lastTransition.outcome === 'target-active'
                 ? current.rollbackCandidate &&
                   hasSameReleaseReference(current.selected, target)
-                : paused &&
-                  hasSameReleaseReference(current.rollbackCandidate, target)
+                : paused
+                  ? hasSameReleaseReference(current.rollbackCandidate, target)
+                  : hasSameReleaseReference(current.selected, target)
               : !paused &&
                 id === retainedTransitionId(current) &&
                 hasSameReleaseReference(current.rollbackCandidate, target)

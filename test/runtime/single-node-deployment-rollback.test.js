@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { createPackagedDeploymentCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/deployment.js';
 import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import {
+  abandonSingleNodeDeploymentReleaseUpdate,
   advanceSingleNodeDeploymentJournal,
   prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
@@ -22,6 +23,7 @@ import {
 
 const requestId = `wlat_${sha256Base64Url('guest rollback')}`;
 const unrelatedId = `wlat_${sha256Base64Url('different generation')}`;
+const laterId = `wlat_${sha256Base64Url('later update')}`;
 /** @typedef {Record<string, any>} Document */
 /** @type {Awaited<ReturnType<typeof createSingleNodeStatusAuthorityFixture>>} */
 let fixture;
@@ -55,6 +57,8 @@ function setup(fault = '') {
     paused: false,
     fault,
     midChangeError: false,
+    /** @type {null | {outcome: string, candidate?: Document, crashed?: boolean}} */
+    later: null,
     commits: 0,
     mutations: 0,
   };
@@ -149,6 +153,22 @@ function setup(fault = '') {
       };
     }
     if (state.activeA && state.fault === 'unhealthy') value.health = 'degraded';
+    if (state.later) {
+      const { outcome, candidate, crashed } = state.later;
+      value.activation.lastOutcome = outcome;
+      value.retainedTransition.last = laterId;
+      if (candidate) {
+        value.activation.rollback = ref(candidate);
+        value.installation.previousArtifactId = candidate.artifact.artifactId;
+        value.installation.previousRevisionId =
+          candidate.desired.artifact.revisionId;
+      }
+      if (crashed) {
+        value.health = 'degraded';
+        value.desiredConvergence.disposition = 'conflict';
+        value.desiredConvergence.basis = null;
+      }
+    }
     return value;
   };
   const runRemoteArgv = jest.fn(async (/** @type {Document} */ request) => {
@@ -191,6 +211,27 @@ function setup(fault = '') {
     if (argv[0] === '/usr/bin/test') return ok('');
     if (argv[0] !== path) throw new Error('Unexpected executable');
     if (argv[3] === 'status') return ok(JSON.stringify(status()));
+    if (state.later && argv[3] === 'converge') {
+      expect(argv[5]).toBe(laterId);
+      state.later.crashed = false;
+      const previous = state.later.candidate || b;
+      return ok(
+        JSON.stringify({
+          admission: admission(),
+          schemaVersion: 1,
+          kind: 'wharfie.service.result',
+          action: 'converge',
+          appId: fixture.desired.intent.appId,
+          health: 'healthy',
+          requestStatus: 'fulfilled',
+          outcome: 'target-active',
+          activeArtifactId: a.artifact.artifactId,
+          activeRevisionId: a.desired.artifact.revisionId,
+          rollbackArtifactId: previous.artifact.artifactId,
+          rollbackRevisionId: previous.desired.artifact.revisionId,
+        }),
+      );
+    }
     if (
       argv[3] !== 'converge' ||
       state.journal.release.transition?.kind !== 'rollback'
@@ -593,6 +634,45 @@ describe('journal-backed deployment rollback', () => {
     expect(state.journal.release).toEqual(upgraded.release);
     expect(state.mutations).toBe(0);
   });
+
+  it.each(['refused', 'restored'])(
+    'still recovers the rolled back release after a later update was %s',
+    async (update) => {
+      const { state, invoke, a, b } = setup();
+      await invoke('rollback');
+      const next = createSingleNodeStatusUpdateTarget(fixture, 'release-c');
+      state.journal = abandonSingleNodeDeploymentReleaseUpdate(
+        prepareSingleNodeDeploymentReleaseUpdate(state.journal, next.desired),
+      );
+      const settled = state.journal;
+      // A restored update reached C on the guest before returning to A, so the
+      // guest retains C while the journal still retains B.
+      const candidate =
+        update === 'restored'
+          ? { desired: next.desired, artifact: next.desired.artifact }
+          : undefined;
+      state.later = {
+        outcome: update === 'restored' ? 'target-active' : 'source-retained',
+        candidate,
+      };
+      for (const crashed of [false, true]) {
+        state.later.crashed = crashed;
+        await expect(invoke('recover')).resolves.toMatchObject({
+          exit: 0,
+          receipt: {
+            action: 'repair',
+            requestId,
+            artifactId: a.artifact.artifactId,
+          },
+        });
+        expect(state.later.crashed).toBe(false);
+      }
+      expect(state.journal).toBe(settled);
+      expect(state.journal.release.rollback).toEqual(b);
+      state.activeA = false;
+      await expect(invoke('recover')).resolves.toMatchObject({ exit: 1 });
+    },
+  );
 
   it('keeps a request pending when the guest failed after beginning it', async () => {
     const { state, invoke } = setup('mid-change');

@@ -1706,6 +1706,62 @@ describe('systemd user service manager', () => {
     );
   }, 30_000);
 
+  it('repairs the selected release through its latest transition after a refused update', async () => {
+    let blocked = false;
+    const harness = await createHarness({
+      listRuns: async () => ({
+        items: blocked
+          ? [
+              {
+                runId: 'running-work',
+                appId: APP_ID,
+                revisionId: REVISION_ID,
+                kind: 'workflow',
+                status: 'RUNNING',
+                version: 1,
+                lastSequence: 1,
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ]
+          : [],
+      }),
+    });
+    const inspect = () => harness.operator.status({ retainedTransition: true });
+    const a = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    const rollback = (await inspect()).retainedTransition.next;
+    await harness.operator.converge({ retainedTransition: rollback });
+    blocked = true;
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v3');
+    await expect(harness.operator.converge()).resolves.toMatchObject({
+      outcome: 'source-retained',
+    });
+    const { last } = (await inspect()).retainedTransition;
+    expect(last).not.toBe(rollback);
+
+    harness.state.systemdMode = 'failed';
+    await expect(
+      harness.operator.converge({ retainedTransition: last }),
+    ).rejects.toThrow(/retained release pair/);
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    await expect(
+      harness.operator.converge({ retainedTransition: rollback }),
+    ).rejects.toThrow(/retained release pair/);
+    await expect(
+      harness.operator.converge({ retainedTransition: last }),
+    ).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: a.activeArtifactId,
+      health: 'healthy',
+    });
+    await expect(inspect()).resolves.toMatchObject({
+      retainedTransition: { last },
+    });
+  }, 30_000);
+
   it.each(['release.json', 'app'])(
     'refuses a corrupt installed rollback %s without stopping the source',
     async (file) => {

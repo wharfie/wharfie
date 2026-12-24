@@ -43,8 +43,8 @@ function matches(actual, desired) {
 }
 
 /**
- * Status V3's authorized durable-active proof verifies *both* immutable service
- * release records and installed bytes. Integrity by itself covers only current.
+ * Bind the observation to both releases. Liveness is separate: a killed resident
+ * makes the convergence decision conflict without changing either release.
  * @param {Document} status - Pinned guest observation.
  * @param {Document} current - Expected active release.
  * @param {Document} previous - Expected rollback candidate.
@@ -53,7 +53,6 @@ function matches(actual, desired) {
 function assertPair(status, current, previous, invocation) {
   validateSingleNodeRemoteServiceIdentity(status, current, invocation);
   if (
-    status.desiredConvergence.disposition !== 'authorized' ||
     status.activation.action !== null ||
     status.retainedTransition?.pending !== null ||
     !matches(status.activation.rollback, previous) ||
@@ -208,8 +207,15 @@ export async function inspectRetainedRollback(journal, run) {
     );
   }
 
-  /** @param {Document} status - Final guest observation. */
+  /** @param {Document} status - Guest observation with the target selected. */
   function confirmTarget(status) {
+    if (settled && status.retainedTransition?.last !== requestId) {
+      // A later refused or restored update records its own guest transition,
+      // and may replace the guest's rollback slot, but still selects this
+      // release. Recovery repairs that selection and never changes it.
+      validateSingleNodeRemoteServiceIdentity(status, target);
+      return;
+    }
     assertPair(status, target, source, target);
     if (
       status.retainedTransition?.last !== requestId ||
@@ -288,6 +294,13 @@ export async function inspectRetainedRollback(journal, run) {
     return { requestId, converge: async () => 'not-started' };
   } else {
     assertPair(before, source, target, target);
+    // Status V3's authorized durable-active proof verifies *both* immutable
+    // release records and installed bytes. Integrity covers only current.
+    if (before.desiredConvergence.disposition !== 'authorized') {
+      throw new Error(
+        'The current release is not in a settled state for rollback; check deployment status and run deployment recover first.',
+      );
+    }
     if (
       transition &&
       before.retainedTransition?.last === requestId &&
@@ -305,11 +318,18 @@ export async function inspectRetainedRollback(journal, run) {
     }
   }
 
+  // A settled replay can only repair the selected release. Its fence is the
+  // guest's latest transition, not the request that first selected it.
+  const fence = settled ? before.retainedTransition?.last : requestId;
+  assertLocalApplicationActivationTransitionId(
+    fence,
+    'retained rollback transition',
+  );
   return {
     requestId,
     converge: async () => {
       const result = await run(
-        [...service, 'converge', '--retained-transition', requestId, '--json'],
+        [...service, 'converge', '--retained-transition', fence, '--json'],
         600_000,
         MAX_DOCUMENT_BYTES,
       );
@@ -364,8 +384,9 @@ export async function inspectRetainedRollback(journal, run) {
       }
       if (
         result.exitCode !== 0 ||
-        receipt.rollbackArtifactId !== source.artifact.artifactId ||
-        receipt.rollbackRevisionId !== source.artifact.revisionId
+        (fence === requestId &&
+          (receipt.rollbackArtifactId !== source.artifact.artifactId ||
+            receipt.rollbackRevisionId !== source.artifact.revisionId))
       ) {
         throw new Error('Rollback was not confirmed; run deployment recover.');
       }
