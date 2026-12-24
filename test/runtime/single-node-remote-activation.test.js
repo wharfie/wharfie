@@ -667,6 +667,8 @@ describe('single-node remote activation', () => {
 
   it.each([
     ['source-rejected-drain', 'OPEN', {}, true],
+    ['durable-work', 'OPEN', {}, true],
+    ['durable-work', 'CLOSED', {}, false],
     ['schedule-reset-required', 'OPEN', {}, true],
     ['independent-pause', 'CLOSED', {}, true],
     ['source-rejected-drain', 'CLOSED', {}, false],

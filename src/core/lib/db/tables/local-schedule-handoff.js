@@ -21,7 +21,8 @@ import {
 
 // The portable transaction limit is 100 distinct records. Reserve the
 // coordinator, owner, activation, barrier, receipt and watermark slots.
-const MAX_TRANSFER = 94;
+export const LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER = 94;
+const MAX_TRANSFER = LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER;
 
 /**
  * Preserve the logical schedule across implementations of the same named
