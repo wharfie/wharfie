@@ -445,9 +445,11 @@ export function createResidentScheduleObserver(options) {
       });
     } catch (error) {
       if (
-        !initialized &&
         error instanceof LocalApplicationAdmissionClosedError &&
-        artifactId !== undefined
+        artifactId !== undefined &&
+        (!initialized ||
+          (coordinatorAuthority &&
+            localPause(await admission.get({ appId: ownership.appId }))?.drain))
       ) {
         await getLocalApplicationServiceStartFence({
           db: options.controlContext.db,
@@ -456,7 +458,7 @@ export function createResidentScheduleObserver(options) {
           revisionId: executionBinding.identity.revisionId,
           artifactId,
         });
-        await verifyExecutionRuntime();
+        if (!initialized) await verifyExecutionRuntime();
         return false;
       }
       throw error;

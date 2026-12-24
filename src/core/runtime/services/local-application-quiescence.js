@@ -213,14 +213,21 @@ function normalizeCursor(value, label) {
  *
  * The caller owns the admission barrier. This function proves only the run
  * set it reads; it does not close admission or stop a resident process.
- * @param {{ledger: {listRuns: Function}, appId: string, allowedNonterminalRevisionId?: string}} options - Inspection dependencies.
+ * During a drain, always include the first blocked or foreign nonterminal
+ * run in the bounded sample, even if it is on a later page.
+ * @param {{ledger: {listRuns: Function}, appId: string, allowedNonterminalRevisionId?: string, drainingRevisionId?: string}} options - Inspection dependencies.
  * @returns {Promise<Readonly<LocalApplicationQuiescenceReport>>} - Deeply frozen redacted report.
  */
 export async function inspectLocalApplicationQuiescence(options) {
   assertRecord(options, 'local application quiescence options');
   assertKeys(
     options,
-    new Set(['ledger', 'appId', 'allowedNonterminalRevisionId']),
+    new Set([
+      'ledger',
+      'appId',
+      'allowedNonterminalRevisionId',
+      'drainingRevisionId',
+    ]),
     ['ledger', 'appId'],
     'local application quiescence options',
   );
@@ -232,6 +239,15 @@ export async function inspectLocalApplicationQuiescence(options) {
   assertLogicalId(options.appId, 'local application quiescence appId');
   const allowedNonterminalRevisionId =
     options.allowedNonterminalRevisionId ?? null;
+  const { drainingRevisionId } = options;
+  if (drainingRevisionId !== undefined) {
+    assertApplicationRevisionId(
+      drainingRevisionId,
+      'local application quiescence drainingRevisionId',
+    );
+    if (allowedNonterminalRevisionId !== null)
+      throw new TypeError('A drain must account for all nonterminal work.');
+  }
   if (allowedNonterminalRevisionId !== null) {
     assertApplicationRevisionId(
       allowedNonterminalRevisionId,
@@ -243,6 +259,7 @@ export async function inspectLocalApplicationQuiescence(options) {
   let scannedRunCount = 0;
   let nonterminalRunCount = 0;
   let blockerCount = 0;
+  let sampledStalledRun = false;
   /** @type {Readonly<LocalApplicationQuiescenceBlocker>[]} */
   const blockers = [];
   const seenCursors = new Set();
@@ -283,6 +300,19 @@ export async function inspectLocalApplicationQuiescence(options) {
           item.revisionId !== allowedNonterminalRevisionId)
       ) {
         blockerCount += 1;
+        if (
+          !sampledStalledRun &&
+          drainingRevisionId !== undefined &&
+          (item.status === RunStatus.BLOCKED ||
+            item.revisionId !== drainingRevisionId)
+        ) {
+          sampledStalledRun = true;
+          if (
+            blockers.length ===
+            LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT
+          )
+            blockers.pop();
+        }
         if (
           blockers.length < LOCAL_APPLICATION_QUIESCENCE_BLOCKER_SAMPLE_LIMIT
         ) {

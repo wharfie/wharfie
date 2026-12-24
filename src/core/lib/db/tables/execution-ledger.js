@@ -226,7 +226,7 @@ const RUN_DIRECTORY_RUN_KINDS = new Set([
 const RUN_DIRECTORY_CURSOR_SCHEMA_VERSION = 8;
 const RUN_DIRECTORY_DEFAULT_PAGE_SIZE = 50;
 const RUN_DIRECTORY_MAX_PAGE_SIZE = 100;
-const RUN_DIRECTORY_MAX_PAGE_RETRIES = 3;
+const RUN_DIRECTORY_MAX_ROW_RETRIES = 10;
 const READY_WORK_DEFAULT_PAGE_SIZE = 50;
 const READY_WORK_MAX_PAGE_SIZE = 100;
 const READY_WORK_CURSOR_SCHEMA_VERSION = 1;
@@ -22673,6 +22673,49 @@ export function createExecutionLedger({
   }
 
   /**
+   * A live run can commit after its page was read. Its directory row changes
+   * in the same transaction, while the row's key never does. Refresh only that
+   * row: verifying the rest of the page again takes longer than the next
+   * transition of a busy run, so a page-wide retry need never succeed.
+   * @param {Record<string, any>} listed - Normalized row from the page.
+   * @returns {Promise<Record<string, any>>} - Row that matches its verified run.
+   */
+  async function readVerifiedRunDirectoryRow(listed) {
+    const runId = listed.ledger_run_id;
+    let directory = listed;
+    for (let retry = 1; ; retry += 1) {
+      const state = await readVerifiedRun(runId);
+      if (!state) {
+        throw new ExecutionLedgerProjectionError(
+          runId,
+          'directory run missing',
+        );
+      }
+      try {
+        assertRunDirectoryMatchesRun(directory, state.run);
+        return directory;
+      } catch (error) {
+        if (retry >= RUN_DIRECTORY_MAX_ROW_RETRIES) throw error;
+      }
+      const row = await db.get({
+        tableName: resolvedTableName,
+        keyName: KEY_NAME,
+        keyValue: listed[KEY_NAME],
+        sortKeyName: SORT_KEY_NAME,
+        sortKeyValue: listed[SORT_KEY_NAME],
+        consistentRead: true,
+      });
+      if (!row) {
+        throw new ExecutionLedgerProjectionError(
+          runId,
+          'run directory row missing',
+        );
+      }
+      directory = normalizeRunDirectoryRecord(row, listed.app_id);
+    }
+  }
+
+  /**
    * Read a bounded, redacted page of one application's durable run history.
    * The directory is only a locator: every row is matched to a fully rebuilt
    * run projection before it is returned. This is deliberately not a ready
@@ -22708,93 +22751,71 @@ export function createExecutionLedger({
       normalizeRunDirectoryRecord(cursorRow, request.appId);
     }
 
-    for (let retry = 0; retry < RUN_DIRECTORY_MAX_PAGE_RETRIES; retry += 1) {
-      const page = await db.queryPage({
-        tableName: resolvedTableName,
-        consistentRead: true,
-        keyConditions: [
-          pkEq(KEY_NAME, scope.directoryId),
-          {
-            keyType: KEY_TYPE.SORT,
-            conditionType: CONDITION_TYPE.BEGINS_WITH,
-            propertyName: SORT_KEY_NAME,
-            propertyValue: EXECUTION_LEDGER_RUN_DIRECTORY_SORT_KEY_PREFIX,
-          },
-        ],
-        limit: request.limit,
-        ...(startAfter === undefined ? {} : { startAfter }),
-      });
-      if (
-        !page ||
-        typeof page !== 'object' ||
-        !Array.isArray(page.items) ||
-        page.items.length > request.limit
-      ) {
-        throw new Error('DB queryPage returned an invalid run-history page.');
-      }
-
-      /** @type {Record<string, any>[]} */
-      const directories = [];
-      let previousSortKey = startAfter;
-      const seenRunIds = new Set();
-      for (const raw of page.items) {
-        const directory = normalizeRunDirectoryRecord(raw, request.appId);
-        const sortKey = directory[SORT_KEY_NAME];
-        if (
-          (previousSortKey !== undefined &&
-            comparePortablePageKeys(sortKey, previousSortKey) <= 0) ||
-          seenRunIds.has(directory.ledger_run_id)
-        ) {
-          throw new ExecutionLedgerProjectionError(
-            directory.ledger_run_id,
-            'run directory page order',
-          );
-        }
-        previousSortKey = sortKey;
-        seenRunIds.add(directory.ledger_run_id);
-        directories.push(directory);
-      }
-      const nextStartAfter = page.nextStartAfter;
-      if (
-        nextStartAfter !== undefined &&
-        (typeof nextStartAfter !== 'string' ||
-          directories.length === 0 ||
-          nextStartAfter !== directories[directories.length - 1][SORT_KEY_NAME])
-      ) {
-        throw new Error('DB queryPage returned an invalid run-history cursor.');
-      }
-
-      try {
-        for (const directory of directories) {
-          const state = await readVerifiedRun(directory.ledger_run_id);
-          if (!state) {
-            throw new ExecutionLedgerProjectionError(
-              directory.ledger_run_id,
-              'directory run missing',
-            );
-          }
-          assertRunDirectoryMatchesRun(directory, state.run);
-        }
-      } catch (error) {
-        if (
-          error instanceof ExecutionLedgerProjectionError &&
-          error.reason === 'run directory disagrees with projection' &&
-          retry + 1 < RUN_DIRECTORY_MAX_PAGE_RETRIES
-        ) {
-          continue;
-        }
-        throw error;
-      }
-
-      return {
-        items: directories.map(createRunDirectoryPageItem),
-        ...(nextStartAfter === undefined
-          ? {}
-          : { nextCursor: createRunDirectoryCursor(scope, nextStartAfter) }),
-      };
+    const page = await db.queryPage({
+      tableName: resolvedTableName,
+      consistentRead: true,
+      keyConditions: [
+        pkEq(KEY_NAME, scope.directoryId),
+        {
+          keyType: KEY_TYPE.SORT,
+          conditionType: CONDITION_TYPE.BEGINS_WITH,
+          propertyName: SORT_KEY_NAME,
+          propertyValue: EXECUTION_LEDGER_RUN_DIRECTORY_SORT_KEY_PREFIX,
+        },
+      ],
+      limit: request.limit,
+      ...(startAfter === undefined ? {} : { startAfter }),
+    });
+    if (
+      !page ||
+      typeof page !== 'object' ||
+      !Array.isArray(page.items) ||
+      page.items.length > request.limit
+    ) {
+      throw new Error('DB queryPage returned an invalid run-history page.');
     }
 
-    throw new Error('Run history changed too often to read a stable page.');
+    /** @type {Record<string, any>[]} */
+    const directories = [];
+    let previousSortKey = startAfter;
+    const seenRunIds = new Set();
+    for (const raw of page.items) {
+      const directory = normalizeRunDirectoryRecord(raw, request.appId);
+      const sortKey = directory[SORT_KEY_NAME];
+      if (
+        (previousSortKey !== undefined &&
+          comparePortablePageKeys(sortKey, previousSortKey) <= 0) ||
+        seenRunIds.has(directory.ledger_run_id)
+      ) {
+        throw new ExecutionLedgerProjectionError(
+          directory.ledger_run_id,
+          'run directory page order',
+        );
+      }
+      previousSortKey = sortKey;
+      seenRunIds.add(directory.ledger_run_id);
+      directories.push(directory);
+    }
+    const nextStartAfter = page.nextStartAfter;
+    if (
+      nextStartAfter !== undefined &&
+      (typeof nextStartAfter !== 'string' ||
+        directories.length === 0 ||
+        nextStartAfter !== directories[directories.length - 1][SORT_KEY_NAME])
+    ) {
+      throw new Error('DB queryPage returned an invalid run-history cursor.');
+    }
+
+    const verified = [];
+    for (const directory of directories) {
+      verified.push(await readVerifiedRunDirectoryRow(directory));
+    }
+    return {
+      items: verified.map(createRunDirectoryPageItem),
+      ...(nextStartAfter === undefined
+        ? {}
+        : { nextCursor: createRunDirectoryCursor(scope, nextStartAfter) }),
+    };
   }
 
   /**

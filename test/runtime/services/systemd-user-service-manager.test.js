@@ -2,6 +2,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { promises as fsp } from 'node:fs';
@@ -13,6 +14,8 @@ import { fileURLToPath } from 'node:url';
 import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import { hasOpenLmdbEnvironment } from '../../../src/core/lib/db/adapters/lmdb.js';
 import { createControlDBClient } from '../../../src/core/lib/config/db.js';
+import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
@@ -24,7 +27,16 @@ import {
   createLocalApplicationActivation,
   getLocalApplicationActivationPartitionKey,
 } from '../../../src/core/lib/db/tables/local-application-activation.js';
+import { admissionRequestId } from '../../../src/core/lib/ledger/local-admission.js';
+import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import {
+  DEPENDENCY_LOCK_INPUT_FORMAT,
+  RUNTIME_INPUT_FORMAT,
+  SOURCE_TREE_INPUT_FORMAT,
+  createApplicationRevision,
+} from '../../../src/core/runtime/application-revision.js';
 import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
+import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
 import {
   acquireSystemdUserServiceOperationLock,
   createSystemdUserServiceOperator,
@@ -81,7 +93,7 @@ async function createTestControlDBClient(adapterName, options) {
 }
 
 /**
- * @param {{artifactBytes?: Buffer, target?: Readonly<Record<string, string>>, linger?: boolean, runtimeMode?: 'matching'|'null'|'stopped'|'unavailable'|'wrong-artifact'|'wrong-revision'|'stale-session'|'wrong-process'|'starting', systemdMode?: 'normal'|'failed', platform?: string, uid?: number, filesystemUid?: number, environment?: Record<string, string | undefined>, packagedStorage?: boolean, packagedDataRoot?: string, operatorDataRoot?: string, useExplicitDataRoot?: boolean, managerUnitPaths?: string[], managerDiscoversUnitPathAfterReload?: boolean, managerFragmentPath?: string, unitInitiallyUnknown?: boolean, deriveConfigRoot?: boolean, deriveDataRoot?: boolean, useDefaultXdgConfigHome?: boolean, retainActiveWhenUnitMissingOnReload?: boolean, useProductionControlDB?: boolean, fsOps?: typeof fsp, inspectArtifactBytes?: typeof inspectArtifactBytes, listRuns?: (input: Record<string, any>) => Promise<Record<string, any>>}} [options] - Harness overrides.
+ * @param {{artifactBytes?: Buffer, target?: Readonly<Record<string, string>>, linger?: boolean, runtimeMode?: 'matching'|'null'|'stopped'|'unavailable'|'wrong-artifact'|'wrong-revision'|'stale-session'|'wrong-process'|'starting', systemdMode?: 'normal'|'failed', platform?: string, uid?: number, filesystemUid?: number, environment?: Record<string, string | undefined>, packagedStorage?: boolean, packagedDataRoot?: string, operatorDataRoot?: string, useExplicitDataRoot?: boolean, managerUnitPaths?: string[], managerDiscoversUnitPathAfterReload?: boolean, managerFragmentPath?: string, unitInitiallyUnknown?: boolean, deriveConfigRoot?: boolean, deriveDataRoot?: boolean, useDefaultXdgConfigHome?: boolean, retainActiveWhenUnitMissingOnReload?: boolean, useProductionControlDB?: boolean, fsOps?: typeof fsp, inspectArtifactBytes?: typeof inspectArtifactBytes, listRuns?: (input: Record<string, any>) => Promise<Record<string, any>>, sendResidentAdmissionChange?: (...args: any[]) => Promise<Record<string, any>>, readEmbeddedRevisionRuntimePair?: () => Promise<Record<string, any>>}} [options] - Harness overrides.
  * @returns {Promise<Record<string, any>>} - Isolated manager harness.
  */
 async function createHarness(options = {}) {
@@ -461,6 +473,9 @@ async function createHarness(options = {}) {
             createExecutionLedger: () => ({ listRuns: options.listRuns }),
           }
         : {}),
+      ...(options.sendResidentAdmissionChange
+        ? { sendResidentAdmissionChange: options.sendResidentAdmissionChange }
+        : {}),
       createToken: () => `token-${(token += 1)}`,
       now: () => state.now,
       wait: async () => undefined,
@@ -475,7 +490,15 @@ async function createHarness(options = {}) {
       }),
       ...overrides,
     });
-  const operator = createOperatorForTarget(options.target || TARGET);
+  const operator = createOperatorForTarget(
+    options.target || TARGET,
+    options.readEmbeddedRevisionRuntimePair
+      ? {
+          readEmbeddedRevisionRuntimePair:
+            options.readEmbeddedRevisionRuntimePair,
+        }
+      : {},
+  );
   return {
     root,
     artifactPath,
@@ -2237,6 +2260,457 @@ describe('systemd user service manager', () => {
       action: 'recover',
       requestStatus: 'fulfilled',
       activeArtifactId: source.artifactId,
+    });
+  });
+
+  it('re-proves the exact already installed guest on a drain retry without bouncing it', async () => {
+    const harness = await createHarness();
+    const installed = await harness.operator.install();
+    harness.calls.length = 0;
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: `waf1_${'A'.repeat(43)}`,
+      }),
+    ).resolves.toMatchObject({
+      action: 'update',
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+      health: 'healthy',
+      activeArtifactId: installed.activeArtifactId,
+      admission: { state: 'OPEN', version: 0 },
+    });
+    expect(
+      harness.calls.some((/** @type {{args:string[]}} */ call) =>
+        ['start', 'stop', 'restart'].includes(call.args[1]),
+      ),
+    ).toBe(false);
+  });
+
+  it('returns a retained-source receipt when the installed release cannot drain', async () => {
+    const harness = await createHarness({
+      sendResidentAdmissionChange: async () => {
+        throw Object.assign(new Error('unsupported'), {
+          code: 'local-owner-command-rejected',
+        });
+      },
+    });
+    const source = await inspectArtifactBytes(harness.artifactPath);
+    await harness.operator.install();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const target = await inspectArtifactBytes(harness.artifactPath);
+
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: source.artifactId,
+      }),
+    ).resolves.toMatchObject({
+      action: 'update',
+      requestStatus: 'refused',
+      outcome: 'source-retained',
+      reason: 'source-rejected-drain',
+      health: 'healthy',
+      activeArtifactId: source.artifactId,
+      admission: { state: 'OPEN', version: 0 },
+    });
+    // The refusal pins nothing, so the ordinary update remains available.
+    await expect(harness.operator.update()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: target.artifactId,
+    });
+  });
+
+  /** @param {string} label */
+  function createDrainPair(label) {
+    /** @param {string} value */
+    const digest = (value) => ({
+      algorithm: 'sha256',
+      value: createHash('sha256').update(value).digest('base64url'),
+    });
+    const contract = {
+      schemaVersion: 4,
+      app: { id: APP_ID },
+      cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
+    };
+    const revision = createApplicationRevision({
+      contract,
+      inputs: {
+        source: { format: SOURCE_TREE_INPUT_FORMAT, digest: digest(label) },
+        runtime: { format: RUNTIME_INPUT_FORMAT, digest: digest('runtime') },
+        dependencies: {
+          format: DEPENDENCY_LOCK_INPUT_FORMAT,
+          digest: digest('dependencies'),
+        },
+      },
+    });
+    return {
+      revision,
+      runtime: {
+        schemaVersion: 1,
+        kind: 'artifactRuntime',
+        appId: APP_ID,
+        revisionId: revision.revisionId,
+        target: TARGET,
+      },
+    };
+  }
+
+  /**
+   * @param {Awaited<ReturnType<typeof createHarness>>} harness
+   * @param {Map<string, ReturnType<typeof createDrainPair>>} pairsByRevision
+   * @param {{db: any, tableName: string}} control
+   * @param {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} request
+   * @param {string} artifactId
+   */
+  async function applyLocalAdmission(
+    harness,
+    pairsByRevision,
+    control,
+    request,
+    artifactId,
+  ) {
+    const authorityStore = createCoordinatorAuthority(control);
+    const ownershipStore = createLedgerServiceOwnership(control);
+    const sessionId = createLedgerServiceSessionId();
+    const priorOwner = await ownershipStore.getOwnership({
+      serviceId: createLedgerServiceId({ appId: APP_ID }),
+    });
+    const owner = (
+      await ownershipStore.claimOwnership({
+        serviceId: createLedgerServiceId({ appId: APP_ID }),
+        appId: APP_ID,
+        scopeId: 'test',
+        principalId: 'local',
+        sessionId,
+        ownerKind: 'resident',
+        expected: priorOwner,
+        claimedAt: harness.state.now,
+      })
+    ).ownership;
+    const priorAuthority = await authorityStore.get({ appId: APP_ID });
+    const acquired = priorAuthority
+      ? await authorityStore.takeover({
+          appId: APP_ID,
+          coordinatorId: sessionId,
+          requestId: `takeover:${sessionId}`,
+          observedAuthority: priorAuthority,
+          confirmAuthorityReplacement: true,
+        })
+      : await authorityStore.acquire({
+          appId: APP_ID,
+          coordinatorId: sessionId,
+          requestId: `acquire:${sessionId}`,
+        });
+    const ledger = createExecutionLedger({
+      ...control,
+      payloadStore: createLocalExecutionPayloadStore({
+        path: harness.layout.payloadPath,
+        storeId: 'service-demo',
+      }),
+    }).bindCoordinatorAuthority(acquired.authority);
+    const pair = pairsByRevision.get(request.revisionId);
+    if (!pair) throw new Error(`Missing test pair for ${request.revisionId}`);
+    return await changeLocalAdmission({
+      ledger,
+      controlContext: control,
+      execution: {
+        kind: 'embedded',
+        manifest: pair.revision.contract,
+        embeddedRevision:
+          /** @type {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ (
+            /** @type {unknown} */ (pair)
+          ),
+      },
+      artifactId,
+      ownership: owner,
+      request,
+      requestId: admissionRequestId(request),
+      now: () => harness.state.now,
+    });
+  }
+
+  it('degrades status, blocks lifecycle mutations, and preserves diagnostics while a service drain remains half closed', async () => {
+    const pairA = createDrainPair('drain-a');
+    const pairB = createDrainPair('drain-b');
+    const pairC = createDrainPair('drain-c');
+    const pairsByRevision = new Map([
+      [pairA.runtime.revisionId, pairA],
+      [pairB.runtime.revisionId, pairB],
+      [pairC.runtime.revisionId, pairC],
+    ]);
+    let currentPair = pairA;
+    let failReopen = true;
+    const harness = await createHarness({
+      readEmbeddedRevisionRuntimePair: async () => currentPair,
+      sendResidentAdmissionChange: async (
+        control,
+        _sessionRoot,
+        request,
+        artifactId,
+      ) => {
+        if (failReopen && request.action !== 'pause') {
+          throw new Error('crash before reopen');
+        }
+        return await applyLocalAdmission(
+          harness,
+          pairsByRevision,
+          control,
+          request,
+          artifactId,
+        );
+      },
+    });
+    const source = await harness.operator.install();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const targetBytes = await inspectArtifactBytes(harness.artifactPath);
+    currentPair = pairB;
+
+    await expect(harness.operator.update({ drain: true })).rejects.toThrow(
+      /crash before reopen.*Service admission remains paused/s,
+    );
+    await expect(readActivationRecord(harness)).resolves.toMatchObject({
+      phase: 'ACTIVE',
+      selected: {
+        artifactId: targetBytes.artifactId,
+        revisionId: pairB.runtime.revisionId,
+      },
+    });
+
+    // ACTIVE alone is insufficient while the managed drain barrier is CLOSED.
+    await expect(harness.operator.status()).resolves.toMatchObject({
+      health: 'degraded',
+      desiredConvergence: { disposition: 'conflict', basis: null },
+    });
+    await expect(harness.operator.uninstall()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+    await expect(harness.operator.prune()).rejects.toMatchObject({
+      code: 'systemd-user-service-prune-recovery-required',
+    });
+    await expect(harness.operator.stop()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+    await expect(harness.operator.start()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+    await expect(harness.operator.restart()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+    await expect(harness.operator.converge()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+    await expect(harness.operator.update()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+    await expect(harness.operator.rollback()).rejects.toThrow(
+      /service drain is pending/i,
+    );
+
+    // A wrong-release retry keeps its specific diagnostic and does not tell
+    // the operator to recover the source after selection already changed.
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v3');
+    currentPair = pairC;
+    await expect(harness.operator.update({ drain: true })).rejects.toThrow(
+      /^Retry the drain from the exact target or recover the exact source\. Service admission remains paused\. Inspect admission status and retry service update --drain or service recover from the exact target\.$/,
+    );
+
+    // Finishing recovery from B reopens admission and restores healthy status.
+    failReopen = false;
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    currentPair = pairB;
+    await expect(harness.operator.recover()).resolves.toMatchObject({
+      action: 'recover',
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+      health: 'healthy',
+      activeArtifactId: targetBytes.artifactId,
+      activeRevisionId: pairB.runtime.revisionId,
+      rollbackArtifactId: source.activeArtifactId,
+      admission: { state: 'OPEN' },
+    });
+    await expect(harness.operator.status()).resolves.toMatchObject({
+      health: 'healthy',
+      desiredConvergence: {
+        disposition: 'authorized',
+        basis: 'durable-active',
+      },
+    });
+  });
+
+  it('permits only the staged service update during a manual handoff and keeps admission closed', async () => {
+    const pairA = createDrainPair('manual-a');
+    const pairB = createDrainPair('manual-b');
+    const pairsByRevision = new Map([
+      [pairA.runtime.revisionId, pairA],
+      [pairB.runtime.revisionId, pairB],
+    ]);
+    let currentPair = pairA;
+    const harness = await createHarness({
+      readEmbeddedRevisionRuntimePair: async () => currentPair,
+    });
+    const installed = await harness.operator.install();
+
+    const db = await harness.controlDBClient('lmdb', {
+      path: harness.layout.controlPath,
+    });
+    try {
+      await applyLocalAdmission(
+        harness,
+        pairsByRevision,
+        { db, tableName: harness.layout.executionLedgerTable },
+        {
+          action: 'pause',
+          appId: APP_ID,
+          revisionId: pairA.runtime.revisionId,
+          expectedVersion: 0,
+        },
+        installed.activeArtifactId,
+      );
+    } finally {
+      await db.close?.();
+    }
+
+    await expect(harness.operator.status()).resolves.toMatchObject({
+      health: 'degraded',
+      desiredConvergence: { disposition: 'conflict', basis: null },
+    });
+    harness.calls.length = 0;
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    currentPair = pairB;
+
+    await expect(harness.operator.converge()).rejects.toThrow(
+      /independent admission pause/i,
+    );
+    await expect(harness.operator.install()).rejects.toThrow(
+      /independent admission pause/i,
+    );
+    await expect(harness.operator.update({ drain: true })).rejects.toThrow(
+      /independent admission pause/i,
+    );
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: installed.activeArtifactId,
+      }),
+    ).resolves.toMatchObject({
+      requestStatus: 'refused',
+      outcome: 'source-retained',
+      reason: 'independent-pause',
+      admission: { state: 'CLOSED', version: 1 },
+      activeArtifactId: installed.activeArtifactId,
+    });
+    await expect(harness.operator.recover()).rejects.toThrow(
+      /independent admission pause/i,
+    );
+    await expect(harness.operator.uninstall()).rejects.toThrow(
+      /independent admission pause/i,
+    );
+    await expect(harness.operator.prune()).rejects.toMatchObject({
+      code: 'systemd-user-service-prune-recovery-required',
+    });
+    expect(
+      harness.calls.some((/** @type {{args:string[]}} */ call) =>
+        ['stop', 'start', 'restart'].includes(call.args[1]),
+      ),
+    ).toBe(false);
+    // Basic process lifecycle stays available under a manual pause so the
+    // operator can still restart the paused resident and run admission resume.
+    await expect(harness.operator.restart()).resolves.toMatchObject({
+      outcome: 'restarted',
+    });
+    await expect(readActivationRecord(harness)).resolves.toMatchObject({
+      phase: 'ACTIVE',
+      selected: {
+        artifactId: installed.activeArtifactId,
+        revisionId: pairA.runtime.revisionId,
+      },
+    });
+    await expect(harness.operator.update()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeRevisionId: pairB.runtime.revisionId,
+    });
+    await expect(harness.operator.status()).resolves.toMatchObject({
+      health: 'degraded',
+      desiredConvergence: { disposition: 'conflict' },
+    });
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v3');
+    currentPair = createDrainPair('manual-c');
+    await expect(harness.operator.update()).rejects.toThrow(
+      /independent admission pause/i,
+    );
+  });
+
+  it('recovers a failed source with reset-failed and reprojects an uninstalled pinned source during service update --drain', async () => {
+    const pairA = createDrainPair('recover-a');
+    const pairB = createDrainPair('recover-b');
+    const pairC = createDrainPair('recover-c');
+    const pairsByRevision = new Map([
+      [pairA.runtime.revisionId, pairA],
+      [pairB.runtime.revisionId, pairB],
+      [pairC.runtime.revisionId, pairC],
+    ]);
+    let currentPair = pairA;
+    const harness = await createHarness({
+      readEmbeddedRevisionRuntimePair: async () => currentPair,
+      sendResidentAdmissionChange: async (
+        control,
+        _sessionRoot,
+        request,
+        artifactId,
+      ) =>
+        await applyLocalAdmission(
+          harness,
+          pairsByRevision,
+          control,
+          request,
+          artifactId,
+        ),
+    });
+    await harness.operator.install();
+    harness.state.systemdMode = 'failed';
+    harness.calls.length = 0;
+
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const targetB = await inspectArtifactBytes(harness.artifactPath);
+    currentPair = pairB;
+    await expect(
+      harness.operator.update({ drain: true }),
+    ).resolves.toMatchObject({
+      action: 'update',
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+      activeArtifactId: targetB.artifactId,
+      activeRevisionId: pairB.runtime.revisionId,
+      admission: { state: 'OPEN' },
+    });
+    expect(
+      harness.calls.some(
+        (/** @type {{args:string[]}} */ call) =>
+          call.args[1] === 'reset-failed',
+      ),
+    ).toBe(true);
+
+    // Uninstall the pinned service B, then drain directly from C.
+    await expect(harness.operator.uninstall()).resolves.toMatchObject({
+      outcome: 'uninstalled',
+    });
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v3');
+    const targetC = await inspectArtifactBytes(harness.artifactPath);
+    currentPair = pairC;
+    await expect(harness.operator.install()).rejects.toThrow(
+      /Admission is pinned/,
+    );
+    await expect(
+      harness.operator.update({ drain: true }),
+    ).resolves.toMatchObject({
+      action: 'update',
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+      activeArtifactId: targetC.artifactId,
+      activeRevisionId: pairC.runtime.revisionId,
+      rollbackArtifactId: targetB.artifactId,
+      admission: { state: 'OPEN' },
     });
   });
 

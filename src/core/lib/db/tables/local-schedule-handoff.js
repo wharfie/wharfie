@@ -15,13 +15,14 @@ import {
  * @typedef {{db: import('../base.js').DBClient, tableName: string}} Context
  * @typedef {{appId: string, revisionId: string, version: number, schedules: {scheduleId: string, policyId: string, cursor: Readonly<Record<string, any>>}[]}} Watermark
  * @typedef {{conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}} Changes
- * @typedef {{appId: string, revisionId: string, owner: Readonly<Record<string, any>>, context: Context, bindings: Readonly<Binding[]>}} Selection
+ * @typedef {{appId: string, revisionId: string, owner: Readonly<Record<string, any>>, context: Context, bindings: Readonly<Binding[]>, activationChange?: import('../base.js').TransactionPutRequest}} Selection
  * @typedef {{resetSchedules: string[], previous: Map<string, Readonly<Record<string, any>>>, fence: import('../base.js').TransactionConditionCheck}} HandoffReview
  */
 
 // The portable transaction limit is 100 distinct records. Reserve the
 // coordinator, owner, activation, barrier, receipt and watermark slots.
-const MAX_TRANSFER = 94;
+export const LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER = 94;
+const MAX_TRANSFER = LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER;
 
 /**
  * Preserve the logical schedule across implementations of the same named
@@ -67,6 +68,12 @@ function watermarkKey(appId, id) {
  */
 export async function localTransitionChecks(selection) {
   const { context, appId, revisionId, owner } = selection;
+  if (selection.activationChange) {
+    return {
+      conditionChecks: [scheduleOwnerFence(owner, appId)],
+      putRequests: [selection.activationChange],
+    };
+  }
   return {
     conditionChecks: [
       scheduleOwnerFence(owner, appId),

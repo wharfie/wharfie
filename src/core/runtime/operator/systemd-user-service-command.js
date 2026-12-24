@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 
 import { assertApplicationRevisionId } from '../application-revision.js';
 import { assertArtifactId } from '../artifact-record.js';
@@ -646,6 +646,12 @@ function formatHumanResult(action, result) {
       : `purge: permanently removed releases and durable state${app}`;
   }
   if (result.requestStatus === 'pending') {
+    if (
+      result.reason === 'drain-timeout' ||
+      result.reason === 'drain-blocked'
+    ) {
+      return `${action.name}: ${result.reason}; ${result.blockingWork.blockerCount} nonterminal run(s); admission paused; retry service update --drain from the target${app}`;
+    }
     if (action.name === 'converge') {
       if (result.reason === 'incompatible-durable-work') {
         return `${action.name}: ${outcome}; request pending; settle incompatible durable work, then retry service converge${app}`;
@@ -658,6 +664,15 @@ function formatHumanResult(action, result) {
     return `${action.name}: ${outcome}; request pending; run service recover${app}`;
   }
   if (result.outcome === 'source-retained') {
+    if (result.reason === 'schedule-reset-required') {
+      return `${action.name}: source retained; schedule changes require explicit reset approval${app}`;
+    }
+    if (result.reason === 'source-rejected-drain') {
+      return `${action.name}: source retained; the installed release rejected a managed drain and may predate it; update once without --drain${app}`;
+    }
+    if (result.reason === 'independent-pause') {
+      return `${action.name}: source retained; admission is paused independently; resume it before retrying${app}`;
+    }
     const request =
       result.requestStatus === 'fulfilled'
         ? ''
@@ -703,6 +718,14 @@ export function createSystemdUserServiceCommand(options = {}) {
     const actionCommand = new Command(action.name)
       .description(action.description)
       .option('--json', 'Write one machine-readable result object');
+    if (action.name === 'update') {
+      actionCommand
+        .option(
+          '--drain',
+          'Pause admission and wait up to 60 seconds for accepted work',
+        )
+        .addOption(new Option('--drain-from <artifact-id>').hideHelp());
+    }
     if (action.name === 'purge') {
       actionCommand.option(
         '--confirm-data-loss <app-id>',
@@ -728,7 +751,18 @@ export function createSystemdUserServiceCommand(options = {}) {
                       confirmation: commandOptions.confirmDataLoss,
                     },
                   ]
-                : []),
+                : action.name === 'update' &&
+                    (commandOptions.drain ||
+                      commandOptions.drainFrom !== undefined)
+                  ? [
+                      {
+                        drain: commandOptions.drain === true,
+                        ...(commandOptions.drainFrom !== undefined
+                          ? { fromArtifactId: commandOptions.drainFrom }
+                          : {}),
+                      },
+                    ]
+                  : []),
             ),
             action.name,
           );

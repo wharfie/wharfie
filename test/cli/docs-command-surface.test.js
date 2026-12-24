@@ -878,7 +878,10 @@ describe('docs command surface', () => {
     ]) {
       expectCommandShape(findCommand(packagedService, action), {
         name: action,
-        options: ['--json'],
+        options:
+          action === 'update'
+            ? ['--json', '--drain', '--drain-from']
+            : ['--json'],
       });
     }
     expectCommandShape(findCommand(packagedService, 'purge'), {
