@@ -5,6 +5,7 @@ import { createExecutionLedgerHistoryCommand } from '../../../runtime/operator/e
 import { createExecutionLedgerOperatorCommands } from '../../../runtime/operator/execution-ledger-operator.js';
 import { createExecutionLedgerRunOutputCommand } from '../../../runtime/operator/execution-ledger-run-output-command.js';
 import { createLocalAdmissionCommand } from '../../../runtime/operator/local-admission-command.js';
+import { createOperatorStatusCommand } from '../../../runtime/operator/operator-status-command.js';
 import { loadEmbeddedDurableExecution } from './lib/durable-execution.js';
 import { readEmbeddedRevisionRuntimePair } from '../lib/revision-runtime-assets.js';
 import { createPackagedCoordinatorAuthorityCommand } from './control_cmds/coordinator.js';
@@ -216,6 +217,13 @@ export function createProgram(options = {}) {
     .description('Wharfie operator commands for this packaged application')
     .addCommand(createPackagedManifestCommand())
     .addCommand(createPackagedMetadataCommand())
+    .addCommand(
+      createOperatorStatusCommand({
+        loadExecution:
+          options.loadDurableWorkerExecution ?? loadEmbeddedDurableExecution,
+        processRef: options.processRef,
+      }),
+    )
     .addCommand(runCommand)
     .addCommand(activityCommand)
     .addCommand(startCommand)

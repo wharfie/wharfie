@@ -92,6 +92,7 @@ export const RESIDENT_WORKFLOW_START_COMMAND =
   'execution-ledger-workflow-start';
 export const RESIDENT_WORKFLOW_SIGNAL_COMMAND =
   'execution-ledger-workflow-signal';
+export const RESIDENT_STATUS_COMMAND = 'execution-ledger-status';
 export const RESIDENT_ACTIVITY_DEFAULT_POLL_INTERVAL_MS = 1_000;
 export const RESIDENT_ACTIVITY_DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 export const RESIDENT_ACTIVITY_READY_WORK_LIMIT = 50;
@@ -1260,6 +1261,30 @@ export async function runResidentActivityWorker(
    * @returns {Promise<Record<string, any>>} - Redacted command response.
    */
   const handleOwnerCommand = async (command) => {
+    // Both a named foreground host and an application worker publish READY.
+    // Only the accepting owner knows its actual scope and current dispatch.
+    if (command.command === RESIDENT_STATUS_COMMAND) {
+      const { appId, revisionId } = binding.identity;
+      if (
+        !command.request ||
+        typeof command.request !== 'object' ||
+        Array.isArray(command.request) ||
+        Object.keys(command.request).length !== 1 ||
+        command.request.appId !== appId ||
+        signal.aborted ||
+        !acceptingCommands
+      ) {
+        throw new Error('Resident status unavailable.');
+      }
+      return {
+        appId,
+        revisionId,
+        foregroundRunId: foregroundRunId ?? null,
+        activeWork: activeRunId
+          ? { runId: activeRunId, kind: activeWorkKind }
+          : null,
+      };
+    }
     // A second CLI may follow the same run or deliver its signal/cancel.
     // Do not trust an envelope requestId as proof of the target.
     if (foregroundRunId !== undefined) {

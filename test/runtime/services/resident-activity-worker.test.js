@@ -50,6 +50,7 @@ import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../../src/core/runtime
 import {
   RESIDENT_ACTIVITY_READY_WORK_LIMIT,
   RESIDENT_ACTIVITY_SUBMIT_COMMAND,
+  RESIDENT_STATUS_COMMAND,
   RESIDENT_WORKFLOW_SIGNAL_COMMAND,
   RESIDENT_WORKFLOW_START_COMMAND,
   runResidentActivityWorker as runResidentActivityWorkerProduction,
@@ -1584,6 +1585,21 @@ describe('resident activity worker', () => {
         /** @type {string} */ command,
         /** @type {Record<string, any>} */ request,
       ) => await handleCommand({ command, requestId: runId, request }, {});
+      await expect(send(RESIDENT_STATUS_COMMAND, { appId })).resolves.toEqual({
+        appId,
+        revisionId,
+        foregroundRunId: runId,
+        activeWork: null,
+      });
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, { appId: 'other' }),
+      ).rejects.toThrow(/unavailable/);
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, { appId, runId }),
+      ).rejects.toThrow(/unavailable/);
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, /** @type {any} */ (null)),
+      ).rejects.toThrow(/unavailable/);
       const start = {
         appId,
         revisionId,

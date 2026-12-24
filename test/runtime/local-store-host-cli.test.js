@@ -232,6 +232,103 @@ async function waitForReady(fixture, worker) {
 
 describe('operator reads while a resident hosts its control store', () => {
   testOnUnix(
+    'status reads through the resident, then treats retained READY and STARTED as history after a crash',
+    async () => {
+      const fixture = createFixture();
+      const status = () =>
+        runCli(fixture, ['ops', 'status', '--dir', fixture.appDir, '--json']);
+      const worker = startWorker(fixture);
+      try {
+        await waitForReady(fixture, worker);
+        const { runId, revisionId } = runCli(fixture, [
+          'ops',
+          'submit',
+          '--dir',
+          fixture.appDir,
+          '--activity',
+          ACTIVITY_ID,
+          '--idempotency-key',
+          'private-key',
+          '--input',
+          JSON.stringify({
+            markerPath: fixture.markerPath,
+            mode: 'hang',
+            token: 'private-token',
+          }),
+          '--json',
+        ]);
+        await waitFor(
+          async () => existsSync(fixture.markerPath) || undefined,
+          'handler entry',
+          worker,
+        );
+        appendFileSync(
+          join(fixture.appDir, 'activity.js'),
+          '\nexport const changed = true;\n',
+        );
+        const live = status();
+        expect(live.revisionId).not.toBe(revisionId);
+        expect(live).toMatchObject({
+          readiness: 'READY',
+          serving: {
+            revisionId,
+            foregroundRunId: null,
+            activeWork: { runId, kind: 'manual' },
+          },
+          work: { inProgress: 1, nonterminal: 1, blocked: 0 },
+          nextSteps: expect.arrayContaining([
+            {
+              code: 'check-revision',
+              message: expect.any(String),
+              argv: null,
+            },
+          ]),
+        });
+        expect(controlStoreOpens(fixture)).toEqual([]);
+        // A paused holder cannot serve the ledger. Blaming the data root here
+        // would send the operator away from the process that is still alive.
+        worker.child.kill('SIGSTOP');
+        try {
+          expect(status).toThrow(
+            /another process holds the local control store.*does not prove that it exited/,
+          );
+        } finally {
+          worker.child.kill('SIGCONT');
+        }
+        expect(status().readiness).toBe('READY');
+        expect(controlStoreOpens(fixture)).toEqual([]);
+        worker.child.kill('SIGKILL');
+        await worker.exited;
+        const retained = status();
+        expect(retained).toMatchObject({
+          readiness: 'UNKNOWN',
+          serving: null,
+          recorded: {
+            lifecycle: { revisionId, status: 'READY' },
+            coordinatorStatus: 'ACTIVE',
+          },
+          work: live.work,
+          nextSteps: expect.arrayContaining([
+            expect.objectContaining({
+              argv: ['coordinator', 'inspect', '--app-id', APP_ID, '--json'],
+            }),
+          ]),
+        });
+        expect(JSON.stringify([live, retained])).not.toMatch(
+          /private-|takeover|sessionId|fencingToken|payload|markerPath/,
+        );
+        expect(status().work).toEqual(live.work);
+      } finally {
+        if (worker.child.exitCode === null && worker.child.signalCode === null)
+          worker.child.kill('SIGKILL');
+        await worker.exited.catch(() => undefined);
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+  testOnUnix(
     'source admission reports the selected revision even without schedules or a live worker',
     async () => {
       const fixture = createFixture();
@@ -256,6 +353,23 @@ describe('operator reads while a resident hosts its control store', () => {
         const close = () => admission('pause', '--if-version', '0');
         const paused = close();
         expect(paused).toMatchObject({ state: 'CLOSED', version: 1 });
+        expect(
+          runCli(fixture, ['ops', 'status', '--dir', fixture.appDir, '--json']),
+        ).toMatchObject({
+          readiness: 'READY',
+          serving: { revisionId: before.revisionId, activeWork: null },
+          admission: {
+            state: 'CLOSED',
+            version: 1,
+            selectedRevisionId: null,
+            pausedRevisionId: before.revisionId,
+          },
+          nextSteps: [
+            expect.objectContaining({
+              argv: ['admission', 'status', '--json'],
+            }),
+          ],
+        });
         expect(close()).toEqual(paused);
         expect(admission('resume', '--if-version', '1')).toMatchObject({
           state: 'OPEN',
@@ -272,6 +386,20 @@ describe('operator reads while a resident hosts its control store', () => {
         expect(next.revisionId).not.toBe(before.revisionId);
         expect(next.selectedRevisionId).toBe(before.revisionId);
         expect(next.lifecycle.status).toBe('STOPPED');
+        expect(
+          runCli(fixture, ['ops', 'status', '--dir', fixture.appDir, '--json']),
+        ).toMatchObject({
+          readiness: 'UNKNOWN',
+          serving: null,
+          admission: {
+            state: 'OPEN',
+            version: 2,
+            selectedRevisionId: before.revisionId,
+          },
+          recorded: {
+            lifecycle: { revisionId: before.revisionId, status: 'STOPPED' },
+          },
+        });
         expect(controlStoreOpens(fixture).length).toBeGreaterThan(0);
       } finally {
         if (
