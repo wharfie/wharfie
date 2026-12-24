@@ -293,7 +293,9 @@ export async function createLiveDeploymentHost(input, dependencies = {}) {
       path.isAbsolute(dataRoot) && current && release && journal.sshHost,
     );
     if (selection === 'target')
-      assert.equal(journal.release.transition.kind, 'update');
+      assert.ok(
+        ['update', 'rollback'].includes(journal.release.transition.kind),
+      );
     const desired =
       selection === 'target'
         ? release.desired

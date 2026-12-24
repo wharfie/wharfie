@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 
 import { assertApplicationRevisionId } from '../application-revision.js';
 import { assertArtifactId } from '../artifact-record.js';
@@ -703,6 +703,13 @@ export function createSystemdUserServiceCommand(options = {}) {
     const actionCommand = new Command(action.name)
       .description(action.description)
       .option('--json', 'Write one machine-readable result object');
+    if (action.name === 'converge') {
+      actionCommand.addOption(
+        new Option('--retained-transition <id>').hideHelp(),
+      );
+    } else if (action.name === 'status') {
+      actionCommand.addOption(new Option('--retained-transition').hideHelp());
+    }
     if (action.name === 'purge') {
       actionCommand.option(
         '--confirm-data-loss <app-id>',
@@ -728,7 +735,9 @@ export function createSystemdUserServiceCommand(options = {}) {
                       confirmation: commandOptions.confirmDataLoss,
                     },
                   ]
-                : []),
+                : commandOptions.retainedTransition !== undefined
+                  ? [{ retainedTransition: commandOptions.retainedTransition }]
+                  : []),
             ),
             action.name,
           );

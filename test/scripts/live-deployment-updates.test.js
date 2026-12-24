@@ -25,6 +25,7 @@ function fixture(settings = {}) {
     guestRevisionId: 'revision-a',
     artifactRecord: { artifactId: 'controller-a' },
     nextRelease: {
+      artifactRecord: { artifactId: 'controller-b' },
       desiredRevisionId: 'desired-b',
       guestArtifactId: 'artifact-b',
       guestRevisionId: 'revision-b',
@@ -268,8 +269,8 @@ function fixture(settings = {}) {
     },
     /** @param {string} executable @param {Record<string, any>} record */
     verifyExecutable: async (executable, record) => {
-      expect(executable).toBe('/private/acceptance/app');
-      expect(record).toEqual(state.artifactRecord);
+      expect(executable).toBe('/private/acceptance/app-next');
+      expect(record).toEqual(state.nextRelease.artifactRecord);
     },
     /** @param {'A'|'B'} release @param {string} name @param {string[]} args */
     command: async (release, name, args) => {
@@ -354,12 +355,29 @@ function fixture(settings = {}) {
             result.outputs.at(-1).value = { ...fileOutput, stable: false };
         }
       } else if (name === 'restore-a-recovery') {
+        const requestId = journal.release.rollbackRequestId;
         advance('A', null, 'B');
-        result = activeReceipt('A', 'wharfie.deployment.recover', 'update');
+        journal.release.rollbackRequestId = requestId;
+        result = {
+          ...activeReceipt('A', 'wharfie.deployment.recover', 'rollback'),
+          requestId,
+        };
+      } else if (name === 'rollback-replay') {
+        expect(release).toBe('B');
+        expect(args[2]).toBe('rollback');
+        result = {
+          ...activeReceipt('A', 'wharfie.deployment.rollback'),
+          requestId: journal.release.rollbackRequestId,
+          priorArtifactId: state.nextRelease.guestArtifactId,
+          replayed: true,
+        };
       } else if (name === 'restore-a-replay') {
         replayed = true;
         if (settings.toggleReplay) advance('B', null, 'A');
-        result = activeReceipt('A', 'wharfie.deployment.recover', 'repair');
+        result = {
+          ...activeReceipt('A', 'wharfie.deployment.recover', 'repair'),
+          requestId: journal.release.rollbackRequestId,
+        };
       } else throw new Error(`Unexpected command ${name}`);
       return { stdout: JSON.stringify(result) };
     },
@@ -406,8 +424,11 @@ function fixture(settings = {}) {
     /** @param {Record<string, any>} request */
     interrupt: async (request) => {
       expect(request.journal.release.current.desired).toEqual(desired('B'));
-      expect(request.targetDesired).toEqual(desired('A'));
+      expect(request.rollback).toBe(true);
+      expect(request.executable).toBe('/private/acceptance/app-next');
       advance('B', 'A', 'A');
+      journal.release.transition.kind = 'rollback';
+      journal.release.rollbackRequestId = 'guest-transition-b-to-a';
       if (settings.wrongTarget)
         journal.release.transition.target.desired = desired('B');
       const observationSignal = new AbortController().signal;
@@ -502,7 +523,7 @@ describe('live release acceptance without provider calls', () => {
       { release: 'B', name: 'update-unfinished-work' },
       { release: 'A', name: 'update-refusal-recover' },
       { release: 'B', name: 'upgrade-a-to-b' },
-      { release: 'A', name: 'restore-a-recovery' },
+      { release: 'B', name: 'restore-a-recovery' },
       { release: 'A', name: 'restore-a-replay' },
     ]);
     expect(setup.records['update-unfinished-refused.json'].sourceRetained).toBe(

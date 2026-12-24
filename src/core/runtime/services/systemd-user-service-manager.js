@@ -22,7 +22,9 @@ import {
 import {
   LocalApplicationActivationAction,
   LocalApplicationActivationPhase,
+  assertLocalApplicationActivationTransitionId,
   createLocalApplicationActivation,
+  createLocalApplicationActivationTransitionId,
   getLocalApplicationServiceStartFence,
 } from '../../lib/db/tables/local-application-activation.js';
 import { createLocalExecutionPayloadStore } from '../../lib/payload-store/local.js';
@@ -2455,7 +2457,7 @@ function assertSharedPackagedStorage(layout, packagedStorage, environment) {
  * Create the packaged Linux systemd user-service operator. Construction is
  * side-effect free; every method resolves embedded identity lazily.
  * @param {Record<string, any>} [options] - Testable host adapters and roots.
- * @returns {Readonly<{install: () => Promise<Record<string, any>>, converge: () => Promise<Record<string, any>>, update: () => Promise<Record<string, any>>, rollback: () => Promise<Record<string, any>>, recover: () => Promise<Record<string, any>>, prune: () => Promise<Record<string, any>>, purge: (input?: {confirmation?: string}) => Promise<Record<string, any>>, start: () => Promise<Record<string, any>>, stop: () => Promise<Record<string, any>>, restart: () => Promise<Record<string, any>>, status: () => Promise<Record<string, any>>, uninstall: () => Promise<Record<string, any>>}>} - Service operations.
+ * @returns {Readonly<{install: () => Promise<Record<string, any>>, converge: (guard?: {retainedTransition?: string}) => Promise<Record<string, any>>, update: () => Promise<Record<string, any>>, rollback: () => Promise<Record<string, any>>, recover: () => Promise<Record<string, any>>, prune: () => Promise<Record<string, any>>, purge: (input?: {confirmation?: string}) => Promise<Record<string, any>>, start: () => Promise<Record<string, any>>, stop: () => Promise<Record<string, any>>, restart: () => Promise<Record<string, any>>, status: (options?: {retainedTransition?: boolean}) => Promise<Record<string, any>>, uninstall: () => Promise<Record<string, any>>}>} - Service operations.
  */
 export function createSystemdUserServiceOperator(options = {}) {
   const platform = options.platform || process.platform;
@@ -5603,12 +5605,36 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Use the same fence as beginChange, including the source record version
+   * and selection generation. A later identical pair is a different request.
+   * @param {Readonly<Record<string, any>> | null} activation - Locked snapshot.
+   * @returns {string | null} - Next permitted reverse update.
+   */
+  function retainedTransitionId(activation) {
+    if (
+      activation?.phase !== LocalApplicationActivationPhase.ACTIVE ||
+      !activation.selected ||
+      !activation.rollbackCandidate
+    )
+      return null;
+    return createLocalApplicationActivationTransitionId({
+      appId: activation.appId,
+      action: LocalApplicationActivationAction.UPDATE,
+      source: activation.selected,
+      target: activation.rollbackCandidate,
+      sourceRecordVersion: activation.recordVersion,
+      sourceSelectionGeneration: activation.selectionGeneration,
+    });
+  }
+
+  /**
    * Treat the invoking artifact as the desired resident release. Resume one
    * non-rollback durable transition before making at most one exact-target
    * install, repair, or update attempt.
+   * @param {{retainedTransition?: string}} [guard] - Internal pinned deployment precondition.
    * @returns {Promise<Record<string, any>>} - Activation receipt.
    */
-  async function converge() {
+  async function converge(guard = {}) {
     const context = await resolveContext();
     await assertLinger(context.uid);
     return await withLockedActivation(
@@ -5623,6 +5649,57 @@ export function createSystemdUserServiceOperator(options = {}) {
           artifactId: artifact.artifactId,
           revisionId: context.pair.runtime.revisionId,
         });
+        if (guard.retainedTransition !== undefined) {
+          if (!current)
+            throw new Error(
+              'Deployment rollback requires a retained release pair.',
+            );
+          // Repeat the controller's read-only preflight under the service lock.
+          // Never recover an unrelated change, install absent bytes, or switch
+          // back to a source that was already retired by this request.
+          const id = guard.retainedTransition;
+          assertLocalApplicationActivationTransitionId(id);
+          const active =
+            current.phase === LocalApplicationActivationPhase.ACTIVE;
+          const matches = active
+            ? (id === retainedTransitionId(current) &&
+                hasSameReleaseReference(current.rollbackCandidate, target)) ||
+              (current.lastTransition?.transitionId === id &&
+                current.lastTransition.outcome === 'target-active' &&
+                hasSameReleaseReference(current.selected, target))
+            : current.transition?.action ===
+                LocalApplicationActivationAction.UPDATE &&
+              current.transition.transitionId === id &&
+              hasSameReleaseReference(current.rollbackCandidate, target) &&
+              hasSameReleaseReference(current.transition.target, target);
+          if (!matches) {
+            throw new Error(
+              'Deployment rollback conflicts with the retained release pair.',
+            );
+          }
+          if (active) {
+            await verifyPhysicalSelection(context, {
+              appId: context.pair.runtime.appId,
+              current: current.selected,
+              previous: current.rollbackCandidate,
+            });
+          } else {
+            await readActivationRelease(context, current.transition.source);
+            await readActivationRelease(context, target);
+            // update resumes the exact matching change and reports its refusal
+            // or restoration. Generic convergence could otherwise start a new
+            // change after recovering a transition that settled on its source.
+            const resumed = await runtime.coordinator.update({
+              appId: context.pair.runtime.appId,
+              target,
+            });
+            return await createDesiredConvergenceReceipt(
+              context,
+              resumed,
+              target,
+            );
+          }
+        }
         let result;
 
         if (
@@ -6494,8 +6571,11 @@ export function createSystemdUserServiceOperator(options = {}) {
     }
   }
 
-  /** @returns {Promise<Record<string, any>>} - Current service status. */
-  async function status() {
+  /**
+   * @param {{retainedTransition?: boolean}} [request] - Include deployment rollback fences.
+   * @returns {Promise<Record<string, any>>} - Current service status.
+   */
+  async function status(request = {}) {
     const context = await resolveContext();
     const releaseLock = await acquireLock({
       serviceRoot: context.layout.serviceRoot,
@@ -6552,6 +6632,15 @@ export function createSystemdUserServiceOperator(options = {}) {
       return {
         ...observed,
         activation: createActivationStatusView(activation),
+        ...(request.retainedTransition
+          ? {
+              retainedTransition: {
+                next: retainedTransitionId(activation),
+                pending: activation?.transition?.transitionId ?? null,
+                last: activation?.lastTransition?.transitionId ?? null,
+              },
+            }
+          : {}),
         desiredConvergence: createDesiredConvergenceStatus(context, snapshot),
         ...(activationMismatch
           ? {

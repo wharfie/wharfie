@@ -425,6 +425,9 @@ describe('docs command surface', () => {
       '<next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]',
     );
     expect(reference).toContain(
+      '<app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]',
+    );
+    expect(reference).toContain(
       '<app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]',
     );
     expect(reference).toContain(
@@ -871,15 +874,22 @@ describe('docs command surface', () => {
     for (const action of [
       'install',
       'status',
+      'converge',
       'update',
       'rollback',
       'uninstall',
       'prune',
     ]) {
-      expectCommandShape(findCommand(packagedService, action), {
+      const command = findCommand(packagedService, action);
+      const guarded = ['status', 'converge'].includes(action);
+      expectCommandShape(command, {
         name: action,
-        options: ['--json'],
+        options: guarded ? ['--json', '--retained-transition'] : ['--json'],
       });
+      if (guarded)
+        expect(command.helpInformation()).not.toContain(
+          '--retained-transition',
+        );
     }
     expectCommandShape(findCommand(packagedService, 'purge'), {
       name: 'purge',

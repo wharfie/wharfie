@@ -361,7 +361,7 @@ function createProvisionedJournal(fixture) {
 }
 
 /** @param {Awaited<ReturnType<typeof createSingleNodeStatusAuthorityFixture>>} fixture */
-function activationEvidence(fixture) {
+export function activationEvidence(fixture) {
   const desired = fixture.desired;
   const remotePath = `${SINGLE_NODE_DEPLOYMENT_ROOT}/${desired.deploymentInstanceId}/artifacts/${desired.artifact.artifactId}/app-sea`;
   const payload = sortCanonicalJsonValue({

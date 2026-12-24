@@ -57,6 +57,7 @@ import {
   prepareSingleNodeDeploymentDestruction,
   prepareSingleNodeDeploymentMutation,
   prepareSingleNodeDeploymentMutations,
+  prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   rejectSingleNodeDeploymentMutation,
   recordSingleNodeDeploymentActivation,
@@ -1279,6 +1280,51 @@ describe('single-node deployment journal contract', () => {
     expect(() =>
       validateSingleNodeDeploymentJournalSuccessor(pending, resealed),
     ).toThrow(/incomplete release transition|legal transition/iu);
+  });
+
+  it('binds rollback to the retained target and exact request, preserving the recovery reserve', () => {
+    const next = makeDesired(undefined, { variant: 'v2' });
+    const upgraded = settleSingleNodeDeploymentReleaseTransition(
+      recordSingleNodeDeploymentActivation(
+        prepareSingleNodeDeploymentReleaseUpdate(createActive(), next),
+        remoteActivationEvidence(next),
+      ),
+    );
+    const requestId = `wlat_${sha256Base64Url('rollback')}`;
+    const pending = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      requestId,
+    );
+    const changed = /** @type {any} */ (clone(pending));
+    changed.release.transition.target.desired = makeDesired(undefined, {
+      variant: 'v3',
+    });
+    expect(() =>
+      validateSingleNodeDeploymentJournal(resealJournal(changed)),
+    ).toThrow(/exact retained/);
+    const activated = recordSingleNodeDeploymentActivation(
+      pending,
+      upgraded.release.rollback.activation,
+    );
+    const tampered = /** @type {any} */ (clone(activated));
+    tampered.release.rollbackRequestId = `wlat_${sha256Base64Url('another request')}`;
+    expect(() =>
+      validateSingleNodeDeploymentJournalSuccessor(
+        pending,
+        resealJournal(tampered),
+      ),
+    ).toThrow();
+    const full = /** @type {any} */ (clone(upgraded));
+    full.generation =
+      SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS -
+      SINGLE_NODE_DEPLOYMENT_JOURNAL_RECOVERY_RECORD_RESERVE -
+      3;
+    expect(() =>
+      prepareSingleNodeDeploymentReleaseRollback(
+        resealJournal(full),
+        requestId,
+      ),
+    ).toThrow(SingleNodeDeploymentJournalRecoveryReserveError);
   });
 
   it('reserves final journal records without blocking repair or an in-flight update', () => {

@@ -26,6 +26,10 @@ import {
 } from '../../../src/core/lib/db/tables/local-application-activation.js';
 import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
 import {
+  validateSingleNodeRemoteServiceIdentity,
+  validateSingleNodeRemoteServiceStatus,
+} from '../../../src/core/runtime/single-node-remote-activation.js';
+import {
   acquireSystemdUserServiceOperationLock,
   createSystemdUserServiceOperator,
   parseSystemdUserManagerUnitPath,
@@ -1354,6 +1358,160 @@ describe('systemd user service manager', () => {
       rollbackArtifactId: source.artifactId,
     });
   });
+
+  it('checks both retained releases under the activation lock and resumes only their exact change', async () => {
+    const harness = await createHarness();
+    const a = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const b = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    const inspect = () => harness.operator.status({ retainedTransition: true });
+    const before = await inspect();
+    const { retainedTransition } = before;
+    const target = {
+      intent: { appId: APP_ID },
+      artifact: { artifactId: a.activeArtifactId, revisionId: REVISION_ID },
+    };
+    const source = {
+      intent: { appId: APP_ID },
+      artifact: { artifactId: b.activeArtifactId, revisionId: REVISION_ID },
+    };
+    expect(
+      validateSingleNodeRemoteServiceIdentity(before, source, target),
+    ).toMatchObject({ activeArtifactId: b.activeArtifactId });
+    const guard = { retainedTransition: retainedTransition.next };
+    harness.calls.length = 0;
+    await expect(
+      harness.operator.converge({
+        retainedTransition: retainedTransition.last,
+      }),
+    ).rejects.toThrow(/retained release pair/);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+    harness.state.failStartResponseOnce = true;
+    await expect(harness.operator.converge(guard)).rejects.toMatchObject({
+      code: 'systemd-user-service-activation-recovery-required',
+    });
+    await expect(inspect()).resolves.toMatchObject({
+      retainedTransition: { pending: retainedTransition.next },
+      desiredConvergence: {
+        disposition: 'authorized',
+        basis: 'durable-change',
+      },
+      activation: {
+        action: 'update',
+        rollback: { artifactId: a.activeArtifactId },
+      },
+    });
+    await expect(harness.operator.converge(guard)).resolves.toMatchObject({
+      activeArtifactId: a.activeArtifactId,
+      rollbackArtifactId: b.activeArtifactId,
+      health: 'healthy',
+    });
+    harness.calls.length = 0;
+    const after = await inspect();
+    expect(after).toMatchObject({
+      retainedTransition: { last: retainedTransition.next },
+    });
+    expect(validateSingleNodeRemoteServiceStatus(after, target)).toMatchObject({
+      health: 'healthy',
+    });
+    await expect(harness.operator.converge(guard)).resolves.toMatchObject({
+      activeArtifactId: a.activeArtifactId,
+    });
+    expect(systemdMutations(harness.calls)).toEqual([]);
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    await expect(harness.operator.converge(guard)).rejects.toThrow(
+      /retained release pair/,
+    );
+  }, 30_000);
+
+  it('does not start a second change when recovery of the retained transition finds durable work', async () => {
+    let mode = 'clear';
+    const harness = await createHarness({
+      listRuns: async () => {
+        if (mode === 'interrupt') throw new Error('quiescence interrupted');
+        return {
+          items:
+            mode === 'clear'
+              ? []
+              : [
+                  {
+                    runId: 'running-work',
+                    appId: APP_ID,
+                    revisionId: REVISION_ID,
+                    kind: 'workflow',
+                    status: 'RUNNING',
+                    version: 1,
+                    lastSequence: 1,
+                    createdAt: 1,
+                    updatedAt: 1,
+                  },
+                ],
+        };
+      },
+    });
+    const a = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const b = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    const inspect = () => harness.operator.status({ retainedTransition: true });
+    const guard = {
+      retainedTransition: (await inspect()).retainedTransition.next,
+    };
+    mode = 'interrupt';
+    await expect(harness.operator.converge(guard)).rejects.toMatchObject({
+      code: 'systemd-user-service-activation-recovery-required',
+    });
+    mode = 'blocked';
+    await expect(harness.operator.converge(guard)).resolves.toMatchObject({
+      requestStatus: 'refused',
+      outcome: 'source-retained',
+      health: 'healthy',
+      activeArtifactId: b.activeArtifactId,
+      rollbackArtifactId: a.activeArtifactId,
+    });
+    await expect(inspect()).resolves.toMatchObject({
+      retainedTransition: { last: guard.retainedTransition, pending: null },
+      activation: { lastOutcome: 'source-retained' },
+    });
+    mode = 'clear';
+    await expect(harness.operator.converge(guard)).rejects.toThrow(
+      /retained release pair/,
+    );
+  }, 30_000);
+
+  it.each(['release.json', 'app'])(
+    'refuses a corrupt installed rollback %s without stopping the source',
+    async (file) => {
+      const harness = await createHarness();
+      const a = await harness.operator.converge();
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      await harness.operator.converge();
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+      const { retainedTransition } = await harness.operator.status({
+        retainedTransition: true,
+      });
+      const retained = path.join(
+        harness.layout.releasesRoot,
+        a.activeArtifactId,
+        file,
+      );
+      await fsp.chmod(retained, 0o700);
+      await fsp.writeFile(retained, 'corrupt');
+      harness.calls.length = 0;
+      await expect(harness.operator.status()).resolves.toMatchObject({
+        desiredConvergence: { disposition: 'conflict' },
+      });
+      await expect(
+        harness.operator.converge({
+          retainedTransition: retainedTransition.next,
+        }),
+      ).rejects.toThrow();
+      expect(systemdMutations(harness.calls)).toEqual([]);
+    },
+  );
 
   it('repairs a failed authorized source before converging a new target', async () => {
     const harness = await createHarness();

@@ -1314,6 +1314,7 @@ an experimental operator surface with focused automated evidence.
 <app> wharfie deployment apply --deployment <logical-id> --provider hetzner --location <name> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
 <next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
 <app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]
@@ -1362,6 +1363,12 @@ unresolved transition. `deployment exec` runs only the committed current
 artifact and fails closed if the guest advanced before local settlement. Its
 argv may be ordinary application arguments or the artifact's reserved
 `wharfie ...` operator namespace; it is not a remote shell.
+
+`deployment rollback` selects the one prior release retained by a settled
+deployment. It verifies that release on the pinned guest without a local copy
+of the previous executable. Use `deployment recover` for a pending rollback.
+Repeating rollback after success verifies the same release until the next
+update settles. See [remote recovery](remote-recovery.md#roll-back-a-settled-deployment).
 
 Destroy authenticates only the embedded app identity and uses the exact
 deployment instance plus durable local authority without decoding the large

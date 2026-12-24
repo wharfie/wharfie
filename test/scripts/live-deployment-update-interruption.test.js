@@ -16,9 +16,15 @@ import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js'
 import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import { createDeploymentOpenSshTransport } from '../../src/core/runtime/deployment-openssh-transport.js';
 import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
-import { prepareSingleNodeDeploymentReleaseUpdate } from '../../src/core/runtime/single-node-deployment-journal.js';
+import {
+  prepareSingleNodeDeploymentReleaseRollback,
+  prepareSingleNodeDeploymentReleaseUpdate,
+  recordSingleNodeDeploymentActivation,
+  settleSingleNodeDeploymentReleaseTransition,
+} from '../../src/core/runtime/single-node-deployment-journal.js';
 import { getSingleNodeRemoteArtifactPaths } from '../../src/core/runtime/single-node-remote-activation.js';
 import {
+  activationEvidence,
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
@@ -206,6 +212,47 @@ describe('live packaged update controller interruption', () => {
     '-1 7301 7301 S',
   ])('does not ignore an unobservable owned process row: %s', (row) => {
     expect(() => parseLiveDeploymentUpdateProcesses(row, 7301)).toThrow();
+  });
+
+  it('skips the read-only preflight and interrupts rollback only at the exact pending request', async () => {
+    const { options, dependencies, state, observation } = setup();
+    const upgraded = settleSingleNodeDeploymentReleaseTransition(
+      recordSingleNodeDeploymentActivation(
+        pending,
+        activationEvidence({ ...fixture, desired }),
+      ),
+    );
+    const rollback = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      `wlat_${sha256Base64Url('rollback')}`,
+    );
+    const original = prior.release.current.desired;
+    state.command = expectedCommand
+      .replace(desired.artifact.artifactId, original.artifact.artifactId)
+      .replace("'--json'", "'--retained-transition' '--json'");
+    options.readJournal
+      .mockResolvedValueOnce(upgraded)
+      .mockResolvedValueOnce(upgraded)
+      .mockResolvedValue(rollback);
+    const result = await interruptLiveDeploymentUpdate(
+      {
+        ...options,
+        journal: upgraded,
+        rollback: true,
+        observeTarget: async () => ({
+          ...observation,
+          artifactId: original.artifact.artifactId,
+          revisionId: original.artifact.revisionId,
+          service: createHealthySingleNodeServiceStatus(fixture),
+        }),
+      },
+      dependencies,
+    );
+    expect(dependencies.spawn.mock.calls[0][1]).toContain('rollback');
+    expect(
+      dependencies.readProcessCommand.mock.calls.length,
+    ).toBeGreaterThanOrEqual(3);
+    expect(result.pendingJournalId).toBe(rollback.journalId);
   });
 
   it('proves exact target active with prior authority unsettled, kills the owned group and confirms exit', async () => {
