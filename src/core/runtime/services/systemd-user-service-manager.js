@@ -4227,7 +4227,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
-   * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null | undefined} admission - Barrier snapshot.
+   * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} admission - Barrier snapshot.
    * @returns {boolean} - Whether a managed service drain still holds admission closed.
    */
   function hasPendingServiceDrain(admission) {
@@ -5028,7 +5028,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @template T
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {(runtime: LockedActivationRuntime) => Promise<T>} handler - Locked operation.
-   * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean, install?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
+   * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean, install?: boolean, manualHandoff?: 'update' | 'recover', reportPausedDrain?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
    * @returns {Promise<T>} - Converged result.
    */
   async function withLockedActivation(context, handler, runtimeOptions = {}) {
@@ -5115,11 +5115,46 @@ export function createSystemdUserServiceOperator(options = {}) {
             );
           }
           if (admission?.state === 'CLOSED' && !draining) {
-            throw new Error(
-              isLocalAdmission(admission)
-                ? 'An independent admission pause is active. Resume or hand off admission before changing the service.'
-                : 'Admission is closed for coordinator recovery. Finish recovery before changing the service.',
-            );
+            if (!isLocalAdmission(admission)) {
+              throw new Error(
+                'Admission is closed for coordinator recovery. Finish recovery before changing the service.',
+              );
+            }
+            // A manual schedule reset needs one ordinary, quiescence-checked
+            // update from the paused source. Only admission handoff can reopen
+            // it. Never treat this pause as a managed drain or stage a third build.
+            const pause = localPause(admission);
+            const active =
+              runtimeOptions.manualHandoff || runtimeOptions.install
+                ? await activation.get({ appId: context.pair.runtime.appId })
+                : null;
+            // A cold restore has no receipt. Install may supply only the
+            // selected or retained bytes and must leave the manual pause intact.
+            const restoring =
+              runtimeOptions.install &&
+              active?.phase === LocalApplicationActivationPhase.ACTIVE &&
+              active.selected?.revisionId === pause?.revisionId &&
+              [active.selected, active.rollbackCandidate].some(
+                (release) =>
+                  release?.revisionId === context.pair.runtime.revisionId,
+              ) &&
+              !(await lstatIfPresent(fsOps, context.layout.installationPath));
+            const source =
+              active?.transition?.action === 'update'
+                ? active.transition.source
+                : runtimeOptions.manualHandoff === 'update' &&
+                    active?.phase === LocalApplicationActivationPhase.ACTIVE
+                  ? active.selected
+                  : null;
+            if (
+              !runtimeOptions.reportPausedDrain &&
+              !restoring &&
+              (!source || source.revisionId !== pause?.revisionId)
+            ) {
+              throw new Error(
+                'An independent admission pause is active. Resume or hand off admission before changing the service.',
+              );
+            }
           }
           const pinned = selectedLocalRevision(admission);
           if (
@@ -5863,11 +5898,17 @@ export function createSystemdUserServiceOperator(options = {}) {
       revisionId: context.pair.runtime.revisionId,
     };
     if (!recovering && !runtime.draining) {
+      // A controller needs a definitive refusal for an independent pause.
+      // Let the drain driver certify it before any physical reprojection.
+      const admission = await createCoordinatorQuiescenceBarrier(
+        runtime.control,
+      ).get({ appId: context.pair.runtime.appId });
       const current = await runtime.activation.get({
         appId: context.pair.runtime.appId,
       });
       await runtime.suspendControl();
       if (
+        admission?.state !== 'CLOSED' &&
         current?.phase === LocalApplicationActivationPhase.ACTIVE &&
         current.selected &&
         (!runtime.pinnedRevision ||
@@ -5960,31 +6001,38 @@ export function createSystemdUserServiceOperator(options = {}) {
         context,
         async (runtime) =>
           await runDrain(context, runtime, false, input.fromArtifactId),
-        { allowDrain: true },
+        {
+          allowDrain: true,
+          reportPausedDrain: input.fromArtifactId !== undefined,
+        },
       );
     }
-    return await withLockedActivation(context, async (runtime) => {
-      const artifact = await inspectBytes(artifactPath);
-      const current = await runtime.activation.get({
-        appId: context.pair.runtime.appId,
-      });
-      if (current?.phase === LocalApplicationActivationPhase.ACTIVE) {
-        if (!current.selected) {
-          throw new Error(
-            'Systemd update requires one exact ACTIVE source release.',
-          );
+    return await withLockedActivation(
+      context,
+      async (runtime) => {
+        const artifact = await inspectBytes(artifactPath);
+        const current = await runtime.activation.get({
+          appId: context.pair.runtime.appId,
+        });
+        if (current?.phase === LocalApplicationActivationPhase.ACTIVE) {
+          if (!current.selected) {
+            throw new Error(
+              'Systemd update requires one exact ACTIVE source release.',
+            );
+          }
+          await prepareActiveSourceForUpdate(context, runtime, current);
         }
-        await prepareActiveSourceForUpdate(context, runtime, current);
-      }
-      const result = await runtime.coordinator.update({
-        appId: context.pair.runtime.appId,
-        target: {
-          artifactId: artifact.artifactId,
-          revisionId: context.pair.runtime.revisionId,
-        },
-      });
-      return await createActivationReceipt(context, result);
-    });
+        const result = await runtime.coordinator.update({
+          appId: context.pair.runtime.appId,
+          target: {
+            artifactId: artifact.artifactId,
+            revisionId: context.pair.runtime.revisionId,
+          },
+        });
+        return await createActivationReceipt(context, result);
+      },
+      { manualHandoff: 'update' },
+    );
   }
 
   /** @returns {Promise<Record<string, any>>} - Rollback receipt. */
@@ -6061,7 +6109,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         });
         return await createActivationReceipt(context, result);
       },
-      { allowDrain: true },
+      { allowDrain: true, manualHandoff: 'recover' },
     );
   }
 

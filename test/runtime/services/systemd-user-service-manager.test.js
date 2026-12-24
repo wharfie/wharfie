@@ -426,7 +426,7 @@ async function createHarness(options = {}) {
     ? createControlDBClient
     : createTestControlDBClient;
   /** @param {Readonly<Record<string, string>>} target - Exact packaged target. */
-  const createOperatorForTarget = (target) =>
+  const createOperatorForTarget = (target, overrides = {}) =>
     createSystemdUserServiceOperator({
       platform: options.platform || 'linux',
       architecture: target.architecture,
@@ -484,14 +484,21 @@ async function createHarness(options = {}) {
       stopTimeoutMs: 2,
       execute,
       readRuntimeState,
-      readEmbeddedRevisionRuntimePair:
-        options.readEmbeddedRevisionRuntimePair ||
-        (async () => ({
-          revision: { revisionId: REVISION_ID },
-          runtime: { appId: APP_ID, revisionId: REVISION_ID, target },
-        })),
+      readEmbeddedRevisionRuntimePair: async () => ({
+        revision: { revisionId: REVISION_ID },
+        runtime: { appId: APP_ID, revisionId: REVISION_ID, target },
+      }),
+      ...overrides,
     });
-  const operator = createOperatorForTarget(options.target || TARGET);
+  const operator = createOperatorForTarget(
+    options.target || TARGET,
+    options.readEmbeddedRevisionRuntimePair
+      ? {
+          readEmbeddedRevisionRuntimePair:
+            options.readEmbeddedRevisionRuntimePair,
+        }
+      : {},
+  );
   return {
     root,
     artifactPath,
@@ -2350,7 +2357,7 @@ describe('systemd user service manager', () => {
   }
 
   /**
-   * @param {{layout: Record<string, string>, state: Record<string, any>}} harness
+   * @param {Awaited<ReturnType<typeof createHarness>>} harness
    * @param {Map<string, ReturnType<typeof createDrainPair>>} pairsByRevision
    * @param {{db: any, tableName: string}} control
    * @param {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} request
@@ -2531,7 +2538,7 @@ describe('systemd user service manager', () => {
     });
   });
 
-  it('refuses non-drain service changes while an independent manual admission pause is active', async () => {
+  it('permits only the staged service update during a manual handoff and keeps admission closed', async () => {
     const pairA = createDrainPair('manual-a');
     const pairB = createDrainPair('manual-b');
     const pairsByRevision = new Map([
@@ -2572,9 +2579,6 @@ describe('systemd user service manager', () => {
     await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
     currentPair = pairB;
 
-    await expect(harness.operator.update()).rejects.toThrow(
-      /independent admission pause/i,
-    );
     await expect(harness.operator.converge()).rejects.toThrow(
       /independent admission pause/i,
     );
@@ -2584,6 +2588,18 @@ describe('systemd user service manager', () => {
     await expect(harness.operator.update({ drain: true })).rejects.toThrow(
       /independent admission pause/i,
     );
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: installed.activeArtifactId,
+      }),
+    ).resolves.toMatchObject({
+      requestStatus: 'refused',
+      outcome: 'source-retained',
+      reason: 'independent-pause',
+      admission: { state: 'CLOSED', version: 1 },
+      activeArtifactId: installed.activeArtifactId,
+    });
     await expect(harness.operator.recover()).rejects.toThrow(
       /independent admission pause/i,
     );
@@ -2610,6 +2626,19 @@ describe('systemd user service manager', () => {
         revisionId: pairA.runtime.revisionId,
       },
     });
+    await expect(harness.operator.update()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeRevisionId: pairB.runtime.revisionId,
+    });
+    await expect(harness.operator.status()).resolves.toMatchObject({
+      health: 'degraded',
+      desiredConvergence: { disposition: 'conflict' },
+    });
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v3');
+    currentPair = createDrainPair('manual-c');
+    await expect(harness.operator.update()).rejects.toThrow(
+      /independent admission pause/i,
+    );
   });
 
   it('recovers a failed source with reset-failed and reprojects an uninstalled pinned source during service update --drain', async () => {

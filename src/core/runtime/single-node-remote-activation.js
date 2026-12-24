@@ -652,6 +652,11 @@ function assertConvergeResult(result, desired, drain) {
  * @type {Readonly<Record<string, {admission: string, message: string}>>}
  */
 const DRAIN_REFUSALS = Object.freeze({
+  'durable-work': {
+    admission: 'OPEN',
+    message:
+      'Remote durable work remained at activation; source retained. Inspect outstanding runs before retrying the drain.',
+  },
   'schedule-reset-required': {
     admission: 'OPEN',
     message:
