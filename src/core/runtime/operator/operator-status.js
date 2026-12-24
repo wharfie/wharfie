@@ -47,7 +47,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null, supervision: 'attached'|'unmanaged'|'lost'|'unknown'}} Serving
  * @typedef {'responding'|'endpoints-absent'|'unknown'|'none'} OwnerProbe
  * @typedef {{revisionId: string, status: string, updatedAt: number}} Lifecycle
- * @typedef {{scheduleId: string, timeZone: string, runAtLogin: boolean, binding: string, cursorRevisionId: string | null, due: number | null, earlierDueCount: number, overLimit: boolean, next: number | null}} Calendar
+ * @typedef {{scheduleId: string, timeZone: string, runAtLogin: boolean, binding: string, cursorRevisionId: string | null, coalescing: boolean, due: number | null, earlierDueCount: number, overLimit: boolean, next: number | null}} Calendar
  * @typedef OperatorStatus
  * @property {1} schemaVersion - Public report version.
  * @property {'wharfie.operator-status'} kind - Report family.
@@ -302,6 +302,17 @@ async function observe(execution, ledger, context) {
   const work = await summarizeOperatorWork(ledger, appId);
   const activation =
     context && (await createLocalApplicationActivation(context).get({ appId }));
+  // A starting resident activates its schedules before it can answer READY.
+  // Read its cursors after the probe, never from before that activation.
+  const { serving, ownerProbe, lifecycle, coordinatorStatus } =
+    context && ledger
+      ? await observeResident(ledger, context, appId)
+      : {
+          serving: null,
+          ownerProbe: /** @type {const} */ ('none'),
+          lifecycle: null,
+          coordinatorStatus: null,
+        };
   const store = context && createScheduleControl(context);
   if (store && review) {
     for (const [scheduleId, expectedCursor] of review.previous.entries()) {
@@ -322,28 +333,26 @@ async function observe(execution, ledger, context) {
     const carry =
       review?.previous.has(binding.scheduleId) &&
       !review.resetSchedules.includes(binding.scheduleId);
-    const window = await inspectScheduleWindow(store, binding, minute, carry);
+    const window = await inspectScheduleWindow(
+      store,
+      binding,
+      minute,
+      carry,
+      ledger,
+    );
     schedules.push({
       scheduleId: binding.scheduleId,
       timeZone: window.timeZone,
       runAtLogin: window.runAtLogin,
       binding: window.binding,
       cursorRevisionId: window.revisionId,
+      coalescing: window.coalescing,
       due: window.due,
       earlierDueCount: window.earlierDueCount,
       overLimit: window.overLimit,
       next: window.next,
     });
   }
-  const { serving, ownerProbe, lifecycle, coordinatorStatus } =
-    context && ledger
-      ? await observeResident(ledger, context, appId)
-      : {
-          serving: null,
-          ownerProbe: /** @type {const} */ ('none'),
-          lifecycle: null,
-          coordinatorStatus: null,
-        };
   if (barrier && (await barrier.get({ appId }))?.version !== current?.version)
     throw new Error('Admission changed during inspection.');
   return {

@@ -57,8 +57,11 @@ and the [remote recovery guide](remote-recovery.md).
   `earlierDueCount` counts earlier pending matches. `next` is a forecast,
   not an admission promise. Inactive or different bindings show a forecast
   only. A transferable binding uses the paused predecessor's horizon.
-  `overLimit` means catch-up exceeded 366 days; a null `next` means no match
-  within the search window. Calendar times exclude login triggers.
+  `coalescing` means the current schedule uses `overlap: 'coalesce'` and
+  the exact run at its cursor is still `RUNNING`. That includes a run
+  started at login or waiting for a timer or signal. `overLimit` means
+  catch-up exceeded 366 days; a null `next` means no match within the search
+  window. Calendar times exclude login triggers.
 
 ## Automate a read
 
@@ -73,7 +76,7 @@ and the [remote recovery guide](remote-recovery.md).
 | `recorded`                                          | Nullable `lifecycle` (`status`, `revisionId`, `updatedAt`), `coordinatorStatus` and `activation` (`phase`, `selectedRevisionId`)     |
 | `admission`                                         | `state`, `version`, `selectedRevisionId`, `pausedRevisionId`; `null` without a store                                                 |
 | `work`                                              | `scanned`, `nonterminal`, `blocked`, `waiting.signal`, `waiting.timer`, `runnable`, `inProgress`, `blockers` and `blockersTruncated` |
-| `schedules[]`                                       | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `due`, `earlierDueCount`, `overLimit`, `next`                 |
+| `schedules[]`                                       | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `coalescing`, `due`, `earlierDueCount`, `overLimit`, `next`   |
 | `nextSteps[]`                                       | `code`, human `message` and `argv` (read-only arguments after `wharfie ops` or `<app> wharfie`, or `null` for a manual check)        |
 
 Run source follow-ups from the app directory. Treat `argv` as separate
@@ -131,8 +134,10 @@ This check does not attest to systemd or any other external service manager.
   and compare all `issues`, rather than alerting on `healthy` alone.
 - `calendar-unbound` or `calendar-behind` means an open, matching resident
   lacks a current binding or has an unconsumed prior minute or scan overflow.
-  A tick in the current minute is allowed. This checks admission, not whether
-  a provider returned fresh data.
+  A tick in the current minute is allowed, and an actively `coalescing`
+  schedule waiting on its running occurrence is not behind unless it hits
+  `overLimit`. This checks admission, not whether a provider returned fresh
+  data.
 
 On macOS, `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
 Optionally bootstrap that **second** plist in the same Aqua domain. It runs

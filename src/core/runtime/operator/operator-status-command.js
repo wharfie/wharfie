@@ -177,8 +177,8 @@ export function residentIssues(status, requireSupervisor) {
     issues.push('activation-incomplete');
   if (admission?.state !== 'OPEN') issues.push('admission-closed');
   if (work.blocked) issues.push('blocked-work');
-  // Allow the observer its current matching minute. Do not judge another
-  // build's calendar, or turn deliberate pauses into missed-slot alerts.
+  // Allow this minute and verified coalescing waits, but never suppress
+  // scan overflow. Only judge the open calendar of the serving build.
   if (
     status.readiness === 'READY' &&
     serving?.revisionId === revisionId &&
@@ -190,8 +190,9 @@ export function residentIssues(status, requireSupervisor) {
       status.schedules.some(
         (row) =>
           row.overLimit ||
-          row.earlierDueCount ||
-          (row.due !== null && status.observedAt - row.due >= 60_000),
+          (!row.coalescing &&
+            (row.earlierDueCount ||
+              (row.due !== null && status.observedAt - row.due >= 60_000))),
       )
     )
       issues.push('calendar-behind');
@@ -247,7 +248,7 @@ function formatStatus(status, steps, source) {
   for (const row of status.schedules) {
     const due = row.overLimit ? 'unknown (scan limit)' : calendarTime(row.due);
     lines.push(
-      `  ${row.scheduleId} (${row.binding}) · due ${due}${row.earlierDueCount ? ` + ${row.earlierDueCount} earlier` : ''} · next ${calendarTime(row.next)}`,
+      `  ${row.scheduleId} (${row.binding}${row.coalescing ? ', coalescing' : ''}) · due ${due}${row.earlierDueCount ? ` + ${row.earlierDueCount} earlier` : ''} · next ${calendarTime(row.next)}`,
     );
   }
   const prefix = source ? 'wharfie ops' : '<app> wharfie';
