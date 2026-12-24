@@ -214,8 +214,19 @@ const SORT_KEY_NAME = 'sort_key';
  * outside the returned object prevents a copied method surface or caller-owned
  * brand from claiming the DB client/table transaction domain certified for a
  * resident coordinator.
- * @type {WeakMap<object, Readonly<{db: import('../base.js').DBClient, tableName: string, payloadStore: object, coordinatorAuthorityBound: boolean, bindCoordinatorAuthority: (authority: import('./coordinator-authority.js').CoordinatorAuthorityToken | import('./coordinator-authority.js').CoordinatorAuthoritySnapshot) => ExecutionLedgerStore}>>}
+ * @typedef {Parameters<typeof createExecutionLedger>[0]} LedgerOptions
+ * @typedef {object} LedgerScope
+ * @property {DBClient} db - Exact transaction domain.
+ * @property {string} tableName - Resolved ledger table.
+ * @property {LedgerOptions['payloadStore']} payloadStore - Bound immutable payload store.
+ * @property {boolean} coordinatorAuthorityBound - Whether this view already has an authority.
+ * @property {import('./coordinator-authority.js').CoordinatorAuthorityToken | undefined} coordinatorAuthority - Exact epoch token for bound views.
+ * @property {import('../base.js').TransactionConditionCheck[]} additionalFences - Inherited write conditions.
+ * @property {LedgerOptions['effectEvidenceVerifiers']} effectEvidenceVerifiers - Effect verifiers for this binding.
+ * @property {() => number} now - Ledger clock shared across derived views.
+ * @property {ExecutionLedgerStore['bindCoordinatorAuthority']} bindCoordinatorAuthority - One-way authority binding.
  */
+/** @type {WeakMap<object, Readonly<LedgerScope>>} */
 const EXECUTION_LEDGER_STORE_SCOPES = new WeakMap();
 const RUN_DIRECTORY_RECORD_TYPE = 'execution_ledger_run_directory';
 const RUN_DIRECTORY_RUN_KINDS = new Set([
@@ -11200,6 +11211,12 @@ export function createExecutionLedger({
   });
   const effectVerifierRegistry = normalizeEffectEvidenceVerifiers(
     effectEvidenceVerifiers,
+  );
+  // A derived view must use the same verified registrations even if the
+  // caller subsequently edits its original array or registration objects.
+  const boundVerifiers = Array.from(
+    effectVerifierRegistry.values(),
+    ({ descriptor, verify }) => ({ ...descriptor, verify }),
   );
 
   /**
@@ -23985,7 +24002,7 @@ export function createExecutionLedger({
       tableName: resolvedTableName,
       payloadStore,
       coordinatorAuthority: authority,
-      effectEvidenceVerifiers,
+      effectEvidenceVerifiers: boundVerifiers,
       now,
     });
   }
@@ -24072,10 +24089,7 @@ export function createExecutionLedger({
       coordinatorAuthorityBound: resolvedCoordinatorAuthority !== undefined,
       coordinatorAuthority: resolvedCoordinatorAuthority,
       additionalFences,
-      effectEvidenceVerifiers:
-        effectEvidenceVerifiers === undefined
-          ? undefined
-          : [...effectEvidenceVerifiers],
+      effectEvidenceVerifiers: boundVerifiers,
       now,
       bindCoordinatorAuthority,
     }),
@@ -24088,7 +24102,7 @@ export function createExecutionLedger({
  * store scope, preserving its clock, effect verifiers, bound authority, and
  * any previously attached transaction fences.
  * @param {unknown} ledger - Exact authority-bound execution-ledger object.
- * @param {{db: DBClient, tableName: string, payloadStore: {putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, transactionFences: import('../base.js').TransactionConditionCheck[]}} options - Exact scope and additional fences.
+ * @param {{db: DBClient, tableName: string, payloadStore: LedgerOptions['payloadStore'], transactionFences: import('../base.js').TransactionConditionCheck[]}} options - Exact scope and additional fences.
  * @returns {ExecutionLedgerStore} - More narrowly fenced view over the same stores.
  */
 export function extendExecutionLedgerTransactionFences(

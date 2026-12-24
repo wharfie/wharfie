@@ -1,5 +1,6 @@
 import { randomBytes, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
+import { isIP } from 'node:net';
 import { connect, createServer } from 'node:tls';
 
 import {
@@ -54,11 +55,108 @@ export class TrustedNodeUnavailableError extends Error {
 }
 
 /**
+ * Parse exactly one X.509 leaf certificate. Reject multi-certificate PEM
+ * bundles so TLS `ca` cannot silently load an unpinned second certificate.
+ * @param {unknown} certificate - One provisioned leaf.
+ * @returns {X509Certificate} - Parsed single certificate.
+ */
+function parseSingleCertificate(certificate) {
+  if (!Buffer.isBuffer(certificate) || certificate.length === 0) {
+    throw new TypeError('Trusted node certificate must be a non-empty Buffer.');
+  }
+  const pemBeginCount = (
+    certificate.toString('latin1').match(/-----BEGIN CERTIFICATE-----/g) || []
+  ).length;
+  if (pemBeginCount > 1) {
+    throw new TypeError(
+      'Trusted node certificate must contain a single leaf certificate.',
+    );
+  }
+  return new X509Certificate(certificate);
+}
+
+/**
  * @param {Buffer} certificate - One provisioned leaf.
  * @returns {string} - Public SHA-256 pin.
  */
 export function certificatePin(certificate) {
-  return sha256Base64Url(new X509Certificate(certificate).raw);
+  return sha256Base64Url(parseSingleCertificate(certificate).raw);
+}
+
+/**
+ * Validate and snapshot one explicit `{host, port}` endpoint so empty hosts
+ * cannot fall back to Node's implicit `localhost` default.
+ * @param {unknown} endpoint - Explicit host and port.
+ * @param {boolean} [allowPortZero] - Whether OS port selection (`0`) is permitted.
+ * @returns {Readonly<Endpoint>} - Frozen endpoint.
+ */
+export function validateTrustedNodeEndpoint(endpoint, allowPortZero = false) {
+  if (
+    !endpoint ||
+    typeof endpoint !== 'object' ||
+    Array.isArray(endpoint) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(endpoint))
+  ) {
+    throw new TypeError('Trusted node endpoint must be a plain object.');
+  }
+  const candidate = /** @type {Record<string, unknown>} */ (endpoint);
+  assertExactKeys(candidate, ['host', 'port'], 'trusted node endpoint');
+  const host = candidate.host;
+  const port = candidate.port;
+  if (typeof host !== 'string' || host.length === 0 || host.trim() !== host) {
+    throw new TypeError(
+      'Trusted node endpoint.host must be a non-empty trimmed string.',
+    );
+  }
+  if (
+    typeof port !== 'number' ||
+    !Number.isSafeInteger(port) ||
+    port < (allowPortZero ? 0 : 1) ||
+    port > 65_535
+  ) {
+    throw new TypeError('Trusted node endpoint.port is invalid.');
+  }
+  return Object.freeze({ host, port });
+}
+
+/**
+ * Validate and snapshot leaf credentials against the pinned grant identities.
+ * @param {unknown} credentials - Local leaf and pinned trust anchor.
+ * @param {string} local - Own enrollment pin.
+ * @param {string} peer - Expected peer pin.
+ * @returns {Readonly<Credentials>} - Independently buffered single-leaf credentials.
+ */
+export function snapshotTrustedNodeCredentials(credentials, local, peer) {
+  if (
+    !credentials ||
+    typeof credentials !== 'object' ||
+    Array.isArray(credentials) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(credentials))
+  ) {
+    throw new TypeError('Trusted node credentials must be a plain object.');
+  }
+  const candidate = /** @type {Record<string, unknown>} */ (credentials);
+  assertExactKeys(
+    candidate,
+    ['key', 'cert', 'peerCert'],
+    'trusted node credentials',
+  );
+  if (!Buffer.isBuffer(candidate.key) || candidate.key.length === 0) {
+    throw new TypeError('Trusted node key must be a non-empty Buffer.');
+  }
+  const ownCert = parseSingleCertificate(candidate.cert);
+  const peerLeaf = parseSingleCertificate(candidate.peerCert);
+  if (
+    sha256Base64Url(ownCert.raw) !== local ||
+    sha256Base64Url(peerLeaf.raw) !== peer
+  ) {
+    throw new Error('Trusted node certificate mismatch.');
+  }
+  return Object.freeze({
+    key: Buffer.from(candidate.key),
+    cert: Buffer.from(ownCert.toString()),
+    peerCert: Buffer.from(peerLeaf.toString()),
+  });
 }
 
 /**
@@ -67,14 +165,12 @@ export function certificatePin(certificate) {
  * @param {string} peer - Expected peer pin.
  * @returns {{key: Buffer, cert: Buffer, ca: Buffer, minVersion: 'TLSv1.3', rejectUnauthorized: true}} - Mandatory mutual TLS.
  */
-function tlsOptions({ key, cert, peerCert }, local, peer) {
-  if (certificatePin(cert) !== local || certificatePin(peerCert) !== peer) {
-    throw new Error('Trusted node certificate mismatch.');
-  }
+function tlsOptions(credentials, local, peer) {
+  const snapshot = snapshotTrustedNodeCredentials(credentials, local, peer);
   return {
-    key,
-    cert,
-    ca: peerCert,
+    key: snapshot.key,
+    cert: snapshot.cert,
+    ca: snapshot.peerCert,
     rejectUnauthorized: true,
     minVersion: 'TLSv1.3',
   };
@@ -85,9 +181,11 @@ function tlsOptions({ key, cert, peerCert }, local, peer) {
  * @param {string} pin - Expected leaf, not just its issuer.
  */
 function verifyPeer(socket, pin) {
+  const peer = socket.getPeerCertificate();
   if (
     !socket.authorized ||
-    sha256Base64Url(socket.getPeerCertificate().raw) !== pin
+    !Buffer.isBuffer(peer?.raw) ||
+    sha256Base64Url(peer.raw) !== pin
   ) {
     throw new Error('Trusted node authentication failed.');
   }
@@ -100,11 +198,13 @@ function verifyPeer(socket, pin) {
  * @returns {{send: (message: Message) => Promise<void>, read: () => Promise<Message>}} - Ordered frames.
  */
 function channel(socket) {
-  const timer = setTimeout(
-    () => socket.destroy(new Error('Trusted node deadline.')),
-    SESSION_MS,
-  );
-  socket.once('close', () => clearTimeout(timer));
+  const timer = socket.destroyed
+    ? null
+    : setTimeout(
+        () => socket.destroy(new Error('Trusted node deadline.')),
+        SESSION_MS,
+      );
+  if (timer) socket.once('close', () => clearTimeout(timer));
   socket.on('error', () => socket.destroy());
   const chunks = socket[Symbol.asyncIterator]();
   let remaining = MAX_BYTES;
@@ -112,16 +212,41 @@ function channel(socket) {
   /** @param {number} bytes - Encoded length. */
   function charge(bytes) {
     remaining -= bytes;
-    if (remaining < 0) throw new Error('Trusted node session limit exceeded.');
+    if (remaining < 0) {
+      socket.destroy();
+      throw new Error('Trusted node session limit exceeded.');
+    }
   }
   return {
     async send(message) {
+      if (socket.destroyed || socket.writableEnded) {
+        throw new Error('Trusted node disconnected.');
+      }
       const data = `${JSON.stringify(message)}\n`;
       charge(Buffer.byteLength(data));
       await new Promise((resolve, reject) => {
-        socket.write(data, (error) =>
-          error ? reject(error) : resolve(undefined),
-        );
+        let settled = false;
+        /**
+         * @param {Error | null | undefined} error - Optional write or socket error.
+         */
+        const finish = (error) => {
+          if (settled) return;
+          settled = true;
+          socket.off('close', onClose);
+          socket.off('error', onError);
+          if (error) reject(error);
+          else resolve(undefined);
+        };
+        const onClose = () => finish(new Error('Trusted node disconnected.'));
+        /**
+         * @param {Error} error - Socket error.
+         */
+        const onError = (error) => {
+          finish(error);
+        };
+        socket.once('close', onClose);
+        socket.once('error', onError);
+        socket.write(data, finish);
       });
     },
     async read() {
@@ -167,6 +292,7 @@ export async function openTrustedNode({
   consume,
 }) {
   const grant = validateGrant(policy);
+  const target = validateTrustedNodeEndpoint(listen, true);
   const binding = resolveManifestActivityExecutionBinding(execution);
   const capabilities = trustedNodeCapabilities();
   if (
@@ -176,11 +302,12 @@ export async function openTrustedNode({
       grant.activityId,
     ) ||
     !hasSameCanonicalJson(capabilities, grant.required) ||
-    typeof consume !== 'function' ||
-    !listen.host
+    typeof consume !== 'function'
   )
     throw new Error('Worker does not satisfy the trusted node grant.');
   const sockets = new Set();
+  /** @type {Set<Promise<void>>} */
+  const sessions = new Set();
 
   /** @param {Socket} socket - One mutually authenticated assignment. */
   async function serve(socket) {
@@ -235,6 +362,7 @@ export async function openTrustedNode({
     });
     if (binding.execution.kind === 'prepared-source')
       await binding.execution.prepared.verifyRuntime();
+    if (socket.destroyed) return;
     const expected = lease.assignmentId;
     if ((await consume(lease)) !== expected)
       throw new Error('Lease redemption not confirmed.');
@@ -265,11 +393,18 @@ export async function openTrustedNode({
     (socket) => {
       sockets.add(socket);
       socket.once('close', () => sockets.delete(socket));
-      serve(socket).catch(() => socket.destroy());
+      const session = serve(socket)
+        .catch(() => {
+          socket.destroy();
+        })
+        .finally(() => {
+          sessions.delete(session);
+        });
+      sessions.add(session);
     },
   );
   server.maxConnections = 16;
-  server.listen(listen.port, listen.host);
+  server.listen(target.port, target.host);
   await once(server, 'listening');
   const address = server.address();
   if (!address || typeof address === 'string')
@@ -281,6 +416,7 @@ export async function openTrustedNode({
       await new Promise((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve(undefined))),
       );
+      await Promise.allSettled([...sessions]);
     },
   };
 }
@@ -290,20 +426,23 @@ export async function openTrustedNode({
  * inside the execution boundary; a lost result must pass through recovery.
  * @param {Endpoint} endpoint - Selected host.
  * @param {Credentials} credentials - Coordinator credentials.
- * @param {Grant} grant - Expected grant.
+ * @param {Grant} policy - Expected grant.
  * @param {AbortSignal} [admission] - Stop waiting for a worker during shutdown.
  * @returns {Promise<{challenge: string, connected: () => boolean, close: () => void, execute: (assignment: Assignment, signal: AbortSignal, onFrame: (frame: Message) => Promise<void>) => Promise<Message>}>} - Single-use dispatch.
  */
 export async function connectTrustedNode(
   endpoint,
   credentials,
-  grant,
+  policy,
   admission,
 ) {
+  const grant = validateGrant(policy);
+  const target = validateTrustedNodeEndpoint(endpoint, false);
   const socket = connect({
     ...tlsOptions(credentials, grant.coordinatorPin, grant.workerPin),
-    host: endpoint.host,
-    port: endpoint.port,
+    host: target.host,
+    port: target.port,
+    ...(isIP(target.host) === 0 ? { servername: target.host } : {}),
   });
   const wire = channel(socket);
   const close = () => {
@@ -340,7 +479,8 @@ export async function connectTrustedNode(
     return {
       challenge,
       close,
-      connected: () => !socket.destroyed && !socket.readableEnded,
+      connected: () =>
+        !socket.destroyed && !socket.readableEnded && !socket.writableEnded,
       async execute(assignment, signal, onFrame) {
         const drained = () =>
           signal.reason instanceof ResidentWorkerDrainExpired;

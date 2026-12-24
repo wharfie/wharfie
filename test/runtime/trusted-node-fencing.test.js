@@ -1,6 +1,4 @@
 import { describe, expect, test } from '@jest/globals';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,51 +23,18 @@ import {
   createTrustedNodeRegistry,
   trustedNodeCapabilities,
 } from '../../src/core/runtime/trusted-nodes/registry.js';
-import {
-  certificatePin,
-  openTrustedNode,
-} from '../../src/core/runtime/trusted-nodes/transport.js';
+import { openTrustedNode } from '../../src/core/runtime/trusted-nodes/transport.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
 } from '../helpers/isolated-authored-app.js';
+import { generateIdentity, host } from '../helpers/trusted-node.js';
 
 const source = fileURLToPath(
   new URL('../fixtures/apps/trusted-node/', import.meta.url),
 );
-const host = '127.0.0.1';
 const tableName = 'trusted-node-fencing';
 const unix = process.platform === 'win32' ? test.skip : test;
-
-/** @param {string} root */
-function generateIdentity(root) {
-  execFileSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'ec',
-      '-pkeyopt',
-      'ec_paramgen_curve:P-256',
-      '-nodes',
-      '-days',
-      '1',
-      '-subj',
-      '/CN=localhost',
-      '-addext',
-      `subjectAltName=IP:${host}`,
-      '-keyout',
-      join(root, 'key.pem'),
-      '-out',
-      join(root, 'cert.pem'),
-    ],
-    { stdio: 'ignore' },
-  );
-  const key = readFileSync(join(root, 'key.pem'));
-  const cert = readFileSync(join(root, 'cert.pem'));
-  return { key, cert, pin: certificatePin(cert) };
-}
 
 describe('trusted node ledger fencing and scoped clock preservation', () => {
   test('validates transactionFences strictly at createExecutionLedger construction', async () => {
@@ -168,7 +133,24 @@ describe('trusted node ledger fencing and scoped clock preservation', () => {
         }),
       ).toThrow('authority-bound execution ledger');
 
-      const bound = unbound.bindCoordinatorAuthority(token);
+      const registration = { kind: 'fixture', version: 1, verify: () => true };
+      const registered = createExecutionLedger({
+        db,
+        tableName,
+        payloadStore,
+        effectEvidenceVerifiers: [registration],
+      });
+      const bound = registered.bindCoordinatorAuthority(token);
+      // The caller's subsequent edits cannot invalidate the copied registry.
+      registration.kind = '';
+      expect(() =>
+        extendExecutionLedgerTransactionFences(bound, {
+          db,
+          tableName,
+          payloadStore,
+          transactionFences: [validFence],
+        }),
+      ).not.toThrow();
       expect(() =>
         extendExecutionLedgerTransactionFences(
           { ...bound },
@@ -226,15 +208,12 @@ describe('trusted node ledger fencing and scoped clock preservation', () => {
         };
 
         let clock = Date.now() + 3_600_000;
-        const authorities = createCoordinatorAuthority({
-          db,
-          tableName,
-          now: () => clock,
-        });
+        const authorities = createCoordinatorAuthority({ db, tableName });
         const { authority } = await authorities.acquire({
           appId,
           coordinatorId: 'coord',
           requestId: 'acq-clock',
+          observedAt: clock,
         });
         const token = createCoordinatorAuthorityToken(authority);
         await createTrustedNodeRegistry({ db, tableName }).enroll(grant, token);
@@ -351,7 +330,8 @@ describe('trusted node ledger fencing and scoped clock preservation', () => {
         const afterFirst = await baseLedger.rebuildRun(started.runId);
         const secondCursor = afterFirst?.workflowCursor;
         const secondInvocation = afterFirst?.invocations.find(
-          (item) => item.invocationId === secondCursor?.invocationId,
+          (/** @type {{invocationId: string}} */ item) =>
+            item.invocationId === secondCursor?.invocationId,
         );
         if (!secondCursor || !secondInvocation) {
           throw new Error('Expected second runnable workflow activation.');

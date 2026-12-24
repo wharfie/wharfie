@@ -5,8 +5,17 @@ import {
   assertExecutionLedgerPayloadStoreScope,
   extendExecutionLedgerTransactionFences,
 } from '../../lib/db/tables/execution-ledger.js';
+import {
+  assertExactKeys,
+  assertNonnegativeSafeInteger,
+} from '../../lib/ledger/execution-ledger-contract.js';
+import {
+  assertWorkflowInvocationId,
+  assertWorkflowRunId,
+} from '../../lib/ledger/workflow-execution-contract.js';
 import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
 import { resolveManifestWorkflowActivityBinding } from '../durable-workflow-host.js';
+import { cloneJsonObject } from '../json-value.js';
 import { runWorkflowLedgerActivity } from '../workflow-ledger-run.js';
 import {
   activeGrantCheck,
@@ -22,11 +31,31 @@ import {
 import {
   TrustedNodeUnavailableError,
   connectTrustedNode,
+  snapshotTrustedNodeCredentials,
+  validateTrustedNodeEndpoint,
 } from './transport.js';
 
 const RECONNECT_MS = 1000;
 
 /** @typedef {import('./registry.js').Control & {payloadStore: Parameters<typeof import('../../lib/db/tables/execution-ledger.js').createExecutionLedger>[0]['payloadStore']}} Context */
+
+const ALLOWED_ACTIVATION_KEYS = new Set([
+  'ledger',
+  'execution',
+  'runId',
+  'workflowId',
+  'planId',
+  'invocationId',
+  'activityId',
+  'generation',
+  'cursor',
+  'actor',
+  'admissionSignal',
+  'signal',
+  'ownerCancellation',
+  'registerActiveWorkflowCancellationPort',
+  'createFencingToken',
+]);
 
 /**
  * Opt-in runWorkflowActivity port for runResidentActivityWorker. The ordinary
@@ -35,19 +64,89 @@ const RECONNECT_MS = 1000;
  * @param {{control: Context, deploymentId: string, grant: import('./registry.js').Grant, credentials: import('./transport.js').Credentials, endpoint: import('./transport.js').Endpoint}} options - One explicitly selected placement.
  * @returns {typeof import('../durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity} - Resident dispatch port.
  */
-export function createTrustedWorkflowDispatch({
-  control,
-  deploymentId,
-  grant: policy,
-  credentials,
-  endpoint,
-}) {
-  const grant = validateGrant(policy);
-  if (deploymentId !== grant.deploymentId)
+export function createTrustedWorkflowDispatch(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('createTrustedWorkflowDispatch requires options.');
+  }
+  assertExactKeys(
+    options,
+    ['control', 'deploymentId', 'grant', 'credentials', 'endpoint'],
+    'trusted workflow dispatch',
+  );
+  const grant = validateGrant(options.grant);
+  if (options.deploymentId !== grant.deploymentId)
     throw new Error('Trusted deployment mismatch.');
-  const { db, tableName, payloadStore } = control;
+  const control = options.control;
+  if (
+    !control ||
+    typeof control !== 'object' ||
+    Array.isArray(control) ||
+    !control.db ||
+    typeof control.db.get !== 'function' ||
+    typeof control.db.transactionWrite !== 'function' ||
+    typeof control.tableName !== 'string' ||
+    !control.tableName.trim() ||
+    !control.payloadStore ||
+    typeof control.payloadStore.putJson !== 'function' ||
+    typeof control.payloadStore.readBytes !== 'function'
+  ) {
+    throw new TypeError(
+      'createTrustedWorkflowDispatch requires a valid control store.',
+    );
+  }
+  const db = control.db;
+  const tableName = control.tableName.trim();
+  const payloadStore = control.payloadStore;
+  const endpoint = validateTrustedNodeEndpoint(options.endpoint, false);
+  const credentials = snapshotTrustedNodeCredentials(
+    options.credentials,
+    grant.coordinatorPin,
+    grant.workerPin,
+  );
   const registry = createTrustedNodeRegistry({ db, tableName });
-  return async ({ execution, ledger, createFencingToken, ...work }) => {
+  return async (activation) => {
+    if (
+      !activation ||
+      typeof activation !== 'object' ||
+      Array.isArray(activation)
+    ) {
+      throw new TypeError('Trusted workflow dispatch requires options.');
+    }
+    for (const key of Reflect.ownKeys(activation)) {
+      if (typeof key !== 'string' || !ALLOWED_ACTIVATION_KEYS.has(key)) {
+        throw new TypeError(
+          `Trusted workflow dispatch.${String(key)} is not supported.`,
+        );
+      }
+    }
+    const {
+      execution,
+      ledger,
+      createFencingToken,
+      runId,
+      workflowId,
+      planId,
+      invocationId,
+      activityId,
+      generation: currentGeneration,
+      admissionSignal,
+      signal,
+      ownerCancellation,
+      registerActiveWorkflowCancellationPort,
+    } = activation;
+    const cursor =
+      /** @type {{version: number, continuationId: string, stepId: string, stepIndex: number}} */ (
+        cloneJsonObject(activation.cursor, 'Persisted workflow activity cursor')
+      );
+    assertWorkflowRunId(runId);
+    assertWorkflowInvocationId(invocationId);
+    assertNonnegativeSafeInteger(
+      currentGeneration,
+      'trusted workflow dispatch generation',
+    );
+    if (currentGeneration === Number.MAX_SAFE_INTEGER) {
+      throw new RangeError('Workflow attempt generation overflow.');
+    }
     assertExecutionLedgerPayloadStoreScope(ledger, db, tableName, payloadStore);
     const authority = ledger.getCoordinatorAuthority();
     const { identity, execution: local } =
@@ -57,21 +156,44 @@ export function createTrustedWorkflowDispatch({
       authority.appId !== grant.appId ||
       identity.appId !== grant.appId ||
       identity.revisionId !== grant.revisionId ||
-      work.activityId !== grant.activityId ||
+      activityId !== grant.activityId ||
       createFencingToken !== undefined ||
       (await registry.inspect(grant)) !== 'ACTIVE'
     )
       throw new Error('Trusted node is not authorized for this activation.');
-    resolveManifestWorkflowActivityBinding({ identity, ...work });
+    resolveManifestWorkflowActivityBinding({
+      identity,
+      workflowId,
+      planId,
+      activityId,
+      cursor,
+    });
     if (local.kind === 'prepared-source') await local.prepared.verifyRuntime();
     const { appId, revisionId } = identity;
-    const { workflowId, planId, runId, invocationId, activityId } = work;
     assertPlacementAdmission(
       grant,
       await createCoordinatorQuiescenceBarrier({ db, tableName }).get({
         appId,
       }),
     );
+    const workOptions = {
+      runId,
+      appId,
+      revisionId,
+      workflowId,
+      planId,
+      invocationId,
+      activityId,
+      generation: currentGeneration,
+      cursor,
+      actor: { kind: 'trusted-node', id: grant.nodeId },
+      ...(admissionSignal === undefined ? {} : { admissionSignal }),
+      ...(signal === undefined ? {} : { signal }),
+      ...(ownerCancellation === undefined ? {} : { ownerCancellation }),
+      ...(registerActiveWorkflowCancellationPort === undefined
+        ? {}
+        : { registerActiveWorkflowCancellationPort }),
+    };
     const placement = extendExecutionLedgerTransactionFences(ledger, {
       db,
       tableName,
@@ -92,28 +214,32 @@ export function createTrustedWorkflowDispatch({
         activityName: activityId,
         outcome,
       });
-    const peer = await connectTrustedNode(
-      endpoint,
-      credentials,
-      grant,
-      work.admissionSignal,
-    ).catch((error) => {
-      if (error instanceof TrustedNodeUnavailableError) return undefined;
-      throw error;
-    });
+    const peer = admissionSignal?.aborted
+      ? undefined
+      : await connectTrustedNode(
+          endpoint,
+          credentials,
+          grant,
+          admissionSignal,
+        ).catch((error) => {
+          if (error instanceof TrustedNodeUnavailableError) return undefined;
+          throw error;
+        });
     if (!peer) {
       // A worker outage must not stop the coordinator, its schedules or its
       // command endpoint. Nothing was claimed: pace the resident's next look
       // and report the unchanged activation through the runner's closed gate.
-      await delay(RECONNECT_MS, undefined, {
-        signal: work.admissionSignal,
-      }).catch(() => {});
+      if (!admissionSignal?.aborted) {
+        await delay(RECONNECT_MS, undefined, { signal: admissionSignal }).catch(
+          (error) => {
+            if (!admissionSignal?.aborted) throw error;
+          },
+        );
+      }
       return result(
         await runWorkflowLedgerActivity({
-          ...work,
+          ...workOptions,
           ledger,
-          appId,
-          revisionId,
           admissionSignal: AbortSignal.abort(),
           executeAttempt: async () => {
             throw new Error('Unavailable trusted node cannot execute.');
@@ -122,7 +248,7 @@ export function createTrustedWorkflowDispatch({
       );
     }
     try {
-      const generation = work.generation + 1;
+      const generation = currentGeneration + 1;
       const challenge = peer.challenge;
       const fencingToken = nodeAttemptToken({
         grantId: grantId(grant),
@@ -135,14 +261,15 @@ export function createTrustedWorkflowDispatch({
       /** @type {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore | undefined} */
       let delivery;
       const outcome = await runWorkflowLedgerActivity({
-        ...work,
-        appId,
-        revisionId,
-        actor: { kind: 'trusted-node', id: grant.nodeId },
+        ...workOptions,
         createFencingToken: () => fencingToken,
         ledger: {
           ...ledger,
-          claimWorkflowActivity: placement.claimWorkflowActivity,
+          claimWorkflowActivity: (request) => {
+            if (!peer.connected())
+              throw new Error('Worker disconnected before claim.');
+            return placement.claimWorkflowActivity(request);
+          },
           markWorkflowActivityStarted: (request) => {
             if (!peer.connected())
               throw new Error('Worker disconnected before start.');
@@ -157,8 +284,14 @@ export function createTrustedWorkflowDispatch({
             return delivery.commitVerifiedWorkflowActivityTerminal(request);
           },
         },
-        executeAttempt: async (start, { signal, onComponentFrame }) => {
+        executeAttempt: async (
+          start,
+          { signal: attemptSignal, onComponentFrame },
+        ) => {
           try {
+            if (attemptSignal.aborted || !peer.connected()) {
+              throw new Error('Trusted node session unavailable.');
+            }
             const assignment = {
               authority,
               generation,
@@ -173,7 +306,11 @@ export function createTrustedWorkflowDispatch({
               payloadStore,
               transactionFences: [consumedLeaseCheck(grant, lease)],
             });
-            return await peer.execute(assignment, signal, onComponentFrame);
+            return await peer.execute(
+              assignment,
+              attemptSignal,
+              onComponentFrame,
+            );
           } catch {
             // Transport and provider errors can contain payloads or endpoints.
             throw new Error('Trusted node delivery could not be confirmed.');

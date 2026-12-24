@@ -1,5 +1,4 @@
 import { describe, expect, test } from '@jest/globals';
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -29,12 +28,12 @@ import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-no
 import {
   advanceNodeLease,
   createTrustedNodeRegistry,
+  grantId,
   nodeAttemptToken,
   trustedNodeCapabilities,
   validateGrant,
 } from '../../src/core/runtime/trusted-nodes/registry.js';
 import {
-  certificatePin,
   connectTrustedNode,
   openTrustedNode,
 } from '../../src/core/runtime/trusted-nodes/transport.js';
@@ -54,6 +53,7 @@ import {
   credentials,
   driveResident,
   fixtureId,
+  generateIdentity,
   host,
   minute,
   openControl,
@@ -68,34 +68,6 @@ const source = fileURLToPath(
 const unix = process.platform === 'win32' ? test.skip : test;
 /** @typedef {ReturnType<typeof spawnCrashChild>} Child */
 /** @typedef {import('../../src/core/runtime/trusted-nodes/registry.js').Lease} Lease */
-
-/** @param {string} root */
-function identity(root) {
-  execFileSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'ec',
-      '-pkeyopt',
-      'ec_paramgen_curve:P-256',
-      '-nodes',
-      '-days',
-      '1',
-      '-subj',
-      '/CN=localhost',
-      '-addext',
-      `subjectAltName=IP:${host}`,
-      '-keyout',
-      join(root, 'key.pem'),
-      '-out',
-      join(root, 'cert.pem'),
-    ],
-    { stdio: 'ignore' },
-  );
-  return certificatePin(readFileSync(join(root, 'cert.pem')));
-}
 
 /** @param {Child} child @param {string} kind */
 function message(child, kind) {
@@ -149,8 +121,8 @@ async function fixture(intercept) {
       deploymentId: 'test-site',
       nodeId: 'east',
       required: trustedNodeCapabilities(),
-      workerPin: identity(worker),
-      coordinatorPin: identity(primary),
+      workerPin: generateIdentity(worker).pin,
+      coordinatorPin: generateIdentity(primary).pin,
     };
     copyFileSync(join(worker, 'cert.pem'), join(primary, 'peer.pem'));
     copyFileSync(join(primary, 'cert.pem'), join(worker, 'peer.pem'));
@@ -250,7 +222,7 @@ describe('trusted workflow dispatch', () => {
         const rotated = {
           ...grant,
           nodeId: 'west',
-          workerPin: identity(other),
+          workerPin: generateIdentity(other).pin,
         };
         await expect(
           registry.enroll({ ...rotated, deploymentId: 'foreign' }, token),
@@ -690,6 +662,16 @@ describe('trusted workflow dispatch', () => {
           f.grant,
         );
         const padding = 'x'.repeat(WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES - 1024);
+        const runId = fixtureId('wfr');
+        const invocationId = fixtureId('wfi');
+        const fencingToken = nodeAttemptToken({
+          authority: token,
+          generation: 1,
+          grantId: grantId(f.grant),
+          runId,
+          invocationId,
+          challenge: peer.challenge,
+        });
         const evidence = peer.execute(
           {
             authority: token,
@@ -701,10 +683,10 @@ describe('trusted workflow dispatch', () => {
               type: 'start',
               revisionId: f.grant.revisionId,
               activityId: f.grant.activityId,
-              runId: 'run',
-              invocationId: 'invocation',
-              attemptId: 'attempt',
-              fencingToken: 'fence',
+              runId,
+              invocationId,
+              attemptId: fixtureId('wla'),
+              fencingToken,
               input: { value: 50, padding },
               caller: { metadata: {} },
             },

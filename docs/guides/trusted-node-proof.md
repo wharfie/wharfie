@@ -7,7 +7,7 @@ macOS or Linux with `openssl` available:
 
 ```sh
 npm ci
-npm test -- --runInBand --detectOpenHandles test/runtime/trusted-node.test.js
+npm test -- --runInBand --detectOpenHandles --runTestsByPath test/runtime/trusted-node*.test.js
 ```
 
 The [suite](../../test/runtime/trusted-node.test.js) creates disposable
@@ -65,7 +65,8 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
 
 3. Start `openTrustedNode({ listen, credentials, grant, execution, consume })`
    using the worker's local execution binding. Credentials at each end are
-   `{ key, cert, peerCert }` buffers. `consume` must return the acknowledgement
+   `{ key, cert, peerCert }` buffers. Supply one leaf per certificate buffer,
+   not a certificate bundle. `consume` must return the acknowledgement
    from `advanceNodeLease(control, pinnedGrant, lease, 'consume')` in the
    original transaction domain. This is a trusted, independently provisioned
    capability: do not accept a grant, control route or approval from the wire.
@@ -87,7 +88,9 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
    under current authority. Check for `REVOKED`. Rotate by retiring the old
    grant, provisioning fresh keys and a new node ID, enrolling the new exact
    grant and restarting the listener/dispatch port. Retain the tombstone,
-   certificate reservation and lease evidence. Stop a listener with `close()`.
+   certificate reservation and lease evidence. `await node.close()` closes
+   the listener and waits for active sessions to finish. A stalled redemption
+   or handler that ignores cancellation can delay shutdown.
    If revocation wins before redemption, the worker cannot enter the handler.
    If redemption wins, the handler can still start or finish, but revocation
    fences later log and terminal writes. Treat inputs, evidence and logs as

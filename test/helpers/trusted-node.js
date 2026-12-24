@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
@@ -13,6 +14,7 @@ import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.j
 import { runResidentActivityWorker } from '../../src/core/runtime/services/resident-activity-worker.js';
 import { runResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
 import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
+import { certificatePin } from '../../src/core/runtime/trusted-nodes/transport.js';
 import { createFilesystemExecutionPayloadDistribution } from './execution-payload-filesystem-distribution.js';
 import { createPersistentDynamoDBAuthorityTestClient } from './persistent-dynamodb-authority-test-client.js';
 
@@ -31,6 +33,36 @@ export function fixtureId(prefix) {
     prefix,
     value: { appId },
   });
+}
+
+/** @param {string} root - Disposable fixture root for one TLS role. */
+export function generateIdentity(root) {
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:P-256',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=localhost',
+      '-addext',
+      `subjectAltName=IP:${host}`,
+      '-keyout',
+      join(root, 'key.pem'),
+      '-out',
+      join(root, 'cert.pem'),
+    ],
+    { stdio: 'ignore' },
+  );
+  const key = readFileSync(join(root, 'key.pem'));
+  const cert = readFileSync(join(root, 'cert.pem'));
+  return { key, cert, pin: certificatePin(cert) };
 }
 
 /** @param {string} root */

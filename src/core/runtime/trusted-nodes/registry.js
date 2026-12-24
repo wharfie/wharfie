@@ -24,6 +24,7 @@ import {
   assertWorkflowInvocationId,
   assertWorkflowRunId,
 } from '../../lib/ledger/workflow-execution-contract.js';
+import { validateActivityProtocolHostFrame } from '../activity-protocol.js';
 import { assertApplicationRevisionId } from '../application-revision.js';
 import {
   assertDomainSeparatedSha256Id,
@@ -82,6 +83,9 @@ export function validateGrant(value) {
   assertSha256Base64Url(grant.workerPin, 'worker certificate pin');
   assertSha256Base64Url(grant.coordinatorPin, 'coordinator certificate pin');
   const required = grant.required;
+  if (!required || typeof required !== 'object' || Array.isArray(required)) {
+    throw new TypeError('placement must be a JSON object.');
+  }
   assertExactKeys(
     required,
     ['platform', 'architecture', 'runtime'],
@@ -116,7 +120,7 @@ function id(prefix, value) {
  * @returns {string} - Credential-free identity.
  */
 export function grantId(grant) {
-  return id('wtng1', grant);
+  return id('wtng1', validateGrant(grant));
 }
 
 /**
@@ -128,16 +132,24 @@ export function grantId(grant) {
 export function nodeAttemptToken({
   authority,
   generation,
-  grantId,
+  grantId: targetGrantId,
   runId,
   invocationId,
   challenge,
 }) {
+  const token = assertCoordinatorAuthorityToken(authority, 'node authority');
+  if (!hasSameCanonicalJson(authority, token)) {
+    throw new TypeError('Invalid trusted node authority token.');
+  }
+  assertPositiveSafeInteger(generation, 'generation');
+  assertDomainSeparatedSha256Id(targetGrantId, 'wtng1', 'node grantId');
+  assertWorkflowRunId(runId);
+  assertWorkflowInvocationId(invocationId);
   assertSha256Base64Url(challenge, 'node challenge');
   return id('wtnf1', {
-    authority,
+    authority: token,
     generation,
-    grantId,
+    grantId: targetGrantId,
     runId,
     invocationId,
     challenge,
@@ -145,34 +157,83 @@ export function nodeAttemptToken({
 }
 
 /**
- * @param {Grant} grant - Local policy.
- * @param {Assignment} assignment - Authenticated dispatch.
+ * @param {Grant} policy - Local policy.
+ * @param {Assignment} value - Authenticated dispatch.
  * @returns {Lease} - No user input or credentials.
  */
-export function assignmentLease(grant, assignment) {
+export function assignmentLease(policy, value) {
+  const grant = validateGrant(policy);
+  const assignment = cloneBoundedJsonObject(
+    value,
+    2 * 1024 * 1024,
+    'node assignment',
+  );
   assertExactKeys(
     assignment,
     ['authority', 'generation', 'challenge', 'start'],
     'node assignment',
   );
-  const { start, authority, generation } = assignment;
+  const start = validateActivityProtocolHostFrame(
+    assignment.start,
+    'node assignment.start',
+  );
+  if (start.type !== 'start') {
+    throw new TypeError('Expected activity start.');
+  }
   if (
     start.activityId !== grant.activityId ||
     start.revisionId !== grant.revisionId
   ) {
     throw new Error('Node assignment does not match enrollment.');
   }
-  return {
+  const authority = assertCoordinatorAuthorityToken(
+    assignment.authority,
+    'node assignment.authority',
+  );
+  if (!hasSameCanonicalJson(assignment.authority, authority)) {
+    throw new TypeError('Invalid trusted node authority token.');
+  }
+  if (authority.appId !== grant.appId) {
+    throw new Error('Node authority scope mismatch.');
+  }
+  const generation = assertPositiveSafeInteger(
+    assignment.generation,
+    'generation',
+  );
+  assertWorkflowRunId(start.runId);
+  assertWorkflowInvocationId(start.invocationId);
+  assertDomainSeparatedSha256Id(start.attemptId, 'wla', 'attemptId');
+  assertDomainSeparatedSha256Id(start.fencingToken, 'wtnf1', 'fencingToken');
+  assertSha256Base64Url(assignment.challenge, 'node challenge');
+  const expectedGrantId = grantId(grant);
+  if (
+    nodeAttemptToken({
+      authority,
+      generation,
+      grantId: expectedGrantId,
+      runId: start.runId,
+      invocationId: start.invocationId,
+      challenge: assignment.challenge,
+    }) !== start.fencingToken
+  ) {
+    throw new TypeError('Invalid trusted node assignment fencing token.');
+  }
+  return deepFreezeJson({
     authority,
     generation,
     challenge: assignment.challenge,
-    grantId: grantId(grant),
+    grantId: expectedGrantId,
     runId: start.runId,
     invocationId: start.invocationId,
     attemptId: start.attemptId,
     fencingToken: start.fencingToken,
-    assignmentId: id('wtna1', assignment),
-  };
+    assignmentId: id('wtna1', {
+      authority,
+      generation,
+      challenge: assignment.challenge,
+      start,
+    }),
+  });
 }
 
 const keys = { keyName: 'run_id', sortKeyName: 'sort_key' };
@@ -241,14 +302,38 @@ function active(grant) {
 }
 
 /**
+ * @param {Control} control - Control store handle.
+ * @returns {Control} - Validated store handle.
+ */
+function validateControl(control) {
+  if (
+    !control ||
+    typeof control !== 'object' ||
+    Array.isArray(control) ||
+    !control.db ||
+    typeof control.db.get !== 'function' ||
+    typeof control.db.transactionWrite !== 'function'
+  ) {
+    throw new TypeError(
+      'Trusted node registry requires a transactional DB client.',
+    );
+  }
+  if (typeof control.tableName !== 'string' || !control.tableName.trim()) {
+    throw new TypeError('Trusted node registry requires a tableName.');
+  }
+  return { db: control.db, tableName: control.tableName.trim() };
+}
+
+/**
  * @param {Grant} grant - Pinned node.
  * @param {Authority} authority - Current operator.
  * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Epoch fence.
  */
 function authorityCheck(grant, authority) {
-  if (grant.appId !== authority.appId)
+  const token = assertCoordinatorAuthorityToken(authority);
+  if (grant.appId !== token.appId)
     throw new Error('Node authority scope mismatch.');
-  return createCoordinatorAuthorityFence(authority);
+  return createCoordinatorAuthorityFence(token);
 }
 
 /**
@@ -257,7 +342,8 @@ function authorityCheck(grant, authority) {
  * @param {Control} control - Same table as the ledger.
  * @returns {{enroll: (grant: Grant, authority: Authority) => Promise<void>, revoke: (grant: Grant, authority: Authority) => Promise<void>, inspect: (grant: Grant) => Promise<string>}} - Explicit node administration.
  */
-export function createTrustedNodeRegistry({ db, tableName }) {
+export function createTrustedNodeRegistry(control) {
+  const { db, tableName } = validateControl(control);
   return Object.freeze({
     /**
      * @param {Grant} value - Approved grant.
@@ -364,31 +450,11 @@ function leaseRecord(grant, lease, status) {
 }
 
 /**
- * @param {Grant} grant - Expected approval.
- * @param {Lease} lease - Exact issued lease.
- * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Additional log and terminal fence.
+ * @param {Grant} grant - Validated approval.
+ * @param {unknown} value - Candidate lease.
+ * @returns {{lease: Lease, authority: Authority}} - Validated lease and authority token.
  */
-export function consumedLeaseCheck(grant, lease) {
-  return check(leaseRecord(grant, lease, 'CONSUMED'));
-}
-
-/**
- * Only one consume can win, even after reconnect or a lost acknowledgement.
- * Both phases compare the live STARTED projection in the ledger transaction
- * domain. An epoch or generation number in a TLS message alone grants nothing.
- * @param {Control} control - Exact control domain.
- * @param {Grant} policy - Independently provisioned enrollment.
- * @param {Lease} value - Bounded dispatch coordinates.
- * @param {'issue'|'consume'} phase - Coordinator publication or node redemption.
- * @returns {Promise<string>} - Exact assignment acknowledgement after confirmed write.
- */
-export async function advanceNodeLease(
-  { db, tableName },
-  policy,
-  value,
-  phase,
-) {
-  const grant = validateGrant(policy);
+function normalizeLease(grant, value) {
   const lease = /** @type {Lease} */ (
     cloneBoundedJsonObject(value, 16384, 'trusted lease')
   );
@@ -416,11 +482,43 @@ export async function advanceNodeLease(
   const authority = assertCoordinatorAuthorityToken(lease.authority);
   if (
     lease.grantId !== grantId(grant) ||
+    authority.appId !== grant.appId ||
     nodeAttemptToken(lease) !== lease.fencingToken ||
-    !hasSameCanonicalJson(lease.authority, authority) ||
-    (phase !== 'issue' && phase !== 'consume')
-  )
+    !hasSameCanonicalJson(lease.authority, authority)
+  ) {
     throw new TypeError('Invalid trusted node lease.');
+  }
+  return { lease, authority };
+}
+
+/**
+ * @param {Grant} policy - Expected approval.
+ * @param {Lease} value - Exact issued lease.
+ * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Additional log and terminal fence.
+ */
+export function consumedLeaseCheck(policy, value) {
+  const grant = validateGrant(policy);
+  const { lease } = normalizeLease(grant, value);
+  return check(leaseRecord(grant, lease, 'CONSUMED'));
+}
+
+/**
+ * Only one consume can win, even after reconnect or a lost acknowledgement.
+ * Both phases compare the live STARTED projection in the ledger transaction
+ * domain. An epoch or generation number in a TLS message alone grants nothing.
+ * @param {Control} control - Exact control domain.
+ * @param {Grant} policy - Independently provisioned enrollment.
+ * @param {Lease} value - Bounded dispatch coordinates.
+ * @param {'issue'|'consume'} phase - Coordinator publication or node redemption.
+ * @returns {Promise<string>} - Exact assignment acknowledgement after confirmed write.
+ */
+export async function advanceNodeLease(control, policy, value, phase) {
+  const { db, tableName } = validateControl(control);
+  const grant = validateGrant(policy);
+  if (phase !== 'issue' && phase !== 'consume') {
+    throw new TypeError('Invalid trusted node lease.');
+  }
+  const { lease, authority } = normalizeLease(grant, value);
   const issued = leaseRecord(grant, lease, 'ISSUED');
   const checks = [
     authorityCheck(grant, authority),
