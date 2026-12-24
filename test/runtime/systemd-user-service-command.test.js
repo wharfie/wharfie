@@ -249,6 +249,37 @@ describe('packaged systemd user service command', () => {
     });
   });
 
+  it('scopes --drain to update and reports a paused timeout with explicit retry guidance', async () => {
+    const update = jest.fn(async (/** @type {{drain: boolean}} */ _input) =>
+      makeResult('update', {
+        requestStatus: 'pending',
+        outcome: 'in-flight',
+        reason: 'drain-timeout',
+        blockingWork: { blockerCount: 2 },
+      }),
+    );
+    const line = jest.fn();
+    const processRef = { exitCode: undefined };
+    const command = createSystemdUserServiceCommand({
+      loadOperator: () => ({ update }),
+      processRef,
+      output: { line },
+    });
+    expect(
+      command.commands
+        .filter((c) => c.helpInformation().includes('--drain'))
+        .map((c) => c.name()),
+    ).toEqual(['update']);
+    await command.parseAsync(['node', 'service', 'update', '--drain']);
+    expect(update).toHaveBeenCalledWith({ drain: true });
+    expect(line).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /2 nonterminal.*paused.*retry service update --drain/,
+      ),
+    );
+    expect(processRef.exitCode).toBe(1);
+  });
+
   it('mounts only the intended packaged lifecycle operations and loads no host implementation for help', () => {
     const loadOperator = jest.fn();
     const packaged = createProgram({

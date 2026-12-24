@@ -957,11 +957,19 @@ function validateReleaseState(value, context, valuePath) {
         );
   let transition = null;
   if (state.transition !== null) {
+    const drain = Object.hasOwn(state.transition, 'drain');
     const candidate = exactDataObject(
       state.transition,
-      RELEASE_TRANSITION_KEYS,
+      drain
+        ? new Set([...RELEASE_TRANSITION_KEYS, 'drain'])
+        : RELEASE_TRANSITION_KEYS,
       `${valuePath}.transition`,
     );
+    if (drain && (candidate.kind !== 'update' || candidate.drain !== true)) {
+      throw new TypeError(
+        `${valuePath}.transition.drain requires an opted-in update.`,
+      );
+    }
     if (!['install', 'update', 'rollback'].includes(candidate.kind)) {
       throw new TypeError(
         `${valuePath}.transition.kind must be 'install', 'update', or 'rollback'.`,
@@ -973,7 +981,11 @@ function validateReleaseState(value, context, valuePath) {
       `${valuePath}.transition.target`,
     );
     transition = deepFreeze(
-      sortCanonicalJsonValue({ kind: candidate.kind, target }),
+      sortCanonicalJsonValue({
+        kind: candidate.kind,
+        target,
+        ...(drain ? { drain: true } : {}),
+      }),
     );
   }
   if (current === null && transition?.kind !== 'install') {
@@ -2278,9 +2290,16 @@ export function recordSingleNodeDeploymentActivation(prior, value) {
  * authority until the new release is fully proven and settled.
  * @param {unknown} prior - Current record.
  * @param {unknown} value - New desired release.
+ * @param {boolean} [drain] - Persist the guest admission policy before SSH.
  * @returns {Readonly<Record<string, any>>} - Current or successor.
  */
-export function prepareSingleNodeDeploymentReleaseUpdate(prior, value) {
+export function prepareSingleNodeDeploymentReleaseUpdate(
+  prior,
+  value,
+  drain = false,
+) {
+  if (typeof drain !== 'boolean')
+    throw new TypeError('Expected a boolean drain policy.');
   const current = validateSingleNodeDeploymentJournal(prior);
   const desired = validateSingleNodeDeploymentDesired(
     value,
@@ -2302,7 +2321,8 @@ export function prepareSingleNodeDeploymentReleaseUpdate(prior, value) {
       throw new Error('A rollback is pending; run deployment recover first.');
     }
     if (
-      pending.target.desired.desiredRevisionId === desired.desiredRevisionId
+      pending.target.desired.desiredRevisionId === desired.desiredRevisionId &&
+      (pending.drain === true) === drain
     ) {
       return current;
     }
@@ -2322,6 +2342,7 @@ export function prepareSingleNodeDeploymentReleaseUpdate(prior, value) {
       ...current.release,
       transition: {
         kind: 'update',
+        ...(drain ? { drain: true } : {}),
         target: { desired, artifact: null, activation: null },
       },
     },
@@ -2682,6 +2703,7 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
       expected = prepareSingleNodeDeploymentReleaseUpdate(
         current,
         after.target.desired,
+        after.drain === true,
       );
     } else if (before !== null && after === null) {
       const preservesCommittedReleases =

@@ -764,6 +764,11 @@ transition. A rollback invocation from the prior/candidate SEA is rejected
 because it cannot be distinguished from a stale retry. If target activation
 definitively fails, Wharfie restores the source.
 
+For a busy installed service use [`service update --drain`](graceful-updates.md)
+from the target SEA, or `deployment update --drain` for a journal-owned guest.
+Both releases must support managed drains. Accepted runs continue on the
+source. A timeout or blocked run leaves admission paused for explicit retry.
+
 Activation receipts separate `requestStatus` (`fulfilled`, `refused`,
 `failed`, or `pending`) from `outcome` (`target-active`, `source-retained`,
 `source-restored`, `in-flight`, or `absent`). Non-fulfilled receipts use a
@@ -1352,6 +1357,9 @@ apply. It creates no missing local state and mutates neither cloud resources
 nor the guest. Its authority is bound to the embedded app identity, not to the
 outer SEA's current revision, so a newer SEA for the same application can
 inspect an older journal-bound deployment.
+
+For a busy guest, see [graceful updates](graceful-updates.md) for
+`deployment update --drain` and the recovery commands.
 
 Invoke `deployment update` through the new SEA. Its authenticated embedded
 Linux payload is the only new release authority; provider, placement, machine,

@@ -159,6 +159,7 @@ function validateUpdateInput(value) {
   const object = /** @type {Record<string, any>} */ (value);
   const hasArtifactPath = Object.hasOwn(object, 'artifactPath');
   const hasArtifactSource = Object.hasOwn(object, 'artifactSource');
+  const drain = Object.hasOwn(object, 'drain');
   if (hasArtifactPath === hasArtifactSource) {
     throw new TypeError(
       'singleNodeDeploymentUpdate requires exactly one artifactPath or artifactSource.',
@@ -168,10 +169,16 @@ function validateUpdateInput(value) {
     value,
     new Set([
       ...INPUT_COMMON_KEYS,
+      ...(drain ? ['drain'] : []),
       hasArtifactPath ? 'artifactPath' : 'artifactSource',
     ]),
     'singleNodeDeploymentUpdate',
   );
+  if (drain && input.drain !== true) {
+    throw new TypeError(
+      'singleNodeDeploymentUpdate.drain must be true when supplied.',
+    );
+  }
   const suppliedDesired = validateSingleNodeDeploymentDesired(
     input.desired,
     'singleNodeDeploymentUpdate.desired',
@@ -194,6 +201,7 @@ function validateUpdateInput(value) {
   if (hasArtifactPath) {
     return Object.freeze({
       desired,
+      drain,
       dataRoot,
       artifactPath: canonicalAbsolutePath(
         input.artifactPath,
@@ -226,6 +234,7 @@ function validateUpdateInput(value) {
   }
   return Object.freeze({
     desired,
+    drain,
     dataRoot,
     artifactSource: guardHeldSource(
       source,
@@ -433,12 +442,17 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
         );
       }
       const restoreCurrent = recovery && transition !== null && targetsCurrent;
+      const drain = recovery ? transition?.drain === true : input.drain;
 
       if (!restoreCurrent) {
         // The pure journal transition rejects an incompatible desired state
         // and, critically, a different in-flight target before SSH is read.
         await commit(
-          prepareSingleNodeDeploymentReleaseUpdate(journal, targetDesired),
+          prepareSingleNodeDeploymentReleaseUpdate(
+            journal,
+            targetDesired,
+            drain,
+          ),
         );
         const effectiveDesired =
           getSingleNodeDeploymentEffectiveDesired(journal);
@@ -494,6 +508,14 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
       const observedActivation = validateSingleNodeRemoteActivationEvidence(
         await ports.activate({
           desired: targetDesired,
+          ...(drain
+            ? {
+                drainFromArtifactId: (restoreCurrent
+                  ? transition.target.desired
+                  : priorRelease.desired
+                ).artifact.artifactId,
+              }
+            : {}),
           incarnationId: journal.incarnationId,
           providerAddress: sshHost.address,
           retainedArtifactIds: retainedArtifactIds(

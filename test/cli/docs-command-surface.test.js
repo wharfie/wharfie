@@ -884,7 +884,12 @@ describe('docs command surface', () => {
       const guarded = ['status', 'converge'].includes(action);
       expectCommandShape(command, {
         name: action,
-        options: guarded ? ['--json', '--retained-transition'] : ['--json'],
+        options:
+          action === 'update'
+            ? ['--json', '--drain', '--drain-from']
+            : guarded
+              ? ['--json', '--retained-transition']
+              : ['--json'],
       });
       if (guarded)
         expect(command.helpInformation()).not.toContain(

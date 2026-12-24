@@ -342,11 +342,18 @@ function validateActivationInput(value) {
       'singleNodeRemoteActivation requires exactly one artifactPath or artifactSource.',
     );
   }
+  const keys = hasArtifactPath ? ACTIVATION_PATH_KEYS : ACTIVATION_SOURCE_KEYS;
+  const drain = Object.hasOwn(object, 'drainFromArtifactId');
   const input = snapshotExactObject(
     value,
-    hasArtifactPath ? ACTIVATION_PATH_KEYS : ACTIVATION_SOURCE_KEYS,
+    drain ? new Set([...keys, 'drainFromArtifactId']) : keys,
     'singleNodeRemoteActivation',
   );
+  if (drain)
+    assertArtifactId(
+      input.drainFromArtifactId,
+      'singleNodeRemoteActivation.drainFromArtifactId',
+    );
   const desired = validateSingleNodeDeploymentDesired(
     input.desired,
     'singleNodeRemoteActivation.desired',
@@ -367,6 +374,7 @@ function validateActivationInput(value) {
   }
   return Object.freeze({
     desired,
+    ...(drain ? { drainFromArtifactId: input.drainFromArtifactId } : {}),
     incarnationId: input.incarnationId,
     providerAddress: providerAddressValue(input.providerAddress),
     retainedArtifactIds: validateRetainedArtifactIds(
@@ -613,13 +621,18 @@ function assertBootstrapIdentity(actual, expected) {
 /**
  * @param {Record<string, any>} result - Decoded converge receipt.
  * @param {Readonly<Record<string, any>>} desired - Exact desired state.
+ * @param {boolean} [drain] - Require the guest's managed drain proof.
  * @returns {void}
  */
-export function assertConvergeResult(result, desired) {
+export function assertConvergeResult(result, desired, drain = false) {
   if (
     result.schemaVersion !== 1 ||
     result.kind !== 'wharfie.service.result' ||
-    result.action !== 'converge' ||
+    result.action !== (drain ? 'update' : 'converge') ||
+    (drain &&
+      (result.admission?.state !== 'OPEN' ||
+        !Number.isSafeInteger(result.admission.version) ||
+        result.admission.version < 0)) ||
     result.appId !== desired.intent.appId ||
     result.requestStatus !== 'fulfilled' ||
     result.outcome !== 'target-active' ||
@@ -631,6 +644,75 @@ export function assertConvergeResult(result, desired) {
       'Remote service convergence did not prove the exact desired artifact active.',
     );
   }
+}
+
+/**
+ * Never forward remote stdout, stderr, arbitrary run IDs or rejection text.
+ * The local journal remains pending until both independent guest proofs pass.
+ * @param {Record<string, any> | undefined} outcome - Bounded SSH result, if delivered.
+ * @param {string} appId - Expected application.
+ * @param {string} source - Journal-pinned guest source.
+ * @returns {Error} - Static guidance with a validated count if available.
+ */
+function drainFailure(outcome, appId, source) {
+  const retry =
+    'Retry deployment update --drain from the same target or use deployment recover.';
+  if (outcome?.status === 'exited' && outcome.exitCode === 1) {
+    try {
+      const result = decodeJsonObject(
+        outcome.stdout,
+        MAX_SERVICE_RESULT_BYTES,
+        'remote service drain',
+      );
+      if (
+        result.schemaVersion === 1 &&
+        result.kind === 'wharfie.service.result' &&
+        result.action === 'update' &&
+        result.appId === appId &&
+        result.activeArtifactId === source &&
+        result.health === 'healthy' &&
+        Number.isSafeInteger(result.admission?.version) &&
+        result.admission.version > 0
+      ) {
+        const count = result.blockingWork?.blockerCount;
+        if (
+          result.requestStatus === 'pending' &&
+          result.outcome === 'in-flight' &&
+          result.admission?.state === 'CLOSED' &&
+          Number.isSafeInteger(count) &&
+          count > 0 &&
+          (result.reason === 'drain-timeout' ||
+            result.reason === 'drain-blocked')
+        ) {
+          return new Error(
+            `Remote ${result.reason}: ${count} nonterminal run(s); admission paused. ${retry}`,
+          );
+        }
+        if (
+          result.reason === 'schedule-reset-required' &&
+          result.admission.state === 'OPEN' &&
+          result.requestStatus === 'refused' &&
+          result.outcome === 'source-retained'
+        ) {
+          return new Error(
+            `Remote schedule reset refused; source retained. ${retry}`,
+          );
+        }
+        if (
+          result.outcome === 'source-restored' &&
+          result.admission.state === 'OPEN' &&
+          result.requestStatus === 'failed'
+        ) {
+          return new Error(
+            `Remote activation failed; source restored. ${retry}`,
+          );
+        }
+      }
+    } catch {
+      // A malformed or missing response cannot establish a guest outcome.
+    }
+  }
+  return new Error(`Remote drain outcome unconfirmed. ${retry}`);
 }
 
 /**
@@ -1316,6 +1398,7 @@ export function createSingleNodeRemoteActivator(options) {
          * @param {number} timeoutMilliseconds - Finite duration.
          * @param {number} maximumStdoutBytes - Bounded stdout.
          * @param {string} failureMessage - Safe failure.
+         * @param {(outcome?: Record<string, any>) => Error} [failure] - Decode a bounded application refusal.
          * @returns {Promise<Record<string, any>>} - Successful outcome.
          */
         async function runRequired(
@@ -1324,15 +1407,24 @@ export function createSingleNodeRemoteActivator(options) {
           timeoutMilliseconds,
           maximumStdoutBytes,
           failureMessage,
+          failure,
         ) {
-          const outcome = await runRemoteArgv({
-            argv,
-            stdin,
-            timeoutMilliseconds,
-            maximumStdoutBytes,
-            maximumStderrBytes: 16 * 1024,
-          });
-          if (!succeeded(outcome)) throw new Error(failureMessage);
+          let outcome;
+          try {
+            outcome = await runRemoteArgv({
+              argv,
+              stdin,
+              timeoutMilliseconds,
+              maximumStdoutBytes,
+              maximumStderrBytes: 16 * 1024,
+            });
+          } catch (error) {
+            throw failure ? failure() : error;
+          }
+          if (!succeeded(outcome))
+            throw failure
+              ? failure(/** @type {Record<string, any>} */ (outcome))
+              : new Error(failureMessage);
           return /** @type {Record<string, any>} */ (outcome);
         }
 
@@ -1563,19 +1655,41 @@ export function createSingleNodeRemoteActivator(options) {
             await requireRemoteArtifact();
           }
 
+          const drain = input.drainFromArtifactId !== undefined;
           const convergeOutcome = await runRequired(
-            [remoteArtifactPath, 'wharfie', 'service', 'converge', '--json'],
+            [
+              remoteArtifactPath,
+              'wharfie',
+              'service',
+              ...(drain
+                ? [
+                    'update',
+                    '--drain',
+                    '--drain-from',
+                    input.drainFromArtifactId,
+                  ]
+                : ['converge']),
+              '--json',
+            ],
             null,
             10 * 60 * 1000,
             MAX_SERVICE_RESULT_BYTES,
             'Remote service convergence did not complete successfully.',
+            drain
+              ? (outcome) =>
+                  drainFailure(
+                    outcome,
+                    input.desired.intent.appId,
+                    input.drainFromArtifactId,
+                  )
+              : undefined,
           );
           const convergeResult = decodeJsonObject(
             convergeOutcome.stdout,
             MAX_SERVICE_RESULT_BYTES,
             'remote service convergence',
           );
-          assertConvergeResult(convergeResult, input.desired);
+          assertConvergeResult(convergeResult, input.desired, drain);
 
           const statusOutcome = await runRequired(
             [remoteArtifactPath, 'wharfie', 'service', 'status', '--json'],

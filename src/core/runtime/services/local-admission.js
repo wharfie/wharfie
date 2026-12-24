@@ -1,4 +1,8 @@
 import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import {
+  createLocalApplicationActivation,
+  prepareLocalDrainActivation,
+} from '../../lib/db/tables/local-application-activation.js';
 import { scheduleCursorFence } from '../../lib/db/tables/schedule-control.js';
 import {
   inspectScheduleHandoff,
@@ -9,6 +13,7 @@ import {
 import {
   admissionRequestId,
   assertLocalAdmissionRevision,
+  drainSuffix,
   isLocalAdmission,
   localPause,
 } from '../../lib/ledger/local-admission.js';
@@ -54,7 +59,7 @@ export async function checkLocalWorkerSelection(ledger, context, identity) {
  * Only an authenticated command from the holder can change a local pause.
  * The retained generation fences all fresh admissions, including offline
  * starts. The draining worker keeps its regular dispatch and recovery path.
- * @param {{ledger: Ledger, controlContext: Context, execution: import('../durable-activity-host.js').ManifestActivityExecution, ownership: Readonly<Record<string, any>>, requestId: string, request: import('../../lib/ledger/local-admission.js').AdmissionChange, now?: () => number}} options - Held worker and operator intent.
+ * @param {{ledger: Ledger, controlContext: Context, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, ownership: Readonly<Record<string, any>>, requestId: string, request: import('../../lib/ledger/local-admission.js').AdmissionChange, now?: () => number}} options - Held worker and operator intent.
  * @returns {Promise<{appId: string, revisionId: string, state: string, version: number}>} - Accepted generation.
  */
 export async function changeLocalAdmission(options) {
@@ -125,8 +130,18 @@ export async function changeLocalAdmission(options) {
     });
   if (request.action === 'pause') {
     if (paused) throw new Error('Admission is already paused.');
+    const activationChange = request.drain
+      ? await prepareLocalDrainActivation({
+          ...context,
+          appId,
+          revisionId,
+          artifactId: options.artifactId ?? '',
+          ...request.drain,
+          observedAt,
+        })
+      : undefined;
     const snapshot = await prepareLocalSchedulePause(
-      selection,
+      { ...selection, activationChange },
       request.expectedVersion + 1,
     );
     const id = `${requestId}:${snapshot.id}`;
@@ -140,6 +155,23 @@ export async function changeLocalAdmission(options) {
         })
       ).barrier,
     );
+  }
+  if (drainSuffix(paused?.drain) !== drainSuffix(request.drain)) {
+    throw new Error('Service drain requires the exact managed update.');
+  }
+  if (request.drain) {
+    const activation = await createLocalApplicationActivation(context).get({
+      appId,
+    });
+    if (
+      activation?.phase !== 'ACTIVE' ||
+      activation.lastTransition?.transitionId !== request.drain.transitionId ||
+      activation.selected?.artifactId !== options.artifactId ||
+      activation.selected?.revisionId !== revisionId ||
+      (request.action === 'handoff' && request.resetSchedules.length !== 0)
+    ) {
+      throw new Error('Cannot reopen outside the verified service drain.');
+    }
   }
   if (
     !current ||
@@ -185,7 +217,7 @@ export async function changeLocalAdmission(options) {
   // A subsequent operator can still resume the old worker or finish the swap.
   let predecessor = current;
   if (current.authority.epoch !== authority.epoch) {
-    const id = `local-admission:adopt:${paused.revisionId}:${current.version}:${paused.watermarkId}`;
+    const id = `local-admission:adopt:${paused.revisionId}:${current.version}${drainSuffix(paused.drain)}:${paused.watermarkId}`;
     predecessor = (
       await transition(id, await localTransitionChecks(selection)).adopt({
         authority,
