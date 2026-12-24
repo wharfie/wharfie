@@ -83,7 +83,10 @@ export function createTrustedWorkflowDispatch({
       ...stores,
       transactionFences: checks,
     });
-    /** @param {Record<string, any>} outcome - Current durable workflow outcome. */
+    /**
+     * @param {Record<string, any>} outcome - Current durable workflow outcome.
+     * @returns {Readonly<{appId: string, revisionId: string, workflowId: string, planId: string, activityName: string, runId: string, outcome: Record<string, any>}>} - Resident dispatch result.
+     */
     const result = (outcome) =>
       Object.freeze({
         appId,
