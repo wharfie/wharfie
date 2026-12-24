@@ -29,8 +29,9 @@ export function createProgram(options = {}) {
   program.addCommand(createSourceAppCommand());
   program.addCommand(createSourceOpsCommand());
 
-  program.hook('preAction', async (_, command) => {
-    if (command.name() === 'init') return;
+  program.hook('preAction', async (_program, command) => {
+    // Only the registered leaf can opt out; command names can recur in other groups.
+    if ('skipPathSetup' in command && command.skipPathSetup === true) return;
     await pathsModule.createWharfiePaths();
     process.env.CONFIG_DIR = pathsModule.config;
   });

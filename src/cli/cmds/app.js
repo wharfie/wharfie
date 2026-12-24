@@ -14,7 +14,9 @@ export function createSourceAppCommand() {
     .description(
       'Local application manifest, execution, and packaging commands',
     )
-    .addCommand(createSourceAppInitCommand())
+    .addCommand(
+      Object.assign(createSourceAppInitCommand(), { skipPathSetup: true }),
+    )
     .addCommand(createSourceAppManifestCommand())
     .addCommand(createSourceAppRunCommand())
     .addCommand(createPackageCommand());
