@@ -119,6 +119,7 @@ async function createHarness(options = {}) {
   const seededForeignFragmentPath = options.managerFragmentPath ?? null;
   const state = {
     active: false,
+    restartPending: false,
     enabled: false,
     linger: options.linger !== false,
     runtimeMode: options.runtimeMode || 'matching',
@@ -314,11 +315,21 @@ async function createHarness(options = {}) {
           stdout: [
             'LoadState=loaded',
             `UnitFileState=${state.enabled ? 'enabled' : 'disabled'}`,
-            `ActiveState=${failed ? 'failed' : state.active ? 'active' : 'inactive'}`,
-            `SubState=${failed ? 'failed' : state.active ? 'running' : 'dead'}`,
-            `Result=${failed ? 'failed' : 'success'}`,
-            `MainPID=${failed ? '0' : state.active ? '4321' : '0'}`,
-            'ExecMainStatus=0',
+            ...(state.restartPending
+              ? [
+                  'ActiveState=activating',
+                  'SubState=auto-restart',
+                  'Result=signal',
+                  'MainPID=0',
+                  'ExecMainStatus=9',
+                ]
+              : [
+                  `ActiveState=${failed ? 'failed' : state.active ? 'active' : 'inactive'}`,
+                  `SubState=${failed ? 'failed' : state.active ? 'running' : 'dead'}`,
+                  `Result=${failed ? 'failed' : 'success'}`,
+                  `MainPID=${failed ? '0' : state.active ? '4321' : '0'}`,
+                  'ExecMainStatus=0',
+                ]),
             `FragmentPath=${state.fragmentPath}`,
             `DropInPaths=${state.dropInPaths}`,
             `NeedDaemonReload=${state.needDaemonReload ? 'yes' : 'no'}`,
@@ -1080,13 +1091,82 @@ describe('systemd user service manager', () => {
     await expect(readActivationRecord(harness)).resolves.toEqual(
       activationBefore,
     );
+    expect(systemdMutations(harness.calls)).toEqual([]);
+  });
+
+  /** @param {{command: string, args: string[]}[]} calls - Recorded host commands. */
+  function systemdMutations(calls) {
+    return calls.filter(
+      ({ command, args }) => command === 'systemctl' && args[1] !== 'show',
+    );
+  }
+
+  it('lets systemd finish a pending automatic restart without holding the control store or bouncing the successor', async () => {
+    const harness = await createHarness({ useProductionControlDB: true });
+    await harness.operator.converge();
+    const before = await readActivationRecord(harness);
+    harness.calls.length = 0;
+    harness.state.restartPending = true;
+    harness.state.runtimeMode = 'stale-session';
+    const read = harness.readRuntimeState.getMockImplementation();
+    /** @type {boolean[]} */
+    const storeHeld = [];
+    harness.readRuntimeState.mockImplementation(async () => {
+      const state = await read();
+      if (harness.state.restartPending) {
+        // The restart timer expires just after the first observation of
+        // activating/auto-restart with the killed resident's stale READY.
+        harness.state.restartPending = false;
+        harness.state.runtimeMode = 'matching';
+      } else {
+        storeHeld.push(hasOpenLmdbEnvironment(harness.layout.controlPath));
+      }
+      return state;
+    });
+
+    await expect(harness.operator.converge()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      outcome: 'target-active',
+      health: 'healthy',
+    });
+    expect(storeHeld[0]).toBe(false);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+    await expect(readActivationRecord(harness)).resolves.toEqual(before);
+  });
+
+  it('does not claim recovery or restart a resident stuck in STARTING', async () => {
+    const harness = await createHarness();
+    await harness.operator.converge();
+    harness.calls.length = 0;
+    harness.state.runtimeMode = 'starting';
+
+    await expect(harness.operator.converge()).rejects.toMatchObject({
+      code: 'systemd-user-service-health-timeout',
+      status: { health: 'starting' },
+    });
+    expect(systemdMutations(harness.calls)).toEqual([]);
+  });
+
+  it('repairs the selected release if the pending restart ends in failure', async () => {
+    const harness = await createHarness();
+    await harness.operator.converge();
+    harness.calls.length = 0;
+    harness.state.restartPending = true;
+    harness.readRuntimeState.mockImplementationOnce(async () => {
+      harness.state.restartPending = false;
+      harness.state.systemdMode = 'failed';
+      return null;
+    });
+    await expect(harness.operator.converge()).resolves.toMatchObject({
+      health: 'healthy',
+      outcome: 'target-active',
+    });
+    const actions = systemdMutations(harness.calls).map(({ args }) => args[1]);
     expect(
-      harness.calls.filter(
-        (/** @type {{command: string, args: string[]}} */ call) =>
-          call.command === 'systemctl' &&
-          ['stop', 'daemon-reload', 'enable', 'start'].includes(call.args[1]),
+      actions.filter((action) =>
+        ['stop', 'reset-failed', 'start'].includes(action),
       ),
-    ).toEqual([]);
+    ).toEqual(['stop', 'reset-failed', 'start']);
   });
 
   it('clears systemd failure state and restarts an exact desired target', async () => {

@@ -4943,12 +4943,20 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * @typedef {object} LockedActivationRuntime
+   * @property {ReturnType<typeof createLocalApplicationActivation>} activation - Durable selection.
+   * @property {Readonly<Record<string, Function>>} coordinator - Activation operations.
+   * @property {Readonly<Record<string, Function>>} driver - Physical host operations.
+   * @property {() => Promise<void>} suspendControl - Release the store, retaining the operation lock.
+   */
+
+  /**
    * Hold one kernel lock across the activation DB, quiescence ledger, and all
    * physical host effects. The converger receives a no-op nested lock adapter
    * so it cannot recursively acquire the same kernel address.
    * @template T
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {(runtime: {activation: ReturnType<typeof createLocalApplicationActivation>, coordinator: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>}) => Promise<T>} handler - Locked operation.
+   * @param {(runtime: LockedActivationRuntime) => Promise<T>} handler - Locked operation.
    * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string}} [runtimeOptions] - First-install host preflight and safe replay guidance.
    * @returns {Promise<T>} - Converged result.
    */
@@ -5022,7 +5030,12 @@ export function createSystemdUserServiceOperator(options = {}) {
           ...driver,
         });
         try {
-          return await handler({ activation, coordinator, driver });
+          return await handler({
+            activation,
+            coordinator,
+            driver,
+            suspendControl: suspend,
+          });
         } catch (error) {
           let current;
           try {
@@ -5240,7 +5253,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * activation record version or selection generation. The retained release
    * is the only target accepted; switching artifacts is `update`.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {{activation: ReturnType<typeof createLocalApplicationActivation>, driver: Readonly<Record<string, Function>>}} runtime - Locked activation runtime.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE state.
    * @param {{requireInvokingRelease?: boolean, recoveryRemediation?: string}} [options] - Reprojection authority and safe replay guidance.
    * @returns {Promise<Readonly<Record<string, any>>>} - Synthetic activation result.
@@ -5286,7 +5299,17 @@ export function createSystemdUserServiceOperator(options = {}) {
       const observed = await observeInstallation(verified.installation, {
         integrity: verified.integrity,
       });
-      if (
+      if (observed.health === 'starting') {
+        // Restart=on-failure can be between the killed resident and its
+        // successor (activating/auto-restart), or already starting it. Don't
+        // hold the successor's LMDB lock while waiting for proof of health.
+        await runtime.suspendControl();
+        needsRepair =
+          (await waitForActivationOutcome(
+            verified.installation,
+            verified.integrity,
+          )) === 'failed';
+      } else if (
         observed.health === 'stopped' ||
         observed.health === 'failed' ||
         observed.health === 'degraded'
@@ -5445,7 +5468,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Re-prove and, when necessary, repair an ACTIVE source projection before
    * beginning an update to a different invoking release.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {{activation: ReturnType<typeof createLocalApplicationActivation>, driver: Readonly<Record<string, Function>>}} runtime - Locked activation runtime.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE activation.
    * @param {{repairAuthorizedSource?: boolean, repairRecoveryRemediation?: string}} [options] - Whether target convergence may resume a receipt-backed source repair and its safe replay guidance.
    * @returns {Promise<void>} - Resolves after the source projection is safe.

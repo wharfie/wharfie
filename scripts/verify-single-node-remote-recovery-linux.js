@@ -64,6 +64,7 @@ let currentPhase = 'preflight';
 let lastProcess = null;
 let failedProcess = null;
 let failedRemoteService = null;
+let recoveryUnit = null;
 let ownsProofRoot = false;
 const LOCATION = Object.freeze({
   id: 1,
@@ -349,25 +350,43 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     `XDG_RUNTIME_DIR=/run/user/${uid}`,
     `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus`,
   ];
+  const guestPrefix = [
+    '-n',
+    '-u',
+    'wharfie',
+    '/usr/bin/env',
+    '-i',
+    ...guestEnvironment,
+  ];
   const asGuest = (
     file,
     args,
     options = /** @type {Record<string, any>} */ ({}),
-  ) =>
-    run(
+  ) => run('/usr/bin/sudo', [...guestPrefix, file, ...args], options);
+  // The packaged controller owns its SSH transport, so the initial activation
+  // observer cannot see its failures. Sample systemd without opening a store
+  // or replacing the failed command in the receipt. Never collect unit logs.
+  const observeRecoveryUnit = () => {
+    const { status, stdout, error } = spawnSync(
       '/usr/bin/sudo',
       [
-        '-n',
-        '-u',
-        'wharfie',
-        '/usr/bin/env',
-        '-i',
-        ...guestEnvironment,
-        file,
-        ...args,
+        ...guestPrefix,
+        '/usr/bin/systemctl',
+        '--user',
+        'show',
+        UNIT,
+        '--no-pager',
+        '--property=ActiveState,SubState,MainPID,Result,ExecMainStatus,NRestarts',
       ],
-      options,
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+        killSignal: 'SIGKILL',
+        maxBuffer: 1024,
+      },
     );
+    return !error && status === 0 ? stdout.trim() : null;
+  };
   let remotePath;
   try {
     const x64ProbePath =
@@ -710,12 +729,19 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       takeover.takeoverAuthority.epoch,
       predecessor.observedAuthority.epoch + 1,
     );
-    const recovered = json(
-      app(['deployment', 'recover', ...selectors, '--json'], {
-        timeout: 180_000,
-      }),
-    );
-    assert.equal(recovered.action, 'repair');
+    recoveryUnit = { beforeRecover: observeRecoveryUnit(), afterFailure: null };
+    let recovered;
+    try {
+      recovered = json(
+        app(['deployment', 'recover', ...selectors, '--json'], {
+          timeout: 180_000,
+        }),
+      );
+      assert.equal(recovered.action, 'repair');
+    } catch (error) {
+      recoveryUnit.afterFailure = observeRecoveryUnit();
+      throw error;
+    }
     announce('deployment-repaired');
     const healthy = await waitFor(
       service,
@@ -782,6 +808,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       interrupted,
       inspection,
       takeover,
+      recoveryUnit,
       recovered,
       successor,
       replay,
@@ -834,6 +861,7 @@ if (
         packageProgress: readPackageProgress(),
         process: failedProcess || lastProcess,
         remoteService: failedRemoteService,
+        recoveryUnit,
         errorName: error instanceof Error ? error.name : 'UnknownFailure',
       });
     }

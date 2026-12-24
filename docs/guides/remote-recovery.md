@@ -5,6 +5,12 @@ the service does not replace that authority automatically. Use the packaged
 application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
+After takeover, `deployment recover` can reach systemd while it is waiting to
+restart the resident. For an intact, selected release, Wharfie gives that
+restart the normal startup window to prove health. A pending restart alone is
+not success. If recovery times out, inspect the service and coordinator again
+before retrying.
+
 This procedure applies to an existing deployment with a settled release. Finish
 or restore an interrupted deployment update before using it. Keep the original
 controller's deployment data and SSH identity; use the same `--data-root` passed
