@@ -33,10 +33,13 @@ export function createSourceOpsCommand() {
   return new Command('ops')
     .description('Durable execution-ledger operator commands')
     .addCommand(
-      createOperatorStatusCommand({
-        loadExecution: loadPreparedDurableExecution,
-        includeDirOption: true,
-      }),
+      Object.assign(
+        createOperatorStatusCommand({
+          loadExecution: loadPreparedDurableExecution,
+          includeDirOption: true,
+        }),
+        { skipPathSetup: true },
+      ),
     )
     .addCommand(createSourceExecutionLedgerHistoryCommand())
     .addCommand(createSourceExecutionLedgerActivityLogCommand())
