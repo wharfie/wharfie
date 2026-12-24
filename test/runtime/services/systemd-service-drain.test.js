@@ -399,6 +399,7 @@ async function fixture(changed = false) {
     faults,
     reads,
     ledger,
+    coordinator,
     activation,
     barrier,
     schedules,
@@ -669,6 +670,31 @@ it('refuses a changed calendar before stopping A or resetting progress', async (
   expect(h.stopService).not.toHaveBeenCalled();
   expect(await h.schedules.getCursor(schedule)).toEqual(before);
   expect(await h.tick()).toMatchObject({ admitted: 1 });
+});
+
+it('switches a changed calendar through an independent pause and an explicit reset', async () => {
+  const h = await fixture(true);
+  await h.change({
+    action: 'pause',
+    appId,
+    revisionId: h.a.release.revisionId,
+    expectedVersion: 0,
+  });
+  await expect(
+    h.coordinator.update({ appId, target: h.b.release }),
+  ).resolves.toMatchObject({ requestStatus: 'fulfilled' });
+  expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
+  await h.change({
+    action: 'handoff',
+    appId,
+    revisionId: h.b.release.revisionId,
+    expectedVersion: 1,
+    fromRevisionId: h.a.release.revisionId,
+    resetSchedules: ['tick'],
+  });
+  expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+    h.b.release.revisionId,
+  );
 });
 
 it.each(['pause', 'handoff'])(
