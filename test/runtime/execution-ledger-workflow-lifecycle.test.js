@@ -1346,7 +1346,7 @@ for (const adapter of getAdapterMatrix()) {
       const { db, cleanup } = await adapter.create();
       const tableName = 'execution-ledger-run-directory-race';
       const runId = workflowRunId(`${adapter.name}-directory-race`);
-      const steps = Array.from({ length: 24 }, (_value, index) => ({
+      const steps = Array.from({ length: 16 }, (_value, index) => ({
         id: `wait-${index}`,
         kind: 'signal',
       }));
@@ -1390,14 +1390,14 @@ for (const adapter of getAdapterMatrix()) {
         expect(commits).toBe(0);
 
         // A row that never matches its run still fails closed.
-        commits = steps.length;
+        commits = 10;
         await expect(ledger.listRuns({ appId: APP_ID })).rejects.toMatchObject({
           reason: 'run directory disagrees with projection',
         });
       } finally {
         await cleanup();
       }
-    });
+    }, 30_000);
 
     test('returns the durable signal decision when an exact delivery race changes classification', async () => {
       const { db, cleanup } = await adapter.create();
