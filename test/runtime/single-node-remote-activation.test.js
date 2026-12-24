@@ -29,6 +29,7 @@ import {
   SINGLE_NODE_REMOTE_ACTIVATION_MAX_READINESS_ATTEMPTS,
   SINGLE_NODE_REMOTE_ACTIVATION_RETRY_DELAY_MILLISECONDS,
   SINGLE_NODE_REMOTE_ARTIFACT_ROOT_MAX_BYTES,
+  SingleNodeRemoteDrainRefusedError,
   createSingleNodeRemoteActivator,
   validateSingleNodeRemoteActivationEvidence,
 } from '../../src/core/runtime/single-node-remote-activation.js';
@@ -228,7 +229,7 @@ function outcome({
 
 /**
  * @param {Awaited<ReturnType<typeof makeFixture>>} fixture
- * @param {{drain?: 'pending'|'closed'|'lost', readinessFailures?: number, bootstrapIdentity?: unknown, corruptDigest?: boolean, convergeArtifactId?: string, linkAmbiguousExact?: boolean, staleUploadBytes?: Buffer, artifactEntries?: {name: string, type: string}[], cachedArtifactBytes?: Buffer, cachedExecutable?: boolean, cachedType?: string, cachedMode?: string, cachedUid?: number, cachedLinks?: number, artifactInspectionFailure?: boolean, artifactEntryOutput?: string|Buffer}} [options]
+ * @param {{drain?: 'pending'|'closed'|'lost', drainReceipt?: Record<string, any>, readinessFailures?: number, bootstrapIdentity?: unknown, corruptDigest?: boolean, convergeArtifactId?: string, linkAmbiguousExact?: boolean, staleUploadBytes?: Buffer, artifactEntries?: {name: string, type: string}[], cachedArtifactBytes?: Buffer, cachedExecutable?: boolean, cachedType?: string, cachedMode?: string, cachedUid?: number, cachedLinks?: number, artifactInspectionFailure?: boolean, artifactEntryOutput?: string|Buffer}} [options]
  */
 function makeRemote(fixture, options = {}) {
   /** @type {Map<string, Buffer>} */
@@ -435,6 +436,22 @@ function makeRemote(fixture, options = {}) {
       ) {
         if (options.drain === 'lost')
           throw new Error('private SSH failure detail');
+        if (options.drainReceipt) {
+          return outcome({
+            exitCode: 1,
+            stdout: JSON.stringify({
+              schemaVersion: 1,
+              kind: 'wharfie.service.result',
+              action: argv[3],
+              appId: fixture.desired.intent.appId,
+              requestStatus: 'refused',
+              outcome: 'source-retained',
+              health: 'healthy',
+              activeArtifactId: argv[6],
+              ...options.drainReceipt,
+            }),
+          });
+        }
         const pending = options.drain === 'pending';
         return outcome({
           exitCode: pending ? 1 : 0,
@@ -644,6 +661,46 @@ describe('single-node remote activation', () => {
             ? /^Remote drain outcome unconfirmed\. Retry deployment update --drain from the same target or use deployment recover\.$/
             : /did not prove/,
       );
+      expect(remote.calls.some((c) => c.argv[3] === 'status')).toBe(false);
+    },
+  );
+
+  it.each([
+    ['source-rejected-drain', 'OPEN', {}, true],
+    ['schedule-reset-required', 'OPEN', {}, true],
+    ['independent-pause', 'CLOSED', {}, true],
+    ['source-rejected-drain', 'CLOSED', {}, false],
+    [
+      'source-rejected-drain',
+      'OPEN',
+      { activeArtifactId: artifactId('other') },
+      false,
+    ],
+    ['source-rejected-drain', 'OPEN', { health: 'degraded' }, false],
+    ['private-reason', 'OPEN', {}, false],
+  ])(
+    'classifies a %s refusal with %s admission and %j as definitive: %s',
+    async (reason, state, overrides, definitive) => {
+      const fixture = await makeFixture();
+      const remote = makeRemote(fixture, {
+        drainReceipt: {
+          reason,
+          admission: { state, version: 0 },
+          ...overrides,
+        },
+      });
+      const { activator, input } = makeActivator(fixture, remote);
+      const failure = await activator
+        .activate({ ...input, drainFromArtifactId: artifactId('source') })
+        .catch((/** @type {any} */ error) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure instanceof SingleNodeRemoteDrainRefusedError).toBe(
+        definitive,
+      );
+      expect(failure.message).toMatch(
+        definitive ? /source retained/ : /outcome unconfirmed/,
+      );
+      expect(failure.message).not.toMatch(/private-reason/);
       expect(remote.calls.some((c) => c.argv[3] === 'status')).toBe(false);
     },
   );

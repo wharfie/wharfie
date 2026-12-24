@@ -667,6 +667,12 @@ function formatHumanResult(action, result) {
     if (result.reason === 'schedule-reset-required') {
       return `${action.name}: source retained; schedule changes require explicit reset approval${app}`;
     }
+    if (result.reason === 'source-rejected-drain') {
+      return `${action.name}: source retained; the installed release rejected a managed drain and may predate it; update once without --drain${app}`;
+    }
+    if (result.reason === 'independent-pause') {
+      return `${action.name}: source retained; admission is paused independently; resume it before retrying${app}`;
+    }
     const request =
       result.requestStatus === 'fulfilled'
         ? ''

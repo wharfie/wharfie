@@ -35,6 +35,7 @@ import {
 } from './execution-ledger-store.js';
 import {
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
+  LocalOwnerCommandError,
   sendLocalOwnerCommand,
 } from './local-owner-command.js';
 
@@ -295,6 +296,18 @@ export async function sendResidentAdmissionChange(
     request,
     timeoutMs: LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
   });
+  // A resident that predates this command, or is already stopping, answers
+  // without dispatching it.
+  if (
+    receipt.outcome === 'request-unavailable' &&
+    receipt.delivery === 'not-delivered'
+  ) {
+    throw new LocalOwnerCommandError(
+      'rejected',
+      'The local worker does not accept admission changes.',
+      { requestId },
+    );
+  }
   if (
     receipt.appId !== appId ||
     receipt.revisionId !== revisionId ||

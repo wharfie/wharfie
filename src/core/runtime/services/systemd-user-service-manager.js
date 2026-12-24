@@ -66,7 +66,10 @@ import {
 } from './systemd-user-service-release-prune.js';
 import { createLocalApplicationSystemdActivation } from './local-application-systemd-activation.js';
 import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
-import { drainSystemdService } from './systemd-service-drain.js';
+import {
+  ServiceDrainRefusedError,
+  drainSystemdService,
+} from './systemd-service-drain.js';
 
 const SERVICE_RESULT_SCHEMA_VERSION = 1;
 const SERVICE_STATUS_SCHEMA_VERSION = 3;
@@ -5814,6 +5817,18 @@ export function createSystemdUserServiceOperator(options = {}) {
       now: monotonicNow,
       wait,
       send: options.sendResidentAdmissionChange,
+    }).catch((error) => {
+      if (recovering || !(error instanceof ServiceDrainRefusedError))
+        throw error;
+      // Nothing changed. A structured refusal lets a remote controller settle
+      // its journal on the source instead of retrying a drain A cannot do.
+      return {
+        operation: 'update',
+        activation: error.activation,
+        requestStatus: 'refused',
+        settledOutcome: 'source-retained',
+        reason: error.reason,
+      };
     });
     const receipt = await createActivationReceipt(context, result);
     const admission = await createCoordinatorQuiescenceBarrier(

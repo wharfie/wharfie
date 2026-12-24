@@ -2268,10 +2268,12 @@ export function prepareSingleNodeDeploymentReleaseUpdate(
   const pending = current.release.transition;
   if (pending !== null) {
     if (
-      pending.target.desired.desiredRevisionId === desired.desiredRevisionId &&
-      (pending.drain === true) === drain
+      pending.target.desired.desiredRevisionId === desired.desiredRevisionId
     ) {
-      return current;
+      if ((pending.drain === true) === drain) return current;
+      throw new Error(
+        `singleNodeDeploymentJournal already has a different release transition: this update is pending ${drain ? 'without' : 'with'} --drain. Run deployment recover from the current release, then retry.`,
+      );
     }
     throw new Error(
       'singleNodeDeploymentJournal already has a different release transition.',

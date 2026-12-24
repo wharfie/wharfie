@@ -40,7 +40,10 @@ import {
 } from '../../../src/core/runtime/services/local-admission.js';
 import { createLocalApplicationSystemdActivation } from '../../../src/core/runtime/services/local-application-systemd-activation.js';
 import { createResidentScheduleObserver } from '../../../src/core/runtime/services/resident-schedule-observer.js';
-import { drainSystemdService } from '../../../src/core/runtime/services/systemd-service-drain.js';
+import {
+  ServiceDrainRefusedError,
+  drainSystemdService,
+} from '../../../src/core/runtime/services/systemd-service-drain.js';
 import { deliverWorkflowLedgerSignal } from '../../../src/core/runtime/workflow-ledger-continuation.js';
 import { runWorkflowLedgerActivity } from '../../../src/core/runtime/workflow-ledger-run.js';
 
@@ -170,7 +173,13 @@ async function fixture(changed = false) {
   /** @type {ReturnType<typeof createResidentScheduleObserver>} */
   let observer;
   let selected = a;
-  const faults = { failTarget: false, loseReply: '', beforeOpen: false };
+  /** @type {{failTarget: boolean, loseReply: string, replyCode?: string, refusePause: string, beforeOpen: boolean}} */
+  const faults = {
+    failTarget: false,
+    loseReply: '',
+    refusePause: '',
+    beforeOpen: false,
+  };
   const reads = {
     listRuns: jest.fn(ledger.listRuns),
     getRun: jest.fn(ledger.getRun),
@@ -269,6 +278,10 @@ async function fixture(changed = false) {
     if (!owner) throw new Error('no resident');
     if (faults.beforeOpen && request.action !== 'pause')
       throw new Error('crash before reopen');
+    if (faults.refusePause && request.action === 'pause')
+      throw Object.assign(new Error('no admission change'), {
+        code: faults.refusePause,
+      });
     const receipt = await changeLocalAdmission({
       ledger: writer,
       ownership: owner,
@@ -280,7 +293,9 @@ async function fixture(changed = false) {
       requestId: admissionRequestId(request),
     });
     if (faults.loseReply === request.action)
-      throw new Error('lost admission response');
+      throw Object.assign(new Error('lost admission response'), {
+        code: faults.replyCode,
+      });
     return receipt;
   }
   /** @param {typeof b} [target] @param {boolean} [recover] @param {() => Promise<void>} [onWait] @param {string} [fromArtifactId] */
@@ -509,6 +524,40 @@ it('retains a signal wait behind the durable close and resumes after delivery', 
   });
 });
 
+it('reports a source that rejects managed drains without changing it', async () => {
+  const h = await fixture();
+  const before = await h.activation.get({ appId });
+  h.faults.refusePause = 'local-owner-command-rejected';
+  const refusal = await h.run().catch((/** @type {any} */ error) => error);
+  expect(refusal).toBeInstanceOf(ServiceDrainRefusedError);
+  expect(refusal).toMatchObject({
+    reason: 'source-rejected-drain',
+    activation: { phase: 'ACTIVE', selected: h.a.release },
+  });
+  expect(await h.activation.get({ appId })).toEqual(before);
+  expect(await h.barrier.get({ appId })).toBeNull();
+  expect(h.stopService).not.toHaveBeenCalled();
+  await expect(h.signalWait('still-open')).resolves.toMatchObject({
+    applied: true,
+  });
+});
+
+it.each(['timeout', 'committed'])(
+  'does not report a refusal for a %s pause reply',
+  async (reply) => {
+    const h = await fixture();
+    if (reply === 'timeout') {
+      h.faults.refusePause = 'local-owner-command-timeout';
+    } else {
+      h.faults.loseReply = 'pause';
+      h.faults.replyCode = 'local-owner-command-rejected';
+    }
+    const failure = await h.run().catch((/** @type {any} */ error) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(ServiceDrainRefusedError);
+  },
+);
+
 it('never claims an independent manual pause, even on a quiescent service', async () => {
   const h = await fixture();
   await h.change({
@@ -519,6 +568,7 @@ it('never claims an independent manual pause, even on a quiescent service', asyn
   });
   const before = await h.barrier.get({ appId });
   await expect(h.run()).rejects.toThrow(/independent admission pause/);
+  await expect(h.run()).rejects.toMatchObject({ reason: 'independent-pause' });
   expect(await h.barrier.get({ appId })).toEqual(before);
   expect(h.stopService).not.toHaveBeenCalled();
 });

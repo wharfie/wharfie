@@ -22,6 +22,7 @@ import {
 } from './single-node-deployment-desired.js';
 import { acquireSingleNodeDeploymentOperationLock } from './single-node-deployment-operation-lock.js';
 import {
+  SingleNodeRemoteDrainRefusedError,
   createSingleNodeRemoteActivator,
   validateSingleNodeRemoteActivationEvidence,
 } from './single-node-remote-activation.js';
@@ -502,26 +503,42 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
         sshHostKeyFingerprint: sshHost.fingerprint,
         sshPublicKeyFingerprint: sshIdentity.publicKeyFingerprint,
       };
+      const activation = ports.activate({
+        desired: targetDesired,
+        ...(drain
+          ? {
+              drainFromArtifactId: (restoreCurrent
+                ? transition.target.desired
+                : priorRelease.desired
+              ).artifact.artifactId,
+            }
+          : {}),
+        incarnationId: journal.incarnationId,
+        providerAddress: sshHost.address,
+        retainedArtifactIds: retainedArtifactIds(
+          journal,
+          targetDesired,
+          restoreCurrent,
+        ),
+        sshIdentity,
+        ...artifactInput,
+      });
       const observedActivation = validateSingleNodeRemoteActivationEvidence(
-        await ports.activate({
-          desired: targetDesired,
-          ...(drain
-            ? {
-                drainFromArtifactId: (restoreCurrent
-                  ? transition.target.desired
-                  : priorRelease.desired
-                ).artifact.artifactId,
-              }
-            : {}),
-          incarnationId: journal.incarnationId,
-          providerAddress: sshHost.address,
-          retainedArtifactIds: retainedArtifactIds(
-            journal,
-            targetDesired,
-            restoreCurrent,
-          ),
-          sshIdentity,
-          ...artifactInput,
+        await Promise.resolve(activation).catch(async (error) => {
+          // The guest proved the committed release healthy and selected with no
+          // drain pending. Keeping the refused target would leave a source that
+          // cannot drain (or read this journal) without any way forward.
+          if (
+            restoreCurrent ||
+            journal.release.transition === null ||
+            !(error instanceof SingleNodeRemoteDrainRefusedError)
+          )
+            throw error;
+          await commit(abandonSingleNodeDeploymentReleaseUpdate(journal));
+          throw new Error(
+            `${error.message} The pending update was cleared; the deployment keeps its current release.`,
+            { cause: error },
+          );
         }),
         activationContext,
       );

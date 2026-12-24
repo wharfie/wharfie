@@ -20,6 +20,22 @@ import { inspectLocalApplicationQuiescence } from './local-application-quiescenc
  * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function, getRun: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
  */
 
+/** A drain refused before the service or its admission could change. */
+export class ServiceDrainRefusedError extends Error {
+  /**
+   * @param {'independent-pause'|'source-rejected-drain'} reason - Stable refusal.
+   * @param {Activation} activation - Unchanged ACTIVE selection.
+   * @param {string} message - Operator guidance.
+   * @param {{cause?: unknown}} [options] - Underlying refusal.
+   */
+  constructor(reason, activation, message, options) {
+    super(message, options);
+    this.name = 'ServiceDrainRefusedError';
+    this.reason = reason;
+    this.activation = activation;
+  }
+}
+
 /**
  * @param {Release} a - Exact selection.
  * @param {Release} b - Requested release.
@@ -93,9 +109,11 @@ export async function drainSystemdService(options) {
   let pause = localPause(generation);
   const resuming = !!pause;
   if (!current || (pause && !pause.drain)) {
-    throw new Error(
-      'Drain requires an installed service without an independent admission pause.',
-    );
+    const message =
+      'Drain requires an installed service without an independent admission pause.';
+    if (current?.phase === 'ACTIVE' && current.selected)
+      throw new ServiceDrainRefusedError('independent-pause', current, message);
+    throw new Error(message);
   }
 
   // Never infer a successful change from an RPC result (or retry a lost
@@ -164,16 +182,43 @@ export async function drainSystemdService(options) {
       sourceRecordVersion: current.recordVersion,
       sourceSelectionGeneration: current.selectionGeneration,
     });
-    generation = await change(
-      {
-        action: 'pause',
-        appId,
-        revisionId: source.revisionId,
-        expectedVersion: generation?.version ?? 0,
-        drain: { transitionId, target },
-      },
-      source.artifactId,
-    );
+    const before = generation;
+    try {
+      generation = await change(
+        {
+          action: 'pause',
+          appId,
+          revisionId: source.revisionId,
+          expectedVersion: before?.version ?? 0,
+          drain: { transitionId, target },
+        },
+        source.artifactId,
+      );
+    } catch (error) {
+      // The handler has finished once A answers. Its single transaction either
+      // committed or never will, so unchanged state proves a refusal. A
+      // timeout proves nothing: the handler can still commit.
+      if (
+        /** @type {{code?: unknown}} */ (error)?.code !==
+        'local-owner-command-rejected'
+      )
+        throw error;
+      const observed = await barrier.get({ appId });
+      const retained = await activation.get({ appId });
+      if (
+        observed?.version !== before?.version ||
+        observed?.lastRequestId !== before?.lastRequestId ||
+        retained?.phase !== 'ACTIVE' ||
+        retained.recordVersion !== current.recordVersion
+      )
+        throw error;
+      throw new ServiceDrainRefusedError(
+        'source-rejected-drain',
+        retained,
+        'The installed release rejected a managed drain. It may predate managed drains.',
+        { cause: error },
+      );
+    }
     pause = localPause(generation);
     current = await activation.get({ appId });
   }
