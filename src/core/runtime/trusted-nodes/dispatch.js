@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
   assertExecutionLedgerPayloadStoreScope,
-  createExecutionLedger,
+  extendExecutionLedgerTransactionFences,
 } from '../../lib/db/tables/execution-ledger.js';
 import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
 import { resolveManifestWorkflowActivityBinding } from '../durable-workflow-host.js';
@@ -26,7 +26,7 @@ import {
 
 const RECONNECT_MS = 1000;
 
-/** @typedef {import('./registry.js').Control & {payloadStore: Parameters<typeof createExecutionLedger>[0]['payloadStore']}} Context */
+/** @typedef {import('./registry.js').Control & {payloadStore: Parameters<typeof import('../../lib/db/tables/execution-ledger.js').createExecutionLedger>[0]['payloadStore']}} Context */
 
 /**
  * Opt-in runWorkflowActivity port for runResidentActivityWorker. The ordinary
@@ -72,16 +72,11 @@ export function createTrustedWorkflowDispatch({
         appId,
       }),
     );
-    const checks = [activeGrantCheck(grant)];
-    const stores = {
+    const placement = extendExecutionLedgerTransactionFences(ledger, {
       db,
       tableName,
       payloadStore,
-      coordinatorAuthority: authority,
-    };
-    const placement = createExecutionLedger({
-      ...stores,
-      transactionFences: checks,
+      transactionFences: [activeGrantCheck(grant)],
     });
     /**
      * @param {Record<string, any>} outcome - Current durable workflow outcome.
@@ -137,7 +132,7 @@ export function createTrustedWorkflowDispatch({
         runId,
         invocationId,
       });
-      /** @type {ReturnType<typeof createExecutionLedger> | undefined} */
+      /** @type {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore | undefined} */
       let delivery;
       const outcome = await runWorkflowLedgerActivity({
         ...work,
@@ -172,9 +167,11 @@ export function createTrustedWorkflowDispatch({
             };
             const lease = assignmentLease(grant, assignment);
             await advanceNodeLease({ db, tableName }, grant, lease, 'issue');
-            delivery = createExecutionLedger({
-              ...stores,
-              transactionFences: [...checks, consumedLeaseCheck(grant, lease)],
+            delivery = extendExecutionLedgerTransactionFences(placement, {
+              db,
+              tableName,
+              payloadStore,
+              transactionFences: [consumedLeaseCheck(grant, lease)],
             });
             return await peer.execute(assignment, signal, onComponentFrame);
           } catch {

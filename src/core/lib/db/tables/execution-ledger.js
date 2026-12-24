@@ -157,7 +157,7 @@ import {
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
 } from '../../ledger/workflow-execution-contract.js';
-import { CONDITION_TYPE, KEY_TYPE } from '../base.js';
+import { CONDITION_TYPE, KEY_TYPE, validateTransactionWrite } from '../base.js';
 import { comparePortablePageKeys } from '../utils.js';
 import {
   assertCoordinatorAuthorityCurrent,
@@ -11147,12 +11147,6 @@ export function createExecutionLedger({
     throw new TypeError('createExecutionLedger now must be a function.');
   }
   const resolvedTableName = tableName.trim();
-  // A dispatch-scoped view may only add conditions, never replace the
-  // coordinator or attempt comparisons. Keep recovery on the original view.
-  if (transactionFences !== undefined && !coordinatorAuthority) {
-    throw new TypeError('Additional ledger fences require bound authority.');
-  }
-  const additionalFences = structuredClone(transactionFences ?? []);
   const resolvedCoordinatorAuthority =
     coordinatorAuthority === undefined
       ? undefined
@@ -11160,6 +11154,39 @@ export function createExecutionLedger({
           coordinatorAuthority,
           'createExecutionLedger.coordinatorAuthority',
         );
+  // A dispatch-scoped view may only add conditions, never replace the
+  // coordinator or attempt comparisons. Keep recovery on the original view.
+  if (transactionFences !== undefined) {
+    if (!resolvedCoordinatorAuthority) {
+      throw new TypeError('Additional ledger fences require bound authority.');
+    }
+    if (!Array.isArray(transactionFences)) {
+      throw new TypeError(
+        'createExecutionLedger transactionFences must be an array when provided.',
+      );
+    }
+  }
+  const additionalFences =
+    /** @type {import('../base.js').TransactionConditionCheck[]} */ (
+      deepFreezeJson(
+        (transactionFences ?? []).map((fence, index) =>
+          cloneBoundedJsonObject(
+            fence,
+            EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
+            `createExecutionLedger.transactionFences[${index}]`,
+          ),
+        ),
+      )
+    );
+  if (additionalFences.length > 0 && resolvedCoordinatorAuthority) {
+    validateTransactionWrite({
+      tableName: resolvedTableName,
+      conditionChecks: [
+        ...additionalFences,
+        createCoordinatorAuthorityFence(resolvedCoordinatorAuthority),
+      ],
+    });
+  }
   const coordinatorAdmissionBarrier = createCoordinatorQuiescenceBarrier({
     db,
     tableName: resolvedTableName,
@@ -24043,10 +24070,69 @@ export function createExecutionLedger({
       tableName: resolvedTableName,
       payloadStore,
       coordinatorAuthorityBound: resolvedCoordinatorAuthority !== undefined,
+      coordinatorAuthority: resolvedCoordinatorAuthority,
+      additionalFences,
+      effectEvidenceVerifiers:
+        effectEvidenceVerifiers === undefined
+          ? undefined
+          : [...effectEvidenceVerifiers],
+      now,
       bindCoordinatorAuthority,
     }),
   );
   return ledger;
+}
+
+/**
+ * Derive a more narrowly fenced execution-ledger view over one exact bound
+ * store scope, preserving its clock, effect verifiers, bound authority, and
+ * any previously attached transaction fences.
+ * @param {unknown} ledger - Exact authority-bound execution-ledger object.
+ * @param {{db: DBClient, tableName: string, payloadStore: {putJson: (input: {value: unknown, payloadSchema: string}) => Promise<unknown>, readBytes: (reference: unknown) => Promise<unknown>}, transactionFences: import('../base.js').TransactionConditionCheck[]}} options - Exact scope and additional fences.
+ * @returns {ExecutionLedgerStore} - More narrowly fenced view over the same stores.
+ */
+export function extendExecutionLedgerTransactionFences(
+  ledger,
+  { db, tableName, payloadStore, transactionFences },
+) {
+  if (typeof tableName !== 'string' || !tableName.trim()) {
+    throw new TypeError(
+      'extendExecutionLedgerTransactionFences requires a tableName.',
+    );
+  }
+  const resolvedTableName = tableName.trim();
+  assertExecutionLedgerPayloadStoreScope(
+    ledger,
+    db,
+    resolvedTableName,
+    payloadStore,
+  );
+  const scope = EXECUTION_LEDGER_STORE_SCOPES.get(
+    /** @type {object} */ (ledger),
+  );
+  if (
+    !scope ||
+    !scope.coordinatorAuthorityBound ||
+    !scope.coordinatorAuthority
+  ) {
+    throw new TypeError(
+      'Additional execution ledger fences require an authority-bound execution ledger.',
+    );
+  }
+  if (!Array.isArray(transactionFences)) {
+    throw new TypeError(
+      'extendExecutionLedgerTransactionFences requires an array of transactionFences.',
+    );
+  }
+  return createExecutionLedger({
+    db: scope.db,
+    tableName: scope.tableName,
+    payloadStore: scope.payloadStore,
+    coordinatorAuthority: scope.coordinatorAuthority,
+    transactionFences: [...scope.additionalFences, ...transactionFences],
+    effectEvidenceVerifiers: scope.effectEvidenceVerifiers,
+    now: scope.now,
+  });
 }
 
 /**
