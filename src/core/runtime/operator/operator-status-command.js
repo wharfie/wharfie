@@ -98,7 +98,8 @@ function nextSteps(status, source) {
       code: 'check-revision',
       message:
         'Repeat status with the serving, selected, or paused revision to check its calendars.',
-      argv: ['status', '--json'],
+      // Only another build can answer. The same argv here repeats this report.
+      argv: null,
     });
   if (
     activation &&

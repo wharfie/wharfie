@@ -280,7 +280,7 @@ describe('operator reads while a resident hosts its control store', () => {
             {
               code: 'check-revision',
               message: expect.any(String),
-              argv: ['status', '--json'],
+              argv: null,
             },
           ]),
         });

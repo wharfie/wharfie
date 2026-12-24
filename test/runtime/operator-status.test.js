@@ -1145,7 +1145,7 @@ describe('packaged operator status', () => {
       })),
     ).toEqual([
       { code: 'check-owner', argv: ['coordinator', 'inspect', '--json'] },
-      { code: 'check-revision', argv: ['status', '--json'] },
+      { code: 'check-revision', argv: null },
       { code: 'check-admission', argv: ['admission', 'status', '--json'] },
     ]);
   });
