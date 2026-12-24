@@ -79,8 +79,14 @@ async function stoppedAuthority(context, identity) {
   const barrier = await createCoordinatorQuiescenceBarrier(context).get({
     appId,
   });
-  const selected =
-    localPause(barrier)?.revisionId ?? selectedLocalRevision(barrier);
+  const pause = localPause(barrier);
+  // A failed switch can restore the original ACTIVE release before its
+  // managed pause is cleared. The checkpoint does not include service wiring
+  // to finish that handoff on a replacement host.
+  if (pause && Object.hasOwn(pause, 'drain')) {
+    throw new CheckpointRefusal('Finish the service drain before backup.');
+  }
+  const selected = pause?.revisionId ?? selectedLocalRevision(barrier);
   if (
     (selected && selected !== revisionId) ||
     (activation &&

@@ -43,7 +43,10 @@ application-state effects and missing required state or payloads. A killed
 owner can leave `ACTIVE` authority behind even after its lock is gone. Resolve
 that on the original machine using the
 [coordinator recovery procedure](../../src/cli/README.md#recover-a-local-coordinator)
-and stop cleanly before exporting. Never remove locks to force an export.
+and stop cleanly before exporting. If a service update restored the previous
+release, finish its managed drain before export: the selected release can
+already be active while admission is still closed for the handoff. Never
+remove locks to force an export.
 
 After a successful exit, save the `manifestSha256` field (64 lowercase hex
 characters) in a trusted record **separate from the checkpoint**. The JSON
