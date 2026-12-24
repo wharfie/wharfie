@@ -6,10 +6,14 @@ import {
   assertExactKeys,
   hasSameCanonicalJson,
 } from '../../lib/ledger/execution-ledger-contract.js';
+import { serializeActivityAttemptError } from '../activity-attempt.js';
 import {
+  ACTIVITY_PROTOCOL_NAME,
+  ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolHostFrame,
   validateActivityProtocolComponentFrame,
 } from '../activity-protocol.js';
+import { ResidentWorkerDrainExpired } from '../activity-transport-diagnostic.js';
 import {
   getManifestActivityNames,
   invokeManifestActivityAttemptWithStart,
@@ -179,6 +183,37 @@ export async function openTrustedNode({
     if (startFrame.type !== 'start')
       throw new Error('Expected activity start.');
     const lease = assignmentLease(grant, assignment);
+    /** @type {{sequence: number, resolve: (value?: unknown) => void, reject: (error: unknown) => void} | undefined} */
+    let receipt;
+    // One reader owns the rest of the conversation. A cancellation can arrive
+    // during redemption, in the handler, or before a pending log receipt.
+    const receive = async () => {
+      for (;;) {
+        const message = await wire.read();
+        if (Object.hasOwn(message, 'cancel')) {
+          assertExactKeys(message, ['cancel'], 'coordinator cancellation');
+          const frame = validateActivityProtocolHostFrame(message.cancel);
+          if (
+            frame.type !== 'cancel' ||
+            frame.attemptId !== startFrame.attemptId
+          )
+            throw new Error('Unexpected trusted node cancellation.');
+          controller.abort(frame.reason);
+          continue;
+        }
+        if (
+          !receipt ||
+          !hasSameCanonicalJson(message, { acknowledged: receipt.sequence })
+        )
+          throw new Error('Remote activity log not acknowledged.');
+        receipt.resolve();
+        receipt = undefined;
+      }
+    };
+    receive().catch((error) => {
+      receipt?.reject(error);
+      socket.destroy();
+    });
     if (binding.execution.kind === 'prepared-source')
       await binding.execution.prepared.verifyRuntime();
     const expected = lease.assignmentId;
@@ -192,11 +227,10 @@ export async function openTrustedNode({
       startFrame,
       onComponentFrame: async (frame) => {
         if (frame.type !== 'log') return;
-        await wire.send({ log: frame });
-        const ack = await wire.read();
-        if (!hasSameCanonicalJson(ack, { acknowledged: frame.sequence })) {
-          throw new Error('Remote activity log not acknowledged.');
-        }
+        const acknowledged = new Promise((resolve, reject) => {
+          receipt = { sequence: Number(frame.sequence), resolve, reject };
+        });
+        await Promise.all([wire.send({ log: frame }), acknowledged]);
       },
     });
     await wire.send({ assignmentId: lease.assignmentId, evidence });
@@ -273,13 +307,37 @@ export async function connectTrustedNode(endpoint, credentials, grant) {
       close,
       connected: () => !socket.destroyed && !socket.readableEnded,
       async execute(assignment, signal, onFrame) {
-        if (used || signal.aborted || assignment.challenge !== challenge)
+        const drained = () =>
+          signal.reason instanceof ResidentWorkerDrainExpired;
+        if (used || drained() || assignment.challenge !== challenge)
           throw new Error('Invalid trusted session.');
         used = true;
-        signal.addEventListener('abort', close, { once: true });
+        // A drain is only a physical stop; its outcome stays unknown. Deliver
+        // an operator's durable cancellation as the protocol's cancel frame,
+        // then keep reading: only the worker can prove how its handler ended.
+        const interrupt = () => {
+          if (drained()) {
+            close();
+            return;
+          }
+          const cancel = {
+            protocol: ACTIVITY_PROTOCOL_NAME,
+            protocolVersion: ACTIVITY_PROTOCOL_VERSION,
+            type: 'cancel',
+            attemptId: assignment.start.attemptId,
+            reason: serializeActivityAttemptError(
+              signal.reason,
+              'cancel-requested',
+            ),
+          };
+          wire.send({ cancel }).catch(close);
+        };
         try {
           const { assignmentId } = assignmentLease(grant, assignment);
-          await wire.send(assignment);
+          const sent = wire.send(assignment);
+          signal.addEventListener('abort', interrupt, { once: true });
+          if (signal.aborted) interrupt();
+          await sent;
           for (;;) {
             const reply = await wire.read();
             if (Object.hasOwn(reply, 'log')) {
@@ -305,7 +363,7 @@ export async function connectTrustedNode(endpoint, credentials, grant) {
             return reply.evidence;
           }
         } finally {
-          signal.removeEventListener('abort', close);
+          signal.removeEventListener('abort', interrupt);
           close();
         }
       },

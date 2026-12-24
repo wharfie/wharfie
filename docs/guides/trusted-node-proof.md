@@ -97,6 +97,12 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
   to 30 seconds and 2 MiB total (including logs and evidence). These are
   transport limits, **not** authority expiry or a hard stop for handler code.
   Lost delivery is not retried in the socket layer.
+- An operator cancellation is delivered to the worker as the protocol's
+  cancel frame. The run becomes `CANCELLED` only from the worker's own verified
+  terminal. If that evidence does not return, or a resident drain expires, the
+  started step stays uncertain. A workflow `timeoutMs` is measured against the
+  **worker's** clock, so keep both hosts synchronized. The ledger rejects an
+  expiry claimed before its own deadline, which leaves the step uncertain.
 - The resident checks the exact manifest plan, then uses the ordinary
   workflow claim/start path. An extra condition compares the active grant
   alongside the ledger's coordinator and attempt fences. The admission

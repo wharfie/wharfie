@@ -12,9 +12,11 @@ import {
 import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
 import { createLedgerServiceSessionId } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
+import { EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX } from '../../src/core/lib/ledger/attempt-log.js';
 import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
 import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
 import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
+import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
 import { LOCAL_ADMISSION_COMMAND } from '../../src/core/runtime/services/local-admission.js';
 import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
 import {
@@ -554,6 +556,82 @@ describe('trusted workflow dispatch', () => {
           outputs: [{ value: { value: 21 } }, { value: { value: 22 } }],
         });
         expect(f.entries()).toEqual([20, 21]);
+      } finally {
+        await f.cleanup();
+      }
+    },
+    90_000,
+  );
+
+  unix(
+    'an operator cancellation reaches the remote handler and settles CANCELLED',
+    async () => {
+      /** @type {() => void} */
+      let markLogged = () => {};
+      const logged = new Promise((resolve) => {
+        markLogged = () => resolve(undefined);
+      });
+      // Cancel a handler that is only waiting. A log append racing the
+      // cancellation can lose its attempt-version fence, as it can locally.
+      const f = await fixture(async (tx, write) => {
+        await write();
+        if (
+          tx.putRequests?.some(({ record }) =>
+            String(record.sort_key).startsWith(
+              EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX,
+            ),
+          )
+        )
+          markLogged();
+      });
+      try {
+        const { bound, token } = await f.acquire();
+        await f.registry.enroll(f.grant, token);
+        const { port } = await f.launchWorker();
+        const { runId } = await startDurableManifestWorkflow({
+          ledger: bound,
+          execution: f.execution,
+          workflowId: 'count',
+          idempotencyKey: 'cancelled',
+          input: { value: 30, wait: true },
+        });
+        /** @type {import('../helpers/trusted-node.js').OwnerCommand | undefined} */
+        let command;
+        const drained = driveResident({
+          ledger: bound,
+          context: f.context,
+          execution: f.execution,
+          grant: f.grant,
+          root: f.primary,
+          port,
+          observedAt: minute,
+          stopAfter: 1,
+          onCommands: (send) => {
+            command = send;
+          },
+        });
+        await Promise.race([
+          logged,
+          drained.then(() => {
+            throw new Error('Unexpected settlement before cancellation.');
+          }),
+        ]);
+        expect(f.entries()).toEqual([30]);
+        expect(
+          await command?.(EXECUTION_LEDGER_CANCEL_OWNER_COMMAND, 'stop', {
+            runId,
+          }),
+        ).toMatchObject({
+          outcome: 'cancellation-requested',
+          delivery: 'started',
+        });
+        await drained;
+        expect(await bound.rebuildRun(runId)).toMatchObject({
+          run: { status: 'CANCELLED' },
+          invocations: [{ status: 'CANCELLED' }],
+          attempts: [{ status: 'CANCELLED', generation: 1 }],
+        });
+        expect(f.entries()).toEqual([30]);
       } finally {
         await f.cleanup();
       }
