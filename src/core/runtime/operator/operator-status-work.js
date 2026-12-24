@@ -32,8 +32,16 @@ function classify(view) {
     switch (cursor.disposition) {
       case WorkflowCursorDisposition.SIGNAL_WAITING:
         return 'signal';
-      case WorkflowCursorDisposition.TIMER_WAITING:
-        return 'timer';
+      case WorkflowCursorDisposition.TIMER_WAITING: {
+        const timer = view.timers.find(
+          (/** @type {Record<string, any>} */ item) =>
+            item.timerId === cursor.timerId,
+        );
+        if (!timer) throw new Error('Unverified status timer.');
+        // The dispatcher treats an elapsed timer as ready work. Reporting it
+        // as still waiting would hide a run that only lacks a worker.
+        return timer.dueAt <= Date.now() ? 'runnable' : 'timer';
+      }
       case WorkflowCursorDisposition.ACTIVITY_RUNNABLE:
         return 'runnable';
       case WorkflowCursorDisposition.ACTIVITY_RUNNING:

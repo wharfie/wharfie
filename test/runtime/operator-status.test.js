@@ -358,6 +358,45 @@ describe('packaged operator status', () => {
     expect(readFileSync(dataPath).equals(before)).toBe(true);
   }, 60_000);
 
+  test('reports an elapsed timer as runnable rather than still waiting', async () => {
+    const { layout, status, error } = fixture();
+    const runId = createWorkflowRunId({ appId, idempotencyKey: 'elapsed' });
+    const dueAt = await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await withExecutionLedger(async (ledger) => {
+          await ledger.createWorkflowRun({
+            appId,
+            revisionId,
+            workflowId: 'delay',
+            definition: contract.workflows.delay,
+            runId,
+            transitionId: 'create',
+            input: {},
+            callerMetadata: {},
+          });
+          return (await ledger.rebuildRun(runId))?.timers[0].dueAt;
+        }),
+    );
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(dueAt - 1);
+    const early = JSON.parse(await status()).work;
+    clock.mockReturnValue(dueAt);
+    const elapsed = JSON.parse(await status()).work;
+    expect(error).not.toHaveBeenCalled();
+    expect(early).toMatchObject({
+      nonterminal: 1,
+      waiting: { signal: 0, timer: 1 },
+      runnable: 0,
+      blockers: [{ runId, state: 'timer', stepId: 'later' }],
+    });
+    expect(elapsed).toMatchObject({
+      nonterminal: 1,
+      waiting: { signal: 0, timer: 0 },
+      runnable: 1,
+      blockers: [{ runId, state: 'runnable', stepId: 'later' }],
+    });
+  });
+
   test('refuses a damaged store with no partial report or path disclosure', async () => {
     const { layout, dataRoot, status, log, error, processRef } = fixture();
     const directory = join(layout.controlPath, 'lmdb');

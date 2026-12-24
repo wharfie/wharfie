@@ -43,8 +43,12 @@ and the [remote recovery guide](remote-recovery.md).
   installation integrity on the guest.
 - **Active dispatch** is the responding worker's current run, if any.
   **Durable work** covers all revisions of this app. An in-progress record
-  may outlive the process. A waiting workflow needs its timer or signal;
-  a blocked run needs inspection and may have uncertain external effects.
+  may outlive the process. A waiting workflow needs its timer or signal. An
+  elapsed timer counts as runnable: it needs a worker, not more time.
+  Runnable work can still be held. Only a worker serving the same revision
+  dispatches it, and an uncertain or started writer holds later work in its
+  [writer group](application-structure.md#fence-new-writers-after-an-uncertain-attempt).
+  A blocked run needs inspection and may have uncertain external effects.
   Use `inspect --run-id <id> --json` to check the current step and attempt
   before intervention. The first 20 switch blockers are shown, prioritizing
   blocked runs and signal waits. Use `list --json` and its cursor for more.
