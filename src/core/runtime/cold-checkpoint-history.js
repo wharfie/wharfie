@@ -20,6 +20,9 @@ import {
   createLedgerServiceOwnership,
 } from '../lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../lib/db/tables/local-application-activation.js';
+import { inspectScheduleHandoff } from '../lib/db/tables/local-schedule-handoff.js';
+import { createScheduleControl } from '../lib/db/tables/schedule-control.js';
+import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
 import {
   localPause,
   selectedLocalRevision,
@@ -117,6 +120,23 @@ async function stoppedAuthority(context, identity) {
   if (pause && Object.hasOwn(pause, 'drain')) {
     throw new CheckpointRefusal('Finish the service drain before backup.');
   }
+  if (pause) {
+    // The previous inventory, including its login receipts, must survive
+    // intact. No candidate calendar or reset is being approved here.
+    const { previous } = await inspectScheduleHandoff(
+      context,
+      appId,
+      pause,
+      [],
+    );
+    const schedules = createScheduleControl(context);
+    for (const [scheduleId, expected] of previous) {
+      const current = await schedules.getCursor({ appId, scheduleId });
+      if (!current || !hasSameCanonicalJson(current, expected)) {
+        throw new CheckpointRefusal('Cannot verify the paused schedule.');
+      }
+    }
+  }
   const selected = pause?.revisionId ?? selectedLocalRevision(barrier);
   if (
     (selected && selected !== revisionId) ||
@@ -125,10 +145,11 @@ async function stoppedAuthority(context, identity) {
         activation.selected.revisionId !== revisionId ||
         activation.selected.artifactId !== artifactId)) ||
     (!activation &&
-      !selected &&
       lifecycle &&
-      (lifecycle.revisionId !== revisionId ||
-        (lifecycle.artifactId && lifecycle.artifactId !== artifactId)))
+      ((!selected && lifecycle.revisionId !== revisionId) ||
+        (lifecycle.revisionId === revisionId &&
+          lifecycle.artifactId &&
+          lifecycle.artifactId !== artifactId)))
   ) {
     throw new CheckpointRefusal(
       'Finish activation and use the selected executable.',

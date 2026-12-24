@@ -42,7 +42,9 @@ mkdir -m 700 /srv/ada/checkpoints
 Backup requires exclusive local holder locks, `RELEASED` coordinator authority,
 no service owner and a stopped lifecycle if present. It refuses an unfinished
 activation, incompatible unfinished runs, in-flight attempts, unsettled
-application-state effects and missing required state or payloads. A killed
+application-state effects and missing required state or payloads. If admission
+is manually paused, the schedule watermark and its cursors must still match.
+The restored worker keeps that pause until you explicitly resume. A killed
 owner can leave `ACTIVE` authority behind even after its lock is gone. Resolve
 that on the original machine using the
 [coordinator recovery procedure](../../src/cli/README.md#recover-a-local-coordinator)

@@ -4108,95 +4108,103 @@ describe('systemd user service manager', () => {
     expect(harness.state.active).toBe(false);
   });
 
-  it('can stage a different rollback revision without moving the restored admission pin', async () => {
-    const { createCoordinatorAuthority } =
-      await import('../../../src/core/lib/db/tables/coordinator-authority.js');
-    const { createCoordinatorQuiescenceBarrier } =
-      await import('../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js');
-    const { admissionRequestId } =
-      await import('../../../src/core/lib/ledger/local-admission.js');
-    const harness = await createHarness();
-    const revisionId = `wrv1_${Buffer.alloc(32, 7).toString('base64url')}`;
-    const selected = harness.createOperatorForTarget(TARGET, {
-      readEmbeddedRevisionRuntimePair: async () => ({
-        revision: { revisionId },
-        runtime: { appId: APP_ID, revisionId, target: TARGET },
-      }),
-    });
-    await harness.operator.install();
-    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
-    await selected.update();
-    await restoreToFreshHost(harness);
-    const activation = await readActivationRecord(harness);
-    const db = await harness.controlDBClient('lmdb', {
-      path: harness.layout.controlPath,
-    });
-    const control = { db, tableName: harness.layout.executionLedgerTable };
-    const store = createCoordinatorAuthority(control);
-    // Seed the completed handoff for this fixture with no schedules.
-    const transition = (/** @type {string} */ requestId) =>
-      createCoordinatorQuiescenceBarrier({
-        ...control,
-        localAdmission: { requestId, putRequests: [], conditionChecks: [] },
-      });
-    const { authority } = await store.acquire({
-      appId: APP_ID,
-      coordinatorId: 'source',
-      requestId: 'acquire',
-    });
-    const pause = `local-admission:pause:${REVISION_ID}:0:waw1_${Buffer.alloc(32).toString('base64url')}`;
-    const closed = await transition(pause).close({
-      authority,
-      requestId: pause,
-      predecessor: null,
-    });
-    const requestId = admissionRequestId({
-      action: 'handoff',
-      appId: APP_ID,
-      revisionId,
-      fromRevisionId: REVISION_ID,
-      resetSchedules: [],
-      expectedVersion: closed.barrier.version,
-    });
-    const opened = await transition(requestId).reopen({
-      authority,
-      requestId,
-      predecessor: closed.barrier,
-    });
-    await store.release({ authority, requestId: 'release' });
-    await db.close();
-
-    await fsp.writeFile(harness.artifactPath, 'unrelated-artifact');
-    await expect(harness.operator.install()).rejects.toThrow();
-    await expect(fsp.lstat(harness.layout.releasesRoot)).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
-    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
-    await expect(harness.operator.install()).rejects.toThrow(
-      /Staged the retained rollback release; no service was started/,
-    );
-    expect(harness.state.active).toBe(false);
-    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
-    await expect(selected.install()).resolves.toMatchObject({
-      health: 'healthy',
-      activeRevisionId: revisionId,
-      rollbackRevisionId: REVISION_ID,
-    });
-    await expect(readActivationRecord(harness)).resolves.toEqual(activation);
-    const restored = await harness.controlDBClient('lmdb', {
-      path: harness.layout.controlPath,
-      readOnly: true,
-    });
-    try {
-      await expect(
-        createCoordinatorQuiescenceBarrier({ ...control, db: restored }).get({
-          appId: APP_ID,
+  it.each([true, false])(
+    'can stage a different rollback revision without moving the restored admission pin (paused: %s)',
+    async (paused) => {
+      const { createCoordinatorAuthority } =
+        await import('../../../src/core/lib/db/tables/coordinator-authority.js');
+      const { createCoordinatorQuiescenceBarrier } =
+        await import('../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js');
+      const { admissionRequestId } =
+        await import('../../../src/core/lib/ledger/local-admission.js');
+      const harness = await createHarness();
+      const revisionId = `wrv1_${Buffer.alloc(32, 7).toString('base64url')}`;
+      const selected = harness.createOperatorForTarget(TARGET, {
+        readEmbeddedRevisionRuntimePair: async () => ({
+          revision: { revisionId },
+          runtime: { appId: APP_ID, revisionId, target: TARGET },
         }),
-      ).resolves.toEqual(opened.barrier);
-    } finally {
-      await restored.close();
-    }
-  }, 30_000);
+      });
+      await harness.operator.install();
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      await selected.update();
+      await restoreToFreshHost(harness);
+      const activation = await readActivationRecord(harness);
+      const db = await harness.controlDBClient('lmdb', {
+        path: harness.layout.controlPath,
+      });
+      const control = { db, tableName: harness.layout.executionLedgerTable };
+      const store = createCoordinatorAuthority(control);
+      // Seed the completed handoff for this fixture with no schedules.
+      const transition = (/** @type {string} */ requestId) =>
+        createCoordinatorQuiescenceBarrier({
+          ...control,
+          localAdmission: { requestId, putRequests: [], conditionChecks: [] },
+        });
+      const { authority } = await store.acquire({
+        appId: APP_ID,
+        coordinatorId: 'source',
+        requestId: 'acquire',
+      });
+      const pause = `local-admission:pause:${paused ? revisionId : REVISION_ID}:0:waw1_${Buffer.alloc(32).toString('base64url')}`;
+      const closed = await transition(pause).close({
+        authority,
+        requestId: pause,
+        predecessor: null,
+      });
+      const requestId = admissionRequestId({
+        action: 'handoff',
+        appId: APP_ID,
+        revisionId,
+        fromRevisionId: REVISION_ID,
+        resetSchedules: [],
+        expectedVersion: closed.barrier.version,
+      });
+      const expected = paused
+        ? closed
+        : await transition(requestId).reopen({
+            authority,
+            requestId,
+            predecessor: closed.barrier,
+          });
+      await store.release({ authority, requestId: 'release' });
+      await db.close();
+
+      await fsp.writeFile(harness.artifactPath, 'unrelated-artifact');
+      await expect(harness.operator.install()).rejects.toThrow();
+      await expect(
+        fsp.lstat(harness.layout.releasesRoot),
+      ).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+      await expect(harness.operator.install()).rejects.toThrow(
+        /Staged the retained rollback release; no service was started/,
+      );
+      expect(harness.state.active).toBe(false);
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      await expect(selected.install()).resolves.toMatchObject({
+        health: 'healthy',
+        activeRevisionId: revisionId,
+        rollbackRevisionId: REVISION_ID,
+      });
+      await expect(readActivationRecord(harness)).resolves.toEqual(activation);
+      const restored = await harness.controlDBClient('lmdb', {
+        path: harness.layout.controlPath,
+        readOnly: true,
+      });
+      try {
+        await expect(
+          createCoordinatorQuiescenceBarrier({ ...control, db: restored }).get({
+            appId: APP_ID,
+          }),
+        ).resolves.toEqual(expected.barrier);
+      } finally {
+        await restored.close();
+      }
+    },
+    30_000,
+  );
 
   it('converges a new desired SEA through an authorized missing ACTIVE source projection', async () => {
     const harness = await createHarness();

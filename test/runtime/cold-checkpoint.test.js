@@ -32,6 +32,12 @@ import {
   createApplicationStateTable,
 } from '../../src/core/lib/db/tables/application-state.js';
 import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+import {
+  createLedgerServiceId,
+  createLedgerServiceLifecycle,
+  createLedgerServiceSessionId,
+} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import {
   createLocalApplicationActivation,
   getLocalApplicationServiceStartFence,
@@ -460,6 +466,79 @@ it('reports an oversized healthy store as a limit, not as corruption', async () 
   await expect(backup()).rejects.toThrow(/size limit exceeded/);
   expect(readdirSync(root)).toEqual(['original']);
 });
+
+it.each([true, false])(
+  'checks the retained admission evidence before export (paused: %s)',
+  async (paused) => {
+    await withLocalAppStorageLayout(layout('original'), () =>
+      withExecutionLedger((ledger, context) =>
+        withExecutionLedgerCoordinatorAuthority({
+          appId,
+          ledger,
+          context,
+          coordinatorId: 'last-resident',
+          async handler(_bound, authority) {
+            const lifecycle = createLedgerServiceLifecycle(context);
+            const serviceId = createLedgerServiceId({ appId });
+            const sessionId = createLedgerServiceSessionId();
+            const started = await lifecycle.start({
+              ...identity,
+              serviceId,
+              sessionId,
+            });
+            const fence = {
+              serviceId,
+              sessionId,
+              generation: started.lifecycle.generation,
+            };
+            await lifecycle.markReady(fence);
+            // Simulate a lost companion watermark. Only a closed barrier
+            // should still depend on it.
+            const transition = (/** @type {string} */ requestId) =>
+              createCoordinatorQuiescenceBarrier({
+                ...context,
+                localAdmission: {
+                  requestId,
+                  putRequests: [],
+                  conditionChecks: [],
+                },
+              });
+            const id = `local-admission:pause:${revisionId}:0:waw1_${'A'.repeat(43)}`;
+            const closed = await transition(id).close({
+              authority,
+              requestId: id,
+              predecessor: null,
+            });
+            if (!paused) {
+              const requestId = `local-admission:resume:${revisionId}:1`;
+              await transition(requestId).reopen({
+                authority,
+                requestId,
+                predecessor: closed.barrier,
+              });
+            }
+            await lifecycle.markStopping(fence);
+            await lifecycle.markStopped(fence);
+          },
+        }),
+      ),
+    );
+    if (paused) {
+      await expect(backup()).rejects.toThrow(/watermark/);
+      expect(existsSync(file)).toBe(false);
+      return;
+    }
+    await expect(
+      backupColdCheckpoint({
+        layout: layout('original'),
+        file,
+        identity: { ...identity, artifactId: `waf1_${'B'.repeat(42)}A` },
+      }),
+    ).rejects.toThrow(/selected executable/);
+    const receipt = await backup();
+    expect(await restore(receipt.manifestSha256)).toEqual(receipt);
+  },
+);
 
 it('names the rollback executable that a restored managed service still needs', async () => {
   await seed();
