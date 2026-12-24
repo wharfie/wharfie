@@ -187,6 +187,47 @@ test('refuses symlinks at both the entry and its parent', async () => {
   expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
 });
 
+test('allows a symlinked project root while rejecting case-mismatched and case-variant excluded paths', async () => {
+  const linkedRoot = path.join(root, 'linked-app');
+  symlinkSync(cwd, linkedRoot, 'dir');
+  const preview = await initApp({ print: true }, linkedRoot);
+  expect(preview.main).toBe('./cli.js');
+
+  mkdirSync(path.join(cwd, 'dist'), { recursive: true });
+  mkdirSync(path.join(cwd, 'src'), { recursive: true });
+  write('dist/cli.js', 'export function main() {}\n');
+  write('node_modules/pkg.js', 'export function main() {}\n');
+  write('src/cli.ts', 'export function main() {}\n');
+  write('wharfie.app.js', 'export function main() {}\n');
+
+  const caseInsensitive = existsSync(path.join(cwd, 'CLI.JS'));
+  const excludedPattern = caseInsensitive
+    ? /excluded from packaged revisions/
+    : /--entry/;
+  for (const entry of ['Dist/cli.js', 'Node_Modules/pkg.js']) {
+    await expect(initApp({ entry, print: true }, cwd)).rejects.toThrow(
+      excludedPattern,
+    );
+  }
+  await expect(
+    initApp({ entry: 'Wharfie.app.js', print: true }, cwd),
+  ).rejects.toThrow(excludedPattern);
+  await expect(
+    initApp({ entry: 'src/CLI.ts', print: true }, cwd),
+  ).rejects.toThrow(/exact on-disk path/);
+});
+
+test('refuses inputs larger than 1 MiB', async () => {
+  write('big.js', `export function main() {}\n//${'a'.repeat(1024 * 1024)}\n`);
+  await expect(initApp({ entry: 'big.js' }, cwd)).rejects.toThrow(/1 MiB/);
+  write(
+    'package.json',
+    JSON.stringify({ ...metadata, pad: 'a'.repeat(1024 * 1024) }),
+  );
+  await expect(initApp({}, cwd)).rejects.toThrow(/1 MiB/);
+  expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+});
+
 test.each([
   '../cli.js',
   '/cli.js',

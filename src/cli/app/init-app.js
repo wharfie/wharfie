@@ -21,15 +21,44 @@ const FUNCTION_NODE_TYPES = new Set([
 
 /** @typedef {Record<string, any>} AstNode */
 
+const MAX_INPUT_BYTES = 1024 * 1024;
+const INPUT_READ_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Read at most MAX_INPUT_BYTES UTF-8 bytes from an open file descriptor so
+ * files that grow after stat or report zero size cannot exceed the input cap.
+ * @param {import('node:fs/promises').FileHandle} handle - Open regular file.
+ * @returns {Promise<string>} - Bounded UTF-8 source text.
+ */
+async function readBoundedUtf8(handle) {
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let total = 0;
+  while (total <= MAX_INPUT_BYTES) {
+    const remaining = MAX_INPUT_BYTES - total + 1;
+    const chunk = Buffer.allocUnsafe(
+      Math.min(INPUT_READ_CHUNK_BYTES, remaining),
+    );
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > MAX_INPUT_BYTES) throw new Error();
+    chunks.push(chunk.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
 /**
  * Read only regular local inputs. Never load a manifest, follow a project
  * symlink, run a package script or resolve imports to discover exports.
  * @param {string} dir - Project root.
  * @param {string} file - Validated project-relative path.
  * @param {string} hint - Recovery instruction, without untrusted file contents.
+ * @param {boolean} [rejectExcluded] - Reject canonical on-disk paths excluded from packaged revisions.
  * @returns {Promise<string>} - Source text.
  */
-async function readInput(dir, file, hint) {
+async function readInput(dir, file, hint, rejectExcluded = false) {
+  let excluded = false;
   try {
     const parts = file.split('/');
     for (let i = 1; i < parts.length; i++) {
@@ -40,20 +69,56 @@ async function readInput(dir, file, hint) {
       }
     }
     const absolutePath = path.join(dir, file);
-    if (!(await fs.lstat(absolutePath)).isFile()) throw new Error();
+    const fileStat = await fs.lstat(absolutePath, { bigint: true });
+    if (!fileStat.isFile()) throw new Error();
+    const noFollow =
+      typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    const nonBlock =
+      typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0;
     const handle = await fs.open(
       absolutePath,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      constants.O_RDONLY | noFollow | nonBlock,
     );
     try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error();
-      return await handle.readFile('utf8');
+      const stat = await handle.stat({ bigint: true });
+      if (
+        !stat.isFile() ||
+        stat.dev !== fileStat.dev ||
+        stat.ino !== fileStat.ino ||
+        stat.size > BigInt(MAX_INPUT_BYTES)
+      ) {
+        throw new Error();
+      }
+      const [realDir, realFile] = await Promise.all([
+        fs.realpath(dir),
+        fs.realpath(absolutePath),
+      ]);
+      const realStat = await fs.lstat(realFile, { bigint: true });
+      if (realStat.dev !== stat.dev || realStat.ino !== stat.ino) {
+        throw new Error();
+      }
+      const realRelative = path
+        .relative(realDir, realFile)
+        .split(path.sep)
+        .join('/');
+      if (rejectExcluded && isSourcePathExcluded(realRelative)) {
+        excluded = true;
+        throw new Error();
+      }
+      if (realRelative !== file) throw new Error();
+      return await readBoundedUtf8(handle);
     } finally {
       await handle.close();
     }
   } catch {
-    throw new Error(`${hint} Use a regular file up to 1 MiB without symlinks.`);
+    if (excluded) {
+      throw new Error(
+        'This path is excluded from packaged revisions. Point --entry at source outside dist, tmp, coverage and dependency directories.',
+      );
+    }
+    throw new Error(
+      `${hint} Use the exact on-disk path to a regular file up to 1 MiB without symlinks.`,
+    );
   }
 }
 
@@ -110,6 +175,7 @@ async function parseEntry(dir, file) {
     dir,
     file,
     'Check --entry and its parent directories.',
+    true,
   );
   try {
     const { code } = await transform(text, {
