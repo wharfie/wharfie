@@ -14,8 +14,17 @@ use the original deployment journal root and exact deployment instance.
   --data-root "$journal_root" --json
 ```
 
-Without `--drain`, an ordinary busy update refuses the switch. With it,
-Wharfie verifies the installed source A and stages B. A's resident atomically
+The source must already support managed drains. If the installed release
+rejects one, the command reports `refused` / `source-retained` with
+`source-rejected-drain`. Nothing changed: admission stays open, and a
+deployment journal returns to its current release. Update that release once
+without `--drain`, when it is idle.
+
+Without `--drain`, an ordinary busy update refuses the switch. A refused
+`deployment update` stays pending in the journal. Before retrying it with
+`--drain`, run `deployment recover` from the current release A.
+
+With `--drain`, Wharfie verifies the installed source A and stages B. A's resident atomically
 records `QUIESCING`, closes fresh admissions and captures its schedule cursors.
 Requests accepted before that transaction still belong to A. Exact replays,
 signals, timers and existing attempts can progress. A fresh submission or
@@ -42,7 +51,9 @@ No controller has to stay running to keep the pause in effect.
   `./app-a wharfie service status --json` and
   `./app-a wharfie inspect --run-id "$run" --json`.
   Supply a required signal or investigate an uncertain
-  effect before retrying. Do not use manual `admission resume` or `handoff`
+  effect before retrying. `deployment exec` refuses a guest with a pending
+  drain, because its service is not settled. Without host access, abandon the
+  drain first, deliver the signal or cancel the run, then drain again. Do not use manual `admission resume` or `handoff`
   to release a managed drain. Independent manual pauses are not adopted.
 - **To abandon before selection changes:** while A is still the selected
   `QUIESCING` source, run `./app-a wharfie service recover --json` or
@@ -64,12 +75,21 @@ No controller has to stay running to keep the pause in effect.
 Before stopping A, Wharfie checks B's sealed schedule policies against the
 captured inventory. A changed, added or removed schedule returns
 `schedule-reset-required` and retains A. This operation never approves a
-reset. Keep the same schedules for a drain. The local handoff limit is 94
-schedules. After the verified switch, B adopts the exact closed generation
+reset. Keep the same schedules for a drain, or approve the change yourself:
+pause A with `admission pause`, wait until it is quiescent, run B's
+`service update` without `--drain`, then B's `admission handoff` with
+`--reset-schedule`. See [pause, drain and switch
+revisions](cli-reference.md#pause-drain-and-switch-revisions). The local
+handoff limit is 94 schedules.
+
+After the verified switch, B adopts the exact closed generation
 and carries each unchanged horizon forward in the same transaction that
 reopens admission. Missed minutes follow the normal schedule policy. A
-restart cannot reset progress to the current minute. Once admission pins a
-revision, use `service update --drain` or `deployment update --drain` for
+restart cannot reset progress to the current minute.
+
+A drain that paused admission pins the revision it reopens. That includes A
+after a schedule refusal, a restoration or an abandoned drain. Once admission
+pins a revision, use `service update --drain` or `deployment update --drain` for
 further revision switches, including returning to a prior executable.
 
 Success requires an independently healthy exact selection **and** open
