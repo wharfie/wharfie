@@ -1388,9 +1388,16 @@ function handleActivityAttemptMessage(state, msg) {
             'The activity runner emitted an incompatible terminal after host cancellation.',
           );
         }
-      } else if (deadlinePassed && componentType !== 'deadline-exceeded') {
+      } else if (
+        deadlinePassed &&
+        componentType !== 'log' &&
+        componentType !== 'deadline-exceeded'
+      ) {
+        // Cooperative cleanup may log until the existing grace expires.
+        // A log neither extends the watchdog nor authorizes effects or an
+        // alternative terminal after expiry.
         throw new Error(
-          'The activity runner emitted a component frame after the host deadline.',
+          'The activity runner emitted an incompatible frame after the host deadline.',
         );
       }
       if (componentType === 'effect-request' && !attempt.handleEffect) {

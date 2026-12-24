@@ -1301,7 +1301,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
     }
   });
 
-  it('enforces a host deadline and returns a verified deadline-exceeded terminal', async () => {
+  it('preserves a cooperative cleanup log before the verified deadline-exceeded terminal', async () => {
     const root = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-function-attempt-deadline-'),
     );
@@ -1316,6 +1316,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
         '  await new Promise((resolve) => {',
         "    runtime.signal.addEventListener('abort', resolve, { once: true });",
         '  });',
+        "  runtime.logger.info('cleaning up after deadline');",
         '  return { shouldNotBeCompleted: true };',
         '}',
       ].join('\n'),
@@ -1339,6 +1340,12 @@ describe('Function Activity Protocol v1 attempt execution', () => {
       );
 
       expect(evidence.status).toBe('deadline-exceeded');
+      expect(evidence.frames.map((frame) => frame.type)).toEqual([
+        'start',
+        'log',
+        'deadline-exceeded',
+      ]);
+      expect(evidence.frames[1].message).toBe('cleaning up after deadline');
       expect(evidence.terminal).toMatchObject({
         type: 'deadline-exceeded',
         error: { code: 'deadline-exceeded' },
