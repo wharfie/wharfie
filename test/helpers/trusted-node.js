@@ -182,7 +182,7 @@ export async function driveResident({
     pollIntervalMs: 10,
     createCommandServer: async ({ handleCommand }) => {
       onCommands?.(async (command, requestId, request) =>
-        handleCommand({ command, requestId, request }),
+        handleCommand({ command, requestId, request }, commandSession),
       );
       return {
         endpoint: 'disabled',

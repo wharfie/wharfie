@@ -335,7 +335,19 @@ describe('trusted workflow dispatch', () => {
   unix(
     'rejects replay while STARTED, blocks a killed worker, then completes fresh work on rejoin',
     async () => {
-      const f = await fixture();
+      /** @type {(() => Promise<void>) | undefined} */
+      let beforeConsume;
+      const f = await fixture(async (tx, write) => {
+        if (
+          beforeConsume &&
+          tx.putRequests?.some(({ record }) => record.status === 'CONSUMED')
+        ) {
+          const close = beforeConsume;
+          beforeConsume = undefined;
+          await close();
+        }
+        await write();
+      });
       try {
         const { bound, token } = await f.acquire();
         await f.registry.enroll(f.grant, token);
@@ -376,6 +388,25 @@ describe('trusted workflow dispatch', () => {
         await expect(
           consume({ ...lease, assignmentId: fixtureId('wtna1') }),
         ).rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+        // Recovery closes *after* the broker's read but before its write.
+        // The worker must still have an unspent lease and no physical entry.
+        const barrier = createCoordinatorQuiescenceBarrier(f.context);
+        beforeConsume = async () => {
+          await barrier.close({
+            authority: token,
+            predecessor: null,
+            requestId: 'recovery-race',
+          });
+        };
+        await expect(consume(lease)).rejects.toThrow(/recovery/);
+        const closed = await barrier.get({ appId });
+        if (closed?.state !== 'CLOSED')
+          throw new Error('Missing recovery cut.');
+        await barrier.reopen({
+          authority: token,
+          predecessor: closed,
+          requestId: 'recovery-resolved',
+        });
         expect(existsSync(join(f.worker, 'entries'))).toBe(false);
         const accepted = await consume(lease);
         await expect(consume(lease)).rejects.toMatchObject({

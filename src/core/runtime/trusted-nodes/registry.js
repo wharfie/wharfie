@@ -4,6 +4,11 @@ import {
   createCoordinatorAuthorityFence,
 } from '../../lib/db/tables/coordinator-authority.js';
 import {
+  createCoordinatorQuiescenceAdmissionFence,
+  createCoordinatorQuiescenceBarrier,
+  createCoordinatorQuiescenceBarrierFence,
+} from '../../lib/db/tables/coordinator-quiescence-barrier.js';
+import {
   EXECUTION_LEDGER_SCHEMA_VERSION,
   assertExactKeys,
   assertPositiveSafeInteger,
@@ -417,33 +422,57 @@ export async function advanceNodeLease(
   )
     throw new TypeError('Invalid trusted node lease.');
   const issued = leaseRecord(grant, lease, 'ISSUED');
-  await db.transactionWrite({
-    tableName,
-    conditionChecks: [
-      authorityCheck(grant, authority),
-      activeGrantCheck(grant),
-      check({
-        run_id: lease.runId,
-        sort_key: getAttemptProjectionSortKey(lease.attemptId),
-        record_type: 'execution_ledger_attempt_projection',
-        schema_version: EXECUTION_LEDGER_SCHEMA_VERSION,
-        invocation_id: lease.invocationId,
-        attempt_id: lease.attemptId,
-        status: 'STARTED',
-        generation: lease.generation,
-        fencing_token: lease.fencingToken,
-        coordinator_epoch: authority.epoch,
-        revision_id: grant.revisionId,
-      }),
-    ],
-    putRequests: [
-      {
-        ...keys,
-        record:
-          phase === 'issue' ? issued : leaseRecord(grant, lease, 'CONSUMED'),
-        conditions: phase === 'issue' ? absent : check(issued).conditions,
-      },
-    ],
-  });
-  return lease.assignmentId;
+  const checks = [
+    authorityCheck(grant, authority),
+    activeGrantCheck(grant),
+    check({
+      run_id: lease.runId,
+      sort_key: getAttemptProjectionSortKey(lease.attemptId),
+      record_type: 'execution_ledger_attempt_projection',
+      schema_version: EXECUTION_LEDGER_SCHEMA_VERSION,
+      invocation_id: lease.invocationId,
+      attempt_id: lease.attemptId,
+      status: 'STARTED',
+      generation: lease.generation,
+      fencing_token: lease.fencingToken,
+      coordinator_epoch: authority.epoch,
+      revision_id: grant.revisionId,
+    }),
+  ];
+  const put = {
+    ...keys,
+    record: phase === 'issue' ? issued : leaseRecord(grant, lease, 'CONSUMED'),
+    conditions: phase === 'issue' ? absent : check(issued).conditions,
+  };
+  // Bind permission to enter the handler to the current generation, not
+  // the one at dispatch. A same-revision local pause may race this write;
+  // a recovery close must win. Never retry an ambiguous write or drop any
+  // of the grant, attempt or one-use conditions when rechecking the barrier.
+  const barriers = createCoordinatorQuiescenceBarrier({ db, tableName });
+  const { appId } = grant;
+  let barrier = await barriers.get({ appId });
+  for (let retry = 0; ; retry++) {
+    assertPlacementAdmission(grant, barrier);
+    const fence = barrier
+      ? createCoordinatorQuiescenceBarrierFence(barrier)
+      : createCoordinatorQuiescenceAdmissionFence({ appId, barrier });
+    try {
+      await db.transactionWrite({
+        tableName,
+        conditionChecks: [...checks, fence],
+        putRequests: [put],
+      });
+      return lease.assignmentId;
+    } catch (error) {
+      if (
+        retry >= 2 ||
+        !(error instanceof Error) ||
+        error.name !== 'ConditionalCheckFailedException'
+      )
+        throw error;
+      const current = await barriers.get({ appId });
+      if (current?.version === barrier?.version) throw error;
+      barrier = current;
+    }
+  }
 }
