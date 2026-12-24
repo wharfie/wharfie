@@ -715,10 +715,64 @@ for (const adapter of getAdapterMatrix()) {
           outputs: [],
           terminal: null,
         });
-        await requestWorkflowLedgerRunCancellation({
-          ledger: reopened,
-          runId,
-          requestId: 'too-late',
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger: reopened,
+            runId,
+            requestId: 'too-late',
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'outcome-uncertain',
+          cancellationDeliveryRequired: false,
+          signalDelivered: false,
+          run: { status: RunStatus.RETIRED_UNKNOWN },
+        });
+        await expect(
+          reopened.requestWorkflowRunCancellation({
+            runId,
+            invocationId: after.workflowCursor.invocationId,
+            cursor: cursorGuard(after.workflowCursor),
+            expectedVersion: after.run.version,
+            expectedGeneration: before.invocations[0].generation,
+            transitionId: 'workflow-cancel:direct-too-late',
+            requestId: 'direct-too-late',
+            reason: {
+              code: 'operator-cancel-requested',
+              name: 'CancellationRequested',
+              message: 'too late',
+              details: {},
+            },
+            actor: { kind: 'local', id: 'operator' },
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'outcome-uncertain',
+          cancellationDeliveryRequired: false,
+          run: { status: RunStatus.RETIRED_UNKNOWN },
+        });
+        await expect(
+          reopened.requestWorkflowRunCancellation({
+            runId,
+            timerId: 'stale-timer',
+            cursor: cursorGuard(after.workflowCursor),
+            expectedVersion: after.run.version,
+            expectedTimerVersion: 1,
+            transitionId: 'workflow-cancel:stale-wait-too-late',
+            requestId: 'stale-wait-too-late',
+            reason: {
+              code: 'operator-cancel-requested',
+              name: 'CancellationRequested',
+              message: 'too late',
+              details: {},
+            },
+            actor: { kind: 'local', id: 'operator' },
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'outcome-uncertain',
+          cancellationDeliveryRequired: false,
+          run: { status: RunStatus.RETIRED_UNKNOWN },
         });
         expect(await reopened.rebuildRun(runId)).toEqual(after);
         const signal = await deliverWorkflowLedgerSignal({
@@ -809,6 +863,63 @@ for (const adapter of getAdapterMatrix()) {
         const retired = await ledger.rebuildRun(runId);
         expect(retired?.run.cancellationRequest).toEqual(
           before.run.cancellationRequest,
+        );
+        // Preserving retained cancellation intent across retirement must keep
+        // exact replay and conflict detection intact.
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger: bound,
+            runId,
+            requestId: 'stop-after-loss',
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'cancellation-requested',
+          cancellationDeliveryRequired: false,
+          signalDelivered: false,
+          run: {
+            status: RunStatus.RETIRED_UNKNOWN,
+            cancellationRequest: { requestId: 'stop-after-loss' },
+          },
+        });
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger: bound,
+            runId,
+            requestId: 'stop-after-loss',
+            actor: { kind: 'different', id: 'actor' },
+          }),
+        ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
+        if (!retired?.workflowCursor) {
+          throw new Error('Missing retired workflow cursor.');
+        }
+        await expect(
+          bound.requestWorkflowRunCancellation({
+            runId,
+            invocationId: retired.workflowCursor.invocationId,
+            cursor: cursorGuard(retired.workflowCursor),
+            expectedVersion: retired.run.version,
+            expectedGeneration: retired.invocations[0].generation,
+            transitionId: 'workflow-cancel:other-after-retire',
+            requestId: 'other-after-retire',
+            reason: {
+              code: 'operator-cancel-requested',
+              name: 'CancellationRequested',
+              message: 'other',
+              details: {},
+            },
+            actor: { kind: 'local', id: 'operator' },
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'cancellation-requested',
+          cancellationDeliveryRequired: false,
+          run: {
+            cancellationRequest: { requestId: 'stop-after-loss' },
+          },
+        });
+        expect((await ledger.rebuildRun(runId))?.run.status).toBe(
+          RunStatus.RETIRED_UNKNOWN,
         );
         const event = retired?.events.at(-1);
         if (!event) throw new Error('Missing retirement.');

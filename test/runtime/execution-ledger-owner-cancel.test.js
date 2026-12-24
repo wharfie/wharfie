@@ -34,7 +34,10 @@ import {
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
 import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
 import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
-import { requestWorkflowLedgerRunCancellation } from '../../src/core/runtime/workflow-ledger-run.js';
+import {
+  requestWorkflowLedgerRunCancellation,
+  runWorkflowLedgerActivity,
+} from '../../src/core/runtime/workflow-ledger-run.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 const EXECUTION_LEDGER_OPERATOR_MODULE_URL = new URL(
@@ -1018,4 +1021,165 @@ describe('execution-ledger local owner cancellation operator', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 20000);
+
+  it.each([
+    { retained: false, outcome: 'outcome-uncertain' },
+    { retained: true, outcome: 'cancellation-requested' },
+  ])(
+    'agrees on $outcome at the resident and on local replay after retirement',
+    async ({ retained, outcome }) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-cancel-'));
+      const configuration = createConfiguration(
+        root,
+        'owner-workflow-cancel-retired',
+      );
+      const appId = 'owner-workflow-cancel-retired-demo';
+      const { db, ledger } = createLedger(configuration);
+      const ownership = createLedgerServiceOwnership({
+        db,
+        tableName: configuration.tableName,
+      });
+      const authorityStore = createCoordinatorAuthority({
+        db,
+        tableName: configuration.tableName,
+      });
+      /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+      let owner;
+      /** @type {Awaited<ReturnType<typeof createLocalOwnerCommandServer>> | undefined} */
+      let server;
+      try {
+        const residentOwner = await acquireLocalLedgerServiceSession({
+          appId,
+          ownership,
+          ownerKind: LedgerServiceOwnerKind.RESIDENT,
+          sessionRoot: configuration.sessionPath,
+        });
+        owner = residentOwner;
+        const acquisition = await authorityStore.acquire({
+          appId,
+          coordinatorId: residentOwner.sessionId,
+          requestId: 'resident-workflow-retired-cancel-acquire',
+        });
+        const residentLedger = ledger.bindCoordinatorAuthority(
+          acquisition.authority,
+        );
+        const runId = await seedRunnableWorkflowRun(residentLedger, {
+          appId,
+          idempotencyKey: 'retired-race-workflow',
+        });
+        const created = await residentLedger.rebuildRun(runId);
+        if (!created?.workflowCursor || !created.invocations[0]) {
+          throw new Error('Expected seeded workflow run.');
+        }
+        await runWorkflowLedgerActivity({
+          ledger: residentLedger,
+          runId,
+          appId,
+          revisionId: REVISION_ID,
+          workflowId: created.workflowCursor.workflowId,
+          planId: created.workflowCursor.planId,
+          invocationId: created.invocations[0].invocationId,
+          activityId: 'work',
+          generation: 0,
+          cursor: {
+            version: created.workflowCursor.version,
+            continuationId: created.workflowCursor.continuationId,
+            stepId: created.workflowCursor.stepId,
+            stepIndex: created.workflowCursor.stepIndex,
+          },
+          actor: { kind: 'local', id: 'test' },
+          executeAttempt: async () => {
+            throw new Error('lost physical transport');
+          },
+        });
+        const blocked = await residentLedger.rebuildRun(runId);
+        const uncertainty = blocked?.events.find(
+          (/** @type {Record<string, any>} */ event) =>
+            event.type === 'workflow-activity-became-uncertain',
+        );
+        if (!blocked || !uncertainty || !blocked.attempts[0]) {
+          throw new Error('Expected blocked uncertain workflow.');
+        }
+        let commands = 0;
+        server = await createLocalOwnerCommandServer({
+          session: residentOwner.commandSession,
+          isCurrentOwner: async () => {
+            const current = await ownership.getOwnership({
+              serviceId: residentOwner.ownership.serviceId,
+            });
+            return (
+              current?.sessionId === residentOwner.ownership.sessionId &&
+              current?.generation === residentOwner.ownership.generation
+            );
+          },
+          handleCommand: async (command) => {
+            // Retire between preflight and owner handling, with or without a
+            // concurrent copy of this request already in the ledger.
+            commands++;
+            const request = {
+              ledger: residentLedger,
+              runId: command.request.runId,
+              requestId: command.requestId,
+              actor: { kind: 'local-owner-command', id: appId },
+            };
+            const before = retained
+              ? await requestWorkflowLedgerRunCancellation(request)
+              : blocked;
+            await residentLedger.retireUnknownWorkflowActivity({
+              actor: { kind: 'local', id: 'operator' },
+              decision: {
+                runId,
+                requestId: 'retire-before-owner-cancel',
+                expectedVersion: before.run.version,
+                attemptId: blocked.attempts[0].attemptId,
+                uncertaintyEventId: uncertainty.event_id,
+                effectCheckRef: 'checked-domain',
+                reason: 'verified stopped',
+                runnerStopped: true,
+                helpersStopped: true,
+                noTranscript: true,
+              },
+            });
+            const result = await requestWorkflowLedgerRunCancellation(request);
+            if (!result.invocation) {
+              throw new Error('Expected workflow invocation projection.');
+            }
+            return {
+              outcome: result.outcome,
+              delivery: result.signalDelivered
+                ? 'started'
+                : result.cancellationDeliveryRequired
+                  ? 'not-delivered'
+                  : 'not-required',
+              runStatus: result.run.status,
+              invocationStatus: result.invocation.status,
+            };
+          },
+        });
+
+        const requestId = 'cancel-racing-retirement';
+        const cancel = () =>
+          externalCancellationResult({ runId, requestId, configuration });
+        const response = await cancel();
+        expect(response).toEqual({
+          schemaVersion: 1,
+          kind: 'wharfie.execution-ledger.cancel',
+          runId,
+          requestId,
+          outcome,
+          delivery: 'not-required',
+          runStatus: RunStatus.RETIRED_UNKNOWN,
+          invocationStatus: InvocationStatus.UNCERTAIN,
+        });
+        await expect(cancel()).resolves.toEqual(response);
+        expect(commands).toBe(1);
+      } finally {
+        await server?.close();
+        await owner?.release();
+        await db.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    20000,
+  );
 });

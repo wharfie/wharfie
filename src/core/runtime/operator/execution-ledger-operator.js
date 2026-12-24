@@ -1673,14 +1673,16 @@ export async function recoverStoppedManagedEffectsAtOperatorBoundary(options) {
  * @returns {'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain'|undefined} - Local no-delivery classification.
  */
 function classifyNonDeliverableCancellation(view) {
-  if (view.run.status === RunStatus.RETIRED_UNKNOWN) {
-    return OwnerCancellationOutcome.OUTCOME_UNCERTAIN;
-  }
-  if (isTerminalRun(view.run)) {
+  if (
+    isTerminalRun(view.run) ||
+    view.run.status === RunStatus.RETIRED_UNKNOWN
+  ) {
     if (view.run.trigger?.kind === 'workflow' && view.run.cancellationRequest) {
       return OwnerCancellationOutcome.CANCELLATION_REQUESTED;
     }
-    return OwnerCancellationOutcome.TERMINAL_AUTHORITATIVE;
+    return view.run.status === RunStatus.RETIRED_UNKNOWN
+      ? OwnerCancellationOutcome.OUTCOME_UNCERTAIN
+      : OwnerCancellationOutcome.TERMINAL_AUTHORITATIVE;
   }
   const invocation = getCancellationInvocation(view);
   if (view.run.status === 'BLOCKED' && invocation?.status === 'UNCERTAIN') {
@@ -3347,7 +3349,10 @@ function cancellationMessage(response) {
     response.outcome === OwnerCancellationOutcome.CANCELLATION_REQUESTED &&
     response.delivery === 'not-required'
   ) {
-    return 'Cancellation is durably authoritative; no physical attempt delivery is required.';
+    if (response.runStatus === RunStatus.RETIRED_UNKNOWN) {
+      return 'The cancellation request was recorded before retirement. The run outcome remains unknown.';
+    }
+    return 'The cancellation request is durably recorded; no physical attempt delivery is required.';
   }
   if (response.outcome === OwnerCancellationOutcome.CANCELLATION_REQUESTED) {
     return 'Cancellation is durably recorded; this command did not start signal delivery.';

@@ -1015,6 +1015,10 @@ attempt and uncertain cursor are retained. Inspection shows the handoff
 identities and time; the private reason and check reference remain in the
 ledger. Verify both upgrade and rollback readers support this status.
 
+After retirement, `cancel` reports `outcome-uncertain` unless a cancellation
+request was already recorded. In that case it replays `cancellation-requested`.
+Neither response delivers a signal or establishes how the attempt ended.
+
 ## Reconcile an uncertain effect
 
 `reconcile-effect` is distinct from transcript-backed `reconcile`. It requires

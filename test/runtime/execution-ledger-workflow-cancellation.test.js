@@ -603,14 +603,26 @@ for (const adapter of getAdapterMatrix()) {
             BASE_TIME + 2,
           );
           const deadline = started.startFrame.deadlineUnixMs;
-          const intent = await ledger.requestWorkflowRunCancellation(
-            cancellationRequest(
-              runId,
-              started,
-              `${label}-cancel`,
-              when === 'before' ? deadline - 1 : deadline,
-            ),
+          const cancelInput = cancellationRequest(
+            runId,
+            started,
+            `${label}-cancel`,
+            when === 'before' ? deadline - 1 : deadline,
           );
+          const intent =
+            await ledger.requestWorkflowRunCancellation(cancelInput);
+          expect(intent).toMatchObject({
+            applied: true,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: when === 'before',
+          });
+          await expect(
+            ledger.requestWorkflowRunCancellation(cancelInput),
+          ).resolves.toMatchObject({
+            applied: false,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+          });
           const cancel = cancelledEvidence(
             started.startFrame,
             CANCELLATION_REASON,

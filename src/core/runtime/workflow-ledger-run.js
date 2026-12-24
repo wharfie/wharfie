@@ -53,7 +53,7 @@ export const WORKFLOW_LEDGER_ACTIVE_CANCELLATION_PORT_VERSION = 1;
  */
 
 /**
- * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'owner-not-ready', cancellationDeliveryRequired: boolean, signalDelivered: boolean, run: Record<string, any>, workflowCursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>, receipt?: Record<string, any>}} WorkflowLedgerCancellationResult
+ * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain'|'owner-not-ready', cancellationDeliveryRequired: boolean, signalDelivered: boolean, run: Record<string, any>, workflowCursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>, receipt?: Record<string, any>}} WorkflowLedgerCancellationResult
  */
 
 /**
@@ -533,7 +533,7 @@ function withCurrentActivation(target, current) {
 
 /**
  * @param {{run: Record<string, any>, cursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>}} current - Verified workflow state.
- * @param {'terminal-authoritative'|'owner-not-ready'} outcome - Non-mutating result class.
+ * @param {'terminal-authoritative'|'outcome-uncertain'|'owner-not-ready'} outcome - Non-mutating result class.
  * @returns {WorkflowLedgerCancellationResult} - Public cancellation result.
  */
 function nonAppliedCancellationResult(current, outcome) {
@@ -600,12 +600,9 @@ function retainedCancellationResult(current, request) {
 function isTerminalWorkflowWithoutCancellationRequest(current) {
   return (
     !current.run.cancellationRequest &&
-    [
-      RunStatus.COMPLETED,
-      RunStatus.FAILED,
-      RunStatus.CANCELLED,
-      RunStatus.RETIRED_UNKNOWN,
-    ].includes(current.run.status)
+    [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED].includes(
+      current.run.status,
+    )
   );
 }
 
@@ -626,6 +623,9 @@ async function persistWorkflowLedgerRunCancellation(options) {
     }
     if (current.run.cancellationRequest) {
       return retainedCancellationResult(current, options);
+    }
+    if (current.run.status === RunStatus.RETIRED_UNKNOWN) {
+      return nonAppliedCancellationResult(current, 'outcome-uncertain');
     }
     if (isTerminalWorkflowWithoutCancellationRequest(current)) {
       return nonAppliedCancellationResult(current, 'terminal-authoritative');
@@ -1429,6 +1429,8 @@ export async function runWorkflowLedgerActivity(options) {
     }
   };
 
+  const deadlineUnixMs = started.startFrame.deadlineUnixMs;
+
   /**
    * Persist exactly one request identity and deliver its retained reason only
    * when this append owns the newly accepted STARTED cancellation decision.
@@ -1452,6 +1454,7 @@ export async function runWorkflowLedgerActivity(options) {
       authorizedPort: activeCancellationPort,
     }).then((result) => {
       let signalDelivered = false;
+      const persistedRequest = result.run.cancellationRequest;
       if (
         cancellationPortLive &&
         result.cancellationDeliveryRequired &&
@@ -1460,10 +1463,15 @@ export async function runWorkflowLedgerActivity(options) {
         result.invocation?.status === InvocationStatus.RUNNING &&
         result.attempt?.status === AttemptStatus.STARTED &&
         isSameAttempt(result.attempt, attempt) &&
-        result.run.cancellationRequest?.requestId === requestId &&
-        !attemptController.signal.aborted
+        persistedRequest?.requestId === requestId &&
+        !attemptController.signal.aborted &&
+        // Persistence can straddle the deadline. Check both clocks immediately
+        // before signalling the attempt, even if the append required delivery.
+        (deadlineUnixMs === undefined ||
+          (persistedRequest.requestedAt < deadlineUnixMs &&
+            Date.now() < deadlineUnixMs))
       ) {
-        attemptController.abort(result.run.cancellationRequest.reason);
+        attemptController.abort(persistedRequest.reason);
         signalDelivered = true;
       }
       return /** @type {WorkflowLedgerCancellationResult} */ ({

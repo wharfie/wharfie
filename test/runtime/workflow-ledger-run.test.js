@@ -241,8 +241,13 @@ async function waitForAbort(signal) {
   });
 }
 
-/** @param {string} label - Isolated scenario name. @param {(context: LedgerContext) => Promise<void>} body - Test body. @param {WorkflowDefinition} [definition] - Workflow definition. */
-async function withLedger(label, body, definition = DEFINITION) {
+/** @param {string} label - Isolated scenario name. @param {(context: LedgerContext) => Promise<void>} body - Test body. @param {WorkflowDefinition} [definition] - Workflow definition. @param {() => number} [now] - Ledger clock. */
+async function withLedger(
+  label,
+  body,
+  definition = DEFINITION,
+  now = createClock(),
+) {
   const directory = mkdtempSync(join(tmpdir(), 'wharfie-workflow-run-'));
   const db = createVanillaDB({ path: join(directory, 'control') });
   const payloadStore = createLocalExecutionPayloadStore({
@@ -261,7 +266,7 @@ async function withLedger(label, body, definition = DEFINITION) {
     db,
     tableName: context.tableName,
     payloadStore,
-    now: createClock(),
+    now,
   });
   const runId = createWorkflowRunId({
     appId: APP_ID,
@@ -2051,6 +2056,103 @@ describe('workflow ledger activity runner', () => {
       { steps: [{ ...step, timeoutMs: 1 }, TWO_STEP_DEFINITION.steps[1]] },
     );
   });
+
+  test.each([
+    { persisted: -2, delivery: -1, required: true, delivered: true },
+    { persisted: -1, delivery: 0, required: true, delivered: false },
+    { persisted: 0, delivery: -1, required: false, delivered: false },
+    { persisted: 1, delivery: 2, required: false, delivered: false },
+  ])(
+    'checks cancellation at both boundaries (persistence $persisted ms, delivery $delivery ms relative to deadline)',
+    async ({ persisted, delivery, required, delivered }) => {
+      const step = DEFINITION.steps[0];
+      if (step.kind !== 'activity')
+        throw new Error('Expected an activity step.');
+      let ledgerNow = 1_710_000_000_000;
+      const requestId = 'timed-cancellation';
+      await withLedger(
+        `timed-cancel-${persisted}-${delivery}`,
+        async ({ ledger, runId, created }) => {
+          /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+          let port;
+          const outcome = await runWorkflowLedgerActivity(
+            runOptions(ledger, created, runId, {
+              ownerCancellation: OWNER_CANCELLATION,
+              registerActiveWorkflowCancellationPort: (candidate) => {
+                port = candidate;
+              },
+              executeAttempt: async (
+                /** @type {ActivityStartFrame} */ start,
+                /** @type {{signal: AbortSignal}} */ { signal },
+              ) => {
+                const deadline = start.deadlineUnixMs;
+                ledgerNow = deadline + persisted;
+                const clock = jest
+                  .spyOn(Date, 'now')
+                  .mockReturnValue(deadline + delivery);
+                try {
+                  const result = await requestWorkflowLedgerRunCancellation({
+                    ledger,
+                    runId,
+                    requestId,
+                    activeCancellationPort: port,
+                  });
+                  expect(result).toMatchObject({
+                    applied: true,
+                    outcome: 'cancellation-requested',
+                    cancellationDeliveryRequired: required,
+                    signalDelivered: delivered,
+                    run: {
+                      cancellationRequest: {
+                        requestId,
+                        requestedAt: ledgerNow,
+                      },
+                    },
+                  });
+                  expect(signal.aborted).toBe(delivered);
+                } finally {
+                  clock.mockRestore();
+                }
+                if (signal.aborted)
+                  return cancelledEvidence(start, signal.reason);
+                ledgerNow = Math.max(ledgerNow, deadline);
+                return runNodeActivityAttempt({
+                  startFrame: start,
+                  now: () => ledgerNow,
+                  handler: () => 'unexpected',
+                });
+              },
+            }),
+          );
+          expect(outcome).toMatchObject({
+            disposition: delivered ? 'cancelled' : 'failed',
+            run: {
+              status: delivered ? RunStatus.CANCELLED : RunStatus.FAILED,
+              cancellationRequest: { requestId },
+            },
+            attempt: {
+              terminal: { type: delivered ? 'cancelled' : 'deadline-exceeded' },
+            },
+          });
+          await expect(
+            requestWorkflowLedgerRunCancellation({
+              ledger,
+              runId,
+              requestId,
+              ...OWNER_CANCELLATION,
+            }),
+          ).resolves.toMatchObject({
+            applied: false,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            signalDelivered: false,
+          });
+        },
+        { steps: [{ ...step, timeoutMs: 500 }] },
+        () => ledgerNow,
+      );
+    },
+  );
 
   test('blocks an unsupported deadline claim without a budget or transcript', async () => {
     await withLedger(

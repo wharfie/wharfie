@@ -339,7 +339,7 @@ const WORKFLOW_ATTEMPT_UNCERTAINTY_REASON_RESERVE = Object.freeze({
  * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', receipt?: Record<string, any>, run: Record<string, any>, invocation: Record<string, any>, attempt?: Record<string, any>}} ManualCancellationResult
  */
 /**
- * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative', cancellationDeliveryRequired: boolean, receipt?: Record<string, any>, run: Record<string, any>, workflowCursor: Record<string, any>, invocation: Record<string, any>, attempt?: Record<string, any>}} WorkflowCancellationResult
+ * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', cancellationDeliveryRequired: boolean, receipt?: Record<string, any>, run: Record<string, any>, workflowCursor: Record<string, any>, invocation: Record<string, any>, attempt?: Record<string, any>}} WorkflowCancellationResult
  */
 
 /**
@@ -10190,11 +10190,11 @@ function cancellationNoMutationResult(state, invocation, attempt, outcome) {
 
 /**
  * Return a cursor-aware no-mutation cancellation result for an aggregate
- * whose terminal state already won the run-head race.
+ * whose terminal or retired-unknown state already won the run-head race.
  * @param {Record<string, any>} state - Verified folded workflow state.
  * @param {Record<string, any>} invocation - Current cursor-bound invocation.
  * @param {Record<string, any> | undefined} attempt - Current generation attempt.
- * @returns {WorkflowCancellationResult} - Current terminal authority.
+ * @returns {WorkflowCancellationResult} - Current terminal or unknown authority.
  */
 function workflowCancellationNoMutationResult(state, invocation, attempt) {
   if (!state.workflowCursor) {
@@ -10203,9 +10203,13 @@ function workflowCancellationNoMutationResult(state, invocation, attempt) {
       'workflow cancellation result cursor is unavailable',
     );
   }
+  /** @type {WorkflowCancellationResult} */
   const result = {
-    applied: /** @type {const} */ (false),
-    outcome: /** @type {const} */ ('terminal-authoritative'),
+    applied: false,
+    outcome:
+      state.run.status === RunStatus.RETIRED_UNKNOWN
+        ? 'outcome-uncertain'
+        : 'terminal-authoritative',
     cancellationDeliveryRequired: false,
     run: cloneJsonObject(state.run, 'run result'),
     workflowCursor: cloneJsonObject(
@@ -10215,10 +10219,7 @@ function workflowCancellationNoMutationResult(state, invocation, attempt) {
     invocation: cloneJsonObject(invocation, 'invocation result'),
   };
   if (attempt) {
-    /** @type {Record<string, any>} */ (result).attempt = cloneJsonObject(
-      attempt,
-      'attempt result',
-    );
+    result.attempt = cloneJsonObject(attempt, 'attempt result');
   }
   return result;
 }
@@ -11444,13 +11445,15 @@ export function createExecutionLedger({
       !hasSameCanonicalJson(workflowCursorGuard(cursor), guard)
     ) {
       if (
-        [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED].includes(
-          state.run.status,
-        )
+        TERMINAL_RUN_STATUSES.has(state.run.status) ||
+        state.run.status === RunStatus.RETIRED_UNKNOWN
       ) {
         return {
           applied: false,
-          outcome: 'terminal-authoritative',
+          outcome:
+            state.run.status === RunStatus.RETIRED_UNKNOWN
+              ? 'outcome-uncertain'
+              : 'terminal-authoritative',
           cancellationDeliveryRequired: false,
           run: cloneJsonObject(state.run, 'workflow cancellation run result'),
           workflowCursor: cloneJsonObject(
@@ -17275,6 +17278,9 @@ export function createExecutionLedger({
       if (raced.result) return raced.result;
       throw error;
     }
+    const beforeDeadline =
+      currentAttempt?.deadlineUnixMs === undefined ||
+      cancellationRequest.requestedAt < currentAttempt.deadlineUnixMs;
     return /** @type {WorkflowCancellationResult} */ ({
       ...result,
       ...(result.attempt || !currentAttempt
@@ -17286,7 +17292,9 @@ export function createExecutionLedger({
             ),
           }),
       outcome: 'cancellation-requested',
-      cancellationDeliveryRequired: Boolean(result.applied && isStarted),
+      cancellationDeliveryRequired: Boolean(
+        result.applied && isStarted && beforeDeadline,
+      ),
     });
   }
 
