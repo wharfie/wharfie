@@ -748,6 +748,50 @@ it.each(['pause', 'handoff'])(
   },
 );
 
+it('preserves durable-work refusal reason and quiescence report if activation recovery retains the source', async () => {
+  const h = await fixture();
+  let calls = 0;
+  const listRuns = h.ledger.listRuns.bind(h.ledger);
+  const reportSpy = jest
+    .spyOn(h.ledger, 'listRuns')
+    .mockImplementation(async (input) => {
+      calls += 1;
+      if (calls === 1) return { items: [] };
+      if (calls === 2) {
+        return {
+          items: [
+            {
+              runId: 'late-run',
+              appId,
+              revisionId: h.a.release.revisionId,
+              kind: 'workflow',
+              status: 'RUNNING',
+              version: 1,
+              lastSequence: 1,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        };
+      }
+      return await listRuns(input);
+    });
+  try {
+    await expect(h.run()).resolves.toMatchObject({
+      requestStatus: 'refused',
+      settledOutcome: 'source-retained',
+      reason: 'durable-work',
+      quiescence: { blockerCount: 1, blockers: [{ runId: 'late-run' }] },
+      activation: { selected: h.a.release },
+    });
+    expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+      h.a.release.revisionId,
+    );
+  } finally {
+    reportSpy.mockRestore();
+  }
+});
+
 it.each([false, true])(
   'reopens only the proven ACTIVE revision after interruption (failed target: %s)',
   async (failed) => {

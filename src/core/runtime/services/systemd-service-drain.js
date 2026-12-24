@@ -308,6 +308,7 @@ export async function drainSystemdService(options) {
             run.status === 'BLOCKED' || run.revisionId !== source.revisionId,
         );
         if (blocked || remaining() <= 0) {
+          await runtime.suspendControl();
           return {
             operation,
             activation: current,
@@ -328,6 +329,7 @@ export async function drainSystemdService(options) {
       }
     }
   }
+  let quiescence = null;
   if (current.phase !== 'ACTIVE') {
     if (!forward && !same(current.desired, source)) {
       throw new Error(
@@ -335,8 +337,13 @@ export async function drainSystemdService(options) {
       );
     }
     const result = await coordinator.recover({ appId });
-    if (result.requestStatus !== 'fulfilled') return { ...result, operation };
+    if (result.requestStatus !== 'fulfilled') {
+      await runtime.suspendControl();
+      return { ...result, operation };
+    }
     current = result.activation;
+    reason ??= result.reason ?? null;
+    quiescence = result.quiescence ?? null;
   }
   const outcome = current.lastTransition?.outcome;
   const release = outcome === 'target-active' ? drain.target : source;
@@ -375,6 +382,7 @@ export async function drainSystemdService(options) {
     operation,
     activation: current,
     reason,
+    ...(quiescence ? { quiescence } : {}),
     requestStatus: fulfilled
       ? 'fulfilled'
       : outcome === 'source-restored'
