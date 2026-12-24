@@ -16,7 +16,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { compileApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
 import { initApp } from '../../../src/cli/app/init-app.js';
+import { loadApp } from '../../../src/cli/app/load-app.js';
 
 const repo = fileURLToPath(new URL('../../..', import.meta.url));
 /** @type {string} */
@@ -247,6 +249,9 @@ test.each([
   'export default function main() {}',
   'export declare function main(): void;',
   'export const main = 42;',
+  'export const main = 42 as unknown as () => void;',
+  'export const main = (function* () {}) as unknown as () => void;',
+  'const run = () => {}; export const main = run satisfies () => void;',
   'export function* main() {}',
   'export function PRIVATE(',
 ])('requires a real direct function export: %s', async (text) => {
@@ -376,6 +381,42 @@ test('removes a partial manifest so a failed write can be retried', () => {
   expect(failed.stderr).toMatch(/Could not create.*free space/);
   expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
   expect(app('init').status).toBe(0);
+}, 60_000);
+
+test('accepts TypeScript satisfies/as function exports and compiler-supported decorator syntax', async () => {
+  write(
+    'typed.ts',
+    `
+    function dec<T>(target: T) { return target; }
+    @dec
+    class LabelFormat {
+      accessor prefix = 'Label: ';
+    }
+    type CliFn = (argv?: string[]) => void;
+    type Adapter = (args: readonly string[]) => { name: string };
+    type Activity = (input: { name: string }) => string;
+    export const toDurableInput = ((args: readonly string[]) => ({
+      name: args.join(' '),
+    })) satisfies Adapter;
+    export const makeLabel = ((input: { name: string }) =>
+      new LabelFormat().prefix + input.name) as Activity;
+    export const main = ((argv = process.argv) => {
+      process.stdout.write(makeLabel(toDurableInput(argv.slice(2))) + '\\n');
+    }) satisfies CliFn;
+  `,
+  );
+  const created = await initApp(
+    { entry: './typed.ts', durable: 'makeLabel' },
+    cwd,
+  );
+  expect(created.main).toBe('./typed.ts');
+  const loaded = await loadApp({ dir: cwd });
+  const revision = await compileApplicationRevision({
+    appDir: loaded.appDir,
+    manifest: loaded.manifest,
+  });
+  expect(revision.contract.cli.entrypoint.path).toBe('typed.ts');
+  expect(revision.contract.activities.task.entrypoint.export).toBe('makeLabel');
 }, 60_000);
 
 test('refuses incomplete or ambiguous workflow handoffs', async () => {
