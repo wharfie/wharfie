@@ -4605,17 +4605,32 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * @param {Readonly<Record<string, any>>} installation - Exact selected receipt.
    * @param {Readonly<Record<string, any>>} integrity - Verified bytes.
+   * @param {{repairInactive?: boolean}} [options] - Allow an existing ACTIVE selection to be repaired after an automatic restart stops.
    * @returns {Promise<'healthy'|'failed'>} - Definitive activation result.
    */
-  async function waitForActivationOutcome(installation, integrity) {
+  async function waitForActivationOutcome(
+    installation,
+    integrity,
+    options = {},
+  ) {
     const attempts = Math.ceil(startTimeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + startTimeoutMs;
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       last = await observeInstallation(installation, { integrity, deadline });
       if (last.health === 'healthy') return 'healthy';
-      if (last.health === 'failed' || last.health === 'stopped')
+      // A killed resident cannot clear its durable READY. That can leave a
+      // definitively inactive unit degraded even after auto-restart ends.
+      if (
+        last.health === 'failed' ||
+        last.health === 'stopped' ||
+        (options.repairInactive &&
+          last.integrity.status === 'verified' &&
+          last.systemd.activeState === 'inactive' &&
+          last.systemd.mainPid === 0)
+      ) {
         return 'failed';
+      }
       const remaining = deadline - monotonicNow();
       if (remaining <= 0) break;
       if (attempt + 1 < attempts) {
@@ -4757,22 +4772,31 @@ export function createSystemdUserServiceOperator(options = {}) {
             'Systemd loaded different or stale wiring while activation tried to stop the service.',
           );
         }
-        const failed =
+        const wasFailed =
           systemd.activeState === 'failed' || systemd.result === 'failed';
+        let stopped = systemd;
         if (systemd.activeState !== 'inactive') {
           // The stopping resident would cut a connection through its host.
           await suspendControl();
           await systemctl(['stop', context.layout.unitName]);
+          stopped = await readSystemd(context.layout, stopTimeoutMs);
+        }
+        // A failed unit can stay failed after stop, and a running resident can
+        // fail during stop. Clear that state (and the start-rate counter)
+        // before requiring inactivity, only on the same managed unit.
+        if (wasFailed || stopped.activeState === 'failed') {
+          if (!hasExpectedStopUnit(stopped)) {
+            throw new Error(
+              'Systemd activation cannot reset failure on different unit wiring.',
+            );
+          }
+          await systemctl(['reset-failed', context.layout.unitName]);
+        }
+        if (stopped.activeState !== 'inactive') {
           await waitForSystemdInactive(
             { layout: context.layout },
             stopTimeoutMs,
           );
-        }
-        if (failed) {
-          // reset-failed also clears systemd's start-rate counter. Without it,
-          // a retry-safe desired-state operation can remain stuck after the
-          // selected unit reaches start-limit-hit.
-          await systemctl(['reset-failed', context.layout.unitName]);
         }
       },
 
@@ -4943,12 +4967,20 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * @typedef {object} LockedActivationRuntime
+   * @property {ReturnType<typeof createLocalApplicationActivation>} activation - Durable selection.
+   * @property {Readonly<Record<string, Function>>} coordinator - Activation operations.
+   * @property {Readonly<Record<string, Function>>} driver - Physical host operations.
+   * @property {() => Promise<void>} suspendControl - Release the store, retaining the operation lock.
+   */
+
+  /**
    * Hold one kernel lock across the activation DB, quiescence ledger, and all
    * physical host effects. The converger receives a no-op nested lock adapter
    * so it cannot recursively acquire the same kernel address.
    * @template T
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {(runtime: {activation: ReturnType<typeof createLocalApplicationActivation>, coordinator: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>}) => Promise<T>} handler - Locked operation.
+   * @param {(runtime: LockedActivationRuntime) => Promise<T>} handler - Locked operation.
    * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string}} [runtimeOptions] - First-install host preflight and safe replay guidance.
    * @returns {Promise<T>} - Converged result.
    */
@@ -5022,7 +5054,12 @@ export function createSystemdUserServiceOperator(options = {}) {
           ...driver,
         });
         try {
-          return await handler({ activation, coordinator, driver });
+          return await handler({
+            activation,
+            coordinator,
+            driver,
+            suspendControl: suspend,
+          });
         } catch (error) {
           let current;
           try {
@@ -5236,11 +5273,28 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Systemd may start a successor during the artifact hashes and host probes.
+   * Keep the operation lock, but release the store as soon as we have the
+   * ACTIVE selection so the successor can acquire LMDB and publish STARTING.
+   * The activation driver reopens access on demand for subsequent operations.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
+   * @param {string} appId - Application identity.
+   * @returns {Promise<Readonly<Record<string, any>> | null>} - Durable selection, if present.
+   */
+  async function readConvergenceSelection(runtime, appId) {
+    const current = await runtime.activation.get({ appId });
+    if (current?.phase === LocalApplicationActivationPhase.ACTIVE) {
+      await runtime.suspendControl();
+    }
+    return current;
+  }
+
+  /**
    * Reproject an intentionally uninstalled ACTIVE selection without changing
    * activation record version or selection generation. The retained release
    * is the only target accepted; switching artifacts is `update`.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {{activation: ReturnType<typeof createLocalApplicationActivation>, driver: Readonly<Record<string, Function>>}} runtime - Locked activation runtime.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE state.
    * @param {{requireInvokingRelease?: boolean, recoveryRemediation?: string}} [options] - Reprojection authority and safe replay guidance.
    * @returns {Promise<Readonly<Record<string, any>>>} - Synthetic activation result.
@@ -5286,7 +5340,14 @@ export function createSystemdUserServiceOperator(options = {}) {
       const observed = await observeInstallation(verified.installation, {
         integrity: verified.integrity,
       });
-      if (
+      if (observed.health === 'starting') {
+        needsRepair =
+          (await waitForActivationOutcome(
+            verified.installation,
+            verified.integrity,
+            { repairInactive: true },
+          )) === 'failed';
+      } else if (
         observed.health === 'stopped' ||
         observed.health === 'failed' ||
         observed.health === 'degraded'
@@ -5445,7 +5506,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Re-prove and, when necessary, repair an ACTIVE source projection before
    * beginning an update to a different invoking release.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
-   * @param {{activation: ReturnType<typeof createLocalApplicationActivation>, driver: Readonly<Record<string, Function>>}} runtime - Locked activation runtime.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE activation.
    * @param {{repairAuthorizedSource?: boolean, repairRecoveryRemediation?: string}} [options] - Whether target convergence may resume a receipt-backed source repair and its safe replay guidance.
    * @returns {Promise<void>} - Resolves after the source projection is safe.
@@ -5493,9 +5554,10 @@ export function createSystemdUserServiceOperator(options = {}) {
     return await withLockedActivation(
       context,
       async (runtime) => {
-        const current = await runtime.activation.get({
-          appId: context.pair.runtime.appId,
-        });
+        const current = await readConvergenceSelection(
+          runtime,
+          context.pair.runtime.appId,
+        );
         const artifact = await inspectBytes(artifactPath);
         const target = Object.freeze({
           artifactId: artifact.artifactId,
@@ -5552,13 +5614,14 @@ export function createSystemdUserServiceOperator(options = {}) {
     return await withLockedActivation(
       context,
       async (runtime) => {
+        let current = await readConvergenceSelection(
+          runtime,
+          context.pair.runtime.appId,
+        );
         const artifact = await inspectBytes(artifactPath);
         const target = Object.freeze({
           artifactId: artifact.artifactId,
           revisionId: context.pair.runtime.revisionId,
-        });
-        let current = await runtime.activation.get({
-          appId: context.pair.runtime.appId,
         });
         let result;
 
@@ -5600,9 +5663,10 @@ export function createSystemdUserServiceOperator(options = {}) {
               target,
             );
           }
-          current = await runtime.activation.get({
-            appId: context.pair.runtime.appId,
-          });
+          current = await readConvergenceSelection(
+            runtime,
+            context.pair.runtime.appId,
+          );
           if (
             recoveringTarget &&
             hasSameReleaseReference(recoveringTarget, target) &&
