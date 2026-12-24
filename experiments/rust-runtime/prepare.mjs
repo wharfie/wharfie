@@ -72,15 +72,22 @@ try {
       ),
     `Build on a declared ${appId} target`,
   );
+  for (const key of ['schedules', 'webhooks']) {
+    assert.ok(
+      !Object.hasOwn(app.manifest, key),
+      `${appId}: the Rust resident does not support ${key}`,
+    );
+  }
   const modules = new Set([cli.entrypoint.path]);
-  const supported = Object.create(null);
   for (const [id, activity] of Object.entries(activities)) {
     assert.ok(
       activity.uncertainty === undefined,
       `Activity ${id}: the Rust resident does not support uncertainty policies`,
     );
-    if (activity.externalPackages !== undefined) continue;
-    supported[id] = activity;
+    assert.ok(
+      activity.externalPackages === undefined,
+      `Activity ${id}: the Rust resident does not support externalPackages`,
+    );
     modules.add(activity.entrypoint.path);
   }
   for (const [workflowId, definition] of Object.entries(workflows)) {
@@ -94,10 +101,6 @@ try {
       assert.ok(
         step.timeoutMs === undefined,
         `Workflow ${workflowId}, step ${step.id}: the Rust resident does not support timeoutMs`,
-      );
-      assert.ok(
-        Object.hasOwn(supported, step.activity),
-        `${step.activity}: external packages are unsupported`,
       );
     }
   }
@@ -158,7 +161,7 @@ try {
     appId,
     revisionId,
     cli,
-    activities: supported,
+    activities,
     plans,
   });
   await writeFile(

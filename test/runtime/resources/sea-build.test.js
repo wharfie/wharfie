@@ -136,6 +136,58 @@ describe('SeaBuild', () => {
     }
   });
 
+  it('removes guarded module startup from both bundles without a warning', async () => {
+    const { default: FunctionResource } =
+      await import('../../../src/core/resources/builds/function-resource.js');
+    const { default: SeaBuild } =
+      await import('../../../src/core/resources/builds/sea-build.js');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const buildDir = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-guarded-startup-'),
+    );
+    const modulePath = path.join(buildDir, 'cli.js');
+    const source =
+      "export const main = () => 'kept';\nif (import.meta.main) globalThis.removedStartup = main();\n";
+    try {
+      await fsp.writeFile(modulePath, source);
+      const activity = new FunctionResource({
+        name: 'guarded-activity',
+        properties: {
+          functionName: 'guarded-activity',
+          entrypoint: { path: modulePath, export: 'main' },
+          buildTarget: {
+            nodeVersion: process.versions.node,
+            platform: process.platform,
+            architecture: process.arch,
+            ...(process.platform === 'linux' ? { libc: 'glibc' } : {}),
+          },
+        },
+      });
+      const sea = new SeaBuild({
+        name: 'guarded-sea',
+        properties: {
+          entryCode: `import { main } from './cli.js';\nglobalThis.result = main();`,
+          resolveDir: buildDir,
+          nodeBinaryPath: process.execPath,
+          nodeVersion: process.versions.node,
+          platform: process.platform,
+          architecture: process.arch,
+        },
+      });
+      const activityCode = await activity.esbuild();
+      await sea.esbuild(buildDir);
+      const seaCode = await fsp.readFile(sea.get('codeBundlePath'), 'utf8');
+      // Exclude the inspector map, which intentionally embeds source text.
+      for (const code of [activityCode, seaCode.split('\n//# source')[0]]) {
+        expect(code).toContain('kept');
+        expect(code).not.toContain('removedStartup');
+      }
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      await fsp.rm(buildDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('canonicalizes private snapshot paths without weakening inspector source binding', async () => {
     const { default: ActorSystem } =
       await import('../../../src/core/resources/builds/actor-system.js');

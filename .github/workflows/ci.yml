@@ -111,7 +111,7 @@ jobs:
 
   rust-runtime:
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
@@ -132,6 +132,7 @@ jobs:
           node_modules/.bin/prettier --check experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/*.{ts,js} experiments/rust-runtime/README.md
           node_modules/.bin/tsc --strict --noEmit --module nodenext --target es2023 --types node experiments/rust-runtime/tests/typed-app/handlers.ts
           node --test experiments/rust-runtime/bridge.test.mjs
+          python3 -B -m unittest discover -s experiments/rust-runtime -p '*_test.py'
       - name: install pinned Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
       - name: check formatting, lint and recover the bundled steady-file app
@@ -146,19 +147,36 @@ jobs:
           WHARFIE_APP_DIR: ${{ github.workspace }}/experiments/rust-runtime/tests/typed-app
         run: |
           cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --test named --test daemon
+          cargo test --locked --release --features bundled-node --test named --test daemon -- --test-threads 2
       - name: test workflow crashes, signals and successor publication
         working-directory: experiments/rust-runtime
         env:
           WHARFIE_APP_DIR: ${{ github.workspace }}/test/fixtures/apps/workflow-crash
         run: |
           cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --test daemon
+          cargo test --locked --release --features bundled-node --test daemon -- --test-threads 2
       - name: recover the bundled resumable-hello app
         working-directory: experiments/rust-runtime
         env:
           WHARFIE_APP_DIR: ${{ github.workspace }}/examples/hello-world/showcase/resumable-hello/app
         run: cargo test --locked --release --features bundled-node --test crash -- --ignored
+      - name: compare packaged apps in disposable Linux cgroups
+        working-directory: experiments/rust-runtime
+        run: |
+          # Delegate only the transient unit. Build and run as the runner user.
+          sudo systemd-run --quiet --pipe --wait --collect --uid="$(id -un)" \
+            --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+            --setenv="RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
+            -p Delegate=yes -p DelegateSubgroup=wharfie-controller \
+            /usr/bin/python3 -B compare.py --cgroup > "$RUNNER_TEMP/resident-pair.jsonl"
+          cat "$RUNNER_TEMP/resident-pair.jsonl"
+      - name: retain paired samples
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rust-runtime-pair
+          path: ${{ runner.temp }}/resident-pair.jsonl
+          if-no-files-found: error
+          retention-days: 7
 
   replacement-recovery:
     runs-on: ubuntu-26.04
@@ -199,6 +217,8 @@ jobs:
       - run: npm ci
       - name: verify copied starter against packed Wharfie
         run: npm run verify:magnetic-first-run
+      - name: initialize and package an existing CLI with and without a durable workflow
+        run: node scripts/verify-app-init.js
 
   preview-candidate:
     runs-on: ubuntu-26.04

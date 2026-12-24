@@ -310,4 +310,19 @@ function build(args) {
   return esbuild.build(args);
 }
 
-export { build, resolveAwsProviderEmbedding, withEmbeddedAwsProvider };
+/**
+ * @param {string} source - One module's source text.
+ * @param {import('esbuild').TransformOptions} options - Transform options.
+ * @returns {Promise<import('esbuild').TransformResult>} - Transformed module.
+ */
+function transform(source, options) {
+  const esbuild = require('esbuild');
+  return esbuild.transform(source, options);
+}
+
+export {
+  build,
+  resolveAwsProviderEmbedding,
+  transform,
+  withEmbeddedAwsProvider,
+};

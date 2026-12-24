@@ -12,8 +12,8 @@ may stop and restart it during repair. If recovery times out, inspect the
 service and coordinator again before retrying.
 
 This procedure applies to an existing deployment with a settled release. Finish
-or restore an interrupted deployment update before using it. Keep the original
-controller's deployment data and SSH identity; use the same `--data-root` passed
+or restore an interrupted deployment update or rollback before using it. Keep
+the original controller's data and SSH identity; use the same `--data-root` passed
 to apply. The commands derive the host and installed executable from that local
 deployment record.
 
@@ -81,11 +81,75 @@ An interrupted update controller is a separate recovery case. Losing that local
 process does not establish that the guest resident died or authorize coordinator
 takeover. With a pending update, the target executable's `deployment recover`
 continues that update; the currently committed executable's `deployment recover`
-restores the committed release and clears the pending target. Once B is settled,
-returning to A begins with A's `deployment update`. If that controller dies after
-A becomes active on the guest but before its local journal settles, a fresh A
-controller can recover the pending update. Replaying recovery after settlement
-repairs A without switching back to B.
+restores the committed release and clears the pending target.
+
+## Roll back a settled deployment
+
+If an update from A to B completed but B is faulty, run this with B's packaged
+controller (or another rollback-capable controller for the same app):
+
+```sh
+"$app" wharfie deployment rollback \
+  --deployment-instance "$deployment_id" --data-root "$data_root" --json
+```
+
+On AWS and Hetzner, this uses the existing SSH identity and pinned host. It
+needs no local copy of A. The journal selects exactly one prior release. Wharfie
+checks A's executable on the host, the installed release records and bytes, and
+the active/retained pair before recording intent. The guest checks the pair
+again under its activation lock. It uses the normal quiescence and readiness
+checks; this changes the release, not the application data or run history.
+The retained guest executable must support rollback. An older executable
+without the transition and admission checks is rejected before a request is recorded.
+
+After `deployment update --drain`, use the same rollback command. When
+admission is pinned to B, rollback automatically [drains accepted work](graceful-updates.md)
+and hands unchanged schedule cursors back to A. It never authorizes a schedule
+reset or releases a manual pause. If the 60-second drain times out or work
+is blocked, resolve the unfinished work and run `deployment recover` below.
+An ordinary unpinned rollback still refuses a busy switch.
+
+An initial install has no rollback slot. Finish a pending update first. If the
+pin, ownership, or release evidence conflicts, investigate the discrepancy;
+do not replace the pin or manually swap guest files. If the guest refuses the
+change because work is unfinished and confirms B is still healthy, let that
+work finish before retrying.
+
+When no managed handoff is needed, B does not need to be healthy. Wharfie
+first tries to restart it. If that fails, rollback can proceed only after
+proving B is stopped, with no unfinished work or held coordinator authority.
+Recover the coordinator as above if necessary. A pinned revision switch still
+needs B to run so that it can close admission and capture the schedule cursors.
+
+If the guest rejects the request before starting it, Wharfie clears the request
+and reports that rollback did not start. The deployment stays settled on B, so
+updates and the coordinator commands above remain available. A lost response is
+different: the request stays pending until recovery establishes its result.
+
+If the controller dies or loses its response, inspect `deployment status` using
+the same arguments. For `resume-rollback`, start a fresh controller with the
+same data root and run:
+
+```sh
+"$app" wharfie deployment recover \
+  --deployment-instance "$deployment_id" --data-root "$data_root" --json
+```
+
+Recovery follows the recorded request even when invoked through B. If the
+guest reached `ACTIVE` before the handoff finished, recovery reopens only
+that request's pause. Settlement requires a healthy A, open admission and
+verified retained B. If the guest refused the switch or restored B after A
+failed, recovery checks that exact outcome, B's open admission and the retained
+pair. If B has since stopped or crashed, the controller clears the finished
+request and reports the unhealthy source. Inspect `deployment status` and run
+`deployment recover` again to repair B.
+
+Save the `requestId` from the receipt. After success, repeating `rollback`
+only verifies A and returns the same ID with `replayed: true`. It cannot
+restart a stopped A or select B again. Use `deployment recover` to repair A.
+Only a subsequent successful update to another release enables a new rollback.
+Use `deployment update --drain` with B to intentionally redeploy B when
+admission is pinned.
 
 ## Reproduce the recovery proof
 
@@ -130,15 +194,15 @@ completed attempt and one synchronized physical marker per activity, including
 boot identities on opposite sides of the reboot. An interruption that occurs
 after A's timer already finished fails the proof.
 
-After A completes, a normal update selects B while preserving A's completed
+After A completes, `deployment update --drain` selects B while preserving A's completed
 history. B must produce its distinct `acceptanceRevision: "B"` CLI result and
-complete a new durable run with a one-second timer. The runner then starts an
-update back to A and pauses the owned submitting controller at the exact guest
+complete a new durable run with a one-second timer. The runner then starts
+`deployment rollback` from B and pauses the owned controller at the exact guest
 status SSH call that follows successful convergence. It verifies guest A is
 active while the local journal still records B with pending A, then kills and
-reaps the controller group. A fresh A
-controller must settle the update through packaged recovery, retain both run
-histories, and return `repair` on replay without changing the selected release.
+reaps the controller group. A fresh B controller must settle the rollback
+through packaged recovery. Repeating rollback must reuse the request ID,
+retain both run histories, and keep A selected. Recovery replay returns `repair`.
 
 The runner retains bounded private workflow, host, release, and recovery
 receipts. The original A executable destroys the deployment, and an independent

@@ -16,8 +16,10 @@ to seal a different app. Cargo's target name stays `steady-file-rs`, so use a
 separate target directory when keeping multiple builds. Use a fresh data root
 for this version of the experiment.
 
-The builder rejects workflow steps with `timeoutMs` and activities with
-`uncertainty` policies. The resident's 30-second child watchdog cannot
+The builder rejects `schedules`, `webhooks` and any activity declaring
+`externalPackages`, even if no workflow references it. It also rejects
+workflow steps with `timeoutMs` and activities with `uncertainty` policies.
+The resident's 30-second child watchdog cannot
 enforce a durable workflow deadline, and coordinator fencing does not
 exclude other writers in the same writer group.
 
@@ -314,16 +316,54 @@ one revision and refuses older app stores and the original
 ### Node image reuse
 
 `bundled-node` embeds a gzip-compressed copy of the pinned Node executable.
-`src/node_image.rs` installs it once per image digest in the private
+By default `src/node_image.rs` installs it once per image digest in the private
 `$WHARFIE_DATA_ROOT/rust-demo` directory, which must permit execution.
-Concurrent cold starts serialize under a file lock. The installer verifies
+Concurrent cold installs serialize under a file lock. The installer verifies
 the staged bytes before an atomic rename. Each launch checks ownership,
 permissions, size and SHA-256; a corrupt regular image is replaced and links
-are rejected. Apps built with the same Node image share it across launches
-and restarts. The cache occupies 113.6 MiB on the measured host.
+are rejected. Starts that find an intact image take no lock.
 
-The ordinary CLI uses a temporary image if no data root is set. Without the
-Cargo feature the development build uses the builder's absolute Node path.
+To keep one extracted image across **independent data roots**, give trusted
+apps running as the same Unix user a dedicated cache. For example, with the
+two binaries from [Build and run](#build-and-run):
+
+```sh
+host="$(mktemp -d)"
+mkdir -m 700 "$host/cache" "$host/a" "$host/b"
+export WHARFIE_RUST_NODE_CACHE="$(cd "$host/cache" && pwd -P)"
+WHARFIE_DATA_ROOT="$host/a" target/release/resumable-hello Ada
+echo before > "$host/sample"
+WHARFIE_DATA_ROOT="$host/b" target/release/steady-file-rs "$host/sample"
+du -k "$WHARFIE_RUST_NODE_CACHE"/rust-demo/node-*
+unset WHARFIE_RUST_NODE_CACHE
+```
+
+Set that same variable on workers and submitters. Use an existing, user-owned
+`0700` directory on a local executable filesystem. Its absolute path must
+have no symlinks or `..`; ancestors must be owned by root or this user and
+not writable by other users except for sticky directories such as `/tmp`.
+Use ordinary Unix permissions without additional ACL grants. Invalid
+configuration fails closed, including before worker acquisition. The cache
+is trusted against concurrent changes by the same user. Avoid locations that
+a cleaner such as `systemd-tmpfiles` may empty.
+
+Before every claim the resident checks that the image is present, private and
+executable, and reinstalls a missing one. If it cannot, `worker` prints
+`activities paused` once, leaves activities `READY` and checks again every
+five seconds; timers, signals and draining continue. `run` and `resume` exit
+with the activity still `READY`, to be continued with `resume --takeover`. A
+launch that fails **after** the claim still becomes `UNCERTAIN`.
+
+The cache contains only `rust-demo/node-<sha256>`, a lock and possibly
+interrupted staging bytes; data roots still hold all ledgers and
+destinations. A different image digest costs another file. Stop all consumers
+before manually removing an unused cache. No automatic eviction or migration.
+
+For N roots on one digest this saves N−1 extracted images (113.6 MiB each
+on the measured Mac). Each app still ships its own compressed image and
+hashes the full executable on launch. Without either setting the ordinary
+CLI uses a temporary image. Without the Cargo feature a development build
+uses the builder's absolute Node path.
 
 ## Verify
 
@@ -334,15 +374,18 @@ The selected app determines which integration tests Cargo compiles.
 ```sh
 node --test bridge.test.mjs
 cargo test --locked
-WHARFIE_APP_DIR="$PWD/tests/typed-app" cargo test --locked --test named --test daemon
-WHARFIE_APP_DIR="$PWD/../../test/fixtures/apps/workflow-crash" cargo test --locked --test daemon
+WHARFIE_APP_DIR="$PWD/tests/typed-app" cargo test --locked --release --features bundled-node --test named --test daemon -- --test-threads 2
+WHARFIE_APP_DIR="$PWD/../../test/fixtures/apps/workflow-crash" cargo test --locked --release --features bundled-node --test daemon -- --test-threads 2
 cargo test --locked --release --features bundled-node -- --include-ignored --nocapture
 hello="$PWD/../../examples/hello-world/showcase/resumable-hello/app"
 WHARFIE_APP_DIR="$hello" cargo test --locked --release --features bundled-node --target-dir target/hello --test crash -- --ignored --nocapture
 ```
 
-The bridge tests exercise a noisy durable mapper and verify that builds reject
-unsupported deadlines and writer policies. The TypeScript tests cover
+The bridge tests exercise a noisy durable mapper and verify the build refusals
+above. The bundled cache test races two independent roots using the same run
+name and different inputs. It checks inode reuse, no per-app copy and no
+worker claim on an unsafe cache. Another breaks the cache under a live worker
+and checks that queued work waits for the repair. The TypeScript tests cover
 CLI arguments, unsafe inputs, nested handler values, archive failures, full
 slots, draining, live takeover, SQLite rollback journals, concurrent puts,
 rejected effects, duplicate effect IDs and lost terminal reports.
@@ -351,8 +394,7 @@ for `SIGKILL`. Tests also remove or damage destination proof, interrupt
 finalization and substitute another store's transcript. The `workflow-crash`
 tests kill workers during timer and signal
 waits, race deliveries and reconciliations, interrupt successor publication
-and check physical entry counts. Add `--release --features bundled-node` to
-either daemon test to exercise the embedded runtime.
+and check physical entry counts.
 
 The opt-in foreground crash test runs each packaged example with no Node
 on `PATH`, kills it during the actual timer, takes over and replays. It checks
@@ -361,7 +403,118 @@ and there are no children while waiting. `steady-file` compares the retained
 baseline to changed bytes, then replays after deletion. `resumable-hello`
 retains both log entries and the final greeting.
 
+### Paired Linux proof
+
+Run from this directory after the root `npm ci`. Use Linux x64 glibc, the
+repo's exact Node/npm pins, Rust 1.100.1, Python 3.10+, and a local filesystem
+that permits execution. The short run is also useful on arm64 macOS:
+
+```sh
+mkdir -p target
+python3 -B compare.py > target/pair.jsonl
+```
+
+For peak memory use a unified cgroup v2 host with `memory.peak`, readable
+`/proc/<pid>/smaps_rollup` and a systemd 254+ user manager with memory
+delegation. Use a quiet host for the five-pair run. For the shorter CI-sized
+sample omit `--full`:
+
+```sh
+systemd-run --user --quiet --pipe --wait --collect \
+  --working-directory="$PWD" --setenv="PATH=$PATH" \
+  --setenv=RUSTUP_TOOLCHAIN=1.100.1 \
+  -p Delegate=yes -p DelegateSubgroup=wharfie-controller \
+  python3 -B compare.py --cgroup --full > target/resident-pairs.jsonl
+```
+
+The `rust-runtime` Linux CI job delegates a transient unit to the runner
+user and retains **one** pair as `rust-runtime-pair`. A complete file ends
+with `rustOverSeaMinMedianMax`. The short sample uses three serial and three
+queued workflows; it checks the harness, not a performance threshold.
+
+`paired.py` copies each source once under the checkout's package scope and
+builds it with `wharfie app package` for the host and `cargo build --locked
+--release --features bundled-node` in an isolated target directory. Runs
+use fresh private roots, an empty command path, synthetic inputs and absolute
+markers. The harness uses each binary's public CLI, including explicit SEA
+output confirmation. It kills only the resident it started and reaps it before
+using the inspected authority (SEA takeover-and-release; Rust epoch takeover).
+
+- `resumable-hello` and `steady-file`: kill in the real timer wait, verify
+  the retained deadline and first completion, then check the greeting and
+  the hashes of both the old and changed bytes.
+- `workflow-crash`: kill in `continue`, verify the same wait, discard the
+  accepted response, replay, refuse a changed payload and replay early,
+  unexpected and late rejections. Check the final result and both physical
+  entry markers. The SEA conflict diagnostic is generic.
+- `typed-app`: run direct `save` with two puts for the same key. Replay the
+  response and submit fresh work; check `[true,false]`, `[true,false]`,
+  `[false,false]` and exactly two handler entries. The **crash** boundaries
+  around destination commit are separate proofs, not a paired typed SEA test:
+  run the bundled `typed-app` daemon suite above and, from the checkout root,
+  `npm test -- --runInBand test/runtime/managed-effect-crash-subprocess.test.js`.
+  The Node suite uses its own fixture. See also `npm run verify:package:sea`.
+
+`compare.py --cgroup --full` alternates which runtime goes first across
+five pairs. It reports revisions, binary sizes, raw samples and the min,
+median and max paired Rust/SEA ratios. Each resident executes one activity at
+a time. Both use the same typed `fixed` workflow and `{}` input.
+
+| Phase    | Measurement                                                                                                                                                                       |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| cold     | First `start` in an empty root/cache through observed completion, including resident startup. No host page-cache flush.                                                           |
+| warm     | Admit 32 `approval` waits, start a resident, complete one priming activity and sample idle PSS and anonymous PSS. Submit 100 serially; retain every latency and nearest-rank p95. |
+| batch    | Admit 100 with the resident stopped; separately time startup through last completion and queue check. Verify all terminals outside the timing window.                             |
+| recovery | Separate workflow-crash app; time from kill through inspected replacement, signal delivery, replay and observed completion.                                                       |
+
+Latency includes CLI startup and inspection (100 ms between incomplete
+polls). It is operator-observed latency, not handler time. A fresh cgroup per
+phase charges packaged clients, worker, short-lived children and shutdown;
+CPU and peak cover the whole phase,
+including setup and checks inside it, not just the timed interval. The Python
+controller and builds stay outside. Without `--cgroup`, CPU is from waited
+children and peak is omitted. macOS reports sampled RSS instead of PSS.
+
+**`peakBytes` is not a total footprint.** Linux charges a cached page to the
+cgroup that touched it first. Executables already cached by the build or by
+an earlier phase cost a trial nothing. Rust's `cold` phase is charged for the
+Node image it extracts; its later phases, which map and hash that image, are
+not. SEA's executable is normally cached before `cold`. So `cold` overstates
+Rust relative to SEA, and the later peaks mostly compare anonymous memory,
+kernel memory and new files. `chargedFileBytesAtEnd` reports the file cache
+still charged to each phase. Idle `pssKiB` does include mapped executables,
+but only for the resident, with no Node child running.
+
+`oneApp` counts the typed executable, store and temporary/cache files after
+the batch; `twoApps` adds the signal app and its state. Totals are logical
+bytes; stores and cache also report allocated blocks in bytes. The Rust run
+checks that the second binary reuses the original inode without rewriting
+or extracting a private copy. These figures exclude build products, fixture
+markers, directory metadata and filesystem deduplication. Compare both
+installed cost and idle usage before drawing conclusions. This experiment
+does not select a new default runtime.
+
 ### Local results
+
+In a two-root arm64 macOS probe with the bundled `typed-app` and `steady-file`
+release executables, starting `approval` and the file workflow left two
+separate app SQLite files (98,304 bytes combined) and one 119,127,632-byte
+Node image. The inode and modification time matched across starts. Including
+both executables the logical total was 205,160,464 bytes. This is a disk
+check at admission, not a Linux memory measurement.
+
+Running the short workload separately on each packaged runtime on the same
+arm64 Mac gave these samples. The first Rust installation was **larger**;
+the second app reused the image. This host was under heavy concurrent build
+load, so these are smoke checks only. No Linux peak or latency conclusion
+follows from them.
+
+| Runtime | One app (bytes) | Two apps (bytes) | 32 waits (RSS KiB) |
+| ------- | --------------: | ---------------: | -----------------: |
+| SEA     |     134,470,866 |      267,935,445 |             75,824 |
+| Rust    |     162,164,528 |      205,180,944 |              3,248 |
+
+Earlier foreground and worker measurements:
 
 Bundled arm64 macOS release builds, Rust 1.100.1 and Node 24.13.1.
 Each v4 example executable measured 40.98 MiB. RSS is a `ps` sample while idle,

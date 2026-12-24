@@ -7,6 +7,7 @@ import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 
+import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
 import { validateSha256Digest } from './application-revision.js';
 import { assertArtifactId } from './artifact-record.js';
 import { sortCanonicalJsonValue } from './canonical-order.js';
@@ -150,6 +151,10 @@ const ARTIFACT_KEYS = new Set([
   'remotePath',
 ]);
 const RELEASE_STATE_KEYS = new Set(['current', 'rollback', 'transition']);
+const RELEASE_STATE_OPTIONS = new Set([
+  ...RELEASE_STATE_KEYS,
+  'rollbackRequestId',
+]);
 const RELEASE_KEYS = new Set(['desired', 'artifact', 'activation']);
 const RELEASE_TRANSITION_KEYS = new Set(['kind', 'target']);
 const COMMIT_KEYS = new Set([
@@ -921,7 +926,19 @@ function validateRelease(value, context, valuePath) {
  * @returns {Readonly<Record<string, any>>} - Canonical release state.
  */
 function validateReleaseState(value, context, valuePath) {
-  const state = exactDataObject(value, RELEASE_STATE_KEYS, valuePath);
+  const state = exactOptionsObject(
+    value,
+    RELEASE_STATE_KEYS,
+    RELEASE_STATE_OPTIONS,
+    valuePath,
+  );
+  const hasRequest = Object.hasOwn(state, 'rollbackRequestId');
+  if (hasRequest) {
+    assertLocalApplicationActivationTransitionId(
+      state.rollbackRequestId,
+      `${valuePath}.rollbackRequestId`,
+    );
+  }
   const current =
     state.current === null
       ? null
@@ -940,14 +957,22 @@ function validateReleaseState(value, context, valuePath) {
         );
   let transition = null;
   if (state.transition !== null) {
+    const drain = Object.hasOwn(state.transition, 'drain');
     const candidate = exactDataObject(
       state.transition,
-      RELEASE_TRANSITION_KEYS,
+      drain
+        ? new Set([...RELEASE_TRANSITION_KEYS, 'drain'])
+        : RELEASE_TRANSITION_KEYS,
       `${valuePath}.transition`,
     );
-    if (candidate.kind !== 'install' && candidate.kind !== 'update') {
+    if (drain && (candidate.kind !== 'update' || candidate.drain !== true)) {
       throw new TypeError(
-        `${valuePath}.transition.kind must be 'install' or 'update'.`,
+        `${valuePath}.transition.drain requires an opted-in update.`,
+      );
+    }
+    if (!['install', 'update', 'rollback'].includes(candidate.kind)) {
+      throw new TypeError(
+        `${valuePath}.transition.kind must be 'install', 'update', or 'rollback'.`,
       );
     }
     const target = validateRelease(
@@ -956,7 +981,11 @@ function validateReleaseState(value, context, valuePath) {
       `${valuePath}.transition.target`,
     );
     transition = deepFreeze(
-      sortCanonicalJsonValue({ kind: candidate.kind, target }),
+      sortCanonicalJsonValue({
+        kind: candidate.kind,
+        target,
+        ...(drain ? { drain: true } : {}),
+      }),
     );
   }
   if (current === null && transition?.kind !== 'install') {
@@ -978,7 +1007,40 @@ function validateReleaseState(value, context, valuePath) {
   if (rollback !== null && current === null) {
     throw new Error(`${valuePath}.rollback requires a current release.`);
   }
-  return deepFreeze(sortCanonicalJsonValue({ current, rollback, transition }));
+  if (
+    hasRequest &&
+    (!current ||
+      !rollback ||
+      current.artifact.artifactId === rollback.artifact.artifactId)
+  ) {
+    throw new Error(
+      `${valuePath}.rollbackRequestId requires two distinct releases.`,
+    );
+  }
+  if (transition?.kind === 'rollback') {
+    const target = transition.target;
+    if (
+      !hasRequest ||
+      !rollback ||
+      ['desired', 'artifact', 'activation'].some(
+        (key) =>
+          target[key] !== null &&
+          JSON.stringify(target[key]) !== JSON.stringify(rollback[key]),
+      )
+    ) {
+      throw new Error(
+        `${valuePath}.transition must target the exact retained rollback release.`,
+      );
+    }
+  }
+  return deepFreeze(
+    sortCanonicalJsonValue({
+      current,
+      rollback,
+      transition,
+      ...(hasRequest ? { rollbackRequestId: state.rollbackRequestId } : {}),
+    }),
+  );
 }
 
 /** @param {Readonly<Record<string, any>[]>} resources @param {string} role */
@@ -2104,7 +2166,7 @@ export function recordSingleNodeDeploymentArtifact(prior, value) {
   if (
     transition === null ||
     (transition.kind === 'install' && current.phase !== 'activating') ||
-    (transition.kind === 'update' && current.phase !== 'active')
+    (transition.kind !== 'install' && current.phase !== 'active')
   ) {
     throw new Error(
       'singleNodeDeploymentJournal cannot record artifact evidence in this phase.',
@@ -2153,7 +2215,7 @@ export function recordSingleNodeDeploymentTransitionActivation(prior, value) {
   if (
     transition === null ||
     (transition.kind === 'install' && current.phase !== 'activating') ||
-    (transition.kind === 'update' && current.phase !== 'active')
+    (transition.kind !== 'install' && current.phase !== 'active')
   ) {
     throw new Error(
       'singleNodeDeploymentJournal cannot record activation evidence in this phase.',
@@ -2228,9 +2290,16 @@ export function recordSingleNodeDeploymentActivation(prior, value) {
  * authority until the new release is fully proven and settled.
  * @param {unknown} prior - Current record.
  * @param {unknown} value - New desired release.
+ * @param {boolean} [drain] - Persist the guest admission policy before SSH.
  * @returns {Readonly<Record<string, any>>} - Current or successor.
  */
-export function prepareSingleNodeDeploymentReleaseUpdate(prior, value) {
+export function prepareSingleNodeDeploymentReleaseUpdate(
+  prior,
+  value,
+  drain = false,
+) {
+  if (typeof drain !== 'boolean')
+    throw new TypeError('Expected a boolean drain policy.');
   const current = validateSingleNodeDeploymentJournal(prior);
   const desired = validateSingleNodeDeploymentDesired(
     value,
@@ -2248,10 +2317,16 @@ export function prepareSingleNodeDeploymentReleaseUpdate(prior, value) {
   );
   const pending = current.release.transition;
   if (pending !== null) {
+    if (pending.kind === 'rollback') {
+      throw new Error('A rollback is pending; run deployment recover first.');
+    }
     if (
       pending.target.desired.desiredRevisionId === desired.desiredRevisionId
     ) {
-      return current;
+      if ((pending.drain === true) === drain) return current;
+      throw new Error(
+        `singleNodeDeploymentJournal already has a different release transition: this update is pending ${drain ? 'without' : 'with'} --drain. Run deployment recover from the current release, then retry.`,
+      );
     }
     throw new Error(
       'singleNodeDeploymentJournal already has a different release transition.',
@@ -2263,22 +2338,75 @@ export function prepareSingleNodeDeploymentReleaseUpdate(prior, value) {
   ) {
     return current;
   }
-  const lastGeneration = SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS - 1;
-  const remainingAfterUpdate =
-    lastGeneration -
-    (current.generation + SINGLE_NODE_DEPLOYMENT_RELEASE_UPDATE_RECORDS);
-  if (
-    remainingAfterUpdate <
-    SINGLE_NODE_DEPLOYMENT_JOURNAL_RECOVERY_RECORD_RESERVE
-  ) {
-    throw new SingleNodeDeploymentJournalRecoveryReserveError();
-  }
+  assertReleaseChangeCapacity(current);
   return successor(current, {
     release: {
       ...current.release,
       transition: {
         kind: 'update',
+        ...(drain ? { drain: true } : {}),
         target: { desired, artifact: null, activation: null },
+      },
+    },
+  });
+}
+
+/**
+ * @param {Readonly<Record<string, any>>} current - Settled deployment.
+ */
+function assertReleaseChangeCapacity(current) {
+  const remaining =
+    SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS -
+    1 -
+    (current.generation + SINGLE_NODE_DEPLOYMENT_RELEASE_UPDATE_RECORDS);
+  if (remaining < SINGLE_NODE_DEPLOYMENT_JOURNAL_RECOVERY_RECORD_RESERVE) {
+    throw new SingleNodeDeploymentJournalRecoveryReserveError();
+  }
+}
+
+/**
+ * Check local authority and capacity before opening the SSH connection.
+ * @param {unknown} prior - Settled active journal.
+ */
+export function assertSingleNodeDeploymentRollbackAvailable(prior) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const release = current.release;
+  if (current.phase !== 'active' || release.transition !== null) {
+    throw new Error(
+      'Rollback requires a settled active deployment; run deployment recover first.',
+    );
+  }
+  if (
+    !release.rollback ||
+    release.rollbackRequestId ||
+    release.current.artifact.artifactId === release.rollback.artifact.artifactId
+  ) {
+    throw new Error('Deployment has no unused retained rollback release.');
+  }
+  assertReleaseChangeCapacity(current);
+}
+
+/**
+ * Persist the exact guest activation request before any SSH mutation.
+ * @param {unknown} prior - Settled active journal.
+ * @param {string} requestId - Guest transition ID, including source generation.
+ * @returns {Readonly<Record<string, any>>} - Pending rollback.
+ */
+export function prepareSingleNodeDeploymentReleaseRollback(prior, requestId) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  assertSingleNodeDeploymentRollbackAvailable(current);
+  const release = current.release;
+  return successor(current, {
+    release: {
+      ...release,
+      rollbackRequestId: requestId,
+      transition: {
+        kind: 'rollback',
+        target: {
+          desired: release.rollback.desired,
+          artifact: null,
+          activation: null,
+        },
       },
     },
   });
@@ -2299,15 +2427,16 @@ export function abandonSingleNodeDeploymentReleaseUpdate(prior) {
     committed === null ||
     committed.artifact === null ||
     committed.activation === null ||
-    current.release.transition?.kind !== 'update'
+    !['update', 'rollback'].includes(current.release.transition?.kind)
   ) {
     throw new Error(
       'singleNodeDeploymentJournal can only abandon an active release update with a complete current release.',
     );
   }
-  return successor(current, {
-    release: { ...current.release, transition: null },
-  });
+  const release = { ...current.release, transition: null };
+  if (current.release.transition.kind === 'rollback')
+    delete release.rollbackRequestId;
+  return successor(current, { release });
 }
 
 /**
@@ -2323,7 +2452,7 @@ export function settleSingleNodeDeploymentReleaseTransition(prior) {
     transition.target.artifact === null ||
     transition.target.activation === null ||
     (transition.kind === 'install' && current.phase !== 'activating') ||
-    (transition.kind === 'update' && current.phase !== 'active')
+    (transition.kind !== 'install' && current.phase !== 'active')
   ) {
     throw new Error(
       'singleNodeDeploymentJournal cannot settle an incomplete release transition.',
@@ -2333,9 +2462,13 @@ export function settleSingleNodeDeploymentReleaseTransition(prior) {
     release: {
       current: transition.target,
       rollback:
-        transition.kind === 'update'
+        transition.kind !== 'install'
           ? current.release.current
           : current.release.rollback,
+      // A retry verifies this same selection, never the new reverse slot.
+      ...(transition.kind === 'rollback'
+        ? { rollbackRequestId: current.release.rollbackRequestId }
+        : {}),
       transition: null,
     },
   });
@@ -2563,10 +2696,16 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
   } else if (releaseChanged) {
     const before = current.release.transition;
     const after = candidate.release.transition;
-    if (before === null && after?.kind === 'update') {
+    if (before === null && after?.kind === 'rollback') {
+      expected = prepareSingleNodeDeploymentReleaseRollback(
+        current,
+        candidate.release.rollbackRequestId,
+      );
+    } else if (before === null && after?.kind === 'update') {
       expected = prepareSingleNodeDeploymentReleaseUpdate(
         current,
         after.target.desired,
+        after.drain === true,
       );
     } else if (before !== null && after === null) {
       const preservesCommittedReleases =
@@ -2575,7 +2714,7 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
         JSON.stringify(candidate.release.rollback) ===
           JSON.stringify(current.release.rollback);
       expected =
-        before.kind === 'update' && preservesCommittedReleases
+        before.kind !== 'install' && preservesCommittedReleases
           ? abandonSingleNodeDeploymentReleaseUpdate(current)
           : settleSingleNodeDeploymentReleaseTransition(current);
     } else if (
@@ -3289,6 +3428,7 @@ export default {
   getSingleNodeDeploymentProvisioningRecoveryState,
   getSingleNodeDeploymentReleaseState,
   getSingleNodeDeploymentReleaseTransition,
+  prepareSingleNodeDeploymentReleaseRollback,
   prepareSingleNodeDeploymentReleaseUpdate,
   prepareSingleNodeDeploymentDestruction,
   prepareSingleNodeDeploymentMutation,

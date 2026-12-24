@@ -52,6 +52,7 @@ fn drive(db: &mut Ledger, session: &mut Session, runner: &worker::Runner) -> Res
     loop {
         match session.run.phase {
             Phase::Ready => {
+                worker::ready().context("activity not started; repair, then resume")?;
                 let frame = db.begin_attempt(session, now_ms()?)?;
                 let result = if session.run.manual() {
                     runner.manual(&frame, |delivery| db.effect(session, delivery))

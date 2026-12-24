@@ -29,6 +29,20 @@ function buildApp(t, definition, source) {
      export default defineApp(${JSON.stringify(definition)});`,
   );
   writeFileSync(join(app, 'cli.js'), source);
+  // Provide a valid dependency lock so a skipped direct activity would
+  // otherwise make it through revision compilation.
+  if (definition.activities?.check?.externalPackages) {
+    writeFileSync(
+      join(app, 'package-lock.json'),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { semver: '7.7.2' } },
+          'node_modules/semver': { version: '7.7.2' },
+        },
+      }),
+    );
+  }
   const build = spawnSync(process.execPath, ['prepare.mjs', app], {
     cwd: import.meta.dirname,
     env: { ...process.env, OUT_DIR: root },
@@ -118,3 +132,48 @@ test('a direct writer cannot be packaged without its writer fence', (t) => {
   assert.match(build.stderr, /Activity save: .*uncertainty/);
   assert.equal(existsSync(join(root, 'worker.cjs')), false);
 });
+
+for (const [key, declaration] of Object.entries({
+  schedules: {
+    schedules: {
+      daily: {
+        cron: '0 0 * * *',
+        workflow: 'gate',
+        input: {},
+        missed: 'latest',
+        overlap: 'allow',
+      },
+    },
+  },
+  webhooks: { webhooks: { change: { workflow: 'gate' } } },
+  externalPackages: {
+    // Not referenced by a workflow: still callable as a direct activity.
+    activities: {
+      check: {
+        path: './cli.js',
+        externalPackages: [{ name: 'semver', version: '7.7.2' }],
+      },
+    },
+  },
+})) {
+  test(`reject ${key} before emitting a partial app`, (t) => {
+    const { root, build } = buildApp(
+      t,
+      {
+        id: 'unsupported',
+        main: './cli.js',
+        workflows: { gate: { steps: [{ kind: 'signal', id: 'release' }] } },
+        ...declaration,
+      },
+      'export function main() {} export function check() {}',
+    );
+    assert.equal(build.status, 1);
+    assert.match(
+      build.stderr,
+      new RegExp(`Rust resident does not support ${key}`),
+    );
+    for (const file of ['worker.cjs', 'revision', 'node.gz']) {
+      assert.equal(existsSync(join(root, file)), false);
+    }
+  });
+}

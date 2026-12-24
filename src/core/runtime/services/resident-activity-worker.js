@@ -1324,6 +1324,7 @@ export async function runResidentActivityWorker(
           ledger: options.ledger,
           controlContext: options.controlContext,
           execution: binding.execution,
+          artifactId,
           ownership: options.owner.ownership,
           request: command.request,
           requestId: command.requestId,

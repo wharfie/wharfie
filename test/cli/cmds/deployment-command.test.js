@@ -103,6 +103,7 @@ const PACKAGED_LEAF_NAMES = Object.freeze([
   'apply',
   'status',
   'update',
+  'rollback',
   'recover',
   'exec',
   'coordinator',
@@ -1231,9 +1232,12 @@ describe('deployment command adapters', () => {
     ).toEqual(['--deployment-instance', '--data-root', '--json']);
     expect(
       leaf(packaged, 'update').options.map((option) => option.long),
-    ).toEqual(['--deployment-instance', '--data-root', '--json']);
+    ).toEqual(['--drain', '--deployment-instance', '--data-root', '--json']);
     expect(
       leaf(packaged, 'recover').options.map((option) => option.long),
+    ).toEqual(['--deployment-instance', '--data-root', '--json']);
+    expect(
+      leaf(packaged, 'rollback').options.map((option) => option.long),
     ).toEqual(['--deployment-instance', '--data-root', '--json']);
     expect(leaf(packaged, 'exec').options.map((option) => option.long)).toEqual(
       ['--deployment-instance', '--data-root'],
@@ -2386,6 +2390,27 @@ describe('packaged deployment command adapter', () => {
     expect(harness.processRef.exitCode).toBe(1);
   });
 
+  it('requests a guest drain only on deployment update --drain', async () => {
+    const journal = STATUS_HETZNER_ACTIVE_JOURNAL;
+    const harness = makeStatusHarness(journal, {
+      embedded: createPackagedEmbeddedFixture(STATUS_UPDATE_TARGET),
+    });
+    await parse(harness.command, [
+      'update',
+      '--drain',
+      '--deployment-instance',
+      journal.deploymentInstanceId,
+      '--json',
+    ]);
+    expect(harness.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        drain: true,
+        desired: STATUS_UPDATE_TARGET.desired,
+      }),
+    );
+    expect(harness.processRef.exitCode).toBeUndefined();
+  });
+
   it('updates an active journal from the invoking SEA exact embedded release', async () => {
     const journal = STATUS_HETZNER_ACTIVE_JOURNAL;
     const target = STATUS_UPDATE_TARGET;
@@ -2500,6 +2525,58 @@ describe('packaged deployment command adapter', () => {
     );
     expect(harness.output.json).not.toHaveBeenCalled();
     expect(harness.processRef.exitCode).toBe(1);
+  });
+
+  it('rolls back an AWS deployment without asking for credentials or the prior SEA', async () => {
+    const original = STATUS_AWS_RECOVERY_JOURNALS.active;
+    const next = createSingleNodeStatusUpdateTarget(
+      {
+        ...STATUS_AUTHORITY,
+        desired: original.release.current.desired,
+      },
+      'aws-next',
+    );
+    const pending = prepareSingleNodeDeploymentReleaseUpdate(
+      original,
+      next.desired,
+    );
+    let journal = settleSingleNodeDeploymentReleaseTransition(
+      recordSingleNodeDeploymentActivation(
+        pending,
+        createTestAwsActivationEvidence(pending),
+      ),
+    );
+    const prepareRemoteRollback = jest.fn(async () => ({
+      requestId: `wlat_${sha256Base64Url('aws rollback')}`,
+      converge: async () => 'active',
+    }));
+    const harness = makeStatusHarness(journal, {
+      prepareRemoteRollback,
+      acquireOperationLock: async () => async () => undefined,
+      createJournalStore: () => ({
+        read: () => journal,
+        commit: (/** @type {Record<string, any>} */ request) =>
+          (journal = request.next),
+      }),
+    });
+    await parse(harness.command, [
+      'rollback',
+      '--deployment-instance',
+      journal.deploymentInstanceId,
+      '--json',
+    ]);
+    expect(harness.output.failure).not.toHaveBeenCalled();
+    expect(harness.output.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'wharfie.deployment.rollback',
+        provider: 'aws',
+        artifactId: original.release.current.artifact.artifactId,
+      }),
+    );
+    expect(journal.release.current).toEqual(original.release.current);
+    expect(prepareRemoteRollback).toHaveBeenCalledTimes(1);
+    expect(harness.requireAwsProvider).not.toHaveBeenCalled();
+    expect(harness.readDeploymentPayload).not.toHaveBeenCalled();
   });
 
   it.each(['update', 'exec'])(

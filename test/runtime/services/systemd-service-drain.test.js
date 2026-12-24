@@ -1,0 +1,814 @@
+/* eslint-env jest */
+/* eslint-disable jsdoc/require-jsdoc */
+import { afterEach, expect, it, jest } from '@jest/globals';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
+import {
+  createLedgerServiceId,
+  createLedgerServiceOwnership,
+  createLedgerServiceSessionId,
+} from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { createLocalApplicationActivation } from '../../../src/core/lib/db/tables/local-application-activation.js';
+import {
+  createScheduleControl,
+  scheduleCursorFence,
+} from '../../../src/core/lib/db/tables/schedule-control.js';
+import {
+  admissionRequestId,
+  localPause,
+  selectedLocalRevision,
+} from '../../../src/core/lib/ledger/local-admission.js';
+import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import {
+  ACTIVITY_PROTOCOL_NAME,
+  ACTIVITY_PROTOCOL_VERSION,
+  ActivityProtocolTranscriptValidator,
+} from '../../../src/core/runtime/activity-protocol.js';
+import {
+  createApplicationRevision,
+  DEPENDENCY_LOCK_INPUT_FORMAT,
+  RUNTIME_INPUT_FORMAT,
+  SOURCE_TREE_INPUT_FORMAT,
+} from '../../../src/core/runtime/application-revision.js';
+import {
+  changeLocalAdmission,
+  checkLocalWorkerSelection,
+} from '../../../src/core/runtime/services/local-admission.js';
+import { createLocalApplicationSystemdActivation } from '../../../src/core/runtime/services/local-application-systemd-activation.js';
+import { createResidentScheduleObserver } from '../../../src/core/runtime/services/resident-schedule-observer.js';
+import {
+  ServiceDrainRefusedError,
+  drainSystemdService,
+} from '../../../src/core/runtime/services/systemd-service-drain.js';
+import { deliverWorkflowLedgerSignal } from '../../../src/core/runtime/workflow-ledger-continuation.js';
+import { runWorkflowLedgerActivity } from '../../../src/core/runtime/workflow-ledger-run.js';
+
+// Allow for persisted ledger writes across several resident starts on CI.
+// The actual drain deadline uses the injected clock below.
+jest.setTimeout(30_000);
+const appId = 'service-drain';
+const minute = 60_000;
+const schedule = { appId, scheduleId: 'tick' };
+/** @type {Array<() => Promise<void>>} */
+const cleanups = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+/** @param {string} label */
+function digest(label) {
+  return {
+    algorithm: 'sha256',
+    value: createHash('sha256').update(label).digest('base64url'),
+  };
+}
+
+/** @param {string} label */
+function packaged(label, cron = '* * * * *') {
+  const contract = {
+    schemaVersion: 4,
+    app: { id: appId },
+    cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
+    activities: {
+      work: { entrypoint: { kind: 'node', path: 'work.js', export: 'run' } },
+    },
+    workflows: {
+      job: {
+        steps: [
+          {
+            id: 'work',
+            kind: 'activity',
+            activity: 'work',
+            input: { kind: 'workflow-input' },
+          },
+        ],
+      },
+    },
+    schedules: {
+      tick: {
+        workflow: 'job',
+        cron,
+        input: { private: 'not-in-receipt' },
+        missed: 'latest',
+        overlap: 'coalesce',
+      },
+    },
+  };
+  const revision = createApplicationRevision({
+    contract,
+    inputs: {
+      source: { format: SOURCE_TREE_INPUT_FORMAT, digest: digest(label) },
+      runtime: { format: RUNTIME_INPUT_FORMAT, digest: digest('runtime') },
+      dependencies: {
+        format: DEPENDENCY_LOCK_INPUT_FORMAT,
+        digest: digest('dependencies'),
+      },
+    },
+  });
+  const target = {
+    nodeVersion: '24.13.1',
+    platform: 'linux',
+    architecture: 'x64',
+    libc: 'glibc',
+  };
+  const pair =
+    /** @type {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ ({
+      revision,
+      runtime: {
+        schemaVersion: 1,
+        kind: 'artifactRuntime',
+        appId,
+        revisionId: revision.revisionId,
+        target,
+      },
+    });
+  const release = {
+    artifactId: `waf1_${digest(label).value}`,
+    revisionId: revision.revisionId,
+  };
+  return {
+    pair,
+    release,
+    execution: {
+      kind: /** @type {const} */ ('embedded'),
+      manifest: contract,
+      embeddedRevision: pair,
+    },
+  };
+}
+
+// Use real activation, authority, schedule and execution transactions. Only
+// the physical systemd driver, time and session transport are in-process.
+async function fixture(changed = false, initialTick = true) {
+  const a = packaged('source');
+  const b = packaged('target', changed ? '5 * * * *' : undefined);
+  const root = mkdtempSync(join(tmpdir(), 'service-drain-'));
+  const db = createVanillaDB({ path: join(root, 'db') });
+  cleanups.push(async () => {
+    await db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const control = { db, tableName: 'service-drain' };
+  const activation = createLocalApplicationActivation(control);
+  const barrier = createCoordinatorQuiescenceBarrier(control);
+  const schedules = createScheduleControl(control);
+  const ownershipStore = createLedgerServiceOwnership(control);
+  const authority = createCoordinatorAuthority(control);
+  const ledger = createExecutionLedger({
+    ...control,
+    payloadStore: createLocalExecutionPayloadStore({
+      path: join(root, 'payload'),
+      storeId: 'service-drain',
+    }),
+  });
+  let clock = 0;
+  /** @type {ReturnType<typeof ledger.bindCoordinatorAuthority>} */
+  let writer;
+  /** @type {Readonly<Record<string, any>> | undefined} */
+  let owner;
+  /** @type {ReturnType<typeof createResidentScheduleObserver>} */
+  let observer;
+  let selected = a;
+  /** @type {{failTarget: boolean, loseReply: string, replyCode?: string, refusePause: string, beforeOpen: boolean}} */
+  const faults = {
+    failTarget: false,
+    loseReply: '',
+    refusePause: '',
+    beforeOpen: false,
+  };
+  const reads = {
+    listRuns: jest.fn(ledger.listRuns),
+    getRun: jest.fn(ledger.getRun),
+  };
+  const stopService = jest.fn(async () => {
+    if (!owner) return;
+    const { serviceId, scopeId, principalId, sessionId, generation } = owner;
+    await ownershipStore.releaseOwnership({
+      serviceId,
+      scopeId,
+      principalId,
+      sessionId,
+      generation,
+    });
+    owner = undefined;
+  });
+  const start = async () => {
+    if (owner) throw new Error('overlapping writers');
+    const { revisionId, artifactId } = selected.release;
+    await checkLocalWorkerSelection(ledger, control, { appId, revisionId });
+    const prior = await authority.get({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    owner = (
+      await ownershipStore.claimOwnership({
+        serviceId: createLedgerServiceId({ appId }),
+        appId,
+        scopeId: 'test',
+        principalId: 'local',
+        sessionId,
+        ownerKind: 'resident',
+        expected: null,
+        claimedAt: 10,
+      })
+    ).ownership;
+    const request = {
+      appId,
+      coordinatorId: sessionId,
+      requestId: `acquire:${sessionId}`,
+    };
+    const acquired = prior
+      ? await authority.takeover({
+          ...request,
+          observedAuthority: prior,
+          confirmAuthorityReplacement: true,
+        })
+      : await authority.acquire(request);
+    writer = ledger.bindCoordinatorAuthority(acquired.authority);
+    observer = createResidentScheduleObserver({
+      ledger: writer,
+      ownership: owner,
+      controlContext: control,
+      execution: selected.execution,
+      artifactId,
+    });
+    await observer.observe({ observedAt: 2 * minute });
+  };
+  const driver = {
+    stageRelease: async () => {},
+    verifyRelease: async () => {},
+    verifyAbsent: async () => {},
+    stopService,
+    proveServiceInactive: async () => expect(owner).toBeUndefined(),
+    selectRelease: async (
+      { current } = /** @type {Record<string, any>} */ ({}),
+    ) => {
+      selected = current.artifactId === b.release.artifactId ? b : a;
+    },
+    verifySelection: async (
+      { current } = /** @type {Record<string, any>} */ ({}),
+    ) => expect(selected.release).toEqual(current),
+    activateRelease: async () => {
+      if (selected === b && faults.failTarget) return { status: 'failed' };
+      if (!owner) await start();
+      return { status: 'healthy' };
+    },
+    verifyActiveRelease: async (
+      { release } = /** @type {Record<string, any>} */ ({}),
+    ) => {
+      expect(owner).toBeDefined();
+      expect(selected.release).toEqual(release);
+    },
+  };
+  const coordinator = createLocalApplicationSystemdActivation({
+    activation,
+    ledger,
+    ...driver,
+    acquireOperationLock: async () => async () => {},
+  });
+  const tick = async (n = 3) =>
+    await observer.observe({ observedAt: n * minute });
+  await coordinator.install({ appId, target: a.release });
+  if (initialTick) await tick(2);
+  stopService.mockClear();
+  /** @param {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} request */
+  async function change(request) {
+    if (!owner) throw new Error('no resident');
+    if (faults.beforeOpen && request.action !== 'pause')
+      throw new Error('crash before reopen');
+    if (faults.refusePause && request.action === 'pause')
+      throw Object.assign(new Error('no admission change'), {
+        code: faults.refusePause,
+      });
+    const receipt = await changeLocalAdmission({
+      ledger: writer,
+      ownership: owner,
+      execution: selected.execution,
+      artifactId: selected.release.artifactId,
+      controlContext: control,
+      now: () => 4 * minute + clock,
+      request,
+      requestId: admissionRequestId(request),
+    });
+    if (faults.loseReply === request.action)
+      throw Object.assign(new Error('lost admission response'), {
+        code: faults.replyCode,
+      });
+    return receipt;
+  }
+  /** @param {typeof b} [target] @param {boolean} [recover] @param {() => Promise<void>} [onWait] @param {string} [fromArtifactId] */
+  const run = (
+    target = b,
+    recover = false,
+    onWait = async () => {},
+    fromArtifactId,
+  ) =>
+    drainSystemdService({
+      runtime: {
+        activation,
+        ledger: reads,
+        driver,
+        coordinator,
+        control,
+        suspendControl: async () => {},
+      },
+      pair: target.pair,
+      sessionRoot: root,
+      target: target.release,
+      recover,
+      fromArtifactId,
+      timeoutMs: 3,
+      pollIntervalMs: 1,
+      now: () => clock,
+      wait: async (ms) => {
+        clock += ms;
+        await onWait();
+      },
+      send: async (_control, _session, request, artifactId) => {
+        expect(artifactId).toBe(selected.release.artifactId);
+        return await change(request);
+      },
+    });
+  /** @param {string} key */
+  const signalWait = async (key) =>
+    await writer.createWorkflowRun({
+      appId,
+      revisionId: selected.release.revisionId,
+      runId: createWorkflowRunId({ appId, idempotencyKey: key }),
+      workflowId: 'approval',
+      definition: { steps: [{ id: 'resume', kind: 'signal' }] },
+      input: {},
+      callerMetadata: {},
+      transitionId: key,
+      actor: { kind: 'operator', id: 'test' },
+    });
+  const activity = async (fail = false) => {
+    const {
+      items: [{ runId }],
+    } = await ledger.listRuns({ appId });
+    const ready = await writer.rebuildRun(runId);
+    if (!ready?.workflowCursor) throw new Error('no cursor');
+    const { continuationId, version, stepId, stepIndex, planId } =
+      ready.workflowCursor;
+    const { invocationId, generation, activityId } = ready.invocations[0];
+    return await runWorkflowLedgerActivity({
+      ledger: writer,
+      appId,
+      revisionId: a.release.revisionId,
+      runId,
+      workflowId: 'job',
+      planId,
+      invocationId,
+      generation,
+      activityId,
+      cursor: { continuationId, version, stepId, stepIndex },
+      async executeAttempt(start) {
+        if (fail) throw new Error('unknown result');
+        const transcript = new ActivityProtocolTranscriptValidator();
+        const accepted = transcript.acceptHostFrame(start);
+        const terminal = transcript.acceptComponentFrame({
+          protocol: ACTIVITY_PROTOCOL_NAME,
+          protocolVersion: ACTIVITY_PROTOCOL_VERSION,
+          type: 'completed',
+          attemptId: accepted.attemptId,
+          sequence: 1,
+          result: {},
+        });
+        return {
+          status: terminal.type,
+          start: accepted,
+          terminal,
+          frames: [accepted, terminal],
+          transcript: transcript.snapshot(),
+        };
+      },
+    });
+  };
+  return {
+    db,
+    a,
+    b,
+    run,
+    change,
+    signalWait,
+    activity,
+    tick,
+    stopService,
+    faults,
+    reads,
+    ledger,
+    coordinator,
+    activation,
+    barrier,
+    schedules,
+    writer: () => writer,
+    restart: async () => {
+      await stopService();
+      await start();
+    },
+  };
+}
+
+it('activates uninitialized schedule cursors on a first drain immediately after install, while keeping missing cursors fatal once pinned', async () => {
+  const h = await fixture(false, false);
+  expect(await h.schedules.getCursor(schedule)).toBeNull();
+  const switched = await h.run();
+  expect(switched).toMatchObject({
+    requestStatus: 'fulfilled',
+    activation: { selected: h.b.release, rollbackCandidate: h.a.release },
+  });
+  const cursor = await h.schedules.getCursor(schedule);
+  expect(cursor).toMatchObject({
+    revisionId: h.b.release.revisionId,
+    horizon: 4 * minute,
+  });
+  await expect(h.tick(5)).resolves.toMatchObject({ admitted: 1 });
+  // Once local admission has pinned a revision, a missing cursor must remain
+  // fail-closed rather than silently recreated at the current minute.
+  const latest = await h.schedules.getCursor(schedule);
+  if (!latest) throw new Error('Expected pinned schedule cursor.');
+  const fence = scheduleCursorFence(latest);
+  await h.db.remove({
+    tableName: 'service-drain',
+    keyName: fence.keyName,
+    keyValue: fence.keyValue,
+    sortKeyName: fence.sortKeyName,
+    sortKeyValue: fence.sortKeyValue,
+  });
+  expect(await h.schedules.getCursor(schedule)).toBeNull();
+  await expect(h.run(h.a)).rejects.toThrow(/unverified schedule/);
+  expect(await h.schedules.getCursor(schedule)).toBeNull();
+});
+
+it('finishes accepted work on A, holds the horizon across restart and admits the missed window once on B', async () => {
+  const h = await fixture();
+  await h.tick();
+  const result = await h.run(h.b, false, async () => {
+    expect(h.stopService).not.toHaveBeenCalled();
+    await expect(h.signalWait('new')).rejects.toThrow(/closed/i);
+    await expect(h.tick(4)).resolves.toMatchObject({
+      admitted: 0,
+      advanced: 0,
+    });
+    await h.restart();
+    await expect(h.activity()).resolves.toMatchObject({
+      run: { status: 'COMPLETED', revisionId: h.a.release.revisionId },
+    });
+  });
+  expect(result).toMatchObject({
+    requestStatus: 'fulfilled',
+    activation: { selected: h.b.release, rollbackCandidate: h.a.release },
+  });
+  expect(await h.schedules.getCursor(schedule)).toMatchObject({
+    revisionId: h.b.release.revisionId,
+    horizon: 3 * minute,
+  });
+  await h.restart();
+  expect(await h.tick(7)).toMatchObject({ admitted: 1 });
+  expect(await h.tick(7)).toMatchObject({ admitted: 0 });
+  expect((await h.ledger.listRuns({ appId })).items).toHaveLength(2);
+});
+
+it('follows the known blockers instead of rescanning all history on each poll', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  await expect(h.run()).resolves.toMatchObject({
+    reason: 'drain-timeout',
+    quiescence: { blockerCount: 1 },
+  });
+  // One scan finds the work and one supplies the exact report at the deadline.
+  expect(h.reads.getRun).toHaveBeenCalledTimes(3);
+  expect(h.reads.listRuns).toHaveBeenCalledTimes(2);
+});
+
+it.each(/** @type {const} */ (['listRuns', 'getRun']))(
+  'keeps draining when the resident that serves %s goes away',
+  async (read) => {
+    const h = await fixture();
+    await h.tick();
+    h.reads[read].mockRejectedValueOnce(
+      Object.assign(new Error('lost host'), { code: 'local-store-host-read' }),
+    );
+    let finished = false;
+    await expect(
+      h.run(h.b, false, async () => {
+        if (finished) return;
+        finished = true;
+        await h.restart();
+        if (read === 'listRuns') await h.activity();
+      }),
+    ).resolves.toMatchObject(
+      read === 'listRuns'
+        ? { requestStatus: 'fulfilled', settledOutcome: 'target-active' }
+        : { requestStatus: 'pending', reason: 'drain-timeout' },
+    );
+  },
+);
+
+it('does not hide a read failure other than a lost resident', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  h.reads.getRun.mockRejectedValueOnce(new Error('invalid projection'));
+  await expect(h.run()).rejects.toThrow(/invalid projection/);
+  expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
+});
+
+it('retains a signal wait behind the durable close and resumes after delivery', async () => {
+  const h = await fixture();
+  const wait = await h.signalWait('accepted');
+  const pending = await h.run();
+  expect(pending).toMatchObject({
+    requestStatus: 'pending',
+    reason: 'drain-timeout',
+    quiescence: { blockerCount: 1 },
+  });
+  expect(h.stopService).not.toHaveBeenCalled();
+  expect(await h.activation.get({ appId })).toMatchObject({
+    phase: 'QUIESCING',
+    selected: h.a.release,
+  });
+  await expect(h.signalWait('accepted')).resolves.toMatchObject({
+    applied: false,
+    run: { runId: wait.run.runId },
+  });
+  await expect(h.run(packaged('third'))).rejects.toThrow(/exact target/);
+  await expect(h.run(h.a)).rejects.toThrow(/exact target/);
+  await expect(
+    h.change({
+      action: 'resume',
+      appId,
+      revisionId: h.a.release.revisionId,
+      expectedVersion: 1,
+    }),
+  ).rejects.toThrow(/managed update/);
+  await deliverWorkflowLedgerSignal({
+    ledger: h.writer(),
+    appId,
+    runId: wait.run.runId,
+    signalId: 'resume',
+    deliveryId: 'yes',
+    payload: {},
+  });
+  await expect(h.run(h.b, true)).resolves.toMatchObject({
+    settledOutcome: 'target-active',
+  });
+});
+
+it('reports a source that rejects managed drains without changing it', async () => {
+  const h = await fixture();
+  const before = await h.activation.get({ appId });
+  h.faults.refusePause = 'local-owner-command-rejected';
+  const refusal = await h.run().catch((/** @type {any} */ error) => error);
+  expect(refusal).toBeInstanceOf(ServiceDrainRefusedError);
+  expect(refusal).toMatchObject({
+    reason: 'source-rejected-drain',
+    activation: { phase: 'ACTIVE', selected: h.a.release },
+  });
+  expect(await h.activation.get({ appId })).toEqual(before);
+  expect(await h.barrier.get({ appId })).toBeNull();
+  expect(h.stopService).not.toHaveBeenCalled();
+  await expect(h.signalWait('still-open')).resolves.toMatchObject({
+    applied: true,
+  });
+});
+
+it.each(['timeout', 'committed'])(
+  'does not report a refusal for a %s pause reply',
+  async (reply) => {
+    const h = await fixture();
+    if (reply === 'timeout') {
+      h.faults.refusePause = 'local-owner-command-timeout';
+    } else {
+      h.faults.loseReply = 'pause';
+      h.faults.replyCode = 'local-owner-command-rejected';
+    }
+    const failure = await h.run().catch((/** @type {any} */ error) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(ServiceDrainRefusedError);
+  },
+);
+
+it('never claims an independent manual pause, even on a quiescent service', async () => {
+  const h = await fixture();
+  await h.change({
+    action: 'pause',
+    appId,
+    revisionId: h.a.release.revisionId,
+    expectedVersion: 0,
+  });
+  const before = await h.barrier.get({ appId });
+  await expect(h.run()).rejects.toThrow(/independent admission pause/);
+  await expect(h.run()).rejects.toMatchObject({ reason: 'independent-pause' });
+  expect(await h.barrier.get({ appId })).toEqual(before);
+  expect(h.stopService).not.toHaveBeenCalled();
+});
+
+it('pins the journal predecessor and lets only its exact pending peer abandon a guest drain', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  const third = packaged('third').release.artifactId;
+  await expect(h.run(h.b, false, undefined, third)).rejects.toThrow(
+    /committed release/,
+  );
+  expect(await h.barrier.get({ appId })).toBeNull();
+  await expect(
+    h.run(h.b, false, undefined, h.a.release.artifactId),
+  ).resolves.toMatchObject({ reason: 'drain-timeout' });
+  const stale = localPause(await h.barrier.get({ appId }))?.drain;
+  if (!stale) throw new Error('Expected a closed managed generation.');
+  await expect(h.run(h.a, false, undefined, third)).rejects.toThrow(
+    /exact target/,
+  );
+  await expect(
+    h.run(h.a, false, undefined, h.b.release.artifactId),
+  ).resolves.toMatchObject({
+    requestStatus: 'fulfilled',
+    settledOutcome: 'target-active',
+    activation: { selected: h.a.release },
+  });
+  expect(h.stopService).not.toHaveBeenCalled();
+  const opened = await h.barrier.get({ appId });
+  expect(selectedLocalRevision(opened)).toBe(h.a.release.revisionId);
+  await expect(
+    h.change({
+      action: 'pause',
+      appId,
+      revisionId: h.a.release.revisionId,
+      expectedVersion: opened?.version ?? 0,
+      drain: stale,
+    }),
+  ).rejects.toThrow(/exact activation generation/);
+  expect(await h.barrier.get({ appId })).toEqual(opened);
+  expect(await h.activation.get({ appId })).toMatchObject({ phase: 'ACTIVE' });
+});
+
+it('retains the managed target through interrupted adoption and a second owner restart', async () => {
+  const h = await fixture();
+  const write = h.db.transactionWrite.bind(h.db);
+  const interrupt = jest
+    .spyOn(h.db, 'transactionWrite')
+    .mockImplementation(async (params) => {
+      if (
+        params.putRequests?.some((put) => put.record.last_action === 'reopen')
+      ) {
+        throw new Error('interrupted after adoption');
+      }
+      return await write(params);
+    });
+  await expect(h.run()).rejects.toThrow();
+  interrupt.mockRestore();
+  expect(await h.barrier.get({ appId })).toMatchObject({
+    state: 'CLOSED',
+    lastAction: 'adopt',
+  });
+  await h.restart();
+  await expect(h.run(h.a, true)).rejects.toThrow(/exact requested activation/);
+  await expect(h.run(h.b, true)).resolves.toMatchObject({
+    settledOutcome: 'target-active',
+  });
+  expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+    h.b.release.revisionId,
+  );
+});
+
+it('leaves uncertain work blocked and permits explicit source recovery without cancellation', async () => {
+  const h = await fixture();
+  await h.tick();
+  await h.activity(true);
+  await expect(h.run()).resolves.toMatchObject({
+    reason: 'drain-blocked',
+    quiescence: { blockers: [{ status: 'BLOCKED' }] },
+  });
+  await expect(h.run(h.a, true)).resolves.toMatchObject({
+    settledOutcome: 'source-retained',
+  });
+  expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+    h.a.release.revisionId,
+  );
+  expect((await h.ledger.listRuns({ appId })).items[0].status).toBe('BLOCKED');
+  expect(h.stopService).not.toHaveBeenCalled();
+});
+
+it('refuses a changed calendar before stopping A or resetting progress', async () => {
+  const h = await fixture(true);
+  const before = await h.schedules.getCursor(schedule);
+  await expect(h.run()).resolves.toMatchObject({
+    requestStatus: 'refused',
+    reason: 'schedule-reset-required',
+  });
+  expect(h.stopService).not.toHaveBeenCalled();
+  expect(await h.schedules.getCursor(schedule)).toEqual(before);
+  expect(await h.tick()).toMatchObject({ admitted: 1 });
+});
+
+it('switches a changed calendar through an independent pause and an explicit reset', async () => {
+  const h = await fixture(true);
+  await h.change({
+    action: 'pause',
+    appId,
+    revisionId: h.a.release.revisionId,
+    expectedVersion: 0,
+  });
+  await expect(
+    h.coordinator.update({ appId, target: h.b.release }),
+  ).resolves.toMatchObject({ requestStatus: 'fulfilled' });
+  expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
+  await h.change({
+    action: 'handoff',
+    appId,
+    revisionId: h.b.release.revisionId,
+    expectedVersion: 1,
+    fromRevisionId: h.a.release.revisionId,
+    resetSchedules: ['tick'],
+  });
+  expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+    h.b.release.revisionId,
+  );
+});
+
+it.each(['pause', 'handoff'])(
+  'replays a lost %s reply without another activation',
+  async (action) => {
+    const h = await fixture();
+    h.faults.loseReply = action;
+    await expect(h.run()).rejects.toThrow(/lost admission/);
+    h.faults.loseReply = '';
+    await expect(h.run()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activation: { selectionGeneration: 2 },
+    });
+    const version = (await h.barrier.get({ appId }))?.version;
+    await h.run();
+    expect((await h.barrier.get({ appId }))?.version).toBe(version);
+  },
+);
+
+it('preserves durable-work refusal reason and quiescence report if activation recovery retains the source', async () => {
+  const h = await fixture();
+  let calls = 0;
+  const listRuns = h.ledger.listRuns.bind(h.ledger);
+  const reportSpy = jest
+    .spyOn(h.ledger, 'listRuns')
+    .mockImplementation(async (input) => {
+      calls += 1;
+      if (calls === 1) return { items: [] };
+      if (calls === 2) {
+        return {
+          items: [
+            {
+              runId: 'late-run',
+              appId,
+              revisionId: h.a.release.revisionId,
+              kind: 'workflow',
+              status: 'RUNNING',
+              version: 1,
+              lastSequence: 1,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        };
+      }
+      return await listRuns(input);
+    });
+  try {
+    await expect(h.run()).resolves.toMatchObject({
+      requestStatus: 'refused',
+      settledOutcome: 'source-retained',
+      reason: 'durable-work',
+      quiescence: { blockerCount: 1, blockers: [{ runId: 'late-run' }] },
+      activation: { selected: h.a.release },
+    });
+    expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+      h.a.release.revisionId,
+    );
+  } finally {
+    reportSpy.mockRestore();
+  }
+});
+
+it.each([false, true])(
+  'reopens only the proven ACTIVE revision after interruption (failed target: %s)',
+  async (failed) => {
+    const h = await fixture();
+    h.faults.failTarget = failed;
+    h.faults.beforeOpen = true;
+    await expect(h.run()).rejects.toThrow(/crash before reopen/);
+    expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
+    await expect(h.signalWait('too-early')).rejects.toThrow(/closed/i);
+    await h.restart();
+    h.faults.beforeOpen = false;
+    await expect(h.run()).resolves.toMatchObject({
+      requestStatus: failed ? 'failed' : 'fulfilled',
+      settledOutcome: failed ? 'source-restored' : 'target-active',
+    });
+    expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+      (failed ? h.a : h.b).release.revisionId,
+    );
+  },
+);

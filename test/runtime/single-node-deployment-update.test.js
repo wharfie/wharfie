@@ -9,6 +9,8 @@ import {
 } from '../../src/core/runtime/content-id.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
+  prepareSingleNodeDeploymentReleaseRollback,
+  prepareSingleNodeDeploymentReleaseUpdate,
   validateSingleNodeDeploymentJournalSuccessor,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeDeploymentDesired } from '../../src/core/runtime/single-node-deployment-desired.js';
@@ -22,6 +24,7 @@ import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
+  SingleNodeRemoteDrainRefusedError,
 } from '../../src/core/runtime/single-node-remote-activation.js';
 import {
   createSingleNodeStatusActiveJournal,
@@ -130,7 +133,7 @@ function activationEvidence(desired, fixture) {
 /**
  * @param {Awaited<ReturnType<typeof createSingleNodeStatusAuthorityFixture>>} fixture
  * @param {Readonly<Record<string, any>>} initialJournal
- * @param {{failActivationCalls?: number, loseCommitReplyAt?: 'prepared'|'activation'|'settled'}} [options]
+ * @param {{failActivationCalls?: number, activationError?: Error, loseCommitReplyAt?: 'prepared'|'activation'|'settled'}} [options]
  */
 function createHarness(fixture, initialJournal, options = {}) {
   /** @type {Readonly<Record<string, any>>} */
@@ -195,7 +198,10 @@ function createHarness(fixture, initialJournal, options = {}) {
         await value.artifactSource.close();
       }
       if (activationCalls <= (options.failActivationCalls ?? 0)) {
-        throw new Error('injected lost remote activation response');
+        throw (
+          options.activationError ??
+          new Error('injected lost remote activation response')
+        );
       }
       return activationEvidence(value.desired, fixture);
     },
@@ -232,6 +238,191 @@ function createRequest(target) {
 }
 
 describe('provider-neutral single-node deployment update', () => {
+  it('rejects ordinary, drained and restore-current paths before they can consume a pending rollback', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const initial = createHarness(
+      fixture,
+      createSingleNodeStatusActiveJournal(fixture),
+    );
+    const b = createTarget(fixture, 'drained');
+    await createSingleNodeDeploymentUpdateCoordinator(
+      initial.dependencies,
+    ).update({
+      ...createRequest(b).value,
+      drain: true,
+    });
+    const pending = prepareSingleNodeDeploymentReleaseRollback(
+      initial.getJournal(),
+      `wlat_${sha256Base64Url('reverse')}`,
+    );
+    const harness = createHarness(fixture, pending);
+    const coordinator = createSingleNodeDeploymentUpdateCoordinator(
+      harness.dependencies,
+    );
+    const a = {
+      ...fixture,
+      observation: {
+        artifactId: fixture.artifactRecord.artifactId,
+        byteDigest: fixture.artifactRecord.byteDigest,
+        size: fixture.artifactRecord.size,
+      },
+    };
+    await expect(coordinator.update(createRequest(a).value)).rejects.toThrow(
+      /rollback is pending/,
+    );
+    await expect(
+      coordinator.update({ ...createRequest(a).value, drain: true }),
+    ).rejects.toThrow(/rollback is pending/);
+    await expect(coordinator.recover(createRequest(b).value)).rejects.toThrow(
+      /rollback is pending/,
+    );
+    expect(harness.events).not.toContain('identity');
+    expect(harness.getActivationCalls()).toBe(0);
+    expect(harness.getJournal()).toBe(pending);
+  });
+
+  it.each([false, true])(
+    'persists the drain across a lost reply and pins the guest predecessor (restore: %s)',
+    async (restore) => {
+      const fixture = await createSingleNodeStatusAuthorityFixture();
+      const initial = createSingleNodeStatusActiveJournal(fixture);
+      const target = createTarget(fixture, 'v2-drain');
+      const harness = createHarness(fixture, initial, {
+        failActivationCalls: 1,
+      });
+      const coordinator = createSingleNodeDeploymentUpdateCoordinator(
+        harness.dependencies,
+      );
+      await expect(
+        coordinator.update({ ...createRequest(target).value, drain: true }),
+      ).rejects.toThrow(/lost remote/);
+      expect(harness.getJournal().release.transition.drain).toBe(true);
+      expect(harness.getJournal().release.current.desired).toEqual(
+        fixture.desired,
+      );
+      await expect(
+        coordinator.update(createRequest(target).value),
+      ).rejects.toThrow(/different release transition/);
+      expect(harness.getActivationCalls()).toBe(1);
+      const recovery = restore
+        ? {
+            ...fixture,
+            observation: {
+              artifactId: fixture.artifactRecord.artifactId,
+              byteDigest: fixture.artifactRecord.byteDigest,
+              size: fixture.artifactRecord.size,
+            },
+          }
+        : target;
+      await expect(
+        coordinator.recover(createRequest(recovery).value),
+      ).resolves.toMatchObject({
+        status: 'active',
+        artifactId: recovery.desired.artifact.artifactId,
+      });
+      expect(
+        harness.getActivationRequests().map((r) => r.drainFromArtifactId),
+      ).toEqual([
+        fixture.desired.artifact.artifactId,
+        (restore ? target : fixture).desired.artifact.artifactId,
+      ]);
+      expect(harness.getJournal().release.transition).toBeNull();
+    },
+  );
+
+  it.each(['update', 'recover'])(
+    'settles on the current release when a refused drain ends %s',
+    async (operation) => {
+      const fixture = await createSingleNodeStatusAuthorityFixture();
+      const target = createTarget(fixture, 'v2-refused');
+      const active = createSingleNodeStatusActiveJournal(fixture);
+      const harness = createHarness(
+        fixture,
+        operation === 'recover'
+          ? prepareSingleNodeDeploymentReleaseUpdate(
+              active,
+              target.desired,
+              true,
+            )
+          : active,
+        {
+          failActivationCalls: 1,
+          activationError: new SingleNodeRemoteDrainRefusedError(
+            'Remote source rejected a managed drain; source retained.',
+          ),
+        },
+      );
+      const coordinator = createSingleNodeDeploymentUpdateCoordinator(
+        harness.dependencies,
+      );
+      const { value } = createRequest(target);
+      await expect(
+        operation === 'update'
+          ? coordinator.update({ ...value, drain: true })
+          : coordinator.recover(value),
+      ).rejects.toThrow(
+        /source retained\. The pending update was cleared; the deployment keeps its current release\./,
+      );
+      expect(harness.getJournal().release).toMatchObject({
+        transition: null,
+        current: { desired: fixture.desired },
+      });
+      // A source that predates drains can still be replaced the ordinary way.
+      await expect(
+        coordinator.update(createRequest(target).value),
+      ).resolves.toMatchObject({
+        artifactId: target.desired.artifact.artifactId,
+      });
+      expect(harness.getActivationRequests().at(-1)).not.toHaveProperty(
+        'drainFromArtifactId',
+      );
+    },
+  );
+
+  it('keeps the transition when the guest refuses to restore current', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const pending = prepareSingleNodeDeploymentReleaseUpdate(
+      createSingleNodeStatusActiveJournal(fixture),
+      createTarget(fixture, 'v2-restore').desired,
+      true,
+    );
+    const harness = createHarness(fixture, pending, {
+      failActivationCalls: 1,
+      activationError: new SingleNodeRemoteDrainRefusedError('refused'),
+    });
+    const { artifactId, byteDigest, size } = fixture.artifactRecord;
+    await expect(
+      createSingleNodeDeploymentUpdateCoordinator(harness.dependencies).recover(
+        createRequest({
+          ...fixture,
+          observation: { artifactId, byteDigest, size },
+        }).value,
+      ),
+    ).rejects.toThrow('refused');
+    expect(harness.getJournal()).toEqual(pending);
+  });
+
+  it('names the recovery for a pending update with another drain policy', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const target = createTarget(fixture, 'v2-policy');
+    const harness = createHarness(
+      fixture,
+      prepareSingleNodeDeploymentReleaseUpdate(
+        createSingleNodeStatusActiveJournal(fixture),
+        target.desired,
+      ),
+    );
+    await expect(
+      createSingleNodeDeploymentUpdateCoordinator(harness.dependencies).update({
+        ...createRequest(target).value,
+        drain: true,
+      }),
+    ).rejects.toThrow(
+      /pending without --drain\. Run deployment recover from the current release/,
+    );
+    expect(harness.getActivationCalls()).toBe(0);
+  });
+
   it('settles a new exact release without provider authority', async () => {
     const fixture = await createSingleNodeStatusAuthorityFixture();
     const initial = createSingleNodeStatusActiveJournal(fixture);

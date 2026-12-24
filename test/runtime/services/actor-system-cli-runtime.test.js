@@ -132,6 +132,7 @@ describe('packaged application dispatch', () => {
       'apply',
       'status',
       'update',
+      'rollback',
       'recover',
       'exec',
       'coordinator',

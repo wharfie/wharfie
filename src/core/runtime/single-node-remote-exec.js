@@ -27,6 +27,7 @@ import {
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from './single-node-remote-activation.js';
+import { inspectRetainedRollback } from './single-node-remote-rollback.js';
 import {
   COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
   COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
@@ -45,6 +46,10 @@ const MAX_BOOTSTRAP_IDENTITY_BYTES = 16 * 1024;
 const MAX_SERVICE_STATUS_BYTES = 256 * 1024;
 const INPUT_KEYS = new Set(['journal', 'dataRoot', 'argv']);
 const COORDINATOR_INSPECT_KEYS = new Set(['journal', 'dataRoot']);
+const ROLLBACK_OPTION_KEYS = new Set([
+  ...COORDINATOR_INSPECT_KEYS,
+  'verifyOnly',
+]);
 const COORDINATOR_TAKEOVER_KEYS = new Set([
   'journal',
   'dataRoot',
@@ -361,7 +366,7 @@ function transportRunner(value) {
 /**
  * Create a provider-free, journal-bound remote application executor.
  * @param {unknown} dependencies - Exact local identity and SSH ports.
- * @returns {Readonly<{execute(value: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>, inspectCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, takeoverCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>}>} - Strict application and coordinator operations.
+ * @returns {Readonly<{execute(value: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>, inspectCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, takeoverCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, prepareRollback(value: unknown): ReturnType<typeof inspectRetainedRollback>}>} - Strict application and coordinator operations.
  */
 export function createSingleNodeRemoteExecutor(dependencies) {
   const ports = snapshotExactObject(
@@ -378,25 +383,10 @@ export function createSingleNodeRemoteExecutor(dependencies) {
   }
 
   /**
-   * Re-prove an already-active deployment, then execute its exact artifact
-   * with an application command or one internally constructed coordinator command.
-   * @param {unknown} value - Existing journal, data root, and app argv.
-   * @param {boolean} [coordinator] - Require installed authority independently of health.
-   * @param {Buffer|null} [stdin] - Bounded coordinator inspection, never arbitrary application input.
-   * @param {number} [maximumStdoutBytes] - Exact operation output bound.
-   * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
+   * @param {Record<string, any>} input - Exact request.
+   * @returns {Readonly<Record<string, any>>} - Active deployment authority.
    */
-  async function run(
-    value,
-    coordinator = false,
-    stdin = null,
-    maximumStdoutBytes = SINGLE_NODE_REMOTE_EXEC_MAX_STDOUT_BYTES,
-  ) {
-    const input = snapshotExactObject(
-      value,
-      INPUT_KEYS,
-      'singleNodeRemoteExec',
-    );
+  function activeJournal(input) {
     const journal = validateSingleNodeDeploymentJournal(
       input.journal,
       'singleNodeRemoteExec.journal',
@@ -411,24 +401,19 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         'Remote application execution requires an active deployment with exact activation evidence.',
       );
     }
-    if (
-      coordinator &&
-      getSingleNodeDeploymentReleaseTransition(journal) !== null
-    ) {
-      throw new Error(
-        'Remote coordinator operations require a settled deployment release; recover the deployment update first.',
-      );
-    }
+    return journal;
+  }
+
+  /**
+   * @param {Readonly<Record<string, any>>} journal - Validated active deployment.
+   * @param {unknown} root - Controller data root.
+   * @returns {Promise<ReturnType<typeof transportRunner>>} - Pinned transport after bootstrap verification.
+   */
+  async function connect(journal, root) {
     const dataRoot = canonicalAbsolutePath(
-      input.dataRoot,
+      root,
       'singleNodeRemoteExec.dataRoot',
     );
-    const argv = applicationArgv(input.argv);
-    const remoteArtifactPath = currentRelease.activation.artifact.remotePath;
-
-    // Validate the complete projected command before opening local identity.
-    encodePosixArgv([remoteArtifactPath, ...argv]);
-
     /** @type {Readonly<Record<string, any>>} */
     let identity;
     /** @type {Readonly<Record<string, any>>} */
@@ -457,7 +442,12 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     const expectedDigest = journal.providerIntent.intent.cloudInitDigest;
     if (
       expectedCloudInit.digest.algorithm !== expectedDigest.algorithm ||
-      expectedCloudInit.digest.value !== expectedDigest.value
+      expectedCloudInit.digest.value !== expectedDigest.value ||
+      journal.release.current.activation.bootstrap.sshPublicKeyFingerprint !==
+        identity.publicKeyFingerprint ||
+      (journal.release.rollback !== null &&
+        journal.release.rollback.activation.bootstrap
+          .sshPublicKeyFingerprint !== identity.publicKeyFingerprint)
     ) {
       throw new Error(
         'Remote application execution SSH identity does not match cloud-init authority.',
@@ -537,7 +527,43 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         'Remote application execution bootstrap identity conflicts with durable authority.',
       );
     }
+    return runRemoteArgv;
+  }
 
+  /**
+   * Re-prove an already-active deployment, then execute its exact artifact
+   * with an application command or one internally constructed coordinator command.
+   * @param {unknown} value - Existing journal, data root, and app argv.
+   * @param {boolean} [coordinator] - Require installed authority independently of health.
+   * @param {Buffer|null} [stdin] - Bounded coordinator inspection, never arbitrary application input.
+   * @param {number} [maximumStdoutBytes] - Exact operation output bound.
+   * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
+   */
+  async function run(
+    value,
+    coordinator = false,
+    stdin = null,
+    maximumStdoutBytes = SINGLE_NODE_REMOTE_EXEC_MAX_STDOUT_BYTES,
+  ) {
+    const input = snapshotExactObject(
+      value,
+      INPUT_KEYS,
+      'singleNodeRemoteExec',
+    );
+    const journal = activeJournal(input);
+    if (
+      coordinator &&
+      getSingleNodeDeploymentReleaseTransition(journal) !== null
+    ) {
+      throw new Error(
+        'Remote coordinator operations require a settled deployment release; recover the deployment update first.',
+      );
+    }
+    const currentRelease = journal.release.current;
+    const argv = applicationArgv(input.argv);
+    const remoteArtifactPath = currentRelease.activation.artifact.remotePath;
+    encodePosixArgv([remoteArtifactPath, ...argv]);
+    const runRemoteArgv = await connect(journal, input.dataRoot);
     let serviceOutcome;
     try {
       serviceOutcome = validateProcessOutcome(
@@ -647,6 +673,63 @@ export function createSingleNodeRemoteExecutor(dependencies) {
      */
     async execute(value) {
       return await run(value);
+    },
+    /**
+     * @param {unknown} value - Exact active journal and controller root.
+     * @returns {ReturnType<typeof inspectRetainedRollback>} - Verified retained operation.
+     */
+    async prepareRollback(value) {
+      const input = snapshotExactObject(
+        value,
+        value !== null &&
+          typeof value === 'object' &&
+          Object.hasOwn(value, 'verifyOnly')
+          ? ROLLBACK_OPTION_KEYS
+          : COORDINATOR_INSPECT_KEYS,
+        'singleNodeRemoteRollback',
+      );
+      if (
+        Object.hasOwn(input, 'verifyOnly') &&
+        typeof input.verifyOnly !== 'boolean'
+      ) {
+        throw new TypeError(
+          'singleNodeRemoteRollback.verifyOnly must be a boolean.',
+        );
+      }
+      const journal = activeJournal(input);
+      const runRemoteArgv = await connect(journal, input.dataRoot);
+      return await inspectRetainedRollback(
+        journal,
+        async (argv, timeoutMilliseconds, maximumStdoutBytes) => {
+          const maximumStderrBytes = 16 * 1024;
+          try {
+            const outcome = validateProcessOutcome(
+              await runRemoteArgv({
+                argv,
+                stdin: null,
+                timeoutMilliseconds,
+                maximumStdoutBytes,
+                maximumStderrBytes,
+              }),
+              maximumStdoutBytes,
+              maximumStderrBytes,
+              'remote rollback',
+            );
+            if (
+              outcome.status === 'exited' &&
+              !outcome.timedOut &&
+              outcome.signal === null
+            )
+              return outcome;
+          } catch {
+            // Neither process errors nor SSH diagnostics are public receipts.
+          }
+          throw new Error(
+            'No exact rollback response. Check deployment status and run deployment recover if pending.',
+          );
+        },
+        { verifyOnly: input.verifyOnly === true },
+      );
     },
     /**
      * @param {unknown} value - Existing journal and data root.
@@ -770,6 +853,9 @@ export function createProductionSingleNodeRemoteExecutor() {
 }
 
 const productionExecutor = createProductionSingleNodeRemoteExecutor();
+
+export const prepareSingleNodeRemoteRollback =
+  productionExecutor.prepareRollback;
 
 /**
  * Execute one application command against an existing active deployment.

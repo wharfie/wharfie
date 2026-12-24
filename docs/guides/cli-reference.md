@@ -10,6 +10,7 @@ belong to your application. `<app> wharfie …` selects its operator commands.
 - [Start a workflow](#start-a-durable-workflow) or [run a local resident](#run-a-local-resident).
 - [Check worker readiness, outstanding work and schedules](operator-status.md).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
+- [Back up a stopped packaged app and restore it after machine loss](backup-restore.md).
 - [Inspect runs and output](#inspect-runs-and-output) or [reconcile an uncertain effect](#reconcile-an-uncertain-effect).
 - [Deploy on AWS or Hetzner](#try-the-experimental-deployment-lifecycle).
 
@@ -29,6 +30,13 @@ are deliberately kept off `latest`; see the
 as shorthand for `node ./bin/wharfie` from the repository root.
 
 ## Create an app
+
+With the development builder in an existing ESM npm project, run
+`wharfie app init [--entry <file>] [--id <id>] [--durable <export>] [--print]`.
+It uses the sole npm bin and package name by default. `--print` previews source
+even when a manifest exists. The CLI module can't import npm packages yet. See
+[Bring an existing CLI](existing-cli.md) for the supported export and startup
+shapes and the path to a one-step workflow.
 
 Create an ordinary module with a named `main` export:
 
@@ -765,6 +773,11 @@ transition. A rollback invocation from the prior/candidate SEA is rejected
 because it cannot be distinguished from a stale retry. If target activation
 definitively fails, Wharfie restores the source.
 
+For a busy installed service use [`service update --drain`](graceful-updates.md)
+from the target SEA, or `deployment update --drain` for a journal-owned guest.
+Both releases must support managed drains. Accepted runs continue on the
+source. A timeout or blocked run leaves admission paused for explicit retry.
+
 Activation receipts separate `requestStatus` (`fulfilled`, `refused`,
 `failed`, or `pending`) from `outcome` (`target-active`, `source-retained`,
 `source-restored`, `in-flight`, or `absent`). Non-fulfilled receipts use a
@@ -1315,6 +1328,7 @@ an experimental operator surface with focused automated evidence.
 <app> wharfie deployment apply --deployment <logical-id> --provider hetzner --location <name> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
 <next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
 <app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]
@@ -1353,6 +1367,9 @@ nor the guest. Its authority is bound to the embedded app identity, not to the
 outer SEA's current revision, so a newer SEA for the same application can
 inspect an older journal-bound deployment.
 
+For a busy guest, see [graceful updates](graceful-updates.md) for
+`deployment update --drain` and the recovery commands.
+
 Invoke `deployment update` through the new SEA. Its authenticated embedded
 Linux payload is the only new release authority; provider, placement, machine,
 access, mode, and deployment identity remain journal-bound. Invoke
@@ -1363,6 +1380,14 @@ unresolved transition. `deployment exec` runs only the committed current
 artifact and fails closed if the guest advanced before local settlement. Its
 argv may be ordinary application arguments or the artifact's reserved
 `wharfie ...` operator namespace; it is not a remote shell.
+
+`deployment rollback` selects the one prior release retained by a settled
+deployment. It verifies that release on the pinned guest without a local copy
+of the previous executable. After `deployment update --drain`, rollback
+automatically hands admission and schedule progress back to the retained
+revision. Use `deployment recover` for a pending rollback.
+Repeating rollback after success verifies the same release until the next
+update settles. See [remote recovery](remote-recovery.md#roll-back-a-settled-deployment).
 
 Destroy authenticates only the embedded app identity and uses the exact
 deployment instance plus durable local authority without decoding the large

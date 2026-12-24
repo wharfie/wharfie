@@ -4,7 +4,13 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, sync::mpsc, thread, time::Duration};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 struct EffectCall {
     delivery: Delivery,
@@ -56,6 +62,8 @@ fn coordinate<'scope>(
     limit: usize,
 ) -> Result<()> {
     let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
+    // When to look again after finding that Node cannot launch.
+    let mut retry: Option<Instant> = None;
     loop {
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
@@ -75,7 +83,17 @@ fn coordinate<'scope>(
                 _ => db.abandon(&mut session, now_ms()?)?,
             }
         }
-        let sleep_ms = match db.next_work(epoch, active.len() < limit)? {
+        let capacity = active.len() < limit;
+        if capacity && retry.is_none_or(|at| at <= Instant::now()) {
+            let blocked = worker::ready().err();
+            if let Some(error) = blocked.as_ref().filter(|_| retry.is_none()) {
+                // Best effort: a closed stderr must not stop the resident.
+                let _ = writeln!(io::stderr(), "activities paused: {error:#}");
+            }
+            retry = blocked.map(|_| Instant::now() + Duration::from_secs(5));
+        }
+        // Timers, draining and in-flight attempts continue during a pause.
+        let sleep_ms = match db.next_work(epoch, capacity && retry.is_none())? {
             Work::Attempt(mut session, frame) => {
                 let manual = session.run.manual();
                 let (sender, calls) = mpsc::channel();

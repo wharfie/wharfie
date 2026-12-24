@@ -112,11 +112,12 @@ source install and clearing `PATH`.
 
 `wharfie app package --self-deployable` creates an application SEA whose
 packaged deployment surface has AWS and Hetzner `preview`, `apply`, `status`,
-`update`, `recover`, `exec`, and `destroy`:
+`update`, `rollback`, `recover`, `exec`, and `destroy`:
 
 ```text
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
 <next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
 <app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]

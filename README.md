@@ -41,6 +41,7 @@ data. See the [known issue and workarounds for v0.0.17](docs/guides/recipient-pr
 ## Find your next step
 
 - [Quickstart](docs/guides/quickstart.md) — see how the hello-world CLI and its manifest fit together.
+- [Bring an existing CLI](docs/guides/existing-cli.md) — use `wharfie app init` from a development build, then optionally add a workflow.
 - [Installation](docs/guides/installation.md) — choose a builder, target, and release channel. The preview is separate from npm's `latest`.
 - [CLI and runtime reference](docs/guides/cli-reference.md) — package an app, operate a service, or inspect and recover work.
 - [Contributing](contributing/contributing.md) · [Roadmap](ROADMAP.md) · [Architecture decisions](docs/architecture/decisions/README.md) · [Implementation checkpoints](llm/checkpoints/)

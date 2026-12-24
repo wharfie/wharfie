@@ -56,7 +56,8 @@ export async function main(argv = process.argv) {
     return;
   }
 
-  if (!process.stdin.isTTY) {
+  const initializing = argv[2] === 'app' && argv[3] === 'init';
+  if (!initializing && !process.stdin.isTTY) {
     process.env.stdin = '';
     process.stdin.on('readable', () => {
       const chunk = process.stdin.read();

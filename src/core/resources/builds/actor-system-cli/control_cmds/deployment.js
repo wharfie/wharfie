@@ -12,6 +12,7 @@ import {
   createSingleNodeDeploymentIntent,
 } from '../../../../runtime/single-node-deployment-intent.js';
 import { createSingleNodeDeploymentDesired } from '../../../../runtime/single-node-deployment-desired.js';
+import { rollbackSingleNodeDeployment } from '../../../../runtime/single-node-deployment-rollback.js';
 import { requireAwsProvider } from '../../../../runtime/aws-provider-module.js';
 import {
   assertSingleNodeDeploymentInstanceId,
@@ -42,6 +43,7 @@ import { readEmbeddedSingleNodeDeploymentPayload } from '../../../../runtime/sin
 import {
   executeSingleNodeRemoteApplication,
   inspectSingleNodeRemoteCoordinator,
+  prepareSingleNodeRemoteRollback,
   takeoverSingleNodeRemoteCoordinator,
 } from '../../../../runtime/single-node-remote-exec.js';
 import { acquireSingleNodeDeploymentOperationLock } from '../../../../runtime/single-node-deployment-operation-lock.js';
@@ -444,7 +446,7 @@ function createUpdateReceipt(value, authority) {
 /**
  * Normalize apply, update/repair, destroy, and already-destroyed recovery into
  * one small receipt so automation need not infer which coordinator resumed.
- * @param {'apply'|'update'|'restore'|'repair'|'destroy'|'none'} action - Durable action recovered.
+ * @param {'apply'|'update'|'rollback'|'restore'|'repair'|'destroy'|'none'} action - Durable action recovered.
  * @param {Readonly<Record<string, any>>|null} receipt - Bound action receipt.
  * @param {{provider: 'aws'|'hetzner', appId: string, deploymentInstanceId: string}} authority - Durable deployment authority.
  * @returns {Readonly<Record<string, any>>} - Compact recovery receipt.
@@ -474,6 +476,9 @@ function createRecoverReceipt(action, receipt, authority) {
     deploymentInstanceId: authority.deploymentInstanceId,
     artifactId: status === 'active' ? receipt?.artifactId : null,
     publicIpv4: status === 'active' ? receipt?.publicIpv4 : null,
+    ...(receipt?.kind === 'wharfie.deployment.rollback'
+      ? { requestId: receipt.requestId }
+      : {}),
   });
 }
 
@@ -554,6 +559,7 @@ function combineCleanupError(operationError, cleanupError, operation) {
  *   createStatusReceipt?: typeof createSingleNodeDeploymentStatus,
  *   inspectRemoteStatus?: typeof inspectSingleNodeRemoteStatus,
  *   executeRemote?: typeof executeSingleNodeRemoteApplication,
+ *   prepareRemoteRollback?: typeof prepareSingleNodeRemoteRollback,
  *   inspectRemoteCoordinator?: typeof inspectSingleNodeRemoteCoordinator,
  *   takeoverRemoteCoordinator?: typeof takeoverSingleNodeRemoteCoordinator,
  *   readCoordinatorInspectionFile?: typeof readOperatorJsonObjectFile,
@@ -698,7 +704,7 @@ export function createPackagedDeploymentCommand(options = {}) {
    * Read one exact app-scoped journal without accepting mutable provider or
    * release selectors from the command line.
    * @param {Record<string, any>} commandOptions - Commander option snapshot.
-   * @param {'status'|'exec'|'update'|'recover'|'destroy'|'coordinator'} operation - Public operation name.
+   * @param {'status'|'exec'|'update'|'rollback'|'recover'|'destroy'|'coordinator'} operation - Public operation name.
    * @returns {Promise<PackagedDeploymentJournalAuthority>} - Durable authority and store context.
    */
   async function readJournalAuthority(commandOptions, operation) {
@@ -1138,6 +1144,10 @@ export function createPackagedDeploymentCommand(options = {}) {
     .description(
       "Activate this SEA's exact embedded release on one existing node",
     )
+    .option(
+      '--drain',
+      'Pause guest admission and wait for accepted work before updating',
+    )
     .requiredOption(
       '--deployment-instance <instance-id>',
       'Exact durable deployment instance identity',
@@ -1188,6 +1198,7 @@ export function createPackagedDeploymentCommand(options = {}) {
           );
         }
         const result = await coordinator.update({
+          ...(commandOptions.drain ? { drain: true } : {}),
           desired: authority.desired,
           revision: authority.pair.revision,
           artifactRecord: authority.payload.artifactRecord,
@@ -1230,8 +1241,53 @@ export function createPackagedDeploymentCommand(options = {}) {
       }
     });
 
+  const rollbackPorts = {
+    acquireOperationLock,
+    createJournalStore,
+    prepareRemoteRollback:
+      options.prepareRemoteRollback || prepareSingleNodeRemoteRollback,
+  };
+  const rollback = new Command('rollback')
+    .description(
+      'Return to the verified prior release retained on this deployment',
+    )
+    .requiredOption(
+      '--deployment-instance <instance-id>',
+      'Exact durable deployment instance identity',
+      parseSingleOption('--deployment-instance'),
+    )
+    .option(
+      '--data-root <absolute>',
+      'Stable local deployment authority root',
+      parseSingleOption('--data-root'),
+    )
+    .option('--json', 'Output compact JSON')
+    .action(async (commandOptions) => {
+      try {
+        const authority = await readJournalAuthority(
+          commandOptions,
+          'rollback',
+        );
+        const result = await rollbackSingleNodeDeployment(
+          authority,
+          'rollback',
+          rollbackPorts,
+        );
+        if (commandOptions.json) output.json(result);
+        else
+          output.line(
+            `${result.deploymentId} ${result.replayed ? 'already rolled back' : 'rolled back'} to ${result.artifactId} at ${result.publicIpv4} (${result.deploymentInstanceId})`,
+          );
+      } catch (error) {
+        output.failure(error);
+        processRef.exitCode = 1;
+      }
+    });
+
   const recover = new Command('recover')
-    .description('Resume the exact durable apply, update, or destroy frontier')
+    .description(
+      'Resume the exact durable apply, update, rollback, or destroy frontier',
+    )
     .requiredOption(
       '--deployment-instance <instance-id>',
       'Exact durable deployment instance identity',
@@ -1258,7 +1314,7 @@ export function createPackagedDeploymentCommand(options = {}) {
           appId: authority.appId,
           deploymentInstanceId: authority.journal.deploymentInstanceId,
         };
-        /** @type {'apply'|'update'|'restore'|'repair'|'destroy'|'none'} */
+        /** @type {'apply'|'update'|'rollback'|'restore'|'repair'|'destroy'|'none'} */
         let action;
         /** @type {Readonly<Record<string, any>>|null} */
         let actionReceipt;
@@ -1311,6 +1367,17 @@ export function createPackagedDeploymentCommand(options = {}) {
               revision: releaseAuthority.pair.revision,
               artifactRecord: releaseAuthority.payload.artifactRecord,
             },
+          );
+        } else if (
+          authority.journal.phase === 'active' &&
+          authority.journal.release.rollbackRequestId &&
+          authority.journal.release.transition?.kind !== 'update'
+        ) {
+          action = authority.journal.release.transition ? 'rollback' : 'repair';
+          actionReceipt = await rollbackSingleNodeDeployment(
+            authority,
+            'recover',
+            rollbackPorts,
           );
         } else if (authority.journal.phase === 'active') {
           const transition = getSingleNodeDeploymentReleaseTransition(
@@ -1687,6 +1754,7 @@ export function createPackagedDeploymentCommand(options = {}) {
     .addCommand(apply)
     .addCommand(status)
     .addCommand(update)
+    .addCommand(rollback)
     .addCommand(recover)
     .addCommand(exec)
     .addCommand(coordinator)

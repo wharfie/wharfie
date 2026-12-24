@@ -1342,6 +1342,63 @@ for (const adapter of getAdapterMatrix()) {
       }
     });
 
+    test('lists a run that keeps advancing while its history page is verified', async () => {
+      const { db, cleanup } = await adapter.create();
+      const tableName = 'execution-ledger-run-directory-race';
+      const runId = workflowRunId(`${adapter.name}-directory-race`);
+      const steps = Array.from({ length: 16 }, (_value, index) => ({
+        id: `wait-${index}`,
+        kind: 'signal',
+      }));
+      try {
+        const directLedger = createExecutionLedger({ db, tableName });
+        await directLedger.createWorkflowRun(workflowRun(runId, steps));
+        let delivered = 0;
+        let commits = 0;
+        const deliver = async () => {
+          const index = delivered;
+          delivered += 1;
+          await directLedger.deliverWorkflowSignal({
+            appId: APP_ID,
+            runId,
+            signalId: `wait-${index}`,
+            deliveryId: `${adapter.name}-directory-race-${index}`,
+            payload: {},
+            actor: ACTOR,
+            observedAt: CREATED_AT + delivered,
+          });
+        };
+        const ledger = createExecutionLedger({
+          db: {
+            ...db,
+            /** @param {import('../../src/core/lib/db/base.js').QueryParams} params - Run partition read. */
+            async query(params) {
+              if (commits > 0) {
+                commits -= 1;
+                await deliver();
+              }
+              return await db.query(params);
+            },
+          },
+          tableName,
+        });
+
+        commits = 5;
+        await expect(ledger.listRuns({ appId: APP_ID })).resolves.toMatchObject(
+          { items: [{ runId, status: 'RUNNING', version: 6 }] },
+        );
+        expect(commits).toBe(0);
+
+        // A row that never matches its run still fails closed.
+        commits = 10;
+        await expect(ledger.listRuns({ appId: APP_ID })).rejects.toMatchObject({
+          reason: 'run directory disagrees with projection',
+        });
+      } finally {
+        await cleanup();
+      }
+    }, 30_000);
+
     test('returns the durable signal decision when an exact delivery race changes classification', async () => {
       const { db, cleanup } = await adapter.create();
       const tableName = 'execution-ledger-workflow-signal-race';
