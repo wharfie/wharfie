@@ -6,6 +6,7 @@ import {
   localPause,
   selectedLocalRevision,
 } from '../../lib/ledger/local-admission.js';
+import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { sendResidentAdmissionChange } from '../operator/local-admission-command.js';
 import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
@@ -16,8 +17,24 @@ import { inspectLocalApplicationQuiescence } from './local-application-quiescenc
  * @typedef {import('../../lib/ledger/local-admission.js').AdmissionChange} Change
  * @typedef {import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} Pair
  * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string}} Context
- * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
+ * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function, getRun: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
  */
+
+/** A drain refused before the service or its admission could change. */
+export class ServiceDrainRefusedError extends Error {
+  /**
+   * @param {'independent-pause'|'source-rejected-drain'} reason - Stable refusal.
+   * @param {Activation} activation - Unchanged ACTIVE selection.
+   * @param {string} message - Operator guidance.
+   * @param {{cause?: unknown}} [options] - Underlying refusal.
+   */
+  constructor(reason, activation, message, options) {
+    super(message, options);
+    this.name = 'ServiceDrainRefusedError';
+    this.reason = reason;
+    this.activation = activation;
+  }
+}
 
 /**
  * @param {Release} a - Exact selection.
@@ -26,6 +43,49 @@ import { inspectLocalApplicationQuiescence } from './local-application-quiescenc
  */
 function same(a, b) {
   return a.artifactId === b.artifactId && a.revisionId === b.revisionId;
+}
+
+/**
+ * The updater reads through A's process. Losing it mid-read means A went away,
+ * not that the drain failed: systemd restarts A and the next read reconnects.
+ * @param {unknown} error - Failed read.
+ * @returns {boolean} - Whether only the connection to the store was lost.
+ */
+function lostStoreHost(error) {
+  return (
+    /** @type {{code?: unknown}} */ (error)?.code === 'local-store-host-read'
+  );
+}
+
+/**
+ * Admission is closed, so the nonterminal set can only shrink. Verifying one
+ * run is cheap; the directory scan verifies the complete history on the
+ * resident's own store. Follow the reported runs and return when another scan
+ * can change the answer: they all settled, one stalled, or time ran out.
+ * @param {{runtime: DrainRuntime, pollIntervalMs: number, wait: (ms: number) => Promise<void>}} options - Drain dependencies.
+ * @param {{runId: string}[]} blockers - Bounded sample from the last scan.
+ * @param {() => number} remaining - Milliseconds before the drain deadline.
+ */
+async function followBlockers(options, blockers, remaining) {
+  const { runtime, pollIntervalMs, wait } = options;
+  let pending = blockers;
+  while (pending.length > 0 && remaining() > 0) {
+    // Do not monopolize LMDB if systemd restarts A during the wait.
+    await runtime.suspendControl();
+    await wait(Math.min(pollIntervalMs, remaining()));
+    const next = [];
+    for (const blocker of pending) {
+      try {
+        const run = await runtime.ledger.getRun(blocker.runId);
+        if (!run || run.status === RunStatus.BLOCKED) return;
+        if (run.status === RunStatus.RUNNING) next.push(blocker);
+      } catch (error) {
+        if (!lostStoreHost(error)) throw error;
+        next.push(blocker);
+      }
+    }
+    pending = next;
+  }
 }
 
 /**
@@ -56,9 +116,11 @@ export async function drainSystemdService(options) {
   let pause = localPause(generation);
   const resuming = !!pause;
   if (!current || (pause && !pause.drain)) {
-    throw new Error(
-      'Drain requires an installed service without an independent admission pause.',
-    );
+    const message =
+      'Drain requires an installed service without an independent admission pause.';
+    if (current?.phase === 'ACTIVE' && current.selected)
+      throw new ServiceDrainRefusedError('independent-pause', current, message);
+    throw new Error(message);
   }
 
   // Never infer a successful change from an RPC result (or retry a lost
@@ -136,16 +198,43 @@ export async function drainSystemdService(options) {
       await driver.stageRelease({ appId, release: target });
     await driver.verifyRelease({ appId, release: target });
     await ensureHealthy(source);
-    generation = await change(
-      {
-        action: 'pause',
-        appId,
-        revisionId: source.revisionId,
-        expectedVersion: generation?.version ?? 0,
-        drain: { transitionId, target },
-      },
-      source.artifactId,
-    );
+    const before = generation;
+    try {
+      generation = await change(
+        {
+          action: 'pause',
+          appId,
+          revisionId: source.revisionId,
+          expectedVersion: before?.version ?? 0,
+          drain: { transitionId, target },
+        },
+        source.artifactId,
+      );
+    } catch (error) {
+      // The handler has finished once A answers. Its single transaction either
+      // committed or never will, so unchanged state proves a refusal. A
+      // timeout proves nothing: the handler can still commit.
+      if (
+        /** @type {{code?: unknown}} */ (error)?.code !==
+        'local-owner-command-rejected'
+      )
+        throw error;
+      const observed = await barrier.get({ appId });
+      const retained = await activation.get({ appId });
+      if (
+        observed?.version !== before?.version ||
+        observed?.lastRequestId !== before?.lastRequestId ||
+        retained?.phase !== 'ACTIVE' ||
+        retained.recordVersion !== current.recordVersion
+      )
+        throw error;
+      throw new ServiceDrainRefusedError(
+        'source-rejected-drain',
+        retained,
+        'The installed release rejected a managed drain. It may predate managed drains.',
+        { cause: error },
+      );
+    }
     pause = localPause(generation);
     current = await activation.get({ appId });
   }
@@ -216,20 +305,28 @@ export async function drainSystemdService(options) {
       ).activation;
     } else {
       const deadline = options.now() + options.timeoutMs;
+      const remaining = () => deadline - options.now();
       let checkSource = resuming;
       for (;;) {
-        const report = await inspectLocalApplicationQuiescence({
-          ledger,
-          appId,
-          drainingRevisionId: source.revisionId,
-        });
+        let report;
+        try {
+          report = await inspectLocalApplicationQuiescence({
+            ledger,
+            appId,
+            drainingRevisionId: source.revisionId,
+          });
+        } catch (error) {
+          if (!lostStoreHost(error) || remaining() <= 0) throw error;
+          await runtime.suspendControl();
+          await options.wait(Math.min(options.pollIntervalMs, remaining()));
+          continue;
+        }
         if (report.quiescent) break;
         const blocked = report.blockers.some(
           (run) =>
             run.status === 'BLOCKED' || run.revisionId !== source.revisionId,
         );
-        const remaining = deadline - options.now();
-        if (blocked || remaining <= 0) {
+        if (blocked || remaining() <= 0) {
           return {
             operation,
             activation: current,
@@ -246,9 +343,7 @@ export async function drainSystemdService(options) {
           checkSource = false;
           continue;
         }
-        // Do not monopolize LMDB if systemd restarts A during the wait.
-        await runtime.suspendControl();
-        await options.wait(Math.min(options.pollIntervalMs, remaining));
+        await followBlockers(options, report.blockers, remaining);
       }
     }
   }

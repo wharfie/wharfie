@@ -94,7 +94,7 @@ async function createTestControlDBClient(adapterName, options) {
 }
 
 /**
- * @param {{artifactBytes?: Buffer, target?: Readonly<Record<string, string>>, linger?: boolean, runtimeMode?: 'matching'|'null'|'stopped'|'unavailable'|'wrong-artifact'|'wrong-revision'|'stale-session'|'wrong-process'|'starting', systemdMode?: 'normal'|'failed', platform?: string, uid?: number, filesystemUid?: number, environment?: Record<string, string | undefined>, packagedStorage?: boolean, packagedDataRoot?: string, operatorDataRoot?: string, useExplicitDataRoot?: boolean, managerUnitPaths?: string[], managerDiscoversUnitPathAfterReload?: boolean, managerFragmentPath?: string, unitInitiallyUnknown?: boolean, deriveConfigRoot?: boolean, deriveDataRoot?: boolean, useDefaultXdgConfigHome?: boolean, retainActiveWhenUnitMissingOnReload?: boolean, useProductionControlDB?: boolean, fsOps?: typeof fsp, inspectArtifactBytes?: typeof inspectArtifactBytes, listRuns?: (input: Record<string, any>) => Promise<Record<string, any>>}} [options] - Harness overrides.
+ * @param {{artifactBytes?: Buffer, target?: Readonly<Record<string, string>>, linger?: boolean, runtimeMode?: 'matching'|'null'|'stopped'|'unavailable'|'wrong-artifact'|'wrong-revision'|'stale-session'|'wrong-process'|'starting', systemdMode?: 'normal'|'failed', platform?: string, uid?: number, filesystemUid?: number, environment?: Record<string, string | undefined>, packagedStorage?: boolean, packagedDataRoot?: string, operatorDataRoot?: string, useExplicitDataRoot?: boolean, managerUnitPaths?: string[], managerDiscoversUnitPathAfterReload?: boolean, managerFragmentPath?: string, unitInitiallyUnknown?: boolean, deriveConfigRoot?: boolean, deriveDataRoot?: boolean, useDefaultXdgConfigHome?: boolean, retainActiveWhenUnitMissingOnReload?: boolean, useProductionControlDB?: boolean, fsOps?: typeof fsp, inspectArtifactBytes?: typeof inspectArtifactBytes, listRuns?: (input: Record<string, any>) => Promise<Record<string, any>>, sendResidentAdmissionChange?: () => Promise<never>}} [options] - Harness overrides.
  * @returns {Promise<Record<string, any>>} - Isolated manager harness.
  */
 async function createHarness(options = {}) {
@@ -473,6 +473,9 @@ async function createHarness(options = {}) {
         ? {
             createExecutionLedger: () => ({ listRuns: options.listRuns }),
           }
+        : {}),
+      ...(options.sendResidentAdmissionChange
+        ? { sendResidentAdmissionChange: options.sendResidentAdmissionChange }
         : {}),
       createToken: () => `token-${(token += 1)}`,
       now: () => state.now,
@@ -2640,6 +2643,40 @@ describe('systemd user service manager', () => {
         ['start', 'stop', 'restart'].includes(call.args[1]),
       ),
     ).toBe(false);
+  });
+
+  it('returns a retained-source receipt when the installed release cannot drain', async () => {
+    const harness = await createHarness({
+      sendResidentAdmissionChange: async () => {
+        throw Object.assign(new Error('unsupported'), {
+          code: 'local-owner-command-rejected',
+        });
+      },
+    });
+    const source = await inspectArtifactBytes(harness.artifactPath);
+    await harness.operator.install();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const target = await inspectArtifactBytes(harness.artifactPath);
+
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: source.artifactId,
+      }),
+    ).resolves.toMatchObject({
+      action: 'update',
+      requestStatus: 'refused',
+      outcome: 'source-retained',
+      reason: 'source-rejected-drain',
+      health: 'healthy',
+      activeArtifactId: source.artifactId,
+      admission: { state: 'OPEN', version: 0 },
+    });
+    // The refusal pins nothing, so the ordinary update remains available.
+    await expect(harness.operator.update()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: target.artifactId,
+    });
   });
 
   it('refuses an update while durable source work remains nonterminal', async () => {

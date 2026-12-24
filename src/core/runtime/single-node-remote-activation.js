@@ -647,6 +647,39 @@ export function assertConvergeResult(result, desired, drain = false) {
 }
 
 /**
+ * Refusals after which the guest still runs the journal's exact source, with
+ * no managed drain pending. Each names the admission state it must prove.
+ * @type {Readonly<Record<string, {admission: string, message: string}>>}
+ */
+const DRAIN_REFUSALS = Object.freeze({
+  'schedule-reset-required': {
+    admission: 'OPEN',
+    message:
+      'Remote schedule reset refused; source retained. Keep the same schedules for a drain.',
+  },
+  'source-rejected-drain': {
+    admission: 'OPEN',
+    message:
+      'Remote source rejected a managed drain; source retained. It may predate managed drains: update it once without --drain.',
+  },
+  'independent-pause': {
+    admission: 'CLOSED',
+    message:
+      'Remote admission is paused independently; source retained. Resume it before retrying the drain.',
+  },
+});
+
+/** The authenticated guest proved that a drain left its source in place. */
+export class SingleNodeRemoteDrainRefusedError extends Error {
+  /** @param {string} message - Static operator guidance. */
+  constructor(message) {
+    super(message);
+    this.name = 'SingleNodeRemoteDrainRefusedError';
+    this.code = 'single-node-remote-drain-refused';
+  }
+}
+
+/**
  * Never forward remote stdout, stderr, arbitrary run IDs or rejection text.
  * The local journal remains pending until both independent guest proofs pass.
  * @param {Record<string, any> | undefined} outcome - Bounded SSH result, if delivered.
@@ -672,13 +705,14 @@ function drainFailure(outcome, appId, source) {
         result.activeArtifactId === source &&
         result.health === 'healthy' &&
         Number.isSafeInteger(result.admission?.version) &&
-        result.admission.version > 0
+        result.admission.version >= 0
       ) {
         const count = result.blockingWork?.blockerCount;
         if (
           result.requestStatus === 'pending' &&
           result.outcome === 'in-flight' &&
-          result.admission?.state === 'CLOSED' &&
+          result.admission.state === 'CLOSED' &&
+          result.admission.version > 0 &&
           Number.isSafeInteger(count) &&
           count > 0 &&
           (result.reason === 'drain-timeout' ||
@@ -689,18 +723,19 @@ function drainFailure(outcome, appId, source) {
           );
         }
         if (
-          result.reason === 'schedule-reset-required' &&
-          result.admission.state === 'OPEN' &&
           result.requestStatus === 'refused' &&
-          result.outcome === 'source-retained'
+          result.outcome === 'source-retained' &&
+          Object.hasOwn(DRAIN_REFUSALS, result.reason) &&
+          DRAIN_REFUSALS[result.reason].admission === result.admission.state
         ) {
-          return new Error(
-            `Remote schedule reset refused; source retained. ${retry}`,
+          return new SingleNodeRemoteDrainRefusedError(
+            DRAIN_REFUSALS[result.reason].message,
           );
         }
         if (
           result.outcome === 'source-restored' &&
           result.admission.state === 'OPEN' &&
+          result.admission.version > 0 &&
           result.requestStatus === 'failed'
         ) {
           return new Error(

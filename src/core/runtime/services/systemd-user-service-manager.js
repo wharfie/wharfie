@@ -68,7 +68,10 @@ import {
 } from './systemd-user-service-release-prune.js';
 import { createLocalApplicationSystemdActivation } from './local-application-systemd-activation.js';
 import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
-import { drainSystemdService } from './systemd-service-drain.js';
+import {
+  ServiceDrainRefusedError,
+  drainSystemdService,
+} from './systemd-service-drain.js';
 
 const SERVICE_RESULT_SCHEMA_VERSION = 1;
 const SERVICE_STATUS_SCHEMA_VERSION = 3;
@@ -5014,7 +5017,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @property {ReturnType<typeof createLocalApplicationActivation>} activation - Durable selection.
    * @property {Readonly<Record<string, Function>>} coordinator - Activation operations.
    * @property {Readonly<Record<string, Function>>} driver - Physical host operations.
-   * @property {{listRuns: Function}} ledger - Verified run directory.
+   * @property {{listRuns: Function, getRun: Function}} ledger - Verified run directory.
    * @property {{db: import('../../lib/db/base.js').DBClient, tableName: string}} control - Routed activation access.
    * @property {boolean} draining - A managed admission handoff remains closed.
    * @property {() => Promise<void>} suspendControl - Release the store, retaining the operation lock.
@@ -5027,7 +5030,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @template T
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {(runtime: LockedActivationRuntime) => Promise<T>} handler - Locked operation.
-   * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
+   * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean, install?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
    * @returns {Promise<T>} - Converged result.
    */
   async function withLockedActivation(context, handler, runtimeOptions = {}) {
@@ -5120,9 +5123,23 @@ export function createSystemdUserServiceOperator(options = {}) {
             !runtimeOptions.allowDrain &&
             pinned !== context.pair.runtime.revisionId
           ) {
-            throw new Error(
-              'Admission is pinned. Use service update --drain from the desired revision.',
-            );
+            // A restored selection can lack both release files. Only install
+            // may supply the exact retained peer, without an installation
+            // receipt. That path cannot activate it or change the selection.
+            const active = runtimeOptions.install
+              ? await activation.get({ appId: context.pair.runtime.appId })
+              : null;
+            if (
+              active?.phase !== LocalApplicationActivationPhase.ACTIVE ||
+              active.selected?.revisionId !== pinned ||
+              active.rollbackCandidate?.revisionId !==
+                context.pair.runtime.revisionId ||
+              (await lstatIfPresent(fsOps, context.layout.installationPath))
+            ) {
+              throw new Error(
+                'Admission is pinned. Use service update --drain from the desired revision.',
+              );
+            }
           }
           return await handler({
             activation,
@@ -5683,7 +5700,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         }
         return await createActivationReceipt(context, result, 'install');
       },
-      { preflightFirstInstall: true },
+      { preflightFirstInstall: true, install: true },
     );
   }
 
@@ -5982,6 +5999,18 @@ export function createSystemdUserServiceOperator(options = {}) {
     const result = await drainActivation(context, runtime, target, {
       recovering,
       fromArtifactId,
+    }).catch((error) => {
+      if (recovering || !(error instanceof ServiceDrainRefusedError))
+        throw error;
+      // Nothing changed. A structured refusal lets a remote controller settle
+      // its journal on the source instead of retrying a drain A cannot do.
+      return {
+        operation: 'update',
+        activation: error.activation,
+        requestStatus: 'refused',
+        settledOutcome: 'source-retained',
+        reason: error.reason,
+      };
     });
     const receipt = await createActivationReceipt(context, result);
     const admission = await createCoordinatorQuiescenceBarrier(
