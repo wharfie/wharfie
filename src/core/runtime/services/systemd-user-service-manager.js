@@ -4757,22 +4757,31 @@ export function createSystemdUserServiceOperator(options = {}) {
             'Systemd loaded different or stale wiring while activation tried to stop the service.',
           );
         }
-        const failed =
+        const wasFailed =
           systemd.activeState === 'failed' || systemd.result === 'failed';
+        let stopped = systemd;
         if (systemd.activeState !== 'inactive') {
           // The stopping resident would cut a connection through its host.
           await suspendControl();
           await systemctl(['stop', context.layout.unitName]);
+          stopped = await readSystemd(context.layout, stopTimeoutMs);
+        }
+        // A failed unit can stay failed after stop, and a running resident can
+        // fail during stop. Clear that state (and the start-rate counter)
+        // before requiring inactivity, only on the same managed unit.
+        if (wasFailed || stopped.activeState === 'failed') {
+          if (!hasExpectedStopUnit(stopped)) {
+            throw new Error(
+              'Systemd activation cannot reset failure on different unit wiring.',
+            );
+          }
+          await systemctl(['reset-failed', context.layout.unitName]);
+        }
+        if (stopped.activeState !== 'inactive') {
           await waitForSystemdInactive(
             { layout: context.layout },
             stopTimeoutMs,
           );
-        }
-        if (failed) {
-          // reset-failed also clears systemd's start-rate counter. Without it,
-          // a retry-safe desired-state operation can remain stuck after the
-          // selected unit reaches start-limit-hit.
-          await systemctl(['reset-failed', context.layout.unitName]);
         }
       },
 

@@ -120,6 +120,7 @@ async function createHarness(options = {}) {
   const state = {
     active: false,
     restartPending: false,
+    exitFailedOnStopOnce: false,
     enabled: false,
     linger: options.linger !== false,
     runtimeMode: options.runtimeMode || 'matching',
@@ -207,6 +208,10 @@ async function createHarness(options = {}) {
     }
     state.needDaemonReload = false;
   };
+  const isFailed = async () =>
+    state.active &&
+    (state.systemdMode === 'failed' ||
+      state.failedArtifactId === (await readSelectedIdentity()).artifactId);
   /** @type {Array<{command: string, args: string[]}>} */
   const calls = [];
   const execute = jest.fn(
@@ -257,8 +262,15 @@ async function createHarness(options = {}) {
           state.active = false;
         }
       } else if (operation === 'stop') {
-        state.active = false;
+        // Stopping an already failed unit does not clear its failed state.
+        if (state.exitFailedOnStopOnce) {
+          state.exitFailedOnStopOnce = false;
+          state.systemdMode = 'failed';
+        } else if (!(await isFailed())) {
+          state.active = false;
+        }
       } else if (operation === 'reset-failed') {
+        if (await isFailed()) state.active = false;
         state.systemdMode = 'normal';
       } else if (operation === 'disable') {
         state.enabled = false;
@@ -306,11 +318,7 @@ async function createHarness(options = {}) {
             stderr: '',
           };
         }
-        const selectedIdentity = await readSelectedIdentity();
-        const failed =
-          state.active &&
-          (state.systemdMode === 'failed' ||
-            state.failedArtifactId === selectedIdentity.artifactId);
+        const failed = await isFailed();
         return {
           stdout: [
             'LoadState=loaded',
@@ -1147,26 +1155,62 @@ describe('systemd user service manager', () => {
     expect(systemdMutations(harness.calls)).toEqual([]);
   });
 
-  it('repairs the selected release if the pending restart ends in failure', async () => {
+  it.each(['automatic restart', 'stop'])(
+    'repairs the selected release when the resident fails during %s',
+    async (phase) => {
+      const harness = await createHarness();
+      await harness.operator.converge();
+      harness.calls.length = 0;
+      if (phase === 'automatic restart') {
+        harness.state.restartPending = true;
+        harness.readRuntimeState.mockImplementationOnce(async () => {
+          harness.state.restartPending = false;
+          harness.state.systemdMode = 'failed';
+          return null;
+        });
+      } else {
+        harness.state.runtimeMode = 'wrong-process';
+        harness.state.repairRuntimeOnStartOnce = true;
+        harness.state.exitFailedOnStopOnce = true;
+      }
+
+      await expect(harness.operator.converge()).resolves.toMatchObject({
+        health: 'healthy',
+        outcome: 'target-active',
+      });
+      const actions = systemdMutations(harness.calls).map(
+        ({ args }) => args[1],
+      );
+      expect(
+        actions.filter((action) =>
+          ['stop', 'reset-failed', 'start'].includes(action),
+        ),
+      ).toEqual(['stop', 'reset-failed', 'start']);
+    },
+  );
+
+  it('refuses to reset a different unit that appeared during stop', async () => {
     const harness = await createHarness();
     await harness.operator.converge();
     harness.calls.length = 0;
-    harness.state.restartPending = true;
-    harness.readRuntimeState.mockImplementationOnce(async () => {
-      harness.state.restartPending = false;
-      harness.state.systemdMode = 'failed';
-      return null;
-    });
-    await expect(harness.operator.converge()).resolves.toMatchObject({
-      health: 'healthy',
-      outcome: 'target-active',
-    });
-    const actions = systemdMutations(harness.calls).map(({ args }) => args[1]);
-    expect(
-      actions.filter((action) =>
-        ['stop', 'reset-failed', 'start'].includes(action),
-      ),
-    ).toEqual(['stop', 'reset-failed', 'start']);
+    harness.state.systemdMode = 'failed';
+    const execute = harness.execute.getMockImplementation();
+    harness.execute.mockImplementation(
+      async (/** @type {string} */ command, /** @type {string[]} */ args) => {
+        const result = await execute(command, args);
+        if (command === 'systemctl' && args[1] === 'stop') {
+          harness.state.fragmentPath = '/etc/systemd/user/foreign.service';
+        }
+        return result;
+      },
+    );
+
+    await expect(harness.operator.converge()).rejects.toThrow(
+      /cannot reset failure on different unit wiring/,
+    );
+    expect(systemdMutations(harness.calls).map(({ args }) => args[1])).toEqual([
+      'stop',
+    ]);
   });
 
   it('clears systemd failure state and restarts an exact desired target', async () => {

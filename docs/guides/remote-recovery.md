@@ -5,11 +5,11 @@ the service does not replace that authority automatically. Use the packaged
 application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
-After takeover, `deployment recover` can reach systemd while it is waiting to
-restart the resident. For an intact, selected release, Wharfie gives that
-restart the normal startup window to prove health. A pending restart alone is
-not success. If recovery times out, inspect the service and coordinator again
-before retrying.
+If `deployment recover` finds the selected service `starting` after takeover,
+it waits up to 60 seconds for the resident to prove readiness. A process that
+is running but has not yet recorded its startup can appear `degraded`; Wharfie
+may stop and restart it during repair. If recovery times out, inspect the
+service and coordinator again before retrying.
 
 This procedure applies to an existing deployment with a settled release. Finish
 or restore an interrupted deployment update before using it. Keep the original
