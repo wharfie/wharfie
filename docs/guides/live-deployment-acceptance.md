@@ -123,7 +123,7 @@ The run:
    the first committed activity must be unchanged. The two markers bind the
    activities to opposite sides of the reboot, and the final file comparison
    must match the known input bytes.
-10. Performs a normal A-to-B update after A's work completes. It checks B's
+10. Runs `deployment update --drain` from B after A's work completes. It checks B's
     selected artifact, distinct ordinary CLI result, and unchanged A run history,
     output, and physical activity markers on the same host.
 11. Starts a new durable run under B and verifies completion with B's one-second

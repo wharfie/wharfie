@@ -529,6 +529,13 @@ describe('live release acceptance without provider calls', () => {
     expect(setup.records['update-unfinished-refused.json'].sourceRetained).toBe(
       true,
     );
+    expect(
+      setup.commands.find(({ name }) => name === 'update-unfinished-work')
+        ?.args,
+    ).not.toContain('--drain');
+    expect(
+      setup.commands.find(({ name }) => name === 'upgrade-a-to-b')?.args,
+    ).toContain('--drain');
     expect(setup.records['release-b-retained-a.json'].runId).toBe('run-a');
     expect(
       setup.records['release-a-retained-original.json'].markers.map(

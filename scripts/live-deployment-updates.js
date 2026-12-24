@@ -314,10 +314,10 @@ export function createLiveDeploymentUpdateAcceptance(
       let hostB = /** @type {Document} */ ({});
       let settledB = /** @type {Document} */ ({});
       await phase('upgrade-a-to-b', async () => {
-        const updated = await operator(
+        const updated = await call(
           'B',
           'upgrade-a-to-b',
-          'update',
+          ['update', '--drain', ...selectors, '--json'],
           600_000,
         );
         assertActiveReceipt(updated, 'B', 'wharfie.deployment.update');

@@ -55,12 +55,42 @@ function assertPair(status, current, previous, invocation) {
   if (
     status.desiredConvergence.disposition !== 'authorized' ||
     status.activation.action !== null ||
+    status.retainedTransition?.pending !== null ||
     !matches(status.activation.rollback, previous) ||
     status.installation.previousArtifactId !== previous.artifact.artifactId ||
     status.installation.previousRevisionId !== previous.artifact.revisionId
   ) {
     throw new Error(
       'Remote rollback conflicts with the installed release pair.',
+    );
+  }
+}
+
+/**
+ * A healthy resident can still be fenced after ACTIVE. Require the guarded
+ * status (and any mutation receipt) to prove the same open generation.
+ * @param {Document} status - Independent guest observation.
+ * @param {Document} desired - Release that must be accepting work.
+ * @param {Document} [receipt] - Guarded convergence response, when available.
+ */
+function assertOpen(status, desired, receipt) {
+  const { admission } = status;
+  if (
+    admission?.state !== 'OPEN' ||
+    !Number.isSafeInteger(admission.version) ||
+    admission.version < 0 ||
+    admission.drain !== null ||
+    (admission.revisionId !== null &&
+      (admission.version === 0 ||
+        admission.revisionId !== desired.artifact.revisionId)) ||
+    (receipt &&
+      (receipt.admission?.state !== 'OPEN' ||
+        receipt.admission.version !== admission.version ||
+        receipt.admission.revisionId !== admission.revisionId ||
+        receipt.admission.drain !== null))
+  ) {
+    throw new Error(
+      'Rollback requires open admission for the exact selected release.',
     );
   }
 }
@@ -170,13 +200,31 @@ export async function inspectRetainedRollback(journal, run) {
   const selectedTarget =
     matches(before.activation?.selected, target) &&
     before.activation.phase === 'ACTIVE';
+  const paused = before.admission?.state === 'CLOSED';
+  if (paused) {
+    // Only recovery of this journaled change may finish a closed handoff.
+    // Never create intent against a manual pause or a different generation.
+    const { admission } = before;
+    if (
+      !transition ||
+      !Number.isSafeInteger(admission.version) ||
+      admission.version < 1 ||
+      admission.revisionId !== source.artifact.revisionId ||
+      admission.drain?.transitionId !== requestId ||
+      !matches(admission.drain.target, target)
+    ) {
+      throw new Error('Rollback conflicts with the guest admission pause.');
+    }
+  } else {
+    assertOpen(before, selectedTarget ? target : source);
+  }
   if (
     settled ||
     transition?.target.activation ||
     (transition && selectedTarget)
   ) {
     confirmTarget(before);
-    if (before.health === 'healthy') {
+    if (!paused && before.health === 'healthy') {
       validateSingleNodeRemoteServiceStatus(before, target);
       return { requestId, converge: async () => 'active' };
     }
@@ -212,16 +260,16 @@ export async function inspectRetainedRollback(journal, run) {
     if (
       transition &&
       before.retainedTransition?.last === requestId &&
-      before.health === 'healthy' &&
       ['source-retained', 'source-restored'].includes(
         before.activation.lastOutcome,
       )
     ) {
-      // Exact replay of a lost refusal: never issue another change request.
-      validateSingleNodeRemoteServiceStatus(before, source, target);
-      return { requestId, converge: async () => 'source-retained' };
-    }
-    if (before.retainedTransition?.next !== requestId) {
+      if (!paused) {
+        // An interrupted refusal can also need its source reopened first.
+        validateSingleNodeRemoteServiceStatus(before, source, target);
+        return { requestId, converge: async () => 'source-retained' };
+      }
+    } else if (paused || before.retainedTransition?.next !== requestId) {
       throw new Error('Guest selection changed since rollback was requested.');
     }
   }
@@ -238,6 +286,14 @@ export async function inspectRetainedRollback(journal, run) {
         throw new Error('Rollback response was lost; run deployment recover.');
       }
       const receipt = decode(result.stdout);
+      if (
+        (paused || before.admission.revisionId !== null) &&
+        receipt.admission?.revisionId !== receipt.activeRevisionId
+      ) {
+        throw new Error(
+          'Rollback did not prove the selected admission revision.',
+        );
+      }
       if (
         result.exitCode === 1 &&
         !selectedTarget &&
@@ -257,6 +313,7 @@ export async function inspectRetainedRollback(journal, run) {
       ) {
         const after = await observe();
         assertPair(after, source, target, target);
+        assertOpen(after, source, receipt);
         validateSingleNodeRemoteServiceStatus(after, source, target);
         if (
           after.retainedTransition?.last === requestId &&
@@ -274,6 +331,7 @@ export async function inspectRetainedRollback(journal, run) {
       assertConvergeResult(receipt, target);
       const after = await observe();
       confirmTarget(after);
+      assertOpen(after, target, receipt);
       validateSingleNodeRemoteServiceStatus(after, target);
       return 'active';
     },

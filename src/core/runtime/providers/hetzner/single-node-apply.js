@@ -628,8 +628,8 @@ export function createHetznerSingleNodeApplyCoordinator(dependencies) {
         if (
           journal !== null &&
           (['destroying', 'destroyed'].includes(journal.phase) ||
-            getSingleNodeDeploymentReleaseTransition(journal)?.kind ===
-              'update')
+            (journal.release.transition !== null &&
+              journal.release.transition.kind !== 'install'))
         ) {
           throw new Error(
             'hetznerSingleNodeApply cannot resume this deployment journal.',

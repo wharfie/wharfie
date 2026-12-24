@@ -129,13 +129,13 @@ function serverType(name) {
 /**
  * Build one valid desired state, provider intent, and matching SSH/bootstrap
  * identity for read-only deployment-status tests.
- * @param {{deploymentId?: string}} [options] - Optional canonical test deployment name.
+ * @param {{deploymentId?: string, appId?: string}} [options] - Optional test identities.
  */
 export async function createSingleNodeStatusAuthorityFixture(options = {}) {
   const revision = createApplicationRevision({
     contract: {
       schemaVersion: 4,
-      app: { id: 'status-app' },
+      app: { id: options.appId ?? 'status-app' },
       cli: {
         entrypoint: {
           kind: 'node',
@@ -191,7 +191,7 @@ export async function createSingleNodeStatusAuthorityFixture(options = {}) {
   });
   const intent = createSingleNodeDeploymentIntent({
     deployment: { id: options.deploymentId ?? 'production' },
-    appId: 'status-app',
+    appId: revision.contract.app.id,
     target: TARGET,
     mode: SINGLE_NODE_DEPLOYMENT_MODE,
     machine: SINGLE_NODE_MACHINE,

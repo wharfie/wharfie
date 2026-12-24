@@ -36,7 +36,7 @@ beforeAll(async () => {
   const b = createSingleNodeStatusUpdateTarget(fixture, 'release-b');
   upgraded = settleSingleNodeDeploymentReleaseTransition(
     recordSingleNodeDeploymentActivation(
-      prepareSingleNodeDeploymentReleaseUpdate(original, b.desired),
+      prepareSingleNodeDeploymentReleaseUpdate(original, b.desired, true),
       activationEvidence({ ...fixture, ...b }),
     ),
   );
@@ -52,6 +52,7 @@ function setup(fault = '') {
     journal: upgraded,
     activeA: false,
     refused: false,
+    paused: false,
     fault,
     commits: 0,
     mutations: 0,
@@ -72,6 +73,12 @@ function setup(fault = '') {
     artifactId: release.artifact.artifactId,
     revisionId: release.desired.artifact.revisionId,
   });
+  const admission = () => ({
+    state: state.paused ? 'CLOSED' : 'OPEN',
+    version: state.paused ? 4 : state.activeA || state.refused ? 6 : 3,
+    revisionId: ref(state.activeA && !state.paused ? a : b).revisionId,
+    drain: state.paused ? { transitionId: requestId, target: ref(a) } : null,
+  });
   const status = () => {
     const current = state.activeA ? a : b;
     const previous = state.activeA ? b : a;
@@ -87,6 +94,21 @@ function setup(fault = '') {
     value.installation.previousRevisionId =
       previous.desired.artifact.revisionId;
     value.desiredConvergence.desired = ref(a);
+    value.admission = admission();
+    if (
+      state.fault === 'manual' ||
+      (state.activeA && state.fault === 'manual-after')
+    )
+      value.admission.state = 'CLOSED';
+    if (state.fault === 'other-drain') {
+      value.admission.state = 'CLOSED';
+      value.admission.drain = { transitionId: unrelatedId, target: ref(a) };
+    }
+    if (state.fault === 'wrong-pin')
+      value.admission.revisionId = ref(a).revisionId;
+    if (state.fault === 'no-admission') delete value.admission;
+    if (state.fault === 'lost-peer' && state.activeA)
+      value.activation.rollback = null;
     if (state.fault === 'conflict')
       value.desiredConvergence.disposition = 'conflict';
     if (state.fault === 'previous')
@@ -94,7 +116,9 @@ function setup(fault = '') {
     if (state.fault === 'candidate') value.activation.rollback = ref(b);
     if (state.fault === 'owner') value.wiring.selection = 'conflicting';
     value.activation.lastOutcome = state.refused
-      ? 'source-retained'
+      ? state.fault === 'restore-closed'
+        ? 'source-restored'
+        : 'source-retained'
       : 'target-active';
     value.retainedTransition = {
       last: state.activeA || state.refused ? requestId : unrelatedId,
@@ -113,6 +137,11 @@ function setup(fault = '') {
       value.activation.desired = ref(a);
       value.desiredConvergence.basis = 'durable-change';
       value.retainedTransition.pending = requestId;
+      value.admission = {
+        ...admission(),
+        state: 'CLOSED',
+        drain: { transitionId: requestId, target: ref(a) },
+      };
     }
     if (state.activeA && state.fault === 'unhealthy') value.health = 'degraded';
     return value;
@@ -164,9 +193,15 @@ function setup(fault = '') {
       throw new Error('Mutation without rollback authority');
     }
     state.mutations++;
+    expect(argv[5]).toBe(state.journal.release.rollbackRequestId);
     if (state.fault === 'transport') throw new Error('private SSH diagnostics');
-    state.refused = ['refused', 'lost-refusal'].includes(state.fault);
+    state.refused = ['refused', 'lost-refusal', 'restore-closed'].includes(
+      state.fault,
+    );
     state.activeA = !state.refused;
+    state.paused =
+      ['target-closed', 'restore-closed'].includes(state.fault) &&
+      state.mutations === 1;
     if (state.fault === 'mid-change') state.fault = '';
     if (state.fault.startsWith('lost'))
       return createProcessOutcome({
@@ -182,8 +217,25 @@ function setup(fault = '') {
         action: 'converge',
         appId: fixture.desired.intent.appId,
         health: 'healthy',
-        requestStatus: state.activeA ? 'fulfilled' : 'refused',
-        outcome: state.activeA ? 'target-active' : 'source-retained',
+        admission:
+          state.fault === 'bad-receipt'
+            ? undefined
+            : {
+                ...admission(),
+                state: 'OPEN',
+                drain: null,
+                revisionId: ref(current).revisionId,
+              },
+        requestStatus: state.activeA
+          ? 'fulfilled'
+          : state.fault === 'restore-closed'
+            ? 'failed'
+            : 'refused',
+        outcome: state.activeA
+          ? 'target-active'
+          : state.fault === 'restore-closed'
+            ? 'source-restored'
+            : 'source-retained',
         activeArtifactId: current.artifact.artifactId,
         activeRevisionId: current.desired.artifact.revisionId,
         rollbackArtifactId: (state.activeA ? b : a).artifact.artifactId,
@@ -340,6 +392,9 @@ describe('journal-backed deployment rollback', () => {
     'lost',
     'unhealthy',
     'foreign',
+    'manual-after',
+    'bad-receipt',
+    'lost-peer',
     'commit-2',
     'commit-3',
   ])(
@@ -393,6 +448,42 @@ describe('journal-backed deployment rollback', () => {
     expect(state.mutations).toBe(1);
   });
 
+  it.each(['target-closed', 'restore-closed'])(
+    'does not settle %s until recovery proves the same handoff reopened',
+    async (fault) => {
+      const { state, invoke, a, b } = setup(fault);
+      await expect(invoke('rollback')).resolves.toMatchObject({ exit: 1 });
+      expect(state.paused).toBe(true);
+      expect(state.journal.release).toMatchObject({
+        current: b,
+        rollback: a,
+        transition: { kind: 'rollback', target: { activation: null } },
+        rollbackRequestId: requestId,
+      });
+      state.fault = 'other-drain';
+      await expect(invoke('recover')).resolves.toMatchObject({ exit: 1 });
+      expect(state.mutations).toBe(1);
+      state.fault = fault;
+      const restored = fault === 'restore-closed';
+      await expect(invoke('recover')).resolves.toMatchObject({
+        exit: restored ? 1 : 0,
+      });
+      expect(state.paused).toBe(false);
+      expect(state.mutations).toBe(2);
+      expect(state.journal.release.transition).toBeNull();
+      if (restored) {
+        expect(state.journal.release).toEqual(upgraded.release);
+      } else {
+        expect(state.journal.release.current).toEqual(a);
+        await expect(invoke('rollback')).resolves.toMatchObject({
+          exit: 0,
+          receipt: { requestId, replayed: true },
+        });
+        expect(state.mutations).toBe(2);
+      }
+    },
+  );
+
   it.each([
     'identity',
     'pin',
@@ -406,6 +497,10 @@ describe('journal-backed deployment rollback', () => {
     'candidate',
     'previous',
     'legacy',
+    'manual',
+    'wrong-pin',
+    'other-drain',
+    'no-admission',
   ])('refuses %s before a journal write or service change', async (fault) => {
     const { invoke, state, unlock, runRemoteArgv } = setup(fault);
     await expect(invoke('rollback')).resolves.toMatchObject({

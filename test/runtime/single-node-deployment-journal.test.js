@@ -1199,6 +1199,56 @@ describe('single-node deployment journal contract', () => {
     ).toEqual(settled);
   });
 
+  it('binds drain intent to the update through activation and excludes it from rollback', () => {
+    const active = createActive();
+    const desired = makeDesired(undefined, { variant: 'drained' });
+    const pending = prepareSingleNodeDeploymentReleaseUpdate(
+      active,
+      desired,
+      true,
+    );
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(active, pending).release
+        .transition.drain,
+    ).toBe(true);
+    expect(() =>
+      prepareSingleNodeDeploymentReleaseUpdate(pending, desired),
+    ).toThrow(/different release transition/);
+    const activated = recordSingleNodeDeploymentActivation(
+      pending,
+      remoteActivationEvidence(desired),
+    );
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(pending, activated).release
+        .transition.drain,
+    ).toBe(true);
+    const changed = structuredClone(activated);
+    delete changed.release.transition.drain;
+    expect(() =>
+      validateSingleNodeDeploymentJournalSuccessor(
+        pending,
+        resealJournal(changed),
+      ),
+    ).toThrow(/legal transition/);
+    const upgraded = settleSingleNodeDeploymentReleaseTransition(activated);
+    const reverse = prepareSingleNodeDeploymentReleaseRollback(
+      upgraded,
+      `wlat_${sha256Base64Url('reverse')}`,
+    );
+    expect(() =>
+      prepareSingleNodeDeploymentReleaseUpdate(
+        reverse,
+        active.release.current.desired,
+        true,
+      ),
+    ).toThrow(/rollback is pending/);
+    const tampered = structuredClone(reverse);
+    tampered.release.transition.drain = true;
+    expect(() =>
+      validateSingleNodeDeploymentJournal(resealJournal(tampered)),
+    ).toThrow(/opted-in update/);
+  });
+
   it('abandons a failed update while preserving committed current and rollback releases', () => {
     let record = createActive();
     const secondDesired = makeDesired(undefined, {

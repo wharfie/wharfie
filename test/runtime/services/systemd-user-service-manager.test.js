@@ -13,6 +13,15 @@ import { fileURLToPath } from 'node:url';
 import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import { hasOpenLmdbEnvironment } from '../../../src/core/lib/db/adapters/lmdb.js';
 import { createControlDBClient } from '../../../src/core/lib/config/db.js';
+import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
+import { admissionRequestId } from '../../../src/core/lib/ledger/local-admission.js';
+import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
+import {
+  createSingleNodeStatusAuthorityFixture,
+  createSingleNodeStatusUpdateTarget,
+} from '../fixtures/single-node-status-fixture.js';
 import {
   createLedgerServiceId,
   createLedgerServiceLifecycle,
@@ -418,7 +427,7 @@ async function createHarness(options = {}) {
     ? createControlDBClient
     : createTestControlDBClient;
   /** @param {Readonly<Record<string, string>>} target - Exact packaged target. */
-  const createOperatorForTarget = (target) =>
+  const createOperatorForTarget = (target, overrides = {}) =>
     createSystemdUserServiceOperator({
       platform: options.platform || 'linux',
       architecture: target.architecture,
@@ -477,6 +486,7 @@ async function createHarness(options = {}) {
         revision: { revisionId: REVISION_ID },
         runtime: { appId: APP_ID, revisionId: REVISION_ID, target },
       }),
+      ...overrides,
     });
   const operator = createOperatorForTarget(options.target || TARGET);
   return {
@@ -554,6 +564,141 @@ async function beginActivationSourceRestore(harness) {
   } finally {
     await db.close?.();
   }
+}
+
+// Model the resident RPC with real admission, owner and activation transactions
+// in the same persisted control store used by the locked systemd driver.
+async function drainedPair() {
+  const a = await createSingleNodeStatusAuthorityFixture({ appId: APP_ID });
+  const b = createSingleNodeStatusUpdateTarget(a, 'b');
+  const harness = await createHarness({
+    artifactBytes: Buffer.from('status Linux SEA payload'),
+  });
+  const faults = { beforeOpen: false, afterPause: false };
+  const pair = (/** @type {typeof a.revision} */ revision) => ({
+    revision,
+    runtime: {
+      schemaVersion: 1,
+      kind: 'artifactRuntime',
+      appId: APP_ID,
+      revisionId: revision.revisionId,
+      target: TARGET,
+    },
+  });
+  /** @type {typeof import('../../../src/core/runtime/operator/local-admission-command.js').sendResidentAdmissionChange} */
+  const send = async (control, _session, request, artifactId) => {
+    if (faults.beforeOpen && request.action !== 'pause')
+      throw new Error('before reopen');
+    const selected = artifactId === a.artifactRecord.artifactId ? a : b;
+    expect(artifactId).toBe(selected.artifactRecord.artifactId);
+    const ownership = createLedgerServiceOwnership(control);
+    const sessionId = createLedgerServiceSessionId();
+    const identity = {
+      serviceId: createLedgerServiceId({ appId: APP_ID }),
+      scopeId: 'test',
+      principalId: 'local',
+      sessionId,
+    };
+    const { ownership: owner } = await ownership.claimOwnership({
+      ...identity,
+      appId: APP_ID,
+      ownerKind: 'resident',
+      expected: null,
+      claimedAt: 10,
+    });
+    try {
+      const authority = createCoordinatorAuthority(control);
+      const prior = await authority.get({ appId: APP_ID });
+      const acquisition = {
+        appId: APP_ID,
+        coordinatorId: sessionId,
+        requestId: `acquire:${sessionId}`,
+      };
+      const acquired = prior
+        ? await authority.takeover({
+            ...acquisition,
+            observedAuthority: prior,
+            confirmAuthorityReplacement: true,
+          })
+        : await authority.acquire(acquisition);
+      const ledger = createExecutionLedger({
+        ...control,
+        payloadStore: createLocalExecutionPayloadStore({
+          path: harness.layout.payloadPath,
+          storeId: 'test-drain',
+        }),
+      });
+      const result = await changeLocalAdmission({
+        ledger: ledger.bindCoordinatorAuthority(acquired.authority),
+        ownership: owner,
+        execution: /** @type {any} */ ({
+          kind: 'embedded',
+          manifest: selected.revision.contract,
+          embeddedRevision: pair(selected.revision),
+        }),
+        artifactId,
+        controlContext: control,
+        request,
+        requestId: admissionRequestId(request),
+        now: () => harness.state.now,
+      });
+      if (faults.afterPause && request.action === 'pause')
+        throw new Error('after pause');
+      return result;
+    } finally {
+      await ownership.releaseOwnership({
+        ...identity,
+        generation: owner.generation,
+      });
+    }
+  };
+  const operator = (/** @type {typeof a.revision} */ revision) =>
+    harness.createOperatorForTarget(TARGET, {
+      readEmbeddedRevisionRuntimePair: async () => pair(revision),
+      sendResidentAdmissionChange: send,
+    });
+  const first = await operator(a.revision).converge();
+  await fsp.writeFile(harness.artifactPath, 'updated Linux SEA payload b');
+  const second = await operator(b.revision).update({
+    drain: true,
+    fromArtifactId: first.activeArtifactId,
+  });
+  expect(second).toMatchObject({
+    requestStatus: 'fulfilled',
+    activeArtifactId: b.artifactRecord.artifactId,
+    rollbackArtifactId: a.artifactRecord.artifactId,
+    admission: { state: 'OPEN' },
+  });
+  await fsp.writeFile(harness.artifactPath, 'status Linux SEA payload');
+  const retained = () => operator(a.revision);
+  const inspect = () => retained().status({ retainedTransition: true });
+  const status = await inspect();
+  expect(status.admission).toMatchObject({
+    state: 'OPEN',
+    revisionId: b.revision.revisionId,
+  });
+  const guard = { retainedTransition: status.retainedTransition.next };
+  const manualPause = async () => {
+    const db = await harness.controlDBClient('lmdb', {
+      path: harness.layout.controlPath,
+    });
+    try {
+      await send(
+        { db, tableName: harness.layout.executionLedgerTable },
+        harness.layout.sessionPath,
+        {
+          action: 'pause',
+          appId: APP_ID,
+          revisionId: b.revision.revisionId,
+          expectedVersion: status.admission.version,
+        },
+        second.activeArtifactId,
+      );
+    } finally {
+      await db.close();
+    }
+  };
+  return { harness, a, b, faults, guard, retained, inspect, manualPause };
 }
 
 describe('systemd user service manager', () => {
@@ -1358,6 +1503,82 @@ describe('systemd user service manager', () => {
       rollbackArtifactId: source.artifactId,
     });
   });
+
+  it.each([false, true])(
+    'finishes only the guarded B → A handoff after ACTIVE before reopening (restored: %s)',
+    async (failed) => {
+      const { harness, a, b, faults, guard, retained, inspect } =
+        await drainedPair();
+      await expect(retained().converge()).rejects.toThrow(/pinned/);
+      if (failed) harness.state.failedArtifactId = a.artifactRecord.artifactId;
+      faults.afterPause = true;
+      await expect(retained().converge(guard)).rejects.toThrow(/paused/);
+      const pending = await inspect();
+      expect(pending).toMatchObject({
+        activation: { phase: 'QUIESCING' },
+        retainedTransition: { pending: guard.retainedTransition },
+        admission: {
+          state: 'CLOSED',
+          drain: { transitionId: guard.retainedTransition },
+        },
+      });
+      faults.afterPause = false;
+      faults.beforeOpen = true;
+      await expect(retained().converge(guard)).rejects.toThrow(/paused/);
+      const selected = failed ? b : a;
+      const peer = failed ? a : b;
+      const closed = await inspect();
+      expect(closed).toMatchObject({
+        health: 'healthy',
+        activation: {
+          phase: 'ACTIVE',
+          selected: { artifactId: selected.artifactRecord.artifactId },
+        },
+        retainedTransition: { last: guard.retainedTransition, pending: null },
+        admission: { state: 'CLOSED', revisionId: b.revision.revisionId },
+      });
+      harness.calls.length = 0;
+      faults.beforeOpen = false;
+      await expect(
+        retained().converge({
+          retainedTransition: closed.retainedTransition.next,
+        }),
+      ).rejects.toThrow();
+      expect((await inspect()).admission).toEqual(closed.admission);
+      await expect(retained().converge(guard)).resolves.toMatchObject({
+        action: 'converge',
+        requestStatus: failed ? 'failed' : 'fulfilled',
+        outcome: failed ? 'source-restored' : 'target-active',
+        activeArtifactId: selected.artifactRecord.artifactId,
+        rollbackArtifactId: peer.artifactRecord.artifactId,
+        admission: { state: 'OPEN', revisionId: selected.revision.revisionId },
+      });
+      const opened = await inspect();
+      expect(opened.admission.state).toBe('OPEN');
+      if (failed)
+        await expect(retained().converge(guard)).rejects.toThrow(
+          /retained release pair/,
+        );
+      else
+        await expect(retained().converge(guard)).resolves.toMatchObject({
+          admission: opened.admission,
+        });
+      expect(systemdMutations(harness.calls)).toEqual([]);
+    },
+    30_000,
+  );
+
+  it('refuses a manual pause that races retained rollback preflight under the service lock', async () => {
+    const { harness, guard, retained, inspect, manualPause } =
+      await drainedPair();
+    await manualPause();
+    const paused = await inspect();
+    expect(paused.admission).toMatchObject({ state: 'CLOSED', drain: null });
+    harness.calls.length = 0;
+    await expect(retained().converge(guard)).rejects.toThrow(/admission pause/);
+    expect((await inspect()).admission).toEqual(paused.admission);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+  }, 30_000);
 
   it('checks both retained releases under the activation lock and resumes only their exact change', async () => {
     const harness = await createHarness();

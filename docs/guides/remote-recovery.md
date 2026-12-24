@@ -100,7 +100,14 @@ the active/retained pair before recording intent. The guest checks the pair
 again under its activation lock. It uses the normal quiescence and readiness
 checks; this changes the release, not the application data or run history.
 The retained guest executable must support rollback. An older executable
-without the transition check is rejected before a request is recorded.
+without the transition and admission checks is rejected before a request is recorded.
+
+After `deployment update --drain`, use the same rollback command. When
+admission is pinned to B, rollback automatically [drains accepted work](graceful-updates.md)
+and hands unchanged schedule cursors back to A. It never authorizes a schedule
+reset or releases a manual pause. If the 60-second drain times out or work
+is blocked, resolve the unfinished work and run `deployment recover` below.
+An ordinary unpinned rollback still refuses a busy switch.
 
 An initial install has no rollback slot. Finish a pending update first. If the
 pin, ownership, or release evidence conflicts, investigate the discrepancy;
@@ -117,12 +124,16 @@ same data root and run:
   --deployment-instance "$deployment_id" --data-root "$data_root" --json
 ```
 
-Recovery follows the recorded request even when invoked through B. It can
-finish a guest transition or verify that A is already healthy and settle the
-journal. Save the `requestId` from the receipt. After settlement, repeating
+Recovery follows the recorded request even when invoked through B. If the
+guest reached `ACTIVE` before the handoff finished, recovery reopens only
+that request's pause. Settlement requires a healthy A, open admission and
+verified retained B. If A failed or the switch was refused, the controller
+clears the request only after proving healthy, open B with A still retained.
+Save the `requestId` from the receipt. After settlement, repeating
 `rollback` verifies A and returns the same ID with `replayed: true`; it cannot
 select B again. Only a subsequent successful update to another release enables
-a new rollback. Use `deployment update` with B to intentionally redeploy B.
+a new rollback. Use `deployment update --drain` with B to intentionally redeploy B
+when admission is pinned.
 
 ## Reproduce the recovery proof
 
@@ -167,7 +178,7 @@ completed attempt and one synchronized physical marker per activity, including
 boot identities on opposite sides of the reboot. An interruption that occurs
 after A's timer already finished fails the proof.
 
-After A completes, a normal update selects B while preserving A's completed
+After A completes, `deployment update --drain` selects B while preserving A's completed
 history. B must produce its distinct `acceptanceRevision: "B"` CLI result and
 complete a new durable run with a one-second timer. The runner then starts
 `deployment rollback` from B and pauses the owned controller at the exact guest

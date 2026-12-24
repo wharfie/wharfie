@@ -752,8 +752,8 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
           journal !== null &&
           (journal.providerIntent.provider !== 'aws' ||
             ['destroying', 'destroyed'].includes(journal.phase) ||
-            getSingleNodeDeploymentReleaseTransition(journal)?.kind ===
-              'update')
+            (journal.release.transition !== null &&
+              journal.release.transition.kind !== 'install'))
         ) {
           throw new Error(
             'awsSingleNodeApply cannot resume this deployment journal.',

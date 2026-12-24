@@ -1374,7 +1374,9 @@ argv may be ordinary application arguments or the artifact's reserved
 
 `deployment rollback` selects the one prior release retained by a settled
 deployment. It verifies that release on the pinned guest without a local copy
-of the previous executable. Use `deployment recover` for a pending rollback.
+of the previous executable. After `deployment update --drain`, rollback
+automatically hands admission and schedule progress back to the retained
+revision. Use `deployment recover` for a pending rollback.
 Repeating rollback after success verifies the same release until the next
 update settles. See [remote recovery](remote-recovery.md#roll-back-a-settled-deployment).
 
