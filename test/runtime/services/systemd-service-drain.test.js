@@ -171,6 +171,10 @@ async function fixture(changed = false) {
   let observer;
   let selected = a;
   const faults = { failTarget: false, loseReply: '', beforeOpen: false };
+  const reads = {
+    listRuns: jest.fn(ledger.listRuns),
+    getRun: jest.fn(ledger.getRun),
+  };
   const stopService = jest.fn(async () => {
     if (!owner) return;
     const { serviceId, scopeId, principalId, sessionId, generation } = owner;
@@ -289,7 +293,7 @@ async function fixture(changed = false) {
     drainSystemdService({
       runtime: {
         activation,
-        ledger,
+        ledger: reads,
         driver,
         coordinator,
         control,
@@ -378,6 +382,7 @@ async function fixture(changed = false) {
     tick,
     stopService,
     faults,
+    reads,
     ledger,
     activation,
     barrier,
@@ -417,6 +422,50 @@ it('finishes accepted work on A, holds the horizon across restart and admits the
   expect(await h.tick(7)).toMatchObject({ admitted: 1 });
   expect(await h.tick(7)).toMatchObject({ admitted: 0 });
   expect((await h.ledger.listRuns({ appId })).items).toHaveLength(2);
+});
+
+it('follows the known blockers instead of rescanning all history on each poll', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  await expect(h.run()).resolves.toMatchObject({
+    reason: 'drain-timeout',
+    quiescence: { blockerCount: 1 },
+  });
+  // One scan finds the work and one supplies the exact report at the deadline.
+  expect(h.reads.getRun).toHaveBeenCalledTimes(3);
+  expect(h.reads.listRuns).toHaveBeenCalledTimes(2);
+});
+
+it.each(/** @type {const} */ (['listRuns', 'getRun']))(
+  'keeps draining when the resident that serves %s goes away',
+  async (read) => {
+    const h = await fixture();
+    await h.tick();
+    h.reads[read].mockRejectedValueOnce(
+      Object.assign(new Error('lost host'), { code: 'local-store-host-read' }),
+    );
+    let finished = false;
+    await expect(
+      h.run(h.b, false, async () => {
+        if (finished) return;
+        finished = true;
+        await h.restart();
+        if (read === 'listRuns') await h.activity();
+      }),
+    ).resolves.toMatchObject(
+      read === 'listRuns'
+        ? { requestStatus: 'fulfilled', settledOutcome: 'target-active' }
+        : { requestStatus: 'pending', reason: 'drain-timeout' },
+    );
+  },
+);
+
+it('does not hide a read failure other than a lost resident', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  h.reads.getRun.mockRejectedValueOnce(new Error('invalid projection'));
+  await expect(h.run()).rejects.toThrow(/invalid projection/);
+  expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
 });
 
 it('retains a signal wait behind the durable close and resumes after delivery', async () => {

@@ -4978,7 +4978,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @property {ReturnType<typeof createLocalApplicationActivation>} activation - Durable selection.
    * @property {Readonly<Record<string, Function>>} coordinator - Activation operations.
    * @property {Readonly<Record<string, Function>>} driver - Physical host operations.
-   * @property {{listRuns: Function}} ledger - Verified run directory.
+   * @property {{listRuns: Function, getRun: Function}} ledger - Verified run directory.
    * @property {{db: import('../../lib/db/base.js').DBClient, tableName: string}} control - Routed activation access.
    * @property {boolean} draining - A managed admission handoff remains closed.
    * @property {() => Promise<void>} suspendControl - Release the store, retaining the operation lock.

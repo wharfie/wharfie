@@ -6,6 +6,7 @@ import {
   localPause,
   selectedLocalRevision,
 } from '../../lib/ledger/local-admission.js';
+import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { sendResidentAdmissionChange } from '../operator/local-admission-command.js';
 import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
@@ -16,7 +17,7 @@ import { inspectLocalApplicationQuiescence } from './local-application-quiescenc
  * @typedef {import('../../lib/ledger/local-admission.js').AdmissionChange} Change
  * @typedef {import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} Pair
  * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string}} Context
- * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
+ * @typedef {{activation: Readonly<Record<string, Function>>, driver: Readonly<Record<string, Function>>, coordinator: Readonly<Record<string, Function>>, ledger: {listRuns: Function, getRun: Function}, control: Context, suspendControl: () => Promise<void>}} DrainRuntime
  */
 
 /**
@@ -26,6 +27,49 @@ import { inspectLocalApplicationQuiescence } from './local-application-quiescenc
  */
 function same(a, b) {
   return a.artifactId === b.artifactId && a.revisionId === b.revisionId;
+}
+
+/**
+ * The updater reads through A's process. Losing it mid-read means A went away,
+ * not that the drain failed: systemd restarts A and the next read reconnects.
+ * @param {unknown} error - Failed read.
+ * @returns {boolean} - Whether only the connection to the store was lost.
+ */
+function lostStoreHost(error) {
+  return (
+    /** @type {{code?: unknown}} */ (error)?.code === 'local-store-host-read'
+  );
+}
+
+/**
+ * Admission is closed, so the nonterminal set can only shrink. Verifying one
+ * run is cheap; the directory scan verifies the complete history on the
+ * resident's own store. Follow the reported runs and return when another scan
+ * can change the answer: they all settled, one stalled, or time ran out.
+ * @param {{runtime: DrainRuntime, pollIntervalMs: number, wait: (ms: number) => Promise<void>}} options - Drain dependencies.
+ * @param {{runId: string}[]} blockers - Bounded sample from the last scan.
+ * @param {() => number} remaining - Milliseconds before the drain deadline.
+ */
+async function followBlockers(options, blockers, remaining) {
+  const { runtime, pollIntervalMs, wait } = options;
+  let pending = blockers;
+  while (pending.length > 0 && remaining() > 0) {
+    // Do not monopolize LMDB if systemd restarts A during the wait.
+    await runtime.suspendControl();
+    await wait(Math.min(pollIntervalMs, remaining()));
+    const next = [];
+    for (const blocker of pending) {
+      try {
+        const run = await runtime.ledger.getRun(blocker.runId);
+        if (!run || run.status === RunStatus.BLOCKED) return;
+        if (run.status === RunStatus.RUNNING) next.push(blocker);
+      } catch (error) {
+        if (!lostStoreHost(error)) throw error;
+        next.push(blocker);
+      }
+    }
+    pending = next;
+  }
 }
 
 /**
@@ -197,20 +241,28 @@ export async function drainSystemdService(options) {
       ).activation;
     } else {
       const deadline = options.now() + options.timeoutMs;
+      const remaining = () => deadline - options.now();
       let checkSource = resuming;
       for (;;) {
-        const report = await inspectLocalApplicationQuiescence({
-          ledger,
-          appId,
-          drainingRevisionId: source.revisionId,
-        });
+        let report;
+        try {
+          report = await inspectLocalApplicationQuiescence({
+            ledger,
+            appId,
+            drainingRevisionId: source.revisionId,
+          });
+        } catch (error) {
+          if (!lostStoreHost(error) || remaining() <= 0) throw error;
+          await runtime.suspendControl();
+          await options.wait(Math.min(options.pollIntervalMs, remaining()));
+          continue;
+        }
         if (report.quiescent) break;
         const blocked = report.blockers.some(
           (run) =>
             run.status === 'BLOCKED' || run.revisionId !== source.revisionId,
         );
-        const remaining = deadline - options.now();
-        if (blocked || remaining <= 0) {
+        if (blocked || remaining() <= 0) {
           return {
             operation,
             activation: current,
@@ -227,9 +279,7 @@ export async function drainSystemdService(options) {
           checkSource = false;
           continue;
         }
-        // Do not monopolize LMDB if systemd restarts A during the wait.
-        await runtime.suspendControl();
-        await options.wait(Math.min(options.pollIntervalMs, remaining));
+        await followBlockers(options, report.blockers, remaining);
       }
     }
   }
