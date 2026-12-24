@@ -496,6 +496,7 @@ export async function openLocalResidentSupervision(options) {
         guard.supervisedReleaseId = releaseId(record);
       };
       await bind(null);
+      guard.supervisorAttached = () => process.ppid === parentPid;
       // One helper at a time, replaced only after confirming group exit.
       // Retaining the last group is conservative in the face of PID reuse.
       guard.beforeHelperStart = bind;

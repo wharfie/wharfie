@@ -30,17 +30,24 @@ export function createSourceOpsCommand() {
     cancelCommand,
   } = createExecutionLedgerOperatorCommands();
 
-  return new Command('ops')
-    .description('Durable execution-ledger operator commands')
-    .addCommand(
+  const ops = new Command('ops').description(
+    'Durable execution-ledger operator commands',
+  );
+  for (const mode of /** @type {const} */ (['status', 'doctor'])) {
+    ops.addCommand(
       Object.assign(
-        createOperatorStatusCommand({
-          loadExecution: loadPreparedDurableExecution,
-          includeDirOption: true,
-        }),
+        createOperatorStatusCommand(
+          {
+            loadExecution: loadPreparedDurableExecution,
+            includeDirOption: true,
+          },
+          mode,
+        ),
         { skipPathSetup: true },
       ),
-    )
+    );
+  }
+  return ops
     .addCommand(createSourceExecutionLedgerHistoryCommand())
     .addCommand(createSourceExecutionLedgerActivityLogCommand())
     .addCommand(createSourceExecutionLedgerRunOutputCommand())

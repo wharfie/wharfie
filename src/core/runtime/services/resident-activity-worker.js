@@ -1276,6 +1276,11 @@ export async function runResidentActivityWorker(
       return {
         appId,
         revisionId,
+        supervision: !workerGuard?.supervisorAttached
+          ? 'unmanaged'
+          : workerGuard.supervisorAttached()
+            ? 'attached'
+            : 'lost',
         foregroundRunId: foregroundRunId ?? null,
         activeWork: activeRunId
           ? { runId: activeRunId, kind: activeWorkKind }

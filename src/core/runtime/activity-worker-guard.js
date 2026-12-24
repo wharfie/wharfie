@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // confirmation of worker exit must close that session even if its ledger runner
 // successfully converted the transport error into a BLOCKED outcome. Keep this
 // separate from caller cancellation, and from other apps in the same process.
-/** @typedef {AbortController & {beforeHelperStart?: (group: number) => Promise<void>, supervisedReleaseId?: string}} LocalActivityWorkerGuard */
+/** @typedef {AbortController & {beforeHelperStart?: (group: number) => Promise<void>, supervisedReleaseId?: string, supervisorAttached?: () => boolean}} LocalActivityWorkerGuard */
 /** @type {AsyncLocalStorage<LocalActivityWorkerGuard>} */
 export const localActivityWorkerGuard = new AsyncLocalStorage();
 

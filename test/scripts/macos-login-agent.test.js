@@ -127,6 +127,57 @@ itOnMac(
 );
 
 itOnMac(
+  'observes a stopped worker separately and preserves the last dated report on probe errors',
+  () => {
+    const options = fixture();
+    const app = join(options.directory, 'app');
+    writeFileSync(
+      app,
+      `#!/bin/sh
+[ "$*" = "wharfie doctor --require-supervisor --json" ] || exit 99
+if [ -f ./fail ]; then echo partial; exit 1; fi
+echo '{"healthy":false,"observedAt":123}'
+exit 2
+`,
+      { mode: 0o700 },
+    );
+    execFileSync('/usr/bin/codesign', ['--sign', '-', app]);
+    const { monitorPlist, launcher, health } = prepareMacOSLoginAgent({
+      ...options,
+      artifactIds: [
+        createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
+      ],
+    });
+    const job = JSON.parse(
+      execFileSync(
+        '/usr/bin/plutil',
+        ['-convert', 'json', '-o', '-', monitorPlist],
+        { encoding: 'utf8' },
+      ),
+    );
+    expect(job).toMatchObject({
+      Label: `${options.label}.doctor`,
+      ProgramArguments: ['/bin/sh', launcher, 'monitor'],
+      KeepAlive: false,
+      StartInterval: 300,
+    });
+    const check = () =>
+      spawnSync('/bin/sh', [launcher, 'monitor'], {
+        env: job.EnvironmentVariables,
+        timeout: 5000,
+      }).status;
+    expect(check()).toBe(2);
+    const saved = readFileSync(health, 'utf8');
+    expect(JSON.parse(saved)).toEqual({ healthy: false, observedAt: 123 });
+    expect(lstatSync(health).mode & 0o777).toBe(0o600);
+    writeFileSync(join(options.directory, 'fail'), '');
+    expect(check()).toBe(1);
+    expect(readFileSync(health, 'utf8')).toBe(saved);
+    expect(readdirSync(job.EnvironmentVariables.TMPDIR)).toEqual([]);
+  },
+);
+
+itOnMac(
   'uses a private, minimal environment even when invoked from a shell',
   () => {
     const options = fixture();

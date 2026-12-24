@@ -110,7 +110,7 @@ function fixture() {
   const log = jest.spyOn(console, 'log').mockImplementation(() => {});
   const error = jest.spyOn(console, 'error').mockImplementation(() => {});
   const processRef = Object.assign(new EventEmitter(), { exitCode: 0 });
-  const status = async (json = true) => {
+  const status = async (json = true, mode = 'status') => {
     log.mockClear();
     error.mockClear();
     const program = createProgram({
@@ -120,7 +120,7 @@ function fixture() {
     await withLocalAppStorageLayout(
       layout,
       async () =>
-        await program.parseAsync(['status', ...(json ? ['--json'] : [])], {
+        await program.parseAsync([mode, ...(json ? ['--json'] : [])], {
           from: 'user',
         }),
     );
@@ -228,6 +228,13 @@ describe('packaged operator status', () => {
       nextSteps: [{ code: 'check-store', argv: null }],
     });
     expect(existsSync(layout.appRoot)).toBe(false);
+    expect(JSON.parse(await status(true, 'doctor'))).toMatchObject({
+      kind: 'wharfie.resident-health',
+      healthy: false,
+      issues: ['missing-store'],
+    });
+    expect(processRef.exitCode).toBe(2);
+    expect(existsSync(layout.appRoot)).toBe(false);
     expect(
       createProgram()
         .commands.find((cmd) => cmd.name() === 'status')
@@ -332,6 +339,10 @@ describe('packaged operator status', () => {
       ['admission', 'status', '--json'],
     ]);
     const human = await status(false);
+    const diagnosis = await status(false, 'doctor');
+    expect(diagnosis).toContain('unconfirmed-owner');
+    expect(diagnosis).toContain('blocked-work');
+    expect(diagnosis).not.toMatch(/stranded-owner|private-|sessionId|takeover/);
     expect(human).toContain('Readiness: UNKNOWN');
     expect(human).toContain('waiting: 1 timer, 1 signal · 1 blocked');
     expect(human).toContain(`wharfie inspect --run-id ${blocked}`);
@@ -348,7 +359,7 @@ describe('packaged operator status', () => {
     const directory = join(layout.controlPath, 'lmdb');
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, 'data.mdb'), '');
-    await status();
+    await status(true, 'doctor');
     expect(processRef.exitCode).toBe(1);
     expect(log).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledTimes(1);

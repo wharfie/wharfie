@@ -46,7 +46,9 @@ function nextSteps(status, source) {
     steps.push({
       code: 'check-owner',
       message:
-        'Check the worker or supervisor and inspect authority privately. Unknown readiness does not prove exit.',
+        status.ownerProbe === 'endpoints-absent'
+          ? 'Both owner listeners are absent despite recorded READY and ACTIVE. Check the supervisor, exclude other writers and verify the prior worker, helpers and effects before inspected recovery.'
+          : 'Check the worker or supervisor and inspect authority privately. Unknown readiness does not prove exit.',
       argv: [
         'coordinator',
         'inspect',
@@ -105,6 +107,70 @@ function nextSteps(status, source) {
     });
   }
   return steps;
+}
+
+/**
+ * Judge an expected, continuously serving resident. A heartbeat, an open
+ * admission barrier or a recent successful job cannot substitute for one.
+ * @param {import('./operator-status.js').OperatorStatus} status - Verified observation.
+ * @param {boolean} requireSupervisor - Expect the bound local supervisor.
+ * @returns {string[]} - Stable, independent reasons for attention.
+ */
+export function residentIssues(status, requireSupervisor) {
+  const { serving, admission, work, recorded, revisionId } = status;
+  const { activation } = recorded;
+  if (status.controlStore === 'absent') return ['missing-store'];
+  const issues = [];
+  if (!serving) {
+    if (status.ownerProbe === 'endpoints-absent') issues.push('stranded-owner');
+    else if (
+      status.ownerProbe === 'none' &&
+      recorded.lifecycle?.status === 'STOPPED' &&
+      recorded.coordinatorStatus === 'RELEASED'
+    )
+      issues.push('recorded-stopped');
+    else issues.push('unconfirmed-owner');
+  } else {
+    if (serving.foregroundRunId) issues.push('foreground-only');
+    if (serving.supervision === 'lost') issues.push('supervisor-lost');
+    else if (requireSupervisor && serving.supervision !== 'attached')
+      issues.push('supervisor-unconfirmed');
+  }
+  if (
+    [
+      serving?.revisionId,
+      admission?.selectedRevisionId,
+      activation?.selectedRevisionId,
+    ].some((id) => id && id !== revisionId)
+  )
+    issues.push('revision-mismatch');
+  if (
+    activation &&
+    (activation.phase !== 'ACTIVE' || !activation.selectedRevisionId)
+  )
+    issues.push('activation-incomplete');
+  if (admission?.state !== 'OPEN') issues.push('admission-closed');
+  if (work.blocked) issues.push('blocked-work');
+  // Allow the observer its current matching minute. Do not judge another
+  // build's calendar, or turn deliberate pauses into missed-slot alerts.
+  if (
+    status.readiness === 'READY' &&
+    serving?.revisionId === revisionId &&
+    admission?.state === 'OPEN'
+  ) {
+    if (status.schedules.some((row) => row.binding !== 'current'))
+      issues.push('calendar-unbound');
+    if (
+      status.schedules.some(
+        (row) =>
+          row.overLimit ||
+          row.earlierDueCount ||
+          (row.due !== null && status.observedAt - row.due >= 60_000),
+      )
+    )
+      issues.push('calendar-behind');
+  }
+  return issues;
 }
 
 /**
@@ -168,14 +234,25 @@ function formatStatus(status, steps, source) {
 
 /**
  * @param {{loadExecution: (flags: Record<string, any>) => Promise<import('./durable-worker-command.js').DurableWorkerExecutionHandle>, includeDirOption?: boolean, processRef?: {exitCode: number | undefined}}} options - Source or embedded loader.
+ * @param {'status'|'doctor'} [mode] - Descriptive status or resident health check.
  * @returns {Command} - Fresh operator leaf.
  */
-export function createOperatorStatusCommand(options) {
+export function createOperatorStatusCommand(options, mode = 'status') {
   const source = options.includeDirOption === true;
-  const command = new Command('status')
-    .description('Inspect worker readiness, durable work and schedules')
+  const doctor = mode === 'doctor';
+  const command = new Command(mode)
+    .description(
+      doctor
+        ? 'Check a continuously serving local worker; exit 2 if attention is needed'
+        : 'Inspect worker readiness, durable work and schedules',
+    )
     .allowExcessArguments(false)
     .option('--json', 'Print one compact JSON report');
+  if (doctor)
+    command.option(
+      '--require-supervisor',
+      'Require an attached local supervisor',
+    );
   if (source)
     command.option('--dir <dir>', 'Directory containing wharfie.app.js');
   return command.action(async (flags) => {
@@ -189,6 +266,43 @@ export function createOperatorStatusCommand(options) {
         }
       });
       const steps = nextSteps(status, source);
+      if (doctor) {
+        const issues = residentIssues(status, flags.requireSupervisor === true);
+        if (issues.some((issue) => issue.startsWith('supervisor-')))
+          steps.push({
+            code: 'check-supervisor',
+            message:
+              'Inspect the supervising parent. Drain the current worker and confirm release before fresh enrollment.',
+            argv: null,
+          });
+        if (
+          issues.includes('calendar-unbound') &&
+          !steps.some((step) => step.code === 'check-admission')
+        )
+          steps.push({
+            code: 'check-admission',
+            message: 'Check the schedule bindings for the serving revision.',
+            argv: ['admission', 'status', '--json'],
+          });
+        const healthy = issues.length === 0;
+        console.log(
+          flags.json
+            ? renderTerminalSafeJson({
+                ...status,
+                kind: 'wharfie.resident-health',
+                healthy,
+                issues,
+                nextSteps: steps,
+              })
+            : [
+                `Resident: ${healthy ? 'healthy' : issues.join(', ')}`,
+                `Owner: ${status.ownerProbe} · local supervision: ${status.serving?.supervision ?? 'unknown'}`,
+                formatStatus(status, steps, source),
+              ].join('\n'),
+        );
+        if (!healthy) (options.processRef ?? process).exitCode = 2;
+        return;
+      }
       console.log(
         flags.json
           ? renderTerminalSafeJson({ ...status, nextSteps: steps })

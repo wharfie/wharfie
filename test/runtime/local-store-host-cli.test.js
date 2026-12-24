@@ -105,8 +105,8 @@ function createFixture() {
   };
 }
 
-/** @param {ReturnType<typeof createFixture>} fixture @param {string[]} args */
-function runCli(fixture, args) {
+/** @param {ReturnType<typeof createFixture>} fixture @param {string[]} args @param {number} [expected] */
+function runCli(fixture, args, expected = 0) {
   const result = spawnSync(
     process.execPath,
     ['--require', RECORDER, BIN_PATH, ...args],
@@ -116,7 +116,7 @@ function runCli(fixture, args) {
       env: { ...fixture.env, WHARFIE_TEST_LMDB_OPEN_LOG: fixture.openLog },
     },
   );
-  if (result.status !== 0) {
+  if (result.status !== expected) {
     throw new Error(
       `wharfie ${args.join(' ')} failed with status=${result.status}: ${result.stderr || result.stdout}`,
     );
@@ -237,9 +237,24 @@ describe('operator reads while a resident hosts its control store', () => {
       const fixture = createFixture();
       const status = () =>
         runCli(fixture, ['ops', 'status', '--dir', fixture.appDir, '--json']);
+      const doctor = (expected = 0, extra = /** @type {string[]} */ ([])) =>
+        runCli(
+          fixture,
+          ['ops', 'doctor', '--dir', fixture.appDir, '--json', ...extra],
+          expected,
+        );
       const worker = startWorker(fixture);
       try {
         await waitForReady(fixture, worker);
+        expect(doctor()).toMatchObject({
+          healthy: true,
+          issues: [],
+          ownerProbe: 'responding',
+          serving: { supervision: 'unmanaged' },
+        });
+        expect(doctor(2, ['--require-supervisor']).issues).toEqual([
+          'supervisor-unconfirmed',
+        ]);
         const { runId, revisionId } = runCli(fixture, [
           'ops',
           'submit',
@@ -285,6 +300,7 @@ describe('operator reads while a resident hosts its control store', () => {
           ]),
         });
         expect(controlStoreOpens(fixture)).toEqual([]);
+        expect(doctor(2).issues).toEqual(['revision-mismatch']);
         worker.child.kill('SIGKILL');
         await worker.exited;
         const retained = status();
@@ -302,7 +318,20 @@ describe('operator reads while a resident hosts its control store', () => {
             }),
           ]),
         });
-        expect(JSON.stringify([live, retained])).not.toMatch(
+        const diagnosis = doctor(2);
+        expect(diagnosis).toMatchObject({
+          healthy: false,
+          authority: 'none',
+          ownerProbe: 'endpoints-absent',
+          issues: expect.arrayContaining(['stranded-owner']),
+          nextSteps: expect.arrayContaining([
+            expect.objectContaining({
+              code: 'check-owner',
+              message: expect.stringContaining('exclude other writers'),
+            }),
+          ]),
+        });
+        expect(JSON.stringify([live, retained, diagnosis])).not.toMatch(
           /private-|takeover|sessionId|fencingToken|payload|markerPath/,
         );
         expect(status().work).toEqual(live.work);

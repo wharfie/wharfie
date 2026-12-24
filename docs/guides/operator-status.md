@@ -82,3 +82,46 @@ live store host when present. It creates no missing ledger, claims no work
 and consumes no schedules. This is a scan, not an atomic snapshot: runs
 can change between reads. Use the dedicated admission, service and
 deployment checks for their respective operations.
+
+## Check an unattended worker
+
+```sh
+./my-app wharfie doctor
+./my-app wharfie doctor --require-supervisor --json
+wharfie ops doctor --dir ./path/to/app --json
+```
+
+Use `doctor` when you expect a resident to be serving. Exit **0** means
+healthy, **2** means attention needed (including deliberate pause or stop),
+and **1** means the check failed. JSON uses `wharfie.resident-health` v1:
+the same observation as `status`, plus `healthy` and stable `issues` codes.
+Both commands expose `ownerProbe` and, for a responding session, local
+`serving.supervision`. `attached` confirms the enrolled worker still sees
+its original supervising parent. `lost` needs inspection. `unmanaged` and
+`unknown` (older worker) are acceptable unless `--require-supervisor` is set.
+This check does not attest to systemd or any other external service manager.
+
+- `stranded-owner`: the matching local resident still has recorded `READY`
+  and `ACTIVE`, but both exact session listeners are absent. `unconfirmed-owner`
+  includes timeouts, other principals and older or draining workers.
+  `recorded-stopped` requires a released coordinator and no owner.
+  None authorizes replacement. Check the supervisor and follow the
+  [inspected recovery procedure](cli-reference.md#supervise-one-packaged-worker)
+  after excluding writers and checking helpers and effects.
+- `missing-store`, `foreground-only`, `supervisor-lost`,
+  `supervisor-unconfirmed`, `revision-mismatch`, `activation-incomplete`,
+  `admission-closed` and `blocked-work` are independent findings. Timer and
+  signal waits are ordinary durable work.
+- `calendar-unbound` or `calendar-behind` means an open, matching resident
+  lacks a current binding or has an unconsumed prior minute or scan overflow.
+  A tick in the current minute is allowed. This checks admission, not whether
+  a provider returned fresh data.
+
+On macOS, `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
+After the worker is ready, optionally bootstrap that **second** plist in the
+same Aqua domain. It runs the pinned `doctor --require-supervisor --json`
+every five minutes independently of the worker and terminal. It atomically
+replaces `health.json` (0600) for exit 0 or 2, never restarts a worker, and
+keeps the previous observation on probe error. Check the `<label>.doctor`
+job's exit status and `observedAt`: treat missing, future or older-than-two-
+interval reports as unknown. Boot out both labels when ending a trial.

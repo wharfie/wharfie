@@ -25,7 +25,7 @@ function quote(value) {
  * replacing `app` never changes the selected storage or user. As with the
  * reference parent, the enclosing private deployment is trusted.
  * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
- * @returns {{launcher: string, plist: string, binary: string}} - Files to review before activation.
+ * @returns {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string}} - Files to review before activation.
  */
 export function prepareMacOSLoginAgent(options) {
   const {
@@ -97,6 +97,8 @@ export function prepareMacOSLoginAgent(options) {
   const parent = join(directory, 'supervise-local-worker.sh');
   const binary = join(directory, 'app');
   const plist = join(directory, `${label}.plist`);
+  const monitorPlist = join(directory, `${label}.doctor.plist`);
+  const health = join(directory, 'health.json');
   mkdirSync(temporary, { mode: 0o700 });
   checks.push(pinDirectory(temporary));
   const environment = {
@@ -130,6 +132,17 @@ case "\${digest%% *}" in
 esac
 /usr/bin/codesign --verify --strict ${signature}./app >/dev/null 2>&1 || refuse
 case "\${1-}" in
+  monitor)
+    [ "$#" -eq 1 ] || refuse
+    report=$(/usr/bin/mktemp ./tmp/health.XXXXXXXX) || refuse
+    trap '/bin/rm -f "$report"' EXIT
+    result=0
+    /bin/sh ${quote(launcher)} ops doctor --require-supervisor --json >"$report" || result=$?
+    case "$result" in 0|2) ;; *) exit "$result" ;; esac
+    [ -s "$report" ] && [ ! -L ./health.json ] && [ ! -d ./health.json ] || refuse
+    /bin/mv -f "$report" ./health.json
+    exit "$result"
+    ;;
   worker)
     [ "$#" -eq 1 ] || refuse
     session=$(/usr/bin/mktemp -d ${quote(join(directory, 'session.XXXXXXXX'))}) || refuse
@@ -165,20 +178,32 @@ exec /usr/bin/env -i ${Object.entries(environment)
     StandardOutPath: join(directory, 'worker.out'),
     StandardErrorPath: join(directory, 'worker.err'),
   };
-  const xml = execFileSync(
-    '/usr/bin/plutil',
-    ['-convert', 'xml1', '-o', '-', '-'],
-    {
-      input: JSON.stringify(definition),
+  // Separate jobs: the observer must outlive a stopped supervisor, and must
+  // never restart it. A periodic check publishes just the latest observation.
+  const monitor = {
+    ...definition,
+    Label: `${label}.doctor`,
+    ProgramArguments: ['/bin/sh', launcher, 'monitor'],
+    StartInterval: 300,
+    StandardOutPath: '/dev/null',
+    StandardErrorPath: '/dev/null',
+  };
+  /**
+   * @param {Record<string, unknown>} job - Reviewed launchd job.
+   * @returns {Buffer} - XML plist.
+   */
+  const xml = (job) =>
+    execFileSync('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', '-'], {
+      input: JSON.stringify(job),
       timeout: 5000,
-    },
-  );
+    });
   writeFileSync(
     parent,
     readFileSync(new URL('./supervise-local-worker.sh', import.meta.url)),
     { flag: 'wx', mode: 0o600 },
   );
   writeFileSync(launcher, script, { flag: 'wx', mode: 0o700 });
-  writeFileSync(plist, xml, { flag: 'wx', mode: 0o600 });
-  return { launcher, plist, binary };
+  writeFileSync(plist, xml(definition), { flag: 'wx', mode: 0o600 });
+  writeFileSync(monitorPlist, xml(monitor), { flag: 'wx', mode: 0o600 });
+  return { launcher, plist, binary, monitorPlist, health };
 }

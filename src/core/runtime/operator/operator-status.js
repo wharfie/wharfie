@@ -21,6 +21,7 @@ import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
+  localSessionEndpointsAbsent,
 } from '../local-service-session.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
@@ -36,7 +37,8 @@ import { summarizeOperatorWork } from './operator-status-work.js';
 /**
  * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger
  * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, sessionPath: string}} Context
- * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null}} Serving
+ * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null, supervision: 'attached'|'unmanaged'|'lost'|'unknown'}} Serving
+ * @typedef {'responding'|'endpoints-absent'|'unknown'|'none'} OwnerProbe
  * @typedef {{revisionId: string, status: string, updatedAt: number}} Lifecycle
  * @typedef {{scheduleId: string, timeZone: string, runAtLogin: boolean, binding: string, cursorRevisionId: string | null, due: number | null, earlierDueCount: number, overLimit: boolean, next: number | null}} Calendar
  * @typedef OperatorStatus
@@ -49,6 +51,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @property {'present'|'absent'} controlStore - Control volume existence.
  * @property {'UNKNOWN'|'READY'|'FOREGROUND_ONLY'} readiness - Live probe result.
  * @property {Serving | null} serving - Confirmed session only.
+ * @property {OwnerProbe} ownerProbe - Evidence about the recorded local owner, never a replacement proof.
  * @property {{lifecycle: Lifecycle | null, coordinatorStatus: string | null, activation: {phase: string, selectedRevisionId: string | null} | null}} recorded - Durable observations.
  * @property {{state: string, version: number, selectedRevisionId: string | null, pausedRevisionId: string | null} | null} admission - Local coordinator barrier.
  * @property {import('./operator-status-work.js').WorkSummary} work - All revisions of this app.
@@ -62,7 +65,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @param {Ledger} ledger - Read-only verified run lookup.
  * @param {Context} context - Existing control store.
  * @param {string} appId - Inspected application.
- * @returns {Promise<{serving: Serving | null, lifecycle: Lifecycle | null, coordinatorStatus: string | null}>} - Live and retained evidence, separately.
+ * @returns {Promise<{serving: Serving | null, ownerProbe: OwnerProbe, lifecycle: Lifecycle | null, coordinatorStatus: string | null}>} - Live and retained evidence, separately.
  */
 async function observeResident(ledger, context, appId) {
   const serviceId = createLedgerServiceId({ appId });
@@ -70,19 +73,23 @@ async function observeResident(ledger, context, appId) {
   const owners = createLedgerServiceOwnership(context);
   const owner = await owners.getOwnership({ serviceId });
   let reply;
+  let absent = false;
   if (
     owner?.ownerKind === 'resident' &&
     owner.scopeId === getLocalServiceSessionScopeId({ sessionRoot }) &&
     owner.principalId === getLocalServiceSessionPrincipalId()
   ) {
+    const session = { serviceId, sessionId: owner.sessionId, sessionRoot };
     reply = await sendLocalOwnerCommand({
-      serviceId,
-      sessionId: owner.sessionId,
-      sessionRoot,
+      ...session,
       requestId: randomUUID(),
       command: RESIDENT_STATUS_COMMAND,
       request: { appId },
     }).catch(() => null);
+    // An unanswered challenge alone is ambiguous, including for old builds.
+    // Check both listeners without unlinking either or acting on a saved PID.
+    if (!reply && process.platform !== 'win32')
+      absent = await localSessionEndpointsAbsent(session).catch(() => false);
   }
   const service = await createLedgerServiceLifecycle(context).get({
     serviceId,
@@ -98,19 +105,34 @@ async function observeResident(ledger, context, appId) {
       : null,
     coordinatorStatus: coordinator?.status ?? null,
   };
-  const unknown = { serving: null, ...recorded };
+  const unknown = {
+    serving: null,
+    ownerProbe: /** @type {OwnerProbe} */ (owner ? 'unknown' : 'none'),
+    ...recorded,
+  };
   if (
     !owner ||
-    !reply ||
-    reply.appId !== appId ||
     service?.status !== 'READY' ||
     service.sessionId !== owner.sessionId ||
-    service.revisionId !== reply.revisionId ||
     coordinator?.status !== 'ACTIVE' ||
     coordinator.coordinatorId !== owner.sessionId
   )
     return unknown;
 
+  if (!reply) {
+    if (absent) {
+      const retained = await owners.getOwnership({ serviceId });
+      if (
+        retained &&
+        retained.sessionId === owner.sessionId &&
+        retained.generation === owner.generation
+      )
+        return { ...unknown, ownerProbe: 'endpoints-absent' };
+    }
+    return unknown;
+  }
+  if (reply.appId !== appId || service.revisionId !== reply.revisionId)
+    return unknown;
   const { foregroundRunId, activeWork } = reply;
   if (
     (foregroundRunId !== null && typeof foregroundRunId !== 'string') ||
@@ -142,8 +164,12 @@ async function observeResident(ledger, context, appId) {
     return unknown;
   return {
     ...recorded,
+    ownerProbe: 'responding',
     serving: {
       revisionId: service.revisionId,
+      supervision: ['attached', 'unmanaged', 'lost'].includes(reply.supervision)
+        ? reply.supervision
+        : 'unknown',
       foregroundRunId,
       activeWork: activeWork && {
         kind: activeWork.kind,
@@ -197,10 +223,15 @@ async function observe(execution, ledger, context) {
       next: window.next,
     });
   }
-  const { serving, lifecycle, coordinatorStatus } =
+  const { serving, ownerProbe, lifecycle, coordinatorStatus } =
     context && ledger
       ? await observeResident(ledger, context, appId)
-      : { serving: null, lifecycle: null, coordinatorStatus: null };
+      : {
+          serving: null,
+          ownerProbe: /** @type {const} */ ('none'),
+          lifecycle: null,
+          coordinatorStatus: null,
+        };
   if (barrier && (await barrier.get({ appId }))?.version !== current?.version)
     throw new Error('Admission changed during inspection.');
   return {
@@ -217,6 +248,7 @@ async function observe(execution, ledger, context) {
         ? 'FOREGROUND_ONLY'
         : 'READY',
     serving,
+    ownerProbe,
     recorded: {
       lifecycle,
       coordinatorStatus,

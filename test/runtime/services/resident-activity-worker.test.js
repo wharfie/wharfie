@@ -1586,6 +1586,7 @@ describe('resident activity worker', () => {
         /** @type {Record<string, any>} */ request,
       ) => await handleCommand({ command, requestId: runId, request }, {});
       await expect(send(RESIDENT_STATUS_COMMAND, { appId })).resolves.toEqual({
+        supervision: 'unmanaged',
         appId,
         revisionId,
         foregroundRunId: runId,
