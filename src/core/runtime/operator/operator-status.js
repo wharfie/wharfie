@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { yieldToLocalStoreHost } from '../../lib/config/db.js';
 import { createCoordinatorAuthority } from '../../lib/db/tables/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
@@ -26,10 +27,7 @@ import {
   getLocalServiceSessionScopeId,
   localSessionEndpointsAbsent,
 } from '../local-service-session.js';
-import {
-  isLocalStoreHostClient,
-  yieldToLocalStoreHost,
-} from '../local-store-host.js';
+import { isLocalStoreHostClient } from '../local-store-host.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
 import { RESIDENT_STATUS_COMMAND } from '../services/resident-activity-worker.js';

@@ -23,6 +23,7 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
   createControlDBClient,
   resolveExecutionPayloadStoreId,
+  yieldToLocalStoreHost,
 } from '../../src/core/lib/config/db.js';
 import {
   LocalStoreHostReadError,
@@ -31,7 +32,6 @@ import {
   connectLocalStoreHost,
   findLocalStoreHost,
   isLocalStoreHostClient,
-  yieldToLocalStoreHost,
 } from '../../src/core/runtime/local-store-host.js';
 import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
 import { routeLocalResidentMutation } from '../../src/core/runtime/services/resident-activity-worker.js';

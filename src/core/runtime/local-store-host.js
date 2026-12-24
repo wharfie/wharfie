@@ -1354,28 +1354,6 @@ export async function assertLocalStoreNotHosted(options) {
   );
 }
 
-/**
- * Stop a long native read once another process wants to host the store. Call
- * it between pages: the read's shared holder lock keeps that host out, and a
- * host binds its endpoint before it waits, only briefly, for the lock. Ask
- * whether this process holds the store natively, not how its client began: a
- * client that lost its host may have reopened natively since. A read through
- * a live host holds no lock and continues.
- * @param {{storePath: string}} options - Facade path of the store.
- * @returns {Promise<void>} - Resolves when the read may continue.
- * @throws {LocalStoreHostedError} - When the caller must close and retry later.
- */
-export async function yieldToLocalStoreHost(options) {
-  const { hasOpenLmdbEnvironment } = await import('../lib/db/adapters/lmdb.js');
-  if (
-    hasOpenLmdbEnvironment(options.storePath) &&
-    (await findLocalStoreHost(options)) !== undefined
-  )
-    throw new LocalStoreHostedError(
-      'Stopped reading this local control store directly because another Wharfie process is waiting to serve it. Retry when that process is ready.',
-    );
-}
-
 export default {
   LOCAL_STORE_HOST_ACCEPT_TIMEOUT_MS,
   LOCAL_STORE_HOST_MAX_REQUEST_BYTES,
@@ -1394,5 +1372,4 @@ export default {
   connectLocalStoreHost,
   findLocalStoreHost,
   isLocalStoreHostClient,
-  yieldToLocalStoreHost,
 };
