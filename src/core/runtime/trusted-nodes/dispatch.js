@@ -7,13 +7,14 @@ import { resolveManifestActivityExecutionBinding } from '../app-runs.js';
 import { resolveManifestWorkflowActivityBinding } from '../durable-workflow-host.js';
 import { runWorkflowLedgerActivity } from '../workflow-ledger-run.js';
 import {
+  activeGrantCheck,
   advanceNodeLease,
+  assertPlacementAdmission,
   assignmentLease,
   consumedLeaseCheck,
   createTrustedNodeRegistry,
   grantId,
   nodeAttemptToken,
-  placementChecks,
   validateGrant,
 } from './registry.js';
 import { connectTrustedNode } from './transport.js';
@@ -58,11 +59,13 @@ export function createTrustedWorkflowDispatch({
     if (local.kind === 'prepared-source') await local.prepared.verifyRuntime();
     const { appId, revisionId } = identity;
     const { workflowId, planId, runId, invocationId, activityId } = work;
-    const barrier = await createCoordinatorQuiescenceBarrier({
-      db,
-      tableName,
-    }).get({ appId });
-    const checks = placementChecks(grant, barrier);
+    assertPlacementAdmission(
+      grant,
+      await createCoordinatorQuiescenceBarrier({ db, tableName }).get({
+        appId,
+      }),
+    );
+    const checks = [activeGrantCheck(grant)];
     const stores = {
       db,
       tableName,
@@ -114,7 +117,6 @@ export function createTrustedWorkflowDispatch({
           try {
             const assignment = {
               authority,
-              barrier,
               generation,
               challenge,
               start,

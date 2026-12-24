@@ -98,9 +98,11 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
   transport limits, **not** authority expiry or a hard stop for handler code.
   Lost delivery is not retried in the socket layer.
 - The resident checks the exact manifest plan, then uses the ordinary
-  workflow claim/start path. Extra conditions compare the active grant and
-  retained open admission generation alongside the ledger's coordinator and
-  attempt fences. Only a newly authorized start issues a lease. Issuance and
+  workflow claim/start path. An extra condition compares the active grant
+  alongside the ledger's coordinator and attempt fences. The admission
+  generation fences new runs only: a local `admission pause` still drains
+  accepted remote steps, while a recovery close refuses placement before a
+  claim. Only a newly authorized start issues a lease. Issuance and
   one-shot redemption compare the live `STARTED` projection, epoch, invocation
   generation and token. The lease binds the whole start frame and challenge
   by digest. Logs and verified terminal writes require the consumed lease and

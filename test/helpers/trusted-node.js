@@ -118,7 +118,9 @@ export function openControl(root, external, intercept) {
 /**
  * The schedule observer performs a real initial observation, then parks its
  * clock so no filesystem adapter lock is held at a kill boundary.
- * @param {{context: ReturnType<typeof openControl>['context'], ledger: Ledger, execution: import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, grant: Grant, port: number, root: string, observedAt: number, signal?: AbortSignal, stopAfter: number}} options
+ * A held session can also expose the resident's real owner command handler.
+ * @typedef {(command: string, requestId: string, request: Record<string, any>) => Promise<Record<string, any>>} OwnerCommand
+ * @param {{context: ReturnType<typeof openControl>['context'], ledger: Ledger, execution: import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, grant: Grant, port: number, root: string, observedAt: number, signal?: AbortSignal, stopAfter: number, sessionId?: string, onCommands?: (send: OwnerCommand) => void}} options
  */
 export async function driveResident({
   context,
@@ -130,9 +132,10 @@ export async function driveResident({
   signal,
   observedAt,
   stopAfter,
+  sessionId = createLedgerServiceSessionId(),
+  onCommands,
 }) {
   const serviceId = createLedgerServiceId({ appId });
-  const sessionId = createLedgerServiceSessionId();
   const owners = createLedgerServiceOwnership(context);
   // Only used after a known stop or a successful authority takeover.
   const { ownership } = await owners.claimOwnership({
@@ -177,11 +180,16 @@ export async function driveResident({
       ...(signal ? [signal] : []),
     ]),
     pollIntervalMs: 10,
-    createCommandServer: async () => ({
-      endpoint: 'disabled',
-      session: commandSession,
-      close: async () => {},
-    }),
+    createCommandServer: async ({ handleCommand }) => {
+      onCommands?.(async (command, requestId, request) =>
+        handleCommand({ command, requestId, request }),
+      );
+      return {
+        endpoint: 'disabled',
+        session: commandSession,
+        close: async () => {},
+      };
+    },
     runScheduleObserver: async (options) =>
       runResidentScheduleObserver({
         ...options,

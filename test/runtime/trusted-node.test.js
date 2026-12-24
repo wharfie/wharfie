@@ -10,9 +10,12 @@ import {
   createCoordinatorAuthorityToken,
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+import { createLedgerServiceSessionId } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
+import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
 import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
 import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
+import { LOCAL_ADMISSION_COMMAND } from '../../src/core/runtime/services/local-admission.js';
 import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
 import {
   advanceNodeLease,
@@ -154,10 +157,10 @@ async function fixture(intercept) {
     close.push(() => context.db.close());
     const registry = createTrustedNodeRegistry(context);
     const authorities = createCoordinatorAuthority(context);
-    async function acquire() {
+    async function acquire(coordinatorId = 'resident') {
       const result = await authorities.acquire({
         appId,
-        coordinatorId: 'resident',
+        coordinatorId,
         requestId: 'start',
       });
       const token = createCoordinatorAuthorityToken(result.authority);
@@ -478,6 +481,79 @@ describe('trusted workflow dispatch', () => {
         await expect(driveResident(resident)).rejects.toThrow('not authorized');
         expect((await bound.rebuildRun(fresh.runId))?.attempts).toEqual([]);
         expect(f.entries()).toEqual([5]);
+      } finally {
+        await f.cleanup();
+      }
+    },
+    90_000,
+  );
+
+  unix(
+    'an admission pause drains accepted remote work without losing its result',
+    async () => {
+      /** @type {(() => Promise<unknown>) | undefined} */
+      let pause;
+      const f = await fixture(async (tx, write) => {
+        const terminal = tx.putRequests?.some(
+          ({ record }) =>
+            record.record_type === 'execution_ledger_attempt_projection' &&
+            record.status === 'COMPLETED',
+        );
+        if (terminal && pause) {
+          const close = pause;
+          pause = undefined;
+          await close();
+        }
+        await write();
+      });
+      try {
+        const sessionId = createLedgerServiceSessionId();
+        const { bound, token } = await f.acquire(sessionId);
+        await f.registry.enroll(f.grant, token);
+        const { port } = await f.launchWorker();
+        const { runId } = await startDurableManifestWorkflow({
+          ledger: bound,
+          execution: f.execution,
+          workflowId: 'count',
+          idempotencyKey: 'paused',
+          input: { value: 20 },
+        });
+        /** @type {Record<string, any> | undefined} */
+        let paused;
+        await driveResident({
+          ledger: bound,
+          context: f.context,
+          execution: f.execution,
+          grant: f.grant,
+          root: f.primary,
+          port,
+          observedAt: minute,
+          stopAfter: 2,
+          sessionId,
+          onCommands: (command) => {
+            pause = async () => {
+              const request = {
+                action: /** @type {const} */ ('pause'),
+                appId,
+                revisionId: f.grant.revisionId,
+                expectedVersion: 0,
+              };
+              paused = await command(
+                LOCAL_ADMISSION_COMMAND,
+                admissionRequestId(request),
+                request,
+              );
+            };
+          },
+        });
+        expect(paused).toMatchObject({ state: 'CLOSED', version: 1 });
+        // The first terminal straddles the close. The second step is claimed,
+        // redeemed and settled entirely within the paused generation.
+        expect(await bound.readRunOutput({ appId, runId })).toMatchObject({
+          snapshot: { status: 'COMPLETED' },
+          outputs: [{ value: { value: 21 } }, { value: { value: 22 } }],
+        });
+        expect(f.entries()).toEqual([20, 21]);
       } finally {
         await f.cleanup();
       }

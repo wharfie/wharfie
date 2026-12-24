@@ -3,7 +3,6 @@ import {
   assertCoordinatorAuthorityToken,
   createCoordinatorAuthorityFence,
 } from '../../lib/db/tables/coordinator-authority.js';
-import { createCoordinatorQuiescenceAdmissionFence } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
   EXECUTION_LEDGER_SCHEMA_VERSION,
   assertExactKeys,
@@ -11,7 +10,10 @@ import {
   deepFreezeJson,
   hasSameCanonicalJson,
 } from '../../lib/ledger/execution-ledger-contract.js';
-import { assertLocalAdmissionRevision } from '../../lib/ledger/local-admission.js';
+import {
+  assertLocalAdmissionRevision,
+  localPause,
+} from '../../lib/ledger/local-admission.js';
 import { getAttemptProjectionSortKey } from '../../lib/ledger/record-key.js';
 import {
   assertWorkflowInvocationId,
@@ -31,9 +33,9 @@ import { assertLogicalId } from '../logical-id.js';
 /** @typedef {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} Barrier */
 /** @typedef {{runtime: string, platform: string, architecture: string}} Capabilities */
 /** @typedef {{appId: string, deploymentId: string, revisionId: string, activityId: string, nodeId: string, workerPin: string, coordinatorPin: string, required: Capabilities}} Grant */
-/** @typedef {{authority: Authority, barrier: Barrier, generation: number, challenge: string, start: Readonly<Record<string, any>>}} Assignment */
+/** @typedef {{authority: Authority, generation: number, challenge: string, start: Readonly<Record<string, any>>}} Assignment */
 /** @typedef {{authority: Authority, generation: number, grantId: string, runId: string, invocationId: string, challenge: string}} Placement */
-/** @typedef {Placement & {barrier: Barrier, attemptId: string, fencingToken: string, assignmentId: string}} Lease */
+/** @typedef {Placement & {attemptId: string, fencingToken: string, assignmentId: string}} Lease */
 
 /**
  * The only placement vocabulary in v1. Capabilities describe the actual host,
@@ -145,10 +147,10 @@ export function nodeAttemptToken({
 export function assignmentLease(grant, assignment) {
   assertExactKeys(
     assignment,
-    ['authority', 'barrier', 'generation', 'challenge', 'start'],
+    ['authority', 'generation', 'challenge', 'start'],
     'node assignment',
   );
-  const { start, authority, barrier, generation } = assignment;
+  const { start, authority, generation } = assignment;
   if (
     start.activityId !== grant.activityId ||
     start.revisionId !== grant.revisionId
@@ -157,7 +159,6 @@ export function assignmentLease(grant, assignment) {
   }
   return {
     authority,
-    barrier,
     generation,
     challenge: assignment.challenge,
     grantId: grantId(grant),
@@ -317,17 +318,26 @@ export function createTrustedNodeRegistry({ db, tableName }) {
 }
 
 /**
+ * The admission generation fences new runs, not work already accepted. A
+ * local pause must drain that work (ADR 0047), so its generation cannot be a
+ * condition of an attempt which outlives it. Coordinator authority and the
+ * attempt fences still bind every write. Do not place under a recovery close.
  * @param {Grant} grant - Exact approval.
- * @param {Barrier} barrier - Observed OPEN generation.
- * @returns {import('../../lib/db/base.js').TransactionConditionCheck[]} - Extra dispatch fences.
+ * @param {Barrier} barrier - Strongly observed admission state.
  */
-export function placementChecks(grant, barrier) {
-  const admission = createCoordinatorQuiescenceAdmissionFence({
-    appId: grant.appId,
-    barrier,
-  });
+export function assertPlacementAdmission(grant, barrier) {
+  const pause = localPause(barrier);
+  if (pause && pause.revisionId !== grant.revisionId)
+    throw new Error('Trusted placement requires the paused local revision.');
   assertLocalAdmissionRevision(barrier, grant.revisionId);
-  return [check(active(grant)), admission];
+}
+
+/**
+ * @param {Grant} grant - Exact approval.
+ * @returns {import('../../lib/db/base.js').TransactionConditionCheck} - Extra dispatch fence.
+ */
+export function activeGrantCheck(grant) {
+  return check(active(grant));
 }
 
 /**
@@ -381,7 +391,6 @@ export async function advanceNodeLease(
     lease,
     [
       'authority',
-      'barrier',
       'generation',
       'challenge',
       'grantId',
@@ -412,7 +421,7 @@ export async function advanceNodeLease(
     tableName,
     conditionChecks: [
       authorityCheck(grant, authority),
-      ...placementChecks(grant, lease.barrier),
+      activeGrantCheck(grant),
       check({
         run_id: lease.runId,
         sort_key: getAttemptProjectionSortKey(lease.attemptId),
