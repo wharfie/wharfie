@@ -378,7 +378,7 @@ async function createHarness(options = {}) {
         currentOwner: true,
       };
     }
-    if (!state.active) {
+    if (!state.active && state.runtimeMode !== 'stale-session') {
       return {
         status: 'STOPPED',
         artifactId: selectedIdentity.artifactId,
@@ -1110,7 +1110,11 @@ describe('systemd user service manager', () => {
   }
 
   it('lets systemd finish a pending automatic restart without holding the control store or bouncing the successor', async () => {
-    const harness = await createHarness({ useProductionControlDB: true });
+    const inspect = jest.fn(inspectArtifactBytes);
+    const harness = await createHarness({
+      useProductionControlDB: true,
+      inspectArtifactBytes: inspect,
+    });
     await harness.operator.converge();
     const before = await readActivationRecord(harness);
     harness.calls.length = 0;
@@ -1119,15 +1123,18 @@ describe('systemd user service manager', () => {
     const read = harness.readRuntimeState.getMockImplementation();
     /** @type {boolean[]} */
     const storeHeld = [];
+    inspect.mockImplementation(async (file) => {
+      storeHeld.push(hasOpenLmdbEnvironment(harness.layout.controlPath));
+      return await inspectArtifactBytes(file);
+    });
     harness.readRuntimeState.mockImplementation(async () => {
+      storeHeld.push(hasOpenLmdbEnvironment(harness.layout.controlPath));
       const state = await read();
       if (harness.state.restartPending) {
         // The restart timer expires just after the first observation of
         // activating/auto-restart with the killed resident's stale READY.
         harness.state.restartPending = false;
         harness.state.runtimeMode = 'matching';
-      } else {
-        storeHeld.push(hasOpenLmdbEnvironment(harness.layout.controlPath));
       }
       return state;
     });
@@ -1137,9 +1144,37 @@ describe('systemd user service manager', () => {
       outcome: 'target-active',
       health: 'healthy',
     });
-    expect(storeHeld[0]).toBe(false);
+    expect(storeHeld).toContain(false);
+    expect(storeHeld).not.toContain(true);
     expect(systemdMutations(harness.calls)).toEqual([]);
     await expect(readActivationRecord(harness)).resolves.toEqual(before);
+  });
+
+  it('repairs an automatic restart that goes inactive with the killed resident’s stale READY', async () => {
+    const harness = await createHarness();
+    await harness.operator.converge();
+    harness.calls.length = 0;
+    harness.state.restartPending = true;
+    harness.state.runtimeMode = 'stale-session';
+    harness.state.repairRuntimeOnStartOnce = true;
+    const read = harness.readRuntimeState.getMockImplementation();
+    harness.readRuntimeState.mockImplementationOnce(async () => {
+      harness.state.restartPending = false;
+      harness.state.active = false;
+      return await read();
+    });
+
+    await expect(harness.operator.converge()).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      health: 'healthy',
+      outcome: 'target-active',
+    });
+    const actions = systemdMutations(harness.calls).map(({ args }) => args[1]);
+    expect(
+      actions.filter((action) =>
+        ['stop', 'reset-failed', 'start'].includes(action),
+      ),
+    ).toEqual(['start']);
   });
 
   it('does not claim recovery or restart a resident stuck in STARTING', async () => {

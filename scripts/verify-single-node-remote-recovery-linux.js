@@ -729,7 +729,11 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       takeover.takeoverAuthority.epoch,
       predecessor.observedAuthority.epoch + 1,
     );
-    recoveryUnit = { beforeRecover: observeRecoveryUnit(), afterFailure: null };
+    recoveryUnit = {
+      beforeRecover: observeRecoveryUnit(),
+      afterRecover: null,
+      afterFailure: null,
+    };
     let recovered;
     try {
       recovered = json(
@@ -738,6 +742,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         }),
       );
       assert.equal(recovered.action, 'repair');
+      recoveryUnit.afterRecover = observeRecoveryUnit();
     } catch (error) {
       recoveryUnit.afterFailure = observeRecoveryUnit();
       throw error;

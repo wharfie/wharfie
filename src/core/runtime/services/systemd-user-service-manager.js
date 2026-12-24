@@ -4605,17 +4605,32 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * @param {Readonly<Record<string, any>>} installation - Exact selected receipt.
    * @param {Readonly<Record<string, any>>} integrity - Verified bytes.
+   * @param {{repairInactive?: boolean}} [options] - Allow an existing ACTIVE selection to be repaired after an automatic restart stops.
    * @returns {Promise<'healthy'|'failed'>} - Definitive activation result.
    */
-  async function waitForActivationOutcome(installation, integrity) {
+  async function waitForActivationOutcome(
+    installation,
+    integrity,
+    options = {},
+  ) {
     const attempts = Math.ceil(startTimeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + startTimeoutMs;
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       last = await observeInstallation(installation, { integrity, deadline });
       if (last.health === 'healthy') return 'healthy';
-      if (last.health === 'failed' || last.health === 'stopped')
+      // A killed resident cannot clear its durable READY. That can leave a
+      // definitively inactive unit degraded even after auto-restart ends.
+      if (
+        last.health === 'failed' ||
+        last.health === 'stopped' ||
+        (options.repairInactive &&
+          last.integrity.status === 'verified' &&
+          last.systemd.activeState === 'inactive' &&
+          last.systemd.mainPid === 0)
+      ) {
         return 'failed';
+      }
       const remaining = deadline - monotonicNow();
       if (remaining <= 0) break;
       if (attempt + 1 < attempts) {
@@ -5258,6 +5273,23 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Systemd may start a successor during the artifact hashes and host probes.
+   * Keep the operation lock, but release the store as soon as we have the
+   * ACTIVE selection so the successor can acquire LMDB and publish STARTING.
+   * The activation driver reopens access on demand for subsequent operations.
+   * @param {LockedActivationRuntime} runtime - Locked activation runtime.
+   * @param {string} appId - Application identity.
+   * @returns {Promise<Readonly<Record<string, any>> | null>} - Durable selection, if present.
+   */
+  async function readConvergenceSelection(runtime, appId) {
+    const current = await runtime.activation.get({ appId });
+    if (current?.phase === LocalApplicationActivationPhase.ACTIVE) {
+      await runtime.suspendControl();
+    }
+    return current;
+  }
+
+  /**
    * Reproject an intentionally uninstalled ACTIVE selection without changing
    * activation record version or selection generation. The retained release
    * is the only target accepted; switching artifacts is `update`.
@@ -5309,14 +5341,11 @@ export function createSystemdUserServiceOperator(options = {}) {
         integrity: verified.integrity,
       });
       if (observed.health === 'starting') {
-        // Restart=on-failure can be between the killed resident and its
-        // successor (activating/auto-restart), or already starting it. Don't
-        // hold the successor's LMDB lock while waiting for proof of health.
-        await runtime.suspendControl();
         needsRepair =
           (await waitForActivationOutcome(
             verified.installation,
             verified.integrity,
+            { repairInactive: true },
           )) === 'failed';
       } else if (
         observed.health === 'stopped' ||
@@ -5525,9 +5554,10 @@ export function createSystemdUserServiceOperator(options = {}) {
     return await withLockedActivation(
       context,
       async (runtime) => {
-        const current = await runtime.activation.get({
-          appId: context.pair.runtime.appId,
-        });
+        const current = await readConvergenceSelection(
+          runtime,
+          context.pair.runtime.appId,
+        );
         const artifact = await inspectBytes(artifactPath);
         const target = Object.freeze({
           artifactId: artifact.artifactId,
@@ -5584,13 +5614,14 @@ export function createSystemdUserServiceOperator(options = {}) {
     return await withLockedActivation(
       context,
       async (runtime) => {
+        let current = await readConvergenceSelection(
+          runtime,
+          context.pair.runtime.appId,
+        );
         const artifact = await inspectBytes(artifactPath);
         const target = Object.freeze({
           artifactId: artifact.artifactId,
           revisionId: context.pair.runtime.revisionId,
-        });
-        let current = await runtime.activation.get({
-          appId: context.pair.runtime.appId,
         });
         let result;
 
@@ -5632,9 +5663,10 @@ export function createSystemdUserServiceOperator(options = {}) {
               target,
             );
           }
-          current = await runtime.activation.get({
-            appId: context.pair.runtime.appId,
-          });
+          current = await readConvergenceSelection(
+            runtime,
+            context.pair.runtime.appId,
+          );
           if (
             recoveringTarget &&
             hasSameReleaseReference(recoveringTarget, target) &&
