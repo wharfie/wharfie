@@ -76,7 +76,11 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
    as `runWorkflowActivity`. Endpoints are explicit `{host, port}`
    pairs. One port selects one activity/worker; an ineligible selection fails
    instead of silently executing locally. This port does not place manual
-   activities. The harness rejects local dispatch. See
+   activities. If the worker cannot be reached, the resident stays up, leaves
+   the step `RUNNABLE` without a claim and tries again about once a second.
+   Nothing reports that wait except the queued run itself. A refused identity,
+   placement or revoked grant still stops the resident with an error.
+   The harness rejects local dispatch. See
    [the resident wiring](../../test/helpers/trusted-node.js) and
    [child process](../../test/fixtures/trusted-node-child.js).
 5. To revoke, call `registry.revoke(grant, ledger.getCoordinatorAuthority())`

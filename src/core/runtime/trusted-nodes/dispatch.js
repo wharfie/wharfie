@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
   assertExecutionLedgerPayloadStoreScope,
@@ -17,7 +19,12 @@ import {
   nodeAttemptToken,
   validateGrant,
 } from './registry.js';
-import { connectTrustedNode } from './transport.js';
+import {
+  TrustedNodeUnavailableError,
+  connectTrustedNode,
+} from './transport.js';
+
+const RECONNECT_MS = 1000;
 
 /** @typedef {import('./registry.js').Control & {payloadStore: Parameters<typeof createExecutionLedger>[0]['payloadStore']}} Context */
 
@@ -76,7 +83,46 @@ export function createTrustedWorkflowDispatch({
       ...stores,
       transactionFences: checks,
     });
-    const peer = await connectTrustedNode(endpoint, credentials, grant);
+    /** @param {Record<string, any>} outcome - Current durable workflow outcome. */
+    const result = (outcome) =>
+      Object.freeze({
+        appId,
+        revisionId,
+        workflowId,
+        planId,
+        runId,
+        activityName: activityId,
+        outcome,
+      });
+    const peer = await connectTrustedNode(
+      endpoint,
+      credentials,
+      grant,
+      work.admissionSignal,
+    ).catch((error) => {
+      if (error instanceof TrustedNodeUnavailableError) return undefined;
+      throw error;
+    });
+    if (!peer) {
+      // A worker outage must not stop the coordinator, its schedules or its
+      // command endpoint. Nothing was claimed: pace the resident's next look
+      // and report the unchanged activation through the runner's closed gate.
+      await delay(RECONNECT_MS, undefined, {
+        signal: work.admissionSignal,
+      }).catch(() => {});
+      return result(
+        await runWorkflowLedgerActivity({
+          ...work,
+          ledger,
+          appId,
+          revisionId,
+          admissionSignal: AbortSignal.abort(),
+          executeAttempt: async () => {
+            throw new Error('Unavailable trusted node cannot execute.');
+          },
+        }),
+      );
+    }
     try {
       const generation = work.generation + 1;
       const challenge = peer.challenge;
@@ -134,15 +180,7 @@ export function createTrustedWorkflowDispatch({
           }
         },
       });
-      return Object.freeze({
-        appId,
-        revisionId,
-        workflowId,
-        planId,
-        runId,
-        activityName: activityId,
-        outcome,
-      });
+      return result(outcome);
     } finally {
       peer.close();
     }

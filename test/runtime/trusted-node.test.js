@@ -1,6 +1,8 @@
 import { describe, expect, test } from '@jest/globals';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFileSync, existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -694,6 +696,79 @@ describe('trusted workflow dispatch', () => {
       }
     },
     90_000,
+  );
+
+  unix(
+    'keeps work queued while its worker is unreachable, and stops while connecting',
+    async () => {
+      const f = await fixture();
+      // Accepts TCP but never answers the TLS handshake.
+      const silent = createServer();
+      try {
+        silent.listen(0, host);
+        await once(silent, 'listening');
+        const address = /** @type {import('node:net').AddressInfo} */ (
+          silent.address()
+        );
+        const { bound, token } = await f.acquire();
+        await f.registry.enroll(f.grant, token);
+        const { runId } = await startDurableManifestWorkflow({
+          ledger: bound,
+          execution: f.execution,
+          workflowId: 'count',
+          idempotencyKey: 'outage',
+          input: { value: 60 },
+        });
+        const resident = {
+          ledger: bound,
+          context: f.context,
+          execution: f.execution,
+          grant: f.grant,
+          root: f.primary,
+          observedAt: minute,
+        };
+        const untouched = {
+          run: { status: 'RUNNING' },
+          invocations: [{ status: 'RUNNABLE' }],
+          attempts: [],
+        };
+
+        const stop = new AbortController();
+        const connecting = once(silent, 'connection');
+        const stopping = driveResident({
+          ...resident,
+          port: address.port,
+          signal: stop.signal,
+          stopAfter: 1,
+        });
+        const [socket] = await connecting;
+        const stoppedAt = Date.now();
+        stop.abort();
+        await stopping;
+        // Well inside the 30-second session bound that used to hold shutdown.
+        expect(Date.now() - stoppedAt).toBeLessThan(15_000);
+        socket.destroy();
+        expect(await bound.rebuildRun(runId)).toMatchObject(untouched);
+
+        await new Promise((resolve) => silent.close(resolve));
+        // The port is now closed. Two refused dispatches leave the resident
+        // alive and the exact activation unclaimed.
+        await driveResident({ ...resident, port: address.port, stopAfter: 2 });
+        expect(await bound.rebuildRun(runId)).toMatchObject(untouched);
+
+        const { port } = await f.launchWorker();
+        await driveResident({ ...resident, port, stopAfter: 2 });
+        expect(await bound.readRunOutput({ appId, runId })).toMatchObject({
+          snapshot: { status: 'COMPLETED' },
+          outputs: [{ value: { value: 61 } }, { value: { value: 62 } }],
+        });
+        expect(f.entries()).toEqual([60, 61]);
+      } finally {
+        silent.close();
+        await f.cleanup();
+      }
+    },
+    120_000,
   );
 
   for (const partition of [false, true]) {

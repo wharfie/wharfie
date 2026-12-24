@@ -42,6 +42,18 @@ const MAX_BYTES = 8 * ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES;
 const SESSION_MS = 30_000;
 
 /**
+ * No conversation began, so no identity or placement claim was refused and
+ * nothing was claimed. The caller may leave the work queued and try later.
+ */
+export class TrustedNodeUnavailableError extends Error {
+  /** Never include the endpoint or a socket diagnostic. */
+  constructor() {
+    super('Trusted node is unavailable.');
+    this.name = 'TrustedNodeUnavailableError';
+  }
+}
+
+/**
  * @param {Buffer} certificate - One provisioned leaf.
  * @returns {string} - Public SHA-256 pin.
  */
@@ -279,9 +291,15 @@ export async function openTrustedNode({
  * @param {Endpoint} endpoint - Selected host.
  * @param {Credentials} credentials - Coordinator credentials.
  * @param {Grant} grant - Expected grant.
+ * @param {AbortSignal} [admission] - Stop waiting for a worker during shutdown.
  * @returns {Promise<{challenge: string, connected: () => boolean, close: () => void, execute: (assignment: Assignment, signal: AbortSignal, onFrame: (frame: Message) => Promise<void>) => Promise<Message>}>} - Single-use dispatch.
  */
-export async function connectTrustedNode(endpoint, credentials, grant) {
+export async function connectTrustedNode(
+  endpoint,
+  credentials,
+  grant,
+  admission,
+) {
   const socket = connect({
     ...tlsOptions(credentials, grant.coordinatorPin, grant.workerPin),
     host: endpoint.host,
@@ -291,6 +309,16 @@ export async function connectTrustedNode(endpoint, credentials, grant) {
   const close = () => {
     socket.destroy();
   };
+  let reached = false;
+  socket.once('connect', () => {
+    reached = true;
+  });
+  // An error, unlike a bare close, settles both the handshake and the hello.
+  const withdraw = () => {
+    socket.destroy(new Error('Trusted node admission stopped.'));
+  };
+  admission?.addEventListener('abort', withdraw, { once: true });
+  if (admission?.aborted) withdraw();
   try {
     await once(socket, 'secureConnect');
     verifyPeer(socket, grant.workerPin);
@@ -377,6 +405,9 @@ export async function connectTrustedNode(endpoint, credentials, grant) {
     };
   } catch {
     close();
+    if (!reached || admission?.aborted) throw new TrustedNodeUnavailableError();
     throw new Error('Trusted node authentication or placement failed.');
+  } finally {
+    admission?.removeEventListener('abort', withdraw);
   }
 }
