@@ -29,6 +29,13 @@ impl Runner {
     // Resolve symlinks and ".." once, before admission or takeover. Don't
     // let the handler's working directory change where evidence is written.
     pub fn from_env() -> Result<Self> {
+        // Reject an unsafe shared cache before acquiring authority or
+        // marking queued work STARTED. Each spawn still verifies the image.
+        #[cfg(feature = "bundled-node")]
+        if env::var_os(crate::node_image::CACHE_ENV).is_some() {
+            crate::node_image::load()?;
+            ready()?;
+        }
         let Some(path) = env::var_os("WHARFIE_EVIDENCE_DIR") else {
             return Ok(Self::default());
         };
@@ -55,6 +62,14 @@ impl Runner {
     pub fn attempt(&self, frame: &Value) -> Result<Event> {
         outcome(frame, exchange("attempt", &self.archive_args, frame)?, &[])
     }
+}
+
+// Call this before every claim. Once work is STARTED, nobody can prove that its
+// handler never ran, so a launch that is bound to fail must leave it READY.
+pub fn ready() -> Result<()> {
+    #[cfg(feature = "bundled-node")]
+    crate::node_image::preflight()?;
+    Ok(())
 }
 
 fn run_node(mode: &str, args: &[String], input: Stdio, output: Stdio) -> Result<ExitStatus> {
