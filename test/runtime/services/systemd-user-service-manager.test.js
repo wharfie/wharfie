@@ -4005,6 +4005,108 @@ describe('systemd user service manager', () => {
     });
   });
 
+  /** @param {Record<string, any>} harness - Keep only what a cold checkpoint carries. @returns {Promise<void>} */
+  async function restoreToFreshHost(harness) {
+    await harness.operator.stop();
+    for (const name of await fsp.readdir(harness.layout.serviceRoot)) {
+      if (name !== 'state') {
+        await fsp.rm(path.join(harness.layout.serviceRoot, name), {
+          recursive: true,
+        });
+      }
+    }
+    await fsp.rm(harness.layout.unitPath);
+    Object.assign(harness.state, {
+      active: false,
+      enabled: false,
+      loadState: 'not-found',
+      fragmentPath: '',
+    });
+    harness.calls.length = 0;
+  }
+
+  it.each(['install', 'converge'])(
+    'recreates a restored ACTIVE service from the exact selected SEA with %s',
+    async (action) => {
+      const harness = await createHarness();
+      const source = await inspectArtifactBytes(harness.artifactPath);
+      await harness.operator.install();
+      const activation = await readActivationRecord(harness);
+      await restoreToFreshHost(harness);
+
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      await expect(harness.operator.install()).rejects.toThrow(
+        /exact selected SEA/,
+      );
+      await expect(
+        fsp.lstat(harness.layout.releasesRoot),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+      await expect(harness.operator[action]()).resolves.toMatchObject({
+        outcome: 'target-active',
+        health: 'healthy',
+        activeArtifactId: source.artifactId,
+      });
+      await expect(readActivationRecord(harness)).resolves.toEqual(activation);
+    },
+  );
+
+  it.each([true, false])(
+    'requires both retained SEAs after a restore with a rollback candidate (selected first: %s)',
+    async (selectedFirst) => {
+      const harness = await createHarness();
+      const previous = await inspectArtifactBytes(harness.artifactPath);
+      await harness.operator.install();
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      const selected = await inspectArtifactBytes(harness.artifactPath);
+      await harness.operator.update();
+      const activation = await readActivationRecord(harness);
+      await restoreToFreshHost(harness);
+
+      if (selectedFirst) {
+        await expect(harness.operator.install()).rejects.toThrow(
+          new RegExp(`rollback release ${previous.artifactId} is absent`),
+        );
+      }
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+      await expect(harness.operator.install()).rejects.toThrow(
+        /Staged the retained rollback release; no service was started/,
+      );
+      expect(harness.state.active).toBe(false);
+      await expect(
+        fsp.lstat(harness.layout.installationPath),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      await expect(harness.operator.install()).resolves.toMatchObject({
+        health: 'healthy',
+        activeArtifactId: selected.artifactId,
+        rollbackArtifactId: previous.artifactId,
+      });
+      await expect(readActivationRecord(harness)).resolves.toEqual(activation);
+      await expect(harness.operator.rollback()).resolves.toMatchObject({
+        health: 'healthy',
+        activeArtifactId: previous.artifactId,
+      });
+    },
+    // Six real, fsynced service operations can exceed Jest's 5s.
+    30_000,
+  );
+
+  it('does not restage a missing release behind a retained installation receipt', async () => {
+    const harness = await createHarness();
+    const source = await inspectArtifactBytes(harness.artifactPath);
+    await harness.operator.install();
+    await harness.operator.stop();
+    const release = path.join(harness.layout.releasesRoot, source.artifactId);
+    await fsp.rm(release, { recursive: true, force: true });
+
+    await expect(harness.operator.install()).rejects.toThrow();
+    await expect(fsp.lstat(release)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(harness.state.active).toBe(false);
+  });
+
   it('converges a new desired SEA through an authorized missing ACTIVE source projection', async () => {
     const harness = await createHarness();
     const source = await inspectArtifactBytes(harness.artifactPath);
