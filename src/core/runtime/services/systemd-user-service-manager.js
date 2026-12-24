@@ -4991,7 +4991,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @template T
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {(runtime: LockedActivationRuntime) => Promise<T>} handler - Locked operation.
-   * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
+   * @param {{preflightFirstInstall?: boolean, activationRecoveryRemediation?: string, allowDrain?: boolean, install?: boolean}} [runtimeOptions] - First-install host preflight and safe replay guidance.
    * @returns {Promise<T>} - Converged result.
    */
   async function withLockedActivation(context, handler, runtimeOptions = {}) {
@@ -5084,9 +5084,23 @@ export function createSystemdUserServiceOperator(options = {}) {
             !runtimeOptions.allowDrain &&
             pinned !== context.pair.runtime.revisionId
           ) {
-            throw new Error(
-              'Admission is pinned. Use service update --drain from the desired revision.',
-            );
+            // A restored selection can lack both release files. Only install
+            // may supply the exact retained peer, without an installation
+            // receipt. That path cannot activate it or change the selection.
+            const active = runtimeOptions.install
+              ? await activation.get({ appId: context.pair.runtime.appId })
+              : null;
+            if (
+              active?.phase !== LocalApplicationActivationPhase.ACTIVE ||
+              active.selected?.revisionId !== pinned ||
+              active.rollbackCandidate?.revisionId !==
+                context.pair.runtime.revisionId ||
+              (await lstatIfPresent(fsOps, context.layout.installationPath))
+            ) {
+              throw new Error(
+                'Admission is pinned. Use service update --drain from the desired revision.',
+              );
+            }
           }
           return await handler({
             activation,
@@ -5647,7 +5661,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         }
         return await createActivationReceipt(context, result, 'install');
       },
-      { preflightFirstInstall: true },
+      { preflightFirstInstall: true, install: true },
     );
   }
 
