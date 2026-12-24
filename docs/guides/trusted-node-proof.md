@@ -94,7 +94,9 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
 
 - The worker advertises its actual host target and a fresh challenge on
   mutually authenticated TLS 1.3. Each connection carries one attempt, bounded
-  to 30 seconds and 2 MiB total (including logs and evidence). These are
+  to 30 seconds and 8 MiB total. Evidence repeats the input, output and logs;
+  the limit admits any one input and output that the workflow ledger accepts. The
+  clock starts at connect, so slow claim, start or redemption writes use it too. These are
   transport limits, **not** authority expiry or a hard stop for handler code.
   Lost delivery is not retried in the socket layer.
 - An operator cancellation is delivered to the worker as the protocol's

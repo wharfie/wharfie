@@ -14,6 +14,11 @@ import { createLedgerServiceSessionId } from '../../src/core/lib/db/tables/ledge
 import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
 import { EXECUTION_LEDGER_ATTEMPT_LOG_ENTRY_SORT_KEY_PREFIX } from '../../src/core/lib/ledger/attempt-log.js';
 import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
+import { WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import {
+  ACTIVITY_PROTOCOL_NAME,
+  ACTIVITY_PROTOCOL_VERSION,
+} from '../../src/core/runtime/activity-protocol.js';
 import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
 import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
@@ -632,6 +637,58 @@ describe('trusted workflow dispatch', () => {
           attempts: [{ status: 'CANCELLED', generation: 1 }],
         });
         expect(f.entries()).toEqual([30]);
+      } finally {
+        await f.cleanup();
+      }
+    },
+    90_000,
+  );
+
+  unix(
+    'returns evidence for the largest input and output the workflow ledger admits',
+    async () => {
+      const f = await fixture();
+      try {
+        const { token } = await f.acquire();
+        const { child, port } = await f.launchWorker(false);
+        const peer = await connectTrustedNode(
+          { host, port },
+          credentials(f.primary),
+          f.grant,
+        );
+        const padding = 'x'.repeat(WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES - 1024);
+        const evidence = peer.execute(
+          {
+            authority: token,
+            generation: 1,
+            challenge: peer.challenge,
+            start: {
+              protocol: ACTIVITY_PROTOCOL_NAME,
+              protocolVersion: ACTIVITY_PROTOCOL_VERSION,
+              type: 'start',
+              revisionId: f.grant.revisionId,
+              activityId: f.grant.activityId,
+              runId: 'run',
+              invocationId: 'invocation',
+              attemptId: 'attempt',
+              fencingToken: 'fence',
+              input: { value: 50, padding },
+              caller: { metadata: {} },
+            },
+          },
+          new AbortController().signal,
+          async () => {},
+        );
+        // Only the transport is under test; the lease has its own cases.
+        const redeemed = message(child, 'redeem').then(({ lease }) => {
+          const { assignmentId } = lease;
+          child.child.send({ assignmentId, accepted: assignmentId });
+        });
+        const [{ status, terminal }] = await Promise.all([evidence, redeemed]);
+        expect(status).toBe('completed');
+        expect(terminal.result.value).toBe(51);
+        expect(terminal.result.padding).toHaveLength(padding.length);
+        expect(f.entries()).toEqual([50]);
       } finally {
         await f.cleanup();
       }

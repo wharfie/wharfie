@@ -8,6 +8,7 @@ import {
 } from '../../lib/ledger/execution-ledger-contract.js';
 import { serializeActivityAttemptError } from '../activity-attempt.js';
 import {
+  ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolHostFrame,
@@ -34,7 +35,10 @@ import {
 /** @typedef {import('node:tls').TLSSocket} Socket */
 /** @typedef {Record<string, any>} Message */
 
-const MAX_BYTES = 2 * 1024 * 1024;
+// Evidence repeats its start and terminal frames. A maximum start therefore
+// crosses three times and a maximum terminal twice. Admit both, so an ordinary
+// ledger payload cannot lose its result only after the handler has run.
+const MAX_BYTES = 8 * ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES;
 const SESSION_MS = 30_000;
 
 /**
@@ -109,15 +113,18 @@ function channel(socket) {
       });
     },
     async read() {
+      const parts = [];
       let end;
       while ((end = pending.indexOf(10)) === -1) {
+        parts.push(pending);
         const chunk = await chunks.next();
         if (chunk.done) throw new Error('Trusted node disconnected.');
         charge(chunk.value.length);
-        pending = Buffer.concat([pending, chunk.value]);
+        pending = chunk.value;
       }
+      parts.push(pending.subarray(0, end));
       const text = new TextDecoder('utf-8', { fatal: true }).decode(
-        pending.subarray(0, end),
+        Buffer.concat(parts),
       );
       pending = pending.subarray(end + 1);
       const message = JSON.parse(text);

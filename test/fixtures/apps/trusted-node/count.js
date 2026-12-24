@@ -4,7 +4,7 @@ import { join } from 'node:path';
 export function main() {}
 
 /**
- * @param {{value: number, wait?: boolean}} input
+ * @param {{value: number, wait?: boolean, padding?: string}} input
  * @param {{logger: {info: (message: string) => void}, signal: AbortSignal}} runtime
  */
 export async function increment(input, runtime) {
@@ -18,5 +18,9 @@ export async function increment(input, runtime) {
     );
     throw runtime.signal.reason;
   }
-  return { value: input.value + 1, pid: process.pid };
+  return {
+    value: input.value + 1,
+    pid: process.pid,
+    ...(input.padding && { padding: input.padding }),
+  };
 }
