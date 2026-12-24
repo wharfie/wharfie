@@ -32,7 +32,10 @@ import {
   createApplicationStateTable,
 } from '../../src/core/lib/db/tables/application-state.js';
 import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
-import { createLocalApplicationActivation } from '../../src/core/lib/db/tables/local-application-activation.js';
+import {
+  createLocalApplicationActivation,
+  getLocalApplicationServiceStartFence,
+} from '../../src/core/lib/db/tables/local-application-activation.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
 import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
@@ -456,6 +459,68 @@ it('reports an oversized healthy store as a limit, not as corruption', async () 
   truncateSync(data, 512 * 1024 ** 2 + 1);
   await expect(backup()).rejects.toThrow(/size limit exceeded/);
   expect(readdirSync(root)).toEqual(['original']);
+});
+
+it('names the rollback executable that a restored managed service still needs', async () => {
+  await seed();
+  const previous = { revisionId, artifactId: `waf1_${'B'.repeat(42)}A` };
+  const selected = { revisionId, artifactId: identity.artifactId };
+  await withLocalAppStorageLayout(layout('original'), () =>
+    withExecutionLedger(async (_, context) => {
+      const activation = createLocalApplicationActivation(context);
+      /** @param {Record<string, any>} begun */
+      const settle = async (begun) => {
+        const { transitionId } = begun.activation.transition;
+        const request = { appId, transitionId };
+        await activation.markQuiescent(request);
+        await activation.markSelected({ ...request, destination: 'target' });
+        await activation.markActivating(request);
+        await activation.completeActivation(request);
+      };
+      await settle(await activation.beginInstall({ appId, target: previous }));
+      await settle(
+        await activation.beginChange({
+          appId,
+          action: 'update',
+          source: previous,
+          target: selected,
+        }),
+      );
+    }),
+  );
+  await expect(
+    backupColdCheckpoint({
+      layout: layout('original'),
+      file,
+      identity: { ...identity, artifactId: previous.artifactId },
+    }),
+  ).rejects.toThrow(/selected executable/);
+  const receipt = await backup();
+  expect(receipt.rollbackArtifactId).toBe(previous.artifactId);
+  expect(await restore(receipt.manifestSha256)).toEqual(receipt);
+  // The retained selection admits only the exact service, so an anonymous
+  // foreground `worker` cannot stand in for `service install`.
+  await withLocalAppStorageLayout(layout('fresh'), () =>
+    withExecutionLedger(
+      async (_, context) => {
+        await expect(
+          getLocalApplicationServiceStartFence({
+            ...context,
+            appId,
+            revisionId,
+          }),
+        ).rejects.toThrow(/admission is closed for service-start/);
+        await expect(
+          getLocalApplicationServiceStartFence({
+            ...context,
+            appId,
+            ...selected,
+          }),
+        ).resolves.toBeDefined();
+      },
+      { readOnly: true },
+    ),
+  );
 });
 
 it('requires all explicit confirmations and an explicit destination', async () => {

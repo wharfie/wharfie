@@ -3,8 +3,9 @@
 Make a **cold backup while the machine is healthy**. Recovery needs three
 things kept off that machine: the checkpoint file, the trusted manifest digest
 from the export, and the **exact packaged executable** that exported it. A new
-build of the same source is not a substitute. The replacement can use a
-different absolute data root.
+build of the same source is not a substitute. An installed Linux service that
+has been updated also needs its **rollback executable**; the backup names it.
+The replacement can use a different absolute data root.
 
 This recovers one application at the checkpoint, including committed outputs,
 waiting timers, run history, attempts, logs, schedules and Wharfie application
@@ -23,7 +24,9 @@ with external systems before resuming.
    for export. Inspect authority and note run IDs to check after recovery.
 3. Use an **absent** file outside the data root. Choose absolute physical
    paths without symlinks, with existing parent directories you own and
-   others cannot write. Keep the paths, executable and their ancestors under
+   others cannot write. Backup verifies private copies beside this file, so
+   use a local filesystem with POSIX locking and hard links, not exFAT or a
+   network share. Keep the paths, executable and their ancestors under
    exclusive control during both operations.
 
 ```bash
@@ -51,8 +54,12 @@ remove locks to force an export.
 After a successful exit, save the `manifestSha256` field (64 lowercase hex
 characters) in a trusted record **separate from the checkpoint**. The JSON
 receipt also identifies `appId`, `revisionId`, `artifactId`, `createdAt`
-(Unix milliseconds) and `runs`. Without `--json`, the command prints the
-digest for you to record. Protect the executable and transfer the checkpoint
+(Unix milliseconds), `runs` and `rollbackArtifactId`. If the last is not
+`null`, keep that executable too: a restored service cannot be reinstalled
+without it. The release is retained at
+`applications/<app-id>/releases/<rollbackArtifactId>/app` under the source data
+root. Without `--json`, the command prints the digest and any rollback
+executable for you to record. Protect the executable and transfer the checkpoint
 using encrypted storage and transport. Keep the previous good backup until
 you have verified the new copy. Export does not start the source.
 
@@ -106,11 +113,19 @@ Expect released authority. Timers retain absolute deadlines: an overdue timer
 may fire immediately once you resume. Check the clock, schedules, external
 effects and any retained [admission pause](cli-reference.md#pause-drain-and-switch-revisions).
 Reprovision application dependencies and credentials independently. Only then
-run `./app wharfie worker`, or repeat the original
-[named foreground invocation](cli-reference.md#run-a-packaged-workflow-in-the-foreground)
-with the same arguments to drive just that run. Normal startup acquires fresh
-authority. Recreate host supervision separately; keep any additional release
-artifacts needed for rollback.
+resume the way the source ran. Normal startup acquires fresh authority.
+
+- **Foreground worker:** run `./app wharfie worker`, or repeat the original
+  [named foreground invocation](cli-reference.md#run-a-packaged-workflow-in-the-foreground)
+  with the same arguments to drive just that run. Recreate your own
+  supervision separately.
+- **Installed Linux service:** run `./app wharfie service install` with the
+  same `WHARFIE_DATA_ROOT`. This starts the service. The checkpoint retains the
+  service's selection, which admits only that exact managed release, so
+  `worker` and `run` are refused. If the receipt names a
+  `rollbackArtifactId`, first run `service install` from that rollback
+  executable. It copies itself into the restored root, starts nothing and exits
+  unsuccessfully with the next step. Then run it from `./app`.
 
 ## Interrupted operations
 

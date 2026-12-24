@@ -97,6 +97,9 @@ export function createPackagedCheckpointCommand(
               `Manifest SHA-256: ${result.manifestSha256}` +
               (action === 'backup'
                 ? '\nKeep this digest separately with the matching executable.'
+                : '') +
+              (result.rollbackArtifactId
+                ? `\nThe installed Linux service also needs its rollback executable: ${result.rollbackArtifactId}`
                 : ''),
       );
     } catch (error) {

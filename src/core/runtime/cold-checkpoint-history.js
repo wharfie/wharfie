@@ -83,7 +83,7 @@ export function checkPayloadFile(file, stats) {
  * Never release, adopt, repair a transition or reopen admissions here.
  * @param {Control} context - Cold control database.
  * @param {CheckpointIdentity} identity - Invoking executable.
- * @returns {Promise<Authority>} - Last released authority.
+ * @returns {Promise<{authority: Authority, rollbackArtifactId: string | null}>} - Last released authority and the other executable a managed service needs.
  */
 async function stoppedAuthority(context, identity) {
   const { appId, revisionId, artifactId } = identity;
@@ -134,7 +134,10 @@ async function stoppedAuthority(context, identity) {
       'Finish activation and use the selected executable.',
     );
   }
-  return authority;
+  return {
+    authority,
+    rollbackArtifactId: activation?.rollbackCandidate?.artifactId ?? null,
+  };
 }
 
 /**
@@ -198,7 +201,7 @@ async function checkState(controlContext, layout, authority, hasState) {
  * @param {Layout} layout - Dedicated packaged storage.
  * @param {CheckpointIdentity} identity - Invoking executable.
  * @param {boolean} hasState - Whether application state has been initialized.
- * @returns {Promise<{payloadStoreId: string, payloads: string[], runs: number}>} - Exact verified inventory.
+ * @returns {Promise<{payloadStoreId: string, payloads: string[], runs: number, rollbackArtifactId: string | null}>} - Exact verified inventory.
  */
 export async function verifyColdHistory(layout, identity, hasState) {
   const { appId, revisionId } = identity;
@@ -219,7 +222,10 @@ export async function verifyColdHistory(layout, identity, hasState) {
   });
   try {
     const context = { db, tableName: layout.executionLedgerTable };
-    const authority = await stoppedAuthority(context, identity);
+    const { authority, rollbackArtifactId } = await stoppedAuthority(
+      context,
+      identity,
+    );
     const storeId = await checkState(context, layout, authority, hasState);
     const ledger = createExecutionLedger({
       ...context,
@@ -313,6 +319,7 @@ export async function verifyColdHistory(layout, identity, hasState) {
     }
     assertSettledApplicationStateHistory(history);
     return {
+      rollbackArtifactId,
       payloadStoreId,
       payloads: [...payloads].sort(),
       runs: history.visitedRuns,

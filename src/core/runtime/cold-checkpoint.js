@@ -48,7 +48,7 @@ const READ_FLAGS =
  * @typedef {{size: number, digest: string}} Part
  * @typedef {{createdAt: number, payloadStoreId: string, control: Part, state: Part | null, payloads: Part[]}} Contents
  * @typedef {{identity: Identity, layout: Layout, file: string}} Request
- * @typedef {{manifestSha256: string, createdAt: number, runs: number}} Receipt
+ * @typedef {{manifestSha256: string, createdAt: number, runs: number, rollbackArtifactId: string | null}} Receipt
  */
 
 /** @returns {never} - Redacted integrity refusal. */
@@ -545,7 +545,7 @@ export async function restoreColdCheckpoint(request) {
     });
     const scratch = verificationLayout(staged, stage);
     unpack(source.fd, contents, scratch);
-    const { payloads, runs } = await verifyColdHistory(
+    const { payloads, runs, rollbackArtifactId } = await verifyColdHistory(
       scratch,
       identity,
       !!contents.state,
@@ -577,7 +577,12 @@ export async function restoreColdCheckpoint(request) {
     renameSync(dirname(staged.appRoot), dirname(layout.appRoot));
     syncDirectory(dataRoot);
     syncDirectory(dirname(dataRoot));
-    return { manifestSha256, createdAt: contents.createdAt, runs };
+    return {
+      manifestSha256,
+      createdAt: contents.createdAt,
+      runs,
+      rollbackArtifactId,
+    };
   } finally {
     closeSync(source.fd);
     if (stage) rmSync(stage, { recursive: true, force: true });
