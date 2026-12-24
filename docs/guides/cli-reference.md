@@ -1139,8 +1139,10 @@ The local transport is deliberately unsupported on Windows.
 That active-attempt-only restriction remains deliberate for manual runs. A
 workflow cancellation is instead a cursor-aware run decision. `RUNNABLE` or
 `CLAIMED` work becomes `CANCELLED` without authored dispatch. An exact live
-`STARTED` attempt records the request before receiving its protocol cancel
-frame. A blocked `ACTIVITY_UNCERTAIN` cursor retains its physical uncertainty
+`STARTED` attempt records the request before delivery. If its deadline has
+already passed when the request is recorded or would be delivered, the
+deadline wins. The request can be durable without starting signal delivery.
+A blocked `ACTIVITY_UNCERTAIN` cursor retains its physical uncertainty
 but gains a durable no-continuation fence. The same request replays without a
 second transition or signal. Verified completion or failure evidence remains
 authoritative, but a non-final completion observed after cancellation cannot

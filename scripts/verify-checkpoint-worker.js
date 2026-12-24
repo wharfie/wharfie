@@ -553,17 +553,29 @@ async function exercise(root, artifact, mode) {
         assert.deepEqual(json(...retire), { ...retired, applied: false });
         assert.deepEqual(inspect(named.runId), retired.view);
         assert.equal(start().runStatus, 'RETIRED_UNKNOWN');
-        const cancel = json(
+        const afterRetirement = [
           'wharfie',
           'cancel',
           '--run-id',
           named.runId,
           '--request-id',
           'cancel-after-retirement',
-          '--json',
-        );
+        ];
+        const cancel = json(...afterRetirement, '--json');
         assert.equal(cancel.outcome, 'outcome-uncertain');
         assert.equal(cancel.delivery, 'not-required');
+        const human = runCommand(artifact.binary, afterRetirement, {
+          cwd,
+          env,
+          capture: true,
+          timeoutMs: 20_000,
+          killSignal: 'SIGKILL',
+        });
+        assert.equal((human.stdout + human.stderr).includes(secret), false);
+        assert.match(
+          human.stdout + human.stderr,
+          /retired with an unknown outcome/,
+        );
         assert.deepEqual(inspect(named.runId), retired.view);
         const output = json(
           'wharfie',

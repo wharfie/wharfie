@@ -3350,12 +3350,15 @@ function cancellationMessage(response) {
     return 'Cancellation is durably authoritative; no physical attempt delivery is required.';
   }
   if (response.outcome === OwnerCancellationOutcome.CANCELLATION_REQUESTED) {
-    return 'A durable cancellation request is already authoritative; this command did not deliver a second signal.';
+    return 'Cancellation is durably recorded; this command did not start signal delivery.';
   }
   if (response.outcome === OwnerCancellationOutcome.TERMINAL_AUTHORITATIVE) {
     return 'The durable run already has an authoritative terminal outcome; no cancellation was delivered.';
   }
   if (response.outcome === OwnerCancellationOutcome.OUTCOME_UNCERTAIN) {
+    if (response.runStatus === RunStatus.RETIRED_UNKNOWN) {
+      return 'The run was retired with an unknown outcome. Cancellation cannot supply the missing result.';
+    }
     return 'The durable run is already uncertain and remains blocked; cancellation cannot select an outcome.';
   }
   if (response.outcome === OwnerCancellationOutcome.OWNER_NOT_READY) {
