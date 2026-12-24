@@ -75,9 +75,31 @@ try {
   const modules = new Set([cli.entrypoint.path]);
   const supported = Object.create(null);
   for (const [id, activity] of Object.entries(activities)) {
+    assert.ok(
+      activity.uncertainty === undefined,
+      `Activity ${id}: the Rust resident does not support uncertainty policies`,
+    );
     if (activity.externalPackages !== undefined) continue;
     supported[id] = activity;
     modules.add(activity.entrypoint.path);
+  }
+  for (const [workflowId, definition] of Object.entries(workflows)) {
+    for (const step of definition.steps) {
+      if (step.kind === 'timer' || step.kind === 'signal') continue;
+      assert.equal(
+        step.kind,
+        'activity',
+        `${workflowId}: unsupported ${step.kind} step`,
+      );
+      assert.ok(
+        step.timeoutMs === undefined,
+        `Workflow ${workflowId}, step ${step.id}: the Rust resident does not support timeoutMs`,
+      );
+      assert.ok(
+        Object.hasOwn(supported, step.activity),
+        `${step.activity}: external packages are unsupported`,
+      );
+    }
   }
   // Static import specifiers let esbuild resolve JS/TS from the sealed tree.
   // Defer module evaluation until the corresponding CLI or activity runs.
@@ -122,18 +144,6 @@ try {
   });
   const plans = Object.create(null);
   for (const [workflowId, definition] of Object.entries(workflows)) {
-    for (const step of definition.steps) {
-      if (step.kind === 'timer' || step.kind === 'signal') continue;
-      assert.equal(
-        step.kind,
-        'activity',
-        `${workflowId}: unsupported ${step.kind} step`,
-      );
-      assert.ok(
-        Object.hasOwn(supported, step.activity),
-        `${step.activity}: external packages are unsupported`,
-      );
-    }
     const planId = createWorkflowPlanId({
       schemaVersion: 1,
       kind: 'workflowPlan',

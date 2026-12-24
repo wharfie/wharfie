@@ -16,6 +16,11 @@ to seal a different app. Cargo's target name stays `steady-file-rs`, so use a
 separate target directory when keeping multiple builds. Use a fresh data root
 for this version of the experiment.
 
+The builder rejects workflow steps with `timeoutMs` and activities with
+`uncertainty` policies. The resident's 30-second child watchdog cannot
+enforce a durable workflow deadline, and coordinator fencing does not
+exclude other writers in the same writer group.
+
 ```sh
 cargo build --locked --release --features bundled-node
 hello="$PWD/../../examples/hello-world/showcase/resumable-hello/app"
@@ -336,7 +341,8 @@ hello="$PWD/../../examples/hello-world/showcase/resumable-hello/app"
 WHARFIE_APP_DIR="$hello" cargo test --locked --release --features bundled-node --target-dir target/hello --test crash -- --ignored --nocapture
 ```
 
-The bridge test exercises a noisy durable mapper. The TypeScript tests cover
+The bridge tests exercise a noisy durable mapper and verify that builds reject
+unsupported deadlines and writer policies. The TypeScript tests cover
 CLI arguments, unsafe inputs, nested handler values, archive failures, full
 slots, draining, live takeover, SQLite rollback journals, concurrent puts,
 rejected effects, duplicate effect IDs and lost terminal reports.
@@ -378,6 +384,6 @@ This is a trusted local experiment with one coordinator per app per data
 root. Its private control store is separate from Wharfie's production ledgers,
 application state and LMDB snapshots. The experimental SQLite destination
 has its own receipt format. Takeover is explicit. Workflow-managed effects,
-other effect adapters, external activity packages, automatic retries,
-cancellation, recurring schedules, webhooks, service management and
-distributed failover are outside this subset.
+other effect adapters, external activity packages, supervised helpers,
+automatic retries, cancellation, recurring schedules, webhooks, service
+management and distributed failover are outside this subset.
