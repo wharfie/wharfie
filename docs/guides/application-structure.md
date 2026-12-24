@@ -349,7 +349,10 @@ the absolute executable and argument layout in trusted application code.
 Await each call. Supply an explicit string environment, with single-line
 values, and a positive integer timeout of at most 2,147,483,647 ms. The
 request allows 256 arguments and 64 KiB of program, argument and environment
-data. The working directory is private attempt scratch. The child has no
+data. Use application-specific environment names: the system shell can reject
+read-only variables such as `UID` or adjust special variables such as `SHLVL`.
+
+The working directory is private attempt scratch. The child has no
 stdin, inherits no application secrets by default, and receives literal
 arguments. Only a zero exit returns stdout (up to 512 KiB, decoded as UTF-8).
 Other outcomes reject with a bounded reason. Stderr is discarded. Neither

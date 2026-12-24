@@ -25,8 +25,9 @@ and never authorizes a second dispatch. A claim alone spends no budget.
 The host observes frame arrival. A cancellation accepted before the deadline
 owns its grace even if the clock crosses the deadline during cleanup. A later
 request cannot displace expiry. A durable request alone does not establish
-delivery. A terminal accepted before expiry can close and commit later:
-ledger commit time is not the frame arrival time.
+delivery. During deadline grace, cleanup may emit logs but cannot request
+new effects or extend the grace period. A terminal accepted before expiry
+can close and commit later: ledger commit time is not the frame arrival time.
 
 Accept `deadline-exceeded` only from an exact, verified transcript with the
 persisted deadline and no accepted host cancel. The terminal observation

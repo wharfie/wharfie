@@ -1467,6 +1467,45 @@ describe('Function Activity Protocol v1 attempt execution', () => {
     ).rejects.toBeInstanceOf(ActivityAttemptEvidenceError);
   });
 
+  it('rejects an effect after acknowledging a deadline cleanup log', async () => {
+    const activityId = 'late-cleanup-effect';
+    const symbol = getActivityAttemptProtocolSymbol(activityId);
+    const codeString = `globalThis[Symbol.for(${JSON.stringify(symbol)})] =
+      async ({ startFrame, transport }) => {
+        const base = {
+          protocol: 'wharfie.activity', protocolVersion: 1,
+          attemptId: startFrame.attemptId,
+        };
+        await new Promise(resolve =>
+          setTimeout(resolve, Math.max(0, startFrame.deadlineUnixMs - Date.now()) + 25));
+        await transport.onComponentFrame({
+          ...base, type: 'log', sequence: 1, level: 'info', message: 'cleanup', fields: {},
+        });
+        await transport.onComponentFrame({
+          ...base, type: 'effect-request', sequence: 2, effectId: 'late',
+          capability: 'test-store', operation: 'get', input: {},
+          requestedReplayProperties: ['idempotent'],
+        });
+      };`;
+    const onComponentFrame = jest.fn(() => {});
+    const handleEffect = jest.fn(async () => {
+      throw new Error('Late effect was dispatched.');
+    });
+    await expect(
+      WharfieFunction.runPreparedActivityAttempt(
+        activityId,
+        { codeString },
+        startFrame(activityId, { deadlineUnixMs: Date.now() + 500 }),
+        { cancellationGraceMs: 1_000, onComponentFrame, handleEffect },
+      ),
+    ).rejects.toBeInstanceOf(ActivityAttemptEvidenceError);
+    expect(onComponentFrame).toHaveBeenCalledTimes(1);
+    expect(onComponentFrame).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'log', message: 'cleanup' }),
+    );
+    expect(handleEffect).not.toHaveBeenCalled();
+  });
+
   it('treats a terminal without runner closure as transport uncertainty', async () => {
     expect.hasAssertions();
     const activityId = `terminal-without-close-${Date.now()}-${Math.floor(
