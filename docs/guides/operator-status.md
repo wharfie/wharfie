@@ -80,7 +80,11 @@ status`, so it slows as that history grows. Poll sparingly.
 
 Exit zero means the observation succeeded, even for `UNKNOWN`, blocked
 work or an absent store. A verification or storage failure returns nonzero
-without a partial document. The command reads verified pages through the
+without a partial document, and stderr names the failed check. A paused or
+stuck process can hold the store without serving reads: after about 10
+seconds the command reports that holder instead of `UNKNOWN`. Check that
+process first. Do not start a second worker or replace its coordinator on
+this evidence alone. The command reads verified pages through the
 live store host when present. It creates no missing ledger, claims no work
 and consumes no schedules. This is a scan, not an atomic snapshot: runs
 can change between reads. Use the dedicated admission, service and

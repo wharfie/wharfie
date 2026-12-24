@@ -367,6 +367,7 @@ describe('packaged operator status', () => {
     expect(processRef.exitCode).toBe(1);
     expect(log).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledTimes(1);
+    expect(String(error.mock.calls[0][0])).toContain('LMDB data root');
     expect(String(error.mock.calls[0][0])).not.toContain(dataRoot);
   });
 
@@ -1255,5 +1256,23 @@ describe('packaged operator status', () => {
       appId,
       revisionId,
     });
+  });
+
+  test('distinguishes a failed application load from a failed store read', async () => {
+    const { layout, log, error, processRef } = fixture();
+    await createProgram({
+      loadDurableWorkerExecution: async () => {
+        throw new Error('/private/path/to/app is damaged');
+      },
+      processRef,
+    }).parseAsync(['status', '--json'], { from: 'user' });
+    expect(processRef.exitCode).toBe(1);
+    expect(log).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(String(error.mock.calls[0][0])).toContain(
+      'load the embedded application',
+    );
+    expect(String(error.mock.calls[0][0])).not.toMatch(/private|data root/);
+    expect(existsSync(layout.appRoot)).toBe(false);
   });
 });
