@@ -3,8 +3,12 @@ import {
   createLocalApplicationActivation,
   prepareLocalDrainActivation,
 } from '../../lib/db/tables/local-application-activation.js';
-import { scheduleCursorFence } from '../../lib/db/tables/schedule-control.js';
 import {
+  createScheduleControl,
+  scheduleCursorFence,
+} from '../../lib/db/tables/schedule-control.js';
+import {
+  LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER,
   inspectScheduleHandoff,
   localTransitionChecks,
   prepareLocalScheduleHandoff,
@@ -140,6 +144,41 @@ export async function changeLocalAdmission(options) {
           observedAt,
         })
       : undefined;
+    // A newly installed or non-drain-updated resident publishes READY while
+    // activation is still ACTIVATING, deferring schedule cursor creation until
+    // its next poll. Before local admission pins a revision, activate any
+    // uninitialized cursor for this exact revision before capturing the pause
+    // watermark; once local admission is active, missing cursors stay fatal.
+    if (
+      !isLocalAdmission(current) &&
+      selection.bindings.length > 0 &&
+      selection.bindings.length <= LOCAL_SCHEDULE_HANDOFF_MAX_TRANSFER
+    ) {
+      const scheduleControl = createScheduleControl({
+        ...context,
+        coordinatorAuthority: authority,
+      });
+      for (const binding of selection.bindings) {
+        const cursor = await scheduleControl.getCursor({
+          appId,
+          scheduleId: binding.scheduleId,
+        });
+        if (
+          !cursor ||
+          cursor.revisionId !== revisionId ||
+          cursor.definitionId !== binding.definitionId
+        ) {
+          await scheduleControl.activate({
+            appId,
+            scheduleId: binding.scheduleId,
+            revisionId,
+            definitionId: binding.definitionId,
+            owner,
+            observedAt,
+          });
+        }
+      }
+    }
     const snapshot = await prepareLocalSchedulePause(
       { ...selection, activationChange },
       request.expectedVersion + 1,

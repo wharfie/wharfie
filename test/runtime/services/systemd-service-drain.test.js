@@ -15,7 +15,10 @@ import {
   createLedgerServiceSessionId,
 } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../../../src/core/lib/db/tables/local-application-activation.js';
-import { createScheduleControl } from '../../../src/core/lib/db/tables/schedule-control.js';
+import {
+  createScheduleControl,
+  scheduleCursorFence,
+} from '../../../src/core/lib/db/tables/schedule-control.js';
 import {
   admissionRequestId,
   localPause,
@@ -143,7 +146,7 @@ function packaged(label, cron = '* * * * *') {
 
 // Use real activation, authority, schedule and execution transactions. Only
 // the physical systemd driver, time and session transport are in-process.
-async function fixture(changed = false) {
+async function fixture(changed = false, initialTick = true) {
   const a = packaged('source');
   const b = packaged('target', changed ? '5 * * * *' : undefined);
   const root = mkdtempSync(join(tmpdir(), 'service-drain-'));
@@ -271,7 +274,7 @@ async function fixture(changed = false) {
   const tick = async (n = 3) =>
     await observer.observe({ observedAt: n * minute });
   await coordinator.install({ appId, target: a.release });
-  await tick(2);
+  if (initialTick) await tick(2);
   stopService.mockClear();
   /** @param {import('../../../src/core/lib/ledger/local-admission.js').AdmissionChange} request */
   async function change(request) {
@@ -410,6 +413,37 @@ async function fixture(changed = false) {
     },
   };
 }
+
+it('activates uninitialized schedule cursors on a first drain immediately after install, while keeping missing cursors fatal once pinned', async () => {
+  const h = await fixture(false, false);
+  expect(await h.schedules.getCursor(schedule)).toBeNull();
+  const switched = await h.run();
+  expect(switched).toMatchObject({
+    requestStatus: 'fulfilled',
+    activation: { selected: h.b.release, rollbackCandidate: h.a.release },
+  });
+  const cursor = await h.schedules.getCursor(schedule);
+  expect(cursor).toMatchObject({
+    revisionId: h.b.release.revisionId,
+    horizon: 4 * minute,
+  });
+  await expect(h.tick(5)).resolves.toMatchObject({ admitted: 1 });
+  // Once local admission has pinned a revision, a missing cursor must remain
+  // fail-closed rather than silently recreated at the current minute.
+  const latest = await h.schedules.getCursor(schedule);
+  if (!latest) throw new Error('Expected pinned schedule cursor.');
+  const fence = scheduleCursorFence(latest);
+  await h.db.remove({
+    tableName: 'service-drain',
+    keyName: fence.keyName,
+    keyValue: fence.keyValue,
+    sortKeyName: fence.sortKeyName,
+    sortKeyValue: fence.sortKeyValue,
+  });
+  expect(await h.schedules.getCursor(schedule)).toBeNull();
+  await expect(h.run(h.a)).rejects.toThrow(/unverified schedule/);
+  expect(await h.schedules.getCursor(schedule)).toBeNull();
+});
 
 it('finishes accepted work on A, holds the horizon across restart and admits the missed window once on B', async () => {
   const h = await fixture();
