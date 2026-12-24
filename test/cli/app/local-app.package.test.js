@@ -2311,6 +2311,76 @@ try {
     }
   });
 
+  it('refuses a pin on a Linux-only request and an ad-hoc generation on a pinned Darwin request before publication', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-pin-'));
+    const outputDir = path.join(dir, 'dist');
+    const options = {
+      dir,
+      outputDir,
+      build: { signing: { macos: { identityHash: 'a'.repeat(40) } } },
+    };
+    try {
+      await writeTransactionalPackageApp(dir, 'signature-demo', [
+        {
+          nodeVersion: process.versions.node,
+          platform: 'linux',
+          architecture: 'x64',
+        },
+        {
+          nodeVersion: process.versions.node,
+          platform: 'darwin',
+          architecture: 'arm64',
+        },
+      ]);
+      const reconcile = jest
+        .spyOn(ActorSystem.prototype, 'reconcile')
+        .mockImplementation(
+          /** @this {ActorSystem} */ async function () {
+            const buildDir = path.join(dir, '.wharfie', 'mock-builds');
+            await prepareMockArtifactProvenance(this, buildDir);
+            for (const resource of this.getResources()) {
+              if (resource instanceof MacOSBinarySignature) {
+                expect(resource.get('appId')).toBe('signature-demo');
+                expect(resource.getMacOSSigningCredentials().identityHash).toBe(
+                  'A'.repeat(40),
+                );
+              }
+              if (!(resource instanceof SeaBuild)) continue;
+              const sourcePath = path.join(buildDir, resource.name);
+              await fsp.writeFile(sourcePath, `unverified-${resource.name}`);
+              resource._setUNSAFE('binaryPath', sourcePath);
+            }
+          },
+        );
+      await expect(
+        packageLocalApp({
+          ...options,
+          targetFilters: [`node${process.versions.node}-linux-x64-glibc`],
+        }),
+      ).rejects.toThrow(/Darwin package target/);
+      await expect(
+        packageLocalApp({
+          ...options,
+          targetOverrides: [
+            {
+              nodeVersion: process.versions.node,
+              platform: 'linux',
+              architecture: 'x64',
+              libc: 'glibc',
+            },
+          ],
+        }),
+      ).rejects.toThrow(/Darwin package target/);
+      expect(reconcile).not.toHaveBeenCalled();
+      await expect(packageLocalApp(options)).rejects.toThrow(
+        /signing fingerprint/,
+      );
+      expect(await fsp.readdir(outputDir)).toEqual([]);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reuses one exact artifact association and rejects the same bytes under a new revision', async () => {
     const dir = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-package-association-'),

@@ -1,0 +1,184 @@
+import { execFileSync } from 'node:child_process';
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
+import { assertLogicalId } from '../src/core/runtime/logical-id.js';
+
+/**
+ * Keep every value literal, including spaces, quotes and shell metacharacters.
+ * @param {string} value - One private profile value.
+ * @returns {string} - One literal shell word.
+ */
+function quote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Prepare an offline reference profile in an existing private directory.
+ * Nothing is installed or loaded. The operator and agent share one launcher;
+ * replacing `app` never changes the selected storage or user. As with the
+ * reference parent, the enclosing private deployment is trusted.
+ * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
+ * @returns {{launcher: string, plist: string, binary: string}} - Files to review before activation.
+ */
+export function prepareMacOSLoginAgent(options) {
+  const {
+    directory,
+    appId,
+    label,
+    home,
+    dataRoot,
+    appRoot,
+    appRootVariable,
+    artifactIds,
+    identityHash,
+  } = options;
+  assertLogicalId(appId);
+  const uid = process.geteuid?.();
+  if (
+    process.platform !== 'darwin' ||
+    !uid ||
+    !Array.isArray(artifactIds) ||
+    artifactIds.length === 0 ||
+    artifactIds.length > 2 ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,126}$/.test(label) ||
+    !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
+    appRootVariable.startsWith('WHARFIE_') ||
+    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash))
+  ) {
+    throw new Error('Invalid macOS login agent configuration.');
+  }
+  // A valid ad-hoc signature alone would also accept an unrelated executable.
+  // Require the reviewed build, allowing a second exact ID during a handoff.
+  const hashes = Array.from(artifactIds, (id) => {
+    assertArtifactId(id);
+    return Buffer.from(id.slice('waf1_'.length), 'base64url').toString('hex');
+  });
+  const roots = {
+    HOME: home,
+    WHARFIE_DATA_ROOT: dataRoot,
+    [appRootVariable]: appRoot,
+  };
+  const owner = BigInt(uid);
+  const temporary = join(directory, 'tmp');
+  const privateRoots = new Set([directory, dataRoot, appRoot, temporary]);
+  /**
+   * @param {string} path - One literal directory in the private profile.
+   * @returns {string} - Shell check against the physical directory.
+   */
+  function pinDirectory(path) {
+    const stats = lstatSync(path, { bigint: true });
+    if (
+      !stats.isDirectory() ||
+      stats.uid !== owner ||
+      (stats.mode & (privateRoots.has(path) ? 0o077n : 0o022n)) !== 0n ||
+      /\p{Cc}/u.test(path) ||
+      realpathSync(path) !== path
+    )
+      throw new Error(
+        'Expected canonical, owner-controlled login directories.',
+      );
+    // macOS stat defaults to lstat. A missing path, symlink or new volume
+    // must not transparently select an empty replacement store.
+    const pin = `${uid}:${stats.dev}:${stats.ino}:${(stats.mode & 0o7777n).toString(8)}`;
+    return `[ "$(/usr/bin/stat -f '%u:%d:%i:%Lp' ${quote(path)} 2>/dev/null)" = ${quote(pin)} ] || refuse`;
+  }
+  const checks = Array.from(
+    new Set([directory, ...Object.values(roots)]),
+    pinDirectory,
+  );
+  const launcher = join(directory, 'launch.sh');
+  const parent = join(directory, 'supervise-local-worker.sh');
+  const binary = join(directory, 'app');
+  const plist = join(directory, `${label}.plist`);
+  mkdirSync(temporary, { mode: 0o700 });
+  checks.push(pinDirectory(temporary));
+  const environment = {
+    ...roots,
+    PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+    TMPDIR: temporary,
+  };
+  const signature =
+    identityHash === undefined
+      ? ''
+      : `${quote(`-R=identifier "io.wharfie.app.${appId}" and certificate leaf = H"${identityHash}"`)} `;
+  const script = `#!/bin/sh
+set -eu
+umask 077
+refuse() { echo 'recovery-required: check the login binding and executable.' >&2; exit 78; }
+[ "$(/usr/bin/id -u)" = ${uid} ] || refuse
+${Object.entries(roots)
+  .map(
+    ([name, value]) =>
+      `[ "\${${name}+set}" != set ] || [ "$${name}" = ${quote(value)} ] || refuse`,
+  )
+  .join('\n')}
+${checks.join('\n')}
+cd ${quote(directory)} || refuse
+[ -f ./app ] && [ -x ./app ] && [ ! -L ./app ] || refuse
+[ "$(/usr/bin/stat -f '%u:%l:%Lp' ./app 2>/dev/null)" = '${uid}:1:700' ] || refuse
+digest=$(/usr/bin/env -i /usr/bin/openssl dgst -sha256 -r ./app 2>/dev/null) || refuse
+case "\${digest%% *}" in
+  ${hashes.join('|')}) ;;
+  *) refuse ;;
+esac
+/usr/bin/codesign --verify --strict ${signature}./app >/dev/null 2>&1 || refuse
+case "\${1-}" in
+  worker)
+    [ "$#" -eq 1 ] || refuse
+    session=$(/usr/bin/mktemp -d ${quote(join(directory, 'session.XXXXXXXX'))}) || refuse
+    set -- /bin/sh ${quote(parent)} ${quote(launcher)} --enroll-supervisor "$session/worker.json"
+    ;;
+  wharfie)
+    # The parent re-enters this check on each launch, including replacement.
+    [ "$#" -eq 4 ] && [ "$2" = worker ] || refuse
+    case "$3" in --enroll-supervisor|--supervised) ;; *) refuse ;; esac
+    set -- ${quote(binary)} "$@"
+    ;;
+  ops)
+    shift
+    case "\${1-}" in ''|-*|worker) refuse ;; esac
+    set -- ${quote(binary)} wharfie "$@"
+    ;;
+  *) refuse ;;
+esac
+exec /usr/bin/env -i ${Object.entries(environment)
+    .map(([name, value]) => quote(`${name}=${value}`))
+    .join(' ')} "$@"
+`;
+  const definition = {
+    Label: label,
+    ProgramArguments: ['/bin/sh', launcher, 'worker'],
+    WorkingDirectory: directory,
+    EnvironmentVariables: environment,
+    LimitLoadToSessionType: 'Aqua',
+    RunAtLoad: true,
+    KeepAlive: false,
+    ExitTimeOut: 90,
+    Umask: 0o077,
+    StandardOutPath: join(directory, 'worker.out'),
+    StandardErrorPath: join(directory, 'worker.err'),
+  };
+  const xml = execFileSync(
+    '/usr/bin/plutil',
+    ['-convert', 'xml1', '-o', '-', '-'],
+    {
+      input: JSON.stringify(definition),
+      timeout: 5000,
+    },
+  );
+  writeFileSync(
+    parent,
+    readFileSync(new URL('./supervise-local-worker.sh', import.meta.url)),
+    { flag: 'wx', mode: 0o600 },
+  );
+  writeFileSync(launcher, script, { flag: 'wx', mode: 0o700 });
+  writeFileSync(plist, xml, { flag: 'wx', mode: 0o600 });
+  return { launcher, plist, binary };
+}

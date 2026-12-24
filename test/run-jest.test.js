@@ -704,6 +704,28 @@ describe('disposable Jest runner', () => {
     expect(spawnedArgs(harness)).not.toContain('--maxWorkers=2');
   });
 
+  it('limits coverage memory without changing caller budgets or overriding explicit worker modes', () => {
+    for (const flags of [
+      [],
+      ['--runInBand'],
+      ['--worker-idle-memory-limit=1GB'],
+    ]) {
+      const harness = createHarness();
+      harness.env.WHARFIE_TEST_LOW_MEMORY = '1';
+      runJest(['--coverage', ...flags], harness.dependencies);
+      const args = spawnedArgs(harness);
+      expect(args).toContain('--coverage');
+      expect(args).toEqual(expect.arrayContaining(flags));
+      expect(args.includes('--maxWorkers=1')).toBe(
+        !flags.includes('--runInBand'),
+      );
+      expect(args.includes('--workerIdleMemoryLimit=512MB')).toBe(
+        !flags.length,
+      );
+      expect(args.join(' ')).not.toMatch(/testTimeout|coverageThreshold/);
+    }
+  });
+
   it('inserts owned options before the end-of-options separator', () => {
     const harness = createHarness();
     const positional = ['--cacheDirectory', 'literal', '--runInBand'];

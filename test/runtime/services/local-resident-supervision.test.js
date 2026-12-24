@@ -1,0 +1,293 @@
+/* eslint-env jest */
+/* eslint-disable jsdoc/require-jsdoc */
+
+import { expect, it, jest } from '@jest/globals';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import net, { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { withLocalAppStorageLayout } from '../../../src/core/lib/config/local-app-storage-context.js';
+import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import { createLedgerServiceOwnership } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { localActivityWorkerGuard } from '../../../src/core/runtime/activity-worker-guard.js';
+import { prepareApplicationStateReadiness } from '../../../src/core/runtime/application-state-readiness.js';
+import { resolveApplicationStateStoreConfiguration } from '../../../src/core/runtime/application-state-store.js';
+import { createLocalAppStorageLayout } from '../../../src/core/runtime/local-app-storage.js';
+import {
+  acquireLocalServiceSession,
+  getLocalServiceSessionOwnerCommandEndpoint,
+  localSessionEndpointsAbsent,
+} from '../../../src/core/runtime/local-service-session.js';
+import {
+  resolveExecutionLedgerStoreConfiguration,
+  withExecutionLedger,
+  withExecutionLedgerCoordinatorAuthority,
+} from '../../../src/core/runtime/operator/execution-ledger-store.js';
+import { acquireLocalLedgerServiceSession } from '../../../src/core/runtime/services/ledger-service.js';
+import {
+  consumeSupervisedPredecessor,
+  openLocalResidentSupervision,
+  stoppedSupervisedOwner,
+} from '../../../src/core/runtime/services/local-resident-supervision.js';
+
+const scope = { machine: 'machine', boot: 'boot', parent: 'supervisor' };
+const prior = { ...scope, pid: 1234, group: 5678 };
+
+it.each([
+  { ...scope, boot: 'next-boot' },
+  { ...scope, machine: 'different-host-or-pid-namespace' },
+  { ...scope, parent: 'restarted-parent' },
+])('never probes stale process IDs after a scope change: %o', (current) => {
+  const probe = jest.fn(() => true);
+  expect(stoppedSupervisedOwner(prior, current, probe)).toBe(false);
+  expect(probe).not.toHaveBeenCalled();
+});
+
+it('requires positive absence of both process and group in one boot', () => {
+  for (const live of [prior.pid, -prior.group]) {
+    expect(stoppedSupervisedOwner(prior, scope, (id) => id !== live)).toBe(
+      false,
+    );
+  }
+  for (const group of [undefined, 0, 1, -2, 2 ** 32, '5678']) {
+    expect(stoppedSupervisedOwner({ ...prior, group }, scope, () => true)).toBe(
+      false,
+    );
+  }
+  expect(stoppedSupervisedOwner(prior, scope, () => true)).toBe(true);
+  expect(
+    stoppedSupervisedOwner({ ...prior, group: null }, scope, () => true),
+  ).toBe(true);
+});
+
+it('never grants automatic takeover from a caller-supplied snapshot', () => {
+  const snapshot = /** @type {any} */ ({ ...prior, status: 'ACTIVE' });
+  expect(() => consumeSupervisedPredecessor(snapshot, {})).toThrow(
+    /proof is unavailable/,
+  );
+});
+
+it('vetoes replacement if either exact endpoint is still listening', async () => {
+  const identity = {
+    serviceId: 'supervised-test',
+    sessionId: randomUUID(),
+    sessionRoot: join(tmpdir(), randomUUID()),
+  };
+  const session = await acquireLocalServiceSession(identity);
+  try {
+    await expect(localSessionEndpointsAbsent(identity)).resolves.toBe(false);
+  } finally {
+    await session.release();
+  }
+  const command = createServer((socket) => socket.end());
+  command.listen(getLocalServiceSessionOwnerCommandEndpoint(identity));
+  await once(command, 'listening');
+  try {
+    await expect(localSessionEndpointsAbsent(identity)).resolves.toBe(false);
+  } finally {
+    const closed = once(command, 'close');
+    command.close();
+    await closed;
+  }
+  await expect(localSessionEndpointsAbsent(identity)).resolves.toBe(true);
+  const probe = jest
+    .spyOn(net, 'createConnection')
+    .mockImplementationOnce(() => {
+      throw Object.assign(new Error('unavailable'), { code: 'EACCES' });
+    });
+  try {
+    await expect(localSessionEndpointsAbsent(identity)).resolves.toBe(false);
+  } finally {
+    probe.mockRestore();
+  }
+  const pending = new net.Socket();
+  const stalled = jest
+    .spyOn(net, 'createConnection')
+    .mockReturnValueOnce(pending);
+  try {
+    await expect(localSessionEndpointsAbsent(identity)).resolves.toBe(false);
+    expect(pending.destroyed).toBe(true);
+  } finally {
+    stalled.mockRestore();
+    pending.destroy();
+  }
+});
+
+it('binds clean restarts and one-shot takeover to the last witness and physical stores', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'supervised-'));
+  const appId = 'supervised-test';
+  const file = join(root, 'profile');
+  const identity = {
+    appId,
+    revisionId: `wrv1_${'A'.repeat(43)}`,
+    manifest: { activities: { audit: { uncertainty: 'read-only' } } },
+  };
+  const layout = createLocalAppStorageLayout({ dataRoot: root, appId });
+  // Only simulate the previous host disappearing. The endpoints, control
+  // authority, adoption records, destination and on-disk profile are real.
+  const kill = process.kill;
+  const groupProbes = /** @type {string[]} */ ([]);
+  const probe = jest
+    .spyOn(process, 'kill')
+    .mockImplementation((pid, signal) => {
+      if (pid === -0x7fffffff && signal === 0 && groupProbes.length) {
+        const state = groupProbes.shift();
+        if (state === 'alive') return true;
+        throw Object.assign(new Error('reaping'), { code: state });
+      }
+      if ((pid === process.pid || pid === -0x7fffffff) && signal === 0) {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      }
+      return kill(pid, signal);
+    });
+  try {
+    await withLocalAppStorageLayout(layout, async () => {
+      const configuration = resolveExecutionLedgerStoreConfiguration();
+      const destination = resolveApplicationStateStoreConfiguration();
+      const open = (enroll = false) =>
+        openLocalResidentSupervision({
+          identity,
+          configuration,
+          destination,
+          request: { file, enroll },
+        });
+      const enrollment = await open(true);
+      await withExecutionLedger(async (ledger, context) => {
+        const authorities = createCoordinatorAuthority(context);
+        const ownership = createLedgerServiceOwnership(context);
+        const acquireOwner = () =>
+          acquireLocalLedgerServiceSession({
+            appId,
+            ownership,
+            sessionRoot: context.sessionPath,
+            ownerKind: 'resident',
+          });
+        const first = await acquireOwner();
+        let initial = '';
+        try {
+          await enrollment.inspect(context);
+          await withExecutionLedgerCoordinatorAuthority({
+            appId,
+            coordinatorId: first.sessionId,
+            context,
+            ledger,
+            async handler(bound, authority) {
+              const readiness = await prepareApplicationStateReadiness({
+                appId,
+                ledger: bound,
+                controlContext: context,
+                configuration: destination,
+              });
+              await enrollment.arm(authority, readiness, first.ownership);
+              initial = readFileSync(file, 'utf8');
+              const pin =
+                localActivityWorkerGuard.getStore()?.beforeHelperStart;
+              if (!pin) throw new Error('Missing helper launch barrier.');
+              await pin(0x7fffffff);
+            },
+          });
+        } finally {
+          await first.release();
+        }
+        const last = readFileSync(file, 'utf8');
+        expect(last).not.toBe(initial);
+        writeFileSync(file, initial);
+        await expect((await open()).inspect(context)).rejects.toThrow(/proof/);
+        writeFileSync(file, last);
+        const data = join(layout.applicationStatePath, 'lmdb', 'data.mdb');
+        renameSync(data, `${data}.saved`);
+        try {
+          copyFileSync(`${data}.saved`, data);
+          await expect(open()).rejects.toThrow(/proof/);
+        } finally {
+          renameSync(`${data}.saved`, data);
+        }
+        const clean = await open();
+        await expect(clean.inspect(context)).resolves.toBeUndefined();
+        const second = await acquireOwner();
+        try {
+          const { authority } = await authorities.acquire({
+            appId,
+            coordinatorId: second.sessionId,
+            requestId: 'second-acquire',
+          });
+          const readiness = await prepareApplicationStateReadiness({
+            appId,
+            ledger: ledger.bindCoordinatorAuthority(authority),
+            controlContext: context,
+            configuration: destination,
+          });
+          await expect((await open()).inspect(context)).rejects.toThrow(
+            /proof/,
+          );
+          await localActivityWorkerGuard.run(
+            new AbortController(),
+            async () => {
+              await clean.arm(authority, readiness, second.ownership);
+              const pin =
+                localActivityWorkerGuard.getStore()?.beforeHelperStart;
+              if (!pin) throw new Error('Missing helper launch barrier.');
+              await pin(0x7fffffff);
+            },
+          );
+          await expect((await open()).inspect(context)).rejects.toThrow(
+            /proof/,
+          );
+          await second.commandSession.release();
+          // The replacement can arrive between lease EOF and the host OS
+          // reaping the last helper descendant. Only ESRCH proves exit.
+          groupProbes.push('alive', 'EPERM', 'ESRCH');
+          const observed = await (await open()).inspect(context);
+          expect(groupProbes).toEqual([]);
+          if (!observed) throw new Error('Expected an ACTIVE predecessor.');
+          expect(() =>
+            consumeSupervisedPredecessor(observed, { ...context }),
+          ).toThrow(/proof/);
+          expect(consumeSupervisedPredecessor(observed, context)).toBe(
+            observed,
+          );
+          expect(() => consumeSupervisedPredecessor(observed, context)).toThrow(
+            /proof/,
+          );
+        } finally {
+          await second.release();
+        }
+        // A later claim can reuse the same session ID after release. Even
+        // with both sockets down and the old authority intact, it is not
+        // the owner that published this profile.
+        const { serviceId, scopeId, principalId, sessionId, claimedAt } =
+          second.ownership;
+        const claim = { serviceId, scopeId, principalId, sessionId };
+        const reused = await ownership.claimOwnership({
+          ...claim,
+          appId,
+          ownerKind: 'resident',
+          expected: null,
+          claimedAt: claimedAt + 1,
+        });
+        try {
+          await expect((await open()).inspect(context)).rejects.toThrow(
+            /proof/,
+          );
+        } finally {
+          await ownership.releaseOwnership({
+            ...claim,
+            generation: reused.ownership.generation,
+          });
+        }
+      });
+    });
+  } finally {
+    probe.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

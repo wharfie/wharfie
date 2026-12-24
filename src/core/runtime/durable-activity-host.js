@@ -31,6 +31,7 @@ import {
 import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
 import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
 import { cloneJsonObject, cloneJsonValue } from './json-value.js';
+import { createLocalWriterFence } from './local-writer-fence.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from './operator/execution-ledger-operator.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
@@ -703,6 +704,19 @@ export async function runLocalDurableManifestActivity(options) {
             ledger,
             context: controlContext,
             handler: async (boundLedger) => {
+              const writerFence = await createLocalWriterFence(
+                boundLedger,
+                request.identity,
+              );
+              if (writerFence && !writerFence.allows(request.activityName)) {
+                // Existing inert runs can still return their retained receipt.
+                const retained = await boundLedger.getRun(request.runId);
+                if (!retained || retained.status === 'RUNNING') {
+                  throw new Error(
+                    'An unresolved writer prevents this activity.',
+                  );
+                }
+              }
               if (!localOwner) {
                 return await runResolvedDurableManifestActivity(request, {
                   ledger: boundLedger,

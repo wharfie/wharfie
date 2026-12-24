@@ -29,6 +29,7 @@ import {
   LMDB_HOLDER_LOCK_FILE,
   LMDB_HOLDER_RECORD_FILE,
   assertMayCreateLocalStore,
+  readLmdbHolderLockIdentity,
   readLmdbHolderRecord,
   tryAcquireLmdbHolderLock,
 } from '../../src/core/lib/db/lmdb-holder-lock.js';
@@ -355,6 +356,9 @@ describe('LMDB holder lock across processes', () => {
     rmSync(lockFile);
     writeFileSync(join(store, 'elsewhere'), '');
     symlinkSync(join(store, 'elsewhere'), lockFile);
+    expect(() => readLmdbHolderLockIdentity(join(store, 'lmdb'))).toThrow(
+      expect.objectContaining({ code: 'local-store-lock' }),
+    );
     await expect(
       createControlDBClient('lmdb', { path: store, readOnly: true }),
     ).rejects.toMatchObject({
@@ -397,6 +401,22 @@ describe('LMDB holder lock across processes', () => {
     expect(refused.message).toMatch(/built-in SQLite module \(node:sqlite\)/);
   }, 30_000);
 
+  test('a supervisor detects replacement and refuses a shared lock without changing it', async () => {
+    const root = join(await createStore(), 'lmdb');
+    const file = join(root, LMDB_HOLDER_LOCK_FILE);
+    const identity = readLmdbHolderLockIdentity(root);
+    renameSync(file, join(root, 'previous'));
+    expect(() => readLmdbHolderLockIdentity(root)).toThrow();
+    expect(existsSync(file)).toBe(false);
+    writeFileSync(file, '', { mode: 0o600 });
+    expect(readLmdbHolderLockIdentity(root)).not.toEqual(identity);
+    chmodSync(file, 0o640);
+    expect(() => readLmdbHolderLockIdentity(root)).toThrow(
+      expect.objectContaining({ code: 'local-store-lock' }),
+    );
+    expect(lstatSync(file).mode & 0o777).toBe(0o640);
+  });
+
   test('another open attempt in a holder never drops the holder lock', async () => {
     // POSIX drops a process's fcntl locks when it closes any descriptor of the
     // file. A second attempt here must find the file without opening it.
@@ -407,6 +427,7 @@ describe('LMDB holder lock across processes', () => {
       readOnly: false,
     });
     try {
+      readLmdbHolderLockIdentity(dbRoot);
       expect(() =>
         tryAcquireLmdbHolderLock(dbRoot, { exclusive: false, readOnly: true }),
       ).toThrow(expect.objectContaining({ code: 'local-store-busy' }));

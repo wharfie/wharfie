@@ -57,13 +57,14 @@ export class LocalOwnerCommandError extends Error {
   /**
    * @param {'stale'|'auth'|'malformed'|'unreachable'|'timeout'|'rejected'} kind - Exact safe classification.
    * @param {string} message - Safe operator-facing diagnostic.
-   * @param {{cause?: unknown, endpoint?: string, requestId?: string}} [options] - Additional safe context.
+   * @param {{cause?: unknown, endpoint?: string, requestId?: string, deliveryUnconfirmed?: boolean}} [options] - Additional safe context.
    */
   constructor(kind, message, options = {}) {
     super(message);
     this.name = 'LocalOwnerCommandError';
     this.code = `local-owner-command-${kind}`;
     this.kind = kind;
+    this.deliveryUnconfirmed = options.deliveryUnconfirmed === true;
     if (options.endpoint !== undefined) this.endpoint = options.endpoint;
     if (options.requestId !== undefined) this.requestId = options.requestId;
     if (options.cause !== undefined) this.cause = options.cause;
@@ -315,6 +316,12 @@ function encodeAuthenticatedResponse(
  * @returns {Record<string, any>} - Accepted handler result.
  */
 function decodeAuthenticatedResponse(bytes, expected) {
+  // A response that cannot be authenticated or matched to the request is
+  // not a refusal. Only an exact, verified pre-dispatch rejection is one.
+  const unknownDelivery = {
+    requestId: expected.requestId,
+    deliveryUnconfirmed: true,
+  };
   let parsed;
   try {
     parsed = decodeCanonicalJsonPayload(bytes, 'local owner command response');
@@ -322,14 +329,14 @@ function decodeAuthenticatedResponse(bytes, expected) {
     throw new LocalOwnerCommandError(
       'malformed',
       'The local owner command response is malformed.',
-      { cause, requestId: expected.requestId },
+      { cause, ...unknownDelivery },
     );
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new LocalOwnerCommandError(
       'malformed',
       'The local owner command response is malformed.',
-      { requestId: expected.requestId },
+      unknownDelivery,
     );
   }
 
@@ -367,14 +374,14 @@ function decodeAuthenticatedResponse(bytes, expected) {
       throw new LocalOwnerCommandError(
         'auth',
         'The local owner command response could not be authenticated.',
-        { requestId: expected.requestId },
+        unknownDelivery,
       );
     }
     if (requestId !== expected.requestId) {
       throw new LocalOwnerCommandError(
         'stale',
         'The local owner command response belongs to a different request.',
-        { requestId: expected.requestId },
+        unknownDelivery,
       );
     }
     if (status === 'ok') {
@@ -390,14 +397,17 @@ function decodeAuthenticatedResponse(bytes, expected) {
     throw new LocalOwnerCommandError(
       /** @type {'stale'|'auth'|'malformed'|'timeout'|'rejected'} */ (status),
       `The local owner command was not accepted (${status}).`,
-      { requestId: expected.requestId },
+      {
+        requestId: expected.requestId,
+        deliveryUnconfirmed: status === 'rejected' || status === 'timeout',
+      },
     );
   } catch (cause) {
     if (cause instanceof LocalOwnerCommandError) throw cause;
     throw new LocalOwnerCommandError(
       'malformed',
       'The local owner command response is malformed.',
-      { cause, requestId: expected.requestId },
+      { cause, ...unknownDelivery },
     );
   }
 }
@@ -970,6 +980,7 @@ function exchangeLocalOwnerCommand(options) {
     const chunks = [];
     let byteLength = 0;
     let settled = false;
+    let writeAttempted = false;
     /** @param {Buffer} bytes - Received exact response bytes. */
     const finish = (bytes) => {
       if (settled) return;
@@ -981,6 +992,7 @@ function exchangeLocalOwnerCommand(options) {
     const fail = (error) => {
       if (settled) return;
       settled = true;
+      error.deliveryUnconfirmed = writeAttempted;
       socket?.destroy();
       reject(error);
     };
@@ -988,7 +1000,9 @@ function exchangeLocalOwnerCommand(options) {
     try {
       socket = net.createConnection(options.endpoint);
       socket.once('connect', () => {
+        if (settled) return;
         try {
+          writeAttempted = true;
           socket?.end(options.bytes);
         } catch (cause) {
           fail(

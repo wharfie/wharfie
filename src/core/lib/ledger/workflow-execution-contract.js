@@ -1730,7 +1730,7 @@ export function materializeWorkflowSignalAcceptance(value) {
  * as separate authority boundaries.
  * @param {unknown} value - Candidate failed activity materialization.
  * @param {{label: string, currentDisposition: string}} options - Exact supported failure source.
- * @returns {{runId: string, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, planId: string, outcome: 'failed'|'protocol-failed', cursor: Record<string, any>}} - Exact terminal failure materialization.
+ * @returns {{runId: string, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, planRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, startRef: Readonly<import('../../runtime/execution-payload.js').ExecutionPayloadReference>, planId: string, outcome: 'failed'|'protocol-failed'|'deadline-exceeded', cursor: Record<string, any>}} - Exact terminal failure materialization.
  */
 function materializeWorkflowActivityTerminalFailure(value, options) {
   const { label } = options;
@@ -1786,13 +1786,17 @@ function materializeWorkflowActivityTerminalFailure(value, options) {
     );
   }
   let disposition;
-  if (materialization.outcome === 'failed') {
+  if (
+    materialization.outcome === 'failed' ||
+    (materialization.outcome === 'deadline-exceeded' &&
+      currentStep.timeoutMs !== undefined)
+  ) {
     disposition = WorkflowCursorDisposition.FAILED;
   } else if (materialization.outcome === 'protocol-failed') {
     disposition = WorkflowCursorDisposition.PROTOCOL_FAILED;
   } else {
     throw new TypeError(
-      `${label}.outcome must be either failed or protocol-failed.`,
+      `${label}.outcome must be either failed or protocol-failed, or deadline-exceeded for a timed step.`,
     );
   }
   const sequence = assertPositiveSafeInteger(
@@ -1833,7 +1837,7 @@ function materializeWorkflowActivityTerminalFailure(value, options) {
 
 /**
  * Materialize a verified failed terminal for the current running activity.
- * @param {{currentCursor: unknown, planPayload: unknown, planRef: unknown, startPayload: unknown, startRef: unknown, outcome: 'failed'|'protocol-failed', sequence: number, observedAt: number}} value - Failed running activity materialization.
+ * @param {{currentCursor: unknown, planPayload: unknown, planRef: unknown, startPayload: unknown, startRef: unknown, outcome: 'failed'|'protocol-failed'|'deadline-exceeded', sequence: number, observedAt: number}} value - Failed running activity materialization.
  * @returns {ReturnType<typeof materializeWorkflowActivityTerminalFailure>} - Exact terminal failure materialization.
  */
 export function materializeWorkflowActivityFailure(value) {
@@ -1845,8 +1849,8 @@ export function materializeWorkflowActivityFailure(value) {
 
 /**
  * Resolve one blocked uncertain workflow activity from independently verified
- * failed or protocol-failed evidence without rewriting its physical attempt.
- * @param {{currentCursor: unknown, planPayload: unknown, planRef: unknown, startPayload: unknown, startRef: unknown, outcome: 'failed'|'protocol-failed', sequence: number, observedAt: number}} value - Failed uncertain activity materialization.
+ * failure evidence without rewriting its physical attempt.
+ * @param {{currentCursor: unknown, planPayload: unknown, planRef: unknown, startPayload: unknown, startRef: unknown, outcome: 'failed'|'protocol-failed'|'deadline-exceeded', sequence: number, observedAt: number}} value - Failed uncertain activity materialization.
  * @returns {ReturnType<typeof materializeWorkflowActivityTerminalFailure>} - Exact terminal failure materialization.
  */
 export function materializeUncertainWorkflowActivityFailure(value) {

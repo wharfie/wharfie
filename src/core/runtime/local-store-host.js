@@ -127,8 +127,8 @@ export class LocalStoreHostReadError extends Error {
 
 /**
  * Another live process already holds the store, so this process must not
- * become its host. Named like LocalServiceSessionActiveError on purpose: a
- * foreground run treats that as "follow the resident", not as a failure.
+ * become its host. Retain the public LocalServiceSessionActiveError name
+ * for compatibility. Foreground followers check the error class itself.
  */
 export class LocalStoreHeldError extends Error {
   /**

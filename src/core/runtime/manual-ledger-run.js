@@ -15,6 +15,7 @@ import { assertApplicationRevisionId } from './application-revision.js';
 import { createCanonicalJsonSha256Id } from './content-id.js';
 import { assertLogicalId } from './logical-id.js';
 import { serializeActivityAttemptError } from './activity-attempt.js';
+import { transportDiagnosticFields } from './activity-transport-diagnostic.js';
 import { createDurableActivityLogSink } from './activity-log-sink.js';
 
 export const MANUAL_LEDGER_INVOCATION_ID = 'manual';
@@ -316,6 +317,7 @@ function uncertainReason(phase, error) {
   return {
     kind: 'local-attempt-uncertain',
     phase,
+    ...transportDiagnosticFields(error),
     error: {
       code: serialized.code,
       name: serialized.name,

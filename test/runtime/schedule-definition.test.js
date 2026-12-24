@@ -7,6 +7,7 @@ import {
   SCHEDULE_MAX_DEFINITIONS,
   SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
   findDueScheduleOccurrences,
+  nearbyScheduleMinute,
   validateScheduleDefinition,
   validateScheduleDefinitions,
   validateUtcCronExpression,
@@ -35,6 +36,28 @@ function occurrenceOptions(overrides = {}) {
 }
 
 describe('static schedule definition codec', () => {
+  it('requires explicit login coalescing and preserves the default definition', () => {
+    expect(validateScheduleDefinition(schedule())).not.toHaveProperty(
+      'runAtLogin',
+    );
+    expect(() =>
+      validateScheduleDefinition(schedule({ runAtLogin: true })),
+    ).toThrow(/coalesce/);
+    for (const runAtLogin of [false, 'true', 1, null]) {
+      expect(() =>
+        validateScheduleDefinition(
+          schedule({ runAtLogin, overlap: 'coalesce' }),
+        ),
+      ).toThrow(/runAtLogin/);
+    }
+    const login = schedule({
+      runAtLogin: true,
+      overlap: 'coalesce',
+      timeZone: 'Pacific/Auckland',
+    });
+    expect(validateScheduleDefinition(login)).toEqual(login);
+  });
+
   it('normalizes canonical map order and clones static workflow inputs', () => {
     const input = { region: 'us-east-1', shards: [1, 2] };
     const definitions = {
@@ -192,6 +215,125 @@ describe('static schedule definition codec', () => {
         ),
       ),
     ).toThrow(`at most ${SCHEDULE_MAX_DEFINITIONS} schedules`);
+  });
+});
+
+describe('pinned local schedule calendars', () => {
+  /** @param {string} cron @param {string} [timeZone] */
+  function local(cron, timeZone = 'America/New_York') {
+    return validateScheduleDefinition(schedule({ cron, timeZone }));
+  }
+  /** @param {ReturnType<typeof local>} definition @param {string} start @param {string} end */
+  function between(definition, start, end) {
+    return findDueScheduleOccurrences(definition, {
+      afterExclusiveMs: Date.parse(start),
+      throughInclusiveMs: Date.parse(end),
+      minuteScanLimit: SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
+    });
+  }
+
+  it('keeps UTC defaults byte-compatible and rejects ambiguous or host-dependent calendars', () => {
+    expect(validateScheduleDefinition(schedule())).toEqual(schedule());
+    expect(local('8 7 * * *').timeZone).toBe('America/New_York');
+    for (const invalid of [
+      'local',
+      'EST',
+      '+01:00',
+      'America/Somewhere',
+      'america/new_york',
+      ' America/New_York',
+      'US/Eastern',
+      null,
+      1,
+    ]) {
+      expect(() =>
+        validateScheduleDefinition(schedule({ timeZone: invalid })),
+      ).toThrow(/timeZone/);
+    }
+  });
+
+  it('evaluates weekly and daily wall times in the selected zone regardless of host TZ', () => {
+    const weekly = local('15 3 * * 0');
+    expect(
+      nearbyScheduleMinute(weekly, Date.parse('2026-03-01T08:16Z'), 1),
+    ).toBe(Date.parse('2026-03-08T07:15Z'));
+    const daily = between(
+      local('8 7 * * *'),
+      '2026-10-30T00:00Z',
+      '2026-11-01T13:00Z',
+    );
+    expect(daily).toMatchObject({
+      occurrences: [Date.parse('2026-11-01T12:08Z')],
+      skipped: {
+        count: 2,
+        firstScheduledAtMs: Date.parse('2026-10-30T11:08Z'),
+        lastScheduledAtMs: Date.parse('2026-10-31T11:08Z'),
+      },
+    });
+    const midnight = local('0 0 1 1 *', 'Pacific/Auckland');
+    expect(
+      nearbyScheduleMinute(midnight, Date.parse('2025-12-31T10:58Z'), 1),
+    ).toBe(Date.parse('2025-12-31T11:00Z'));
+  });
+
+  it('selects only the first side of a fold even after restart inside the repeated hour', () => {
+    const folded = local('30 1 * * *');
+    const first = Date.parse('2026-11-01T05:30Z');
+    expect(
+      between(folded, '2026-11-01T04:00Z', '2026-11-01T07:00Z'),
+    ).toMatchObject({ occurrences: [first], skipped: null });
+    expect(
+      between(folded, '2026-11-01T06:29Z', '2026-11-01T06:31Z').occurrences,
+    ).toEqual([]);
+    expect(
+      nearbyScheduleMinute(folded, Date.parse('2026-11-01T06:30Z'), -1),
+    ).toBe(first);
+    expect(nearbyScheduleMinute(folded, first + MINUTE_MS, 1)).toBe(
+      Date.parse('2026-11-02T06:30Z'),
+    );
+  });
+
+  it('maps a gap to the first valid minute, merging coincident matches under one occurrence ID', () => {
+    const gap = local('15 2 * * 0');
+    const firstValid = Date.parse('2026-03-08T07:00Z');
+    expect(
+      between(gap, '2026-03-08T06:59Z', '2026-03-08T07:00Z').occurrences,
+    ).toEqual([firstValid]);
+    expect(nearbyScheduleMinute(gap, firstValid, -1, 1)).toBe(firstValid);
+    expect(
+      between(
+        local('0,15,45 2,3 * * *'),
+        '2026-03-08T06:59Z',
+        '2026-03-08T07:00Z',
+      ),
+    ).toMatchObject({ occurrences: [firstValid], skipped: null });
+    expect(
+      between(gap, '2026-03-08T07:00Z', '2026-03-08T08:00Z').occurrences,
+    ).toEqual([]);
+  });
+
+  it('handles a half-hour transition, a whole skipped day and a European fold', () => {
+    expect(
+      between(
+        local('15 2 * * *', 'Australia/Lord_Howe'),
+        '2026-10-03T15:29Z',
+        '2026-10-03T16:00Z',
+      ).occurrences,
+    ).toEqual([Date.parse('2026-10-03T15:30Z')]);
+    expect(
+      between(
+        local('30 12 30 12 *', 'Pacific/Apia'),
+        '2011-12-30T09:59Z',
+        '2011-12-30T10:00Z',
+      ).occurrences,
+    ).toEqual([Date.parse('2011-12-30T10:00Z')]);
+    const fold = local('30 2 * * *', 'Europe/Berlin');
+    expect(
+      between(fold, '2026-10-24T23:00Z', '2026-10-25T02:00Z'),
+    ).toMatchObject({
+      occurrences: [Date.parse('2026-10-25T00:30Z')],
+      skipped: null,
+    });
   });
 });
 

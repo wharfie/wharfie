@@ -49,6 +49,7 @@ const TERMINAL_RUN_STATUSES = new Set([
   RunStatus.COMPLETED,
   RunStatus.FAILED,
   RunStatus.CANCELLED,
+  RunStatus.RETIRED_UNKNOWN,
 ]);
 const SUPPORTED_RUN_KINDS = new Set(['manual', 'workflow', 'effect-successor']);
 

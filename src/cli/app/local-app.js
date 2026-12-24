@@ -156,6 +156,7 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
 
 /**
  * @typedef LocalAppMacOSSigningConfig
+ * @property {string} [identityHash] - Pin the signer and use a stable per-app identifier.
  * @property {string} [certificateBase64] - Base64-encoded PKCS #12 signing certificate.
  * @property {string} [certificatePassword] - Signing certificate password.
  * @property {string} [keychainPassword] - Temporary keychain password.
@@ -361,6 +362,7 @@ function applyPackagingSigningConfig(actorSystem, build) {
   if (!signing) return;
 
   actorSystem.setMacOSSigningCredentials({
+    identityHash: signing.identityHash,
     certificateBase64: signing.certificateBase64,
     certificatePassword: signing.certificatePassword,
     keychainPassword: signing.keychainPassword,
@@ -863,7 +865,7 @@ async function assertMatchingArtifactRecordSidecar(
  * Copy every reconciled binary into a private directory on the destination
  * filesystem. Public output paths remain untouched until the entire artifact
  * set has been copied and verified.
- * @param {{ builds: SeaBuild[], appName: string, outputDir: string, actorSystem: ActorSystem, revision: import('../../core/runtime/application-revision.js').ApplicationRevision, frameworkAssetDigests?: Record<string, import('../../core/runtime/application-revision.js').Sha256Digest> }} options - Staging inputs.
+ * @param {{ builds: SeaBuild[], appName: string, outputDir: string, actorSystem: ActorSystem, revision: import('../../core/runtime/application-revision.js').ApplicationRevision, macOSIdentityHash?: string, frameworkAssetDigests?: Record<string, import('../../core/runtime/application-revision.js').Sha256Digest> }} options - Staging inputs.
  * @returns {Promise<PackageArtifactTransaction>} - Result.
  */
 async function stagePackageArtifacts(options) {
@@ -902,6 +904,20 @@ async function stagePackageArtifacts(options) {
         artifactBytes,
         frameworkAssetDigests: options.frameworkAssetDigests,
       });
+      // A reconciled signature and its generation may agree with each
+      // other yet fail the caller's independent signing requirement.
+      if (
+        target.platform === 'darwin' &&
+        options.macOSIdentityHash !== undefined &&
+        (provenance.signing.mode !== 'identity' ||
+          !provenance.signing.signer.endsWith(
+            ` [${options.macOSIdentityHash}]`,
+          ))
+      ) {
+        throw new Error(
+          'Darwin artifact did not satisfy the requested macOS signing fingerprint.',
+        );
+      }
       const record = createArtifactRecord({
         bytes: artifactBytes,
         revision,
@@ -1602,6 +1618,17 @@ async function packageLocalAppInternal(options, preparation = {}) {
   if (selectedTargets.length === 0) {
     throw new Error('No targets matched the requested package filter.');
   }
+  const macOSIdentityHash = getPackagingMacOSSigningConfig(
+    options.build,
+  )?.identityHash;
+  if (
+    macOSIdentityHash !== undefined &&
+    !selectedTargets.some((target) => target.platform === 'darwin')
+  ) {
+    throw new Error(
+      'A macOS signing identity requires a Darwin package target.',
+    );
+  }
   const selectedTargetKeys = selectedTargets.map((target) =>
     getTargetKey(target),
   );
@@ -1727,6 +1754,7 @@ async function packageLocalAppInternal(options, preparation = {}) {
     artifactTransaction = await stagePackageArtifacts({
       builds,
       appName: manifest.app.id,
+      macOSIdentityHash: macOSIdentityHash?.toUpperCase(),
       outputDir,
       actorSystem,
       revision,

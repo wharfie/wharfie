@@ -19,7 +19,7 @@ const WORKFLOW_STEP_KEYS = /** @type {Record<string, string[]>} */ ({
 
 /**
  * @typedef {{kind: 'workflow-input'} | {kind: 'step-output', step: string} | {kind: 'literal', value: any}} WorkflowActivityInput
- * @typedef {{id: string, kind: 'activity', activity: string, input: WorkflowActivityInput} | {id: string, kind: 'timer', delayMs: number} | {id: string, kind: 'signal'}} WorkflowStep
+ * @typedef {{id: string, kind: 'activity', activity: string, input: WorkflowActivityInput, timeoutMs?: number} | {id: string, kind: 'timer', delayMs: number} | {id: string, kind: 'signal'}} WorkflowStep
  * @typedef {{steps: WorkflowStep[]}} WorkflowDefinition
  */
 
@@ -121,11 +121,20 @@ export function validateWorkflowStep(value, options = {}) {
       `${valuePath}.kind must be 'activity', 'timer', or 'signal'.`,
     );
   }
-  assertExactKeys(step, keys, valuePath);
+  const timed = step.kind === 'activity' && Object.hasOwn(step, 'timeoutMs');
+  assertExactKeys(step, timed ? [...keys, 'timeoutMs'] : keys, valuePath);
   assertLogicalId(step.id, `${valuePath}.id`);
 
   if (step.kind === 'activity') {
     assertLogicalId(step.activity, `${valuePath}.activity`);
+    if (
+      timed &&
+      (!Number.isSafeInteger(step.timeoutMs) || step.timeoutMs < 1)
+    ) {
+      throw new TypeError(
+        `${valuePath}.timeoutMs must be a positive safe integer.`,
+      );
+    }
     step.input = validateWorkflowActivityInput(step.input, {
       valuePath: `${valuePath}.input`,
       priorStepIds: options.priorStepIds,

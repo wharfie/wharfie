@@ -88,6 +88,7 @@
     "verify:magnetic-first-run": "node ./scripts/verify-magnetic-first-run.js",
     "verify:provider-boundary": "node ./scripts/verify-provider-boundary.js",
     "verify:package:sea": "node ./scripts/verify-package-sea.js",
+    "verify:checkpoint-worker": "node ./scripts/verify-checkpoint-worker.js",
     "verify:release:preview": "node ./scripts/build-preview-release.js --check",
     "verify:release:recipient": "node ./scripts/verify-preview-recipient.js",
     "build:release:preview": "node ./scripts/build-preview-release.js",
@@ -289,12 +290,12 @@
     "commander": "^12.1.0",
     "diff": "^5.2.0",
     "env-paths": "^2.2.1",
-    "es-toolkit": "^1.13.1",
+    "es-toolkit": "^1.54.0",
     "esbuild": "0.25.1",
     "jszip": "^3.10.1",
     "lmdb": "^3.5.11",
     "postject": "^1.0.0-alpha.6",
-    "semver": "^7.6.3",
-    "tar": "^8.1.3"
+    "semver": "^7.8.6",
+    "tar": "^8.1.12"
   }
 }

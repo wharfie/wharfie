@@ -5,6 +5,10 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 
 import {
+  localActivityWorkerGuard,
+  WorkerTerminationUnconfirmed,
+} from '../../../src/core/runtime/activity-worker-guard.js';
+import {
   AttemptStatus,
   EffectStatus,
   ExecutionLedgerConflictError,
@@ -98,8 +102,8 @@ function digest(value) {
   };
 }
 
-/** @param {Record<string, any>[]} [steps] @returns {EmbeddedExecution} */
-function makeEmbeddedExecution(steps) {
+/** @param {Record<string, any>[]} [steps] @param {boolean} [fenced] @returns {EmbeddedExecution} */
+function makeEmbeddedExecution(steps, fenced = false) {
   const contract = {
     schemaVersion: 4,
     app: { id: 'resident-worker-demo' },
@@ -108,12 +112,21 @@ function makeEmbeddedExecution(steps) {
     },
     activities: {
       greet: {
+        ...(fenced ? { uncertainty: { writerGroup: 'pages' } } : {}),
         entrypoint: {
           kind: 'node',
           path: 'activities/greet.js',
           export: 'greet',
         },
       },
+      ...(fenced
+        ? {
+            audit: {
+              entrypoint: { kind: 'node', path: 'audit.js', export: 'audit' },
+              uncertainty: 'read-only',
+            },
+          }
+        : {}),
     },
     workflows: {
       [WORKFLOW_ID]: {
@@ -672,6 +685,50 @@ function runResidentActivityWorker(options) {
 }
 
 describe('resident activity worker', () => {
+  it('stops admission and scheduling when physical exit cannot be confirmed', async () => {
+    const execution = makeEmbeddedExecution();
+    const harness = makeHarness(execution);
+    const guard = new AbortController();
+    const runId = createManualLedgerRunId({
+      appId: harness.appId,
+      idempotencyKey: 'unconfirmed-worker-exit',
+    });
+    const ledger = {
+      listReadyWork: jest.fn(async () => ({
+        items: [makeRow({ ...harness, runId })],
+      })),
+      rebuildRun: jest.fn(async () => makeView({ ...harness, runId })),
+    };
+    const onStopping = jest.fn(() => {});
+    const runActivity = jest.fn(
+      async (/** @type {RunActivityOptions} */ request) => {
+        if (guard.signal.aborted)
+          throw new Error('Unexpected second dispatch.');
+        guard.abort(new WorkerTerminationUnconfirmed());
+        expect(request.admissionSignal?.aborted).toBe(true);
+        expect(request.signal?.aborted).toBe(false);
+        return { outcome: { disposition: 'blocked' } };
+      },
+    );
+    const observer = jest.fn(runBenignScheduleObserver);
+    await localActivityWorkerGuard.run(guard, () =>
+      runResidentActivityWorker({
+        ledger: asExecutionLedger(ledger),
+        execution,
+        controlContext: harness.controlContext,
+        owner: harness.owner,
+        runActivity: asRunActivity(runActivity),
+        runScheduleObserver: observer,
+        onStopping,
+        createCommandServer: harness.createCommandServer,
+      }),
+    );
+    expect(onStopping).toHaveBeenCalledTimes(1);
+    expect(ledger.listReadyWork).toHaveBeenCalledTimes(1);
+    expect(runActivity).toHaveBeenCalledTimes(1);
+    expect(observer.mock.calls[0][0].signal.aborted).toBe(true);
+  });
+
   it('dispatches verified locator results serially', async () => {
     const execution = makeEmbeddedExecution();
     const harness = makeHarness(execution);
@@ -899,6 +956,136 @@ describe('resident activity worker', () => {
     expect(runActivity).not.toHaveBeenCalledWith(
       expect.objectContaining({ runId: staleRunId }),
     );
+  });
+
+  it('passes a full page of fenced writers, recovers the later start and dispatches only the audit', async () => {
+    const execution = makeEmbeddedExecution(undefined, true);
+    const harness = makeHarness(execution);
+    const controller = new AbortController();
+    const runId = (/** @type {string} */ idempotencyKey) =>
+      createManualLedgerRunId({ appId: harness.appId, idempotencyKey });
+    const writers = Array.from(
+      { length: RESIDENT_ACTIVITY_READY_WORK_LIMIT },
+      (_, i) => makeRow({ ...harness, runId: runId(`writer-${i}`) }),
+    );
+    const prior = runId('prior');
+    const audit = runId('audit');
+    let recovered = false;
+    const recoverActivity = jest.fn(
+      async (/** @type {{runId: string}} */ request) => {
+        recovered = request.runId === prior;
+      },
+    );
+    const ledger = {
+      getCoordinatorAuthority: () => ({ appId: harness.appId }),
+      listRuns: async () => ({
+        items: [{ runId: prior, status: RunStatus.RUNNING }],
+      }),
+      listReadyWork: async (/** @type {{cursor?: string}} */ request) =>
+        request.cursor === undefined
+          ? { items: writers, nextCursor: 'next' }
+          : {
+              items: [
+                makeRow({ ...harness, runId: prior, kind: 'RECOVERY' }),
+                makeRow({ ...harness, runId: audit }),
+              ],
+            },
+      rebuildRun: async (/** @type {string} */ id) => {
+        if (id === prior) {
+          return makeView({
+            ...harness,
+            runId: id,
+            runStatus: recovered ? RunStatus.BLOCKED : RunStatus.RUNNING,
+            invocationStatus: recovered
+              ? InvocationStatus.UNCERTAIN
+              : InvocationStatus.RUNNING,
+            attemptStatus: recovered
+              ? AttemptStatus.ABANDONED
+              : AttemptStatus.STARTED,
+          });
+        }
+        const view = makeView({ ...harness, runId: id });
+        if (id === audit) view.invocations[0].activityId = 'audit';
+        return view;
+      },
+    };
+    const runActivity = jest.fn(
+      async (/** @type {RunActivityOptions} */ request) => {
+        controller.abort();
+        expect(recovered).toBe(true);
+        expect(request.runId).toBe(audit);
+      },
+    );
+    await expect(
+      runResidentActivityWorker({
+        ledger: asExecutionLedger(ledger),
+        execution,
+        controlContext: harness.controlContext,
+        owner: harness.owner,
+        signal: controller.signal,
+        runActivity: asRunActivity(runActivity),
+        recoverActivity: asRecoverActivity(recoverActivity),
+        createCommandServer: harness.createCommandServer,
+      }),
+    ).resolves.toEqual({ processed: 1 });
+    expect(recoverActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ runId: prior }),
+    );
+    expect(runActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the full writer inventory but never recovers a different run in the foreground', async () => {
+    const execution = makeEmbeddedExecution(undefined, true);
+    const harness = makeHarness(execution);
+    const { appId } = harness;
+    const prior = createManualLedgerRunId({ appId, idempotencyKey: 'prior' });
+    const runId = createWorkflowRunId({ appId, idempotencyKey: 'named' });
+    const recoverActivity = jest.fn(async () => {
+      throw new Error('Recovered an unrelated attempt.');
+    });
+    const runWorkflowActivity = jest.fn(async () => {
+      throw new Error('Dispatched a fenced writer.');
+    });
+    const ledger = {
+      getCoordinatorAuthority: () => ({ appId }),
+      listRuns: async () => ({
+        items: [{ runId: prior, status: RunStatus.RUNNING }],
+      }),
+      listReadyWork: async (/** @type {{cursor?: string}} */ request) =>
+        request.cursor === undefined
+          ? {
+              items: [makeRow({ ...harness, runId: prior, kind: 'RECOVERY' })],
+              nextCursor: 'next',
+            }
+          : { items: [makeWorkflowRow({ ...harness, runId })] },
+      rebuildRun: async (/** @type {string} */ id) =>
+        id === prior
+          ? makeView({
+              ...harness,
+              runId: prior,
+              invocationStatus: InvocationStatus.RUNNING,
+              attemptStatus: AttemptStatus.STARTED,
+            })
+          : makeWorkflowView({
+              ...harness,
+              runId,
+              planId: workflowPlanId(execution),
+            }),
+    };
+    await expect(
+      runResidentActivityWorker({
+        ledger: asExecutionLedger(ledger),
+        execution,
+        foregroundRunId: runId,
+        controlContext: harness.controlContext,
+        owner: harness.owner,
+        runWorkflowActivity: asRunWorkflowActivity(runWorkflowActivity),
+        recoverActivity: asRecoverActivity(recoverActivity),
+        createCommandServer: harness.createCommandServer,
+      }),
+    ).rejects.toThrow(/unresolved writer.*queued/i);
+    expect(recoverActivity).not.toHaveBeenCalled();
+    expect(runWorkflowActivity).not.toHaveBeenCalled();
   });
 
   it('continues through a full stale page to exact work on the next cursor', async () => {
@@ -1362,6 +1549,88 @@ describe('resident activity worker', () => {
     ).rejects.toBe(failure);
 
     expect(fireTimer).toHaveBeenCalledTimes(1);
+  });
+
+  it('limits foreground owner commands to the named workflow even with a matching envelope ID', async () => {
+    const execution = makeEmbeddedExecution();
+    const harness = makeHarness(execution);
+    const { appId, revisionId } = harness;
+    const runId = createWorkflowRunId({ appId, idempotencyKey: 'named' });
+    const other = createWorkflowRunId({ appId, idempotencyKey: 'other' });
+    const controller = new AbortController();
+    const ledger = {
+      listReadyWork: jest.fn(async () => ({ items: [] })),
+      rebuildRun: jest.fn(),
+    };
+    const startWorkflow = jest.fn(async () => ({ runId, applied: false }));
+    const submitActivity = jest.fn();
+    const deliverSignal = jest.fn(async () => ({ outcome: 'accepted' }));
+    const running = runResidentActivityWorker({
+      ledger: asExecutionLedger(ledger),
+      execution,
+      foregroundRunId: runId,
+      controlContext: harness.controlContext,
+      owner: harness.owner,
+      signal: controller.signal,
+      submitActivity: asSubmitActivity(submitActivity),
+      startWorkflow: asStartWorkflow(startWorkflow),
+      deliverSignal,
+      createCommandServer: harness.createCommandServer,
+    });
+    try {
+      await waitUntil(() => ledger.listReadyWork.mock.calls.length > 0);
+      const { handleCommand } = harness.getCommandServerOptions();
+      const send = async (
+        /** @type {string} */ command,
+        /** @type {Record<string, any>} */ request,
+      ) => await handleCommand({ command, requestId: runId, request }, {});
+      const start = {
+        appId,
+        revisionId,
+        workflowId: WORKFLOW_ID,
+        idempotencyKey: 'other',
+      };
+      const signal = {
+        appId,
+        runId: other,
+        signalId: 'ok',
+        deliveryId: runId,
+        payload: null,
+      };
+      await expect(
+        send(RESIDENT_WORKFLOW_START_COMMAND, start),
+      ).rejects.toThrow(/named workflow/i);
+      await expect(
+        send(RESIDENT_ACTIVITY_SUBMIT_COMMAND, {
+          appId,
+          revisionId,
+          activityName: 'greet',
+          idempotencyKey: 'named',
+        }),
+      ).rejects.toThrow(/named workflow/i);
+      await expect(
+        send(RESIDENT_WORKFLOW_SIGNAL_COMMAND, signal),
+      ).rejects.toThrow(/named workflow/i);
+      await expect(
+        send(EXECUTION_LEDGER_CANCEL_OWNER_COMMAND, { runId: other }),
+      ).rejects.toThrow(/named workflow/i);
+      expect(ledger.rebuildRun).not.toHaveBeenCalled();
+      expect(submitActivity).not.toHaveBeenCalled();
+      await expect(
+        send(RESIDENT_WORKFLOW_START_COMMAND, {
+          ...start,
+          idempotencyKey: 'named',
+        }),
+      ).resolves.toMatchObject({ runId, applied: false });
+      await expect(
+        send(RESIDENT_WORKFLOW_SIGNAL_COMMAND, { ...signal, runId }),
+      ).resolves.toMatchObject({ outcome: 'accepted' });
+      expect(startWorkflow).toHaveBeenCalledTimes(1);
+      expect(deliverSignal).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.abort();
+      await running;
+    }
   });
 
   it('accepts an authenticated workflow signal while idle and wakes ready-work polling', async () => {

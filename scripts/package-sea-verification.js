@@ -19,6 +19,45 @@ const EMBEDDED_METADATA_KEYS = ['artifact', 'revision', 'runtime'];
 const ARTIFACT_OBSERVATION_KEYS = ['artifactId', 'byteDigest', 'size'];
 
 /**
+ * A verifier timeout must not publish other processes, arguments or sockets.
+ * Accept only ps's fixed status columns, even if the observer fails noisily.
+ * @param {string} snapshot - Headerless pid, ppid, elapsed time and state.
+ * @param {number} root - PID of the verifier.
+ * @returns {string[]} - Descendant status lines, parent before child.
+ */
+export function verifierChildStatuses(snapshot, root) {
+  /** @type {Map<number, string[]>} */
+  const children = new Map();
+  for (const line of snapshot.split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (
+      fields.length !== 4 ||
+      !/^\d+$/.test(fields[0]) ||
+      !/^\d+$/.test(fields[1]) ||
+      !/^[\d:-]+$/.test(fields[2]) ||
+      !/^[A-Za-z+<]+$/.test(fields[3])
+    ) {
+      continue;
+    }
+    const parent = Number(fields[1]);
+    const rows = children.get(parent) ?? [];
+    rows.push(fields.join(' '));
+    children.set(parent, rows);
+  }
+  const result = [];
+  const tree = new Set([root]);
+  for (const parent of tree) {
+    for (const row of children.get(parent) ?? []) {
+      const child = Number.parseInt(row, 10);
+      if (tree.has(child)) continue;
+      tree.add(child);
+      result.push(row);
+    }
+  }
+  return result;
+}
+
+/**
  * Require one exact record shape after the JSON boundary.
  * @param {Record<string, any>} value - Candidate record.
  * @param {string[]} keys - Exact supported keys.

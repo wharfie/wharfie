@@ -621,11 +621,19 @@ describeOnUnix('local store host', () => {
       }),
     );
     debuggerSocket.send(JSON.stringify({ id: 1, method: 'Debugger.enable' }));
-    debuggerSocket.send(JSON.stringify({ id: 2, method: 'Debugger.pause' }));
+    // An idle process might not enter JS again until a read has already
+    // completed. Stop in an explicit evaluation and wait for confirmation.
+    debuggerSocket.send(
+      JSON.stringify({
+        id: 2,
+        method: 'Runtime.evaluate',
+        params: { expression: 'debugger;' },
+      }),
+    );
+    await paused;
 
     const started = Date.now();
     const read = connectLocalStoreHost({ storePath, responseTimeoutMs: 500 });
-    await paused;
     await expect(read).rejects.toMatchObject({
       name: 'LocalStoreHostReadError',
       timedOut: true,

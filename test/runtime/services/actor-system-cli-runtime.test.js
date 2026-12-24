@@ -277,37 +277,39 @@ describe('packaged application dispatch', () => {
     expect(consoleError).toHaveBeenCalledTimes(1);
   });
 
-  it('mounts the same public retry-effect command in source and packaged parents', async () => {
-    const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);
-    const { createSourceOpsCommand } = await import(SOURCE_OPS_CLI_IMPORT);
-    const sourceOps = createSourceOpsCommand();
-    const packaged = createProgram();
-    const sourceRetry = sourceOps.commands.find(
-      /** @param {import('commander').Command} command */
-      (command) => command.name() === 'retry-effect',
-    );
-    const packagedRetry = packaged.commands.find(
-      /** @param {import('commander').Command} command */
-      (command) => command.name() === 'retry-effect',
-    );
-
-    expect(sourceRetry).toBeDefined();
-    expect(packagedRetry).toBeDefined();
-    expect(packagedRetry?.description()).toBe(sourceRetry?.description());
-    expect(
-      packagedRetry?.options.map(
-        /** @param {import('commander').Option} option */
-        (option) => option.flags,
-      ),
-    ).toEqual(
-      sourceRetry?.options.map(
-        /** @param {import('commander').Option} option */
-        (option) => option.flags,
-      ),
-    );
-    expect(sourceOps.helpInformation()).toContain('retry-effect');
-    expect(packaged.helpInformation()).toContain('retry-effect');
-  });
+  it.each(['retry-effect', 'retire-unknown'])(
+    'mounts the same public %s command in source and packaged parents',
+    async (name) => {
+      const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);
+      const { createSourceOpsCommand } = await import(SOURCE_OPS_CLI_IMPORT);
+      const source = createSourceOpsCommand();
+      const packaged = createProgram();
+      const sourceCommand = source.commands.find(
+        /** @param {import('commander').Command} command */
+        (command) => command.name() === name,
+      );
+      const packagedCommand = packaged.commands.find(
+        /** @param {import('commander').Command} command */
+        (command) => command.name() === name,
+      );
+      expect(sourceCommand).toBeDefined();
+      expect(packagedCommand).toBeDefined();
+      expect(packagedCommand?.description()).toBe(sourceCommand?.description());
+      expect(
+        packagedCommand?.options.map(
+          /** @param {import('commander').Option} option */
+          (option) => option.flags,
+        ),
+      ).toEqual(
+        sourceCommand?.options.map(
+          /** @param {import('commander').Option} option */
+          (option) => option.flags,
+        ),
+      );
+      expect(source.helpInformation()).toContain(name);
+      expect(packaged.helpInformation()).toContain(name);
+    },
+  );
 
   it('mounts app-scoped run history with only the source directory option', async () => {
     const { createProgram } = await import(ACTOR_SYSTEM_CLI_IMPORT);

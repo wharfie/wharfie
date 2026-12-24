@@ -125,6 +125,54 @@ describe('schedule occurrence identity', () => {
     expect(normalizeScheduleRunCause(cause, { appId: APP_ID })).toEqual(cause);
   });
 
+  it('binds login-only IDs to the exact session and shares the calendar ID for catch-up', () => {
+    const start = {
+      appId: APP_ID,
+      scheduleId: SCHEDULE_ID,
+      definitionId: DEFINITION_ID,
+      scheduledAt: SCHEDULED_AT,
+    };
+    const loginSessionId = `wls1_${'A'.repeat(43)}`;
+    const login = createScheduleRunCause({
+      ...start,
+      loginSessionId,
+      loginMode: 'only',
+    });
+    const ordinary = createScheduleRunCause(start);
+    const catchUp = createScheduleRunCause({
+      ...start,
+      loginSessionId,
+      loginMode: 'catch-up',
+    });
+    expect(login.occurrenceId).not.toBe(ordinary.occurrenceId);
+    expect(catchUp.occurrenceId).toBe(ordinary.occurrenceId);
+    expect(
+      createScheduleRunCause({
+        ...start,
+        scheduledAt: SCHEDULED_AT + 60000,
+        loginSessionId,
+        loginMode: 'only',
+      }).occurrenceId,
+    ).toBe(login.occurrenceId);
+    for (const cause of [login, catchUp]) {
+      expect(normalizeScheduleRunCause(cause, { appId: APP_ID })).toEqual(
+        cause,
+      );
+    }
+    for (const invalid of [
+      { ...login, loginSessionId: `wls1_${'B'.repeat(42)}A` },
+      { ...login, loginSessionId: 'process-id' },
+      { ...login, loginMode: 'catch-up' },
+      { ...login, loginMode: 'always' },
+      { ...login, schemaVersion: 1 },
+      { ...ordinary, schemaVersion: 2 },
+      { ...catchUp, scheduledAt: SCHEDULED_AT + 60000 },
+    ])
+      expect(() =>
+        normalizeScheduleRunCause(invalid, { appId: APP_ID }),
+      ).toThrow();
+  });
+
   it('rejects sub-minute timestamps, moved occurrence IDs, and shape drift', () => {
     expect(() =>
       createScheduleOccurrenceId({

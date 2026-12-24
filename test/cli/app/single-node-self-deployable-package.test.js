@@ -163,7 +163,10 @@ describe('packageSingleNodeSelfDeployableApp', () => {
       });
     createSingleNodeDeploymentPayloadAssets.mockResolvedValueOnce(payload);
 
-    const build = { assets: { prompt: './prompt.txt' } };
+    const build = {
+      assets: { prompt: './prompt.txt' },
+      signing: { macos: { identityHash: 'A'.repeat(40) } },
+    };
     const onProgress = jest.fn();
     const result = await packageSingleNodeSelfDeployableApp({
       dir: '/app',
@@ -179,7 +182,7 @@ describe('packageSingleNodeSelfDeployableApp', () => {
       outputDir: privateOutput,
       targetOverrides: [SINGLE_NODE_DEPLOYMENT_PACKAGE_TARGET],
       awsProviderEmbeddingPolicy: 'provider-free',
-      build,
+      build: { assets: build.assets },
       onProgress,
     });
     expect(createSingleNodeDeploymentPayloadAssets).toHaveBeenCalledWith({

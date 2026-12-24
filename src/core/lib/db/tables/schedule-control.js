@@ -1,7 +1,10 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-param-description, jsdoc/require-returns, jsdoc/require-returns-description -- Internal exact-schema helpers stay compact, and TypeScript assertion/readonly signatures are not understood by the current JSDoc lint parser. */
 
 import { assertApplicationRevisionId } from '../../../runtime/application-revision.js';
-import { createCanonicalJsonSha256Id } from '../../../runtime/content-id.js';
+import {
+  assertDomainSeparatedSha256Id,
+  createCanonicalJsonSha256Id,
+} from '../../../runtime/content-id.js';
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
 import {
@@ -26,6 +29,10 @@ import {
   createWorkflowRunId,
 } from '../../ledger/workflow-execution-contract.js';
 import { CONDITION_TYPE } from '../base.js';
+import {
+  assertLocalAdmissionRevision,
+  isLocalAdmission,
+} from '../../ledger/local-admission.js';
 import {
   assertCoordinatorAuthorityCurrent,
   assertCoordinatorAuthorityToken,
@@ -313,6 +320,8 @@ function ownerFence(owner) {
 /** @param {unknown} value @param {string} label */
 function normalizeCursor(value, label = 'schedule cursor') {
   const cursor = cloneBoundedJsonObject(value, RECORD_MAX_BYTES, label);
+  const login = Object.hasOwn(cursor, 'loginOccurrenceId');
+  const prior = Object.hasOwn(cursor, 'priorLoginOccurrenceId');
   assertExactKeys(
     cursor,
     [
@@ -324,6 +333,11 @@ function normalizeCursor(value, label = 'schedule cursor') {
       'horizon',
       'version',
       'updatedAt',
+      ...(login
+        ? ['loginOccurrenceId', 'loginScheduledAt']
+        : prior
+          ? ['priorLoginOccurrenceId']
+          : []),
     ],
     label,
   );
@@ -331,11 +345,30 @@ function normalizeCursor(value, label = 'schedule cursor') {
   assertLogicalId(cursor.scheduleId, `${label}.scheduleId`);
   assertApplicationRevisionId(cursor.revisionId, `${label}.revisionId`);
   assertScheduleDefinitionId(cursor.definitionId, `${label}.definitionId`);
+  if (login)
+    assertScheduleOccurrenceId(
+      cursor.loginOccurrenceId,
+      `${label}.loginOccurrenceId`,
+    );
+  if (prior)
+    assertScheduleOccurrenceId(
+      cursor.priorLoginOccurrenceId,
+      `${label}.priorLoginOccurrenceId`,
+    );
   const activationBoundary = assertScheduleMinute(
     cursor.activationBoundary,
     `${label}.activationBoundary`,
   );
   const horizon = assertScheduleMinute(cursor.horizon, `${label}.horizon`);
+  if (login) {
+    const at = assertScheduleMinute(
+      cursor.loginScheduledAt,
+      `${label}.loginScheduledAt`,
+    );
+    if (at < activationBoundary || at > horizon) {
+      throw new TypeError(`${label} login lies outside the activated window.`);
+    }
+  }
   const updatedAt = normalizeTimestamp(cursor.updatedAt, `${label}.updatedAt`);
   if (horizon < activationBoundary || updatedAt < horizon) {
     throw new TypeError(
@@ -351,6 +384,13 @@ function normalizeCursor(value, label = 'schedule cursor') {
     horizon,
     version: assertPositiveSafeInteger(cursor.version, `${label}.version`),
     updatedAt,
+    ...(prior ? { priorLoginOccurrenceId: cursor.priorLoginOccurrenceId } : {}),
+    ...(login
+      ? {
+          loginOccurrenceId: cursor.loginOccurrenceId,
+          loginScheduledAt: cursor.loginScheduledAt,
+        }
+      : {}),
   });
 }
 
@@ -359,8 +399,17 @@ function cursorRecord(cursor) {
   return {
     [KEY_NAME]: cursorPartition(cursor.appId, cursor.scheduleId),
     [SORT_KEY_NAME]: CURSOR_SORT_KEY,
-    schema_version: 1,
+    schema_version:
+      cursor.loginOccurrenceId || cursor.priorLoginOccurrenceId ? 2 : 1,
     record_kind: 'schedule-cursor',
+    ...(cursor.loginOccurrenceId
+      ? {
+          login_occurrence_id: cursor.loginOccurrenceId,
+          login_scheduled_at: cursor.loginScheduledAt,
+        }
+      : cursor.priorLoginOccurrenceId
+        ? { prior_login_occurrence_id: cursor.priorLoginOccurrenceId }
+        : {}),
     app_id: cursor.appId,
     schedule_id: cursor.scheduleId,
     revision_id: cursor.revisionId,
@@ -391,8 +440,89 @@ function cursorFence(cursor) {
       eq('horizon', record.horizon),
       eq('version', record.version),
       eq('updated_at', record.updated_at),
+      ...(cursor.loginOccurrenceId
+        ? [
+            eq('login_occurrence_id', cursor.loginOccurrenceId),
+            eq('login_scheduled_at', cursor.loginScheduledAt),
+          ]
+        : cursor.priorLoginOccurrenceId
+          ? [eq('prior_login_occurrence_id', cursor.priorLoginOccurrenceId)]
+          : []),
     ],
   });
+}
+
+/**
+ * Prepare a holder check for a local barrier transition. This is also the
+ * owner tuple compared when a due occurrence commits.
+ * @param {Readonly<Record<string, any>>} owner
+ * @param {string} appId
+ */
+export function scheduleOwnerFence(owner, appId) {
+  return ownerFence(normalizeOwner(owner, appId));
+}
+
+/** @param {Readonly<Record<string, any>>} cursor */
+export function scheduleCursorFence(cursor) {
+  return cursorFence(normalizeCursor(cursor));
+}
+
+/**
+ * Rebinding resets the calendar, not the fact that a login was consumed.
+ * Keep one independent pointer to corroborate the immutable session index.
+ * It must never be treated as work belonging to the new calendar.
+ * @param {Readonly<Record<string, any>> | null} cursor
+ */
+function priorLogin(cursor) {
+  const id = cursor?.loginOccurrenceId ?? cursor?.priorLoginOccurrenceId;
+  return id ? { priorLoginOccurrenceId: id } : {};
+}
+
+/**
+ * Rebind the cursor in the same transaction as an explicit local handoff.
+ * The previous horizon becomes the new revision's exclusive boundary. A
+ * newly selected calendar instead begins at the reviewed switch, never
+ * before the old cursor, even after a backwards clock correction.
+ * @param {{current: Readonly<Record<string, any>> | null, binding: {appId: string, revisionId: string, definitionId: string, scheduleId: string}, reset: boolean, observedAt: number}} options
+ * @returns {import('../base.js').TransactionPutRequest}
+ */
+export function prepareScheduleCursorHandoff({
+  current,
+  binding,
+  reset,
+  observedAt,
+}) {
+  const { appId, revisionId, definitionId, scheduleId } = binding;
+  const previous = current && normalizeCursor(current);
+  if (
+    (!previous && !reset) ||
+    (previous &&
+      (previous.appId !== appId || previous.scheduleId !== scheduleId))
+  ) {
+    throw new Error('Missing or mismatched schedule handoff predecessor.');
+  }
+  const updatedAt = Math.max(previous?.updatedAt ?? 0, observedAt);
+  const boundary =
+    previous && !reset ? previous.horizon : floorScheduleMinute(updatedAt);
+  const next = normalizeCursor({
+    appId,
+    revisionId,
+    definitionId,
+    scheduleId,
+    activationBoundary: boundary,
+    horizon: boundary,
+    version: (previous?.version ?? 0) + 1,
+    ...priorLogin(previous),
+    updatedAt,
+  });
+  return {
+    keyName: KEY_NAME,
+    sortKeyName: SORT_KEY_NAME,
+    record: cursorRecord(next),
+    conditions: previous
+      ? cursorFence(previous).conditions
+      : [notExists(SORT_KEY_NAME)],
+  };
 }
 
 /** @param {Record<string, any>} record @param {string} appId @param {string} scheduleId */
@@ -402,11 +532,22 @@ function cursorFromRecord(record, appId, scheduleId) {
     RECORD_MAX_BYTES,
     'schedule cursor record',
   );
-  assertExactKeys(raw, CURSOR_STORAGE_KEYS, 'schedule cursor record');
+  const prior =
+    raw.schema_version === 2 && Object.hasOwn(raw, 'prior_login_occurrence_id');
+  const login = raw.schema_version === 2 && !prior;
+  assertExactKeys(
+    raw,
+    login
+      ? [...CURSOR_STORAGE_KEYS, 'login_occurrence_id', 'login_scheduled_at']
+      : prior
+        ? [...CURSOR_STORAGE_KEYS, 'prior_login_occurrence_id']
+        : CURSOR_STORAGE_KEYS,
+    'schedule cursor record',
+  );
   if (
     raw[KEY_NAME] !== cursorPartition(appId, scheduleId) ||
     raw[SORT_KEY_NAME] !== CURSOR_SORT_KEY ||
-    raw.schema_version !== 1 ||
+    (raw.schema_version !== 2 && raw.schema_version !== 1) ||
     raw.record_kind !== 'schedule-cursor' ||
     raw.app_id !== appId ||
     raw.schedule_id !== scheduleId
@@ -422,6 +563,13 @@ function cursorFromRecord(record, appId, scheduleId) {
     horizon: raw.horizon,
     version: raw.version,
     updatedAt: raw.updated_at,
+    ...(prior ? { priorLoginOccurrenceId: raw.prior_login_occurrence_id } : {}),
+    ...(login
+      ? {
+          loginOccurrenceId: raw.login_occurrence_id,
+          loginScheduledAt: raw.login_scheduled_at,
+        }
+      : {}),
   });
 }
 
@@ -567,14 +715,21 @@ function occurrenceFromRecord(record) {
     raw.through_inclusive,
     'schedule occurrence.throughInclusive',
   );
-  const scannedMinuteCount = assertPositiveSafeInteger(
+  const loginOnly = expected.cause.loginMode === 'only';
+  const scannedMinuteCount = assertNonnegativeSafeInteger(
     raw.scanned_minute_count,
     'schedule occurrence.scannedMinuteCount',
   );
   if (
-    throughInclusive <= windowAfterExclusive ||
-    expected.cause.scheduledAt <= windowAfterExclusive ||
+    (loginOnly
+      ? expected.cause.scheduledAt < windowAfterExclusive ||
+        expected.cause.scheduledAt !== throughInclusive ||
+        raw.skipped !== null
+      : expected.cause.scheduledAt <= windowAfterExclusive) ||
     expected.cause.scheduledAt > throughInclusive ||
+    (expected.cause.loginMode &&
+      (schemaVersion !== 2 ||
+        expected.cause.scheduledAt !== throughInclusive)) ||
     scannedMinuteCount > SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES ||
     scannedMinuteCount !==
       (throughInclusive - windowAfterExclusive) / SCHEDULE_MINUTE_MS
@@ -591,7 +746,10 @@ function occurrenceFromRecord(record) {
     raw.created_at,
     'schedule occurrence.createdAt',
   );
-  if (createdAt < throughInclusive) {
+  if (
+    createdAt < throughInclusive ||
+    (loginOnly && floorScheduleMinute(createdAt) !== throughInclusive)
+  ) {
     throw new Error('Schedule occurrence creation precedes its scan window.');
   }
   const coordinatorAuthority =
@@ -928,12 +1086,16 @@ export function createScheduleControl({
    * Preserve stale-authority precedence when a fresh mutation observes an
    * already CLOSED barrier. OPEN observations remain transactionally fenced.
    * @param {string} appId
+   * @param {string} revisionId
    */
-  async function prepareCoordinatorAdmission(appId) {
+  async function prepareCoordinatorAdmission(appId, revisionId) {
     try {
-      return await coordinatorQuiescenceBarrier.prepareFreshAdmission({
-        appId,
-      });
+      const admission =
+        await coordinatorQuiescenceBarrier.prepareFreshAdmission({
+          appId,
+        });
+      assertLocalAdmissionRevision(admission.barrier, revisionId);
+      return admission;
     } catch (error) {
       if (
         resolvedCoordinatorAuthority &&
@@ -962,6 +1124,44 @@ export function createScheduleControl({
     return record ? cursorFromRecord(record, appId, scheduleId) : null;
   }
 
+  /**
+   * An immutable per-session index is committed with the occurrence, run
+   * and cursor. It survives a new revision or a reset of the calendar.
+   * @param {string} appId
+   * @param {string} scheduleId
+   * @param {string} sessionId
+   */
+  function loginKey(appId, scheduleId, sessionId) {
+    assertLogicalId(appId);
+    assertLogicalId(scheduleId);
+    assertDomainSeparatedSha256Id(sessionId, 'wls1');
+    return {
+      [KEY_NAME]: cursorPartition(appId, scheduleId),
+      [SORT_KEY_NAME]: `schedule-control/v1/login/${sessionId}`,
+    };
+  }
+
+  /** @param {{appId: string, scheduleId: string, sessionId: string}} input */
+  async function loginIndex(input) {
+    const key = loginKey(input.appId, input.scheduleId, input.sessionId);
+    const row = await db.get({
+      tableName: resolvedTableName,
+      keyName: KEY_NAME,
+      keyValue: key[KEY_NAME],
+      sortKeyName: SORT_KEY_NAME,
+      sortKeyValue: key[SORT_KEY_NAME],
+      consistentRead: true,
+    });
+    if (!row) return null;
+    assertScheduleOccurrenceId(row.occurrence_id);
+    if (
+      !hasSameCanonicalJson(row, { ...key, occurrence_id: row.occurrence_id })
+    ) {
+      throw new Error('Invalid schedule login index.');
+    }
+    return row.occurrence_id;
+  }
+
   /** @param {string} occurrenceId */
   async function readOccurrence(occurrenceId) {
     assertScheduleOccurrenceId(occurrenceId);
@@ -973,7 +1173,56 @@ export function createScheduleControl({
       sortKeyValue: OCCURRENCE_SORT_KEY,
       consistentRead: true,
     });
-    return record ? occurrenceFromRecord(record) : null;
+    if (!record) return null;
+    const occurrence = occurrenceFromRecord(record);
+    const sessionId = occurrence.cause.loginSessionId;
+    if (
+      occurrence.occurrenceId !== occurrenceId ||
+      (sessionId &&
+        (await loginIndex({ ...occurrence, sessionId })) !== occurrenceId)
+    ) {
+      throw new Error('Schedule occurrence does not match its index.');
+    }
+    return occurrence;
+  }
+
+  /** @param {{appId: string, scheduleId: string, sessionId: string}} input */
+  async function getLoginOccurrence(input) {
+    const id = await loginIndex(input);
+    if (!id) return null;
+    const receipt = await readOccurrence(id);
+    if (
+      receipt?.appId !== input.appId ||
+      receipt.scheduleId !== input.scheduleId ||
+      receipt.cause.loginSessionId !== input.sessionId
+    ) {
+      throw new Error('Unverified schedule login occurrence.');
+    }
+    return receipt;
+  }
+
+  /**
+   * Validate the saved login even when a new binding or a later calendar
+   * occurrence hides it from `last`. readOccurrence checks the session index.
+   * @param {Readonly<Record<string, any>>} cursor
+   */
+  async function getCursorLogin(cursor) {
+    const id = cursor.loginOccurrenceId ?? cursor.priorLoginOccurrenceId;
+    if (!id) return null;
+    const receipt = await readOccurrence(id);
+    if (
+      !receipt?.cause.loginMode ||
+      receipt.appId !== cursor.appId ||
+      receipt.scheduleId !== cursor.scheduleId ||
+      (cursor.priorLoginOccurrenceId
+        ? receipt.scheduledAt > cursor.activationBoundary
+        : receipt.definitionId !== cursor.definitionId ||
+          receipt.revisionId !== cursor.revisionId ||
+          receipt.scheduledAt !== cursor.loginScheduledAt)
+    ) {
+      throw new Error('Cannot verify the schedule login cursor.');
+    }
+    return receipt;
   }
 
   /** @param {{appId: string, scheduleId: string}} input */
@@ -1027,6 +1276,7 @@ export function createScheduleControl({
           activationBoundary: floorScheduleMinute(effectiveObservedAt),
           horizon: floorScheduleMinute(effectiveObservedAt),
           version: current ? current.version + 1 : 1,
+          ...priorLogin(current),
           updatedAt: effectiveObservedAt,
         });
     if (sameDefinition) {
@@ -1054,7 +1304,18 @@ export function createScheduleControl({
         throw error;
       }
     }
-    const coordinatorAdmission = await prepareCoordinatorAdmission(appId);
+    const coordinatorAdmission = await prepareCoordinatorAdmission(
+      appId,
+      revisionId,
+    );
+    // Resume verifies every cursor and handoff writes every new binding
+    // before reopening. A missing or different cursor here means lost
+    // evidence; first activation would silently discard the missed window.
+    if (isLocalAdmission(coordinatorAdmission.barrier)) {
+      throw new Error(
+        `Cannot verify the selected schedule cursor: ${scheduleId}`,
+      );
+    }
     const admissionFence = await getLocalApplicationRunCreationFence({
       db,
       tableName: resolvedTableName,
@@ -1154,6 +1415,8 @@ export function createScheduleControl({
       }
       return Object.freeze({ applied: false, cursor: expected });
     }
+    // Keep the last login proof even when no calendar slot was due. It
+    // remains inspectable and corroborates the per-session index on restart.
     const next = normalizeCursor({
       ...expected,
       horizon: throughInclusive,
@@ -1162,6 +1425,7 @@ export function createScheduleControl({
     });
     const coordinatorAdmission = await prepareCoordinatorAdmission(
       expected.appId,
+      expected.revisionId,
     );
     const admissionFence = await getLocalApplicationRunCreationFence({
       db,
@@ -1282,11 +1546,18 @@ export function createScheduleControl({
       input?.throughInclusive,
       'prepareWorkflowAdmission.throughInclusive',
     );
+    const loginOnly = cause.loginMode === 'only';
     if (
       cause.scheduleId !== cursor.scheduleId ||
       cause.definitionId !== cursor.definitionId ||
       cause.scheduledAt !== scheduledAt ||
-      scheduledAt <= cursor.horizon ||
+      (cause.loginMode &&
+        (!resolvedCoordinatorAuthority || scheduledAt !== throughInclusive)) ||
+      (loginOnly
+        ? scheduledAt < cursor.horizon ||
+          scheduledAt !== throughInclusive ||
+          input.skipped !== null
+        : scheduledAt <= cursor.horizon) ||
       scheduledAt > throughInclusive
     ) {
       throw new TypeError(
@@ -1297,7 +1568,7 @@ export function createScheduleControl({
       (throughInclusive - cursor.horizon) / SCHEDULE_MINUTE_MS;
     if (
       !Number.isSafeInteger(scannedMinuteCount) ||
-      scannedMinuteCount < 1 ||
+      scannedMinuteCount < (loginOnly ? 0 : 1) ||
       scannedMinuteCount > SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES
     ) {
       throw new TypeError(
@@ -1315,7 +1586,11 @@ export function createScheduleControl({
       input.observedAt ?? now(),
       'prepareWorkflowAdmission.observedAt',
     );
-    if (observedAt < cursor.updatedAt || observedAt < throughInclusive) {
+    if (
+      observedAt < cursor.updatedAt ||
+      observedAt < throughInclusive ||
+      (loginOnly && floorScheduleMinute(observedAt) !== throughInclusive)
+    ) {
       throw new TypeError(
         'prepareWorkflowAdmission.observedAt must not precede cursor updatedAt or throughInclusive.',
       );
@@ -1361,9 +1636,17 @@ export function createScheduleControl({
       mode = /** @type {'create'} */ ('create');
       const coordinatorAdmission = await prepareCoordinatorAdmission(
         cursor.appId,
+        cursor.revisionId,
       );
+      const { priorLoginOccurrenceId: _prior, ...currentBinding } = cursor;
       const nextCursor = normalizeCursor({
-        ...cursor,
+        ...(cause.loginMode ? currentBinding : cursor),
+        ...(cause.loginMode
+          ? {
+              loginOccurrenceId: cause.occurrenceId,
+              loginScheduledAt: scheduledAt,
+            }
+          : {}),
         horizon: throughInclusive,
         version: cursor.version + 1,
         updatedAt: observedAt,
@@ -1385,6 +1668,23 @@ export function createScheduleControl({
           record: occurrenceRecord(occurrence),
           conditions: [notExists(SORT_KEY_NAME)],
         }),
+        ...(cause.loginSessionId
+          ? [
+              deepFreeze({
+                keyName: KEY_NAME,
+                sortKeyName: SORT_KEY_NAME,
+                record: {
+                  ...loginKey(
+                    cursor.appId,
+                    cursor.scheduleId,
+                    cause.loginSessionId,
+                  ),
+                  occurrence_id: cause.occurrenceId,
+                },
+                conditions: [notExists(SORT_KEY_NAME)],
+              }),
+            ]
+          : []),
       ]);
     }
     const prepared = Object.freeze({ mode, occurrence });
@@ -1418,6 +1718,8 @@ export function createScheduleControl({
     advance,
     prepareWorkflowAdmission,
     getOccurrence,
+    getLoginOccurrence,
+    getCursorLogin,
   });
 }
 

@@ -4,6 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  appendFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -199,39 +200,100 @@ async function waitFor(probe, label, worker) {
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
+/** @param {ReturnType<typeof createFixture>} fixture @param {ReturnType<typeof startWorker>} worker */
+async function waitForReady(fixture, worker) {
+  // Only proceed through the host: the test process must not race the
+  // resident's startup with its own native open.
+  await waitFor(
+    async () => await findLocalStoreHost({ storePath: fixture.controlPath }),
+    'the resident store host',
+    worker,
+  );
+  const serviceId = createLedgerServiceId({ appId: APP_ID });
+  await waitFor(
+    async () =>
+      await withExecutionLedger(
+        async (_ledger, context) => {
+          const lifecycle = await createLedgerServiceLifecycle({
+            db: context.db,
+            tableName: context.tableName,
+          }).get({ serviceId });
+          return lifecycle?.status === LedgerServiceLifecycleStatus.READY
+            ? true
+            : undefined;
+        },
+        { readOnly: true, configuration: fixture.configuration },
+      ).catch(() => undefined),
+    'resident READY',
+    worker,
+  );
+  return serviceId;
+}
+
 describe('operator reads while a resident hosts its control store', () => {
+  testOnUnix(
+    'source admission reports the selected revision even without schedules or a live worker',
+    async () => {
+      const fixture = createFixture();
+      const worker = startWorker(fixture);
+      const admission = (/** @type {string[]} */ ...args) =>
+        runCli(fixture, [
+          'ops',
+          'admission',
+          ...args,
+          '--dir',
+          fixture.appDir,
+          '--json',
+        ]);
+      try {
+        await waitForReady(fixture, worker);
+        const before = admission('status');
+        expect(before).toMatchObject({
+          version: 0,
+          selectedRevisionId: null,
+          schedules: [],
+        });
+        const close = () => admission('pause', '--if-version', '0');
+        const paused = close();
+        expect(paused).toMatchObject({ state: 'CLOSED', version: 1 });
+        expect(close()).toEqual(paused);
+        expect(admission('resume', '--if-version', '1')).toMatchObject({
+          state: 'OPEN',
+          version: 2,
+        });
+        expect(controlStoreOpens(fixture)).toEqual([]);
+        worker.child.kill('SIGTERM');
+        expect(await worker.exited).toMatchObject({ code: 0, signal: null });
+        appendFileSync(
+          join(fixture.appDir, 'activity.js'),
+          '\nexport const nextRevision = true;\n',
+        );
+        const next = admission('status');
+        expect(next.revisionId).not.toBe(before.revisionId);
+        expect(next.selectedRevisionId).toBe(before.revisionId);
+        expect(next.lifecycle.status).toBe('STOPPED');
+        expect(controlStoreOpens(fixture).length).toBeGreaterThan(0);
+      } finally {
+        if (
+          worker.child.exitCode === null &&
+          worker.child.signalCode === null
+        ) {
+          worker.child.kill('SIGKILL');
+        }
+        await worker.exited.catch(() => undefined);
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
   testOnUnix(
     'route through the resident without opening the store and match direct output',
     async () => {
       const fixture = createFixture();
       const worker = startWorker(fixture);
       try {
-        // Only proceed through the host: the test process must not race the
-        // resident's startup with its own native open.
-        await waitFor(
-          async () =>
-            await findLocalStoreHost({ storePath: fixture.controlPath }),
-          'the resident store host',
-          worker,
-        );
-        const serviceId = createLedgerServiceId({ appId: APP_ID });
-        await waitFor(
-          async () =>
-            await withExecutionLedger(
-              async (_ledger, context) => {
-                const lifecycle = await createLedgerServiceLifecycle({
-                  db: context.db,
-                  tableName: context.tableName,
-                }).get({ serviceId });
-                return lifecycle?.status === LedgerServiceLifecycleStatus.READY
-                  ? true
-                  : undefined;
-              },
-              { readOnly: true, configuration: fixture.configuration },
-            ).catch(() => undefined),
-          'resident READY',
-          worker,
-        );
+        const serviceId = await waitForReady(fixture, worker);
         const residentPid = worker.child.pid;
 
         const accepted = submit(fixture, 'hosted-first');
@@ -370,7 +432,8 @@ describe('operator reads while a resident hosts its control store', () => {
           // The defect itself: any native open here opened and closed the
           // live resident's store from another process.
           expect(controlStoreOpens(fixture)).toEqual([]);
-          expect(second.status).toBe(1);
+          expect(second.status).toBe(78);
+          expect(second.stderr).toContain('recovery-required');
           expect(second.stderr).toContain(
             'Local service session is already active',
           );

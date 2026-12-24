@@ -6,6 +6,7 @@ import { LOCAL_APP_DATA_ROOT_ENVIRONMENT_VARIABLE } from '../local-app-storage.j
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
 import { createWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
 import { LocalServiceSessionActiveError } from '../local-service-session.js';
+import { LocalStoreHeldError } from '../local-store-host.js';
 import {
   runLocalResidentActivityService,
   startLocalDurableManifestWorkflow,
@@ -24,7 +25,15 @@ import { renderTerminalSafeJson } from './terminal-safe-json.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 200;
 const DEFAULT_OWNER_RETRY_INTERVAL_MS = 500;
-const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
+// A blocked workflow is not terminal. Release a temporary owner so an
+// operator can acquire the exclusive store needed for reconciliation.
+const STOP_FOLLOWING_STATUSES = new Set([
+  'BLOCKED',
+  'COMPLETED',
+  'FAILED',
+  'CANCELLED',
+  'RETIRED_UNKNOWN',
+]);
 
 /**
  * @typedef DurableWorkflowRunOutput
@@ -60,7 +69,7 @@ const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
+ * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, foregroundRunId: string, signal: AbortSignal}) => Promise<unknown> | unknown} DurableWorkflowForegroundWorker
  */
 
 /**
@@ -260,9 +269,11 @@ function waitForPoll(milliseconds, signal) {
  * @returns {boolean} - Whether another healthy local resident owns the app.
  */
 function isResidentAlreadyActive(error) {
+  // Only a live endpoint or store-holder conflict warrants a follower retry.
+  // A startup error can have the same name without another owner present.
   return (
     error instanceof LocalServiceSessionActiveError ||
-    (error instanceof Error && error.name === 'LocalServiceSessionActiveError')
+    error instanceof LocalStoreHeldError
   );
 }
 
@@ -270,7 +281,7 @@ function isResidentAlreadyActive(error) {
  * Keep trying to host execution while no resident owns the app. An ownership
  * conflict is the follower path, not a failure; if that resident exits before
  * the selected run completes, one waiting foreground process can take over.
- * @param {{execution: import('../durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal, runWorker: DurableWorkflowForegroundWorker, retryIntervalMs: number}} options - Driver inputs.
+ * @param {Parameters<DurableWorkflowForegroundWorker>[0] & {runWorker: DurableWorkflowForegroundWorker, retryIntervalMs: number}} options - Driver inputs.
  * @returns {Promise<void>} - Resolves only after foreground stop.
  */
 async function driveOrFollow(options) {
@@ -278,6 +289,7 @@ async function driveOrFollow(options) {
     try {
       await options.runWorker({
         execution: options.execution,
+        foregroundRunId: options.foregroundRunId,
         signal: options.signal,
       });
       if (!options.signal.aborted) {
@@ -521,12 +533,13 @@ export function createDurableWorkflowRunCommand(options) {
                 : `✓ ${step.stepId} — committed`,
             );
           }
-          if (TERMINAL_STATUSES.has(baseline.snapshot.status)) {
+          if (STOP_FOLLOWING_STATUSES.has(baseline.snapshot.status)) {
             terminalOutput = baseline;
           }
           if (!terminalOutput && !drain.signal.aborted) {
             driver = driveOrFollow({
               execution,
+              foregroundRunId: runId,
               signal: drain.signal,
               runWorker,
               retryIntervalMs: ownerRetryIntervalMs,
@@ -557,7 +570,7 @@ export function createDurableWorkflowRunCommand(options) {
               seenOutputs.add(step.stepId);
               output.progress(`✓ ${step.stepId} — committed`);
             }
-            if (TERMINAL_STATUSES.has(current.snapshot.status)) {
+            if (STOP_FOLLOWING_STATUSES.has(current.snapshot.status)) {
               terminalOutput = current;
               break;
             }
@@ -608,6 +621,24 @@ export function createDurableWorkflowRunCommand(options) {
           `Paused ${commandOptions.name} without cancelling durable work. Resume with: ${resumeCommand}`,
         );
         processRef.exitCode = interruptedBy === 'SIGINT' ? 130 : 143;
+        return;
+      }
+      if (terminalOutput?.snapshot.status === 'BLOCKED') {
+        output.failure(
+          new Error(
+            `Durable run ${runId} is BLOCKED. Inspect the uncertain attempt before recovery.`,
+          ),
+        );
+        processRef.exitCode = 1;
+        return;
+      }
+      if (terminalOutput?.snapshot.status === 'RETIRED_UNKNOWN') {
+        output.failure(
+          new Error(
+            `Durable run ${runId} was retired with an unknown outcome.`,
+          ),
+        );
+        processRef.exitCode = 1;
         return;
       }
       if (!terminalOutput?.terminal) {

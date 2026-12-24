@@ -610,9 +610,16 @@ describe('SeaBuild', () => {
         handledOuterBinary[
           outerFuseOffset + NODE_SEA_SENTINEL_FUSE.length + 1
         ] = '1'.charCodeAt(0);
-        await expect(fsp.readFile(nodeBinaryPath)).resolves.toEqual(
-          Buffer.concat([handledOuterBinary, sectionPrefix, generatedBlob]),
-        );
+        // Compare the entire 1 MiB boundary fixture without recursively
+        // enumerating a million byte properties in the test runner.
+        const expectedBinary = Buffer.concat([
+          handledOuterBinary,
+          sectionPrefix,
+          generatedBlob,
+        ]);
+        expect(
+          (await fsp.readFile(nodeBinaryPath)).equals(expectedBinary),
+        ).toBe(true);
         expect(inject).toHaveBeenCalledWith(
           nodeBinaryPath,
           'NODE_SEA_BLOB',

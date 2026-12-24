@@ -215,6 +215,127 @@ describe('MacOSBinarySignature', () => {
     }
   });
 
+  it('pins the certificate and logical app across rebuilds and rollback', async () => {
+    const sourceDir = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-pinned-signing-'),
+    );
+    const binaryPath = path.join(sourceDir, 'app');
+    execFileOutput.mockResolvedValue({
+      stdout: `1) ${'F'.repeat(40)} "Other"\n2) ${IDENTITY_HASH} "Synthetic Identity"\n`,
+      stderr: '',
+    });
+    try {
+      const { default: MacOSBinarySignature } = await import(SIGNATURE_IMPORT);
+      for (const [appId, bytes] of [
+        ['demo', 'v1'],
+        ['demo', 'v2'],
+        ['demo', 'v1'],
+        ['other-demo', 'v1'],
+      ]) {
+        await fsp.writeFile(binaryPath, bytes);
+        const signature = new MacOSBinarySignature({
+          name: 'build-target',
+          dependsOn: [/** @type {any} */ (createGenerationBuild(binaryPath))],
+          credentials: { identityHash: IDENTITY_HASH.toLowerCase() },
+          properties: { binaryPath, appId },
+        });
+        await signature.signBinary();
+        expect(signature.get('signingResult')).toEqual({
+          mode: 'identity',
+          signer: `Synthetic Identity [${IDENTITY_HASH}]`,
+        });
+      }
+      const calls = runCmd.mock.calls.filter(
+        ([cmd, args]) => cmd === 'codesign' && args.includes('--sign'),
+      );
+      expect(
+        calls.map(([, args]) => args[args.indexOf('--identifier') + 1]),
+      ).toEqual([
+        'io.wharfie.app.demo',
+        'io.wharfie.app.demo',
+        'io.wharfie.app.demo',
+        'io.wharfie.app.other-demo',
+      ]);
+      for (const [, args] of calls) {
+        expect(args[args.indexOf('--sign') + 1]).toBe(IDENTITY_HASH);
+        expect(args).not.toContain('--keychain');
+      }
+      expect(runCmd.mock.calls.some(([cmd]) => cmd === 'security')).toBe(false);
+    } finally {
+      await fsp.rm(sourceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never falls back to ad-hoc signing or publishes unverified pinned signatures', async () => {
+    const sourceDir = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-failed-signing-'),
+    );
+    const binaryPath = path.join(sourceDir, 'app');
+    const build = createGenerationBuild(binaryPath);
+    try {
+      await fsp.writeFile(binaryPath, 'demo');
+      const { default: MacOSBinarySignature } = await import(SIGNATURE_IMPORT);
+      const sign = async (/** @type {string} */ identityHash, appId = 'demo') =>
+        new MacOSBinarySignature({
+          name: 'pinned',
+          dependsOn: [/** @type {any} */ (build)],
+          credentials: { identityHash },
+          properties: { binaryPath, appId },
+        }).signBinary();
+      for (const invalid of [
+        '-',
+        '',
+        'Any Name',
+        'A'.repeat(39),
+        `${IDENTITY_HASH}\n`,
+      ]) {
+        await expect(sign(invalid)).rejects.toThrow(/fingerprint/);
+      }
+      await expect(sign(IDENTITY_HASH, 'bad.id')).rejects.toThrow(/logical ID/);
+      expect(execFileOutput).not.toHaveBeenCalled();
+      for (const count of [0, 2]) {
+        execFileOutput.mockResolvedValueOnce({
+          stdout: `1) ${IDENTITY_HASH} "Test"\n`.repeat(count),
+        });
+        await expect(sign(IDENTITY_HASH)).rejects.toThrow(/exactly one/);
+      }
+      expect(runCmd).not.toHaveBeenCalled();
+      execFileOutput.mockResolvedValueOnce({
+        stdout: `1) ${IDENTITY_HASH} "Test"\n`,
+      });
+      runCmd.mockImplementation(async (_cmd, args) => {
+        if (args[0] === '--verify')
+          throw new Error('post-sign requirement mismatch');
+      });
+      await expect(sign(IDENTITY_HASH)).rejects.toThrow(/requirement mismatch/);
+      expect(build.advanceSuccessfulBuildEvidence).not.toHaveBeenCalled();
+    } finally {
+      await fsp.rm(sourceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires the selected fingerprint on an imported certificate before signing', async () => {
+    const { default: MacOSBinarySignature } = await import(SIGNATURE_IMPORT);
+    const signature = new MacOSBinarySignature({
+      name: 'imported',
+      properties: { binaryPath: '/unused', appId: 'demo' },
+      credentials: { identityHash: IDENTITY_HASH },
+    });
+    execFileOutput.mockResolvedValueOnce({
+      stdout: `1) ${'C'.repeat(40)} "Matching Name"\n`,
+    });
+    await expect(
+      signature.resolveCodeSigningIdentity('private.keychain-db'),
+    ).rejects.toThrow(/does not match/);
+    execFileOutput.mockResolvedValueOnce({
+      stdout: `1) ${IDENTITY_HASH} "Matching Name"\n`,
+    });
+    await expect(
+      signature.resolveCodeSigningIdentity('private.keychain-db'),
+    ).resolves.toBe(IDENTITY_HASH);
+    expect(runCmd).not.toHaveBeenCalled();
+  });
+
   it('retains only the public identity name and hash after identity signing', async () => {
     const sourceDir = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-identity-result-'),

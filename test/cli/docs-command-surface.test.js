@@ -718,6 +718,7 @@ describe('docs command surface', () => {
       options: [
         '--output-dir',
         '--target',
+        '--macos-signing-identity',
         '--self-deployable',
         '--json',
         '--no-pretty',
@@ -780,6 +781,19 @@ describe('docs command surface', () => {
 
     const packagedOperator = createPackagedOperatorProgram();
     expect(packagedOperator.name()).toBe('wharfie');
+    for (const operator of [sourceOps, packagedOperator]) {
+      expectCommandShape(findCommand(operator, 'admission'), {
+        name: 'admission',
+        arguments: [{ name: 'action', required: true, variadic: false }],
+        options: [
+          '--if-version',
+          '--from-revision',
+          '--reset-schedule',
+          '--json',
+          ...(operator === sourceOps ? ['--dir'] : []),
+        ],
+      });
+    }
     expectCommandShape(findCommand(packagedOperator, 'run'), {
       name: 'run',
       arguments: [{ name: 'appArgs', required: false, variadic: true }],
@@ -814,7 +828,7 @@ describe('docs command surface', () => {
     });
     expectCommandShape(findCommand(packagedOperator, 'worker'), {
       name: 'worker',
-      options: [],
+      options: ['--enroll-supervisor', '--supervised'],
     });
     expectCommandShape(findCommand(packagedOperator, 'list'), {
       name: 'list',

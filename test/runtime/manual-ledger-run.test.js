@@ -14,6 +14,9 @@ import {
   createExecutionLedger,
 } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+import WharfieFunction from '../../src/core/resources/builds/function.js';
+import { getActivityAttemptProtocolSymbol } from '../../src/core/runtime/activity-attempt.js';
+import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import {
@@ -2168,6 +2171,50 @@ describe('manual ledger activity runner', () => {
     });
   });
 
+  it.each([
+    {
+      stage: 'startup',
+      startFrame: 'not-sent',
+      exitClass: 'zero',
+      codeString: `require('node:process').exit(0)`,
+    },
+    {
+      stage: 'execution',
+      startFrame: 'sent',
+      exitClass: 'nonzero',
+      codeString: `globalThis[Symbol.for(${JSON.stringify(getActivityAttemptProtocolSymbol('work'))})] =
+      () => require('node:process').exit(17)`,
+    },
+  ])(
+    'reports a worker exit during $stage without inferring a terminal',
+    async ({ stage, startFrame, exitClass, codeString }) => {
+      await withLedger(async (ledger) => {
+        const options = runOptions(ledger, {
+          executeAttempt: (/** @type {unknown} */ start) =>
+            WharfieFunction.runPreparedActivityAttempt(
+              'work',
+              { codeString },
+              start,
+            ),
+        });
+        await runManualLedgerActivity(options);
+        const rebuilt = await ledger.rebuildRun(options.runId);
+        if (!rebuilt) throw new Error('Expected a retained manual run.');
+        const view = createExecutionLedgerOperatorView(rebuilt);
+        expect(view.run.status).toBe('BLOCKED');
+        expect(view.attempts[0].diagnostic).toEqual({
+          schemaVersion: 1,
+          category: 'worker-exit',
+          stage,
+          startFrame,
+          terminalFrame: 'none',
+          elapsedMs: expect.any(Number),
+          exitClass,
+        });
+      });
+    },
+  );
+
   it('marks a started local failure uncertain and never re-dispatches it', async () => {
     await withLedger(async (ledger) => {
       let calls = 0;
@@ -2703,6 +2750,16 @@ describe('manual ledger activity runner', () => {
       const recovered = await recoverManualLedgerActivity({
         ledger,
         runId: options.runId,
+      });
+      const rebuilt = await ledger.rebuildRun(options.runId);
+      if (!rebuilt) throw new Error('Expected a recovered manual run.');
+      expect(
+        createExecutionLedgerOperatorView(rebuilt).attempts[0].diagnostic,
+      ).toEqual({
+        schemaVersion: 1,
+        category: 'operator-recovery-after-start',
+        startFrame: 'unknown',
+        terminalFrame: 'unknown',
       });
       expect(recovered).toMatchObject({
         found: true,

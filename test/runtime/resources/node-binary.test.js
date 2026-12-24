@@ -493,8 +493,12 @@ describe('NodeBinary', () => {
             'utf8',
           ),
         ).resolves.toBe('untouched');
-        if (platform === 'linux')
-          expect((await fsp.stat(fixture.binaryPath)).mode & 0o111).toBe(0o111);
+        if (platform === 'linux') {
+          // Both fixture creation and extraction honor a private build umask.
+          expect((await fsp.stat(fixture.binaryPath)).mode & 0o111).toBe(
+            0o111 & ~process.umask(),
+          );
+        }
       } finally {
         await fsp.rm(fixture.root, { recursive: true, force: true });
       }

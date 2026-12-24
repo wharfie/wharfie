@@ -41,6 +41,7 @@ import {
   createBuiltinManagedEffectCatalog,
   createBuiltinManagedEffectReconciliationCatalog,
 } from '../../src/core/runtime/effects/builtin-catalog.js';
+import { createLocalWriterFence } from '../../src/core/runtime/local-writer-fence.js';
 import { executeManagedEffectSuccessorRun } from '../../src/core/runtime/managed-effect-successor.js';
 import { MANUAL_LEDGER_INVOCATION_ID } from '../../src/core/runtime/manual-ledger-run.js';
 import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
@@ -1115,6 +1116,61 @@ describe('managed-effect successor dedicated lifecycle', () => {
       attempts: [],
       effects: [],
     });
+  });
+
+  test('a newly authorized successor fences unrelated writers even before its first attempt', async () => {
+    const harness = await createHarness('successor-fence');
+    const source = await seedNotAppliedSource(harness, 'successor-fence');
+    const { authority } = await createCoordinatorAuthority(harness).acquire({
+      appId: APP_ID,
+      coordinatorId: 'writer-test',
+      requestId: 'acquire-writer',
+    });
+    harness.ledger = harness.ledger.bindCoordinatorAuthority(authority);
+    const identity = {
+      appId: APP_ID,
+      revisionId: REVISION_ID,
+      manifest: {
+        activities: {
+          'never-replay-source': { uncertainty: { writerGroup: 'settings' } },
+          independent: { uncertainty: { writerGroup: 'pages' } },
+          audit: { uncertainty: 'read-only' },
+        },
+      },
+    };
+    const fence = await createLocalWriterFence(harness.ledger, identity);
+    if (!fence) throw new Error('Expected writer exclusion.');
+    expect(fence.allows('never-replay-source')).toBe(false);
+    expect(fence.allows('independent')).toBe(true);
+    const handoff = await authorizeSuccessor(
+      harness,
+      source.runId,
+      SOURCE_EFFECT_ID,
+      'pending-successor',
+    );
+    const runId = handoff.authorization.target.runId;
+    expect(await harness.ledger.rebuildRun(runId)).toMatchObject({
+      run: { status: 'RUNNING', trigger: { kind: 'effect-successor' } },
+      attempts: [],
+    });
+    await fence.refresh(runId);
+    expect(fence.allows('audit')).toBe(true);
+    expect(fence.allows('independent')).toBe(false);
+    const startup = await createLocalWriterFence(harness.ledger, identity);
+    expect(startup?.allows('independent')).toBe(false);
+    expect(startup?.allows('audit')).toBe(true);
+    const executed = await executeManagedEffectSuccessorRun({
+      ledger: harness.ledger,
+      authorization: handoff.authorization,
+      request: handoff.request,
+      catalog: harness.catalog,
+      actor: ACTOR,
+      createFencingToken: () => 'successor-fence',
+    });
+    expect(executed.outcome.disposition).toBe('completed');
+    await fence.refresh(runId);
+    expect(fence.allows('independent')).toBe(true);
+    expect(fence.allows('never-replay-source')).toBe(false);
   });
 
   test('target-only runtime dispatches exactly once and never re-enters generic lifecycle events', async () => {

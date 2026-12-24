@@ -247,6 +247,10 @@ export function createPackageCommand(dependencies = {}) {
       [],
     )
     .option(
+      '--macos-signing-identity <fingerprint>',
+      'Sign macOS artifacts with this exact keychain certificate and a stable per-app identifier',
+    )
+    .option(
       '--self-deployable',
       'Embed an authenticated Linux SEA for single-node cloud deployment',
     )
@@ -271,6 +275,15 @@ export function createPackageCommand(dependencies = {}) {
             dir: resolvedDir,
             outputDir: options.outputDir,
             targetFilters: Array.isArray(options.target) ? options.target : [],
+            ...(options.macosSigningIdentity !== undefined
+              ? {
+                  build: {
+                    signing: {
+                      macos: { identityHash: options.macosSigningIdentity },
+                    },
+                  },
+                }
+              : {}),
             ...(onProgress ? { onProgress } : {}),
           };
           if (!options.selfDeployable) {

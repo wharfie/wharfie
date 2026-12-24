@@ -42,6 +42,7 @@ import {
   validateApplicationStateReadinessRecord,
 } from '../../lib/db/tables/application-state-readiness.js';
 import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../effects/application-state.js';
+import { localActivityWorkerGuard } from '../activity-worker-guard.js';
 import { sortCanonicalJsonValue } from '../canonical-order.js';
 import {
   applicationStateSnapshotTransportMatches,
@@ -529,7 +530,7 @@ export async function withExecutionLedger(handler, options = {}) {
  * perspective; every earlier or concurrent mutation was still fenced in the
  * same durable transaction.
  * @template T
- * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean}, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
+ * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean}, predecessor?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
  * @returns {Promise<T>} - Handler result after graceful authority release.
  */
 export async function withExecutionLedgerCoordinatorAuthority(options) {
@@ -558,12 +559,32 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
     db: options.context.db,
     tableName: options.context.tableName,
   });
-  const acquisition = await authorityStore.acquire({
-    appId: options.appId,
-    coordinatorId: options.coordinatorId,
-    requestId: `coordinator-authority:acquire:${options.coordinatorId}`,
-  });
+  const predecessor = options.predecessor;
+  let acquisition;
+  if (predecessor !== undefined) {
+    // Only the opt-in local service needs the destination and OS probes.
+    const { consumeSupervisedPredecessor } =
+      await import('../services/local-resident-supervision.js');
+    acquisition = await authorityStore.takeover({
+      appId: options.appId,
+      coordinatorId: options.coordinatorId,
+      requestId: `local-supervised:takeover:${options.coordinatorId}`,
+      observedAuthority: consumeSupervisedPredecessor(
+        predecessor,
+        options.context,
+      ),
+      confirmAuthorityReplacement: true,
+    });
+  } else {
+    acquisition = await authorityStore.acquire({
+      appId: options.appId,
+      coordinatorId: options.coordinatorId,
+      requestId: `coordinator-authority:acquire:${options.coordinatorId}`,
+    });
+  }
   const authority = acquisition.authority;
+  /** @type {import('../activity-worker-guard.js').LocalActivityWorkerGuard} */
+  const workerGuard = new AbortController();
 
   /** @type {T | undefined} */
   let result;
@@ -572,10 +593,22 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
   let handlerFailed = false;
   try {
     const boundLedger = options.ledger.bindCoordinatorAuthority(authority);
-    result = await options.handler(boundLedger, authority);
+    result = await localActivityWorkerGuard.run(workerGuard, () =>
+      options.handler(boundLedger, authority),
+    );
   } catch (error) {
     handlerFailed = true;
     handlerError = error;
+  }
+
+  // A stopped host session is not proof of a stopped worker. Preserve ACTIVE
+  // for inspected recovery, even when a late exit races ledger settlement.
+  if (workerGuard.signal.aborted) {
+    const failure = workerGuard.signal.reason;
+    if (handlerFailed && handlerError !== failure) {
+      throw new AggregateError([failure, handlerError], failure.message);
+    }
+    throw failure;
   }
 
   /** @type {unknown} */
@@ -583,7 +616,9 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
   try {
     await authorityStore.release({
       authority,
-      requestId: `coordinator-authority:release:${options.coordinatorId}`,
+      requestId:
+        workerGuard.supervisedReleaseId ??
+        `coordinator-authority:release:${options.coordinatorId}`,
     });
   } catch (error) {
     if (!(error instanceof CoordinatorAuthorityStaleError)) {

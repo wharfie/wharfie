@@ -579,6 +579,26 @@ describe('application package command receipt', () => {
       expect(output.slice(0, -1)).not.toContain('\n');
     }
   });
+  it('routes a pinned macOS signer only through the packaging request', async () => {
+    const result = makePackageResult();
+    const packageApplication = jest.fn(
+      async (/** @type {Record<string, any>} */ _options) => result,
+    );
+    const writeOutput = jest.fn((/** @type {string} */ _value) => undefined);
+    const command = createPackageCommand({ packageApplication, writeOutput });
+    const fingerprint = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01';
+    await command.parseAsync(
+      ['fixture-app', '--macos-signing-identity', fingerprint, '--json'],
+      { from: 'user' },
+    );
+    expect(packageApplication.mock.calls[0][0].build).toEqual({
+      signing: { macos: { identityHash: fingerprint } },
+    });
+    expect(JSON.parse(writeOutput.mock.calls[0][0])).toEqual(
+      createApplicationPackageReceipt(result),
+    );
+  });
+
   it('writes a concise human summary and durable next command by default', async () => {
     const result = makePackageResult(true);
     const packageApplication = jest.fn(
@@ -762,6 +782,8 @@ describe('application package command receipt', () => {
       [
         'fixture-app',
         '--self-deployable',
+        '--macos-signing-identity',
+        'B'.repeat(40),
         '--json',
         '--target',
         'darwin-arm64',
@@ -776,6 +798,7 @@ describe('application package command receipt', () => {
       dir: 'fixture-app',
       outputDir: undefined,
       targetFilters: ['darwin-arm64'],
+      build: { signing: { macos: { identityHash: 'B'.repeat(40) } } },
     });
     expect(JSON.parse(writeOutput.mock.calls[0][0])).toEqual(
       createApplicationPackageReceipt(result),

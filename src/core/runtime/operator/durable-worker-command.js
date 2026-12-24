@@ -1,7 +1,86 @@
 import { Command } from 'commander';
 
+import {
+  CoordinatorAuthorityConflictError,
+  CoordinatorAuthorityRecordError,
+  CoordinatorAuthorityRenewalUnknownError,
+  CoordinatorAuthorityRequestConflictError,
+  CoordinatorAuthorityStaleError,
+} from '../../lib/db/tables/coordinator-authority.js';
+import {
+  LedgerServiceOwnershipConflictError,
+  LedgerServiceOwnershipRecordError,
+} from '../../lib/db/tables/ledger-service-lifecycle.js';
+import {
+  LocalStoreBusyError,
+  LocalStoreLockError,
+} from '../../lib/db/lmdb-holder-lock.js';
+import { WorkerTerminationUnconfirmed } from '../activity-worker-guard.js';
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
+import {
+  LocalServiceSessionActiveError,
+  LocalServiceSessionEndpointError,
+} from '../local-service-session.js';
+import { LocalStoreHeldError } from '../local-store-host.js';
 import { runLocalResidentActivityService } from '../services/resident-activity-worker.js';
+import { ResidentScheduleOwnershipLostError } from '../services/resident-schedule-observer.js';
+import { LocalOwnerCommandError } from './local-owner-command.js';
+
+export const WORKER_RECOVERY_REQUIRED_EXIT = 78;
+
+/**
+ * Preserve the supervisor stop condition even if cleanup fails too. Never
+ * interpret a user error's text, name or code as proof about ownership.
+ * @param {unknown} error - Original worker or aggregate cleanup error.
+ * @returns {string | undefined} - Safe reason to inhibit automatic relaunch.
+ */
+function recoveryRequired(error) {
+  const errors = new Set([error]);
+  for (const item of errors) {
+    if (item instanceof WorkerTerminationUnconfirmed) {
+      return 'Activity worker exit unconfirmed.';
+    }
+    if (
+      item instanceof CoordinatorAuthorityConflictError ||
+      item instanceof CoordinatorAuthorityRecordError ||
+      item instanceof CoordinatorAuthorityRenewalUnknownError ||
+      item instanceof CoordinatorAuthorityRequestConflictError ||
+      item instanceof CoordinatorAuthorityStaleError
+    ) {
+      return 'Coordinator ownership is unresolved.';
+    }
+    if (
+      item instanceof LedgerServiceOwnershipConflictError ||
+      item instanceof LedgerServiceOwnershipRecordError ||
+      item instanceof ResidentScheduleOwnershipLostError ||
+      item instanceof LocalServiceSessionEndpointError ||
+      (item instanceof LocalOwnerCommandError &&
+        (item.kind === 'stale' || item.kind === 'unreachable')) ||
+      item instanceof LocalStoreLockError
+    ) {
+      return 'Local store ownership could not be verified.';
+    }
+    if (
+      item instanceof LocalStoreHeldError &&
+      typeof item.processId === 'number' &&
+      Number.isSafeInteger(item.processId) &&
+      item.processId > 0
+    ) {
+      return `Local service session is already active (pid ${item.processId}).`;
+    }
+    if (
+      item instanceof LocalStoreHeldError ||
+      item instanceof LocalStoreBusyError ||
+      item instanceof LocalServiceSessionActiveError
+    ) {
+      return 'Local service session is already active or the store is busy.';
+    }
+    if (item instanceof AggregateError) {
+      for (const cause of item.errors) errors.add(cause);
+    }
+  }
+  return undefined;
+}
 
 /**
  * @typedef DurableWorkerCommandOutput
@@ -25,7 +104,7 @@ import { runLocalResidentActivityService } from '../services/resident-activity-w
  */
 
 /**
- * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal}) => Promise<unknown> | unknown} ResidentActivityWorkerRunner
+ * @typedef {(options: {execution: import('../durable-activity-host.js').ManifestActivityExecution, signal: AbortSignal, supervision?: import('../services/local-resident-supervision.js').LocalSupervisorRequest}) => Promise<unknown> | unknown} ResidentActivityWorkerRunner
  */
 
 /**
@@ -123,8 +202,21 @@ export function createDurableWorkerCommand(options) {
       'Directory containing wharfie.app.js',
       defaultDir,
     );
+  } else {
+    command
+      .option(
+        '--enroll-supervisor <file>',
+        'Create a private supervisor binding for a clean local worker using only supervised helpers',
+      )
+      .option(
+        '--supervised <file>',
+        'Require the enrolled single-host worker binding and verify any stopped predecessor',
+      );
   }
   command.action(async (commandOptions) => {
+    const supervised =
+      commandOptions.enrollSupervisor !== undefined ||
+      commandOptions.supervised !== undefined;
     /** @type {DurableWorkerExecutionHandle | undefined} */
     let loaded;
     /** @type {unknown} */
@@ -163,7 +255,25 @@ export function createDurableWorkerCommand(options) {
       output.info(
         `Starting resident activity worker for app ${identity.appId}@${identity.revisionId}.`,
       );
-      await runWorker({ execution: loaded.execution, signal: shutdown.signal });
+      if (
+        commandOptions.enrollSupervisor !== undefined &&
+        commandOptions.supervised !== undefined
+      ) {
+        throw new Error('Choose enrollment or supervised startup.');
+      }
+      await runWorker({
+        execution: loaded.execution,
+        signal: shutdown.signal,
+        ...(supervised
+          ? {
+              supervision: {
+                file:
+                  commandOptions.enrollSupervisor ?? commandOptions.supervised,
+                enroll: commandOptions.enrollSupervisor !== undefined,
+              },
+            }
+          : {}),
+      });
       drained = true;
     } catch (error) {
       actionError = error;
@@ -184,6 +294,20 @@ export function createDurableWorkerCommand(options) {
     }
 
     if (actionError) {
+      const reason =
+        recoveryRequired(actionError) ||
+        (supervised
+          ? 'Supervised local ownership could not be verified.'
+          : undefined);
+      if (reason) {
+        output.failure(
+          new Error(
+            `recovery-required: ${reason} Stop automatic relaunch. Use coordinator inspect --json. Confirm all runners and helpers stopped and check writes before any inspected coordinator takeover.`,
+          ),
+        );
+        processRef.exitCode = WORKER_RECOVERY_REQUIRED_EXIT;
+        return;
+      }
       output.failure(actionError);
       processRef.exitCode = 1;
     } else if (drained) {

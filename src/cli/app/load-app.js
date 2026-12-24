@@ -24,7 +24,11 @@ const SOURCE_APP_KEYS = new Set(['id']);
 const SOURCE_CLI_KEYS = new Set(['entrypoint', 'durable']);
 const SOURCE_ENTRYPOINT_KEYS = new Set(['kind', 'path', 'export']);
 const SOURCE_DURABLE_CLI_KEYS = new Set(['workflow', 'export']);
-const SOURCE_ACTIVITY_KEYS = new Set(['entrypoint', 'externalPackages']);
+const SOURCE_ACTIVITY_KEYS = new Set([
+  'entrypoint',
+  'externalPackages',
+  'uncertainty',
+]);
 const SOURCE_EXTERNAL_PACKAGE_KEYS = new Set(['name', 'version']);
 
 /**
@@ -306,6 +310,9 @@ export async function compileAppManifest(sourceValue, options) {
           `${activityPath}.externalPackages`,
           schemaVersion,
         );
+      }
+      if (Object.hasOwn(activity, 'uncertainty')) {
+        compiledActivity.uncertainty = activity.uncertainty;
       }
       manifest.activities[activityId] = compiledActivity;
     }

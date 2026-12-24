@@ -78,7 +78,11 @@ function createSharedPackageOptions(options) {
     ...(options.outputDir !== undefined
       ? { outputDir: options.outputDir }
       : {}),
-    ...(options.build !== undefined ? { build: options.build } : {}),
+    // Only shared assets belong to the disposable Linux pass. The signing
+    // policy (and any private credentials) belongs to the operator build.
+    ...(options.build?.assets !== undefined
+      ? { build: { assets: options.build.assets } }
+      : {}),
     ...(options.onProgress !== undefined
       ? { onProgress: options.onProgress }
       : {}),
@@ -170,6 +174,7 @@ export async function packageSingleNodeSelfDeployableApp(options) {
 
     const operatorPackage = await packageLocalApp({
       ...createSharedPackageOptions(options),
+      ...(options.build !== undefined ? { build: options.build } : {}),
       ...(options.targetFilters !== undefined
         ? { targetFilters: options.targetFilters }
         : {}),

@@ -38,7 +38,12 @@ const TARGET_KEYS = new Set([
 ]);
 const EXACT_RELEASE_SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-const ACTIVITY_KEYS = new Set(['entrypoint', 'externalPackages']);
+const ACTIVITY_KEYS = new Set([
+  'entrypoint',
+  'externalPackages',
+  'uncertainty',
+]);
+const WRITER_GROUP_KEYS = new Set(['writerGroup']);
 const WEBHOOK_KEYS = new Set(['workflow', 'deliveryIdField']);
 const EXTERNAL_PACKAGE_KEYS = new Set(['name', 'version']);
 const NPM_PACKAGE_NAME_PATTERN =
@@ -319,12 +324,23 @@ export function validateAppManifest(value, valuePath = 'manifest') {
         `${valuePath}.activities must not be empty when provided.`,
       );
     }
+    let declaredPolicies = 0;
     for (const activityId of activityIds) {
       const activityPath = `${valuePath}.activities.${activityId}`;
       assertLogicalId(activityId, activityPath);
       const activity = manifest.activities[activityId];
       assertPlainObject(activity, activityPath);
       assertExactKeys(activity, ACTIVITY_KEYS, activityPath, schemaVersion);
+      if (Object.hasOwn(activity, 'uncertainty')) {
+        declaredPolicies += 1;
+        const policy = activity.uncertainty;
+        if (policy !== 'read-only') {
+          const label = `${activityPath}.uncertainty`;
+          assertPlainObject(policy, label);
+          assertExactKeys(policy, WRITER_GROUP_KEYS, label, schemaVersion);
+          assertLogicalId(policy.writerGroup, `${label}.writerGroup`);
+        }
+      }
       assertEntrypoint(
         activity.entrypoint,
         `${activityPath}.entrypoint`,
@@ -337,6 +353,11 @@ export function validateAppManifest(value, valuePath = 'manifest') {
           schemaVersion,
         );
       }
+    }
+    if (declaredPolicies && declaredPolicies !== activityIds.length) {
+      throw new TypeError(
+        'Declare uncertainty for every activity or omit it for all activities.',
+      );
     }
   }
   if (Object.prototype.hasOwnProperty.call(manifest, 'workflows')) {

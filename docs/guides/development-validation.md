@@ -52,9 +52,10 @@ downgrades. Rerun the frozen dependency, native packaging, and provider-boundary
 checks whenever changing this dependency graph.
 
 On December 5, 2026, the v0.0.18 publication stopped at this gate: the core
-range `tar@^7.5.20` had high-severity advisories fixed only in tar 8. The core
-package now depends on `tar@^8.1.3`, whose promise and web-stream API replaced
-the stream calls in extraction, listing, and archive creation.
+range `tar@^7.5.20` had high-severity advisories fixed only in tar 8. The
+move to tar 8 replaced the stream calls in extraction, listing, and archive
+creation with its promise and web-stream API. A fresh consumer may resolve a
+newer compatible version than the checkout lockfile.
 
 ## Development dependency overrides
 

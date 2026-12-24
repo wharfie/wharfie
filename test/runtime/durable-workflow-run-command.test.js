@@ -17,6 +17,8 @@ import {
   createApplicationRevision,
 } from '../../src/core/runtime/application-revision.js';
 import { createDurableWorkflowRunCommand } from '../../src/core/runtime/operator/durable-workflow-run-command.js';
+import { LocalServiceSessionActiveError } from '../../src/core/runtime/local-service-session.js';
+import { LocalStoreHeldError } from '../../src/core/runtime/local-store-host.js';
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
@@ -32,6 +34,7 @@ const WAIT_STEP_ID = 'wait-step';
 const FINAL_STEP_ID = 'say-hello';
 /** @typedef {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} ManifestActivityExecution */
 /** @typedef {Extract<ManifestActivityExecution, {kind: 'embedded'}>} EmbeddedExecution */
+/** @typedef {Parameters<import('../../src/core/runtime/operator/durable-workflow-run-command.js').DurableWorkflowForegroundWorker>[0]} ForegroundRequest */
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',
@@ -304,18 +307,12 @@ function retainedTimerStartResult(execution, name) {
 }
 
 function drainingWorker() {
-  return jest.fn(
-    async (
-      /** @type {{execution: ManifestActivityExecution, signal: AbortSignal}} */ {
-        signal,
-      },
-    ) => {
-      if (signal.aborted) return;
-      await new Promise((resolve) => {
-        signal.addEventListener('abort', resolve, { once: true });
-      });
-    },
-  );
+  return jest.fn(async (/** @type {ForegroundRequest} */ { signal }) => {
+    if (signal.aborted) return;
+    await new Promise((resolve) => {
+      signal.addEventListener('abort', resolve, { once: true });
+    });
+  });
 }
 
 /** @param {Record<string, any>} [options] */
@@ -515,6 +512,10 @@ describe('packaged foreground durable workflow run command', () => {
     });
     expect(runWorker).toHaveBeenCalledWith({
       execution,
+      foregroundRunId: createWorkflowRunId({
+        appId: APP_ID,
+        idempotencyKey: 'first-run',
+      }),
       signal: expect.any(AbortSignal),
     });
     expect(output.progress).toHaveBeenCalledWith(
@@ -552,6 +553,41 @@ describe('packaged foreground durable workflow run command', () => {
 
     expect(output.result).toHaveBeenCalledWith('Hello, Ada!', 'Hello, Ada!');
   });
+
+  it.each([true, false])(
+    'releases the store on BLOCKED without inventing a terminal (already blocked: %s)',
+    async (alreadyBlocked) => {
+      const execution = makeExecution();
+      const runWorker = drainingWorker();
+      const statuses = alreadyBlocked ? ['BLOCKED'] : ['RUNNING', 'BLOCKED'];
+      const { command, processRef, output } = makeCommand({
+        runWorker,
+        readRunOutput: async () => {
+          const status = statuses.shift();
+          if (!status) throw new Error('Polled a blocked run again.');
+          return rawOutput(execution, 'first-run', status);
+        },
+      });
+      await command.parseAsync([
+        'node',
+        'hello',
+        '--name',
+        'first-run',
+        '--',
+        'Ada',
+      ]);
+      expect(processRef.exitCode).toBe(1);
+      expect(output.failure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringMatching(/BLOCKED.*inspect/i),
+        }),
+      );
+      expect(output.result).not.toHaveBeenCalled();
+      expect(runWorker).toHaveBeenCalledTimes(alreadyBlocked ? 0 : 1);
+      if (!alreadyBlocked)
+        expect(runWorker.mock.calls[0][0].signal.aborted).toBe(true);
+    },
+  );
 
   it('reports retained steps when the exact named run is reopened', async () => {
     const execution = makeExecution();
@@ -745,48 +781,22 @@ describe('packaged foreground durable workflow run command', () => {
       `◷ ${WAIT_STEP_ID} — same durable timer, 5.0s remaining`,
     );
   });
-  it('follows an active resident and takes over if that owner exits', async () => {
-    const execution = makeExecution();
-    const output = makeOutput();
-    let workerCalls = 0;
-    /** @type {() => void} */
-    let markSecondWorkerStarted = () => {};
-    const secondWorkerStarted = new Promise((resolve) => {
-      markSecondWorkerStarted = () => resolve(true);
-    });
-    const runWorker = jest.fn(
-      async (
-        /** @type {{execution: ManifestActivityExecution, signal: AbortSignal}} */ {
-          signal,
-        },
-      ) => {
-        workerCalls += 1;
-        if (workerCalls === 1) {
-          const active = new Error('another resident owns this app');
-          active.name = 'LocalServiceSessionActiveError';
-          throw active;
-        }
-        markSecondWorkerStarted();
-        if (!signal.aborted) {
-          await new Promise((resolve) => {
-            signal.addEventListener('abort', resolve, { once: true });
-          });
-        }
-      },
-    );
-    let reads = 0;
-    const readRunOutput = jest.fn(async () => {
-      reads += 1;
-      if (reads === 1) return rawOutput(execution, 'first-run');
-      await secondWorkerStarted;
-      return rawOutput(execution, 'first-run', 'COMPLETED');
-    });
-    const { command } = makeCommand({
-      output,
-      runWorker,
-      readRunOutput,
-    });
 
+  it('does not retry hosting when an unrelated error copies the resident error name', async () => {
+    const execution = makeExecution();
+    const failure = new Error('startup failed');
+    failure.name = 'LocalServiceSessionActiveError';
+    const runWorker = drainingWorker().mockRejectedValueOnce(failure);
+    let reads = 0;
+    const { command, output, processRef } = makeCommand({
+      runWorker,
+      readRunOutput: async () =>
+        rawOutput(
+          execution,
+          'first-run',
+          ++reads === 1 ? 'RUNNING' : 'COMPLETED',
+        ),
+    });
     await command.parseAsync([
       'node',
       'hello',
@@ -795,13 +805,73 @@ describe('packaged foreground durable workflow run command', () => {
       '--',
       'Ada',
     ]);
-
-    expect(runWorker).toHaveBeenCalledTimes(2);
-    expect(output.success).toHaveBeenCalledWith(
-      '✓ Completed first-run; result retained.',
-    );
-    expect(output.failure).not.toHaveBeenCalled();
+    expect(runWorker).toHaveBeenCalledTimes(1);
+    expect(output.failure).toHaveBeenCalledWith(failure);
+    expect(output.success).not.toHaveBeenCalled();
+    expect(processRef.exitCode).toBe(1);
   });
+
+  it.each([
+    new LocalServiceSessionActiveError('service', 'session', 'endpoint'),
+    new LocalStoreHeldError('another resident owns this store'),
+  ])(
+    'follows an active resident on %p and takes over if that owner exits',
+    async (conflict) => {
+      const execution = makeExecution();
+      const output = makeOutput();
+      let workerCalls = 0;
+      /** @type {() => void} */
+      let markSecondWorkerStarted = () => {};
+      const secondWorkerStarted = new Promise((resolve) => {
+        markSecondWorkerStarted = () => resolve(true);
+      });
+      const runWorker = jest.fn(
+        async (/** @type {ForegroundRequest} */ { signal }) => {
+          workerCalls += 1;
+          if (workerCalls === 1) throw conflict;
+          markSecondWorkerStarted();
+          if (!signal.aborted) {
+            await new Promise((resolve) => {
+              signal.addEventListener('abort', resolve, { once: true });
+            });
+          }
+        },
+      );
+      let reads = 0;
+      const readRunOutput = jest.fn(async () => {
+        reads += 1;
+        if (reads === 1) return rawOutput(execution, 'first-run');
+        await secondWorkerStarted;
+        return rawOutput(execution, 'first-run', 'COMPLETED');
+      });
+      const { command } = makeCommand({
+        output,
+        runWorker,
+        readRunOutput,
+      });
+
+      await command.parseAsync([
+        'node',
+        'hello',
+        '--name',
+        'first-run',
+        '--',
+        'Ada',
+      ]);
+
+      expect(runWorker).toHaveBeenCalledTimes(2);
+      for (const [request] of runWorker.mock.calls) {
+        expect(request).toHaveProperty(
+          'foregroundRunId',
+          createWorkflowRunId({ appId: APP_ID, idempotencyKey: 'first-run' }),
+        );
+      }
+      expect(output.success).toHaveBeenCalledWith(
+        '✓ Completed first-run; result retained.',
+      );
+      expect(output.failure).not.toHaveBeenCalled();
+    },
+  );
 
   it('drains on SIGINT without cancelling and prints the exact resume command', async () => {
     const execution = makeExecution();

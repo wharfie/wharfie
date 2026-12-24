@@ -3,11 +3,16 @@
 
 import { describe, expect, jest, test } from '@jest/globals';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, promises as fsp, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 
 import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import {
+  CoordinatorAuthorityConflictError,
+  createCoordinatorAuthority,
+} from '../../src/core/lib/db/tables/coordinator-authority.js';
 import {
   AttemptStatus,
   InvocationStatus,
@@ -15,6 +20,15 @@ import {
   createExecutionLedger,
 } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
+import WharfieFunction from '../../src/core/resources/builds/function.js';
+import {
+  getActivityAttemptProtocolSymbol,
+  runNodeActivityAttempt,
+  serializeActivityAttemptError,
+} from '../../src/core/runtime/activity-attempt.js';
+import { ResidentWorkerDrainExpired } from '../../src/core/runtime/activity-transport-diagnostic.js';
+import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+import { withExecutionLedgerCoordinatorAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
 import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
 import {
   WorkflowCursorDisposition,
@@ -39,7 +53,7 @@ import {
  * @typedef {Parameters<typeof runWorkflowLedgerActivity>[0]} WorkflowRunOptions
  * @typedef {Readonly<Record<string, any>>} ActivityStartFrame
  * @typedef {(...args: any[]) => any} AnyLedgerMethod
- * @typedef {{ledger: ExecutionLedgerStore, runId: string, created: Record<string, any>}} LedgerContext
+ * @typedef {{ledger: ExecutionLedgerStore, runId: string, created: Record<string, any>, context: {db: import('../../src/core/lib/db/base.js').DBClient, tableName: string, readOnly: false}}} LedgerContext
  */
 
 const APP_ID = 'workflow-ledger-run-app';
@@ -48,6 +62,13 @@ const REVISION_ID = `wrv1_${createHash('sha256')
   .digest('base64url')}`;
 const WORKFLOW_ID = 'durable-service';
 const ACTIVITY_ID = 'perform-work';
+const COMPLETING_WORKER = `globalThis[Symbol.for(${JSON.stringify(getActivityAttemptProtocolSymbol(ACTIVITY_ID))})] =
+  async ({ startFrame, transport }) => {
+    await transport.onComponentFrame({
+      protocol: 'wharfie.activity', protocolVersion: 1, type: 'completed',
+      attemptId: startFrame.attemptId, sequence: 1, result: { count: 2 },
+    });
+  };`;
 const ACTOR = Object.freeze({
   kind: 'resident-workflow',
   id: 'workflow-ledger-run-test',
@@ -220,8 +241,13 @@ async function waitForAbort(signal) {
   });
 }
 
-/** @param {string} label - Isolated scenario name. @param {(context: LedgerContext) => Promise<void>} body - Test body. @param {WorkflowDefinition} [definition] - Workflow definition. */
-async function withLedger(label, body, definition = DEFINITION) {
+/** @param {string} label - Isolated scenario name. @param {(context: LedgerContext) => Promise<void>} body - Test body. @param {WorkflowDefinition} [definition] - Workflow definition. @param {() => number} [now] - Ledger clock. */
+async function withLedger(
+  label,
+  body,
+  definition = DEFINITION,
+  now = createClock(),
+) {
   const directory = mkdtempSync(join(tmpdir(), 'wharfie-workflow-run-'));
   const db = createVanillaDB({ path: join(directory, 'control') });
   const payloadStore = createLocalExecutionPayloadStore({
@@ -231,11 +257,16 @@ async function withLedger(label, body, definition = DEFINITION) {
       .digest('hex')
       .slice(0, 20)}`,
   });
-  const ledger = createExecutionLedger({
+  const context = {
     db,
     tableName: 'workflow-ledger-run-test',
+    readOnly: /** @type {const} */ (false),
+  };
+  const ledger = createExecutionLedger({
+    db,
+    tableName: context.tableName,
     payloadStore,
-    now: createClock(),
+    now,
   });
   const runId = createWorkflowRunId({
     appId: APP_ID,
@@ -253,7 +284,7 @@ async function withLedger(label, body, definition = DEFINITION) {
       transitionId: `${label}-create`,
       actor: ACTOR,
     });
-    await body({ ledger, runId, created });
+    await body({ ledger, runId, created, context });
   } finally {
     await db.close();
     rmSync(directory, { recursive: true, force: true });
@@ -884,19 +915,24 @@ describe('workflow ledger activity runner', () => {
     );
   });
 
-  test.each(['response-loss', 'replay'])(
+  test.each(['response-loss', 'replay', 'shutdown'])(
     'never dispatches after a durable start %s and marks the outcome uncertain',
     async (scenario) => {
       await withLedger(
         `start-${scenario}`,
         async ({ ledger, runId, created }) => {
           let startCalls = 0;
+          const admission = new AbortController();
           const injectedLedger = injectLedgerMethod(
             ledger,
             'markWorkflowActivityStarted',
             async (start, request) => {
               startCalls += 1;
               const first = await start(request);
+              if (scenario === 'shutdown') {
+                admission.abort(new Error('private-shutdown-sentinel'));
+                return first;
+              }
               if (scenario === 'response-loss') {
                 throw new Error('start response was lost');
               }
@@ -911,7 +947,10 @@ describe('workflow ledger activity runner', () => {
           const executeAttempt = unexpectedDispatch();
 
           const outcome = await runWorkflowLedgerActivity(
-            runOptions(injectedLedger, created, runId, { executeAttempt }),
+            runOptions(injectedLedger, created, runId, {
+              executeAttempt,
+              admissionSignal: admission.signal,
+            }),
           );
 
           expect(startCalls).toBe(1);
@@ -927,6 +966,23 @@ describe('workflow ledger activity runner', () => {
             invocation: { status: InvocationStatus.UNCERTAIN, generation: 1 },
             attempt: { status: AttemptStatus.ABANDONED, generation: 1 },
           });
+          const rebuilt = await ledger.rebuildRun(runId);
+          if (!rebuilt) throw new Error('Expected the retained start.');
+          const view = createExecutionLedgerOperatorView(rebuilt);
+          expect(view.run.cancellationRequest).toBeUndefined();
+          expect(view.attempts[0].diagnostic).toEqual(
+            scenario === 'shutdown'
+              ? {
+                  schemaVersion: 1,
+                  category: 'shutdown-before-dispatch',
+                  startFrame: 'not-sent',
+                  terminalFrame: 'none',
+                }
+              : undefined,
+          );
+          expect(JSON.stringify(view)).not.toContain(
+            'private-shutdown-sentinel',
+          );
           expect((await listReadyWork(ledger)).items).toEqual([]);
         },
       );
@@ -983,6 +1039,277 @@ describe('workflow ledger activity runner', () => {
         expect((await listReadyWork(ledger)).items).toEqual([]);
       },
     );
+  });
+
+  test('a closed worker result survives both scratch failure and a lost ledger reply', async () => {
+    await withLedger(
+      'scratch-response-loss',
+      async ({ ledger, runId, created }) => {
+        const commitOnce = jest.fn(
+          async (/** @type {AnyLedgerMethod} */ commit, request) => {
+            await commit(request);
+            throw new Error('terminal response was lost');
+          },
+        );
+        const unreliable = injectLedgerMethod(
+          ledger,
+          'commitVerifiedWorkflowActivityTerminal',
+          commitOnce,
+        );
+        const logged = jest
+          .spyOn(console, 'error')
+          .mockImplementation(() => {});
+        jest.unstable_mockModule('node:fs/promises', () => ({
+          ...fsp,
+          default: fsp,
+          rm: async (/** @type {string} */ root) => {
+            await fsp.rm(root, { recursive: true, force: true });
+            throw new Error(`private-removal-sentinel: ${root}`);
+          },
+        }));
+        try {
+          await jest.isolateModulesAsync(async () => {
+            const { default: PhysicalWorker } =
+              await import('../../src/core/resources/builds/function.js');
+            const executeAttempt = jest.fn(
+              (/** @type {ActivityStartFrame} */ start) =>
+                PhysicalWorker.runPreparedActivityAttempt(
+                  ACTIVITY_ID,
+                  { codeString: COMPLETING_WORKER },
+                  start,
+                ),
+            );
+            const options = runOptions(unreliable, created, runId, {
+              executeAttempt,
+            });
+            const result = await runWorkflowLedgerActivity(options);
+            expect(result).toMatchObject({
+              disposition: 'completed',
+              reused: true,
+            });
+            await runWorkflowLedgerActivity(options);
+            expect(executeAttempt).toHaveBeenCalledTimes(1);
+          });
+          expect(commitOnce).toHaveBeenCalledTimes(1);
+          expect(logged).toHaveBeenCalledTimes(1);
+          const rebuilt = await ledger.rebuildRun(runId);
+          if (!rebuilt) throw new Error('Expected a retained workflow.');
+          expect(rebuilt.attempts).toMatchObject([{ status: 'COMPLETED' }]);
+          expect(
+            rebuilt.events.map(
+              (/** @type {Record<string, any>} */ event) => event.type,
+            ),
+          ).toEqual([
+            'workflow-run-created',
+            'workflow-activity-claimed',
+            'workflow-activity-started',
+            'workflow-activity-succeeded',
+          ]);
+          expect(JSON.stringify([rebuilt, logged.mock.calls])).not.toContain(
+            'private-removal-sentinel',
+          );
+          expect((await listReadyWork(ledger)).items).toEqual([]);
+        } finally {
+          jest.unstable_unmockModule('node:fs/promises');
+          logged.mockRestore();
+        }
+      },
+    );
+  });
+
+  test('unconfirmed worker exit blocks the run and prevents a graceful coordinator handoff', async () => {
+    await withLedger(
+      'unconfirmed-exit',
+      async ({ ledger, runId, created, context }) => {
+        const terminate = Worker.prototype.terminate;
+        /** @type {Worker[]} */
+        const workers = [];
+        const failure = jest
+          .spyOn(Worker.prototype, 'terminate')
+          .mockImplementationOnce(
+            /** @this {Worker} */
+            async function () {
+              workers.push(this);
+              throw new Error('private-termination-sentinel');
+            },
+          );
+        try {
+          const operation = withExecutionLedgerCoordinatorAuthority({
+            appId: APP_ID,
+            coordinatorId: 'first-owner',
+            ledger,
+            context,
+            handler: async (bound) =>
+              runWorkflowLedgerActivity(
+                runOptions(bound, created, runId, {
+                  executeAttempt: async (start) =>
+                    WharfieFunction.runPreparedActivityAttempt(
+                      ACTIVITY_ID,
+                      { codeString: COMPLETING_WORKER },
+                      start,
+                    ),
+                }),
+              ),
+          });
+          await expect(operation).rejects.toMatchObject({
+            code: 'worker-termination-unconfirmed',
+          });
+          const rebuilt = await ledger.rebuildRun(runId);
+          if (!rebuilt) throw new Error('Expected a retained workflow.');
+          const view = createExecutionLedgerOperatorView(rebuilt);
+          expect(view.run.status).toBe('BLOCKED');
+          expect(view.attempts[0]).toMatchObject({
+            status: 'ABANDONED',
+            diagnostic: {
+              category: 'worker-termination-failed',
+              terminalFrame: 'accepted',
+            },
+          });
+          expect(JSON.stringify(rebuilt)).not.toContain(
+            'private-termination-sentinel',
+          );
+          const store = createCoordinatorAuthority({
+            db: context.db,
+            tableName: context.tableName,
+          });
+          await expect(store.get({ appId: APP_ID })).resolves.toMatchObject({
+            status: 'ACTIVE',
+            coordinatorId: 'first-owner',
+          });
+          await expect(
+            store.acquire({
+              appId: APP_ID,
+              coordinatorId: 'replacement',
+              requestId: 'automatic-restart',
+            }),
+          ).rejects.toBeInstanceOf(CoordinatorAuthorityConflictError);
+        } finally {
+          failure.mockRestore();
+          for (const worker of workers) await terminate.call(worker);
+        }
+      },
+    );
+  });
+
+  test.each([
+    {
+      category: 'ready-timeout',
+      startFrame: 'not-sent',
+      codeString:
+        'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000)',
+      readyTimeoutMs: 50,
+    },
+    {
+      category: 'runner-failed',
+      startFrame: 'sent',
+      codeString: `globalThis[Symbol.for(${JSON.stringify(getActivityAttemptProtocolSymbol(ACTIVITY_ID))})] =
+        async () => { throw new Error('private-runner-sentinel'); };`,
+      readyTimeoutMs: 5000,
+    },
+    {
+      category: 'protocol-invalid',
+      startFrame: 'sent',
+      codeString: `globalThis[Symbol.for(${JSON.stringify(getActivityAttemptProtocolSymbol(ACTIVITY_ID))})] =
+        async () => ({ ignored: 'private-runner-sentinel' });`,
+      readyTimeoutMs: 5000,
+    },
+  ])(
+    'retains a redacted $category diagnostic without redispatch',
+    async ({ category, startFrame, codeString, readyTimeoutMs }) => {
+      await withLedger(category, async ({ ledger, runId, created }) => {
+        const executeAttempt = jest.fn(
+          (/** @type {ActivityStartFrame} */ start) =>
+            WharfieFunction.runPreparedActivityAttempt(
+              ACTIVITY_ID,
+              { codeString },
+              start,
+              { readyTimeoutMs },
+            ),
+        );
+        const options = runOptions(ledger, created, runId, { executeAttempt });
+        await runWorkflowLedgerActivity(options);
+        await runWorkflowLedgerActivity(options);
+        expect(executeAttempt).toHaveBeenCalledTimes(1);
+        const rebuilt = await ledger.rebuildRun(runId);
+        if (!rebuilt) throw new Error('Expected a retained workflow.');
+        expect(JSON.stringify(rebuilt)).not.toContain(
+          'private-runner-sentinel',
+        );
+        const view = createExecutionLedgerOperatorView(rebuilt);
+        expect(view.run.status).toBe('BLOCKED');
+        expect(view.attempts[0]).toMatchObject({
+          status: 'ABANDONED',
+          diagnostic: {
+            schemaVersion: 1,
+            category,
+            startFrame,
+            terminalFrame: 'none',
+            elapsedMs: expect.any(Number),
+          },
+        });
+        expect((await listReadyWork(ledger)).items).toEqual([]);
+      });
+    },
+  );
+
+  test('a shutdown drain cannot authorize a cancelled terminal or redispatch', async () => {
+    await withLedger('drain-terminal', async ({ ledger, runId, created }) => {
+      const controller = new AbortController();
+      const options = runOptions(ledger, created, runId, {
+        signal: controller.signal,
+        executeAttempt: async (start, { signal }) => {
+          controller.abort(new ResidentWorkerDrainExpired(runId, 30_000));
+          return cancelledEvidence(
+            start,
+            serializeActivityAttemptError(signal.reason),
+          );
+        },
+      });
+      const outcome = await runWorkflowLedgerActivity(options);
+      expect(outcome.disposition).toBe('blocked');
+      const rebuilt = await ledger.rebuildRun(runId);
+      if (!rebuilt) throw new Error('Expected a retained workflow.');
+      const view = createExecutionLedgerOperatorView(rebuilt);
+      expect(view.run.cancellationRequest).toBeUndefined();
+      expect(view.attempts[0].diagnostic).toEqual({
+        schemaVersion: 1,
+        category: 'terminal-commit-failed',
+        interruption: 'resident-drain',
+        startFrame: 'unknown',
+        terminalFrame: 'unknown',
+      });
+      expect((await listReadyWork(ledger)).items).toEqual([]);
+    });
+  });
+
+  test('an executor cannot forge host observations by decorating its exception', async () => {
+    await withLedger('untrusted-error', async ({ ledger, runId, created }) => {
+      await runWorkflowLedgerActivity(
+        runOptions(ledger, created, runId, {
+          executeAttempt: async () => {
+            throw Object.assign(new Error('executor failed'), {
+              code: 'activity-attempt-transport-failed',
+              diagnostic: {
+                schemaVersion: 1,
+                category: 'ready-timeout',
+                stage: 'startup',
+                startFrame: 'not-sent',
+                terminalFrame: 'none',
+                elapsedMs: 10,
+                stack: 'private-stack-sentinel',
+              },
+            });
+          },
+        }),
+      );
+      const rebuilt = await ledger.rebuildRun(runId);
+      if (!rebuilt) throw new Error('Expected a retained workflow.');
+      expect(rebuilt.attempts[0].abandonment.diagnostic).toBeUndefined();
+      expect(
+        createExecutionLedgerOperatorView(rebuilt).attempts[0].diagnostic
+          .category,
+      ).toBe('transport-unknown');
+    });
   });
 
   test('turns an executor throw into durable uncertainty and never redispatches it', async () => {
@@ -1161,6 +1488,15 @@ describe('workflow ledger activity runner', () => {
             generation: 1,
           },
         },
+      });
+      const rebuilt = await ledger.rebuildRun(runId);
+      if (!rebuilt) throw new Error('Expected the recovered workflow.');
+      const view = createExecutionLedgerOperatorView(rebuilt);
+      expect(view.attempts[0].diagnostic).toEqual({
+        schemaVersion: 1,
+        category: 'resident-restart-after-start',
+        startFrame: 'unknown',
+        terminalFrame: 'unknown',
       });
       expect((await listReadyWork(ledger)).items).toEqual([]);
       expect(
@@ -1684,7 +2020,141 @@ describe('workflow ledger activity runner', () => {
     );
   });
 
-  test('keeps deadline-exceeded unsupported and conservatively blocks the workflow', async () => {
+  test('passes the persisted deadline to the adapter and fails once on verified expiry', async () => {
+    const step = DEFINITION.steps[0];
+    if (step.kind !== 'activity') throw new Error('Expected an activity step.');
+    await withLedger(
+      'workflow-deadline',
+      async ({ ledger, runId, created }) => {
+        const handler = jest.fn(() => 'unexpected');
+        const outcome = await runWorkflowLedgerActivity(
+          runOptions(ledger, created, runId, {
+            executeAttempt: async (startFrame) => {
+              const rebuilt = await ledger.rebuildRun(runId);
+              if (!rebuilt) throw new Error('Expected the started workflow.');
+              const [attempt] = rebuilt.attempts;
+              expect(attempt.deadlineUnixMs).toBe(attempt.startedAt + 1);
+              expect(startFrame.deadlineUnixMs).toBe(attempt.deadlineUnixMs);
+              return runNodeActivityAttempt({
+                startFrame,
+                now: () => attempt.deadlineUnixMs,
+                handler,
+              });
+            },
+          }),
+        );
+        expect(outcome).toMatchObject({
+          disposition: 'failed',
+          attempt: {
+            status: AttemptStatus.FAILED,
+            terminal: { type: 'deadline-exceeded' },
+          },
+        });
+        expect(handler).not.toHaveBeenCalled();
+        expect((await listReadyWork(ledger)).items).toEqual([]);
+      },
+      { steps: [{ ...step, timeoutMs: 1 }, TWO_STEP_DEFINITION.steps[1]] },
+    );
+  });
+
+  test.each([
+    { persisted: -2, delivery: -1, required: true, delivered: true },
+    { persisted: -1, delivery: 0, required: true, delivered: false },
+    { persisted: 0, delivery: -1, required: false, delivered: false },
+    { persisted: 1, delivery: 2, required: false, delivered: false },
+  ])(
+    'checks cancellation at both boundaries (persistence $persisted ms, delivery $delivery ms relative to deadline)',
+    async ({ persisted, delivery, required, delivered }) => {
+      const step = DEFINITION.steps[0];
+      if (step.kind !== 'activity')
+        throw new Error('Expected an activity step.');
+      let ledgerNow = 1_710_000_000_000;
+      const requestId = 'timed-cancellation';
+      await withLedger(
+        `timed-cancel-${persisted}-${delivery}`,
+        async ({ ledger, runId, created }) => {
+          /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+          let port;
+          const outcome = await runWorkflowLedgerActivity(
+            runOptions(ledger, created, runId, {
+              ownerCancellation: OWNER_CANCELLATION,
+              registerActiveWorkflowCancellationPort: (candidate) => {
+                port = candidate;
+              },
+              executeAttempt: async (
+                /** @type {ActivityStartFrame} */ start,
+                /** @type {{signal: AbortSignal}} */ { signal },
+              ) => {
+                const deadline = start.deadlineUnixMs;
+                ledgerNow = deadline + persisted;
+                const clock = jest
+                  .spyOn(Date, 'now')
+                  .mockReturnValue(deadline + delivery);
+                try {
+                  const result = await requestWorkflowLedgerRunCancellation({
+                    ledger,
+                    runId,
+                    requestId,
+                    activeCancellationPort: port,
+                  });
+                  expect(result).toMatchObject({
+                    applied: true,
+                    outcome: 'cancellation-requested',
+                    cancellationDeliveryRequired: required,
+                    signalDelivered: delivered,
+                    run: {
+                      cancellationRequest: {
+                        requestId,
+                        requestedAt: ledgerNow,
+                      },
+                    },
+                  });
+                  expect(signal.aborted).toBe(delivered);
+                } finally {
+                  clock.mockRestore();
+                }
+                if (signal.aborted)
+                  return cancelledEvidence(start, signal.reason);
+                ledgerNow = Math.max(ledgerNow, deadline);
+                return runNodeActivityAttempt({
+                  startFrame: start,
+                  now: () => ledgerNow,
+                  handler: () => 'unexpected',
+                });
+              },
+            }),
+          );
+          expect(outcome).toMatchObject({
+            disposition: delivered ? 'cancelled' : 'failed',
+            run: {
+              status: delivered ? RunStatus.CANCELLED : RunStatus.FAILED,
+              cancellationRequest: { requestId },
+            },
+            attempt: {
+              terminal: { type: delivered ? 'cancelled' : 'deadline-exceeded' },
+            },
+          });
+          await expect(
+            requestWorkflowLedgerRunCancellation({
+              ledger,
+              runId,
+              requestId,
+              ...OWNER_CANCELLATION,
+            }),
+          ).resolves.toMatchObject({
+            applied: false,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            signalDelivered: false,
+          });
+        },
+        { steps: [{ ...step, timeoutMs: 500 }] },
+        () => ledgerNow,
+      );
+    },
+  );
+
+  test('blocks an unsupported deadline claim without a budget or transcript', async () => {
     await withLedger(
       'deadline-exceeded-unsupported',
       async ({ ledger, runId, created }) => {

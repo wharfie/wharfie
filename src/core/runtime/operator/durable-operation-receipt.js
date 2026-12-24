@@ -700,7 +700,12 @@ export function createDurableWorkflowStartReceipt(raw, expected) {
     activeContract?.runStatus || terminalContract?.runStatus;
   if (
     !expectedRunStatus ||
-    runStatus !== expectedRunStatus ||
+    (runStatus !== expectedRunStatus &&
+      !(
+        reused &&
+        disposition === 'ACTIVITY_UNCERTAIN' &&
+        runStatus === RunStatus.RETIRED_UNKNOWN
+      )) ||
     (terminalContract && !reused)
   ) {
     fail(START_STATUS_ERROR);

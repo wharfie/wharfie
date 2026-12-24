@@ -79,6 +79,17 @@ export interface ActivityEffects {
   ): Promise<ApplicationStatePutIfAbsentEffectResult>;
 }
 
+/** Host-supervised program, one at a time. Available on prepared POSIX workers. */
+export interface ActivityHelpers {
+  /** Run a trusted absolute executable with an explicit environment and return up to 512 KiB of UTF-8 stdout. */
+  run(request: {
+    readonly executable: string;
+    readonly args: readonly string[];
+    readonly env: Readonly<Record<string, string>>;
+    readonly timeoutMs: number;
+  }): Promise<string>;
+}
+
 /** Runtime values supplied to an Activity Protocol v1 Node handler. */
 export interface ActivityRuntime<
   CallerMetadata extends JsonObject = JsonObject,
@@ -88,6 +99,7 @@ export interface ActivityRuntime<
   readonly signal: AbortSignal;
   readonly logger: ActivityLogger;
   readonly effects: ActivityEffects;
+  readonly helpers?: ActivityHelpers;
 }
 
 /** A named activity export: JSON input plus immutable invocation runtime. */
@@ -124,8 +136,12 @@ export interface ExternalPackage {
   version: string;
 }
 
+/** Opt in for every activity together. A read-only activity must never write external state. */
+export type ActivityUncertaintyPolicy = 'read-only' | { writerGroup: LogicalId };
+
 export interface ActivityDefinition {
   entrypoint: NodeEntrypoint;
+  uncertainty?: ActivityUncertaintyPolicy;
   /** Unique exact packages in ascending name order. */
   externalPackages?: readonly ExternalPackage[];
 }
@@ -158,6 +174,8 @@ export interface WorkflowActivityStep {
   kind: 'activity';
   activity: LogicalId;
   input: WorkflowActivityInput;
+  /** Positive integer milliseconds from durable attempt start, including worker startup. */
+  timeoutMs?: number;
 }
 
 /** Wait for a revision-bound duration measured from its persisted schedule. */
@@ -184,15 +202,20 @@ export interface WorkflowDefinition {
 }
 
 /**
- * Start one named workflow from a canonical five-field UTC cron expression.
+ * Start one named workflow from a canonical five-field cron expression.
  * Input and policies are immutable parts of the owning application revision.
  */
 export interface WorkflowScheduleDefinition {
   cron: string;
+  /** Pin a named IANA calendar. Omit for UTC. */
+  timeZone?: string;
+  /** With coalescing, count the first catch-up or start once per macOS GUI login. */
+  runAtLogin?: true;
   workflow: LogicalId;
   input: JsonValue;
   missed: 'latest';
-  overlap: 'allow';
+  /** Coalescing defers the latest due slot until the prior run settles. */
+  overlap: 'allow' | 'coalesce';
 }
 
 interface AppTargetBase {
@@ -238,6 +261,7 @@ export type WharfieAppDefinition = WharfieAppDefinitionBase & {
 
 /** One activity entrypoint in the compact source-authoring form. */
 export interface AppActivityShorthand {
+  uncertainty?: ActivityUncertaintyPolicy;
   /** Overrides the shared activity module for this activity. */
   path?: string;
   /** Defaults to the logical activity ID only when that ID is a JS export name. */

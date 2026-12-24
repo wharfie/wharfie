@@ -26,6 +26,7 @@ const APP_SHORTHAND_ACTIVITY_KEYS = new Set([
   'path',
   'export',
   'externalPackages',
+  'uncertainty',
 ]);
 const CONVENTIONAL_EXPORT_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/u;
 
@@ -200,6 +201,9 @@ export function defineApp(definition) {
         },
         ...(Object.prototype.hasOwnProperty.call(activity, 'externalPackages')
           ? { externalPackages: activity.externalPackages }
+          : {}),
+        ...(Object.hasOwn(activity, 'uncertainty')
+          ? { uncertainty: activity.uncertainty }
           : {}),
       };
     }

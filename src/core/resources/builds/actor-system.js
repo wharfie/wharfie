@@ -163,7 +163,7 @@ function resolveNodeBinaryVersion(nodeBinary, configuredVersion) {
  * @typedef WharfieActorSystemOptions
  * @property {string} name - name.
  * @property {import('./function.js').default[]} [functions] - functions.
- * @property {{ certificateBase64?: string, certificatePassword?: string, keychainPassword?: string }} [macosSigningCredentials] - Ephemeral macOS signing credentials.
+ * @property {Partial<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials>} [macosSigningCredentials] - Ephemeral macOS signing credentials.
  * @property {string} [parent] - parent.
  * @property {import('../reconcilable.js').default.Status} [status] - status.
  * @property {WharfieActorSystemProperties & import('../../actors/typedefs.js').SharedProperties} properties - properties.
@@ -250,7 +250,7 @@ class ActorSystem extends BuildResourceGroup {
   }
 
   /**
-   * @param {{ certificateBase64?: string, certificatePassword?: string, keychainPassword?: string }} credentials - credentials.
+   * @param {Partial<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials>} credentials - credentials.
    * @returns {this} - Actor system.
    */
   setMacOSSigningCredentials(credentials) {
@@ -259,7 +259,7 @@ class ActorSystem extends BuildResourceGroup {
   }
 
   /**
-   * @returns {Readonly<{ certificateBase64: string, certificatePassword: string, keychainPassword: string }>} - credentials.
+   * @returns {Readonly<import('./lib/macos-signing-credentials.js').MacOSSigningCredentials>} - credentials.
    */
   getMacOSSigningCredentials() {
     return getMacOSSigningCredentials(this);
@@ -495,6 +495,7 @@ class ActorSystem extends BuildResourceGroup {
         dependsOn: [build],
         credentials: () => this.getMacOSSigningCredentials(),
         properties: {
+          appId: this.name,
           binaryPath: () => build.get('binaryPath'),
         },
       });

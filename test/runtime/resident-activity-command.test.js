@@ -15,6 +15,10 @@ import {
 } from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
 import { createDurableSubmitCommand } from '../../src/core/runtime/operator/durable-submit-command.js';
 import { createDurableWorkerCommand } from '../../src/core/runtime/operator/durable-worker-command.js';
+import { LocalOwnerCommandError } from '../../src/core/runtime/operator/local-owner-command.js';
+import { WorkerTerminationUnconfirmed } from '../../src/core/runtime/activity-worker-guard.js';
+import { LocalServiceSessionEndpointError } from '../../src/core/runtime/local-service-session.js';
+import { ResidentScheduleOwnershipLostError } from '../../src/core/runtime/services/resident-schedule-observer.js';
 import {
   DEPENDENCY_LOCK_INPUT_FORMAT,
   RUNTIME_INPUT_FORMAT,
@@ -140,7 +144,10 @@ describe('resident activity operator commands', () => {
     ]);
     expect(flags(packagedSubmit)).toEqual(flags(sourceSubmit).slice(1));
     expect(flags(sourceWorker)).toEqual(['--dir <dir>']);
-    expect(flags(packagedWorker)).toEqual([]);
+    expect(flags(packagedWorker)).toEqual([
+      '--enroll-supervisor <file>',
+      '--supervised <file>',
+    ]);
     expect(
       packagedSubmit?.options.find(
         (option) => option.long === '--idempotency-key',
@@ -552,6 +559,57 @@ describe('resident activity operator commands', () => {
     expect(processRef.listenerCount('SIGINT')).toBe(0);
     expect(processRef.listenerCount('SIGTERM')).toBe(0);
     expect(processRef.exitCode).toBeUndefined();
+  });
+
+  it('distinguishes an unresolved stop from a forged error after cleanup also fails', async () => {
+    const genuine = new WorkerTerminationUnconfirmed();
+    const forged = Object.assign(new Error(genuine.message), {
+      name: genuine.name,
+      code: genuine.code,
+    });
+    const ambiguous = new LocalServiceSessionEndpointError(
+      'private endpoint details',
+      'private socket',
+    );
+    const lostScheduleOwner = new ResidentScheduleOwnershipLostError({
+      appId: 'private-app',
+      serviceId: 'private-service',
+    });
+    const stale = new LocalOwnerCommandError('stale', 'private session');
+    const unreachable = new LocalOwnerCommandError('unreachable', 'private');
+    for (const error of [
+      genuine,
+      ambiguous,
+      lostScheduleOwner,
+      stale,
+      unreachable,
+      forged,
+    ]) {
+      const processRef = Object.assign(new EventEmitter(), {
+        exitCode: undefined,
+      });
+      const failure = jest.fn();
+      const command = createDurableWorkerCommand({
+        processRef,
+        output: { info: jest.fn(), failure },
+        loadExecution: () => ({
+          execution: makeEmbeddedExecution(),
+          cleanup() {
+            throw new Error('private cleanup details');
+          },
+        }),
+        runWorker() {
+          throw error;
+        },
+      });
+      await command.parseAsync(['node', 'artifact']);
+      expect(processRef.exitCode).toBe(error === forged ? 1 : 78);
+      if (error !== forged) {
+        const [failureError] = failure.mock.calls[0];
+        expect(String(failureError)).toMatch(/recovery-required/);
+        expect(String(failureError)).not.toMatch(/private/);
+      }
+    }
   });
 
   it('rejects --dir on both packaged resident commands', async () => {

@@ -8,6 +8,7 @@ import path from 'node:path';
 
 import {
   parsePackageSeaReceipt,
+  verifierChildStatuses,
   verifyPackageSeaArtifactHandoff,
 } from '../../scripts/package-sea-verification.js';
 import { getPackageArtifactFileName } from '../../src/cli/app/package-artifact-file-name.js';
@@ -156,6 +157,22 @@ function expectDeeplyFrozen(value) {
 }
 
 describe('package SEA verification handoff', () => {
+  it('limits watchdog evidence to child statuses even with unordered or noisy ps output', () => {
+    const snapshot = [
+      ' 301 201 00:01 S+',
+      ' 900 1 01:20:00 R',
+      ' 901 900 01:10:00 S',
+      ' 201 101 1-01:20:03 Ss',
+      ' 101 1 01:21:00 S',
+      ' 501 101 00:01 S /private/path --token secret',
+      'ps: unexpected private output',
+    ].join('\n');
+    expect(verifierChildStatuses(snapshot, 101)).toEqual([
+      '201 101 1-01:20:03 Ss',
+      '301 201 00:01 S+',
+    ]);
+  });
+
   it('joins public discovery to sidecar, bytes, and embedded authority', () => {
     const fixture = makeFixture();
     const parsed = parsePackageSeaReceipt(

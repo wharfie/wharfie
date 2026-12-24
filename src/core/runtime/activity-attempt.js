@@ -403,6 +403,7 @@ async function waitForGrace(execution, graceMs) {
  * @param {(input: any, runtime: Readonly<Record<string, any>>) => any | Promise<any>} options.handler - Node activity handler.
  * @param {(frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>} [options.onComponentFrame] - Ordered component-frame sink.
  * @param {(request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>} [options.handleEffect] - Host effect adapter returning an effect-result frame.
+ * @param {(request: unknown) => Promise<string>} [options.runHelper] - Private supervised program transport for prepared attempts.
  * @param {AbortSignal} [options.signal] - External cancellation signal.
  * @param {number} [options.cancellationGraceMs] - Cooperative cancellation grace.
  * @param {number} [options.hostOperationTimeoutMs] - Finite component-sink and force-termination wait.
@@ -430,6 +431,12 @@ export async function runNodeActivityAttempt(options) {
     typeof options.handleEffect !== 'function'
   ) {
     throw new TypeError('handleEffect must be a function when provided.');
+  }
+  if (
+    options.runHelper !== undefined &&
+    typeof options.runHelper !== 'function'
+  ) {
+    throw new TypeError('runHelper must be a function when provided.');
   }
   if (
     options.forceTerminate !== undefined &&
@@ -938,6 +945,24 @@ export async function runNodeActivityAttempt(options) {
     return retainEffectOperation(operation);
   };
 
+  // The adapter observes interruption promptly. The host separately waits
+  // for group exit before it can publish a closed transcript.
+  const runHelper = options.runHelper;
+  const helpers = runHelper
+    ? Object.freeze({
+        async run(/** @type {unknown} */ request) {
+          if (componentSealed || controller.signal.aborted) {
+            throw new Error('Activity helper unavailable.');
+          }
+          return await Promise.race([
+            runHelper(request),
+            interrupted.then(() => {
+              throw new Error('Activity helper interrupted.');
+            }),
+          ]);
+        },
+      })
+    : undefined;
   const invocation = deepFreeze({
     revisionId: start.revisionId,
     activityId: start.activityId,
@@ -955,6 +980,7 @@ export async function runNodeActivityAttempt(options) {
     signal: controller.signal,
     logger,
     effects: Object.freeze({ request: requestEffect }),
+    ...(helpers ? { helpers } : {}),
   });
 
   /**

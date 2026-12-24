@@ -130,6 +130,25 @@ describe('local owner command transport', () => {
     });
   });
 
+  it('recognizes its live session when the event loop stalls before the connect callback', async () => {
+    await withLiveSession(async (session) => {
+      // Resume in the check phase, then hold the loop beyond the probe's
+      // deadline. The kernel connection is queued but JS has not observed it.
+      await new Promise((resolve) => setImmediate(resolve));
+      const starting = createLocalOwnerCommandServer({
+        session,
+        handleCommand: async () => ({ accepted: true }),
+      });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      const server = await starting;
+      try {
+        expect(server.endpoint).toBe(session.ownerCommandEndpoint);
+      } finally {
+        await server.close();
+      }
+    });
+  });
+
   it('authenticates one canonical request and gives the handler separate validated fields', async () => {
     await withLiveSession(async (session) => {
       /** @type {Readonly<Record<string, any>> | undefined} */
@@ -316,6 +335,7 @@ describe('local owner command transport', () => {
         ).rejects.toMatchObject({
           code: 'local-owner-command-auth',
           kind: 'auth',
+          deliveryUnconfirmed: true,
         });
       } finally {
         await new Promise((resolve, reject) =>
@@ -355,6 +375,7 @@ describe('local owner command transport', () => {
         ).rejects.toMatchObject({
           code: 'local-owner-command-timeout',
           kind: 'timeout',
+          deliveryUnconfirmed: true,
         });
       } finally {
         await server.close();
@@ -435,6 +456,7 @@ describe('local owner command transport', () => {
       ).rejects.toMatchObject({
         code: 'local-owner-command-unreachable',
         kind: 'unreachable',
+        deliveryUnconfirmed: false,
       });
     });
   });

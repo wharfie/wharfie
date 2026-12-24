@@ -15,6 +15,10 @@ import {
 } from '../lib/ledger/workflow-execution-contract.js';
 import { assertLedgerOpaqueId } from '../lib/ledger/record-key.js';
 import { serializeActivityAttemptError } from './activity-attempt.js';
+import {
+  ResidentWorkerDrainExpired,
+  transportDiagnosticFields,
+} from './activity-transport-diagnostic.js';
 import { createDurableActivityLogSink } from './activity-log-sink.js';
 import { assertApplicationRevisionId } from './application-revision.js';
 import { createCanonicalJsonSha256Id } from './content-id.js';
@@ -26,6 +30,7 @@ const SUPPORTED_TERMINALS = new Set([
   'completed',
   'failed',
   'cancelled',
+  'deadline-exceeded',
   'protocol-failed',
 ]);
 
@@ -48,7 +53,7 @@ export const WORKFLOW_LEDGER_ACTIVE_CANCELLATION_PORT_VERSION = 1;
  */
 
 /**
- * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'owner-not-ready', cancellationDeliveryRequired: boolean, signalDelivered: boolean, run: Record<string, any>, workflowCursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>, receipt?: Record<string, any>}} WorkflowLedgerCancellationResult
+ * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain'|'owner-not-ready', cancellationDeliveryRequired: boolean, signalDelivered: boolean, run: Record<string, any>, workflowCursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>, receipt?: Record<string, any>}} WorkflowLedgerCancellationResult
  */
 
 /**
@@ -528,7 +533,7 @@ function withCurrentActivation(target, current) {
 
 /**
  * @param {{run: Record<string, any>, cursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>}} current - Verified workflow state.
- * @param {'terminal-authoritative'|'owner-not-ready'} outcome - Non-mutating result class.
+ * @param {'terminal-authoritative'|'outcome-uncertain'|'owner-not-ready'} outcome - Non-mutating result class.
  * @returns {WorkflowLedgerCancellationResult} - Public cancellation result.
  */
 function nonAppliedCancellationResult(current, outcome) {
@@ -618,6 +623,9 @@ async function persistWorkflowLedgerRunCancellation(options) {
     }
     if (current.run.cancellationRequest) {
       return retainedCancellationResult(current, options);
+    }
+    if (current.run.status === RunStatus.RETIRED_UNKNOWN) {
+      return nonAppliedCancellationResult(current, 'outcome-uncertain');
     }
     if (isTerminalWorkflowWithoutCancellationRequest(current)) {
       return nonAppliedCancellationResult(current, 'terminal-authoritative');
@@ -790,24 +798,26 @@ export async function requestWorkflowLedgerRunCancellation(options) {
  */
 function outcomeFromCurrent(current, options = {}) {
   const disposition =
-    current.run.status === RunStatus.COMPLETED
-      ? 'completed'
-      : current.run.status === RunStatus.FAILED
-        ? 'failed'
-        : current.run.status === RunStatus.CANCELLED
-          ? 'cancelled'
-          : current.run.status === RunStatus.BLOCKED
-            ? 'blocked'
-            : current.cursor.disposition ===
-                WorkflowCursorDisposition.ACTIVITY_RUNNABLE
-              ? 'runnable'
+    current.run.status === RunStatus.RETIRED_UNKNOWN
+      ? 'retired-unknown'
+      : current.run.status === RunStatus.COMPLETED
+        ? 'completed'
+        : current.run.status === RunStatus.FAILED
+          ? 'failed'
+          : current.run.status === RunStatus.CANCELLED
+            ? 'cancelled'
+            : current.run.status === RunStatus.BLOCKED
+              ? 'blocked'
               : current.cursor.disposition ===
-                  WorkflowCursorDisposition.TIMER_WAITING
-                ? 'timer-waiting'
+                  WorkflowCursorDisposition.ACTIVITY_RUNNABLE
+                ? 'runnable'
                 : current.cursor.disposition ===
-                    WorkflowCursorDisposition.SIGNAL_WAITING
-                  ? 'signal-waiting'
-                  : 'in-progress';
+                    WorkflowCursorDisposition.TIMER_WAITING
+                  ? 'timer-waiting'
+                  : current.cursor.disposition ===
+                      WorkflowCursorDisposition.SIGNAL_WAITING
+                    ? 'signal-waiting'
+                    : 'in-progress';
   return withCurrentActivation(
     {
       disposition,
@@ -824,9 +834,10 @@ function outcomeFromCurrent(current, options = {}) {
  * @param {unknown} error - Local failure.
  * @param {string} phase - Lifecycle phase.
  * @param {string} attemptId - Physical attempt identity.
+ * @param {boolean} [drained] - The resident expired this live attempt's drain.
  * @returns {Record<string, any>} - Bounded durable uncertainty reason.
  */
-function uncertaintyReason(error, phase, attemptId) {
+function uncertaintyReason(error, phase, attemptId, drained) {
   const serialized = serializeActivityAttemptError(
     error,
     'workflow-attempt-outcome-unknown',
@@ -835,6 +846,8 @@ function uncertaintyReason(error, phase, attemptId) {
     kind: 'resident-workflow-attempt-uncertain',
     phase,
     attemptId,
+    ...(drained ? { interruption: 'resident-drain' } : {}),
+    ...transportDiagnosticFields(error),
     error: {
       code: serialized.code,
       name: serialized.name,
@@ -862,7 +875,7 @@ function releaseReason(attemptId, phase) {
  * Settle an exact retained CLAIMED or STARTED attempt after this runner loses
  * the right to dispatch it. CLAIMED can be released; STARTED is conservatively
  * made uncertain. Every failed response is followed by a verified reread.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, attempt: Record<string, any>, actor: {kind: string, id: string}, phase: string, error: unknown, dispatched?: boolean}} options - Exact settlement request.
+ * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, attempt: Record<string, any>, actor: {kind: string, id: string}, phase: string, error: unknown, dispatched?: boolean, drained?: boolean}} options - Exact settlement request.
  * @returns {Promise<{action: string, changed: boolean, outcome: Record<string, any>} | null>} - Authoritative settlement, or null when the run disappeared.
  */
 async function settleRetainedAttempt(options) {
@@ -935,6 +948,7 @@ async function settleRetainedAttempt(options) {
             options.error,
             options.phase,
             current.attempt.attemptId,
+            options.drained,
           ),
           actor: options.actor,
           coordinatorEpoch: current.attempt.coordinatorEpoch,
@@ -1415,6 +1429,8 @@ export async function runWorkflowLedgerActivity(options) {
     }
   };
 
+  const deadlineUnixMs = started.startFrame.deadlineUnixMs;
+
   /**
    * Persist exactly one request identity and deliver its retained reason only
    * when this append owns the newly accepted STARTED cancellation decision.
@@ -1438,6 +1454,7 @@ export async function runWorkflowLedgerActivity(options) {
       authorizedPort: activeCancellationPort,
     }).then((result) => {
       let signalDelivered = false;
+      const persistedRequest = result.run.cancellationRequest;
       if (
         cancellationPortLive &&
         result.cancellationDeliveryRequired &&
@@ -1446,10 +1463,15 @@ export async function runWorkflowLedgerActivity(options) {
         result.invocation?.status === InvocationStatus.RUNNING &&
         result.attempt?.status === AttemptStatus.STARTED &&
         isSameAttempt(result.attempt, attempt) &&
-        result.run.cancellationRequest?.requestId === requestId &&
-        !attemptController.signal.aborted
+        persistedRequest?.requestId === requestId &&
+        !attemptController.signal.aborted &&
+        // Persistence can straddle the deadline. Check both clocks immediately
+        // before signalling the attempt, even if the append required delivery.
+        (deadlineUnixMs === undefined ||
+          (persistedRequest.requestedAt < deadlineUnixMs &&
+            Date.now() < deadlineUnixMs))
       ) {
-        attemptController.abort(result.run.cancellationRequest.reason);
+        attemptController.abort(persistedRequest.reason);
         signalDelivered = true;
       }
       return /** @type {WorkflowLedgerCancellationResult} */ ({
@@ -1538,6 +1560,10 @@ export async function runWorkflowLedgerActivity(options) {
       }
     }
 
+    // Snapshot at the return boundary. A later stop during ledger settlement
+    // did not interrupt the physical executor.
+    const drained =
+      attemptController.signal.reason instanceof ResidentWorkerDrainExpired;
     // Bind terminal CAS to every cancellation append which began while the
     // physical attempt was live. Response-loss failures are observed, but do
     // not prevent a complete terminal transcript from competing normally.
@@ -1551,6 +1577,7 @@ export async function runWorkflowLedgerActivity(options) {
         actor,
         phase: executionErrorPhase,
         error: executionError,
+        drained,
         dispatched: executionErrorPhase === 'physical-dispatch',
       });
       if (!settled) throw new Error(`Workflow run disappeared: ${runId}`);
@@ -1650,6 +1677,7 @@ export async function runWorkflowLedgerActivity(options) {
       attempt,
       actor,
       phase: 'terminal-commit',
+      drained,
       error: new AggregateError(
         terminalErrors,
         'Could not confirm the durable workflow activity terminal.',

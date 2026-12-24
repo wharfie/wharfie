@@ -153,7 +153,7 @@ export function hasWorkerFlag(argv) {
  * @param {string[]} optionNames - Equivalent long Jest option names.
  * @returns {boolean} Whether the option is present.
  */
-function hasDirectoryOption(argv, optionNames) {
+function hasLongOption(argv, optionNames) {
   const separatorIndex = argv.indexOf('--');
   const options = separatorIndex === -1 ? argv : argv.slice(0, separatorIndex);
   return options.some((arg) =>
@@ -238,16 +238,13 @@ export function runJest(argv, dependencies = {}) {
   const ownedArguments = [];
 
   if (
-    !hasDirectoryOption(forwardedArgs, [
-      '--cacheDirectory',
-      '--cache-directory',
-    ])
+    !hasLongOption(forwardedArgs, ['--cacheDirectory', '--cache-directory'])
   ) {
     ownedArguments.push('--cacheDirectory', path.join(ownedRoot, 'cache'));
   }
 
   if (
-    !hasDirectoryOption(forwardedArgs, [
+    !hasLongOption(forwardedArgs, [
       '--coverageDirectory',
       '--coverage-directory',
     ])
@@ -259,9 +256,19 @@ export function runJest(argv, dependencies = {}) {
   }
 
   if (!hasWorkerFlag(forwardedArgs)) {
-    // Integration suites spawn their own native and Node child processes; two
-    // Jest workers leave enough headroom on constrained hosted runners.
-    ownedArguments.push('--maxWorkers=2');
+    const lowMemory = env.WHARFIE_TEST_LOW_MEMORY === '1';
+    ownedArguments.push(lowMemory ? '--maxWorkers=1' : '--maxWorkers=2');
+    // One *child* at a time. In-band execution retains the ESM graphs of
+    // hundreds of suites in the coverage coordinator until reporting ends.
+    if (
+      lowMemory &&
+      !hasLongOption(forwardedArgs, [
+        '--workerIdleMemoryLimit',
+        '--worker-idle-memory-limit',
+      ])
+    ) {
+      ownedArguments.push('--workerIdleMemoryLimit=512MB');
+    }
   }
   const separatorIndex = forwardedArgs.indexOf('--');
   forwardedArgs.splice(

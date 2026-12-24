@@ -56,6 +56,11 @@ package-content verification, provider-boundary verification, and the production
 dependency audit. It requires registry access for the package/provider checks
 and audit. `npm test` alone is coverage-free.
 
+On a memory-constrained machine, `WHARFIE_TEST_LOW_MEMORY=1 npm run test:ci`
+runs one Jest child at a time and recycles it between suites above 512 MB.
+It keeps the same tests, timeouts and coverage requirements. An explicit
+`--runInBand` or `--maxWorkers` overrides this setting.
+
 Native dependencies, generated executables, and real systemd/cloud behavior
 have separate checks. Run the ones relevant to the change and distinguish a
 local pass from hosted Linux or live-provider evidence. The

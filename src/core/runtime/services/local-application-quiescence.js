@@ -32,6 +32,7 @@ const TERMINAL_RUN_STATUSES = new Set([
   RunStatus.COMPLETED,
   RunStatus.FAILED,
   RunStatus.CANCELLED,
+  RunStatus.RETIRED_UNKNOWN,
 ]);
 
 /**
@@ -156,7 +157,10 @@ function normalizeRunItem(raw, appId, index) {
   if (!RUN_KINDS.has(raw.kind)) {
     throw new TypeError(`${label}.kind is unsupported.`);
   }
-  if (!RUN_STATUSES.has(raw.status)) {
+  if (
+    !RUN_STATUSES.has(raw.status) ||
+    (raw.status === RunStatus.RETIRED_UNKNOWN && raw.kind !== 'workflow')
+  ) {
     throw new TypeError(`${label}.status is unsupported.`);
   }
   const version = positiveInteger(raw.version, `${label}.version`);
