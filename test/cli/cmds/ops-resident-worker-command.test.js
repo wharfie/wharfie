@@ -2,8 +2,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it } from '@jest/globals';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,6 +15,7 @@ import {
   RunStatus,
 } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
+import { startCli } from '../../helpers/source-cli.js';
 import { createManualLedgerRunId } from '../../../src/core/runtime/manual-ledger-run.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
@@ -67,49 +67,7 @@ function runCli(args, env, timeout = 20_000) {
   );
 }
 
-/**
- * @typedef LiveCli
- * @property {import('node:child_process').ChildProcess} child - Running source CLI process.
- * @property {Promise<{code: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string}>} exited - Captured process completion.
- * @property {() => {stdout: string, stderr: string}} output - Current captured output.
- */
-
-/**
- * @param {string[]} args - Source CLI arguments.
- * @param {Record<string, string | undefined>} env - Isolated child environment.
- * @returns {LiveCli} - Running process and its bounded-observation handles.
- */
-function startCli(args, env) {
-  const child = spawn(process.execPath, [binPath, ...args], {
-    cwd: repoRoot,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (!child.stdout || !child.stderr) {
-    child.kill('SIGKILL');
-    throw new Error('The source CLI child did not expose stdout and stderr.');
-  }
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  const exited = once(child, 'close').then(([code, signal]) => ({
-    code,
-    signal,
-    stdout,
-    stderr,
-  }));
-  exited.catch(() => undefined);
-  return {
-    child,
-    exited,
-    output: () => ({ stdout, stderr }),
-  };
-}
+/** @typedef {ReturnType<typeof startCli>} LiveCli */
 
 /**
  * @param {string} output - CLI stdout.
@@ -174,38 +132,12 @@ async function waitForCompletedRun(options) {
       );
     }
   };
-  const sleepOrExit = async (/** @type {number} */ ms) => {
-    const controller = new AbortController();
-    try {
-      const exit = await Promise.race([
-        options.worker.exited,
-        delay(ms, undefined, { signal: controller.signal }).catch(
-          () => undefined,
-        ),
-      ]);
-      if (exit) {
-        throw new Error(
-          `Resident worker exited before completion: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
-        );
-      }
-    } finally {
-      controller.abort();
-    }
-  };
   while (Date.now() < deadline) {
     assertWorkerAlive();
-    if (
-      (await findLocalStoreHost({ storePath: options.controlPath })) !==
-      undefined
-    ) {
-      break;
+    if (!(await findLocalStoreHost({ storePath: options.controlPath }))) {
+      await Promise.race([options.worker.exited, delay(25)]);
+      continue;
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    await sleepOrExit(Math.min(25, remaining));
-  }
-  while (Date.now() < deadline) {
-    assertWorkerAlive();
     const remaining = Math.max(1, deadline - Date.now());
     const view = inspectRun(
       options.env,
@@ -225,9 +157,7 @@ async function waitForCompletedRun(options) {
     ) {
       return view;
     }
-    const sleepMs = Math.min(50, Math.max(0, deadline - Date.now()));
-    if (sleepMs <= 0) break;
-    await sleepOrExit(sleepMs);
+    await Promise.race([options.worker.exited, delay(50)]);
   }
   throw new Error(
     `Timed out waiting for ${options.runId} to complete (pid ${options.worker.child.pid}): ${JSON.stringify(options.worker.output())}`,

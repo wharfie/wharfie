@@ -2,12 +2,12 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it } from '@jest/globals';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -39,7 +39,8 @@ import {
 import { createLedgerServiceOwnership } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
 import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../../src/core/runtime/effects/application-state.js';
-import { acquireLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
+import { openHostedControlDb } from '../../helpers/hosted-control-store.js';
+import { runCliAsync, startCli } from '../../helpers/source-cli.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
@@ -54,6 +55,9 @@ import { removeOwnedTempRoot } from '../../run-jest.js';
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../..');
 const binPath = path.join(repoRoot, 'bin', 'wharfie');
+const lmdbOpenRecorder = fileURLToPath(
+  new URL('../../fixtures/lmdb-open-recorder.cjs', import.meta.url),
+);
 const authoredHelloWorldDir = path.join(
   repoRoot,
   'test',
@@ -101,43 +105,10 @@ function runCli(args, env, timeout = 30_000) {
       cwd: repoRoot,
       encoding: 'utf8',
       env,
-      ...(timeout === undefined ? {} : { timeout, killSignal: 'SIGKILL' }),
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
-}
-
-/**
- * Start the public source CLI without blocking the test process.
- * @param {string[]} args - CLI arguments.
- * @param {Record<string, string | undefined>} env - Child environment.
- */
-function startCli(args, env) {
-  const child = spawn(process.execPath, [binPath, ...args], {
-    cwd: repoRoot,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (!child.stdout || !child.stderr) {
-    child.kill('SIGKILL');
-    throw new Error('The source CLI child did not expose stdout and stderr.');
-  }
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  const output = () => ({ stdout, stderr });
-  const exited = once(child, 'close').then(([code, signal]) => ({
-    code,
-    signal,
-    ...output(),
-  }));
-  // Keep a spawn error observed until the test explicitly awaits exited.
-  exited.catch(() => undefined);
-  return { child, exited, output };
 }
 
 /**
@@ -164,37 +135,15 @@ async function waitForExit(runner, timeoutMs, label) {
 }
 
 /**
- * Run the public source CLI asynchronously so an in-process store host stays
- * responsive and a hung child is always killed and reaped inside its bound.
- * @param {string[]} args - CLI arguments.
- * @param {Record<string, string | undefined>} env - Child environment.
- * @param {number} [timeoutMs] - Command deadline in milliseconds.
- */
-async function runCliAsync(args, env, timeoutMs = 20_000) {
-  const runner = startCli(args, env);
-  try {
-    return await waitForExit(runner, timeoutMs, `wharfie ${args.join(' ')}`);
-  } catch (error) {
-    if (runner.child.exitCode === null && runner.child.signalCode === null) {
-      runner.child.kill('SIGKILL');
-    }
-    await waitForExit(runner, 5_000, 'timed-out CLI cleanup').catch(
-      () => undefined,
-    );
-    throw error;
-  }
-}
-
-/**
  * @param {ReturnType<typeof startCli>} runner
- * @param {string} label
  */
-async function assertRunnerAlive(runner, label) {
+async function reapCli(runner) {
   if (runner.child.exitCode === null && runner.child.signalCode === null) {
-    return;
+    runner.child.kill('SIGKILL');
   }
-  const exit = await runner.exited;
-  throw new Error(`ops run exited before ${label}: ${JSON.stringify(exit)}`);
+  return await waitForExit(runner, 5_000, 'ops run cleanup').catch((error) => ({
+    error: String(error),
+  }));
 }
 
 /**
@@ -203,123 +152,36 @@ async function assertRunnerAlive(runner, label) {
  * @param {ReturnType<typeof startCli>} runner
  * @param {string} readyPath
  * @param {string} runId
- * @param {number} [timeoutMs]
  */
-async function waitForCancellationListener(
-  runner,
-  readyPath,
-  runId,
-  timeoutMs = 25_000,
-) {
-  const deadline = Date.now() + timeoutMs;
-  while (!existsSync(readyPath)) {
-    await assertRunnerAlive(
-      runner,
-      `the cancellation listener was ready for ${runId}`,
-    );
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
+async function waitForCancellationListener(runner, readyPath, runId) {
+  const deadline = Date.now() + 30_000;
+  while (runner.child.exitCode === null && runner.child.signalCode === null) {
+    if (existsSync(readyPath)) return;
+    if (Date.now() >= deadline) {
       throw new Error(
-        `Timed out waiting for the cancellation listener for ${runId} (pid ${runner.child.pid}): ${JSON.stringify(runner.output())}`,
+        `Timed out waiting for the cancellation listener for ${runId}.`,
       );
     }
-    const controller = new AbortController();
-    let exit;
-    try {
-      exit = await Promise.race([
-        runner.exited,
-        delay(Math.min(25, remaining), undefined, {
-          signal: controller.signal,
-        }).catch(() => undefined),
-      ]);
-    } finally {
-      controller.abort();
-    }
-    if (exit) {
-      throw new Error(
-        `ops run exited before the cancellation listener was ready for ${runId}: ${JSON.stringify(exit)}`,
-      );
-    }
+    if (await Promise.race([runner.exited, delay(25)])) break;
   }
-  await assertRunnerAlive(
-    runner,
-    `cancellation could be sent for ${runId} after listener readiness`,
+  throw new Error(
+    `ops run exited before the cancellation listener was ready for ${runId}.`,
   );
 }
 
 /**
  * @param {string[]} args
  * @param {Record<string, string | undefined>} env
- * @param {ReturnType<typeof startCli>} [runner]
- * @param {number} [timeoutMs]
  */
-async function runOperatorJson(args, env, runner, timeoutMs = 20_000) {
-  let result;
-  try {
-    result = await runCliAsync(['ops', ...args, '--json'], env, timeoutMs);
-  } catch (error) {
-    if (runner) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `${detail} (runner pid=${runner.child.pid}, exitCode=${runner.child.exitCode}, signalCode=${runner.child.signalCode}, output=${JSON.stringify(runner.output())})`,
-      );
-    }
-    throw error;
-  }
-  if (result.code !== 0 || result.signal !== null) {
-    const runnerDetail = runner
-      ? ` (runner pid=${runner.child.pid}, exitCode=${runner.child.exitCode}, signalCode=${runner.child.signalCode}, output=${JSON.stringify(runner.output())})`
-      : '';
+async function runOperatorJson(args, env) {
+  const result = await runCliAsync(['ops', ...args, '--json'], env);
+  if (result.code !== 0) {
     throw new Error(
-      `ops ${args.join(' ')} failed (code=${result.code}, signal=${result.signal}): ${result.stderr} ${result.stdout}${runnerDetail}`,
+      `ops ${args.join(' ')} failed (code=${result.code}): ${result.stderr} ${result.stdout}`,
     );
   }
   expect(result.stderr).toBe('');
   return JSON.parse(result.stdout);
-}
-
-/**
- * Host one local control store like a live resident so child CLI invocations
- * never open a second native LMDB environment beside the test's writable handle.
- * @param {string} dbPath
- */
-async function openHostedControlDb(dbPath) {
-  const host = await acquireLocalStoreHost({ storePath: dbPath });
-  /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
-  let db;
-  async function close() {
-    /** @type {unknown[]} */
-    const errors = [];
-    try {
-      await host?.stopServing();
-    } catch (error) {
-      errors.push(error);
-    }
-    try {
-      await db?.close();
-    } catch (error) {
-      errors.push(error);
-    }
-    try {
-      await host?.release();
-    } catch (error) {
-      errors.push(error);
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) {
-      throw new AggregateError(errors, 'Hosted control-store cleanup failed.');
-    }
-  }
-  try {
-    db = await createControlDBClient('lmdb', { path: dbPath });
-    host?.serve(() =>
-      createControlDBClient('lmdb', { path: dbPath, readOnly: true }),
-    );
-    return { db, close };
-  } catch (error) {
-    await close();
-    throw error;
-  }
 }
 
 describe('wharfie ops run', () => {
@@ -920,6 +782,7 @@ describe('wharfie ops run', () => {
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
     const readyPath = path.join(dbPath, 'listener-ready');
     const abortedPath = path.join(dbPath, 'observed-abort');
+    const openLog = path.join(dbPath, 'lmdb-opens.jsonl');
     const appApiUrl = pathToFileURL(path.join(repoRoot, 'src', 'app.js')).href;
     const sessionPath = path.join(dbPath, 'ledger-service-sessions');
     const applicationStatePath = path.join(dbPath, 'application-state');
@@ -936,6 +799,14 @@ describe('wharfie ops run', () => {
       WHARFIE_LEDGER_SERVICE_SESSION_PATH: sessionPath,
       WHARFIE_APPLICATION_STATE_ADAPTER: 'lmdb',
       WHARFIE_APPLICATION_STATE_PATH: applicationStatePath,
+      // Record native LMDB opens in the runner and in both operator commands.
+      NODE_OPTIONS: [
+        process.env.NODE_OPTIONS,
+        `--require=${JSON.stringify(lmdbOpenRecorder)}`,
+      ]
+        .filter(Boolean)
+        .join(' '),
+      WHARFIE_TEST_LMDB_OPEN_LOG: openLog,
     };
     /** @type {ReturnType<typeof startCli> | undefined} */
     let runner;
@@ -1029,7 +900,6 @@ describe('wharfie ops run', () => {
       const started = await runOperatorJson(
         ['inspect', '--run-id', runId],
         env,
-        runner,
       );
       expect(started).toMatchObject({
         integrity: { verified: true },
@@ -1053,7 +923,6 @@ describe('wharfie ops run', () => {
       const cancellationResponse = await runOperatorJson(
         ['cancel', '--run-id', runId, '--request-id', requestId],
         env,
-        runner,
       );
       expect(cancellationResponse).toEqual({
         schemaVersion: 1,
@@ -1081,6 +950,20 @@ describe('wharfie ops run', () => {
         aborted: true,
         code: 'operator-cancel-requested',
       });
+
+      // Only the live owner opened the control store, and only once.
+      const controlRoots = [dbPath, realpathSync(dbPath)].map((root) =>
+        path.join(root, 'lmdb'),
+      );
+      expect(
+        readFileSync(openLog, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+          .filter((open) => controlRoots.includes(open.path)),
+      ).toEqual([
+        { pid: runner.child.pid, path: expect.any(String), readOnly: false },
+      ]);
 
       const db = await createControlDBClient('lmdb', {
         path: dbPath,
@@ -1125,15 +1008,13 @@ describe('wharfie ops run', () => {
       } finally {
         await db.close();
       }
+    } catch (cause) {
+      if (!runner) throw cause;
+      throw new Error(
+        `Live cancellation failed; ops run (pid ${runner.child.pid}): ${JSON.stringify(await reapCli(runner))}`,
+        { cause },
+      );
     } finally {
-      if (runner?.child.exitCode === null && runner.child.signalCode === null) {
-        runner.child.kill('SIGKILL');
-      }
-      if (runner) {
-        await waitForExit(runner, 5_000, 'ops run cleanup').catch(
-          () => undefined,
-        );
-      }
       try {
         removeOwnedTempRoot(dbPath, { recursive: true, force: true });
       } finally {
@@ -1141,7 +1022,7 @@ describe('wharfie ops run', () => {
         removeOwnedTempRoot(appDir, { recursive: true, force: true });
       }
     }
-  }, 90_000);
+  }, 100_000); // 30s listener, two 20s commands, 15s exit, then cleanup.
 
   it('rejects reusing an idempotency key for a changed immutable revision', async () => {
     const appDir = mkdtempSync(

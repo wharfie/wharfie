@@ -62,10 +62,7 @@ import {
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
 } from '../../src/core/runtime/application-revision.js';
-import {
-  LocalStoreHostReadError,
-  connectLocalStoreHost,
-} from '../../src/core/runtime/local-store-host.js';
+import { waitForHostedState } from '../helpers/hosted-control-store.js';
 import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
 import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
 import {
@@ -478,125 +475,22 @@ async function waitForBoundary(handle, boundary) {
   throw childFailure(handle, 'Timed out waiting for readiness boundary');
 }
 
-/** @param {Child} handle */
-function hasChildFailed(handle) {
-  return Boolean(
-    handle.exit ||
-    handle.spawnError ||
-    handle.messages.some((message) => message.kind === 'fatal'),
-  );
-}
-
 /** @param {Fixture} fixture @param {Child} handle @param {number} previousGeneration */
 async function waitForReady(fixture, handle, previousGeneration) {
-  const deadline = Date.now() + 25_000;
-  /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
-  let hosted;
-  try {
-    while (Date.now() < deadline) {
-      if (hasChildFailed(handle)) {
-        throw childFailure(handle, 'Production resident failed before READY');
-      }
-      if (!hosted) {
-        const remaining = Math.max(1, deadline - Date.now());
-        const pending = connectLocalStoreHost({
-          storePath: fixture.configuration.controlPath,
-          timeoutMs: remaining,
-          responseTimeoutMs: Math.min(remaining, 10_000),
-          callTimeoutMs: Math.min(remaining, 15_000),
-          readDeadlineMs: Math.min(remaining, 15_000),
-        });
-        const outcome = await Promise.race([
-          pending.then(
-            (client) => ({ kind: /** @type {const} */ ('client'), client }),
-            (error) => ({ kind: /** @type {const} */ ('error'), error }),
-          ),
-          handle.done.then(() => ({ kind: /** @type {const} */ ('exit') })),
-        ]);
-        if (outcome.kind === 'exit') {
-          pending.then((late) => late?.close?.()).catch(() => undefined);
-          throw childFailure(handle, 'Production resident failed before READY');
-        }
-        if (outcome.kind === 'error') {
-          if (outcome.error instanceof LocalStoreHostReadError) {
-            await Promise.race([handle.done, delay(250)]);
-            if (hasChildFailed(handle)) {
-              throw childFailure(
-                handle,
-                'Production resident failed before READY',
-              );
-            }
-          }
-          throw outcome.error;
-        }
-        hosted = outcome.client;
-      }
-      if (hosted) {
-        const remaining = Math.max(1, deadline - Date.now());
-        const readController = new AbortController();
-        let state;
-        try {
-          const readOutcome = await Promise.race([
-            readControlWithDb(fixture, hosted).then(
-              (value) => ({ kind: /** @type {const} */ ('state'), value }),
-              (error) => ({ kind: /** @type {const} */ ('error'), error }),
-            ),
-            handle.done.then(() => ({ kind: /** @type {const} */ ('exit') })),
-            delay(remaining, undefined, { signal: readController.signal })
-              .then(() => ({ kind: /** @type {const} */ ('timeout') }))
-              .catch(() => ({ kind: /** @type {const} */ ('timeout') })),
-          ]);
-          if (readOutcome.kind === 'exit') {
-            throw childFailure(
-              handle,
-              'Production resident failed before READY',
-            );
-          }
-          if (readOutcome.kind === 'timeout') break;
-          if (readOutcome.kind === 'error') {
-            if (readOutcome.error instanceof LocalStoreHostReadError) {
-              await Promise.race([handle.done, delay(250)]);
-              if (hasChildFailed(handle)) {
-                throw childFailure(
-                  handle,
-                  'Production resident failed before READY',
-                );
-              }
-            }
-            throw readOutcome.error;
-          }
-          state = readOutcome.value;
-        } finally {
-          readController.abort();
-        }
-        if (
-          state.lifecycle?.status === LedgerServiceLifecycleStatus.READY &&
-          state.lifecycle.generation > previousGeneration
-        ) {
-          return state;
-        }
-      }
-      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
-      if (sleepMs <= 0) break;
-      const sleepController = new AbortController();
-      try {
-        const exited = await Promise.race([
-          handle.done.then(() => true),
-          delay(sleepMs, undefined, { signal: sleepController.signal })
-            .then(() => false)
-            .catch(() => false),
-        ]);
-        if (exited || hasChildFailed(handle)) {
-          throw childFailure(handle, 'Production resident failed before READY');
-        }
-      } finally {
-        sleepController.abort();
-      }
-    }
-    throw childFailure(handle, 'Production resident never reached READY');
-  } finally {
-    await hosted?.close().catch(() => undefined);
-  }
+  return await waitForHostedState({
+    worker: {
+      child: handle.child,
+      exited: handle.done,
+      output: () => childFailure(handle, 'Production resident').message,
+    },
+    storePath: fixture.configuration.controlPath,
+    label: 'production resident READY',
+    timeoutMs: 25_000,
+    read: (db) => readControlWithDb(fixture, db),
+    ready: (state) =>
+      state.lifecycle?.status === LedgerServiceLifecycleStatus.READY &&
+      state.lifecycle.generation > previousGeneration,
+  });
 }
 
 /** @param {Fixture} fixture @param {string} sessionId */

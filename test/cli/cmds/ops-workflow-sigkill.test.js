@@ -13,7 +13,6 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -36,10 +35,8 @@ import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
 } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import {
-  LocalStoreHostReadError,
-  connectLocalStoreHost,
-} from '../../../src/core/runtime/local-store-host.js';
+import { waitForHostedState } from '../../helpers/hosted-control-store.js';
+import { startCli } from '../../helpers/source-cli.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
@@ -358,115 +355,19 @@ async function readStateWithDb(fixture, revisionId, db) {
 }
 
 /**
- * @param {LiveWorker} worker
- * @param {string} label
- */
-function assertWorkerAlive(worker, label) {
-  if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-    const output = worker.output();
-    throw new Error(
-      `Workflow worker exited before ${label}: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
-    );
-  }
-}
-
-/**
- * @param {LiveWorker} worker
- * @param {string} label
- * @param {number} [graceMs]
- */
-async function throwIfWorkerExited(worker, label, graceMs = 250) {
-  assertWorkerAlive(worker, label);
-  const controller = new AbortController();
-  try {
-    const exit = await Promise.race([
-      worker.exited,
-      delay(graceMs, undefined, { signal: controller.signal }).catch(
-        () => undefined,
-      ),
-    ]);
-    if (exit) {
-      throw new Error(
-        `Workflow worker exited before ${label}: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
-      );
-    }
-  } finally {
-    controller.abort();
-  }
-}
-
-/**
- * @param {WorkflowFixture} fixture
- * @param {LiveWorker} worker
- * @param {number} deadline
- * @param {string} label
- * @returns {Promise<import('../../../src/core/lib/db/base.js').DBClient | undefined>}
- */
-async function connectHostedStore(fixture, worker, deadline, label) {
-  const remaining = Math.max(1, deadline - Date.now());
-  const pending = connectLocalStoreHost({
-    storePath: fixture.configuration.controlPath,
-    timeoutMs: remaining,
-    responseTimeoutMs: Math.min(remaining, 10_000),
-    callTimeoutMs: Math.min(remaining, 15_000),
-    readDeadlineMs: Math.min(remaining, 15_000),
-  });
-  const outcome = await Promise.race([
-    pending.then(
-      (client) => ({ kind: /** @type {const} */ ('client'), client }),
-      (error) => ({ kind: /** @type {const} */ ('error'), error }),
-    ),
-    worker.exited.then((exit) => ({
-      kind: /** @type {const} */ ('exit'),
-      exit,
-    })),
-  ]);
-  if (outcome.kind === 'exit') {
-    pending.then((late) => late?.close?.()).catch(() => undefined);
-    throw new Error(
-      `Workflow worker exited before ${label}: exitCode=${outcome.exit.code} signalCode=${outcome.exit.signal || 'none'} ${outcome.exit.stderr || outcome.exit.stdout}`,
-    );
-  }
-  if (outcome.kind === 'error') {
-    if (outcome.error instanceof LocalStoreHostReadError) {
-      await throwIfWorkerExited(worker, label);
-    }
-    throw outcome.error;
-  }
-  return outcome.client;
-}
-
-/**
  * @param {WorkflowFixture} fixture
  * @param {string} revisionId
  * @param {LiveWorker} [worker] - When a worker is live, verify only through its store host.
  */
 async function readState(fixture, revisionId, worker) {
   if (worker) {
-    const label = 'hosted workflow inspection';
-    assertWorkerAlive(worker, label);
-    const hosted = await connectHostedStore(
+    return await waitForWorkflowState(
       fixture,
+      revisionId,
       worker,
-      Date.now() + 15_000,
-      label,
+      () => true,
+      'hosted workflow inspection',
     );
-    if (!hosted) {
-      await throwIfWorkerExited(worker, label);
-      throw new Error(
-        `Live workflow worker store host is unavailable for ${fixture.runId} (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
-      );
-    }
-    try {
-      return await readStateWithDb(fixture, revisionId, hosted);
-    } catch (error) {
-      if (error instanceof LocalStoreHostReadError) {
-        await throwIfWorkerExited(worker, label);
-      }
-      throw error;
-    } finally {
-      await hosted.close().catch(() => undefined);
-    }
   }
   const db = await createControlDBClient('lmdb', {
     path: fixture.configuration.controlPath,
@@ -610,35 +511,7 @@ async function crashChild(fixture, options, expectedBoundary) {
 
 /** @param {WorkflowFixture} fixture @returns {LiveWorker} */
 function startLiveWorker(fixture) {
-  const child = spawn(
-    process.execPath,
-    [binPath, 'ops', 'worker', '--dir', fixture.appDir],
-    {
-      cwd: repoRoot,
-      env: fixture.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-  let stdout = '';
-  let stderr = '';
-  child.stdout?.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr?.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  const exited = once(child, 'close').then(([code, signal]) => ({
-    code,
-    signal,
-    stdout,
-    stderr,
-  }));
-  exited.catch(() => undefined);
-  return {
-    child,
-    exited,
-    output: () => ({ stdout, stderr }),
-  };
+  return startCli(['ops', 'worker', '--dir', fixture.appDir], fixture.env);
 }
 
 /**
@@ -680,78 +553,14 @@ async function waitForWorkflowState(
   predicate,
   label,
 ) {
-  const deadline = Date.now() + DURABLE_STATE_WAIT_TIMEOUT_MS;
-  /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
-  let hosted;
-  try {
-    while (Date.now() < deadline) {
-      assertWorkerAlive(worker, label);
-      if (!hosted) {
-        // Wait for the worker's read host, never compete for a native open
-        // while it starts. Once connected, verification failures are failures.
-        hosted = await connectHostedStore(fixture, worker, deadline, label);
-      }
-      if (hosted) {
-        const remaining = Math.max(1, deadline - Date.now());
-        const readController = new AbortController();
-        let state;
-        try {
-          const readOutcome = await Promise.race([
-            readStateWithDb(fixture, revisionId, hosted).then(
-              (value) => ({ kind: /** @type {const} */ ('state'), value }),
-              (error) => ({ kind: /** @type {const} */ ('error'), error }),
-            ),
-            worker.exited.then((exit) => ({
-              kind: /** @type {const} */ ('exit'),
-              exit,
-            })),
-            delay(remaining, undefined, { signal: readController.signal })
-              .then(() => ({ kind: /** @type {const} */ ('timeout') }))
-              .catch(() => ({ kind: /** @type {const} */ ('timeout') })),
-          ]);
-          if (readOutcome.kind === 'exit') {
-            throw new Error(
-              `Workflow worker exited before ${label}: exitCode=${readOutcome.exit.code} signalCode=${readOutcome.exit.signal || 'none'} ${readOutcome.exit.stderr || readOutcome.exit.stdout}`,
-            );
-          }
-          if (readOutcome.kind === 'timeout') break;
-          if (readOutcome.kind === 'error') {
-            if (readOutcome.error instanceof LocalStoreHostReadError) {
-              await throwIfWorkerExited(worker, label);
-            }
-            throw readOutcome.error;
-          }
-          state = readOutcome.value;
-        } finally {
-          readController.abort();
-        }
-        if (predicate(state)) return state;
-      }
-      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
-      if (sleepMs <= 0) break;
-      const sleepController = new AbortController();
-      try {
-        const exit = await Promise.race([
-          worker.exited,
-          delay(sleepMs, undefined, { signal: sleepController.signal }).catch(
-            () => undefined,
-          ),
-        ]);
-        if (exit) {
-          throw new Error(
-            `Workflow worker exited before ${label}: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
-          );
-        }
-      } finally {
-        sleepController.abort();
-      }
-    }
-    throw new Error(
-      `Timed out waiting for ${label}: ${fixture.runId} (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
-    );
-  } finally {
-    await hosted?.close().catch(() => undefined);
-  }
+  return await waitForHostedState({
+    worker,
+    storePath: fixture.configuration.controlPath,
+    label: `${label} (${fixture.runId})`,
+    timeoutMs: DURABLE_STATE_WAIT_TIMEOUT_MS,
+    read: (db) => readStateWithDb(fixture, revisionId, db),
+    ready: predicate,
+  });
 }
 
 /**

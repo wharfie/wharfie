@@ -7,7 +7,6 @@ import { describe, expect, it } from '@jest/globals';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   AttemptStatus,
@@ -23,13 +22,10 @@ import {
   createLedgerServiceOwnership,
 } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import {
-  createControlDBClient,
-  resolveExecutionPayloadStoreId,
-} from '../../src/core/lib/config/db.js';
+import { resolveExecutionPayloadStoreId } from '../../src/core/lib/config/db.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
-import { acquireLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
+import { openHostedControlDb } from '../helpers/hosted-control-store.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
@@ -90,7 +86,11 @@ async function cancelFromExternalProcess(options) {
       EXECUTION_LEDGER_OPERATOR_MODULE_URL,
       JSON.stringify(options),
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+    },
   );
   const stdout = child.stdout;
   const stderr = child.stderr;
@@ -106,30 +106,7 @@ async function cancelFromExternalProcess(options) {
   stderr.on('data', (chunk) => {
     errors += String(chunk);
   });
-  const closed = once(child, 'close');
-  closed.catch(() => undefined);
-  const timerController = new AbortController();
-  let closeResult;
-  try {
-    closeResult = await Promise.race([
-      closed,
-      delay(timeoutMs, undefined, { signal: timerController.signal }).catch(
-        () => undefined,
-      ),
-    ]);
-    if (!closeResult) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-      await Promise.race([closed.catch(() => undefined), delay(5_000)]);
-      throw new Error(
-        `External cancellation helper timed out after ${timeoutMs}ms (pid ${child.pid}): ${errors} ${output}`,
-      );
-    }
-  } finally {
-    timerController.abort();
-  }
-  const [code, signal] = closeResult;
+  const [code, signal] = await once(child, 'close');
   if (code !== 0 || signal !== null) {
     throw new Error(
       `External cancellation helper failed (code ${code}, signal ${signal}): ${errors} ${output}`,
@@ -178,38 +155,8 @@ function createConfiguration(root, tableName) {
  * @param {ReturnType<typeof createConfiguration>} configuration
  */
 async function createLedger(configuration) {
-  const storePath = configuration.controlPath;
-  const host = await acquireLocalStoreHost({ storePath });
-  /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
-  let db;
-  async function close() {
-    /** @type {unknown[]} */
-    const errors = [];
-    try {
-      await host?.stopServing();
-    } catch (error) {
-      errors.push(error);
-    }
-    try {
-      await db?.close();
-    } catch (error) {
-      errors.push(error);
-    }
-    try {
-      await host?.release();
-    } catch (error) {
-      errors.push(error);
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) {
-      throw new AggregateError(errors, 'Test store host cleanup failed.');
-    }
-  }
+  const { db, close } = await openHostedControlDb(configuration.controlPath);
   try {
-    db = await createControlDBClient('lmdb', { path: storePath });
-    host?.serve(() =>
-      createControlDBClient('lmdb', { path: storePath, readOnly: true }),
-    );
     const ledger = createExecutionLedger({
       db,
       tableName: configuration.tableName,
@@ -500,6 +447,14 @@ async function startActiveManualOwner(configuration, options) {
       }
       return cancelledEvidence(start, abortView.run.cancellationRequest.reason);
     },
+  }).then((outcome) => {
+    // The durable runner records an execution error instead of rejecting.
+    if (outcome.invocation.uncertainty) {
+      throw new Error(
+        `Manual run ${options.runId} became uncertain: ${JSON.stringify(outcome.invocation.uncertainty)}`,
+      );
+    }
+    return outcome;
   });
   // Keep async runner rejections observed after dispatch readiness resolves.
   runner.catch(() => undefined);

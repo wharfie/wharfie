@@ -1,12 +1,10 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from '@jest/globals';
@@ -29,10 +27,8 @@ import {
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
-import {
-  LocalStoreHostReadError,
-  connectLocalStoreHost,
-} from '../../src/core/runtime/local-store-host.js';
+import { waitForHostedState } from '../helpers/hosted-control-store.js';
+import { startCli } from '../helpers/source-cli.js';
 import {
   createManualLedgerRunId,
   runManualLedgerActivity,
@@ -403,35 +399,7 @@ async function replayRetainedTerminal(
 
 /** @param {Fixture} fixture @returns {LiveWorker} */
 function startSuccessorWorker(fixture) {
-  const child = spawn(
-    process.execPath,
-    [BIN_PATH, 'ops', 'worker', '--dir', fixture.appDir],
-    {
-      cwd: REPO_ROOT,
-      env: fixture.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-  let stdout = '';
-  let stderr = '';
-  child.stdout?.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr?.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  const exited = once(child, 'close').then(([code, signal]) => ({
-    code,
-    signal,
-    stdout,
-    stderr,
-  }));
-  exited.catch(() => undefined);
-  return {
-    child,
-    exited,
-    output: () => ({ stdout, stderr }),
-  };
+  return startCli(['ops', 'worker', '--dir', fixture.appDir], fixture.env);
 }
 
 /** @param {LiveWorker} worker @param {number} [timeoutMs] */
@@ -454,139 +422,17 @@ async function waitForExit(worker, timeoutMs = 15_000) {
 
 /** @param {Fixture} fixture @param {string} runId @param {string} revisionId @param {LiveWorker} worker */
 async function waitForBlocked(fixture, runId, revisionId, worker) {
-  const deadline = Date.now() + WAIT_TIMEOUT_MS;
-  /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
-  let hosted;
-  const assertWorkerAlive = () => {
-    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      const output = worker.output();
-      throw new Error(
-        `Successor exited before recovery: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
-      );
-    }
-  };
-  const throwIfWorkerExited = async () => {
-    assertWorkerAlive();
-    const controller = new AbortController();
-    try {
-      const exit = await Promise.race([
-        worker.exited,
-        delay(250, undefined, { signal: controller.signal }).catch(
-          () => undefined,
-        ),
-      ]);
-      if (exit) {
-        throw new Error(
-          `Successor exited before recovery: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
-        );
-      }
-    } finally {
-      controller.abort();
-    }
-  };
-  try {
-    while (Date.now() < deadline) {
-      assertWorkerAlive();
-      if (!hosted) {
-        const remaining = Math.max(1, deadline - Date.now());
-        const pending = connectLocalStoreHost({
-          storePath: fixture.controlPath,
-          timeoutMs: remaining,
-          responseTimeoutMs: Math.min(remaining, 10_000),
-          callTimeoutMs: Math.min(remaining, 15_000),
-          readDeadlineMs: Math.min(remaining, 15_000),
-        });
-        const outcome = await Promise.race([
-          pending.then(
-            (client) => ({ kind: /** @type {const} */ ('client'), client }),
-            (error) => ({ kind: /** @type {const} */ ('error'), error }),
-          ),
-          worker.exited.then((exit) => ({
-            kind: /** @type {const} */ ('exit'),
-            exit,
-          })),
-        ]);
-        if (outcome.kind === 'exit') {
-          pending.then((late) => late?.close?.()).catch(() => undefined);
-          throw new Error(
-            `Successor exited before recovery: exitCode=${outcome.exit.code} signalCode=${outcome.exit.signal || 'none'} ${outcome.exit.stderr || outcome.exit.stdout}`,
-          );
-        }
-        if (outcome.kind === 'error') {
-          if (outcome.error instanceof LocalStoreHostReadError) {
-            await throwIfWorkerExited();
-          }
-          throw outcome.error;
-        }
-        hosted = outcome.client;
-      }
-      if (hosted) {
-        const remaining = Math.max(1, deadline - Date.now());
-        const readController = new AbortController();
-        let state;
-        try {
-          const readOutcome = await Promise.race([
-            readLedgerState(fixture, hosted, runId, revisionId).then(
-              (value) => ({ kind: /** @type {const} */ ('state'), value }),
-              (error) => ({ kind: /** @type {const} */ ('error'), error }),
-            ),
-            worker.exited.then((exit) => ({
-              kind: /** @type {const} */ ('exit'),
-              exit,
-            })),
-            delay(remaining, undefined, { signal: readController.signal })
-              .then(() => ({ kind: /** @type {const} */ ('timeout') }))
-              .catch(() => ({ kind: /** @type {const} */ ('timeout') })),
-          ]);
-          if (readOutcome.kind === 'exit') {
-            throw new Error(
-              `Successor exited before recovery: exitCode=${readOutcome.exit.code} signalCode=${readOutcome.exit.signal || 'none'} ${readOutcome.exit.stderr || readOutcome.exit.stdout}`,
-            );
-          }
-          if (readOutcome.kind === 'timeout') break;
-          if (readOutcome.kind === 'error') {
-            if (readOutcome.error instanceof LocalStoreHostReadError) {
-              await throwIfWorkerExited();
-            }
-            throw readOutcome.error;
-          }
-          state = readOutcome.value;
-        } finally {
-          readController.abort();
-        }
-        if (
-          state.view.run.status === RunStatus.BLOCKED &&
-          state.view.invocations[0]?.status === InvocationStatus.UNCERTAIN &&
-          state.view.attempts[0]?.status === AttemptStatus.ABANDONED
-        ) {
-          return state;
-        }
-      }
-      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
-      if (sleepMs <= 0) break;
-      const sleepController = new AbortController();
-      try {
-        const exit = await Promise.race([
-          worker.exited,
-          delay(sleepMs, undefined, { signal: sleepController.signal }).catch(
-            () => undefined,
-          ),
-        ]);
-        if (exit) {
-          throw new Error(
-            `Successor exited before recovery: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
-          );
-        }
-      } finally {
-        sleepController.abort();
-      }
-    }
-    throw new Error(
-      `Timed out waiting for stopped STARTED recovery (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
-    );
-  } finally {
-    await hosted?.close().catch(() => undefined);
-  }
+  return await waitForHostedState({
+    worker,
+    storePath: fixture.controlPath,
+    label: 'successor recovery',
+    timeoutMs: WAIT_TIMEOUT_MS,
+    read: (db) => readLedgerState(fixture, db, runId, revisionId),
+    ready: (state) =>
+      state.view.run.status === RunStatus.BLOCKED &&
+      state.view.invocations[0]?.status === InvocationStatus.UNCERTAIN &&
+      state.view.attempts[0]?.status === AttemptStatus.ABANDONED,
+  });
 }
 
 /** @param {Fixture} fixture @param {Array<ReturnType<typeof spawnCrashChild>>} [handles] @param {LiveWorker[]} [workers] */
