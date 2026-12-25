@@ -1,0 +1,767 @@
+/* eslint-env jest */
+
+import { afterEach, describe, expect, jest, test } from '@jest/globals';
+
+import { createScheduleControl } from '../../../src/core/lib/db/tables/schedule-control.js';
+import {
+  createRunNowId,
+  createRunNowRunId,
+} from '../../../src/core/lib/ledger/run-now.js';
+import { inspectScheduleWindow } from '../../../src/core/runtime/operator/local-admission-command.js';
+import {
+  createRunNowRequest,
+  readRunNowDecision,
+} from '../../../src/core/runtime/services/resident-run-now.js';
+import { requestWorkflowLedgerRunCancellation } from '../../../src/core/runtime/workflow-ledger-run.js';
+import {
+  APP_ID,
+  MINUTE,
+  SCHEDULE_ID,
+  createRunNowApp,
+  createRunNowHarness,
+  digest,
+  isCalendarWrite,
+  isRunNowWrite,
+  runNow,
+} from '../../helpers/run-now-harness.js';
+
+// Every case runs real LMDB transactions and verifies full run history.
+jest.setTimeout(60_000);
+
+const STARTED_AT = 2 * MINUTE + 123;
+/** @type {ReturnType<typeof createRunNowHarness>[]} */
+const harnesses = [];
+
+afterEach(async () => {
+  for (const harness of harnesses.splice(0)) await harness.close();
+});
+
+/**
+ * @param {Parameters<typeof createRunNowApp>[0]} [options]
+ * @param {{loginSession?: string}} [worker]
+ */
+async function setup(options, worker) {
+  const harness = createRunNowHarness();
+  harnesses.push(harness);
+  const app = createRunNowApp(options);
+  const resident = await harness.startWorker(app, worker);
+  await resident.main.observe({ observedAt: STARTED_AT });
+  return { harness, app, resident, binding: app.bindings[SCHEDULE_ID] };
+}
+
+/**
+ * Race the worker without its in-process ordering, as only the store may
+ * decide which of two prepared transactions wins.
+ * @param {Awaited<ReturnType<typeof setup>>['resident']} resident
+ */
+async function openPeer(resident) {
+  const peer = resident.observer();
+  await peer.observe({ observedAt: STARTED_AT });
+  return peer;
+}
+
+/** @param {any} ledger @param {string} runId */
+async function cancel(ledger, runId) {
+  return await requestWorkflowLedgerRunCancellation({
+    ledger,
+    runId,
+    requestId: `cancel:${runId}`,
+  });
+}
+
+describe('arrival order', () => {
+  test('a request joins the run a due minute already started', async () => {
+    const { harness, resident, binding } = await setup();
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    const before = await harness.cursor();
+    const joined = await runNow(resident.main, binding, 'one', 3 * MINUTE + 5);
+    expect(joined).toMatchObject({
+      outcome: 'joined',
+      reason: null,
+      origin: 'calendar',
+      scheduledAt: 3 * MINUTE,
+      status: 'RUNNING',
+      runId: (await harness.slot(3))?.runId,
+    });
+    // Joining consumes nothing: the calendar continues from the same cursor.
+    expect(await harness.cursor()).toEqual(before);
+    expect(await harness.runs()).toHaveLength(1);
+    expect(
+      await runNow(resident.main, binding, 'two', 3 * MINUTE + 6),
+    ).toMatchObject({ outcome: 'joined', runId: joined.runId });
+    await resident.main.observe({ observedAt: 5 * MINUTE });
+    expect(await harness.runs()).toHaveLength(1);
+    await harness.settle(resident.ledger, String(joined.runId), 'completed');
+    await expect(
+      resident.main.observe({ observedAt: 5 * MINUTE + 1 }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    expect(await harness.slot(5)).toMatchObject({
+      skipped: { count: 1, firstScheduledAtMs: 4 * MINUTE },
+    });
+  });
+
+  test('the next due minute joins a run the request started, and only that one', async () => {
+    const { harness, resident, binding } = await setup();
+    const cursor = await harness.cursor();
+    const created = await runNow(resident.main, binding, 'one', STARTED_AT);
+    expect(created).toMatchObject({
+      outcome: 'created',
+      origin: 'manual',
+      scheduledAt: null,
+      status: 'RUNNING',
+    });
+    // Only the version changes. No calendar minute was consumed.
+    expect(await harness.cursor()).toEqual({
+      ...cursor,
+      version: cursor.version + 1,
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, replayed: 1 });
+    expect(await harness.slot(3)).toMatchObject({
+      runId: created.runId,
+      runNowId: createRunNowId(APP_ID, 'one'),
+      scheduledAt: 3 * MINUTE,
+      skipped: null,
+    });
+    expect(await harness.cursor()).toMatchObject({ horizon: 3 * MINUTE });
+    // From here it is an ordinary coalescing run holding its slot.
+    await resident.main.observe({ observedAt: 4 * MINUTE });
+    await resident.main.observe({ observedAt: 6 * MINUTE });
+    expect(await harness.slot(4)).toBeNull();
+    expect(
+      await inspectScheduleWindow(
+        harness.control,
+        binding,
+        6 * MINUTE,
+        false,
+        harness.ledger,
+      ),
+    ).toMatchObject({
+      coalescing: true,
+      last: { runId: created.runId, scheduledAt: 3 * MINUTE },
+      due: 6 * MINUTE,
+      earlierDueCount: 2,
+    });
+    expect(
+      await runNow(resident.main, binding, 'two', 6 * MINUTE),
+    ).toMatchObject({
+      outcome: 'joined',
+      origin: 'manual',
+      runId: created.runId,
+    });
+    expect(await harness.runs()).toHaveLength(1);
+    await harness.settle(resident.ledger, String(created.runId), 'completed');
+    await resident.main.observe({ observedAt: 6 * MINUTE + 1 });
+    expect(await harness.slot(6)).toMatchObject({
+      skipped: {
+        count: 2,
+        firstScheduledAtMs: 4 * MINUTE,
+        lastScheduledAtMs: 5 * MINUTE,
+      },
+    });
+    expect((await harness.slot(6))?.runId).not.toBe(created.runId);
+    expect(await harness.runs()).toHaveLength(2);
+  });
+
+  test('a request that sees a due minute first starts that minute, not a second run', async () => {
+    const { harness, resident, binding } = await setup();
+    const created = await runNow(resident.main, binding, 'one', 5 * MINUTE + 9);
+    expect(created).toMatchObject({
+      outcome: 'created',
+      origin: 'calendar',
+      scheduledAt: 5 * MINUTE,
+    });
+    expect(await harness.slot(5)).toMatchObject({
+      runId: created.runId,
+      skipped: { count: 2, firstScheduledAtMs: 3 * MINUTE },
+    });
+    expect(await harness.slot(5)).not.toHaveProperty('runNowId');
+    await expect(
+      resident.main.observe({ observedAt: 5 * MINUTE + 10 }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 0 });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+});
+
+describe('concurrent decisions', () => {
+  test('a calendar admission prepared first cannot commit after a request', async () => {
+    const { harness, resident, binding } = await setup();
+    const peer = await openPeer(resident);
+    // At 3:00 a due slot would start the calendar run, so make the request
+    // from a view that observed 2:59 while the calendar is about to commit.
+    /** @type {any} */
+    let created;
+    harness.once('before', isCalendarWrite, async () => {
+      created = await runNow(peer, binding, 'one', 3 * MINUTE - 1);
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).rejects.toThrow(/changed concurrently/);
+    expect(created).toMatchObject({ outcome: 'created', origin: 'manual' });
+    expect(await harness.runs()).toHaveLength(1);
+    expect(await harness.slot(3)).toBeNull();
+    // A restarted observer finds the minute still due and joins it.
+    await resident.observer().observe({ observedAt: 3 * MINUTE });
+    expect(await harness.slot(3)).toMatchObject({ runId: created.runId });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('a request prepared first joins the calendar run that beat it', async () => {
+    const { harness, resident, binding } = await setup();
+    const peer = await openPeer(resident);
+    const fired = harness.once('before', isRunNowWrite, async () => {
+      await resident.main.observe({ observedAt: 3 * MINUTE });
+    });
+    const joined = await runNow(peer, binding, 'one', 3 * MINUTE - 1);
+    expect(fired()).toBe(true);
+    expect(joined).toMatchObject({
+      outcome: 'joined',
+      origin: 'calendar',
+      runId: (await harness.slot(3))?.runId,
+    });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('a run that settles during a join is not reused', async () => {
+    const { harness, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    harness.once('before', isRunNowWrite, () =>
+      harness.settle(resident.ledger, String(first.runId), 'completed'),
+    );
+    const second = await runNow(resident.main, binding, 'two', STARTED_AT + 1);
+    expect(second).toMatchObject({ outcome: 'created', status: 'RUNNING' });
+    expect(second.runId).not.toBe(first.runId);
+
+    // The same race against the calendar leaves the minute due.
+    harness.once('before', isCalendarWrite, () =>
+      harness.settle(resident.ledger, String(second.runId), 'completed'),
+    );
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, replayed: 0 });
+    expect(await harness.slot(3)).toBeNull();
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE + 1 }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    expect((await harness.slot(3))?.runId).not.toBe(second.runId);
+    expect(await harness.runs()).toHaveLength(3);
+  });
+
+  test('ordinary progress of the active run does not refuse a join', async () => {
+    const { harness, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    /** @type {any} */
+    let joined;
+    await harness.settle(
+      resident.ledger,
+      String(first.runId),
+      'completed',
+      async () => {
+        joined = await runNow(resident.main, binding, 'two', STARTED_AT + 1);
+      },
+    );
+    expect(joined).toMatchObject({ outcome: 'joined', runId: first.runId });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('unordered observers and repeated keys always converge on one run per minute', async () => {
+    const { harness, resident, binding } = await setup();
+    const rounds = 8;
+    for (let round = 0; round < rounds; round += 1) {
+      const at = (3 + round) * MINUTE;
+      const views = [1, 2, 3, 4].map(() => resident.observer());
+      for (const view of views) {
+        // Bind each view before the minute so they all race the same cursor.
+        await view.observe({ observedAt: at - 1 });
+      }
+      const keys = [`a-${round}`, `b-${round}`, `a-${round}`];
+      const settled = await Promise.allSettled([
+        views[0].observe({ observedAt: at }),
+        ...keys.map((key, index) =>
+          runNow(views[index + 1], binding, key, at - (round % 2)),
+        ),
+      ]);
+      // Without the worker's ordering an observation may lose its commit.
+      // It must fail as a conflict and never as a second admission.
+      if (settled[0].status === 'rejected') {
+        expect(String(settled[0].reason)).toMatch(
+          /changed concurrently|Conditional|conflicts with durable state/,
+        );
+      }
+      await resident.observer().observe({ observedAt: at });
+      const slot = await harness.slot(3 + round);
+      expect(slot).not.toBeNull();
+      for (const result of settled.slice(1)) {
+        if (result.status === 'rejected') throw result.reason;
+        expect(result.value).toMatchObject({ runId: slot?.runId });
+      }
+      expect(await harness.runs()).toHaveLength(round + 1);
+      await harness.settle(resident.ledger, String(slot?.runId), 'completed');
+    }
+  });
+});
+
+describe('lost replies and restarts', () => {
+  test.each([
+    ['before the commit', 'before'],
+    ['after the commit', 'after'],
+  ])('a start interrupted %s happens exactly once', async (_label, point) => {
+    const { harness, app, resident, binding } = await setup();
+    const interrupted = harness.once(
+      /** @type {'before'|'after'} */ (point),
+      isRunNowWrite,
+      () => {
+        throw new Error('interrupted');
+      },
+    );
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT).catch(
+      (error) => error,
+    );
+    expect(interrupted()).toBe(true);
+    if (point === 'before') {
+      expect(first).toMatchObject({ message: 'interrupted' });
+      expect(await harness.runs()).toHaveLength(0);
+    } else {
+      expect(first).toMatchObject({ outcome: 'created' });
+    }
+    const next = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+    });
+    await next.main.observe({ observedAt: STARTED_AT + 1 });
+    const retried = await runNow(next.main, binding, 'one', STARTED_AT + 2);
+    expect(retried.outcome).toBe(point === 'before' ? 'created' : 'replayed');
+    expect(await harness.runs()).toHaveLength(1);
+    // The hold is durable: the next minute still joins after the restart.
+    await next.main.observe({ observedAt: 3 * MINUTE });
+    expect(await harness.slot(3)).toMatchObject({ runId: retried.runId });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('a lost reply to a calendar join is recognized instead of failing the worker', async () => {
+    const { harness, resident, binding } = await setup();
+    const created = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const interrupted = harness.once('after', isCalendarWrite, () => {
+      throw new Error('interrupted');
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ replayed: 1 });
+    expect(interrupted()).toBe(true);
+    expect(await harness.slot(3)).toMatchObject({ runId: created.runId });
+  });
+
+  test('a replaced worker cannot join, start or record a request', async () => {
+    const { harness, app, resident, binding } = await setup();
+    const active = await runNow(resident.main, binding, 'one', STARTED_AT);
+    /** @type {any} */
+    let next;
+    harness.once('before', isRunNowWrite, async () => {
+      next = await harness.startWorker(app, {
+        predecessor: await resident.stop(),
+      });
+    });
+    await expect(
+      runNow(resident.main, binding, 'two', STARTED_AT + 1),
+    ).rejects.toThrow(/ownership was lost/);
+    await next.main.observe({ observedAt: STARTED_AT + 2 });
+    expect(
+      await runNow(next.main, binding, 'two', STARTED_AT + 3),
+    ).toMatchObject({ outcome: 'joined', runId: active.runId });
+  });
+});
+
+describe('request keys', () => {
+  test('a key names its original run forever and a fresh key starts new work', async () => {
+    const { harness, app, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const alias = await runNow(resident.main, binding, 'two', STARTED_AT + 1);
+    await harness.settle(resident.ledger, String(first.runId), 'completed');
+    for (const key of ['one', 'two']) {
+      expect(
+        await runNow(resident.main, binding, key, STARTED_AT + 2),
+      ).toMatchObject({
+        outcome: 'replayed',
+        status: 'COMPLETED',
+        runId: first.runId,
+      });
+    }
+    expect(alias.runId).toBe(first.runId);
+    const next = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+    });
+    await next.main.observe({ observedAt: STARTED_AT + 3 });
+    expect(await runNow(next.main, binding, 'one', 9 * MINUTE)).toMatchObject({
+      outcome: 'replayed',
+      runId: first.runId,
+    });
+    const fresh = await runNow(next.main, binding, 'three', STARTED_AT + 4);
+    expect(fresh).toMatchObject({ outcome: 'created', status: 'RUNNING' });
+    expect(fresh.runId).not.toBe(first.runId);
+    expect(await harness.runs()).toHaveLength(2);
+  });
+
+  test('a failed run is final for its key and does not block a fresh one', async () => {
+    const { harness, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await harness.settle(resident.ledger, String(first.runId), 'failed');
+    expect(
+      await runNow(resident.main, binding, 'one', STARTED_AT + 1),
+    ).toMatchObject({ outcome: 'replayed', status: 'FAILED' });
+    expect(
+      await runNow(resident.main, binding, 'two', STARTED_AT + 2),
+    ).toMatchObject({ outcome: 'created', status: 'RUNNING' });
+  });
+
+  test('a key conflicts across schedules, and a changed binding is rejected', async () => {
+    const { harness, app, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: {}, other: { cron: '30 4 1 1 *' } },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const transactions = harness.transactions();
+    expect(
+      await runNow(resident.main, app.bindings.other, 'one', STARTED_AT),
+    ).toMatchObject({
+      outcome: 'refused',
+      reason: 'key-conflict',
+      scheduleId: 'other',
+      runId: first.runId,
+      status: 'RUNNING',
+    });
+    // The definition digest covers the sealed input, calendar and revision.
+    const changed = createRunNowApp({
+      schedules: { [SCHEDULE_ID]: { input: { requestedBy: 'edited' } } },
+    }).bindings[SCHEDULE_ID];
+    expect(changed.definitionId).not.toBe(binding.definitionId);
+    await expect(
+      runNow(resident.main, changed, 'two', STARTED_AT),
+    ).rejects.toThrow(/does not match the resident schedule/);
+    expect(harness.transactions()).toBe(transactions);
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('an ordinary start with a colliding identity is never adopted', async () => {
+    const { harness, resident, binding } = await setup();
+    const requestId = createRunNowId(APP_ID, 'one');
+    await resident.ledger.createWorkflowRun({
+      runId: createRunNowRunId(APP_ID, requestId),
+      appId: APP_ID,
+      revisionId: binding.revisionId,
+      workflowId: binding.workflowId,
+      definition: binding.workflowPlanPayload.definition,
+      input: binding.scheduleDefinition.input,
+      callerMetadata: {},
+      transitionId: 'operator-start',
+      actor: { kind: 'workflow-operator', id: 'local' },
+      observedAt: STARTED_AT,
+    });
+    await expect(
+      runNow(resident.main, binding, 'one', STARTED_AT),
+    ).rejects.toThrow(/conflict|different/i);
+    expect(
+      await readRunNowDecision({
+        context: harness.context,
+        ledger: harness.ledger,
+        control: harness.control,
+        binding,
+        request: createRunNowRequest(binding, requestId),
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('an active run that cannot be joined', () => {
+  test('blocked and cancelling runs refuse requests and keep the calendar due', async () => {
+    const { harness, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    /** @type {any} */
+    let cancelling;
+    await harness.settle(
+      resident.ledger,
+      String(first.runId),
+      'lost',
+      async (port) => {
+        const cancelled = await port.requestCancellation({ requestId: 'stop' });
+        expect(cancelled.outcome).toBe('cancellation-requested');
+        cancelling = await runNow(resident.main, binding, 'two', STARTED_AT);
+        await resident.main.observe({ observedAt: 3 * MINUTE });
+      },
+    );
+    expect(cancelling).toMatchObject({
+      outcome: 'refused',
+      reason: 'active-run-cancelling',
+      runId: first.runId,
+      status: 'RUNNING',
+    });
+    expect(
+      await runNow(resident.main, binding, 'two', 4 * MINUTE),
+    ).toMatchObject({
+      outcome: 'refused',
+      reason: 'active-run-blocked',
+      runId: first.runId,
+      status: 'BLOCKED',
+    });
+    // The original key still reports its own run rather than a refusal.
+    expect(
+      await runNow(resident.main, binding, 'one', 4 * MINUTE),
+    ).toMatchObject({ outcome: 'replayed', status: 'BLOCKED' });
+    await resident.main.observe({ observedAt: 5 * MINUTE });
+    expect(await harness.cursor()).toMatchObject({ horizon: 2 * MINUTE });
+    expect(
+      await inspectScheduleWindow(
+        harness.control,
+        binding,
+        5 * MINUTE,
+        false,
+        harness.ledger,
+      ),
+    ).toMatchObject({ coalescing: false, due: 5 * MINUTE, earlierDueCount: 2 });
+
+    const blocked = await resident.ledger.rebuildRun(String(first.runId));
+    await resident.ledger.retireUnknownWorkflowActivity({
+      actor: { kind: 'local', id: 'operator' },
+      decision: {
+        runId: first.runId,
+        requestId: 'retire-blocked',
+        expectedVersion: blocked?.run.version,
+        attemptId: blocked?.attempts[0].attemptId,
+        uncertaintyEventId: blocked?.events.at(-1)?.event_id,
+        reason: 'no transcript',
+        effectCheckRef: 'checked',
+        runnerStopped: true,
+        helpersStopped: true,
+        noTranscript: true,
+      },
+    });
+    // A refused key was never recorded, so it can now start the due minute.
+    expect(
+      await runNow(resident.main, binding, 'two', 5 * MINUTE + 1),
+    ).toMatchObject({
+      outcome: 'created',
+      origin: 'calendar',
+      scheduledAt: 5 * MINUTE,
+    });
+    expect(await harness.runs()).toHaveLength(2);
+  });
+
+  test('a run waiting on a timer is active work', async () => {
+    const { harness, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+      waitMs: 24 * 60 * MINUTE,
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    expect(
+      await runNow(resident.main, binding, 'two', 4 * MINUTE),
+    ).toMatchObject({ outcome: 'joined', runId: first.runId });
+    // No minute is due yet: the calendar waits without consuming the window.
+    const cursor = await harness.cursor();
+    await resident.main.observe({ observedAt: 5 * MINUTE });
+    await resident.main.observe({ observedAt: 5 * MINUTE + 1 });
+    expect(await harness.cursor()).toEqual(cursor);
+    await resident.main.observe({ observedAt: 10 * MINUTE });
+    expect(await harness.slot(10)).toMatchObject({ runId: first.runId });
+    // Cancelling a waiting run settles it, so the next request starts anew.
+    await cancel(resident.ledger, String(first.runId));
+    expect(
+      await runNow(resident.main, binding, 'three', 11 * MINUTE),
+    ).toMatchObject({ outcome: 'created', origin: 'manual' });
+    expect(await harness.runs()).toHaveLength(2);
+  });
+});
+
+describe('admission and release changes', () => {
+  test('a pause refuses new requests, still answers old ones and keeps the hold', async () => {
+    const { harness, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await resident.change('pause', 0, 3);
+    const transactions = harness.transactions();
+    expect(
+      await runNow(resident.main, binding, 'two', 3 * MINUTE),
+    ).toMatchObject({
+      outcome: 'refused',
+      reason: 'admission-closed',
+      runId: null,
+    });
+    expect(
+      await runNow(resident.main, binding, 'one', 3 * MINUTE),
+    ).toMatchObject({ outcome: 'replayed', runId: first.runId });
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    expect(harness.transactions()).toBe(transactions);
+    await resident.change('resume', 1, 4);
+    await resident.main.observe({ observedAt: 4 * MINUTE });
+    expect(await harness.slot(4)).toMatchObject({
+      runId: first.runId,
+      skipped: { count: 1, firstScheduledAtMs: 3 * MINUTE },
+    });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('a pause that commits first wins over a prepared request', async () => {
+    const { harness, resident, binding } = await setup();
+    harness.once('before', isRunNowWrite, () => resident.change('pause', 0, 3));
+    expect(
+      await runNow(resident.main, binding, 'one', STARTED_AT),
+    ).toMatchObject({ outcome: 'refused', reason: 'admission-closed' });
+    expect(await harness.runs()).toHaveLength(0);
+  });
+
+  test('a handoff carries the calendar but neither the old keys nor the hold', async () => {
+    const { harness, app, resident, binding } = await setup();
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await resident.change('pause', 0, 3);
+    const replacement = createRunNowApp({ source: 'replacement' });
+    const next = replacement.bindings[SCHEDULE_ID];
+    await harness.settle(resident.ledger, String(first.runId), 'completed');
+    const b = await harness.startWorker(replacement, {
+      predecessor: await resident.stop(),
+    });
+    await b.change('handoff', 1, 4, { fromRevisionId: app.revisionId });
+    expect(await harness.control.getRunNowHold(await harness.cursor())).toBe(
+      null,
+    );
+    await b.main.observe({ observedAt: 4 * MINUTE });
+    expect(await harness.slot(4)).toMatchObject({
+      revisionId: replacement.revisionId,
+      skipped: { count: 1, firstScheduledAtMs: 3 * MINUTE },
+    });
+    expect(await runNow(b.main, next, 'one', 4 * MINUTE)).toMatchObject({
+      outcome: 'refused',
+      reason: 'key-conflict',
+      runId: first.runId,
+      status: 'COMPLETED',
+    });
+    expect(await runNow(b.main, next, 'two', 4 * MINUTE)).toMatchObject({
+      outcome: 'joined',
+      runId: (await harness.slot(4))?.runId,
+    });
+  });
+});
+
+describe('login refreshes', () => {
+  const loginSession = `wls1_${digest('session-a').value}`;
+  const schedules = {
+    [SCHEDULE_ID]: { cron: '0 5 1 1 *', runAtLogin: true },
+  };
+
+  test('a request joins the login run, and a login waits for earlier manual work', async () => {
+    const { harness, app, resident, binding } = await setup(
+      { schedules },
+      { loginSession },
+    );
+    const joined = await runNow(resident.main, binding, 'one', STARTED_AT + 1);
+    expect(joined).toMatchObject({ outcome: 'joined', origin: 'login' });
+    await harness.settle(resident.ledger, String(joined.runId), 'completed');
+    const manual = await runNow(resident.main, binding, 'two', 3 * MINUTE);
+    expect(manual).toMatchObject({ outcome: 'created', origin: 'manual' });
+
+    const relogin = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+      loginSession: `wls1_${digest('session-b').value}`,
+    });
+    await relogin.main.observe({ observedAt: 4 * MINUTE });
+    expect(await harness.runs()).toHaveLength(2);
+    await harness.settle(relogin.ledger, String(manual.runId), 'completed');
+    await expect(
+      relogin.main.observe({ observedAt: 5 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 1 });
+    expect(await harness.runs()).toHaveLength(3);
+  });
+
+  test('a login consumed by a request whose reply was lost is not requested again', async () => {
+    const { harness, app, resident, binding } = await setup(
+      { schedules },
+      { loginSession },
+    );
+    const [login] = await harness.runs();
+    await harness.settle(resident.ledger, login.runId, 'completed');
+    const manual = await runNow(resident.main, binding, 'one', 3 * MINUTE);
+    const next = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+      loginSession: `wls1_${digest('session-b').value}`,
+    });
+    await next.main.observe({ observedAt: 4 * MINUTE });
+    await harness.settle(next.ledger, String(manual.runId), 'completed');
+    harness.once('after', isRunNowWrite, () => {
+      throw new Error('interrupted');
+    });
+    const consumed = await runNow(next.main, binding, 'two', 5 * MINUTE);
+    expect(consumed).toMatchObject({ outcome: 'created', origin: 'login' });
+    await harness.settle(next.ledger, String(consumed.runId), 'completed');
+    await expect(
+      next.main.observe({ observedAt: 6 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 1 });
+    expect(await harness.runs()).toHaveLength(3);
+  });
+});
+
+describe('isolation and stored formats', () => {
+  test('another schedule neither waits for nor joins held work', async () => {
+    const { harness, app, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: {}, other: {} },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    const other = await harness.slot(3, 'other');
+    expect(other?.runId).not.toBe(first.runId);
+    expect(other).not.toHaveProperty('runNowId');
+    expect(
+      await runNow(resident.main, app.bindings.other, 'two', 3 * MINUTE),
+    ).toMatchObject({ outcome: 'joined', runId: other?.runId });
+    expect(await harness.runs()).toHaveLength(2);
+  });
+
+  test("overlap 'allow' is refused without a write and still admits independently", async () => {
+    const { harness, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { overlap: 'allow' } },
+    });
+    const transactions = harness.transactions();
+    expect(
+      await runNow(resident.main, binding, 'one', 3 * MINUTE),
+    ).toMatchObject({ outcome: 'refused', reason: 'requires-coalesce' });
+    expect(harness.transactions()).toBe(transactions);
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    await resident.main.observe({ observedAt: 4 * MINUTE });
+    expect(await harness.runs()).toHaveLength(2);
+  });
+
+  test('cursors keep their original format, and only a joined slot is versioned', async () => {
+    const { harness, resident, binding } = await setup();
+    const format = Object.keys((await harness.rawCursor()) ?? {}).sort();
+    await runNow(resident.main, binding, 'one', STARTED_AT);
+    const held = await harness.rawCursor();
+    expect(held).toMatchObject({ schema_version: 1 });
+    expect(Object.keys(held ?? {}).sort()).toEqual(format);
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    expect(Object.keys((await harness.rawCursor()) ?? {}).sort()).toEqual(
+      format,
+    );
+
+    /** @param {Record<string, any>} changes */
+    const readWith = async (changes) => {
+      const { db, tableName } = harness.context;
+      const control = createScheduleControl({
+        tableName,
+        db: {
+          ...db,
+          async get(/** @type {Parameters<typeof db.get>[0]} */ params) {
+            const row = await db.get(params);
+            return row?.record_kind === 'schedule-occurrence'
+              ? { ...row, ...changes }
+              : row;
+          },
+        },
+      });
+      const slot = await harness.slot(3);
+      return await control.getOccurrence({
+        occurrenceId: String(slot?.occurrenceId),
+      });
+    };
+    expect(await readWith({})).toMatchObject({ scheduledAt: 3 * MINUTE });
+    // Neither an older reader's schema nor another run can claim this slot.
+    await expect(readWith({ schema_version: 2 })).rejects.toThrow(/exactly/);
+    await expect(readWith({ schema_version: 4 })).rejects.toThrow(/schema/);
+    await expect(
+      readWith({ run_now_id: createRunNowId(APP_ID, 'another') }),
+    ).rejects.toThrow(/invalid/);
+  });
+});

@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import { createExecutionLedgerOperatorCommands } from '../../core/runtime/operator/execution-ledger-operator.js';
 import { createLocalAdmissionCommand } from '../../core/runtime/operator/local-admission-command.js';
 import { createOperatorStatusCommand } from '../../core/runtime/operator/operator-status-command.js';
+import { createRunNowCommand } from '../../core/runtime/operator/run-now-command.js';
 import { loadPreparedDurableExecution } from '../app/load-durable-execution.js';
 import { createSourceCoordinatorAuthorityCommand } from './ops_cmds/coordinator.js';
 import { createSourceExecutionLedgerHistoryCommand } from './ops_cmds/list.js';
@@ -61,6 +62,12 @@ export function createSourceOpsCommand() {
     .addCommand(cancelCommand)
     .addCommand(createSourceDurableWorkflowSignalCommand())
     .addCommand(createSourceDurableRunCommand())
+    .addCommand(
+      createRunNowCommand({
+        loadExecution: loadPreparedDurableExecution,
+        includeDirOption: true,
+      }),
+    )
     .addCommand(createSourceDurableWorkflowStartCommand())
     .addCommand(createSourceDurableSubmitCommand())
     .addCommand(

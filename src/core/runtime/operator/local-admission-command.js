@@ -29,6 +29,7 @@ import {
 } from '../schedule-definition.js';
 import { LOCAL_ADMISSION_COMMAND } from '../services/local-admission.js';
 import { inspectLocalApplicationQuiescence } from '../services/local-application-quiescence.js';
+import { readRunNowRun } from '../services/resident-run-now.js';
 import { verifyCoalescedRunStatus } from '../services/resident-schedule-observer.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import { describeWorkerStartup } from './execution-timing.js';
@@ -141,6 +142,15 @@ export async function inspectScheduleWindow(
         ? { loginMode: occurrence.cause.loginMode }
         : {}),
     };
+  }
+  // Active run-now work also holds a coalescing calendar, without a slot.
+  const heldBy =
+    ledger && matches && scheduleDefinition.overlap === 'coalesce'
+      ? await store?.getRunNowHold(cursor)
+      : null;
+  if (ledger && heldBy) {
+    const run = await readRunNowRun(ledger, binding, heldBy);
+    coalescing = run.status === RunStatus.RUNNING;
   }
   const overLimit =
     minute - horizon >
