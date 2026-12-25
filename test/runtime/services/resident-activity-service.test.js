@@ -46,7 +46,6 @@ import {
   createApplicationRevision,
 } from '../../../src/core/runtime/application-revision.js';
 import { MANUAL_LEDGER_INVOCATION_ID } from '../../../src/core/runtime/manual-ledger-run.js';
-import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
 import { withExecutionLedger } from '../../../src/core/runtime/operator/execution-ledger-store.js';
 import {
   runLocalResidentActivityService,
@@ -689,13 +688,10 @@ describe('local resident activity service', () => {
       {},
     );
     try {
-      const isReady = async () => {
-        if (
-          !(await findLocalStoreHost({ storePath: configuration.controlPath }))
-        ) {
-          return false;
-        }
-        return withExecutionLedger(
+      // This process is the host, so discovery of other hosts cannot signal
+      // readiness. Observe the resident's own durable lifecycle instead.
+      const isReady = () =>
+        withExecutionLedger(
           async (_ledger, { db, tableName }) => {
             const lifecycle = await createLedgerServiceLifecycle({
               db,
@@ -705,7 +701,6 @@ describe('local resident activity service', () => {
           },
           { configuration, readOnly: true },
         );
-      };
       await Promise.race([
         worker.then(() => {
           throw new Error('Resident stopped before READY.');
