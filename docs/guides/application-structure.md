@@ -6,6 +6,7 @@ rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
 
 A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
 `wharfie.app.js` manifest. Wharfie does not impose a generated project tree.
+For a compiled Rust, C or Go program, see [native applications](native-applications.md).
 Inside an ESM npm project where `@wharfie/wharfie` is installed, the smallest
 application-specific surface is two files:
 

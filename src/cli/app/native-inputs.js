@@ -10,7 +10,7 @@ import {
 import { NATIVE_SOURCE_DIRECTORY } from './native-adapters.js';
 import { assertNativeExecutable } from './native-executable.js';
 
-export const NATIVE_PROGRAM_MAX_BYTES = 32 * 1024 * 1024;
+export const NATIVE_PROGRAM_MAX_BYTES = 16 * 1024 * 1024;
 export const NATIVE_APP_MAX_BYTES = 64 * 1024 * 1024;
 
 const WHARFIE_APP_SPECIFIER = '@wharfie/wharfie/app';

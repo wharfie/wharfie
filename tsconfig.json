@@ -38,6 +38,7 @@
     "scripts/verify-package-contents.js",
     "scripts/verify-app-init.js",
     "scripts/verify-magnetic-first-run.js",
+    "scripts/verify-native-app.js",
     "scripts/verify-provider-boundary.js",
     "scripts/verify-provider-free-sea.js",
     "types/**/*.d.ts"
