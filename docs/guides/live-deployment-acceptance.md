@@ -92,9 +92,9 @@ validates before installing.
 
 The run:
 
-1. Packs the current core npm candidate and installs it in a fresh workspace
-   outside the checkout. AWS runs also pack and install the matching AWS
-   companion; Hetzner runs use core alone.
+1. Uses the verified candidate tarballs when supplied, or packs the checkout.
+   It installs core in a fresh workspace outside the checkout. AWS runs also
+   install the matching AWS companion; Hetzner runs use core alone.
 2. Builds native, self-deployable steady-file controller executables for releases
    A and B through that installed candidate and checks ordinary local application
    arguments. The installed starter retains its file comparison behavior;
