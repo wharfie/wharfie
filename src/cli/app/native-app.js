@@ -10,7 +10,7 @@ import {
   validateAppManifest,
 } from '../../core/runtime/app-manifest.js';
 import { getHostBuildTarget } from '../../core/runtime/host-build-target.js';
-import { NATIVE_SOURCE_DIRECTORY } from './native-adapters.js';
+import { createNativeEntrypoint } from '../../core/runtime/native-entrypoint.js';
 import { createNativeInputs, readNativeInput } from './native-inputs.js';
 
 export const NATIVE_MANIFEST_FILE = 'wharfie.app.json';
@@ -133,11 +133,7 @@ async function lowerEntrypoints(source, collector) {
         role,
         entrypointLabel,
       );
-      owner.entrypoint = {
-        kind: 'node',
-        path: `${NATIVE_SOURCE_DIRECTORY}/${role}-${digest}.mjs`,
-        export: role === 'cli' ? 'main' : 'activity',
-      };
+      owner.entrypoint = createNativeEntrypoint(role, digest);
     } else {
       entrypoint.path = await collector.addModule(
         entrypoint.path,

@@ -3,11 +3,11 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 import { build } from '../../core/lib/esbuild.js';
+import { NATIVE_SOURCE_DIRECTORY } from '../../core/runtime/native-entrypoint.js';
 import {
   isSourcePathExcluded,
   readStableRegularFile,
 } from './compile-application-revision.js';
-import { NATIVE_SOURCE_DIRECTORY } from './native-adapters.js';
 import { assertNativeExecutable } from './native-executable.js';
 
 export const NATIVE_PROGRAM_MAX_BYTES = 16 * 1024 * 1024;

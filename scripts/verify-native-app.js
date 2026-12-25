@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   createPackageTarball,
@@ -18,14 +21,10 @@ import {
   runCommand,
 } from './package-verification.js';
 
+const TIMER_MS = 5_000;
 const PROGRAM_SOURCE = path.join(
   REPO_ROOT,
   'test/fixtures/apps/native-program/program.c',
-);
-// The CLI, mapping and Node activities need no transport. Native activities
-// join this proof as soon as the module that speaks their protocol is present.
-const NATIVE_ACTIVITIES = existsSync(
-  path.join(REPO_ROOT, 'src/core/lib/code-execution/native-activity.js'),
 );
 const target = {
   platform: process.platform,
@@ -83,18 +82,19 @@ export const finish = async (input: unknown) => ({ label, input });
     path.join(app, 'label.ts'),
     "export const label: string = 'finished';\n",
   );
-  const steps = [
-    ...(NATIVE_ACTIVITIES ? ['first', 'second'] : []),
-    'finish',
-  ].map((activity, index, names) => ({
+  /**
+   * @param {string} activity - Activity and step name.
+   * @param {string} [previous] - Step whose output it receives.
+   * @returns {Record<string, any>} - Workflow step.
+   */
+  const step = (activity, previous) => ({
     id: activity,
     kind: 'activity',
     activity,
-    input:
-      index === 0
-        ? { kind: 'workflow-input' }
-        : { kind: 'step-output', step: names[index - 1] },
-  }));
+    input: previous
+      ? { kind: 'step-output', step: previous }
+      : { kind: 'workflow-input' },
+  });
   writeFileSync(
     path.join(app, 'wharfie.app.json'),
     JSON.stringify({
@@ -104,14 +104,22 @@ export const finish = async (input: unknown) => ({ label, input });
       target,
       cli: { ...native('one'), durable: { workflow: 'proof' } },
       activities: {
-        ...(NATIVE_ACTIVITIES
-          ? { first: native('one'), second: native('two') }
-          : {}),
+        first: native('one'),
+        second: native('two'),
         finish: {
           entrypoint: { kind: 'node', path: './finish.ts', export: 'finish' },
         },
       },
-      workflows: { proof: { steps } },
+      workflows: {
+        proof: {
+          steps: [
+            step('first'),
+            { id: 'pause', kind: 'timer', delayMs: TIMER_MS },
+            step('second', 'first'),
+            step('finish', 'second'),
+          ],
+        },
+      },
     }),
   );
 
@@ -178,38 +186,243 @@ export const finish = async (input: unknown) => ({ label, input });
     'SIGTERM',
   );
 
-  const durable = ['wharfie', 'run', '--name', 'first', '--', 'Ada'];
-  const first = runCommand(executable, durable, run);
-  assert.match(first.stdout, /finish — committed/u);
-  assert.match(first.stdout, /"label":"finished"/u);
-  assert.match(
-    first.stdout,
-    NATIVE_ACTIVITIES
-      ? /"activity":"second","variant":"two"/u
-      : /"args":\["Ada"\].*"mode":"map"/u,
-  );
-  const replay = runCommand(executable, durable, run);
-  assert.match(replay.stdout, /finish — retained; not run again/u);
-
-  const refused = spawnSync(
-    executable,
-    ['wharfie', 'run', '--name', 'refused', '--', 'map-usage'],
-    { ...options, encoding: 'utf8' },
-  );
-  assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /usage: program <name>/u);
-  const list = runCommand(executable, ['wharfie', 'list', '--json'], run);
-  assert.equal(JSON.parse(list.stdout).items.length, 1);
-  assert.deepEqual(
+  /**
+   * Give each scenario its own durable state, so one unresolved outcome does
+   * not hold back the next.
+   * @param {string} name - Scenario.
+   * @returns {{marker: string, attempts: () => string[], env: Record<string, string | undefined>}} - Private state and evidence of started programs.
+   */
+  const scenario = (name) => {
+    const marker = path.join(recipient, `${name}.started`);
+    return {
+      marker,
+      attempts: () =>
+        existsSync(marker)
+          ? readFileSync(marker, 'utf8').trim().split('\n')
+          : [],
+      env: { ...run.env, WHARFIE_DATA_ROOT: path.join(root, `data-${name}`) },
+    };
+  };
+  /**
+   * @param {string} name - Stable run name.
+   * @param {string[]} appArgs - Application arguments.
+   * @returns {string[]} - Foreground run command.
+   */
+  const foreground = (name, ...appArgs) => [
+    'wharfie',
+    'run',
+    '--name',
+    name,
+    '--',
+    ...appArgs,
+  ];
+  /**
+   * @param {string[]} commandArgs - Executable arguments.
+   * @param {Record<string, string | undefined>} environment - Process environment.
+   * @returns {import('node:child_process').SpawnSyncReturns<string>} - Finished process.
+   */
+  const invoke = (commandArgs, environment) =>
+    spawnSync(executable, commandArgs, {
+      cwd: recipient,
+      env: environment,
+      encoding: 'utf8',
+      timeout: 120_000,
+      killSignal: 'SIGKILL',
+    });
+  /**
+   * @param {string[]} commandArgs - Executable arguments.
+   * @param {Record<string, string | undefined>} environment - Process environment.
+   * @returns {{child: import('node:child_process').ChildProcess, closed: Promise<any[]>, output: () => string}} - Running process.
+   */
+  const start = (commandArgs, environment) => {
+    const child = spawn(executable, commandArgs, {
+      cwd: recipient,
+      env: environment,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000,
+      killSignal: 'SIGKILL',
+    });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8').on('data', (chunk) => (output += chunk));
+    }
+    return { child, closed: once(child, 'close'), output: () => output };
+  };
+  /**
+   * @param {string} description - Awaited condition.
+   * @param {() => boolean} condition - Observation.
+   * @returns {Promise<void>}
+   */
+  const until = async (description, condition) => {
+    const deadline = Date.now() + 90_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `Timed out waiting for ${description}.`);
+      await delay(25);
+    }
+  };
+  /** @returns {string[]} - Extracted programs left in the temporary directory. */
+  const extracted = () =>
     readdirSync(temporary, { recursive: true })
       .map(String)
-      .filter((name) => name.includes('wharfie-native-')),
-    [],
+      .filter((name) => name.includes('wharfie-native-'));
+  /** @returns {string[]} - Processes started from this proof's directories. */
+  const processes = () =>
+    spawnSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' })
+      .stdout.split('\n')
+      .filter((line) => line.includes(recipient) || line.includes(temporary));
+  /** Require that a scenario left neither a program nor a process. */
+  const assertClean = async () => {
+    await until('processes to exit', () => processes().length === 0);
+    assert.deepEqual(extracted(), []);
+  };
+  /**
+   * @param {string} runId - Durable run.
+   * @param {Record<string, string | undefined>} environment - Process environment.
+   * @returns {Record<string, any>} - Verified inspection.
+   */
+  const inspect = (runId, environment) => {
+    const result = invoke(
+      ['wharfie', 'inspect', '--run-id', runId, '--json'],
+      environment,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  /**
+   * @param {string} output - Foreground output.
+   * @returns {string} - Durable run ID.
+   */
+  const runIdOf = (output) => {
+    const [, runId] = /\((wfr_[A-Za-z0-9_-]+)\)/u.exec(output) ?? [];
+    assert.ok(runId, output);
+    return runId;
+  };
+
+  // Stop between two native activities, then resume without repeating one.
+  const resumed = scenario('resumed');
+  const resumable = foreground('resumed', 'Ada', resumed.marker);
+  const interrupted = start(resumable, resumed.env);
+  await until('the timer', () =>
+    interrupted.output().includes('durable timer'),
   );
+  interrupted.child.kill('SIGTERM');
+  assert.deepEqual(await interrupted.closed, [143, null]);
+  const resumedId = runIdOf(interrupted.output());
+  await assertClean();
+  assert.equal(resumed.attempts().length, 1);
+  const paused = inspect(resumedId, resumed.env);
+  assert.equal(paused.workflowCursor.disposition, 'TIMER_WAITING');
+  const completed = invoke(resumable, resumed.env);
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.match(completed.stdout, /first — retained; not run again/u);
+  assert.match(completed.stdout, /"label":"finished"/u);
+  assert.match(completed.stdout, /"activity":"second","variant":"two"/u);
+  assert.equal(resumed.attempts().length, 1);
+  assert.equal(inspect(resumedId, resumed.env).attempts.length, 3);
+  const replay = invoke(resumable, resumed.env);
+  assert.match(replay.stdout, /finish — retained; not run again/u);
+  const logs = invoke(
+    [
+      'wharfie',
+      'logs',
+      '--run-id',
+      resumedId,
+      '--attempt-id',
+      paused.attempts[0].attemptId,
+      '--confirm-sensitive-output',
+      '--json',
+    ],
+    resumed.env,
+  );
+  assert.match(logs.stdout, /"Working"/u, logs.stderr);
+  await assertClean();
+
+  // A failure the program reports is final, and operators can read it.
+  const failed = scenario('failed');
+  const failure = invoke(
+    foreground('failed', 'activity-fail', failed.marker),
+    failed.env,
+  );
+  assert.equal(failure.status, 1);
+  const failureId = runIdOf(failure.stdout);
+  assert.equal(inspect(failureId, failed.env).run.status, 'FAILED');
+  const failureOutput = invoke(
+    [
+      'wharfie',
+      'output',
+      '--run-id',
+      failureId,
+      '--confirm-sensitive-output',
+      '--json',
+    ],
+    failed.env,
+  );
+  assert.match(failureOutput.stdout, /"code":\s*"missing-name"/u);
+  await assertClean();
+
+  // A crash proves nothing about the work, so it blocks and is not repeated.
+  const crashed = scenario('crashed');
+  const crashCommand = foreground('crashed', 'activity-crash', crashed.marker);
+  const crash = invoke(crashCommand, crashed.env);
+  assert.equal(crash.status, 1);
+  assert.equal(invoke(crashCommand, crashed.env).status, 1);
+  assert.equal(crashed.attempts().length, 1);
+  const blocked = inspect(runIdOf(crash.stdout), crashed.env);
+  assert.equal(blocked.run.status, 'BLOCKED');
+  assert.equal(
+    blocked.attempts[0].diagnostic.category,
+    'native-program-failed',
+  );
+  await assertClean();
+
+  // The program answers a cancellation itself.
+  const cancelled = scenario('cancelled');
+  const waiting = start(
+    foreground('cancelled', 'activity-wait', cancelled.marker),
+    cancelled.env,
+  );
+  await until('the waiting program', () => cancelled.attempts().length === 1);
+  const cancelledId = runIdOf(waiting.output());
+  const request = invoke(
+    [
+      'wharfie',
+      'cancel',
+      '--run-id',
+      cancelledId,
+      '--request-id',
+      'stop-1',
+      '--json',
+    ],
+    cancelled.env,
+  );
+  assert.equal(request.status, 0, request.stderr);
+  await waiting.closed;
+  const stopped = inspect(cancelledId, cancelled.env);
+  assert.equal(stopped.run.status, 'CANCELLED', waiting.output());
+  await assertClean();
+
+  // SIGKILL leaves only the documented copy. The supervisor ends the program.
+  const killed = scenario('killed');
+  const host = start(
+    foreground('killed', 'activity-wait', killed.marker),
+    killed.env,
+  );
+  await until('the waiting program', () => killed.attempts().length === 1);
+  host.child.kill('SIGKILL');
+  await until('the supervised program to exit', () => processes().length === 0);
+  assert.equal(
+    extracted().filter((name) => name.endsWith('program')).length,
+    1,
+  );
+
+  const refused = scenario('refused');
+  const mapping = invoke(foreground('refused', 'map-usage'), refused.env);
+  assert.equal(mapping.status, 1);
+  assert.match(mapping.stderr, /usage: program <name>/u);
+  const list = invoke(['wharfie', 'list', '--json'], refused.env);
+  assert.deepEqual(JSON.parse(list.stdout).items, []);
   process.stdout.write(
-    `Verified a relocated native application: CLI, durable mapping, ${
-      NATIVE_ACTIVITIES ? 'two native programs and a' : 'and a'
-    } Node activity.${NATIVE_ACTIVITIES ? '' : ' Native activities were not checked because native-activity.js is missing.'}\n`,
+    'Verified a relocated native application: CLI, mapping, two native programs and a Node activity across a timer, failure, crash, cancellation and host loss.\n',
   );
 } finally {
   packed.cleanup();

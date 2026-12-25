@@ -3,25 +3,22 @@ import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 
 import { build } from '../../core/lib/esbuild.js';
-
-export const NATIVE_SOURCE_DIRECTORY = 'wharfie-native';
+import {
+  createNativeEntrypoint,
+  NATIVE_SOURCE_DIRECTORY,
+} from '../../core/runtime/native-entrypoint.js';
 
 const RUNTIMES = Object.freeze({
   cli: `export { mapNativeInput, runNativeCli } from './native-cli.js';`,
-  activity: `export { withNativeProgram } from './native-program.js';
-export { runNativeActivity } from './native-activity.js';`,
+  activity: `export { runEmbeddedActivity } from './native-embedded-activity.js';`,
 });
-// `process.cwd()` in an activity worker is the attempt's private directory.
-// The host removes it even when the worker cannot clean up after itself.
 const ADAPTERS = Object.freeze({
   cli: `import { mapNativeInput, runNativeCli } from './cli.mjs';
 export const main = (argv) => runNativeCli(program, argv);
 export const map = (args) => mapNativeInput(program, args);`,
-  activity: `import { runNativeActivity, withNativeProgram } from './activity.mjs';
+  activity: `import { runEmbeddedActivity } from './activity.mjs';
 export const activity = (input, runtime) =>
-  withNativeProgram(program, process.cwd(), (executable) =>
-    runNativeActivity({ executable, input, runtime }),
-  );`,
+  runEmbeddedActivity(program, input, runtime);`,
 });
 // Without this, the SEA's inline source map repeats every embedded program.
 const EMPTY_SOURCE_MAP = Buffer.from(
@@ -116,7 +113,7 @@ export async function writeNativeSources(root, inputs) {
         await write(runtimePath, await bundleRuntime(role));
       }
       await write(
-        `${NATIVE_SOURCE_DIRECTORY}/${role}-${digest}.mjs`,
+        createNativeEntrypoint(role, digest).path,
         `import program from './${digest}.mjs';\n${ADAPTERS[role]}\n`,
       );
     }

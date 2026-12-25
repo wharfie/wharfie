@@ -63,36 +63,90 @@ static int run_mapper(int argc, char **argv) {
   return 0;
 }
 
-/* Answer one Activity Protocol start frame. */
-static int run_activity(void) {
-  static char frame[1048577];
-  static char result[4096];
+static char frame[1048577];
+
+/* Read one length-prefixed host frame into `frame`. */
+static int read_frame(void) {
   unsigned char header[4];
-  char attempt[600] = "";
-  char activity[80] = "";
-  if (fread(header, 1, 4, stdin) != 4) return 70;
+  if (fread(header, 1, 4, stdin) != 4) return 0;
   uint32_t size = (uint32_t)header[0] << 24 | (uint32_t)header[1] << 16 |
                   (uint32_t)header[2] << 8 | header[3];
-  if (!size || size >= sizeof frame) return 71;
-  if (fread(frame, 1, size, stdin) != size) return 72;
+  if (!size || size >= sizeof frame) return 0;
+  if (fread(frame, 1, size, stdin) != size) return 0;
+  frame[size] = 0;
+  return 1;
+}
+
+static void write_frame(const char *attempt, int sequence, const char *body) {
+  char text[4096];
+  int length = snprintf(text, sizeof text,
+                        "{\"protocol\":\"wharfie.activity\","
+                        "\"protocolVersion\":1,\"attemptId\":\"%s\","
+                        "\"sequence\":%d,%s}",
+                        attempt, sequence, body);
+  unsigned char header[4] = {(unsigned char)(length >> 24),
+                             (unsigned char)(length >> 16),
+                             (unsigned char)(length >> 8),
+                             (unsigned char)length};
+  fwrite(header, 1, 4, stdout);
+  fwrite(text, 1, (size_t)length, stdout);
+  fflush(stdout);
+}
+
+/* Record that this attempt started, and which process ran it. */
+static void mark(const char *path) {
+  FILE *file = fopen(path, "a");
+  if (!file) return;
+  fprintf(file, "%d\n", (int)getpid());
+  fclose(file);
+}
+
+/*
+ * Run one Activity Protocol attempt. The workflow input {"args":[kind, path]}
+ * selects a failure, a crash or a wait for cancellation. Any other input
+ * completes with one log.
+ */
+static int run_activity(void) {
+  char attempt[600] = "";
+  char activity[80] = "";
+  char kind[40] = "";
+  char path[2048] = "";
+  char body[512];
+  if (!read_frame()) return 70;
   const char *id = strstr(frame, "\"attemptId\":\"");
   const char *name = strstr(frame, "\"activityId\":\"");
-  if (!id || !name) return 73;
+  const char *args = strstr(frame, "\"args\":[\"");
+  if (!id || !name) return 71;
   sscanf(id + 13, "%599[^\"]", attempt);
   sscanf(name + 14, "%79[^\"]", activity);
-  int length = snprintf(
-      result, sizeof result,
-      "{\"protocol\":\"wharfie.activity\",\"protocolVersion\":1,"
-      "\"type\":\"completed\",\"attemptId\":\"%s\",\"sequence\":1,"
-      "\"result\":{\"variant\":\"" VARIANT "\",\"activity\":\"%s\"}}",
-      attempt, activity);
-  unsigned char reply[4] = {(unsigned char)(length >> 24),
-                            (unsigned char)(length >> 16),
-                            (unsigned char)(length >> 8),
-                            (unsigned char)length};
-  fwrite(reply, 1, 4, stdout);
-  fwrite(result, 1, (size_t)length, stdout);
-  return fflush(stdout) ? 74 : 0;
+  if (args) sscanf(args + 9, "%39[^\"]\",\"%2047[^\"]", kind, path);
+  if (*path) mark(path);
+
+  if (!strcmp(kind, "activity-crash")) raise(SIGKILL);
+  if (!strcmp(kind, "activity-fail")) {
+    write_frame(attempt, 1,
+                "\"type\":\"failed\",\"error\":{\"code\":\"missing-name\","
+                "\"name\":\"InputError\",\"message\":\"A name is required.\","
+                "\"details\":{}}");
+    return 0;
+  }
+  if (!strcmp(kind, "activity-wait")) {
+    if (!read_frame() || !strstr(frame, "\"type\":\"cancel\"")) return 72;
+    write_frame(attempt, 1,
+                "\"type\":\"cancelled\",\"error\":{\"code\":\"stopped\","
+                "\"name\":\"Stopped\",\"message\":\"Stopped as asked.\","
+                "\"details\":{}}");
+    return 0;
+  }
+  write_frame(attempt, 1,
+              "\"type\":\"log\",\"level\":\"info\",\"message\":\"Working\","
+              "\"fields\":{}");
+  snprintf(body, sizeof body,
+           "\"type\":\"completed\",\"result\":{\"variant\":\"" VARIANT
+           "\",\"activity\":\"%s\"}",
+           activity);
+  write_frame(attempt, 2, body);
+  return 0;
 }
 
 static int run_command(int argc, char **argv) {
