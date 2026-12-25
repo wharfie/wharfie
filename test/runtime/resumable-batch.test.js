@@ -1,9 +1,10 @@
 /* eslint-env jest */
 
 import { afterAll, describe, expect, it } from '@jest/globals';
+import { execFile } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { setFlagsFromString } from 'node:v8';
-import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { createFileBatchStore, runResumableBatch } from '../../src/app.js';
 import {
@@ -15,6 +16,10 @@ import {
 } from '../helpers/batch.js';
 
 /** @typedef {import('../../src/app.js').ResumableBatchOptions} Options */
+
+const UNREFERENCED_CALLBACK = fileURLToPath(
+  new URL('../fixtures/batch-unreferenced-callback.js', import.meta.url),
+);
 
 /**
  * @param {Pick<Options, 'next' | 'perform'> & Partial<Options>} options
@@ -350,24 +355,15 @@ describe('runResumableBatch', () => {
   });
 
   it('keeps the queue held when nothing else refers to the stuck callback', async () => {
-    setFlagsFromString('--expose-gc');
-    const collectGarbage = runInNewContext('gc');
-    const options = batch({
-      itemBudgetMs: 20,
-      settleGraceMs: 5,
-      next: selectFrom({ a: '1' }),
-      perform: () => new Promise(() => {}),
-    });
-
-    await expect(runResumableBatch(options)).resolves.toMatchObject({
-      reason: 'unsettled',
-    });
-    for (let round = 0; round < 10; round++) {
-      collectGarbage();
-      await delay(10);
-    }
-    await expect(runResumableBatch(options)).resolves.toEqual(progress('busy'));
-  });
+    // Collect garbage in a fresh process. Here it would also scan every module
+    // graph this Jest worker has retained, which exceeded the limit in CI.
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ['--expose-gc', UNREFERENCED_CALLBACK, createBatchDirectory()],
+      { timeout: 60_000 },
+    );
+    expect(JSON.parse(stdout)).toEqual(['unsettled', 'busy']);
+  }, 70_000);
 
   it('also stops for a selection or a check that never settles', async () => {
     /** @type {() => Promise<never>} */
