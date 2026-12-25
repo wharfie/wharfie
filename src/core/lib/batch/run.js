@@ -173,6 +173,7 @@ async function settleItem(pass, item, fresh, budget) {
 async function visit(pass, item) {
   const { options, total, counts } = pass;
   const stored = await readCheckpoint(pass, item.key);
+  if (total.stopped()) return null;
   // No effect ever ran for an unstarted checkpoint, so it may take new work.
   const fresh = stored === null || stored.state === 'unstarted';
   const intent = await writeCheckpoint(pass, stored?.revision ?? null, {
@@ -193,7 +194,7 @@ async function visit(pass, item) {
   }
 
   // Start the clock here: a slow store must not use up the callbacks' time.
-  const budget = startBudget(options.itemBudgetMs, total.signal);
+  const budget = startBudget(options.itemBudgetMs, total);
   const outcome = await settleItem(pass, item, fresh, budget);
   const timedOut = budget.stopped() && !options.signal?.aborted;
   budget.close();

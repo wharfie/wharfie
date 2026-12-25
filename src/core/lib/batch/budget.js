@@ -1,25 +1,41 @@
 /**
+ * @typedef Budget
+ * @property {AbortSignal} signal - Cooperative cancellation signal.
+ * @property {() => boolean} stopped - Checks parent, monotonic time and abort state.
+ * @property {() => void} close - Clears the owned timer and parent listener.
+ */
+
+/**
  * Abort cooperatively on a timer, but also check monotonic time between
  * operations: a synchronous callback can run straight through a timer.
  * @param {number} milliseconds - Positive, timer-safe budget.
- * @param {AbortSignal} [parent] - Caller or outer pass cancellation.
- * @returns {{signal: AbortSignal, stopped: () => boolean, close: () => void}} - Owned timer and cancellation boundary.
+ * @param {AbortSignal | Budget} [parent] - Caller or outer pass cancellation.
+ * @returns {Budget} - Owned timer and cancellation boundary.
  */
 export function startBudget(milliseconds, parent) {
   const end = performance.now() + milliseconds;
+  const parentSignal = parent && 'signal' in parent ? parent.signal : parent;
+  const parentStopped = () =>
+    parent && 'stopped' in parent ? parent.stopped() : Boolean(parent?.aborted);
   const controller = new AbortController();
   const stop = () => controller.abort();
-  const timer = setTimeout(stop, milliseconds);
-  parent?.addEventListener('abort', stop, { once: true });
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  if (parentStopped()) {
+    stop();
+  } else {
+    timer = setTimeout(stop, milliseconds);
+    parentSignal?.addEventListener('abort', stop, { once: true });
+  }
   return {
     signal: controller.signal,
     stopped() {
-      if (parent?.aborted || performance.now() >= end) stop();
+      if (parentStopped() || performance.now() >= end) stop();
       return controller.signal.aborted;
     },
     close() {
       clearTimeout(timer);
-      parent?.removeEventListener('abort', stop);
+      parentSignal?.removeEventListener('abort', stop);
     },
   };
 }

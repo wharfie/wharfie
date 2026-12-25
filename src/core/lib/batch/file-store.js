@@ -8,6 +8,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { loadSqlite } from '../db/lmdb-holder-lock.js';
 import { BatchError } from './errors.js';
@@ -86,7 +87,9 @@ function existsPrivately(path, kind) {
  */
 function open(file) {
   const { DatabaseSync } = loadSqlite();
-  const db = new DatabaseSync(file, { timeout: 0 });
+  const url = pathToFileURL(file);
+  url.searchParams.set('mode', 'rw');
+  const db = new DatabaseSync(url, { timeout: 0 });
   try {
     // Flush every commit, on macOS past the drive's own cache as well.
     db.exec('PRAGMA synchronous = EXTRA; PRAGMA fullfsync = ON;');
@@ -164,7 +167,12 @@ function create(directory, file, queue) {
  * @returns {Lease} - Exclusive access that never expires.
  */
 function hold(db, queue) {
-  db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;');
+  // A no-op write proves the file was opened read-write and took the write
+  // lock: SQLite silently opens read-only files (such as 0400) read-only,
+  // where an empty BEGIN EXCLUSIVE; COMMIT; succeeds without locking.
+  db.exec(
+    'PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE queue SET name = name WHERE 0; COMMIT;',
+  );
   const check = db.prepare('PRAGMA integrity_check(1)').get();
   const head = db.prepare('SELECT name, after, digest FROM queue').get();
   if (
