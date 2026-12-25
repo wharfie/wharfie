@@ -370,11 +370,7 @@ async function verifyCoalescedRun({
     run.revisionId !== binding.revisionId ||
     run.trigger?.workflowId !== binding.workflowId ||
     run.trigger?.planId !== binding.planId ||
-    // A joined slot names run-now work, which no occurrence caused.
-    !hasSameCanonicalJson(
-      run.trigger.cause ?? null,
-      receipt.runNowId ? null : receipt.cause,
-    )
+    !hasSameCanonicalJson(run.trigger.cause, receipt.cause)
   ) {
     throw new Error(
       `Cannot verify preceding schedule occurrence: ${binding.scheduleId}`,
@@ -645,18 +641,20 @@ export function createResidentScheduleObserver(options) {
    * terminal. Empty windows may only advance after that check. Thus the
    * pending slot is derived from the unconsumed window, including on restart:
    * no mutable, superseded queue entries and no scan of past runs.
-   * Work started by run-now holds one exact cursor version instead of a slot.
+   * Work started by run-now holds one exact cursor version instead, also once
+   * a slot has joined it.
    * @param {Readonly<Record<string, any>>} binding
    * @param {Readonly<Record<string, any>>} cursor
    * @returns {Promise<{run: Record<string, any>, originId: string, heldBy: string | null} | null>} The unsettled run and what created it.
    */
   async function unsettledPrevious(binding, cursor) {
-    const heldBy = await scheduleControl.getRunNowHold(cursor);
-    if (heldBy) {
-      const run = await readRunNowRun(options.ledger, binding, heldBy);
+    const hold = await scheduleControl.getRunNowHold(cursor);
+    if (hold) {
+      const { requestId, joined } = hold;
+      const run = await readRunNowRun(options.ledger, binding, requestId);
       return isSettledRun(run.status)
         ? null
-        : { run, originId: heldBy, heldBy };
+        : { run, originId: requestId, heldBy: joined ? null : requestId };
     }
     const { horizon } = cursor;
     const loginAtHorizon = cursor.loginScheduledAt === horizon;
@@ -686,7 +684,7 @@ export function createResidentScheduleObserver(options) {
     });
     return isSettledRun(run.status)
       ? null
-      : { run, originId: receipt?.runNowId ?? occurrenceId, heldBy: null };
+      : { run, originId: occurrenceId, heldBy: null };
   }
 
   /** @param {Readonly<Record<string, any>>} binding */
