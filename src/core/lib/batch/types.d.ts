@@ -83,7 +83,9 @@ export interface ResumableBatchOptions {
   readonly queue: string;
   /** Most keys to visit in this pass, including completed ones. */
   readonly maxItems: number;
+  /** Time for the whole pass, including checkpoint writes. */
   readonly totalBudgetMs: number;
+  /** Time for one item's `verify` and `perform` calls together. */
   readonly itemBudgetMs: number;
   /**
    * How long to wait for a callback to settle once its signal aborts, before

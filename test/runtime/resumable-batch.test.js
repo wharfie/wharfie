@@ -101,8 +101,7 @@ describe('runResumableBatch', () => {
   it('does not let a slow item starve the others across passes', async () => {
     const destination = createDestination();
     const options = batch({
-      totalBudgetMs: 60,
-      itemBudgetMs: 60,
+      totalBudgetMs: 1_500,
       next: selectFrom({ a: '1', b: '1', c: '1' }),
       perform: async (item) => {
         if (item.key === 'a') await waitForAbort(item.signal);
@@ -120,7 +119,11 @@ describe('runResumableBatch', () => {
       }),
     );
     // The slow item used the whole first pass. The next one starts after it.
-    await runResumableBatch({ ...options, totalBudgetMs: 10_000 });
+    await runResumableBatch({
+      ...options,
+      totalBudgetMs: 10_000,
+      itemBudgetMs: 50,
+    });
     expect(destination.keys).toEqual(['b', 'c']);
   });
 
@@ -168,7 +171,7 @@ describe('runResumableBatch', () => {
       itemBudgetMs: 20,
       next: selectFrom({ a: '1' }),
       perform: () => {
-        const end = performance.now() + 60;
+        const end = performance.now() + 40;
         while (performance.now() < end);
       },
     });
@@ -186,7 +189,7 @@ describe('runResumableBatch', () => {
     let running = 0;
     let overlapped = false;
     const options = batch({
-      itemBudgetMs: 30,
+      itemBudgetMs: 100,
       settleGraceMs: 20,
       next: selectFrom({ a: '1', b: '1' }),
       perform: async (item) => {
@@ -232,18 +235,17 @@ describe('runResumableBatch', () => {
   it('also stops for a selection or a check that never settles', async () => {
     /** @type {() => Promise<never>} */
     const never = () => new Promise(() => {});
-    const limits = { totalBudgetMs: 30, settleGraceMs: 10 };
     const perform = () => {
       throw new Error('must not run');
     };
 
     await expect(
-      runResumableBatch(batch({ ...limits, next: never, perform })),
+      runResumableBatch(batch({ totalBudgetMs: 1_500, next: never, perform })),
     ).resolves.toEqual(progress('unsettled'));
     await expect(
       runResumableBatch(
         batch({
-          ...limits,
+          itemBudgetMs: 30,
           next: selectFrom({ a: '1' }),
           perform,
           verify: never,
@@ -497,9 +499,9 @@ describe('runResumableBatch', () => {
       { signal: {} },
     ]);
     for (const option of invalid) {
-      await expect(
-        runResumableBatch({ ...valid, ...option }),
-      ).rejects.toThrow(`runResumableBatch.${Object.keys(option)[0]}`);
+      await expect(runResumableBatch({ ...valid, ...option })).rejects.toThrow(
+        `runResumableBatch.${Object.keys(option)[0]}`,
+      );
     }
   });
 });

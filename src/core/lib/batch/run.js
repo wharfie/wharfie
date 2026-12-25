@@ -163,11 +163,10 @@ async function settleItem(pass, item, fresh, budget) {
  * slow or fatal item is not first in line for the next pass.
  * @param {Pass} pass - Current pass.
  * @param {Item} item - Selected work.
- * @param {Budget} budget - This visit's budget.
  * @returns {Promise<Progress['reason'] | null>} - Why the pass must end, if it must.
  */
-async function visit(pass, item, budget) {
-  const { options, counts } = pass;
+async function visit(pass, item) {
+  const { options, total, counts } = pass;
   const stored = await readCheckpoint(pass, item.key);
   // No effect ever ran for an unstarted checkpoint, so it may take new work.
   const fresh = stored === null || stored.state === 'unstarted';
@@ -188,7 +187,11 @@ async function visit(pass, item, budget) {
     return null;
   }
 
+  // Start the clock here: a slow store must not use up the callbacks' time.
+  const budget = startBudget(options.itemBudgetMs, total.signal);
   const outcome = await settleItem(pass, item, fresh, budget);
+  const timedOut = budget.stopped() && !options.signal?.aborted;
+  budget.close();
   const confirmed = outcome === 'performed' || outcome === 'recovered';
   if (confirmed || outcome === 'deferred') {
     const { revision, ...checkpoint } = intent;
@@ -203,7 +206,7 @@ async function visit(pass, item, budget) {
     if (outcome === 'recovered') counts.recovered++;
   } else {
     counts[outcome]++;
-    if (budget.stopped() && !options.signal?.aborted) counts.timedOut++;
+    if (timedOut) counts.timedOut++;
   }
   return pass.running ? 'unsettled' : null;
 }
@@ -249,13 +252,8 @@ async function iterate(pass) {
       throw new BatchError('batch-selection-invalid');
     }
     if (wrapped && start !== null && isAfter(key, start)) return 'exhausted';
-    const budget = startBudget(options.itemBudgetMs, total.signal);
-    try {
-      const end = await visit(pass, { key, workId }, budget);
-      if (end) return end;
-    } finally {
-      budget.close();
-    }
+    const end = await visit(pass, { key, workId });
+    if (end) return end;
     after = key;
   }
   return options.signal?.aborted ? 'aborted' : 'total-budget';
