@@ -32,10 +32,7 @@ import {
   runManualLedgerActivity,
 } from '../../src/core/runtime/manual-ledger-run.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
-import {
-  LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
-  createLocalOwnerCommandServer,
-} from '../../src/core/runtime/operator/local-owner-command.js';
+import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
 import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
 import {
   requestWorkflowLedgerRunCancellation,
@@ -45,7 +42,7 @@ import {
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
 // Most cases assert routing and durable outcomes, not the 1.5 s default bound,
 // which a loaded host can exceed and so turn a real answer into 'unconfirmed'.
-const OWNER_COMMAND_TIMEOUT_MS = LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS;
+const OWNER_COMMAND_TIMEOUT_MS = 10_000;
 const EXECUTION_LEDGER_OPERATOR_MODULE_URL = new URL(
   '../../src/core/runtime/operator/execution-ledger-operator.js',
   import.meta.url,
@@ -79,10 +76,7 @@ const EXTERNAL_CANCELLATION_CLIENT = `
  * @returns {Promise<{ok: true, result: Record<string, any>} | {ok: false, error: {name: string, message: string, runId?: string, expectedAppId?: string}}>}
  */
 async function cancelFromExternalProcess(options) {
-  const timeoutMs = Math.max(
-    15_000,
-    (typeof options?.timeoutMs === 'number' ? options.timeoutMs : 0) + 10_000,
-  );
+  const timeoutMs = options.timeoutMs ?? OWNER_COMMAND_TIMEOUT_MS;
   const child = spawn(
     process.execPath,
     [
@@ -90,11 +84,12 @@ async function cancelFromExternalProcess(options) {
       '--eval',
       EXTERNAL_CANCELLATION_CLIENT,
       EXECUTION_LEDGER_OPERATOR_MODULE_URL,
-      JSON.stringify({ timeoutMs: OWNER_COMMAND_TIMEOUT_MS, ...options }),
+      JSON.stringify({ ...options, timeoutMs }),
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: timeoutMs,
+      // Allow for CLI startup and the store preflight before the command.
+      timeout: Math.max(15_000, timeoutMs + 10_000),
       killSignal: 'SIGKILL',
     },
   );

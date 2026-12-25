@@ -21,7 +21,6 @@ import {
   RunStatus,
   createExecutionLedger,
 } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createLedgerServiceOwnership } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
 import { ActivityProtocolTranscriptValidator } from '../../../src/core/runtime/activity-protocol.js';
 import {
@@ -36,9 +35,8 @@ import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
 } from '../../../src/core/runtime/manual-ledger-run.js';
-import { openHostedControlDb } from '../../helpers/hosted-control-store.js';
+import { acquireResidentSessionOnly } from '../../helpers/hosted-control-store.js';
 import { runCliAsync } from '../../helpers/source-cli.js';
-import { acquireLocalLedgerServiceSession } from '../../../src/core/runtime/services/ledger-service.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../..');
@@ -429,9 +427,7 @@ describe('ledger-native operator commands', () => {
       WHARFIE_EXECUTION_PAYLOAD_PATH: path.join(dbPath, 'execution-payloads'),
       WHARFIE_LEDGER_SERVICE_SESSION_PATH: sessionRoot,
     };
-    /** @type {Awaited<ReturnType<typeof openHostedControlDb>> | undefined} */
-    let hosted;
-    /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+    /** @type {Awaited<ReturnType<typeof acquireResidentSessionOnly>> | undefined} */
     let owner;
     try {
       const { runId } = await createManualRun(
@@ -443,15 +439,10 @@ describe('ledger-native operator commands', () => {
         },
         createLMDB,
       );
-      hosted = await openHostedControlDb(dbPath);
-      const ownership = createLedgerServiceOwnership({
-        db: hosted.db,
-        tableName,
-      });
-      owner = await acquireLocalLedgerServiceSession({
+      owner = await acquireResidentSessionOnly({
         appId,
-        ownership,
-        ownerKind: 'resident',
+        dbPath,
+        tableName,
         sessionRoot,
       });
 
@@ -464,14 +455,10 @@ describe('ledger-native operator commands', () => {
       expect(result.code).toBe(1);
       expect(result.signal).toBeNull();
       expect(result.stderr).toContain(
-        'Local service session is already active',
+        `Local service session is already active for ${owner.serviceId}/${owner.sessionId}`,
       );
       await expect(
-        createExecutionLedger({
-          db: hosted.db,
-          tableName,
-          payloadStore: createPayloadStore(dbPath),
-        }).rebuildRun(runId),
+        readRun(dbPath, tableName, runId, createLMDB),
       ).resolves.toMatchObject({
         attempts: [expect.objectContaining({ status: AttemptStatus.CLAIMED })],
       });
@@ -479,12 +466,8 @@ describe('ledger-native operator commands', () => {
       try {
         await owner?.release();
       } finally {
-        try {
-          await hosted?.close();
-        } finally {
-          rmSync(dbPath, { recursive: true, force: true });
-          rmSync(emptyDir, { recursive: true, force: true });
-        }
+        rmSync(dbPath, { recursive: true, force: true });
+        rmSync(emptyDir, { recursive: true, force: true });
       }
     }
   }, 30_000);
@@ -509,9 +492,7 @@ describe('ledger-native operator commands', () => {
       WHARFIE_EXECUTION_PAYLOAD_PATH: path.join(dbPath, 'execution-payloads'),
       WHARFIE_LEDGER_SERVICE_SESSION_PATH: sessionRoot,
     };
-    /** @type {Awaited<ReturnType<typeof openHostedControlDb>> | undefined} */
-    let hosted;
-    /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+    /** @type {Awaited<ReturnType<typeof acquireResidentSessionOnly>> | undefined} */
     let owner;
     try {
       const { runId, evidence } = await createManualRun(
@@ -526,15 +507,10 @@ describe('ledger-native operator commands', () => {
         createLMDB,
       );
       writeFileSync(evidenceFile, JSON.stringify(evidence), 'utf8');
-      hosted = await openHostedControlDb(dbPath);
-      const ownership = createLedgerServiceOwnership({
-        db: hosted.db,
-        tableName,
-      });
-      owner = await acquireLocalLedgerServiceSession({
+      owner = await acquireResidentSessionOnly({
         appId,
-        ownership,
-        ownerKind: 'resident',
+        dbPath,
+        tableName,
         sessionRoot,
       });
 
@@ -557,14 +533,10 @@ describe('ledger-native operator commands', () => {
       expect(result.code).toBe(1);
       expect(result.signal).toBeNull();
       expect(result.stderr).toContain(
-        'Local service session is already active',
+        `Local service session is already active for ${owner.serviceId}/${owner.sessionId}`,
       );
       await expect(
-        createExecutionLedger({
-          db: hosted.db,
-          tableName,
-          payloadStore: createPayloadStore(dbPath),
-        }).rebuildRun(runId),
+        readRun(dbPath, tableName, runId, createLMDB),
       ).resolves.toMatchObject({
         run: { status: RunStatus.BLOCKED },
         invocations: [
@@ -578,12 +550,8 @@ describe('ledger-native operator commands', () => {
       try {
         await owner?.release();
       } finally {
-        try {
-          await hosted?.close();
-        } finally {
-          rmSync(dbPath, { recursive: true, force: true });
-          rmSync(emptyDir, { recursive: true, force: true });
-        }
+        rmSync(dbPath, { recursive: true, force: true });
+        rmSync(emptyDir, { recursive: true, force: true });
       }
     }
   }, 30_000);

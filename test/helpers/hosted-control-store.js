@@ -1,13 +1,56 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { createControlDBClient } from '../../src/core/lib/config/db.js';
+import { createLedgerServiceOwnership } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import {
   acquireLocalStoreHost,
   connectLocalStoreHost,
   LocalStoreHostReadError,
 } from '../../src/core/runtime/local-store-host.js';
+import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
 
 /** @typedef {import('../../src/core/lib/db/base.js').DBClient} DBClient */
+/** @typedef {ReturnType<typeof createLedgerServiceOwnership>} Ownership */
+
+/**
+ * Keep the resident's session socket live but close LMDB before the CLI runs.
+ * Otherwise the store-wide refusal masks the per-application ownership check.
+ * @param {{appId: string, dbPath: string, tableName: string, sessionRoot: string}} options
+ */
+export function acquireResidentSessionOnly({
+  appId,
+  dbPath,
+  tableName,
+  sessionRoot,
+}) {
+  /**
+   * @template T
+   * @param {(store: Ownership) => Promise<T>} operation
+   */
+  async function withOwnership(operation) {
+    const db = await createControlDBClient('lmdb', { path: dbPath });
+    try {
+      return await operation(createLedgerServiceOwnership({ db, tableName }));
+    } finally {
+      await db.close();
+    }
+  }
+  /** @type {Ownership} */
+  const ownership = {
+    getOwnership: (input) =>
+      withOwnership((store) => store.getOwnership(input)),
+    claimOwnership: (input) =>
+      withOwnership((store) => store.claimOwnership(input)),
+    releaseOwnership: (input) =>
+      withOwnership((store) => store.releaseOwnership(input)),
+  };
+  return acquireLocalLedgerServiceSession({
+    appId,
+    ownership,
+    ownerKind: 'resident',
+    sessionRoot,
+  });
+}
 
 /**
  * Own the writable store in this process and serve preflight reads from child

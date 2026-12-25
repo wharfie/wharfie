@@ -36,16 +36,14 @@ import {
   createApplicationStateBusinessKey,
   createApplicationStateTable,
 } from '../../../src/core/lib/db/tables/application-state.js';
-import { createLedgerServiceOwnership } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
 import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../../src/core/runtime/effects/application-state.js';
-import { openHostedControlDb } from '../../helpers/hosted-control-store.js';
+import { acquireResidentSessionOnly } from '../../helpers/hosted-control-store.js';
 import { runCliAsync, startCli } from '../../helpers/source-cli.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
 } from '../../../src/core/runtime/manual-ledger-run.js';
-import { acquireLocalLedgerServiceSession } from '../../../src/core/runtime/services/ledger-service.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
@@ -211,20 +209,13 @@ describe('wharfie ops run', () => {
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
     const sessionRoot = path.join(dbPath, 'ledger-service-sessions');
     const applicationStatePath = path.join(dbPath, 'application-state');
-    /** @type {Awaited<ReturnType<typeof openHostedControlDb>> | undefined} */
-    let hosted;
-    /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+    /** @type {Awaited<ReturnType<typeof acquireResidentSessionOnly>> | undefined} */
     let owner;
     try {
-      hosted = await openHostedControlDb(dbPath);
-      const ownership = createLedgerServiceOwnership({
-        db: hosted.db,
-        tableName,
-      });
-      owner = await acquireLocalLedgerServiceSession({
+      owner = await acquireResidentSessionOnly({
         appId,
-        ownership,
-        ownerKind: 'resident',
+        dbPath,
+        tableName,
         sessionRoot,
       });
       const result = await runCliAsync(
@@ -260,26 +251,30 @@ describe('wharfie ops run', () => {
       expect(result.code).toBe(1);
       expect(result.signal).toBeNull();
       expect(result.stderr).toContain(
-        'Local service session is already active',
+        `Local service session is already active for ${owner.serviceId}/${owner.sessionId}`,
       );
       expect(existsSync(applicationStatePath)).toBe(false);
 
-      await expect(
-        createExecutionLedger({
-          db: hosted.db,
-          tableName,
-          payloadStore: createPayloadStore(dbPath),
-        }).rebuildRun(runId),
-      ).resolves.toBeNull();
+      const db = await createControlDBClient('lmdb', {
+        path: dbPath,
+        readOnly: true,
+      });
+      try {
+        await expect(
+          createExecutionLedger({
+            db,
+            tableName,
+            payloadStore: createPayloadStore(dbPath),
+          }).rebuildRun(runId),
+        ).resolves.toBeNull();
+      } finally {
+        await db.close();
+      }
     } finally {
       try {
         await owner?.release();
       } finally {
-        try {
-          await hosted?.close();
-        } finally {
-          rmSync(dbPath, { recursive: true, force: true });
-        }
+        rmSync(dbPath, { recursive: true, force: true });
       }
     }
   }, 30000);
