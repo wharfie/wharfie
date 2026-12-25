@@ -81,7 +81,7 @@ else {
   /**
    * @param {'main'|'map'} role - Adapter export.
    * @param {string[]} args - Application arguments.
-   * @param {{input?: string | Buffer, file?: string, temporary?: string}} [options] - Invocation changes.
+   * @param {{input?: string | Buffer, file?: string, temporary?: string, extra?: number[]}} [options] - Invocation changes, with extra descriptors from 3.
    */
   function run(role, args, options = {}) {
     return spawnSync(
@@ -95,6 +95,7 @@ else {
           WHARFIE_NATIVE_MODE: 'activity',
         },
         input: options.input ?? '',
+        stdio: ['pipe', 'pipe', 'pipe', ...(options.extra ?? [])],
         encoding: 'utf8',
         timeout: 30_000,
       },
@@ -178,6 +179,25 @@ else {
     },
   );
 
+  it('lets a terminal deliver Ctrl-C to the program once', async () => {
+    const program = path.join(root, 'terminal');
+    compileNativeProgram(program);
+    const { status, stdout } = spawnSync(
+      program,
+      [
+        ...['terminal', process.execPath, runner],
+        ...[pathToFileURL(adapter).href, 'main', 'wait'],
+      ],
+      {
+        env: { PATH: '', TMPDIR: temporary },
+        encoding: 'utf8',
+        timeout: 30_000,
+      },
+    );
+    expect(stdout).toContain('signals 1\r\n');
+    expect(status).toBe(7);
+  });
+
   it('leaves the program and its private copy after SIGKILL', async () => {
     const { child, closed } = await start('sleep');
     child.kill('SIGKILL');
@@ -192,6 +212,31 @@ else {
     await closed;
     await fs.rm(path.join(temporary, left), { recursive: true });
   });
+
+  it.each(
+    /** @type {['main'|'map', string][]} */ ([
+      ['main', 'cat'],
+      ['map', 'map-file'],
+    ]),
+  )(
+    'passes on a descriptor named by an argument, as shells do for <(...): %s',
+    async (role, command) => {
+      const file = path.join(root, 'substituted');
+      await fs.writeFile(file, '{"from":"shell"}');
+      const handle = await fs.open(file);
+      try {
+        const options = { extra: [handle.fd] };
+        const result = run(role, [command, '/dev/fd/3'], options);
+        expect(result.stderr).toBe(role === 'main' ? 'done\n' : '');
+        expect(result.stdout).toBe('{"from":"shell"}');
+        const missing = run(role, [command, '/dev/fd/200'], options);
+        expect(missing.status).toBe(1);
+        expect(missing.stderr).toContain('/dev/fd/200: ');
+      } finally {
+        await handle.close();
+      }
+    },
+  );
 
   it('maps arguments to one JSON value in the caller directory', () => {
     const result = run('map', ['two words', '--flag']);

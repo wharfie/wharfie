@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { fstatSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { isatty } from 'node:tty';
 
@@ -19,6 +20,33 @@ const FORWARDED_SIGNALS = [
 ];
 const KEYBOARD_SIGNALS = new Set(['SIGINT', 'SIGQUIT']);
 const SIGNALS_IGNORED_BY_NODE = new Set(['SIGPIPE', 'SIGXFSZ']);
+const DESCRIPTOR_PATH = /\/(?:dev|proc\/self)\/fd\/(\d{1,3})(?!\d)/gu;
+
+/**
+ * Pass on the descriptors that arguments name. Shells hand over the pipe of a
+ * process substitution as a path such as /dev/fd/63, but Node closes every
+ * descriptor after the standard streams when it starts a program.
+ * @param {string[]} args - Application arguments.
+ * @param {('inherit'|'pipe'|'ignore')[]} stdio - Standard streams.
+ * @returns {('inherit'|'pipe'|'ignore')[]} - Streams and named descriptors.
+ */
+function withNamedDescriptors(args, stdio) {
+  const named = args.flatMap((argument) =>
+    Array.from(argument.matchAll(DESCRIPTOR_PATH), ([, name]) => Number(name)),
+  );
+  const all = [...stdio];
+  for (const descriptor of named) {
+    if (descriptor < stdio.length) continue;
+    try {
+      fstatSync(descriptor);
+    } catch {
+      continue; // The program reports a descriptor that is not open.
+    }
+    while (all.length <= descriptor) all.push('ignore');
+    all[descriptor] = 'inherit';
+  }
+  return all;
+}
 
 /**
  * Wait for a program while passing on signals sent to this process alone. A
@@ -82,6 +110,7 @@ function createLaunchError(error) {
  * @returns {Promise<void>} - Settles after the exit status is mirrored.
  */
 export async function runNativeCli(program, argv) {
+  const args = argv.slice(2);
   const env = { ...process.env };
   delete env[MODE_VARIABLE];
   const { status, signal } = await withNativeProgram(
@@ -90,10 +119,14 @@ export async function runNativeCli(program, argv) {
     async (executable) => {
       try {
         return await waitForProgram(
-          spawn(executable, argv.slice(2), {
+          spawn(executable, args, {
             argv0: process.argv0,
             env,
-            stdio: 'inherit',
+            stdio: withNamedDescriptors(args, [
+              'inherit',
+              'inherit',
+              'inherit',
+            ]),
           }),
         );
       } catch (error) {
@@ -128,7 +161,7 @@ export async function mapNativeInput(program, args) {
         const child = spawn(executable, args, {
           argv0: process.argv0,
           env: { ...process.env, [MODE_VARIABLE]: 'map' },
-          stdio: ['ignore', 'pipe', 'inherit'],
+          stdio: withNamedDescriptors(args, ['ignore', 'pipe', 'inherit']),
         });
         const stop = (/** @type {string} */ reason) => {
           failure ||= reason;

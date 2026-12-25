@@ -2,11 +2,17 @@
  * Synthetic native application used by the packaging tests. One binary serves
  * the ordinary command, durable argument mapping and named activities.
  */
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef VARIANT
@@ -46,6 +52,17 @@ static void write_context(FILE *out, int argc, char **argv) {
   fputc('}', out);
 }
 
+/* Copy stdin, or a named file, to stdout. */
+static int copy_input(const char *path) {
+  int byte;
+  if (path && !freopen(path, "r", stdin)) {
+    perror(path);
+    return 1;
+  }
+  while ((byte = getchar()) != EOF) putchar(byte);
+  return ferror(stdin) != 0;
+}
+
 static int run_mapper(int argc, char **argv) {
   const char *kind = argc > 1 ? argv[1] : "";
   if (!strcmp(kind, "map-usage")) {
@@ -55,6 +72,7 @@ static int run_mapper(int argc, char **argv) {
   if (!strcmp(kind, "map-duplicate")) return puts("{\"a\":1,\"a\":2}") < 0;
   if (!strcmp(kind, "map-two")) return puts("{}{}") < 0;
   if (!strcmp(kind, "map-empty")) return 0;
+  if (!strcmp(kind, "map-file") && argc == 3) return copy_input(argv[2]);
   if (!strcmp(kind, "map-crash")) raise(SIGKILL);
   if (!strcmp(kind, "map-flood")) {
     for (;;) puts("0123456789012345678901234567890123456789");
@@ -149,6 +167,44 @@ static int run_activity(void) {
   return 0;
 }
 
+/*
+ * Run a command in a new terminal, press Ctrl-C once it says it is ready, and
+ * copy what it prints.
+ */
+static int run_terminal(char **command) {
+  char output[4096] = "";
+  size_t size = 0;
+  int status = 0;
+  int pressed = 0;
+  int control = posix_openpt(O_RDWR | O_NOCTTY);
+  if (control < 0 || grantpt(control) || unlockpt(control)) return 73;
+  pid_t child = fork();
+  if (!child) {
+    setsid();
+    int terminal = open(ptsname(control), O_RDWR);
+    if (terminal < 0 || ioctl(terminal, TIOCSCTTY, 0)) _exit(74);
+    for (int descriptor = 0; descriptor < 3; descriptor++) {
+      dup2(terminal, descriptor);
+    }
+    close(terminal);
+    close(control);
+    execv(command[0], command);
+    _exit(75);
+  }
+  while (size < sizeof output - 1) {
+    ssize_t count = read(control, output + size, sizeof output - 1 - size);
+    if (count <= 0) break;
+    fwrite(output + size, 1, (size_t)count, stdout);
+    size += (size_t)count;
+    output[size] = 0;
+    if (!pressed && strstr(output, "ready")) {
+      pressed = write(control, "\x03", 1) == 1;
+    }
+  }
+  waitpid(child, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 76;
+}
+
 static int run_command(int argc, char **argv) {
   const char *kind = argc > 1 ? argv[1] : "";
   if (!strcmp(kind, "exit") && argc == 3) return atoi(argv[2]);
@@ -157,11 +213,11 @@ static int run_command(int argc, char **argv) {
     raise(atoi(argv[2]));
     return 1;
   }
+  if (!strcmp(kind, "terminal") && argc > 2) return run_terminal(argv + 2);
   if (!strcmp(kind, "cat")) {
-    int byte;
-    while ((byte = getchar()) != EOF) putchar(byte);
-    fputs("done\n", stderr);
-    return 0;
+    int status = copy_input(argc == 3 ? argv[2] : NULL);
+    if (!status) fputs("done\n", stderr);
+    return status;
   }
   if (!strcmp(kind, "wait")) {
     /* Report how many signals arrive in the moment after the first. */
