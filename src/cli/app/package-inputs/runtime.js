@@ -143,7 +143,9 @@ export function withHelpers(runtime, helpers) {
   );
   if (blocked.length) {
     throw new Error(
-      `Required helpers are unavailable: ${blocked.map(({ name }) => `${name} (${states.get(name)})`).join(', ')}. Run this app with: wharfie inputs`,
+      supervised
+        ? `Required helpers are unavailable: ${blocked.map(({ name }) => `${name} (${states.get(name)})`).join(', ')}. Run this app with: wharfie inputs`
+        : 'Required helpers run only in a packaged app on macOS or Linux.',
     );
   }
 

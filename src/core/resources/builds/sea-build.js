@@ -1390,6 +1390,8 @@ class SeaBuild extends BaseResource {
       ...(this.get('volumeBoundSupervision', false)
         ? { banner: { js: VOLUME_SUPERVISION_BANNER } }
         : {}),
+      // Aliases resolve here, never beside a caller's tsconfig.json.
+      absWorkingDir: this.get('resolveDir'),
       write: false,
       bundle: true,
       platform: 'node',
