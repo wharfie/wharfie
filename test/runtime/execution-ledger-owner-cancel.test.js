@@ -32,7 +32,10 @@ import {
   runManualLedgerActivity,
 } from '../../src/core/runtime/manual-ledger-run.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
-import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
+import {
+  LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
+  createLocalOwnerCommandServer,
+} from '../../src/core/runtime/operator/local-owner-command.js';
 import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
 import {
   requestWorkflowLedgerRunCancellation,
@@ -40,6 +43,9 @@ import {
 } from '../../src/core/runtime/workflow-ledger-run.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
+// Most cases assert routing and durable outcomes, not the 1.5 s default bound,
+// which a loaded host can exceed and so turn a real answer into 'unconfirmed'.
+const OWNER_COMMAND_TIMEOUT_MS = LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS;
 const EXECUTION_LEDGER_OPERATOR_MODULE_URL = new URL(
   '../../src/core/runtime/operator/execution-ledger-operator.js',
   import.meta.url,
@@ -84,7 +90,7 @@ async function cancelFromExternalProcess(options) {
       '--eval',
       EXTERNAL_CANCELLATION_CLIENT,
       EXECUTION_LEDGER_OPERATOR_MODULE_URL,
-      JSON.stringify(options),
+      JSON.stringify({ timeoutMs: OWNER_COMMAND_TIMEOUT_MS, ...options }),
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -351,6 +357,7 @@ async function startActiveManualOwner(configuration, options) {
   });
 
   const server = await createLocalOwnerCommandServer({
+    timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
     session: owner.commandSession,
     isCurrentOwner: async () => {
       const current = await ownership.getOwnership({
@@ -667,6 +674,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       /** @type {string[]} */
       const receivedRequestIds = [];
       server = await createLocalOwnerCommandServer({
+        timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
         session: residentOwner.commandSession,
         isCurrentOwner: async () => {
           const current = await ownership.getOwnership({
@@ -820,6 +828,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       const residentLedger = ledger.bindCoordinatorAuthority(held);
       let calls = 0;
       server = await createLocalOwnerCommandServer({
+        timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
         session: owner.commandSession,
         isCurrentOwner: async () => true,
         handleCommand: async (command) => {
@@ -928,6 +937,7 @@ describe('execution-ledger local owner cancellation operator', () => {
         ],
       ]);
       server = await createLocalOwnerCommandServer({
+        timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
         session: owner.commandSession,
         isCurrentOwner: async () => true,
         handleCommand: async (command) => {
@@ -1124,6 +1134,7 @@ describe('execution-ledger local owner cancellation operator', () => {
         }
         let commands = 0;
         server = await createLocalOwnerCommandServer({
+          timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
           session: residentOwner.commandSession,
           isCurrentOwner: async () => {
             const current = await ownership.getOwnership({
