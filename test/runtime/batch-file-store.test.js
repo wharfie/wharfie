@@ -315,33 +315,37 @@ describe('createFileBatchStore', () => {
     await lease.release();
   });
 
-  it('refuses a read-only queue file instead of acquiring without a lock', async () => {
-    const { directory, file } = await createStartedQueue();
-    chmodSync(file, 0o400);
-    try {
-      expect(() => createFileBatchStore(directory).acquire(QUEUE)).toThrow(
-        expect.objectContaining({ code: 'batch-store-failed' }),
-      );
-      await expect(
-        runResumableBatch({
-          store: createFileBatchStore(directory),
-          queue: QUEUE,
-          maxItems: 10,
-          totalBudgetMs: 5_000,
-          itemBudgetMs: 5_000,
-          next: () => null,
-          perform: () => {
-            throw new Error('The effect must not run.');
-          },
-        }),
-      ).rejects.toMatchObject({
-        code: 'batch-store-failed',
-        details: { visited: 0 },
-      });
-    } finally {
-      chmodSync(file, 0o600);
-    }
-  });
+  // Root ignores file modes, so SQLite would open this file for writing.
+  (process.geteuid?.() === 0 ? it.skip : it)(
+    'refuses a read-only queue file instead of acquiring without a lock',
+    async () => {
+      const { directory, file } = await createStartedQueue();
+      chmodSync(file, 0o400);
+      try {
+        expect(() => createFileBatchStore(directory).acquire(QUEUE)).toThrow(
+          expect.objectContaining({ code: 'batch-store-failed' }),
+        );
+        await expect(
+          runResumableBatch({
+            store: createFileBatchStore(directory),
+            queue: QUEUE,
+            maxItems: 10,
+            totalBudgetMs: 5_000,
+            itemBudgetMs: 5_000,
+            next: () => null,
+            perform: () => {
+              throw new Error('The effect must not run.');
+            },
+          }),
+        ).rejects.toMatchObject({
+          code: 'batch-store-failed',
+          details: { visited: 0 },
+        });
+      } finally {
+        chmodSync(file, 0o600);
+      }
+    },
+  );
 });
 
 /**
