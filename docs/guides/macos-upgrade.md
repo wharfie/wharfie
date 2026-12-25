@@ -51,6 +51,12 @@ Compare each `.next` file with the current one, then rename it into place.
 Leave out `accessCheck` and the second file if neither release needs protected
 access.
 
+A profile from an older checkout can differ in other files, or lack the
+`.doctor` plist, which is checked even if you don't load it. If `review` reports
+`profile-changed`, compare the file it names with the same render, then write
+it. If a launcher line that pins a directory differs, that directory was
+replaced. Restore the original instead of pinning the new one.
+
 ### Answer for protected access
 
 A matching name, path or signature doesn't prove that macOS still allows
@@ -117,14 +123,14 @@ absolute paths (`/private/tmp`, not `/tmp`).
 
 ## Upgrade
 
-Run the commands below from the checkout. Set `launch` to the profile's
-`launch.sh` and use a private directory for output (`umask 077`).
+Run the commands below from the checkout with `umask 077`. Set `launch` to the
+profile's `launch.sh` and `out` to the private directory that holds your plan.
 
 1. **Review** while the old worker is still serving. Start its access job
    first, so a later denial shows up as a loss.
 
    ```sh
-   node scripts/macos-upgrade-preflight.js review --plan plan.json
+   node scripts/macos-upgrade-preflight.js review --plan "$out/plan.json"
    ```
 
 2. **Stop the old worker.** Unload the `.doctor` job. Pause, wait for the drain,
@@ -132,10 +138,11 @@ Run the commands below from the checkout. Set `launch` to the profile's
    [login profile steps](cli-reference.md#bind-a-macos-login-worker). Then:
 
    ```sh
-   "$launch" ops doctor --json > doctor.json    # exit 2 is expected while stopped
-   "$launch" ops admission status --timing --json > admission.json
-   node scripts/macos-upgrade-preflight.js replace --plan plan.json \
-     --doctor doctor.json --admission admission.json --json > replace.json
+   "$launch" ops doctor --json > "$out/doctor.json"    # exit 2 is expected while stopped
+   "$launch" ops admission status --timing --json > "$out/admission.json"
+   node scripts/macos-upgrade-preflight.js replace --plan "$out/plan.json" \
+     --doctor "$out/doctor.json" --admission "$out/admission.json" \
+     --json > "$out/replace.json"
    ```
 
 3. **Replace the executable** once `replace` is cleared. Copy the candidate
@@ -145,10 +152,11 @@ Run the commands below from the checkout. Set `launch` to the profile's
 4. **Hand off.** Capture both outputs again from the new release:
 
    ```sh
-   "$launch" ops doctor --json > doctor.json    # exit 2 is expected while paused
-   "$launch" ops admission status --timing --json > admission.json
-   node scripts/macos-upgrade-preflight.js handoff --plan plan.json \
-     --doctor doctor.json --admission admission.json --after replace.json
+   "$launch" ops doctor --json > "$out/doctor.json"    # exit 2 is expected while paused
+   "$launch" ops admission status --timing --json > "$out/admission.json"
+   node scripts/macos-upgrade-preflight.js handoff --plan "$out/plan.json" \
+     --doctor "$out/doctor.json" --admission "$out/admission.json" \
+     --after "$out/replace.json"
    ```
 
    When cleared, it prints the exact `admission handoff` command, including

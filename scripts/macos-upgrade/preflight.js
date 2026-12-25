@@ -378,7 +378,7 @@ export async function runPreflight(input, dependencies = {}) {
         }),
       );
       for (const code of result?.issues ?? []) issues.add(code, subject);
-      if (result) ({ startup, ...worker } = result.facts);
+      if (result?.facts) ({ startup, ...worker } = result.facts);
     }
   }
 

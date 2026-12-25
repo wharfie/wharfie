@@ -65,8 +65,8 @@ const CATALOG = {
     'Restore the original directories and check the profile options. Do not point it at a new store.',
   ],
   'profile-changed': [
-    'A launcher, supervisor or launchd file differs from the reviewed profile.',
-    'Compare it with renderMacOSLoginAgent for these options and restore the reviewed file.',
+    'A launcher, supervisor or launchd file is missing or differs from the reviewed profile.',
+    'Compare it with a new render of these options. If a directory identity differs, restore the original directory. Otherwise write the rendered file.',
   ],
   'executable-unexpected': [
     'The profile executable is not the release expected at this step.',
@@ -125,8 +125,8 @@ const CATALOG = {
     'Finish the change with the service commands. This check covers login profiles only.',
   ],
   'worker-not-stopped': [
-    'The installed worker is not recorded as stopped with its authority released.',
-    'Signal the worker parent with TERM and wait for STOPPED and RELEASED. Inspect the coordinator if it stays active.',
+    'The worker is not recorded as stopped with its authority released.',
+    'Signal the worker parent with TERM and wait for STOPPED and RELEASED. After a crash, recover the coordinator, then start and stop the installed release. It stays paused.',
   ],
   'worker-not-ready': [
     'The candidate is not confirmed ready and idle.',
@@ -178,7 +178,7 @@ const CATALOG = {
   ],
   'previous-review-invalid': [
     'The saved replace report is unreadable, edited or was not cleared.',
-    'Use the JSON report from the cleared replace step.',
+    'Use the JSON report from the cleared replace step. If it is gone, stop the candidate, restore the installed executable and repeat that step.',
   ],
   'changed-since-review': [
     'A package, profile, job, helper or plan entry changed after replacement was cleared.',

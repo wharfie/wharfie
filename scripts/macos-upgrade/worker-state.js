@@ -48,7 +48,10 @@ function verifyObservations(doctor, admission, { appId, revisionId }, now) {
     ![doctor.schedules, admission.schedules, admission.resetSchedules].every(
       Array.isArray,
     ) ||
-    !Number.isSafeInteger(admission.version)
+    !Number.isSafeInteger(admission.version) ||
+    Object.values(admission.timing ?? {}).some(
+      (value) => value !== null && !Number.isSafeInteger(value),
+    )
   )
     return 'observation-invalid';
   if (!isFresh(doctor.observedAt, now)) return 'observation-stale';
@@ -83,18 +86,11 @@ function ownsCalendars(schedules, expected, owned) {
 
 /**
  * @param {{step: 'replace'|'handoff', doctor: Json, admission: Json, installed: import('./release.js').Release, candidate: import('./release.js').Release, resets: string[], previous?: Json, now: number}} input - Captured output and verified packages.
- * @returns {{facts: WorkerFacts, issues: string[]}} - Bound state and refusals.
+ * @returns {{facts: WorkerFacts | null, issues: string[]}} - Bound state and refusals. Unusable output is never repeated.
  */
 export function reviewWorker(input) {
   const { step, doctor, admission, installed, candidate, resets } = input;
   const inspecting = step === 'replace' ? installed : candidate;
-  const facts = {
-    admissionVersion: admission.version ?? null,
-    pausedRevisionId: admission.pausedRevisionId ?? null,
-    observedAt: doctor.observedAt ?? null,
-    // Older releases cannot separate startup, so its absence is not a refusal.
-    startup: admission.timing ?? null,
-  };
   const refusal = verifyObservations(
     doctor,
     admission,
@@ -104,7 +100,14 @@ export function reviewWorker(input) {
     },
     input.now,
   );
-  if (refusal) return { facts, issues: [refusal] };
+  if (refusal) return { facts: null, issues: [refusal] };
+  const facts = {
+    admissionVersion: admission.version,
+    pausedRevisionId: admission.pausedRevisionId,
+    observedAt: doctor.observedAt,
+    // Older releases cannot separate startup, so its absence is not a refusal.
+    startup: admission.timing ?? null,
+  };
 
   /** @type {string[]} */
   const issues = [];
@@ -123,9 +126,13 @@ export function reviewWorker(input) {
     row.cursorRevisionId === installed.revisionId;
 
   if (step === 'replace') {
+    // A candidate that never took over may have been the last to stop. The
+    // pause and every cursor still belong to the installed release.
     if (
       recorded.lifecycle?.status !== 'STOPPED' ||
-      recorded.lifecycle.revisionId !== installed.revisionId ||
+      ![installed.revisionId, candidate.revisionId].includes(
+        recorded.lifecycle.revisionId,
+      ) ||
       recorded.coordinatorStatus !== 'RELEASED' ||
       doctor.ownerProbe !== 'none' ||
       serving !== null
@@ -159,10 +166,12 @@ export function reviewWorker(input) {
     issues.push('admission-changed');
   if (!isDeepStrictEqual(admission.resetSchedules, resets))
     issues.push('calendar-reset-mismatch');
+  // A reset replaces any retained cursor. Its owner can be this candidate, if
+  // it ran before and the release now paused had dropped the calendar.
   if (
     !ownsCalendars(schedules, calendars, (row) =>
       resets.includes(row.scheduleId)
-        ? row.binding !== 'current'
+        ? row.binding !== 'transferable'
         : row.binding === 'transferable' && paused(row),
     )
   )

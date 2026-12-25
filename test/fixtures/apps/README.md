@@ -82,12 +82,12 @@ against two real packages:
 npm run verify:checkpoint-worker -- --macos-upgrade
 ```
 
-It upgrades and rolls back through the reference launcher and supervisor with
-a real calendar. The preflight must refuse a live worker, a missing access
-answer and a denied one, then print the handoff command that the worker
-accepts. The launcher runs in the verifier's own process tree with a simulated
-job name. It doesn't load a LaunchAgent, sign in again or test macOS privacy
-decisions.
+It upgrades, rolls back and upgrades again through the reference launcher and
+supervisor with a real calendar. The preflight must refuse a live worker, a
+missing access answer and a denied one, then print the handoff command that the
+worker accepts. The launcher runs in the verifier's own process tree with a
+simulated job name. It doesn't load a LaunchAgent, sign in again or test macOS
+privacy decisions.
 
 ### Other fixture checks
 
