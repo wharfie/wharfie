@@ -34,6 +34,7 @@ import { createPackageSeaCoordinatorHandoff } from './package-sea-coordinator-ha
 import { parsePackageSeaReceipt } from './package-sea-verification.js';
 import { REPO_ROOT, runCommand } from './package-verification.js';
 import { verifyMacOSLogin } from './macos-login-proof.js';
+import { verifyMacOSUpgrade } from './macos-upgrade-proof.js';
 
 /**
  * Read the exact durable cursor between worker lifetimes. Open read-only and
@@ -64,7 +65,7 @@ async function minuteCursor(dataRoot) {
  * @param {string} root - Private relocation directory.
  * @param {boolean} [upgrade] - Add an independent scheduled probe to the isolated copy.
  * @param {{identityHash?: string}} [login] - Instead build a GUI calendar trial.
- * @returns {{binary: string, revisionId: string, artifactId: string}} - Checked target.
+ * @returns {{binary: string, record: string, revisionId: string, artifactId: string}} - Checked target.
  */
 function build(root, upgrade = false, login) {
   const fixture = createIsolatedAuthoredAppFixture(
@@ -130,12 +131,15 @@ export default {
     const binary = join(root, upgrade ? 'upgraded' : 'relocated');
     copyFileSync(artifact.path, binary);
     chmodSync(binary, 0o700);
+    const record = `${binary}.artifact.json`;
+    copyFileSync(artifact.recordPath, record);
     const digest = createHash('sha256')
       .update(readFileSync(binary))
       .digest('base64url');
     assert.equal(digest, artifact.byteDigest.value);
     return {
       binary,
+      record,
       revisionId: receipt.revisionId,
       artifactId: artifact.artifactId,
     };
@@ -1361,6 +1365,7 @@ async function verify(root) {
   const { values } = parseArgs({
     options: {
       'macos-login': { type: 'boolean' },
+      'macos-upgrade': { type: 'boolean' },
       'macos-signing-identity': { type: 'string' },
     },
   });
@@ -1385,6 +1390,12 @@ async function verify(root) {
     undefined,
     'Use a signing pin with --macos-login.',
   );
+  if (values['macos-upgrade']) {
+    assert.equal(process.platform, 'darwin', 'Requires macOS.');
+    const initial = build(root);
+    await verifyMacOSUpgrade({ root, initial, upgrade: build(root, true) });
+    return;
+  }
   const artifact = build(root);
   console.log(
     process.version,

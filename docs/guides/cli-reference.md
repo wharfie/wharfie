@@ -482,6 +482,7 @@ match. Calendar times are Unix milliseconds. A null match is limited to the
 `last.loginMode` and `inspect` distinguish a separate login run (`only`) from
 a calendar slot fulfilling both triggers (`catch-up`). The OS login token
 is private. `due` and `next` describe the calendar, not future logins.
+`status --timing` adds the recorded worker startup times.
 
 Changes require the exact ready worker. `pause` rejects fresh starts, activity
 submissions, webhook admissions and schedule mutations. Accepted work drains;
@@ -640,7 +641,8 @@ exit 78. Use `ops` for packaged operator commands, not for starting a worker.
 Optionally load `monitorPlist` as a separate job for
 [periodic health reports](operator-status.md#check-an-unattended-worker).
 
-For a planned switch, allow both exact artifact IDs in the reviewed profile.
+For a planned switch, [check each step](macos-upgrade.md) with the read-only
+preflight. Allow both exact artifact IDs in the reviewed profile.
 Unload the monitor first, if loaded.
 [Pause and drain](#pause-drain-and-switch-revisions), signal the parent with
 `TERM`, confirm `STOPPED` and `RELEASED`, then unload the agent. Replace the
@@ -650,7 +652,8 @@ leave the monitor unloaded if the older build has no `doctor` command. A new
 parent gets a new enrollment file. Keep prior
 witnesses for recovery. If a pin fails, inspect the deployment before trying
 again. Check application permissions from the actual login job on each build;
-matching signatures alone do not prove access.
+matching signatures alone do not prove access. The optional
+[`accessCheck`](macos-upgrade.md#answer-for-protected-access) adds a job for this.
 
 ## Manage a Linux service
 
@@ -905,7 +908,9 @@ When available, `exitClass` distinguishes `zero` from `nonzero`, and
 `interruption: "resident-drain"` identifies an expired workflow shutdown
 allowance. A recovered `STARTED` attempt reports unknown frames; older
 transport failures without a specific observation report `transport-unknown`.
-These diagnostics never authorize retry or reconciliation. Worker stdout and
+These diagnostics never authorize retry or reconciliation. Add `--timing` to
+[separate queue, dispatch and execution time](macos-upgrade.md#find-out-where-time-went).
+Worker stdout and
 stderr are drained privately; use the framed activity logger for retained logs.
 
 If the wrapper closed and the host confirmed worker exit, an error removing

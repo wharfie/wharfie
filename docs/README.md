@@ -68,6 +68,7 @@ run on the builder; `<app> wharfie …` runs the embedded operator.
 - [Supervise a local packaged worker](guides/cli-reference.md#supervise-one-packaged-worker) or [hand off schedules](guides/cli-reference.md#pause-drain-and-switch-revisions) between revisions.
 - [Inspect worker status](guides/operator-status.md) — see which revision is serving, what blocks a switch and when schedules are due (`wharfie ops status` or `<app> wharfie status`).
 - [Check resident health](guides/operator-status.md#check-an-unattended-worker) — use `doctor` for an unattended worker and `--require-supervisor` to check its local parent.
+- [Upgrade a macOS login worker](guides/macos-upgrade.md) — check packages, calendars, separate jobs and app permissions before replacing or rolling back.
 - [Back up and restore](guides/backup-restore.md) — export a stopped packaged app (`<app> wharfie backup` / `restore`) and recover to a new data root after fencing the original.
 - [Drain before updating](guides/graceful-updates.md) — let accepted work finish on the installed release before switching a packaged service or deployment. A v0.0.17 release can't drain.
 - [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.

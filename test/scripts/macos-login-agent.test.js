@@ -330,6 +330,48 @@ itOnMac(
 );
 
 itOnMac(
+  'renders an existing profile again to admit a second executable without touching it',
+  () => {
+    const options = fixture();
+    const { launcher, binary } = prepareMacOSLoginAgent(options);
+    const deployed = readFileSync(launcher, 'utf8');
+    const candidate = join(options.directory, 'candidate');
+    copyFileSync('/usr/bin/true', candidate);
+    chmodSync(candidate, 0o700);
+    execFileSync(
+      '/usr/bin/codesign',
+      ['--force', '--sign', '-', '--identifier', 'io.example.next', candidate],
+      { stdio: 'ignore' },
+    );
+    const before = readdirSync(options.directory);
+    expect(renderMacOSLoginAgent(options).script).toBe(deployed);
+    const next = renderMacOSLoginAgent({
+      ...options,
+      artifactIds: [
+        ...options.artifactIds,
+        createSha256Id({ prefix: 'waf1', payload: readFileSync(candidate) }),
+      ],
+    });
+    expect(readdirSync(options.directory)).toEqual(before);
+    const invoke = () =>
+      spawnSync('/bin/sh', [launcher, 'ops', 'list'], { env: {} }).status;
+    renameSync(candidate, binary);
+    expect(invoke()).toBe(78);
+    writeFileSync(`${launcher}.next`, next.script, { mode: 0o700 });
+    renameSync(`${launcher}.next`, launcher);
+    expect(invoke()).toBe(0);
+    copyFileSync('/usr/bin/true', candidate);
+    chmodSync(candidate, 0o700);
+    renameSync(candidate, binary);
+    expect(invoke()).toBe(0);
+    // A missing scratch directory is a changed profile, never recreated.
+    rmSync(join(options.directory, 'tmp'), { recursive: true });
+    expect(() => renderMacOSLoginAgent(options)).toThrow();
+    expect(existsSync(join(options.directory, 'tmp'))).toBe(false);
+  },
+);
+
+itOnMac(
   'rejects the exact allowed bytes when the signing requirement fails',
   () => {
     const { launcher, binary } = prepareMacOSLoginAgent({
