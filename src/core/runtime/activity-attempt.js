@@ -403,7 +403,7 @@ async function waitForGrace(execution, graceMs) {
  * @param {(input: any, runtime: Readonly<Record<string, any>>) => any | Promise<any>} options.handler - Node activity handler.
  * @param {(frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>} [options.onComponentFrame] - Ordered component-frame sink.
  * @param {(request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>} [options.handleEffect] - Host effect adapter returning an effect-result frame.
- * @param {(request: unknown) => Promise<string>} [options.runHelper] - Private supervised program transport for prepared attempts.
+ * @param {(request: unknown, onNativeLog?: (frame: Record<string, any>) => void) => Promise<string>} [options.runHelper] - Private supervised program transport for prepared attempts. A log callback selects a native activity.
  * @param {AbortSignal} [options.signal] - External cancellation signal.
  * @param {number} [options.cancellationGraceMs] - Cooperative cancellation grace.
  * @param {number} [options.hostOperationTimeoutMs] - Finite component-sink and force-termination wait.
@@ -504,7 +504,7 @@ export async function runNodeActivityAttempt(options) {
   });
 
   /**
-   * Retain every trusted host effect through settlement. Effect adapters own
+   * Retain every trusted host effect, and a native program, through settlement. Effect adapters own
    * durable destination work and must not outlive the attempt scope that owns
    * their DB/catalog resources. After interruption they are required to honor
    * the supplied signal and eventually settle.
@@ -950,6 +950,45 @@ export async function runNodeActivityAttempt(options) {
   const runHelper = options.runHelper;
   const helpers = runHelper
     ? Object.freeze({
+        // Only lib/code-execution/native-activity.js uses this. The program is
+        // the activity, so do not race it against interruption as `run` does.
+        // The host cancels it, waits for its group and ends this worker if it
+        // ignores the grace. Retaining it here leaves that decision to the host.
+        async [Symbol.for('wharfie.native-activity.v1')](
+          /** @type {string} */ executable,
+          /** @type {unknown} */ input,
+        ) {
+          if (
+            componentSealed ||
+            controller.signal.aborted ||
+            input !== start.input
+          ) {
+            throw new Error('Native activity unavailable.');
+          }
+          const outcome = JSON.parse(
+            await retainEffectOperation(
+              runHelper(executable, (frame) => {
+                writeLog(frame.level, frame.message, frame.fields);
+              }),
+            ),
+          );
+          if (outcome.type === 'completed') return outcome.result;
+          if (outcome.type === 'interrupted') {
+            // The host's clock or control can be a moment ahead of this one.
+            await interrupted;
+            throw controller.signal.reason;
+          }
+          const { code, name, message, details } = outcome.error;
+          if (outcome.type === 'protocol-failed') {
+            throw latchProtocolFailure(
+              Object.assign(
+                new ActivityAttemptProtocolError(code, message, details),
+                { name },
+              ),
+            );
+          }
+          throw Object.assign(new Error(message), { name, code, details });
+        },
         async run(/** @type {unknown} */ request) {
           if (componentSealed || controller.signal.aborted) {
             throw new Error('Activity helper unavailable.');

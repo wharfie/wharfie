@@ -15,6 +15,7 @@ const categories = /** @type {const} */ ([
   'helper-launch-failed',
   'helper-delivery-failed',
   'helper-termination-failed',
+  'native-program-failed',
   'runner-failed',
   'protocol-invalid',
   'component-sink-failed',
