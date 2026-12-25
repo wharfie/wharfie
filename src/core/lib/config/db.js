@@ -530,6 +530,28 @@ export async function createDBClient(adapterName = resolveDBAdapterName()) {
 export const LOCAL_STORE_LOCK_WAIT_MS = 10_000;
 const LOCAL_STORE_LOCK_RETRY_MS = 25;
 
+// Keep the native adapter lazy and private to DB configuration, including
+// when a long read rechecks its routing after losing a host.
+const loadControlLmdb = () => import('../db/adapters/lmdb.js');
+
+/**
+ * Stop a long native read when its shared lock is blocking a new host.
+ * Check the current environment between pages, not the client's initial
+ * route: a hosted client can reopen natively if its host exits.
+ * @param {{storePath: string}} options - Control store facade path.
+ * @returns {Promise<void>} - Resolves when the read may continue.
+ */
+export async function yieldToLocalStoreHost(options) {
+  const { hasOpenLmdbEnvironment } = await loadControlLmdb();
+  if (!hasOpenLmdbEnvironment(options.storePath)) return;
+  const { findLocalStoreHost, LocalStoreHostedError } =
+    await import('../../runtime/local-store-host.js');
+  if ((await findLocalStoreHost(options)) !== undefined)
+    throw new LocalStoreHostedError(
+      'Stopped reading this local control store directly because another Wharfie process is waiting to serve it. Retry when that process is ready.',
+    );
+}
+
 /**
  * Open a resident-capable LMDB store natively under its holder lock (see
  * lmdb-holder-lock.js): never beside a process that writes it, and never for
@@ -590,7 +612,7 @@ export async function createControlDBClient(
 
   if (adapterName === 'lmdb') {
     const { default: createLMDB, hasOpenLmdbEnvironment } =
-      await import('../db/adapters/lmdb.js');
+      await loadControlLmdb();
     // Another process opening and closing this store while its resident
     // writes can lose the resident's writes (lmdb-js #370). Read through the
     // live host instead; open natively only when no other process hosts it,
@@ -811,6 +833,7 @@ export default {
   resolveLedgerServiceSessionPath,
   createDBClient,
   createControlDBClient,
+  yieldToLocalStoreHost,
   createApplicationStateDBClient,
   createStateDBClient,
   getDB,

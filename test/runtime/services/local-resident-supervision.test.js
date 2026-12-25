@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   copyFileSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -149,6 +150,12 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
       }
       return kill(pid, signal);
     });
+  const parentPid = process.ppid;
+  const adopted = parentPid + 1;
+  // Node reads this live. Jest copies it, so restore a getter to control it.
+  const ppid = Object.getOwnPropertyDescriptor(process, 'ppid') ?? {};
+  const parent = jest.fn(() => parentPid);
+  Object.defineProperty(process, 'ppid', { configurable: true, get: parent });
   try {
     await withLocalAppStorageLayout(layout, async () => {
       const configuration = resolveExecutionLedgerStoreConfiguration();
@@ -161,6 +168,12 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
           request: { file, enroll },
         });
       const enrollment = await open(true);
+      // This parent exits just after its identity was checked. Never bind to
+      // the process that adopted this worker instead.
+      parent.mockReturnValue(adopted);
+      parent.mockReturnValueOnce(parentPid).mockReturnValueOnce(parentPid);
+      const orphaned = await open(true);
+      parent.mockReturnValue(parentPid);
       await withExecutionLedger(async (ledger, context) => {
         const authorities = createCoordinatorAuthority(context);
         const ownership = createLedgerServiceOwnership(context);
@@ -175,6 +188,7 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
         let initial = '';
         try {
           await enrollment.inspect(context);
+          await orphaned.inspect(context);
           await withExecutionLedgerCoordinatorAuthority({
             appId,
             coordinatorId: first.sessionId,
@@ -187,10 +201,37 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
                 controlContext: context,
                 configuration: destination,
               });
+              const guard = localActivityWorkerGuard.getStore();
+              parent.mockReturnValue(adopted);
+              await expect(
+                orphaned.arm(authority, readiness, first.ownership),
+              ).rejects.toThrow(/proof/);
+              expect(existsSync(file)).toBe(false);
+              expect(guard?.supervisorAttached).toBeUndefined();
+              parent.mockReturnValue(parentPid);
               await enrollment.arm(authority, readiness, first.ownership);
               initial = readFileSync(file, 'utf8');
-              const pin =
-                localActivityWorkerGuard.getStore()?.beforeHelperStart;
+              const { record } = JSON.parse(initial);
+              // The exact profile: the parent appears only as a digest.
+              const hash = expect.stringMatching(/^[a-f0-9]{64}$/);
+              expect(record).toEqual({
+                version: 1,
+                scope: hash,
+                machine: hash,
+                boot: hash,
+                parent: hash,
+                volume: hash,
+                ownerId: hash,
+                readinessId: readiness.record_digest,
+                pid: process.pid,
+                group: null,
+                authority: expect.objectContaining({ status: 'ACTIVE' }),
+              });
+              expect(guard?.supervisorAttached?.()).toBe(true);
+              parent.mockReturnValue(adopted);
+              expect(guard?.supervisorAttached?.()).toBe(false);
+              parent.mockReturnValue(parentPid);
+              const pin = guard?.beforeHelperStart;
               if (!pin) throw new Error('Missing helper launch barrier.');
               await pin(0x7fffffff);
             },
@@ -287,6 +328,7 @@ it('binds clean restarts and one-shot takeover to the last witness and physical 
       });
     });
   } finally {
+    Object.defineProperty(process, 'ppid', ppid);
     probe.mockRestore();
     rmSync(root, { recursive: true, force: true });
   }

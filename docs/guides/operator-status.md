@@ -57,8 +57,11 @@ and the [remote recovery guide](remote-recovery.md).
   `earlierDueCount` counts earlier pending matches. `next` is a forecast,
   not an admission promise. Inactive or different bindings show a forecast
   only. A transferable binding uses the paused predecessor's horizon.
-  `overLimit` means catch-up exceeded 366 days; a null `next` means no match
-  within the search window. Calendar times exclude login triggers.
+  `coalescing` means the current schedule uses `overlap: 'coalesce'` and
+  the exact run at its cursor is still `RUNNING`. That includes a run
+  started at login or waiting for a timer or signal. `overLimit` means
+  catch-up exceeded 366 days; a null `next` means no match within the search
+  window. Calendar times exclude login triggers.
 
 ## Automate a read
 
@@ -68,11 +71,12 @@ and the [remote recovery guide](remote-recovery.md).
 | Field                                               | Meaning                                                                                                                              |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `appId`, `revisionId`, `observedAt`, `controlStore` | Inspecting build, calendar observation time, `present` or `absent`                                                                   |
-| `readiness`, `serving`                              | Scope above; `null` if unknown, otherwise `revisionId`, nullable `foregroundRunId` and nullable `activeWork` (`kind`, `runId`)       |
+| `readiness`, `serving`                              | Scope above; `null` if unknown, otherwise `revisionId`, `supervision`, nullable `foregroundRunId` and `activeWork` (`kind`, `runId`) |
+| `ownerProbe`                                        | `responding`, `endpoints-absent`, `unknown` or `none` (no recorded owner). Never proof that a worker exited                          |
 | `recorded`                                          | Nullable `lifecycle` (`status`, `revisionId`, `updatedAt`), `coordinatorStatus` and `activation` (`phase`, `selectedRevisionId`)     |
 | `admission`                                         | `state`, `version`, `selectedRevisionId`, `pausedRevisionId`; `null` without a store                                                 |
 | `work`                                              | `scanned`, `nonterminal`, `blocked`, `waiting.signal`, `waiting.timer`, `runnable`, `inProgress`, `blockers` and `blockersTruncated` |
-| `schedules[]`                                       | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `due`, `earlierDueCount`, `overLimit`, `next`                 |
+| `schedules[]`                                       | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `coalescing`, `due`, `earlierDueCount`, `overLimit`, `next`   |
 | `nextSteps[]`                                       | `code`, human `message` and `argv` (read-only arguments after `wharfie ops` or `<app> wharfie`, or `null` for a manual check)        |
 
 Run source follow-ups from the app directory. Treat `argv` as separate
@@ -93,3 +97,68 @@ live store host when present. It creates no missing ledger, claims no work
 and consumes no schedules. This is a scan, not an atomic snapshot: runs
 can change between reads. Use the dedicated admission, service and
 deployment checks for their respective operations.
+
+## Check an unattended worker
+
+```sh
+./my-app wharfie doctor
+./my-app wharfie doctor --require-supervisor --json
+wharfie ops doctor --dir ./path/to/app --json
+```
+
+Use `doctor` when you expect a resident to be serving. Exit **0** means
+healthy, **2** means attention needed (including deliberate pause or stop),
+and **1** means the check failed. JSON uses `wharfie.resident-health` v1:
+the same observation as `status`, plus `healthy` and stable `issues` codes.
+Both commands expose `ownerProbe` and, for a responding session, local
+`serving.supervision`. `attached` confirms the enrolled worker still sees
+its original supervising parent. `lost` needs inspection. `unmanaged` and
+`unknown` (older worker) are acceptable unless `--require-supervisor` is set.
+This check does not attest to systemd or any other external service manager.
+
+- `stranded-owner`: the matching local resident still has recorded `READY`
+  and `ACTIVE`, but both exact session listeners are absent and no live process
+  is serving the store. `unconfirmed-owner` includes timeouts, other principals,
+  older or draining workers and a replacement still checking its predecessor.
+  `recorded-stopped` requires a released coordinator and no owner.
+  None authorizes replacement. Check the supervisor and follow the
+  [inspected recovery procedure](cli-reference.md#supervise-one-packaged-worker)
+  after excluding writers and checking helpers and effects.
+- `missing-store`, `foreground-only`, `supervisor-lost`,
+  `supervisor-unconfirmed`, `revision-mismatch`, `activation-incomplete`,
+  `admission-closed` and `blocked-work` are independent findings. Timer and
+  signal waits are ordinary durable work.
+- `blocked-work` counts every retained `BLOCKED` run, including older ones. A
+  source run stays blocked after `retry-effect`, even when its successor
+  completes, so this finding can remain on a serving worker. Inspect the runs
+  and compare all `issues`, rather than alerting on `healthy` alone.
+- `calendar-unbound` or `calendar-behind` means an open, matching resident
+  lacks a current binding or has an unconsumed prior minute or scan overflow.
+  A tick in the current minute is allowed, and an actively `coalescing`
+  schedule waiting on its running occurrence is not behind unless it hits
+  `overLimit`. This checks admission, not whether a provider returned fresh
+  data.
+
+On macOS, `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
+Optionally bootstrap that **second** plist in the same Aqua domain. It runs
+the pinned `doctor --require-supervisor --json` every five minutes
+independently of the worker and terminal. Loading it does not run a check, so
+the first one does not start beside a worker at login. Once the worker is
+ready, request that report instead of waiting for the interval:
+
+```sh
+launchctl kickstart "gui/$(id -u)/<label>.doctor"
+```
+
+The job atomically replaces `health.json` (0600) for exit 0 or 2, never
+restarts a worker, and keeps the previous observation on probe error. Check
+the `<label>.doctor` job's exit status and `observedAt`: treat missing, future
+or older-than-two-interval reports as unknown.
+
+With no live worker, a check reads the store directly and keeps a starting
+worker waiting. It looks for one between pages of up to 100 runs and again
+before reporting. If it finds one, it stops with exit 1 and no report, so a
+later check has to observe the new worker. This makes a conflict unlikely, not
+impossible: a worker still exits 78 if it cannot open the store within 10
+seconds. Boot out the monitor before a planned stop, switch or recovery, and
+both labels when ending a trial.

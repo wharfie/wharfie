@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +12,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
 import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
@@ -27,6 +30,8 @@ import {
   scheduleCursorFence,
 } from '../../src/core/lib/db/tables/schedule-control.js';
 import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
+import { getEventSortKey } from '../../src/core/lib/ledger/record-key.js';
+import { createScheduleOccurrenceId } from '../../src/core/lib/ledger/schedule-occurrence.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
 import {
@@ -39,12 +44,14 @@ import {
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
 } from '../../src/core/runtime/application-revision.js';
+import { createSha256Id } from '../../src/core/runtime/content-id.js';
 import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
 import {
   acquireLocalServiceSession,
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
 } from '../../src/core/runtime/local-service-session.js';
+import { findLocalStoreHost } from '../../src/core/runtime/local-store-host.js';
 import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
 import { createManualLedgerRunId } from '../../src/core/runtime/manual-ledger-run.js';
 import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
@@ -53,6 +60,9 @@ import { createOperatorStatusCommand } from '../../src/core/runtime/operator/ope
 import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
 import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
 import { RESIDENT_STATUS_COMMAND } from '../../src/core/runtime/services/resident-activity-worker.js';
+import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
+import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
+import { runWorkflowLedgerActivity } from '../../src/core/runtime/workflow-ledger-run.js';
 
 const appId = 'status-test';
 const target = Object.freeze({
@@ -86,31 +96,43 @@ const digest = {
   algorithm: /** @type {const} */ ('sha256'),
   value: 'A'.repeat(43),
 };
-const revision = createApplicationRevision({
-  contract,
-  inputs: {
-    source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
-    dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
-    runtime: { format: RUNTIME_INPUT_FORMAT, digest },
-  },
-});
-const { revisionId } = revision;
-/** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */
-const execution = {
-  kind: 'embedded',
-  manifest: { ...contract, targets: [target] },
-  embeddedRevision: {
-    revision,
-    runtime: {
-      schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
-      kind: ARTIFACT_RUNTIME_KIND,
-      appId,
-      revisionId,
-      target,
+/**
+ * @param {Record<string, any>} appContract
+ * @returns {{execution: import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution, revisionId: string}}
+ */
+function makeExecution(appContract) {
+  const built = createApplicationRevision({
+    contract: appContract,
+    inputs: {
+      source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
+      dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
+      runtime: { format: RUNTIME_INPUT_FORMAT, digest },
     },
-  },
-};
+  });
+  return {
+    revisionId: built.revisionId,
+    execution: {
+      kind: 'embedded',
+      manifest: { ...appContract, targets: [target] },
+      embeddedRevision: {
+        revision: built,
+        runtime: {
+          schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
+          kind: ARTIFACT_RUNTIME_KIND,
+          appId,
+          revisionId: built.revisionId,
+          target,
+        },
+      },
+    },
+  };
+}
+const { execution, revisionId } = makeExecution(contract);
 const minute = 60_000;
+const STORE_HOST = fileURLToPath(
+  new URL('../fixtures/local-store-host-child.js', import.meta.url),
+);
+const testOnUnix = process.platform === 'win32' ? test.skip : test;
 const now = Date.UTC(2026, 10, 25, 13, 25);
 
 /** @type {string[]} */
@@ -121,26 +143,33 @@ afterEach(() => {
     rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(selectedExecution = execution) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'wharfie-operator-status-'));
   roots.push(dataRoot);
   const layout = createLocalAppStorageLayout({ dataRoot, appId });
   const log = jest.spyOn(console, 'log').mockImplementation(() => {});
   const error = jest.spyOn(console, 'error').mockImplementation(() => {});
   const processRef = Object.assign(new EventEmitter(), { exitCode: 0 });
-  const status = async (json = true) => {
+  const status = async (
+    json = true,
+    mode = 'status',
+    extra = /** @type {string[]} */ ([]),
+  ) => {
     log.mockClear();
     error.mockClear();
     const program = createProgram({
-      loadDurableWorkerExecution: async () => ({ execution }),
+      loadDurableWorkerExecution: async () => ({
+        execution: selectedExecution,
+      }),
       processRef,
     });
     await withLocalAppStorageLayout(
       layout,
       async () =>
-        await program.parseAsync(['status', ...(json ? ['--json'] : [])], {
-          from: 'user',
-        }),
+        await program.parseAsync(
+          [mode, ...extra, ...(json ? ['--json'] : [])],
+          { from: 'user' },
+        ),
     );
     return String(log.mock.calls[0]?.[0]);
   };
@@ -216,6 +245,51 @@ async function seedRuns(ledger) {
   return runId;
 }
 
+/**
+ * Run the doctor once natively while another process waits to host the store,
+ * then again once that process serves it.
+ * @param {ReturnType<typeof fixture>['layout']} layout
+ * @param {{waiting: () => Promise<void>, serving: () => Promise<void>}} checks
+ */
+async function besideWaitingHost(layout, { waiting, serving }) {
+  const storePath = layout.controlPath;
+  /** @type {import('node:child_process').ChildProcessWithoutNullStreams | undefined} */
+  let host;
+  /** @type {Promise<unknown> | undefined} */
+  let exited;
+  try {
+    // An open native read keeps the host waiting after it binds its endpoint.
+    // The doctor shares that read, exactly as it would hold its own.
+    await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await withExecutionLedger(
+          async () => {
+            host = spawn(process.execPath, [STORE_HOST, storePath, '0']);
+            exited = once(host, 'close');
+            const deadline = Date.now() + 5_000;
+            while ((await findLocalStoreHost({ storePath })) === undefined) {
+              if (host.exitCode !== null || Date.now() >= deadline)
+                throw new Error('Replacement did not bind.');
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            await waiting();
+          },
+          { readOnly: true },
+        ),
+    );
+    if (!host) throw new Error('Expected a waiting store host.');
+    const { value } = await createInterface({ input: host.stdout })
+      [Symbol.asyncIterator]()
+      .next();
+    expect(JSON.parse(value ?? 'null')).toMatchObject({ ready: true });
+    await serving();
+  } finally {
+    host?.stdin.end('stop\n');
+    await exited;
+  }
+}
+
 describe('packaged operator status', () => {
   test('forecasts an inactive calendar without creating the embedded application store', async () => {
     const { layout, status, log, error, processRef } = fixture();
@@ -245,6 +319,13 @@ describe('packaged operator status', () => {
       ],
       nextSteps: [{ code: 'check-store', argv: null }],
     });
+    expect(existsSync(layout.appRoot)).toBe(false);
+    expect(JSON.parse(await status(true, 'doctor'))).toMatchObject({
+      kind: 'wharfie.resident-health',
+      healthy: false,
+      issues: ['missing-store'],
+    });
+    expect(processRef.exitCode).toBe(2);
     expect(existsSync(layout.appRoot)).toBe(false);
     expect(
       createProgram()
@@ -350,6 +431,10 @@ describe('packaged operator status', () => {
       ['admission', 'status', '--json'],
     ]);
     const human = await status(false);
+    const diagnosis = await status(false, 'doctor');
+    expect(diagnosis).toContain('unconfirmed-owner');
+    expect(diagnosis).toContain('blocked-work');
+    expect(diagnosis).not.toMatch(/stranded-owner|private-|sessionId|takeover/);
     expect(human).toContain('Readiness: UNKNOWN');
     expect(human).toContain('waiting: 1 timer, 1 signal · 1 blocked');
     expect(human).toContain(`wharfie inspect --run-id ${blocked}`);
@@ -400,12 +485,136 @@ describe('packaged operator status', () => {
     });
   });
 
+  test('diagnoses an interrupted service activation without changing it', async () => {
+    const { layout, status, processRef } = fixture();
+    await withLocalAppStorageLayout(
+      layout,
+      async () =>
+        await withExecutionLedger(async (_ledger, context) => {
+          await createLocalApplicationActivation(context).beginInstall({
+            appId,
+            target: { revisionId, artifactId: `waf1_${'A'.repeat(43)}` },
+          });
+        }),
+    );
+    const dataPath = join(layout.controlPath, 'lmdb', 'data.mdb');
+    const before = readFileSync(dataPath);
+    const report = JSON.parse(await status(true, 'doctor'));
+    expect(processRef.exitCode).toBe(2);
+    expect(report).toMatchObject({
+      ownerProbe: 'none',
+      recorded: { activation: { selectedRevisionId: null } },
+      issues: expect.arrayContaining(['activation-incomplete']),
+    });
+    expect(readFileSync(dataPath).equals(before)).toBe(true);
+  });
+
+  testOnUnix(
+    'abandons a paged native scan before its next page while a host waits for the store',
+    async () => {
+      const { dataRoot, layout, status, log, error, processRef } = fixture();
+      await withLocalAppStorageLayout(
+        layout,
+        async () =>
+          await withExecutionLedger(async (ledger, { db, tableName }) => {
+            // Damage a run beyond the first page, so only a scan that stops
+            // there can still name the waiting process.
+            await db.remove({
+              tableName,
+              keyName: 'run_id',
+              keyValue: await seedRuns(ledger),
+              sortKeyName: 'sort_key',
+              sortKeyValue: getEventSortKey(1),
+            });
+          }),
+      );
+      const failure = async () => {
+        await status(true, 'doctor');
+        expect(processRef.exitCode).toBe(1);
+        expect(log).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledTimes(1);
+        const message = String(error.mock.calls[0][0]);
+        expect(message).not.toContain(dataRoot);
+        return message;
+      };
+      await besideWaitingHost(layout, {
+        waiting: async () =>
+          expect(await failure()).toMatch(/It may be starting.*then retry/),
+        // Reads through the serving host never yield to it.
+        serving: async () => expect(await failure()).toMatch(/LMDB data root/),
+      });
+    },
+    60_000,
+  );
+
+  testOnUnix(
+    'never reports a stranded owner while its replacement waits, even after a single page',
+    async () => {
+      const { layout, status, log, processRef } = fixture();
+      await withLocalAppStorageLayout(
+        layout,
+        async () =>
+          await withExecutionLedger(async (_ledger, context) => {
+            const session = {
+              serviceId: createLedgerServiceId({ appId }),
+              sessionId: createLedgerServiceSessionId(),
+            };
+            await createLedgerServiceOwnership(context).claimOwnership({
+              ...session,
+              appId,
+              scopeId: getLocalServiceSessionScopeId({
+                sessionRoot: layout.sessionPath,
+              }),
+              principalId: getLocalServiceSessionPrincipalId(),
+              ownerKind: 'resident',
+              expected: null,
+              claimedAt: now,
+            });
+            const lifecycle = createLedgerServiceLifecycle(context);
+            const { generation } = (
+              await lifecycle.start({
+                ...session,
+                appId,
+                revisionId,
+                observedAt: now,
+              })
+            ).lifecycle;
+            await lifecycle.markReady({
+              ...session,
+              generation,
+              observedAt: now,
+            });
+            await createCoordinatorAuthority(context).acquire({
+              appId,
+              coordinatorId: session.sessionId,
+              requestId: 'acquire-stranded',
+              observedAt: now,
+            });
+          }),
+      );
+      const issues = async () =>
+        JSON.parse(await status(true, 'doctor')).issues;
+      expect(await issues()).toEqual(['stranded-owner']);
+      await besideWaitingHost(layout, {
+        waiting: async () => {
+          await status(true, 'doctor');
+          expect(processRef.exitCode).toBe(1);
+          expect(log).not.toHaveBeenCalled();
+        },
+        serving: async () =>
+          expect(await issues()).toEqual(['unconfirmed-owner']),
+      });
+      expect(await issues()).toEqual(['stranded-owner']);
+    },
+    60_000,
+  );
+
   test('refuses a damaged store with no partial report or path disclosure', async () => {
     const { layout, dataRoot, status, log, error, processRef } = fixture();
     const directory = join(layout.controlPath, 'lmdb');
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, 'data.mdb'), '');
-    await status();
+    await status(true, 'doctor');
     expect(processRef.exitCode).toBe(1);
     expect(log).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledTimes(1);
@@ -489,15 +698,21 @@ describe('packaged operator status', () => {
       foregroundRunId: null,
       activeWork: null,
     };
+    let legacy = false;
     const server = await createLocalOwnerCommandServer({
       session: localSession,
-      handleCommand: async (command) =>
-        command.command === RESIDENT_STATUS_COMMAND
-          ? reply
-          : { outcome: 'request-unavailable' },
+      handleCommand: async (command) => {
+        if (command.command !== RESIDENT_STATUS_COMMAND)
+          throw new Error('Unexpected command');
+        if (legacy && Object.keys(command.request).length !== 1)
+          throw new Error('Unsupported status request');
+        return reply;
+      },
     });
     try {
       const malformedReplies = [
+        { ...reply, supervision: 'private-sentinel' },
+        { ...reply, supervision: 'attached', extra: true },
         { appId, revisionId, foregroundRunId: '', activeWork: null },
         {
           appId,
@@ -541,14 +756,35 @@ describe('packaged operator status', () => {
         foregroundRunId: null,
         activeWork: { kind: 'workflow', runId },
       };
+      legacy = true;
       const verified = JSON.parse(await status());
       expect(verified).toMatchObject({
         readiness: 'READY',
         serving: {
           revisionId,
+          supervision: 'unknown',
           foregroundRunId: null,
           activeWork: { kind: 'workflow', runId },
         },
+      });
+      legacy = false;
+      reply.supervision = 'lost';
+      const diagnosis = JSON.parse(await status(true, 'doctor'));
+      expect(diagnosis.issues).toEqual(['supervisor-lost', 'calendar-unbound']);
+      expect(diagnosis.nextSteps).toContainEqual(
+        expect.objectContaining({ code: 'check-supervisor', argv: null }),
+      );
+      reply = {
+        appId,
+        revisionId,
+        foregroundRunId: runId,
+        activeWork: null,
+        supervision: 'unmanaged',
+      };
+      expect(JSON.parse(await status(true, 'doctor'))).toMatchObject({
+        readiness: 'FOREGROUND_ONLY',
+        ownerProbe: 'responding',
+        issues: ['foreground-only'],
       });
     } finally {
       await server.close();
@@ -953,52 +1189,8 @@ describe('packaged operator status', () => {
         },
       },
     };
-    const pausedRevision = createApplicationRevision({
-      contract: pausedContract,
-      inputs: {
-        source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
-        dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
-        runtime: { format: RUNTIME_INPUT_FORMAT, digest },
-      },
-    });
-    const candidateRevision = createApplicationRevision({
-      contract: candidateContract,
-      inputs: {
-        source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
-        dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
-        runtime: { format: RUNTIME_INPUT_FORMAT, digest },
-      },
-    });
-    /** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */
-    const pausedExecution = {
-      kind: 'embedded',
-      manifest: { ...pausedContract, targets: [target] },
-      embeddedRevision: {
-        revision: pausedRevision,
-        runtime: {
-          schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
-          kind: ARTIFACT_RUNTIME_KIND,
-          appId,
-          revisionId: pausedRevision.revisionId,
-          target,
-        },
-      },
-    };
-    /** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */
-    const candidateExecution = {
-      kind: 'embedded',
-      manifest: { ...candidateContract, targets: [target] },
-      embeddedRevision: {
-        revision: candidateRevision,
-        runtime: {
-          schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
-          kind: ARTIFACT_RUNTIME_KIND,
-          appId,
-          revisionId: candidateRevision.revisionId,
-          target,
-        },
-      },
-    };
+    const paused = makeExecution(pausedContract);
+    const candidate = makeExecution(candidateContract);
 
     const serviceId = createLedgerServiceId({ appId });
     const sessionId = createLedgerServiceSessionId();
@@ -1028,7 +1220,7 @@ describe('packaged operator status', () => {
         const started = await lifecycle.start({
           serviceId,
           appId,
-          revisionId: pausedRevision.revisionId,
+          revisionId: paused.revisionId,
           sessionId,
           observedAt: now - 3 * minute,
         });
@@ -1043,11 +1235,11 @@ describe('packaged operator status', () => {
           coordinatorAuthority: authority,
         });
         for (const binding of resolveManifestScheduleBindings(
-          pausedExecution,
+          paused.execution,
         )) {
           await schedules.activate({
             appId,
-            revisionId: pausedRevision.revisionId,
+            revisionId: paused.revisionId,
             scheduleId: binding.scheduleId,
             definitionId: binding.definitionId,
             owner: ownership,
@@ -1056,14 +1248,14 @@ describe('packaged operator status', () => {
         }
         const request = {
           appId,
-          revisionId: pausedRevision.revisionId,
+          revisionId: paused.revisionId,
           expectedVersion: 0,
           action: /** @type {const} */ ('pause'),
         };
         await changeLocalAdmission({
           ledger: ledger.bindCoordinatorAuthority(authority),
           controlContext: context,
-          execution: pausedExecution,
+          execution: paused.execution,
           ownership,
           requestId: admissionRequestId(request),
           request,
@@ -1087,7 +1279,7 @@ describe('packaged operator status', () => {
     jest.spyOn(Date, 'now').mockReturnValue(now);
     const program = createProgram({
       loadDurableWorkerExecution: async () => ({
-        execution: candidateExecution,
+        execution: candidate.execution,
       }),
       processRef,
     });
@@ -1100,17 +1292,17 @@ describe('packaged operator status', () => {
     expect(error).not.toHaveBeenCalled();
     const report = JSON.parse(String(log.mock.calls[0]?.[0]));
     expect(report).toMatchObject({
-      revisionId: candidateRevision.revisionId,
+      revisionId: candidate.revisionId,
       readiness: 'UNKNOWN',
       serving: null,
       recorded: {
-        lifecycle: { status: 'STOPPED', revisionId: pausedRevision.revisionId },
+        lifecycle: { status: 'STOPPED', revisionId: paused.revisionId },
       },
       admission: {
         state: 'CLOSED',
         version: 1,
         selectedRevisionId: null,
-        pausedRevisionId: pausedRevision.revisionId,
+        pausedRevisionId: paused.revisionId,
       },
       schedules: [
         {
@@ -1123,14 +1315,14 @@ describe('packaged operator status', () => {
         {
           scheduleId: 'changed',
           binding: 'different',
-          cursorRevisionId: pausedRevision.revisionId,
+          cursorRevisionId: paused.revisionId,
           due: null,
           next: expect.any(Number),
         },
         {
           scheduleId: 'minute',
           binding: 'transferable',
-          cursorRevisionId: pausedRevision.revisionId,
+          cursorRevisionId: paused.revisionId,
           due: now,
           earlierDueCount: 2,
           next: now + minute,
@@ -1315,4 +1507,391 @@ describe('packaged operator status', () => {
     expect(String(error.mock.calls[0][0])).not.toMatch(/private|data root/);
     expect(existsSync(layout.appRoot)).toBe(false);
   });
+});
+
+describe('resident calendar health', () => {
+  const nine = Date.UTC(2026, 10, 25, 9);
+  const loginTime = nine - minute;
+  /** @param {string} cron @param {string} workflow */
+  const schedule = (cron, workflow) => ({
+    cron,
+    workflow,
+    input: { subject: `private-${workflow}` },
+    missed: 'latest',
+    overlap: 'coalesce',
+  });
+  const calendar = makeExecution({
+    ...contract,
+    workflows: {
+      ...contract.workflows,
+      delay: { steps: [{ id: 'later', kind: 'timer', delayMs: 180 * minute }] },
+      task: {
+        steps: [
+          {
+            id: 'do',
+            kind: 'activity',
+            activity: 'work',
+            input: { kind: 'workflow-input' },
+          },
+        ],
+      },
+    },
+    schedules: {
+      allow: { ...schedule('0 10,11 * * *', 'wait'), overlap: 'allow' },
+      login: { ...schedule('0 9 * * *', 'delay'), runAtLogin: true },
+      task: schedule('0,2 * * * *', 'task'),
+      wait: schedule('* * * * *', 'wait'),
+    },
+  });
+  const loginSession = createSha256Id({
+    prefix: 'wls1',
+    payload: 'private-login-session',
+  });
+
+  /**
+   * @param {ReturnType<typeof fixture>} client
+   * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
+   * @param {{db: import('../../src/core/lib/db/base.js').DBClient, tableName: string}} context
+   */
+  async function startResident(client, ledger, context) {
+    const { layout, status, log, error, processRef } = client;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(loginTime + 2_000);
+    /** @param {number} exit @param {string[]} [issues] @param {Record<string, object>} [rows] */
+    const doctor = async (exit, issues, rows) => {
+      processRef.exitCode = 0;
+      const raw = await status(true, 'doctor', ['--require-supervisor']);
+      expect(processRef.exitCode).toBe(exit);
+      if (exit === 1) {
+        expect(log).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledTimes(1);
+        expect(String(error.mock.calls[0][0])).toContain(
+          'Unable to verify operator status',
+        );
+        return;
+      }
+      expect(error).not.toHaveBeenCalled();
+      expect(raw).not.toMatch(/private-|wls1_|loginSessionId/);
+      const data = JSON.parse(raw);
+      expect(data.healthy).toBe(exit === 0);
+      if (issues) expect(data.issues).toEqual(issues);
+      for (const [scheduleId, expected] of Object.entries(rows ?? {})) {
+        expect(data.schedules).toContainEqual(
+          expect.objectContaining({ scheduleId, ...expected }),
+        );
+      }
+      return data;
+    };
+
+    const serviceId = createLedgerServiceId({ appId });
+    const sessionId = createLedgerServiceSessionId();
+    const ids = { serviceId, appId, sessionId };
+    const scopeId = getLocalServiceSessionScopeId({
+      sessionRoot: layout.sessionPath,
+    });
+    const { ownership } = await createLedgerServiceOwnership(
+      context,
+    ).claimOwnership({
+      ...ids,
+      scopeId,
+      principalId: getLocalServiceSessionPrincipalId(),
+      ownerKind: 'resident',
+      expected: null,
+      claimedAt: loginTime,
+    });
+    const lifecycle = createLedgerServiceLifecycle(context);
+    const started = await lifecycle.start({
+      ...ids,
+      revisionId: calendar.revisionId,
+      observedAt: loginTime,
+    });
+    await lifecycle.markReady({
+      serviceId,
+      sessionId,
+      generation: started.lifecycle.generation,
+      observedAt: loginTime,
+    });
+    const { authority } = await createCoordinatorAuthority(context).acquire({
+      appId,
+      coordinatorId: sessionId,
+      requestId: `acq-${sessionId}`,
+      observedAt: loginTime,
+    });
+    const bound = ledger.bindCoordinatorAuthority(authority);
+    const observer = createResidentScheduleObserver({
+      ledger: bound,
+      execution: calendar.execution,
+      controlContext: context,
+      ownership,
+      readLoginSession: () => loginSession,
+    });
+    const session = await acquireLocalServiceSession({
+      serviceId,
+      sessionId,
+      sessionRoot: layout.sessionPath,
+    });
+    // Activate the schedules during the challenge, before responding READY.
+    // A reader that looked at the calendars first would report them unbound.
+    /** @type {(() => Promise<void>) | undefined} */
+    let onProbe = async () => {
+      await observer.observe({ observedAt: loginTime + 1_000 });
+      onProbe = undefined;
+    };
+    const server = await createLocalOwnerCommandServer({
+      session,
+      handleCommand: async (cmd) => {
+        if (cmd.command !== RESIDENT_STATUS_COMMAND)
+          throw new Error('Unexpected owner command.');
+        await onProbe?.();
+        return {
+          appId,
+          revisionId: calendar.revisionId,
+          foregroundRunId: null,
+          activeWork: null,
+          supervision: 'attached',
+        };
+      },
+    });
+    const schedules = createScheduleControl(context);
+    return {
+      clock,
+      doctor,
+      status,
+      observer,
+      schedules,
+      context,
+      ledger: bound,
+      async close() {
+        await server.close();
+        await session.release();
+      },
+      /** @param {string} scheduleId */
+      async runFor(scheduleId) {
+        const occurrenceId = createScheduleOccurrenceId({
+          appId,
+          scheduleId,
+          scheduledAt: nine,
+        });
+        const occurrence = await schedules.getOccurrence({ occurrenceId });
+        if (!occurrence) throw new Error(`Missing ${scheduleId} occurrence.`);
+        return occurrence.runId;
+      },
+      pauseOnProbe() {
+        onProbe = async () => {
+          const request = {
+            appId,
+            revisionId: calendar.revisionId,
+            expectedVersion: 0,
+            action: /** @type {const} */ ('pause'),
+          };
+          await changeLocalAdmission({
+            ledger: bound,
+            controlContext: context,
+            execution: calendar.execution,
+            ownership,
+            requestId: admissionRequestId(request),
+            request,
+            now: Date.now,
+          });
+        };
+      },
+    };
+  }
+
+  /** @param {(resident: Awaited<ReturnType<typeof startResident>>) => Promise<void>} check */
+  async function withCalendar(check) {
+    const client = fixture(calendar.execution);
+    await withLocalAppStorageLayout(client.layout, () =>
+      withExecutionLedger(
+        async (ledger, context) => {
+          const resident = await startResident(client, ledger, context);
+          try {
+            await resident.doctor(0, [], {
+              login: { binding: 'current', coalescing: true },
+            });
+            await resident.observer.observe({ observedAt: nine + 1_000 });
+            await resident.observer.observe({
+              observedAt: nine + 3 * minute + 1_000,
+            });
+            resident.clock.mockReturnValue(nine + 3 * minute + 5_000);
+            await check(resident);
+          } finally {
+            await resident.close();
+          }
+        },
+        { hostReads: true },
+      ),
+    );
+  }
+
+  testOnUnix(
+    'reads calendars after readiness and accepts coalescing behind a login timer, a signal and runnable work',
+    async () => {
+      await withCalendar(async ({ doctor, status }) => {
+        const ok = await doctor(0, [], {
+          allow: { coalescing: false, due: null },
+          login: { runAtLogin: true, coalescing: true, due: nine },
+          task: {
+            coalescing: true,
+            due: nine + 2 * minute,
+            earlierDueCount: 0,
+          },
+          wait: {
+            coalescing: true,
+            due: nine + 3 * minute,
+            earlierDueCount: 2,
+          },
+        });
+        expect(ok).toMatchObject({
+          kind: 'wharfie.resident-health',
+          work: { waiting: { timer: 1, signal: 1 }, runnable: 1, blocked: 0 },
+        });
+        expect(ok.nextSteps).toContainEqual(
+          expect.objectContaining({
+            code: 'inspect-run',
+            argv: expect.arrayContaining(['inspect']),
+          }),
+        );
+        expect(ok.nextSteps).toContainEqual(
+          expect.objectContaining({
+            code: 'check-admission',
+            argv: ['admission', 'status', '--json'],
+          }),
+        );
+        expect(await status(false, 'doctor', ['--require-supervisor'])).toMatch(
+          /Resident: healthy[\s\S]*login \(current, coalescing\)[\s\S]*wait \(current, coalescing\)/,
+        );
+      });
+    },
+  );
+
+  testOnUnix(
+    'allows the current minute but flags a late non-coalescing schedule independently of other waits',
+    async () => {
+      await withCalendar(async ({ clock, doctor }) => {
+        const ten = nine + 60 * minute;
+        clock.mockReturnValue(ten + minute - 1);
+        expect(
+          (await doctor(0, [], { allow: { due: ten } })).work.waiting,
+        ).toEqual({
+          timer: 1,
+          signal: 1,
+        });
+        clock.mockReturnValue(ten + minute);
+        await doctor(2, ['calendar-behind']);
+        clock.mockReturnValue(ten + 60 * minute);
+        await doctor(2, ['calendar-behind'], { allow: { earlierDueCount: 1 } });
+      });
+    },
+  );
+
+  testOnUnix(
+    'reports overdue minutes once a coalescing signal wait settles',
+    async () => {
+      await withCalendar(async ({ doctor, ledger, runFor }) => {
+        await deliverWorkflowLedgerSignal({
+          ledger,
+          appId,
+          runId: await runFor('wait'),
+          signalId: 'approval',
+          deliveryId: 'approve',
+          payload: { ok: true },
+          observedAt: Date.now(),
+        });
+        await doctor(2, ['calendar-behind'], {
+          allow: { due: null },
+          login: { coalescing: true },
+          task: { coalescing: true },
+          wait: { coalescing: false, earlierDueCount: 2 },
+        });
+      });
+    },
+  );
+
+  testOnUnix(
+    'keeps scan overflow visible even when all overdue schedules are coalescing',
+    async () => {
+      await withCalendar(async ({ clock, doctor, observer }) => {
+        const limit = nine + 366 * 24 * 60 * minute;
+        await observer.observe({ observedAt: limit });
+        clock.mockReturnValue(limit + minute);
+        await doctor(2, ['calendar-behind'], {
+          allow: { due: null, earlierDueCount: 0, overLimit: false },
+          login: { coalescing: true, overLimit: true },
+          wait: { coalescing: true, overLimit: true },
+        });
+      });
+    },
+  );
+
+  testOnUnix(
+    'reports both blocked work and a late calendar when the prior occurrence is uncertain',
+    async () => {
+      await withCalendar(async ({ doctor, ledger, runFor }) => {
+        const runId = await runFor('task');
+        const ready = await ledger.rebuildRun(runId);
+        if (!ready?.workflowCursor)
+          throw new Error('Missing scheduled workflow.');
+        const { continuationId, version, stepId, stepIndex } =
+          ready.workflowCursor;
+        const { invocationId, generation, activityId } = ready.invocations[0];
+        const result = await runWorkflowLedgerActivity({
+          ledger,
+          appId,
+          runId,
+          revisionId: calendar.revisionId,
+          workflowId: 'task',
+          planId: ready.run.trigger.planId,
+          invocationId,
+          generation,
+          activityId,
+          cursor: { continuationId, version, stepId, stepIndex },
+          async executeAttempt() {
+            throw new Error('Lost response');
+          },
+        });
+        expect(result.run.status).toBe('BLOCKED');
+        await doctor(2, ['blocked-work', 'calendar-behind'], {
+          allow: { due: null },
+          login: { coalescing: true },
+          task: { coalescing: false, due: nine + 2 * minute },
+          wait: { coalescing: true },
+        });
+      });
+    },
+  );
+
+  testOnUnix(
+    'refuses a coalescing cursor that no longer matches its receipt',
+    async () => {
+      await withCalendar(
+        async ({ doctor, schedules, context: { db, tableName } }) => {
+          const cursor = await schedules.getCursor({
+            appId,
+            scheduleId: 'login',
+          });
+          if (!cursor) throw new Error('Missing login cursor.');
+          const fence = scheduleCursorFence(cursor);
+          const raw = await db.get({ tableName, ...fence });
+          if (!raw) throw new Error('Missing stored cursor.');
+          await db.put({
+            tableName,
+            keyName: fence.keyName,
+            sortKeyName: fence.sortKeyName,
+            record: { ...raw, updated_at: raw.updated_at + 1 },
+          });
+          await doctor(1);
+        },
+      );
+    },
+  );
+
+  testOnUnix(
+    'refuses a report when admission changes during the owner probe',
+    async () => {
+      await withCalendar(async ({ doctor, pauseOnProbe }) => {
+        pauseOnProbe();
+        await doctor(1);
+      });
+    },
+  );
 });

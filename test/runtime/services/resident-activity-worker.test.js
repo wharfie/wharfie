@@ -1592,6 +1592,12 @@ describe('resident activity worker', () => {
         activeWork: null,
       });
       await expect(
+        send(RESIDENT_STATUS_COMMAND, { appId, includeSupervision: true }),
+      ).resolves.toMatchObject({ supervision: 'unmanaged' });
+      await expect(
+        send(RESIDENT_STATUS_COMMAND, { appId, includeSupervision: 'yes' }),
+      ).rejects.toThrow(/unavailable/);
+      await expect(
         send(RESIDENT_STATUS_COMMAND, { appId: 'other' }),
       ).rejects.toThrow(/unavailable/);
       await expect(

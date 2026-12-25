@@ -7,6 +7,7 @@ import {
 } from '../../lib/db/tables/ledger-service-lifecycle.js';
 import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
 import { inspectScheduleHandoff } from '../../lib/db/tables/local-schedule-handoff.js';
+import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import {
   admissionRequestId,
   localPause,
@@ -28,6 +29,7 @@ import {
 } from '../schedule-definition.js';
 import { LOCAL_ADMISSION_COMMAND } from '../services/local-admission.js';
 import { inspectLocalApplicationQuiescence } from '../services/local-application-quiescence.js';
+import { verifyCoalescedRunStatus } from '../services/resident-schedule-observer.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
@@ -46,6 +48,7 @@ import {
  * @param {import('../manifest-schedule-binding.js').ManifestScheduleBinding} binding - Sealed schedule.
  * @param {number} minute - Observed UTC minute.
  * @param {boolean} [carry] - The reviewed handoff preserves this calendar.
+ * @param {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore | null} [ledger] - For operator status, verify the run holding this cursor.
  * @returns {Promise<Record<string, any>>} - Redacted scheduling evidence.
  */
 export async function inspectScheduleWindow(
@@ -53,6 +56,7 @@ export async function inspectScheduleWindow(
   binding,
   minute,
   carry = false,
+  ledger,
 ) {
   const { appId, scheduleId, scheduleDefinition, definitionId } = binding;
   const cursor = await store?.getCursor({ appId, scheduleId });
@@ -79,6 +83,7 @@ export async function inspectScheduleWindow(
     cursor?.loginOccurrenceId !== undefined &&
     (previous === null || cursor.loginScheduledAt >= previous);
   let last = null;
+  let coalescing = false;
   if (
     store &&
     cursor &&
@@ -104,6 +109,28 @@ export async function inspectScheduleWindow(
       occurrence.definitionId !== cursor.definitionId
     ) {
       throw new Error('Cannot verify the last admitted schedule occurrence.');
+    }
+    // Use the same cursor and receipt as the forecast. A second read could
+    // pair an old due window with a new run admitted during the inspection.
+    if (
+      ledger &&
+      matches &&
+      scheduleDefinition.overlap === 'coalesce' &&
+      occurrence.scheduledAt === horizon
+    ) {
+      if (
+        (cursor.loginOccurrenceId && !scheduleDefinition.runAtLogin) ||
+        (occurrence.cause.loginMode === 'catch-up' && previous !== horizon)
+      )
+        throw new Error('Cannot verify the schedule login occurrence.');
+      const status = await verifyCoalescedRunStatus({
+        ledger,
+        binding,
+        cursor,
+        occurrenceId,
+        receipt: occurrence,
+      });
+      coalescing = status === RunStatus.RUNNING;
     }
     last = {
       scheduledAt: occurrence.scheduledAt,
@@ -139,6 +166,7 @@ export async function inspectScheduleWindow(
           ? 'transferable'
           : 'different',
     last,
+    ...(ledger === undefined ? {} : { coalescing }),
     due: due?.occurrences[0] ?? null,
     earlierDueCount: due?.skipped?.count ?? 0,
     overLimit,

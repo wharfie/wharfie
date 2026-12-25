@@ -23,6 +23,7 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
   createControlDBClient,
   resolveExecutionPayloadStoreId,
+  yieldToLocalStoreHost,
 } from '../../src/core/lib/config/db.js';
 import {
   LocalStoreHostReadError,
@@ -594,6 +595,51 @@ describeOnUnix('local store host', () => {
     expect(await read()).toEqual({ pk: 'item', sk: 's-c', n: 99 });
     await client.close();
   }, 30_000);
+
+  test('a long read yields to a waiting replacement after its own host is lost', async () => {
+    const storePath = join(createRoot(), 'control');
+    const lost = await startHostChild(storePath);
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    cleanups.push(async () => await reader.close?.());
+    const read = async () =>
+      await reader.get({
+        tableName: 'records',
+        keyName: 'pk',
+        keyValue: 'item',
+        sortKeyName: 'sk',
+        sortKeyValue: 's-b',
+      });
+    // A read through the live host holds no lock, so it never yields to it.
+    expect(isLocalStoreHostClient(reader)).toBe(true);
+    await yieldToLocalStoreHost({ storePath });
+
+    lost.child.kill('SIGKILL');
+    await lost.exited;
+    // The same client now holds the store natively. A dead host is no reason
+    // to stop, but a replacement waiting for that lock is.
+    expect(await read()).toMatchObject({ sk: 's-b' });
+    await yieldToLocalStoreHost({ storePath });
+    const starting = startHostChild(storePath);
+    cleanups.push(async () => {
+      await reader.close?.();
+      await starting;
+    });
+    const deadline = Date.now() + 5_000;
+    while ((await findLocalStoreHost({ storePath })) === undefined) {
+      if (Date.now() >= deadline) throw new Error('Replacement did not bind.');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await expect(yieldToLocalStoreHost({ storePath })).rejects.toMatchObject({
+      code: 'local-store-hosted',
+    });
+    await reader.close?.();
+    const replacement = await starting;
+    expect(replacement.endpoint).toEqual(expect.any(String));
+    await replacement.stop();
+  }, 20_000);
 
   // A host that is alive but not answering (paused in a debugger, SIGSTOP,
   // blocked event loop) still has its socket bound, so the kernel accepts a

@@ -317,6 +317,57 @@ function normalizeScheduleBindings(value) {
 }
 
 /**
+ * The observer and operator must agree on which run holds a coalescing
+ * cursor. Verify the receipt read for this exact horizon, including login
+ * occurrences. A different run with the same workflow is not evidence.
+ * @param {object} options
+ * @param {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} options.ledger
+ * @param {Readonly<Record<string, any>>} options.binding
+ * @param {Readonly<Record<string, any>>} options.cursor
+ * @param {string} options.occurrenceId
+ * @param {Readonly<Record<string, any>> | null} options.receipt
+ * @returns {Promise<string>}
+ */
+export async function verifyCoalescedRunStatus({
+  ledger,
+  binding,
+  cursor,
+  occurrenceId,
+  receipt,
+}) {
+  const { horizon } = cursor;
+  const loginAtHorizon = cursor.loginScheduledAt === horizon;
+  const run = receipt && (await ledger.getRun(receipt.runId));
+  if (
+    !receipt ||
+    receipt.occurrenceId !== occurrenceId ||
+    receipt.appId !== binding.appId ||
+    receipt.scheduleId !== binding.scheduleId ||
+    receipt.scheduledAt !== horizon ||
+    !!receipt.cause.loginMode !== loginAtHorizon ||
+    receipt.definitionId !== binding.definitionId ||
+    receipt.revisionId !== binding.revisionId ||
+    receipt.workflowId !== binding.workflowId ||
+    receipt.planId !== binding.planId ||
+    receipt.windowAfterExclusive < cursor.activationBoundary ||
+    receipt.throughInclusive !== horizon ||
+    receipt.createdAt !== cursor.updatedAt ||
+    !run ||
+    run.runId !== receipt.runId ||
+    run.appId !== binding.appId ||
+    run.revisionId !== binding.revisionId ||
+    run.trigger?.workflowId !== binding.workflowId ||
+    run.trigger?.planId !== binding.planId ||
+    !hasSameCanonicalJson(run.trigger.cause, receipt.cause)
+  ) {
+    throw new Error(
+      `Cannot verify preceding schedule occurrence: ${binding.scheduleId}`,
+    );
+  }
+  return run.status;
+}
+
+/**
  * Build one stateful observer over schedules derived from an exact sealed
  * source or packaged execution.
  * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, tableName: string}, ownership: Readonly<Record<string, any>>, ownershipOnly?: boolean, signal?: AbortSignal, onWorkflowReady?: () => void | Promise<void>, readLoginSession?: () => string}} options
@@ -589,39 +640,19 @@ export function createResidentScheduleObserver(options) {
           scheduledAt: horizon,
         }).occurrenceId;
     const receipt = await scheduleControl.getOccurrence({ occurrenceId });
-    const run = receipt && (await options.ledger.getRun(receipt.runId));
-    if (
-      !receipt ||
-      receipt.occurrenceId !== occurrenceId ||
-      receipt.appId !== binding.appId ||
-      receipt.scheduleId !== binding.scheduleId ||
-      receipt.scheduledAt !== horizon ||
-      !!receipt.cause.loginMode !== loginAtHorizon ||
-      receipt.definitionId !== binding.definitionId ||
-      receipt.revisionId !== binding.revisionId ||
-      receipt.workflowId !== binding.workflowId ||
-      receipt.planId !== binding.planId ||
-      receipt.windowAfterExclusive < cursor.activationBoundary ||
-      receipt.throughInclusive !== horizon ||
-      receipt.createdAt !== cursor.updatedAt ||
-      !run ||
-      run.runId !== receipt.runId ||
-      run.appId !== binding.appId ||
-      run.revisionId !== binding.revisionId ||
-      run.trigger?.workflowId !== binding.workflowId ||
-      run.trigger?.planId !== binding.planId ||
-      !hasSameCanonicalJson(run.trigger.cause, receipt.cause)
-    ) {
-      throw new Error(
-        `Cannot verify preceding schedule occurrence: ${binding.scheduleId}`,
-      );
-    }
-    return ![
-      RunStatus.COMPLETED,
-      RunStatus.FAILED,
-      RunStatus.CANCELLED,
-      RunStatus.RETIRED_UNKNOWN,
-    ].includes(run.status);
+    const status = await verifyCoalescedRunStatus({
+      ledger: options.ledger,
+      binding,
+      cursor,
+      occurrenceId,
+      receipt,
+    });
+    return (
+      status !== RunStatus.COMPLETED &&
+      status !== RunStatus.FAILED &&
+      status !== RunStatus.CANCELLED &&
+      status !== RunStatus.RETIRED_UNKNOWN
+    );
   }
 
   /**

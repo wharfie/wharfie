@@ -601,7 +601,7 @@ and both stores. From the checkout, with the reviewed package receipt's
 ```js
 import { prepareMacOSLoginAgent } from './scripts/macos-login-agent.js';
 
-const { launcher, plist, binary } = prepareMacOSLoginAgent({
+const { launcher, plist, binary, monitorPlist } = prepareMacOSLoginAgent({
   directory: '/absolute/private/deployment',
   label: 'io.example.worker',
   appId: 'example',
@@ -630,11 +630,17 @@ Load the reviewed plist in the user's `gui/<uid>` domain. It requests a
 `PATH`; it rejects conflicting root settings and replaced directories with
 exit 78. Use `ops` for packaged operator commands, not for starting a worker.
 
+Optionally load `monitorPlist` as a separate job for
+[periodic health reports](operator-status.md#check-an-unattended-worker).
+
 For a planned switch, allow both exact artifact IDs in the reviewed profile.
+Unload the monitor first, if loaded.
 [Pause and drain](#pause-drain-and-switch-revisions), signal the parent with
 `TERM`, confirm `STOPPED` and `RELEASED`, then unload the agent. Replace the
-executable by rename at the same path, reload, inspect and hand off. Rollback
-uses the same sequence. A new parent gets a new enrollment file. Keep prior
+executable by rename at the same path, reload, inspect and hand off. Reload
+the monitor once the new worker is ready. Rollback uses the same sequence, but
+leave the monitor unloaded if the older build has no `doctor` command. A new
+parent gets a new enrollment file. Keep prior
 witnesses for recovery. If a pin fails, inspect the deployment before trying
 again. Check application permissions from the actual login job on each build;
 matching signatures alone do not prove access.

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { yieldToLocalStoreHost } from '../../lib/config/db.js';
 import { createCoordinatorAuthority } from '../../lib/db/tables/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
@@ -24,7 +25,9 @@ import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
+  localSessionEndpointsAbsent,
 } from '../local-service-session.js';
+import { isLocalStoreHostClient } from '../local-store-host.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
 import { RESIDENT_STATUS_COMMAND } from '../services/resident-activity-worker.js';
@@ -33,15 +36,19 @@ import {
   withExecutionLedger,
 } from './execution-ledger-store.js';
 import { inspectScheduleWindow } from './local-admission-command.js';
-import { sendLocalOwnerCommand } from './local-owner-command.js';
+import {
+  LocalOwnerCommandError,
+  sendLocalOwnerCommand,
+} from './local-owner-command.js';
 import { summarizeOperatorWork } from './operator-status-work.js';
 
 /**
  * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger
- * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, sessionPath: string}} Context
- * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null}} Serving
+ * @typedef {{db: import('../../lib/db/base.js').DBClient, tableName: string, controlPath: string, sessionPath: string}} Context
+ * @typedef {{revisionId: string, foregroundRunId: string | null, activeWork: {kind: string, runId: string} | null, supervision: 'attached'|'unmanaged'|'lost'|'unknown'}} Serving
+ * @typedef {'responding'|'endpoints-absent'|'unknown'|'none'} OwnerProbe
  * @typedef {{revisionId: string, status: string, updatedAt: number}} Lifecycle
- * @typedef {{scheduleId: string, timeZone: string, runAtLogin: boolean, binding: string, cursorRevisionId: string | null, due: number | null, earlierDueCount: number, overLimit: boolean, next: number | null}} Calendar
+ * @typedef {{scheduleId: string, timeZone: string, runAtLogin: boolean, binding: string, cursorRevisionId: string | null, coalescing: boolean, due: number | null, earlierDueCount: number, overLimit: boolean, next: number | null}} Calendar
  * @typedef OperatorStatus
  * @property {1} schemaVersion - Public report version.
  * @property {'wharfie.operator-status'} kind - Report family.
@@ -52,6 +59,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @property {'present'|'absent'} controlStore - Control volume existence.
  * @property {'UNKNOWN'|'READY'|'FOREGROUND_ONLY'} readiness - Live probe result.
  * @property {Serving | null} serving - Confirmed session only.
+ * @property {OwnerProbe} ownerProbe - Evidence about the recorded local owner, never a replacement proof.
  * @property {{lifecycle: Lifecycle | null, coordinatorStatus: string | null, activation: {phase: string, selectedRevisionId: string | null} | null}} recorded - Durable observations.
  * @property {{state: string, version: number, selectedRevisionId: string | null, pausedRevisionId: string | null} | null} admission - Local coordinator barrier.
  * @property {import('./operator-status-work.js').WorkSummary} work - All revisions of this app.
@@ -133,7 +141,7 @@ async function isControlVolumeAbsent(controlPath) {
  * @param {Ledger} ledger - Read-only verified run lookup.
  * @param {Context} context - Existing control store.
  * @param {string} appId - Inspected application.
- * @returns {Promise<{serving: Serving | null, lifecycle: Lifecycle | null, coordinatorStatus: string | null}>} - Live and retained evidence, separately.
+ * @returns {Promise<{serving: Serving | null, ownerProbe: OwnerProbe, lifecycle: Lifecycle | null, coordinatorStatus: string | null}>} - Live and retained evidence, separately.
  */
 async function observeResident(ledger, context, appId) {
   const serviceId = createLedgerServiceId({ appId });
@@ -141,19 +149,37 @@ async function observeResident(ledger, context, appId) {
   const owners = createLedgerServiceOwnership(context);
   const owner = await owners.getOwnership({ serviceId });
   let reply;
+  let absent = false;
   if (
     owner?.ownerKind === 'resident' &&
     owner.scopeId === getLocalServiceSessionScopeId({ sessionRoot }) &&
     owner.principalId === getLocalServiceSessionPrincipalId()
   ) {
-    reply = await sendLocalOwnerCommand({
-      serviceId,
-      sessionId: owner.sessionId,
-      sessionRoot,
-      requestId: randomUUID(),
-      command: RESIDENT_STATUS_COMMAND,
-      request: { appId },
-    }).catch(() => null);
+    const session = { serviceId, sessionId: owner.sessionId, sessionRoot };
+    const probe = (/** @type {boolean} */ includeSupervision) =>
+      sendLocalOwnerCommand({
+        ...session,
+        requestId: randomUUID(),
+        command: RESIDENT_STATUS_COMMAND,
+        request: includeSupervision ? { appId, includeSupervision } : { appId },
+      });
+    // Earlier residents accept exactly {appId}. Only an authenticated
+    // rejection warrants trying that read, never a timeout or a bad reply.
+    reply = await probe(true).catch((error) =>
+      error instanceof LocalOwnerCommandError && error.kind === 'rejected'
+        ? probe(false).catch(() => null)
+        : null,
+    );
+    // An unanswered challenge alone is ambiguous, including for old builds.
+    // Check both listeners without unlinking either or acting on a saved PID.
+    // A live store host is a process at work on this store, such as a
+    // replacement still inspecting this owner. Never call that stranded.
+    if (
+      !reply &&
+      process.platform !== 'win32' &&
+      !isLocalStoreHostClient(context.db)
+    )
+      absent = await localSessionEndpointsAbsent(session).catch(() => false);
   }
   const service = await createLedgerServiceLifecycle(context).get({
     serviceId,
@@ -169,25 +195,45 @@ async function observeResident(ledger, context, appId) {
       : null,
     coordinatorStatus: coordinator?.status ?? null,
   };
-  const unknown = { serving: null, ...recorded };
+  const unknown = {
+    serving: null,
+    ownerProbe: /** @type {OwnerProbe} */ (owner ? 'unknown' : 'none'),
+    ...recorded,
+  };
   if (
     !owner ||
-    !isPlainObject(reply) ||
-    !hasExactKeys(reply, [
-      'appId',
-      'revisionId',
-      'foregroundRunId',
-      'activeWork',
-    ]) ||
-    reply.appId !== appId ||
     service?.status !== 'READY' ||
     service.sessionId !== owner.sessionId ||
-    service.revisionId !== reply.revisionId ||
     coordinator?.status !== 'ACTIVE' ||
     coordinator.coordinatorId !== owner.sessionId
   )
     return unknown;
 
+  if (!reply) {
+    if (absent) {
+      const retained = await owners.getOwnership({ serviceId });
+      if (
+        retained &&
+        retained.sessionId === owner.sessionId &&
+        retained.generation === owner.generation
+      )
+        return { ...unknown, ownerProbe: 'endpoints-absent' };
+    }
+    return unknown;
+  }
+  const fields = ['appId', 'revisionId', 'foregroundRunId', 'activeWork'];
+  if (!isPlainObject(reply)) return unknown;
+  if (Object.hasOwn(reply, 'supervision')) {
+    if (!['attached', 'unmanaged', 'lost'].includes(reply.supervision))
+      return unknown;
+    fields.push('supervision');
+  }
+  if (
+    !hasExactKeys(reply, fields) ||
+    reply.appId !== appId ||
+    service.revisionId !== reply.revisionId
+  )
+    return unknown;
   const { foregroundRunId, activeWork } = reply;
   if (
     (foregroundRunId !== null &&
@@ -222,8 +268,10 @@ async function observeResident(ledger, context, appId) {
     return unknown;
   return {
     ...recorded,
+    ownerProbe: 'responding',
     serving: {
       revisionId: service.revisionId,
+      supervision: reply.supervision ?? 'unknown',
       foregroundRunId,
       activeWork: activeWork && {
         kind: activeWork.kind,
@@ -252,9 +300,25 @@ async function observe(execution, ledger, context) {
     context && pause
       ? await inspectScheduleHandoff(context, appId, pause, bindings)
       : undefined;
-  const work = await summarizeOperatorWork(ledger, appId);
+  // The scan grows with retained history. Give way to a starting worker.
+  const giveWay = async () => {
+    if (context)
+      await yieldToLocalStoreHost({ storePath: context.controlPath });
+  };
+  const work = await summarizeOperatorWork(ledger, appId, giveWay);
   const activation =
     context && (await createLocalApplicationActivation(context).get({ appId }));
+  // A starting resident activates its schedules before it can answer READY.
+  // Read its cursors after the probe, never from before that activation.
+  const { serving, ownerProbe, lifecycle, coordinatorStatus } =
+    context && ledger
+      ? await observeResident(ledger, context, appId)
+      : {
+          serving: null,
+          ownerProbe: /** @type {const} */ ('none'),
+          lifecycle: null,
+          coordinatorStatus: null,
+        };
   const store = context && createScheduleControl(context);
   if (store && review) {
     for (const [scheduleId, expectedCursor] of review.previous.entries()) {
@@ -275,25 +339,31 @@ async function observe(execution, ledger, context) {
     const carry =
       review?.previous.has(binding.scheduleId) &&
       !review.resetSchedules.includes(binding.scheduleId);
-    const window = await inspectScheduleWindow(store, binding, minute, carry);
+    const window = await inspectScheduleWindow(
+      store,
+      binding,
+      minute,
+      carry,
+      ledger,
+    );
     schedules.push({
       scheduleId: binding.scheduleId,
       timeZone: window.timeZone,
       runAtLogin: window.runAtLogin,
       binding: window.binding,
       cursorRevisionId: window.revisionId,
+      coalescing: window.coalescing,
       due: window.due,
       earlierDueCount: window.earlierDueCount,
       overLimit: window.overLimit,
       next: window.next,
     });
   }
-  const { serving, lifecycle, coordinatorStatus } =
-    context && ledger
-      ? await observeResident(ledger, context, appId)
-      : { serving: null, lifecycle: null, coordinatorStatus: null };
   if (barrier && (await barrier.get({ appId }))?.version !== current?.version)
     throw new Error('Admission changed during inspection.');
+  // Even one page can overlap a replacement. Check after the final read
+  // rather than report its predecessor as stranded while a new host waits.
+  await giveWay();
   return {
     schemaVersion: 1,
     kind: 'wharfie.operator-status',
@@ -308,6 +378,7 @@ async function observe(execution, ledger, context) {
         ? 'FOREGROUND_ONLY'
         : 'READY',
     serving,
+    ownerProbe,
     recorded: {
       lifecycle,
       coordinatorStatus,

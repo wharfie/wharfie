@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { afterAll, describe, expect, test } from '@jest/globals';
@@ -47,6 +48,9 @@ const DIRECT_WRITER = fileURLToPath(
 );
 const OBSERVER = fileURLToPath(
   new URL('../fixtures/local-store-host-observer.js', import.meta.url),
+);
+const STORE_HOST = fileURLToPath(
+  new URL('../fixtures/local-store-host-child.js', import.meta.url),
 );
 const AUTHORED_APP_PATH = fileURLToPath(
   new URL('../fixtures/apps/resident-authored-crash/', import.meta.url),
@@ -105,8 +109,8 @@ function createFixture() {
   };
 }
 
-/** @param {ReturnType<typeof createFixture>} fixture @param {string[]} args */
-function runCli(fixture, args) {
+/** @param {ReturnType<typeof createFixture>} fixture @param {string[]} args @param {number} [expected] */
+function runCli(fixture, args, expected = 0) {
   const result = spawnSync(
     process.execPath,
     ['--require', RECORDER, BIN_PATH, ...args],
@@ -116,7 +120,7 @@ function runCli(fixture, args) {
       env: { ...fixture.env, WHARFIE_TEST_LMDB_OPEN_LOG: fixture.openLog },
     },
   );
-  if (result.status !== 0) {
+  if (result.status !== expected) {
     throw new Error(
       `wharfie ${args.join(' ')} failed with status=${result.status}: ${result.stderr || result.stdout}`,
     );
@@ -237,9 +241,24 @@ describe('operator reads while a resident hosts its control store', () => {
       const fixture = createFixture();
       const status = () =>
         runCli(fixture, ['ops', 'status', '--dir', fixture.appDir, '--json']);
+      const doctor = (expected = 0, extra = /** @type {string[]} */ ([])) =>
+        runCli(
+          fixture,
+          ['ops', 'doctor', '--dir', fixture.appDir, '--json', ...extra],
+          expected,
+        );
       const worker = startWorker(fixture);
       try {
         await waitForReady(fixture, worker);
+        expect(doctor()).toMatchObject({
+          healthy: true,
+          issues: [],
+          ownerProbe: 'responding',
+          serving: { supervision: 'unmanaged' },
+        });
+        expect(doctor(2, ['--require-supervisor']).issues).toEqual([
+          'supervisor-unconfirmed',
+        ]);
         const { runId, revisionId } = runCli(fixture, [
           'ops',
           'submit',
@@ -285,6 +304,7 @@ describe('operator reads while a resident hosts its control store', () => {
           ]),
         });
         expect(controlStoreOpens(fixture)).toEqual([]);
+        expect(doctor(2).issues).toEqual(['revision-mismatch']);
         // A paused holder cannot serve the ledger. Blaming the data root here
         // would send the operator away from the process that is still alive.
         worker.child.kill('SIGSTOP');
@@ -314,10 +334,51 @@ describe('operator reads while a resident hosts its control store', () => {
             }),
           ]),
         });
-        expect(JSON.stringify([live, retained])).not.toMatch(
+        const diagnosis = doctor(2);
+        expect(diagnosis).toMatchObject({
+          healthy: false,
+          authority: 'none',
+          ownerProbe: 'endpoints-absent',
+          issues: expect.arrayContaining(['stranded-owner']),
+          nextSteps: expect.arrayContaining([
+            expect.objectContaining({
+              code: 'check-owner',
+              message: expect.stringContaining('exclude other writers'),
+            }),
+          ]),
+        });
+        expect(JSON.stringify([live, retained, diagnosis])).not.toMatch(
           /private-|takeover|sessionId|fencingToken|payload|markerPath/,
         );
         expect(status().work).toEqual(live.work);
+        // A replacement serves the store while it still inspects this owner.
+        // The same absent listeners must not invite a takeover through it.
+        const host = spawn(
+          process.execPath,
+          [STORE_HOST, fixture.controlPath, '0'],
+          { cwd: REPO_ROOT, stdio: ['pipe', 'pipe', 'inherit'] },
+        );
+        const hostExit = once(host, 'close');
+        try {
+          const { value } = await createInterface({ input: host.stdout })
+            [Symbol.asyncIterator]()
+            .next();
+          expect(JSON.parse(value ?? 'null')).toMatchObject({ ready: true });
+          const hosted = doctor(2);
+          expect(hosted).toMatchObject({
+            ownerProbe: 'unknown',
+            recorded: {
+              lifecycle: { status: 'READY' },
+              coordinatorStatus: 'ACTIVE',
+            },
+            issues: expect.arrayContaining(['unconfirmed-owner']),
+          });
+          expect(hosted.issues).not.toContain('stranded-owner');
+        } finally {
+          host.stdin.end('stop\n');
+          await hostExit;
+        }
+        expect(doctor(2).ownerProbe).toBe('endpoints-absent');
       } finally {
         if (worker.child.exitCode === null && worker.child.signalCode === null)
           worker.child.kill('SIGKILL');
@@ -370,6 +431,17 @@ describe('operator reads while a resident hosts its control store', () => {
             }),
           ],
         });
+        const doctor = () =>
+          runCli(
+            fixture,
+            ['ops', 'doctor', '--dir', fixture.appDir, '--json'],
+            2,
+          );
+        expect(doctor()).toMatchObject({
+          readiness: 'READY',
+          ownerProbe: 'responding',
+          issues: ['admission-closed'],
+        });
         expect(close()).toEqual(paused);
         expect(admission('resume', '--if-version', '1')).toMatchObject({
           state: 'OPEN',
@@ -378,6 +450,11 @@ describe('operator reads while a resident hosts its control store', () => {
         expect(controlStoreOpens(fixture)).toEqual([]);
         worker.child.kill('SIGTERM');
         expect(await worker.exited).toMatchObject({ code: 0, signal: null });
+        expect(doctor()).toMatchObject({
+          ownerProbe: 'none',
+          recorded: { coordinatorStatus: 'RELEASED' },
+          issues: ['recorded-stopped'],
+        });
         appendFileSync(
           join(fixture.appDir, 'activity.js'),
           '\nexport const nextRevision = true;\n',

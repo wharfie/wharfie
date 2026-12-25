@@ -575,6 +575,19 @@ describe('resident schedule observer', () => {
       cause: { loginMode: 'catch-up' },
       skipped: { count: 1, firstScheduledAtMs: 10 * MINUTE },
     });
+    const held = await inspectScheduleWindow(
+      harness.scheduleControl,
+      second.binding,
+      30 * MINUTE,
+      false,
+      relogin.ledger,
+    );
+    expect(held).toMatchObject({
+      coalescing: true,
+      last: { loginMode: 'catch-up', scheduledAt: 20 * MINUTE },
+      due: 30 * MINUTE,
+    });
+    expect(JSON.stringify(held)).not.toContain(newSession);
     expect(await runs()).toHaveLength(2);
     await requestWorkflowLedgerRunCancellation({
       ledger: relogin.ledger,

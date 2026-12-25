@@ -213,18 +213,18 @@ export function createProgram(options = {}) {
       : { processRef: options.processRef }),
   });
 
+  const observation = {
+    loadExecution:
+      options.loadDurableWorkerExecution ?? loadEmbeddedDurableExecution,
+    processRef: options.processRef,
+  };
   const program = new Command()
     .name('wharfie')
     .description('Wharfie operator commands for this packaged application')
     .addCommand(createPackagedManifestCommand())
     .addCommand(createPackagedMetadataCommand())
-    .addCommand(
-      createOperatorStatusCommand({
-        loadExecution:
-          options.loadDurableWorkerExecution ?? loadEmbeddedDurableExecution,
-        processRef: options.processRef,
-      }),
-    )
+    .addCommand(createOperatorStatusCommand(observation))
+    .addCommand(createOperatorStatusCommand(observation, 'doctor'))
     .addCommand(runCommand)
     .addCommand(activityCommand)
     .addCommand(startCommand)
