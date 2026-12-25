@@ -3,7 +3,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { jest } from '@jest/globals';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -13,6 +13,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -21,6 +22,7 @@ import { gzipSync } from 'node:zlib';
 
 import { auditPreviewCandidate } from '../../scripts/audit-preview-candidate.js';
 import {
+  assertFreshConsumerProductionAudit,
   loadPreviewReleaseCandidate,
   parsePreviewPublicationArgs,
   publishPreviewRelease,
@@ -338,12 +340,14 @@ function matchingNpmVersion(candidate) {
 }
 
 function packReportArgs(candidate, overrides = {}) {
-  const { fileName, integrity, size, version } = candidate.npmArtifact;
+  const { fileName, integrity, npmShasum, size, version } =
+    candidate.npmArtifact;
   const report = path.join(candidate.artifactDir, 'core-pack.json');
   const entry = {
     name: candidate.manifest.package,
     filename: fileName,
     integrity,
+    shasum: npmShasum,
     size,
     version,
     ...overrides,
@@ -352,12 +356,20 @@ function packReportArgs(candidate, overrides = {}) {
   return ['--pack-report', report];
 }
 
-function consumerAuditReport(severity) {
+function consumerAuditReport(severity, dependenciesOverrides = {}) {
   return {
     auditReportVersion: 2,
     vulnerabilities: severity ? { example: { severity } } : {},
     metadata: {
-      dependencies: { prod: 1 },
+      dependencies: {
+        prod: 2,
+        dev: 0,
+        optional: 0,
+        peer: 0,
+        peerOptional: 0,
+        total: 1,
+        ...dependenciesOverrides,
+      },
       vulnerabilities: {
         info: 0,
         low: 0,
@@ -416,17 +428,27 @@ function createFakeCommands(candidate, initial = {}) {
     if (command === 'npm' && args[0] === 'install') {
       state.consumerTarballPath = args.at(-1);
       if (initial.consumerInstallFailure) throw initial.consumerInstallFailure;
-      const resolved = `file:${path.relative(options.cwd, state.consumerTarballPath)}`;
+      const resolved =
+        initial.consumerResolved ??
+        `file:${path.relative(
+          realpathSync(options.cwd),
+          realpathSync(state.consumerTarballPath),
+        )}`;
       writeFileSync(
         path.join(options.cwd, 'package-lock.json'),
         JSON.stringify({
+          lockfileVersion: initial.consumerLockfileVersion ?? 3,
           packages: {
-            '': { dependencies: { [candidate.manifest.package]: resolved } },
+            '': {
+              dependencies: { [candidate.manifest.package]: resolved },
+              ...initial.consumerRootExtra,
+            },
             [`node_modules/${candidate.manifest.package}`]: {
               resolved,
               version: initial.consumerVersion ?? candidate.manifest.version,
               integrity:
                 initial.consumerIntegrity ?? candidate.npmArtifact.integrity,
+              ...initial.consumerCandidateExtra,
             },
             ...initial.extraConsumerPackages,
           },
@@ -735,6 +757,8 @@ describe('preview publication reconciliation', () => {
         '--workspaces=false',
         '--omit=dev',
         '--ignore-scripts',
+        '--package-lock=true',
+        '--offline=false',
       ]),
     );
     expect(calls[1].args).toEqual(
@@ -743,6 +767,8 @@ describe('preview publication reconciliation', () => {
         '--omit=dev',
         '--audit-level=moderate',
         '--json',
+        '--package-lock=true',
+        '--offline=false',
       ]),
     );
     expect(calls[0].options.cwd).toBe(calls[1].options.cwd);
@@ -763,11 +789,104 @@ describe('preview publication reconciliation', () => {
     expect(mutationCalls(later.state)).toEqual([]);
   });
 
+  it('accepts realistic transitive prod and optional dependencies with below-threshold findings', async () => {
+    const { candidate } = await fixture();
+    const report = {
+      auditReportVersion: 2,
+      vulnerabilities: {
+        depA: {
+          severity: 'info',
+          via: [{ severity: 'info', source: 1 }],
+        },
+        depB: {
+          severity: 'low',
+          via: ['depA', { severity: 'low', source: 2 }],
+        },
+      },
+      metadata: {
+        dependencies: {
+          prod: 3,
+          dev: 0,
+          optional: 1,
+          peer: 0,
+          peerOptional: 0,
+          total: 3,
+        },
+        vulnerabilities: {
+          info: 1,
+          low: 1,
+          moderate: 0,
+          high: 0,
+          critical: 0,
+          total: 2,
+        },
+      },
+    };
+    const fake = createFakeCommands(candidate, {
+      consumerCandidateExtra: {
+        dependencies: { semver: '^7.8.6' },
+      },
+      extraConsumerPackages: {
+        'node_modules/semver': {
+          version: '7.8.6',
+          resolved: 'https://registry.npmjs.org/semver/-/semver-7.8.6.tgz',
+        },
+        'node_modules/@esbuild/linux-x64': {
+          version: '0.25.1',
+          optional: true,
+          resolved:
+            'https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.25.1.tgz',
+        },
+      },
+      consumerAuditOutput: JSON.stringify(report),
+    });
+    await expect(
+      auditPreviewCandidate(packReportArgs(candidate), fake.runCommand),
+    ).resolves.toBe(candidate.npmArtifact.integrity);
+
+    // Also allow root-excluded prod counts if a future npm stops counting root.
+    const rootExcluded = createFakeCommands(candidate, {
+      consumerCandidateExtra: {
+        dependencies: { semver: '^7.8.6' },
+      },
+      extraConsumerPackages: {
+        'node_modules/semver': {
+          version: '7.8.6',
+          resolved: 'https://registry.npmjs.org/semver/-/semver-7.8.6.tgz',
+        },
+        'node_modules/@esbuild/linux-x64': {
+          version: '0.25.1',
+          optional: true,
+          resolved:
+            'https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.25.1.tgz',
+        },
+      },
+      consumerAuditOutput: JSON.stringify({
+        ...report,
+        metadata: {
+          ...report.metadata,
+          dependencies: { ...report.metadata.dependencies, prod: 2 },
+        },
+      }),
+    });
+    await expect(
+      auditPreviewCandidate(packReportArgs(candidate), rootExcluded.runCommand),
+    ).resolves.toBe(candidate.npmArtifact.integrity);
+  });
+
   it.each([
     { name: '@wharfie/aws' },
     { version: '0.0.0' },
     { filename: `../wharfie-wharfie-${VERSION}.tgz` },
+    { size: 0 },
+    { size: -1 },
+    { size: 1.5 },
+    { size: '123' },
+    { integrity: undefined },
+    { integrity: 'sha256-not-sha512' },
     { integrity: `sha512-${Buffer.alloc(64).toString('base64')}` },
+    { shasum: 'not-a-sha1' },
+    { shasum: '0'.repeat(40) },
   ])(
     'refuses mismatched npm pack metadata before install: %j',
     async (override) => {
@@ -783,8 +902,90 @@ describe('preview publication reconciliation', () => {
     },
   );
 
-  it('refuses to hand off a same-size replacement after audit', async () => {
-    const { candidate } = await fixture();
+  it('refuses invalid CLI usage, malformed pack reports, and symlinks before install', async () => {
+    const { artifactDir, candidate } = await fixture();
+    const fake = createFakeCommands(candidate);
+
+    for (const badArgv of [
+      [],
+      ['--pack-report'],
+      ['--pack-report', ''],
+      ['--other', '/tmp/report.json'],
+      ['--pack-report', '/tmp/report.json', '--extra'],
+      ['--pack-report', '/tmp/bad\0report.json'],
+    ]) {
+      await expect(
+        auditPreviewCandidate(badArgv, fake.runCommand),
+      ).rejects.toThrow(/Usage: audit-preview-candidate\.js/u);
+    }
+
+    const reportPath = path.join(artifactDir, 'bad-report.json');
+    for (const raw of [
+      '',
+      '{not-json',
+      '{}',
+      JSON.stringify({ error: { code: 'EPERM' } }),
+      '[]',
+      '[null]',
+    ]) {
+      writeFileSync(reportPath, raw);
+      await expect(
+        auditPreviewCandidate(['--pack-report', reportPath], fake.runCommand),
+      ).rejects.toThrow(/npm pack/u);
+    }
+
+    const validArgs = packReportArgs(candidate);
+    const symlinkReport = path.join(artifactDir, 'symlink-report.json');
+    symlinkSync(validArgs[1], symlinkReport);
+    await expect(
+      auditPreviewCandidate(['--pack-report', symlinkReport], fake.runCommand),
+    ).rejects.toThrow(/regular npm pack JSON report/u);
+
+    const symlinkDir = mkdtempSync(
+      path.join(os.tmpdir(), 'wharfie-symlink-tarball-'),
+    );
+    roots.push(symlinkDir);
+    const linkedTarball = path.join(symlinkDir, candidate.npmArtifact.fileName);
+    symlinkSync(
+      path.join(artifactDir, candidate.npmArtifact.fileName),
+      linkedTarball,
+    );
+    const linkedReport = path.join(symlinkDir, 'core-pack.json');
+    writeFileSync(linkedReport, readFileSync(validArgs[1]));
+    await expect(
+      auditPreviewCandidate(['--pack-report', linkedReport], fake.runCommand),
+    ).rejects.toThrow(/regular core tarball/u);
+
+    expect(fake.state.calls).toEqual([]);
+  });
+
+  it('validates direct assertFreshConsumerProductionAudit preconditions before running npm', async () => {
+    const { artifactDir, candidate } = await fixture();
+    const tarball = path.join(artifactDir, candidate.npmArtifact.fileName);
+    const fake = createFakeCommands(candidate);
+
+    await expect(
+      assertFreshConsumerProductionAudit(
+        'relative/wharfie.tgz',
+        candidate.npmArtifact.integrity,
+        fake.runCommand,
+      ),
+    ).rejects.toThrow(/absolute path/u);
+    await expect(
+      assertFreshConsumerProductionAudit(tarball, undefined, fake.runCommand),
+    ).rejects.toThrow(/canonical SHA-512/u);
+    await expect(
+      assertFreshConsumerProductionAudit(
+        tarball,
+        'sha256-deadbeef',
+        fake.runCommand,
+      ),
+    ).rejects.toThrow(/canonical SHA-512/u);
+    expect(fake.state.calls).toEqual([]);
+  });
+
+  it('refuses to hand off a same-size or symlink replacement after audit', async () => {
+    const { artifactDir, candidate } = await fixture();
     const fake = createFakeCommands(candidate);
     await expect(
       auditPreviewCandidate(
@@ -801,7 +1002,165 @@ describe('preview publication reconciliation', () => {
         },
       ),
     ).rejects.toThrow('does not match npm pack integrity');
+
+    const second = await fixture();
+    const backup = path.join(artifactDir, 'exact-copy.tgz');
+    writeFileSync(
+      backup,
+      readFileSync(
+        path.join(second.artifactDir, second.candidate.npmArtifact.fileName),
+      ),
+    );
+    const fakeLink = createFakeCommands(second.candidate);
+    await expect(
+      auditPreviewCandidate(
+        packReportArgs(second.candidate),
+        async (command, args, options) => {
+          const result = await fakeLink.runCommand(command, args, options);
+          if (args[0] === 'audit') {
+            rmSync(fakeLink.state.consumerTarballPath);
+            symlinkSync(backup, fakeLink.state.consumerTarballPath);
+          }
+          return result;
+        },
+      ),
+    ).rejects.toThrow(/regular core tarball/u);
   });
+
+  it('executes both CLI entry points even when invoked through a symlinked directory path', () => {
+    const linkRoot = mkdtempSync(path.join(os.tmpdir(), 'wharfie-cli-link-'));
+    roots.push(linkRoot);
+    const repoLink = path.join(linkRoot, 'repo');
+    symlinkSync(process.cwd(), repoLink);
+
+    for (const [script, expectedError] of [
+      [
+        'scripts/audit-preview-candidate.js',
+        /Usage: audit-preview-candidate\.js/u,
+      ],
+      [
+        'scripts/publish-preview-release.js',
+        /requires exactly one of --defer-finalize or --finalize-only/u,
+      ],
+    ]) {
+      const result = spawnSync(
+        process.execPath,
+        [path.join(repoLink, script)],
+        {
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(expectedError);
+    }
+  });
+
+  it('rejects a lockfile file: resolution pointing to a different existing tarball even with matching integrity', async () => {
+    const { artifactDir, candidate } = await fixture();
+    const duplicate = path.join(artifactDir, 'other-copy.tgz');
+    writeFileSync(
+      duplicate,
+      readFileSync(path.join(artifactDir, candidate.npmArtifact.fileName)),
+    );
+    const fake = createFakeCommands(candidate, {
+      consumerResolved: `file:${duplicate}`,
+    });
+    await expect(
+      auditPreviewCandidate(packReportArgs(candidate), fake.runCommand),
+    ).rejects.toThrow('Preview publication blocked');
+    expect(fake.state.calls.map(({ args }) => args[0])).toEqual(['install']);
+  });
+
+  it('runs audit-preview-candidate.js without any root node_modules install', () => {
+    const isolated = mkdtempSync(
+      path.join(os.tmpdir(), 'wharfie-no-root-install-'),
+    );
+    roots.push(isolated);
+    mkdirSync(path.join(isolated, 'scripts'));
+    for (const relative of [
+      'package.json',
+      'scripts/audit-preview-candidate.js',
+      'scripts/publish-preview-release.js',
+      'scripts/assert-preview-publish.js',
+    ]) {
+      writeFileSync(
+        path.join(isolated, relative),
+        readFileSync(path.join(process.cwd(), relative)),
+      );
+    }
+    expect(existsSync(path.join(isolated, 'node_modules'))).toBe(false);
+    const result = spawnSync(
+      process.execPath,
+      [path.join(isolated, 'scripts', 'audit-preview-candidate.js')],
+      { cwd: isolated, encoding: 'utf8', timeout: 15_000 },
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/Usage: audit-preview-candidate\.js/u);
+  });
+
+  it('binds real npm pack JSON and real npm install lock across a symlinked temp root of different depth', async () => {
+    const workspace = mkdtempSync(
+      path.join(os.tmpdir(), 'wharfie-real-pack-audit-'),
+    );
+    roots.push(workspace);
+    const pkgDir = path.join(workspace, 'pkg');
+    const packDir = path.join(workspace, 'pack');
+    const deepTmp = path.join(workspace, 'a', 'b', 'c', 'd');
+    const shortLink = path.join(workspace, 'short-tmp');
+    mkdirSync(pkgDir);
+    mkdirSync(packDir);
+    mkdirSync(deepTmp, { recursive: true });
+    symlinkSync(deepTmp, shortLink);
+    writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify(corePackageMetadata()),
+    );
+    const packStdout = execFileSync(
+      process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      ['pack', '--ignore-scripts', '--json', '--pack-destination', packDir],
+      {
+        cwd: pkgDir,
+        env: {
+          ...process.env,
+          npm_config_cache: path.join(workspace, 'cache'),
+        },
+        encoding: 'utf8',
+        timeout: 30_000,
+      },
+    );
+    const reportPath = path.join(packDir, 'core-pack.json');
+    writeFileSync(reportPath, packStdout);
+    const [packed] = JSON.parse(packStdout);
+
+    const temporaryDirectory = jest
+      .spyOn(os, 'tmpdir')
+      .mockReturnValue(shortLink);
+    try {
+      await expect(
+        auditPreviewCandidate(
+          ['--pack-report', reportPath],
+          async (command, args, options) => {
+            const stdout = execFileSync(
+              command === 'npm' && process.platform === 'win32'
+                ? 'npm.cmd'
+                : command,
+              [...args, '--offline'],
+              {
+                cwd: options.cwd,
+                env: options.env,
+                encoding: 'utf8',
+                timeout: 30_000,
+              },
+            );
+            return { stdout, stderr: '' };
+          },
+        ),
+      ).resolves.toBe(packed.integrity);
+    } finally {
+      temporaryDirectory.mockRestore();
+    }
+  }, 30_000);
 
   it.each(['deferFinalize', 'finalizeOnly', 'recovery'])(
     'blocks %s before every mutation when the fresh consumer audit fails',
@@ -870,12 +1229,74 @@ describe('preview publication reconciliation', () => {
 
   it.each([
     { consumerInstallFailure: new Error('registry unavailable') },
+    { consumerLockfileVersion: 2 },
+    { consumerResolved: 'file:' },
+    { consumerResolved: 'file:../wrong-tarball.tgz' },
     { consumerIntegrity: 'sha512-wrong-candidate' },
     { consumerVersion: '0.0.0' },
+    { consumerRootExtra: { overrides: { tar: '8.1.12' } } },
+    { consumerRootExtra: { devDependencies: { jest: '30.0.0' } } },
+    { consumerRootExtra: { workspaces: ['packages/*'] } },
+    { consumerCandidateExtra: { dev: true } },
+    { consumerCandidateExtra: { optional: true } },
+    { consumerCandidateExtra: { peer: true } },
+    { consumerCandidateExtra: { link: true } },
+    { consumerCandidateExtra: { extraneous: true } },
+    { consumerCandidateExtra: { name: '@other/pkg' } },
+    { consumerCandidateExtra: { dependencies: { 'missing-dep': '^1.0.0' } } },
     {
       extraConsumerPackages: {
         'node_modules/@wharfie/aws': { version: VERSION },
       },
+    },
+    {
+      extraConsumerPackages: {
+        'node_modules/@wharfie/wharfie/node_modules/@wharfie/aws': {
+          version: VERSION,
+        },
+      },
+    },
+    {
+      extraConsumerPackages: {
+        'node_modules/aliased-aws': {
+          name: '@wharfie/aws',
+          version: VERSION,
+          resolved: 'https://registry.npmjs.org/@wharfie/aws/-/aws-0.0.18.tgz',
+        },
+      },
+    },
+    {
+      extraConsumerPackages: {
+        'packages/aws': { name: '@wharfie/aws', version: VERSION },
+      },
+    },
+    {
+      extraConsumerPackages: {
+        'node_modules/leaked-dev': {
+          version: '1.0.0',
+          dev: true,
+          resolved:
+            'https://registry.npmjs.org/leaked-dev/-/leaked-dev-1.0.0.tgz',
+        },
+      },
+    },
+    {
+      extraConsumerPackages: {
+        'node_modules/evil-dep': {
+          version: '1.0.0',
+          resolved: 'https://untrusted.invalid/evil-dep-1.0.0.tgz',
+        },
+      },
+    },
+    {
+      extraConsumerPackages: {
+        'node_modules/semver': {
+          version: '7.8.6',
+          resolved: 'https://registry.npmjs.org/semver/-/semver-7.8.6.tgz',
+        },
+      },
+      // Lock has 2 packages, but audit report only accounted for 1.
+      consumerAuditOutput: JSON.stringify(consumerAuditReport()),
     },
     {
       consumerAuditFailure: Object.assign(new Error('audit failed'), {
@@ -888,10 +1309,20 @@ describe('preview publication reconciliation', () => {
       { ...consumerAuditReport(), error: { code: 'EAUDIT' } },
       { ...consumerAuditReport(), auditReportVersion: 1 },
       { ...consumerAuditReport(), vulnerabilities: undefined },
+      // Empty-tree npm 11.12.0 report (prod: 1 counts root, total: 0 skips registry!).
+      consumerAuditReport(undefined, { prod: 1, total: 0 }),
       {
         ...consumerAuditReport(),
         metadata: {
           dependencies: { prod: 1 },
+          vulnerabilities: consumerAuditReport().metadata.vulnerabilities,
+        },
+      },
+      consumerAuditReport(undefined, { dev: 1 }),
+      {
+        ...consumerAuditReport(),
+        metadata: {
+          dependencies: consumerAuditReport().metadata.dependencies,
           vulnerabilities: {
             ...consumerAuditReport().metadata.vulnerabilities,
             total: 19,
@@ -907,12 +1338,12 @@ describe('preview publication reconciliation', () => {
         vulnerabilities: { hidden: { severity: 'critical' } },
       },
       {
-        ...consumerAuditReport(),
-        metadata: {
-          ...consumerAuditReport().metadata,
-          dependencies: { prod: 0 },
+        ...consumerAuditReport('low'),
+        vulnerabilities: {
+          example: { severity: 'low', via: [{ severity: 'high' }] },
         },
       },
+      consumerAuditReport(undefined, { prod: 0 }),
       consumerAuditReport('moderate'),
       consumerAuditReport('high'),
       consumerAuditReport('critical'),

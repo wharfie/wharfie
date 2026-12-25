@@ -1,6 +1,10 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants as fsConstants, promises as fsp } from 'node:fs';
+import {
+  constants as fsConstants,
+  promises as fsp,
+  realpathSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -2069,6 +2073,58 @@ async function withRetainedNpmCandidate(candidate, action) {
 }
 
 /**
+ * @param {unknown} value - Candidate SHA-512 SRI string.
+ * @returns {value is string} Whether the value is one canonical SHA-512 SRI.
+ */
+export function isCanonicalSha512Integrity(value) {
+  if (typeof value !== 'string' || !value.startsWith('sha512-')) {
+    return false;
+  }
+  const encoded = value.slice('sha512-'.length);
+  if (!/^[A-Za-z0-9+/]{86}==$/u.test(encoded)) {
+    return false;
+  }
+  const bytes = Buffer.from(encoded, 'base64');
+  return bytes.length === 64 && bytes.toString('base64') === encoded;
+}
+
+/**
+ * @param {unknown} value - Candidate lockfile resolution URL.
+ * @param {string} packagePath - Lockfile package path.
+ * @returns {void}
+ */
+function assertCanonicalNpmRegistryTarballUrl(value, packagePath) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError(
+      `Fresh consumer lock has an invalid resolution for ${packagePath}.`,
+    );
+  }
+  let resolved;
+  try {
+    resolved = new URL(value);
+  } catch (error) {
+    throw new TypeError(
+      `Fresh consumer lock has a non-URL resolution for ${packagePath}.`,
+      { cause: error },
+    );
+  }
+  if (
+    resolved.protocol !== 'https:' ||
+    resolved.hostname !== 'registry.npmjs.org' ||
+    resolved.port !== '' ||
+    resolved.username !== '' ||
+    resolved.password !== '' ||
+    resolved.search !== '' ||
+    resolved.hash !== '' ||
+    resolved.pathname === '/'
+  ) {
+    throw new TypeError(
+      `Fresh consumer lock resolved ${packagePath} outside the canonical npm registry.`,
+    );
+  }
+}
+
+/**
  * Run the same isolated check at pack time and again before publication.
  * Both callers verify the bytes against their own authoritative integrity.
  * @param {string} npmTarballPath - Absolute path to the verified core package.
@@ -2081,6 +2137,29 @@ export async function assertFreshConsumerProductionAudit(
   integrity,
   command = runCommand,
 ) {
+  if (
+    typeof npmTarballPath !== 'string' ||
+    npmTarballPath.length === 0 ||
+    npmTarballPath.includes('\0') ||
+    !path.isAbsolute(npmTarballPath)
+  ) {
+    throw new TypeError(
+      'Fresh consumer audit requires an absolute path to the verified core tarball.',
+    );
+  }
+  if (!isCanonicalSha512Integrity(integrity)) {
+    throw new TypeError(
+      'Fresh consumer audit requires a canonical SHA-512 SRI integrity value.',
+    );
+  }
+  if (typeof command !== 'function') {
+    throw new TypeError('Fresh consumer audit requires a command runner.');
+  }
+  if (packageMetadata.name !== '@wharfie/wharfie') {
+    throw new TypeError('Expected @wharfie/wharfie package metadata.');
+  }
+  parseExactReleaseVersion(packageMetadata.version, 'Package version');
+
   const root = await fsp.mkdtemp(
     path.join(os.tmpdir(), 'wharfie-preview-consumer-audit-'),
   );
@@ -2122,29 +2201,146 @@ export async function assertFreshConsumerProductionAudit(
         '--no-audit',
         '--no-fund',
         '--save-exact',
+        '--package-lock=true',
+        '--offline=false',
         `--registry=${NPM_REGISTRY}`,
         npmTarballPath,
       ],
       options,
     );
-    const lock = JSON.parse(
-      await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
+    const lock = requireObject(
+      parseJson(
+        await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
+        'Fresh consumer package-lock.json',
+      ),
+      'Fresh consumer package-lock.json',
     );
-    const dependencies = lock.packages?.['']?.dependencies;
-    const installed = lock.packages?.[`node_modules/${packageMetadata.name}`];
+    if (lock.lockfileVersion !== 3) {
+      throw new Error('Fresh consumer lock does not use lockfileVersion 3.');
+    }
+    const lockPackages = requireObject(
+      lock.packages,
+      'Fresh consumer lock packages',
+    );
+    const rootPackage = requireObject(
+      lockPackages[''],
+      'Fresh consumer root lock entry',
+    );
+    for (const forbidden of [
+      'devDependencies',
+      'optionalDependencies',
+      'peerDependencies',
+      'overrides',
+      'workspaces',
+    ]) {
+      const field = rootPackage[forbidden];
+      if (
+        field !== undefined &&
+        (typeof field !== 'object' ||
+          field === null ||
+          (Array.isArray(field)
+            ? field.length > 0
+            : Object.keys(field).length > 0))
+      ) {
+        throw new Error(
+          `Fresh consumer root lock entry must not define ${forbidden}.`,
+        );
+      }
+    }
+    const dependencies = requireObject(
+      rootPackage.dependencies,
+      'Fresh consumer root dependencies',
+    );
+    const candidatePath = `node_modules/${packageMetadata.name}`;
+    const installed = requireObject(
+      lockPackages[candidatePath],
+      'Fresh consumer candidate lock entry',
+    );
+    const dependencySpec = dependencies[packageMetadata.name];
     if (
-      !dependencies ||
       Object.keys(dependencies).length !== 1 ||
-      !dependencies[packageMetadata.name]?.startsWith('file:') ||
-      installed?.resolved !== dependencies[packageMetadata.name] ||
+      typeof dependencySpec !== 'string' ||
+      !dependencySpec.startsWith('file:') ||
+      dependencySpec.startsWith('file://') ||
+      dependencySpec.length <= 'file:'.length ||
+      installed.resolved !== dependencySpec ||
+      (installed.name !== undefined &&
+        installed.name !== packageMetadata.name) ||
       installed.version !== packageMetadata.version ||
       installed.integrity !== integrity ||
       installed.dev ||
+      installed.devOptional ||
+      installed.optional ||
+      installed.peer ||
+      installed.peerOptional ||
       installed.link ||
-      lock.packages['node_modules/@wharfie/aws']
+      installed.extraneous ||
+      installed.inBundle
     ) {
       throw new Error('Fresh consumer lock does not bind the exact candidate.');
     }
+    const [realRoot, realTarball] = await Promise.all([
+      fsp.realpath(root),
+      fsp.realpath(npmTarballPath),
+    ]);
+    const resolvedTarball = await fsp.realpath(
+      path.resolve(realRoot, dependencySpec.slice('file:'.length)),
+    );
+    if (resolvedTarball !== realTarball) {
+      throw new Error(
+        'Fresh consumer lock does not resolve to the exact candidate tarball.',
+      );
+    }
+
+    let lockPackageCount = 0;
+    let lockProdCount = 0;
+    for (const [packagePath, rawEntry] of Object.entries(lockPackages)) {
+      if (packagePath === '') continue;
+      lockPackageCount += 1;
+      const entry = requireObject(
+        rawEntry,
+        `Fresh consumer lock entry ${packagePath}`,
+      );
+      if (
+        !packagePath.startsWith('node_modules/') ||
+        packagePath === 'node_modules/@wharfie/aws' ||
+        packagePath.endsWith('/node_modules/@wharfie/aws') ||
+        entry.name === '@wharfie/aws' ||
+        entry.dev ||
+        entry.devOptional ||
+        entry.link ||
+        entry.extraneous
+      ) {
+        throw new Error(
+          'Fresh consumer lock does not bind the exact core-only candidate.',
+        );
+      }
+      if (packagePath !== candidatePath && entry.resolved !== undefined) {
+        assertCanonicalNpmRegistryTarballUrl(entry.resolved, packagePath);
+      }
+      if (!entry.optional && !entry.peer && !entry.peerOptional) {
+        lockProdCount += 1;
+      }
+    }
+    if (installed.dependencies !== undefined) {
+      const directDependencies = requireObject(
+        installed.dependencies,
+        'Fresh consumer candidate dependencies',
+      );
+      for (const dependencyName of Object.keys(directDependencies)) {
+        const directPath = `node_modules/${dependencyName}`;
+        const nestedPath = `${candidatePath}/node_modules/${dependencyName}`;
+        if (
+          !Object.hasOwn(lockPackages, directPath) &&
+          !Object.hasOwn(lockPackages, nestedPath)
+        ) {
+          throw new Error(
+            `Fresh consumer lock is missing candidate dependency ${dependencyName}.`,
+          );
+        }
+      }
+    }
+
     const result = await command(
       'npm',
       [
@@ -2153,25 +2349,75 @@ export async function assertFreshConsumerProductionAudit(
         '--omit=dev',
         '--audit-level=moderate',
         '--json',
+        '--package-lock=true',
+        '--offline=false',
         `--registry=${NPM_REGISTRY}`,
       ],
       options,
     );
-    const report = requireObject(JSON.parse(result.stdout), 'npm audit report');
+    const report = requireObject(
+      parseJson(result.stdout, 'npm audit report'),
+      'npm audit report',
+    );
     const findings = Object.values(
       requireObject(report.vulnerabilities, 'npm audit vulnerabilities'),
     );
+    const allowedSeverities = new Set(['info', 'low']);
+    let info = 0;
+    let low = 0;
     // A passing report must account for every finding below the threshold,
     // and its summary must agree even when npm returned success.
-    const info = findings.filter((item) => item?.severity === 'info').length;
-    const low = findings.filter((item) => item?.severity === 'low').length;
+    for (const rawFinding of findings) {
+      const finding = requireObject(rawFinding, 'npm audit vulnerability');
+      if (!allowedSeverities.has(finding.severity)) {
+        throw new Error(
+          'Fresh consumer audit did not pass the moderate threshold.',
+        );
+      }
+      if (finding.via !== undefined) {
+        if (!Array.isArray(finding.via)) {
+          throw new Error(
+            'Fresh consumer audit did not pass the moderate threshold.',
+          );
+        }
+        for (const via of finding.via) {
+          if (
+            via &&
+            typeof via === 'object' &&
+            !Array.isArray(via) &&
+            Object.hasOwn(via, 'severity') &&
+            !allowedSeverities.has(via.severity)
+          ) {
+            throw new Error(
+              'Fresh consumer audit did not pass the moderate threshold.',
+            );
+          }
+        }
+      }
+      if (finding.severity === 'info') info += 1;
+      else low += 1;
+    }
+    const metadata = requireObject(report.metadata, 'npm audit metadata');
+    const dependencyCounts = requireObject(
+      metadata.dependencies,
+      'npm audit dependency metadata',
+    );
     if (
       report.auditReportVersion !== 2 ||
       Object.hasOwn(report, 'error') ||
-      !Number.isSafeInteger(report.metadata?.dependencies?.prod) ||
-      report.metadata.dependencies.prod < 1 ||
-      info + low !== findings.length ||
-      !sameJson(report.metadata.vulnerabilities, {
+      !Number.isSafeInteger(dependencyCounts.total) ||
+      dependencyCounts.total !== lockPackageCount ||
+      !Number.isSafeInteger(dependencyCounts.prod) ||
+      dependencyCounts.prod < lockProdCount ||
+      dependencyCounts.prod > lockProdCount + 1 ||
+      dependencyCounts.dev !== 0 ||
+      !Number.isSafeInteger(dependencyCounts.optional) ||
+      dependencyCounts.optional < 0 ||
+      !Number.isSafeInteger(dependencyCounts.peer) ||
+      dependencyCounts.peer < 0 ||
+      !Number.isSafeInteger(dependencyCounts.peerOptional) ||
+      dependencyCounts.peerOptional < 0 ||
+      !sameJson(metadata.vulnerabilities, {
         info,
         low,
         moderate: 0,
@@ -2350,9 +2596,23 @@ export async function main(argv = process.argv.slice(2)) {
   );
 }
 
-const isDirect =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isDirect) {
+/**
+ * @returns {boolean} Whether this module was invoked directly as the CLI entry point.
+ */
+function isDirectExecution() {
+  if (typeof process.argv[1] !== 'string' || process.argv[1].length === 0) {
+    return false;
+  }
+  try {
+    return (
+      realpathSync(process.argv[1]) ===
+      realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
   await main();
 }
