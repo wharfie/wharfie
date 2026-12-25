@@ -290,16 +290,23 @@ describe('wharfie.app.json', () => {
 
   it('refuses repeated keys and malformed manifests', async () => {
     const text = JSON.stringify(createManifest());
-    for (const contents of [
-      text.replace('"app":', '"app":{"id":"first"},"app":'),
-      text.replace('"cli":', '"\\u0063li":{},"cli":'),
-      `${text}{}`,
-      '{',
+    for (const [contents, reason] of [
+      [
+        text.replace('"app":', '"app":{"id":"first"},"app":'),
+        'Look for a repeated key',
+      ],
+      [
+        text.replace('"cli":', '"\\u0063li":{},"cli":'),
+        'Look for a repeated key',
+      ],
+      [`${text}{}`, 'after JSON at position'],
+      ['{\n  "kind": "wharfie.native-app",\n}', 'line 3 column 1'],
     ]) {
       await write('wharfie.app.json', contents);
       await expect(loadApp({ dir })).rejects.toThrow(
-        'wharfie.app.json must be one strict UTF-8 JSON value.',
+        /^wharfie\.app\.json must be one strict UTF-8 JSON value\. /u,
       );
+      await expect(loadApp({ dir })).rejects.toThrow(reason);
     }
     await write('wharfie.app.json', ' '.repeat(1024 * 1024 + 1));
     await expect(loadApp({ dir })).rejects.toThrow('exceeds 1 MiB');

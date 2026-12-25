@@ -65,6 +65,27 @@ function requireObject(value, allowed, label) {
 }
 
 /**
+ * Explain a mistake in the manifest. Its author can open the file, unlike the
+ * private messages whose errors the shared parser keeps free of their content.
+ * @param {Buffer} bytes - Manifest file.
+ * @returns {any} - Parsed manifest.
+ */
+function parseManifest(bytes) {
+  try {
+    return parseNativeJson(bytes, NATIVE_MANIFEST_FILE);
+  } catch (error) {
+    let reason =
+      'Look for a repeated key, a number that JSON readers would round or invalid Unicode.';
+    try {
+      JSON.parse(bytes.toString('utf8'));
+    } catch (syntaxError) {
+      reason = /** @type {Error} */ (syntaxError).message;
+    }
+    throw new TypeError(`${/** @type {Error} */ (error).message} ${reason}`);
+  }
+}
+
+/**
  * A prebuilt program runs on one platform, so its manifest names exactly the
  * host that builds it. This leaves no way to label a program with a target
  * that its bytes were not checked against.
@@ -196,7 +217,7 @@ export async function loadNativeAppIfPresent(appDir) {
       NATIVE_MANIFEST_FILE,
       NATIVE_JSON_MAX_BYTES,
     );
-    source = parseNativeJson(bytes, NATIVE_MANIFEST_FILE);
+    source = parseManifest(bytes);
   } catch (error) {
     if (hasModule) return undefined;
     throw error;
