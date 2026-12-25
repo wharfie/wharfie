@@ -2090,24 +2090,9 @@ export function isCanonicalSha512Integrity(value) {
  * @returns {void}
  */
 function assertCanonicalNpmRegistryTarballUrl(value, packagePath) {
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new TypeError(
-      `Fresh consumer lock has an invalid resolution for ${packagePath}.`,
-    );
-  }
-  let resolved;
-  try {
-    resolved = new URL(value);
-  } catch (error) {
-    throw new TypeError(
-      `Fresh consumer lock has a non-URL resolution for ${packagePath}.`,
-      { cause: error },
-    );
-  }
+  const resolved = new URL(requireString(value, 'npm tarball URL'));
   if (
-    resolved.protocol !== 'https:' ||
-    resolved.hostname !== 'registry.npmjs.org' ||
-    resolved.port !== '' ||
+    resolved.origin !== NPM_REGISTRY ||
     resolved.username !== '' ||
     resolved.password !== '' ||
     resolved.search !== '' ||
@@ -2204,139 +2189,7 @@ export async function assertFreshConsumerProductionAudit(
       ],
       options,
     );
-    const lock = requireObject(
-      parseJson(
-        await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
-        'Fresh consumer package-lock.json',
-      ),
-      'Fresh consumer package-lock.json',
-    );
-    if (lock.lockfileVersion !== 3) {
-      throw new Error('Fresh consumer lock does not use lockfileVersion 3.');
-    }
-    const lockPackages = requireObject(
-      lock.packages,
-      'Fresh consumer lock packages',
-    );
-    const rootPackage = requireObject(
-      lockPackages[''],
-      'Fresh consumer root lock entry',
-    );
-    for (const forbidden of [
-      'devDependencies',
-      'optionalDependencies',
-      'peerDependencies',
-      'overrides',
-      'workspaces',
-    ]) {
-      const field = rootPackage[forbidden];
-      if (
-        field !== undefined &&
-        (typeof field !== 'object' ||
-          field === null ||
-          (Array.isArray(field)
-            ? field.length > 0
-            : Object.keys(field).length > 0))
-      ) {
-        throw new Error(
-          `Fresh consumer root lock entry must not define ${forbidden}.`,
-        );
-      }
-    }
-    const dependencies = requireObject(
-      rootPackage.dependencies,
-      'Fresh consumer root dependencies',
-    );
-    const candidatePath = `node_modules/${packageMetadata.name}`;
-    const installed = requireObject(
-      lockPackages[candidatePath],
-      'Fresh consumer candidate lock entry',
-    );
-    const dependencySpec = dependencies[packageMetadata.name];
-    if (
-      Object.keys(dependencies).length !== 1 ||
-      typeof dependencySpec !== 'string' ||
-      !dependencySpec.startsWith('file:') ||
-      dependencySpec.startsWith('file://') ||
-      dependencySpec.length <= 'file:'.length ||
-      installed.resolved !== dependencySpec ||
-      (installed.name !== undefined &&
-        installed.name !== packageMetadata.name) ||
-      installed.version !== packageMetadata.version ||
-      installed.integrity !== integrity ||
-      installed.dev ||
-      installed.devOptional ||
-      installed.optional ||
-      installed.peer ||
-      installed.peerOptional ||
-      installed.link ||
-      installed.extraneous ||
-      installed.inBundle
-    ) {
-      throw new Error('Fresh consumer lock does not bind the exact candidate.');
-    }
-    const [realRoot, realTarball] = await Promise.all([
-      fsp.realpath(root),
-      fsp.realpath(npmTarballPath),
-    ]);
-    const resolvedTarball = await fsp.realpath(
-      path.resolve(realRoot, dependencySpec.slice('file:'.length)),
-    );
-    if (resolvedTarball !== realTarball) {
-      throw new Error(
-        'Fresh consumer lock does not resolve to the exact candidate tarball.',
-      );
-    }
-
-    let lockPackageCount = 0;
-    let lockProdCount = 0;
-    for (const [packagePath, rawEntry] of Object.entries(lockPackages)) {
-      if (packagePath === '') continue;
-      lockPackageCount += 1;
-      const entry = requireObject(
-        rawEntry,
-        `Fresh consumer lock entry ${packagePath}`,
-      );
-      if (
-        !packagePath.startsWith('node_modules/') ||
-        packagePath === 'node_modules/@wharfie/aws' ||
-        packagePath.endsWith('/node_modules/@wharfie/aws') ||
-        entry.name === '@wharfie/aws' ||
-        entry.dev ||
-        entry.devOptional ||
-        entry.link ||
-        entry.extraneous
-      ) {
-        throw new Error(
-          'Fresh consumer lock does not bind the exact core-only candidate.',
-        );
-      }
-      if (packagePath !== candidatePath && entry.resolved !== undefined) {
-        assertCanonicalNpmRegistryTarballUrl(entry.resolved, packagePath);
-      }
-      if (!entry.optional && !entry.peer && !entry.peerOptional) {
-        lockProdCount += 1;
-      }
-    }
-    if (installed.dependencies !== undefined) {
-      const directDependencies = requireObject(
-        installed.dependencies,
-        'Fresh consumer candidate dependencies',
-      );
-      for (const dependencyName of Object.keys(directDependencies)) {
-        const directPath = `node_modules/${dependencyName}`;
-        const nestedPath = `${candidatePath}/node_modules/${dependencyName}`;
-        if (
-          !Object.hasOwn(lockPackages, directPath) &&
-          !Object.hasOwn(lockPackages, nestedPath)
-        ) {
-          throw new Error(
-            `Fresh consumer lock is missing candidate dependency ${dependencyName}.`,
-          );
-        }
-      }
-    }
-
+    const tree = await checkConsumerLock(root, npmTarballPath, integrity);
     const result = await command(
       'npm',
       [
@@ -2351,81 +2204,7 @@ export async function assertFreshConsumerProductionAudit(
       ],
       options,
     );
-    const report = requireObject(
-      parseJson(result.stdout, 'npm audit report'),
-      'npm audit report',
-    );
-    const findings = Object.values(
-      requireObject(report.vulnerabilities, 'npm audit vulnerabilities'),
-    );
-    const allowedSeverities = new Set(['info', 'low']);
-    let info = 0;
-    let low = 0;
-    // A passing report must account for every finding below the threshold,
-    // and its summary must agree even when npm returned success.
-    for (const rawFinding of findings) {
-      const finding = requireObject(rawFinding, 'npm audit vulnerability');
-      if (!allowedSeverities.has(finding.severity)) {
-        throw new Error(
-          'Fresh consumer audit did not pass the moderate threshold.',
-        );
-      }
-      if (finding.via !== undefined) {
-        if (!Array.isArray(finding.via)) {
-          throw new Error(
-            'Fresh consumer audit did not pass the moderate threshold.',
-          );
-        }
-        for (const via of finding.via) {
-          if (
-            via &&
-            typeof via === 'object' &&
-            !Array.isArray(via) &&
-            Object.hasOwn(via, 'severity') &&
-            !allowedSeverities.has(via.severity)
-          ) {
-            throw new Error(
-              'Fresh consumer audit did not pass the moderate threshold.',
-            );
-          }
-        }
-      }
-      if (finding.severity === 'info') info += 1;
-      else low += 1;
-    }
-    const metadata = requireObject(report.metadata, 'npm audit metadata');
-    const dependencyCounts = requireObject(
-      metadata.dependencies,
-      'npm audit dependency metadata',
-    );
-    if (
-      report.auditReportVersion !== 2 ||
-      Object.hasOwn(report, 'error') ||
-      !Number.isSafeInteger(dependencyCounts.total) ||
-      dependencyCounts.total !== lockPackageCount ||
-      !Number.isSafeInteger(dependencyCounts.prod) ||
-      dependencyCounts.prod < lockProdCount ||
-      dependencyCounts.prod > lockProdCount + 1 ||
-      dependencyCounts.dev !== 0 ||
-      !Number.isSafeInteger(dependencyCounts.optional) ||
-      dependencyCounts.optional < 0 ||
-      !Number.isSafeInteger(dependencyCounts.peer) ||
-      dependencyCounts.peer < 0 ||
-      !Number.isSafeInteger(dependencyCounts.peerOptional) ||
-      dependencyCounts.peerOptional < 0 ||
-      !sameJson(metadata.vulnerabilities, {
-        info,
-        low,
-        moderate: 0,
-        high: 0,
-        critical: 0,
-        total: findings.length,
-      })
-    ) {
-      throw new Error(
-        'Fresh consumer audit did not pass the moderate threshold.',
-      );
-    }
+    checkConsumerAudit(result.stdout, tree);
   } catch (cause) {
     throw new Error(
       'Preview publication blocked: the fresh core-only consumer must pass npm audit --omit=dev --audit-level=moderate. Checkout overrides do not establish release eligibility.',
@@ -2433,6 +2212,203 @@ export async function assertFreshConsumerProductionAudit(
     );
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * @param {string} root - Private consumer working directory.
+ * @param {string} npmTarballPath - Absolute path to the audited candidate.
+ * @param {string} integrity - Expected SHA-512 SRI.
+ * @returns {Promise<{total: number, prod: number}>} Locked packages excluding the root.
+ */
+async function checkConsumerLock(root, npmTarballPath, integrity) {
+  const lock = requireObject(
+    parseJson(
+      await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
+      'Fresh consumer package-lock.json',
+    ),
+    'Fresh consumer package-lock.json',
+  );
+  if (lock.lockfileVersion !== 3) {
+    throw new Error('Fresh consumer lock does not use lockfileVersion 3.');
+  }
+  const lockPackages = requireObject(
+    lock.packages,
+    'Fresh consumer lock packages',
+  );
+  const rootPackage = requireObject(
+    lockPackages[''],
+    'Fresh consumer root lock entry',
+  );
+  for (const forbidden of [
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'overrides',
+    'workspaces',
+  ]) {
+    if (Object.hasOwn(rootPackage, forbidden)) {
+      throw new Error(
+        `Fresh consumer root lock entry must not define ${forbidden}.`,
+      );
+    }
+  }
+  const dependencies = requireObject(
+    rootPackage.dependencies,
+    'Fresh consumer root dependencies',
+  );
+  const candidatePath = `node_modules/${packageMetadata.name}`;
+  const installed = requireObject(
+    lockPackages[candidatePath],
+    'Fresh consumer candidate lock entry',
+  );
+  const dependencySpec = dependencies[packageMetadata.name];
+  if (
+    Object.keys(dependencies).length !== 1 ||
+    typeof dependencySpec !== 'string' ||
+    !dependencySpec.startsWith('file:') ||
+    dependencySpec.startsWith('file://') ||
+    dependencySpec.length <= 'file:'.length ||
+    installed.resolved !== dependencySpec ||
+    (installed.name !== undefined && installed.name !== packageMetadata.name) ||
+    installed.version !== packageMetadata.version ||
+    installed.integrity !== integrity ||
+    installed.optional ||
+    installed.peer ||
+    installed.peerOptional ||
+    installed.inBundle
+  ) {
+    throw new Error('Fresh consumer lock does not bind the exact candidate.');
+  }
+  const [realRoot, realTarball] = await Promise.all([
+    fsp.realpath(root),
+    fsp.realpath(npmTarballPath),
+  ]);
+  const resolvedTarball = await fsp.realpath(
+    path.resolve(realRoot, dependencySpec.slice('file:'.length)),
+  );
+  if (resolvedTarball !== realTarball) {
+    throw new Error(
+      'Fresh consumer lock does not resolve to the exact candidate tarball.',
+    );
+  }
+
+  let lockPackageCount = 0;
+  let lockProdCount = 0;
+  for (const [packagePath, rawEntry] of Object.entries(lockPackages)) {
+    if (packagePath === '') continue;
+    lockPackageCount += 1;
+    const entry = requireObject(
+      rawEntry,
+      `Fresh consumer lock entry ${packagePath}`,
+    );
+    if (
+      !packagePath.startsWith('node_modules/') ||
+      packagePath === 'node_modules/@wharfie/aws' ||
+      packagePath.endsWith('/node_modules/@wharfie/aws') ||
+      entry.name === '@wharfie/aws' ||
+      entry.dev ||
+      entry.devOptional ||
+      entry.link ||
+      entry.extraneous
+    ) {
+      throw new Error(
+        'Fresh consumer lock does not bind the exact core-only candidate.',
+      );
+    }
+    if (packagePath !== candidatePath && entry.resolved !== undefined) {
+      assertCanonicalNpmRegistryTarballUrl(entry.resolved, packagePath);
+    }
+    if (!entry.optional && !entry.peer && !entry.peerOptional) {
+      lockProdCount += 1;
+    }
+  }
+  if (installed.dependencies !== undefined) {
+    const directDependencies = requireObject(
+      installed.dependencies,
+      'Fresh consumer candidate dependencies',
+    );
+    for (const dependencyName of Object.keys(directDependencies)) {
+      const directPath = `node_modules/${dependencyName}`;
+      const nestedPath = `${candidatePath}/node_modules/${dependencyName}`;
+      if (
+        !Object.hasOwn(lockPackages, directPath) &&
+        !Object.hasOwn(lockPackages, nestedPath)
+      ) {
+        throw new Error(
+          `Fresh consumer lock is missing candidate dependency ${dependencyName}.`,
+        );
+      }
+    }
+  }
+
+  return { total: lockPackageCount, prod: lockProdCount };
+}
+
+/**
+ * @param {string} stdout - Output from npm audit --json.
+ * @param {{total: number, prod: number}} tree - Expected counts from the isolated lock.
+ * @returns {void}
+ */
+function checkConsumerAudit(stdout, tree) {
+  const report = requireObject(
+    parseJson(stdout, 'npm audit report'),
+    'npm audit report',
+  );
+  const findings = Object.values(
+    requireObject(report.vulnerabilities, 'npm audit vulnerabilities'),
+  );
+  const allowedSeverities = new Set(['info', 'low']);
+  let info = 0;
+  let low = 0;
+  const invalid = new Error(
+    'Fresh consumer audit did not pass the moderate threshold.',
+  );
+  for (const rawFinding of findings) {
+    const finding = requireObject(rawFinding, 'npm audit vulnerability');
+    if (!allowedSeverities.has(finding.severity)) throw invalid;
+    if (finding.via !== undefined) {
+      if (!Array.isArray(finding.via)) throw invalid;
+      for (const via of finding.via) {
+        // npm uses package names for indirect references and objects for advisories.
+        if (typeof via === 'string' && via.length > 0) continue;
+        if (!allowedSeverities.has(via?.severity)) throw invalid;
+      }
+    }
+    if (finding.severity === 'info') info += 1;
+    else low += 1;
+  }
+  const metadata = requireObject(report.metadata, 'npm audit metadata');
+  const dependencyCounts = requireObject(
+    metadata.dependencies,
+    'npm audit dependency metadata',
+  );
+  // npm exits successfully for an empty tree and counts the root itself
+  // as `prod`. Only `total` excludes the root. Require the whole locked
+  // tree and an exact summary of every below-threshold finding.
+  if (
+    report.auditReportVersion !== 2 ||
+    Object.hasOwn(report, 'error') ||
+    dependencyCounts.total !== tree.total ||
+    !Number.isSafeInteger(dependencyCounts.prod) ||
+    dependencyCounts.prod < tree.prod ||
+    dependencyCounts.prod > tree.prod + 1 ||
+    dependencyCounts.dev !== 0 ||
+    ['optional', 'peer', 'peerOptional'].some(
+      (key) =>
+        !Number.isSafeInteger(dependencyCounts[key]) ||
+        dependencyCounts[key] < 0,
+    ) ||
+    !sameJson(metadata.vulnerabilities, {
+      info,
+      low,
+      moderate: 0,
+      high: 0,
+      critical: 0,
+      total: findings.length,
+    })
+  ) {
+    throw invalid;
   }
 }
 

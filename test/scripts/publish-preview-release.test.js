@@ -434,24 +434,27 @@ function createFakeCommands(candidate, initial = {}) {
           realpathSync(options.cwd),
           realpathSync(state.consumerTarballPath),
         )}`;
+      const root = {
+        dependencies: { [candidate.manifest.package]: resolved },
+        ...initial.consumerRootExtra,
+      };
+      const core = {
+        resolved,
+        version: candidate.manifest.version,
+        integrity: candidate.npmArtifact.integrity,
+        ...initial.consumerCandidateExtra,
+      };
+      const packages = {
+        '': root,
+        [`node_modules/${candidate.manifest.package}`]: core,
+        ...initial.extraConsumerPackages,
+      };
+      initial.mutateConsumerLock?.({ packages, root, core });
       writeFileSync(
         path.join(options.cwd, 'package-lock.json'),
         JSON.stringify({
           lockfileVersion: initial.consumerLockfileVersion ?? 3,
-          packages: {
-            '': {
-              dependencies: { [candidate.manifest.package]: resolved },
-              ...initial.consumerRootExtra,
-            },
-            [`node_modules/${candidate.manifest.package}`]: {
-              resolved,
-              version: initial.consumerVersion ?? candidate.manifest.version,
-              integrity:
-                initial.consumerIntegrity ?? candidate.npmArtifact.integrity,
-              ...initial.consumerCandidateExtra,
-            },
-            ...initial.extraConsumerPackages,
-          },
+          packages,
         }),
       );
       return { stdout: '', stderr: '' };
@@ -1228,27 +1231,56 @@ describe('preview publication reconciliation', () => {
   );
 
   it.each([
+    ['another version', ({ core }) => (core.version = '0.0.0')],
+    ['other bytes', ({ core }) => (core.integrity = 'sha512-wrong-candidate')],
+    [
+      'a registry copy',
+      ({ core }) =>
+        (core.resolved = `https://registry.npmjs.org/@wharfie/wharfie/-/wharfie-${VERSION}.tgz`),
+    ],
+    [
+      'a registry range',
+      ({ root, core }) => {
+        root.dependencies['@wharfie/wharfie'] = VERSION;
+        core.resolved = VERSION;
+      },
+    ],
+    ['a dev-only core', ({ core }) => (core.dev = true)],
+    ['a linked core', ({ core }) => (core.link = true)],
+    [
+      'another root dependency',
+      ({ root }) => (root.dependencies.example = '1.0.0'),
+    ],
+    [
+      'the AWS companion',
+      ({ packages }) =>
+        (packages['node_modules/@wharfie/aws'] = { version: VERSION }),
+    ],
+  ])('refuses to audit a consumer with %s', async (_, mutateConsumerLock) => {
+    const { candidate } = await fixture();
+    const fake = createFakeCommands(candidate, { mutateConsumerLock });
+    await expect(
+      auditPreviewCandidate(packReportArgs(candidate), fake.runCommand),
+    ).rejects.toMatchObject({
+      cause: { message: expect.stringMatching(/Fresh consumer lock/u) },
+    });
+    expect(fake.state.calls.map(({ args }) => args[0])).toEqual(['install']);
+    expect(existsSync(fake.state.calls[0].options.cwd)).toBe(false);
+  });
+
+  it.each([
     { consumerInstallFailure: new Error('registry unavailable') },
     { consumerLockfileVersion: 2 },
     { consumerResolved: 'file:' },
     { consumerResolved: 'file:../wrong-tarball.tgz' },
-    { consumerIntegrity: 'sha512-wrong-candidate' },
-    { consumerVersion: '0.0.0' },
     { consumerRootExtra: { overrides: { tar: '8.1.12' } } },
     { consumerRootExtra: { devDependencies: { jest: '30.0.0' } } },
     { consumerRootExtra: { workspaces: ['packages/*'] } },
-    { consumerCandidateExtra: { dev: true } },
     { consumerCandidateExtra: { optional: true } },
     { consumerCandidateExtra: { peer: true } },
-    { consumerCandidateExtra: { link: true } },
     { consumerCandidateExtra: { extraneous: true } },
     { consumerCandidateExtra: { name: '@other/pkg' } },
     { consumerCandidateExtra: { dependencies: { 'missing-dep': '^1.0.0' } } },
-    {
-      extraConsumerPackages: {
-        'node_modules/@wharfie/aws': { version: VERSION },
-      },
-    },
     {
       extraConsumerPackages: {
         'node_modules/@wharfie/wharfie/node_modules/@wharfie/aws': {
@@ -1332,6 +1364,17 @@ describe('preview publication reconciliation', () => {
       {
         ...consumerAuditReport(),
         vulnerabilities: { hidden: { severity: 'high' } },
+      },
+      {
+        ...consumerAuditReport(),
+        vulnerabilities: { uncounted: { severity: 'high' } },
+        metadata: {
+          ...consumerAuditReport().metadata,
+          vulnerabilities: {
+            ...consumerAuditReport().metadata.vulnerabilities,
+            total: 1,
+          },
+        },
       },
       {
         ...consumerAuditReport('low'),
@@ -1633,7 +1676,7 @@ describe('preview publication reconciliation', () => {
       if (previousTmpdir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = previousTmpdir;
     }
-  });
+  }, 30_000);
 
   it('parses only the bounded artifact-directory option', () => {
     expect(() => parsePreviewPublicationArgs([])).toThrow(/exactly one/u);

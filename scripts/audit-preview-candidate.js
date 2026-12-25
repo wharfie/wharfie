@@ -137,6 +137,7 @@ export async function auditPreviewCandidate(argv, command) {
   return integrity;
 }
 
+// Comparing argv paths would skip this gate with exit 0 in a symlinked checkout.
 if (import.meta.main) {
   const integrity = await auditPreviewCandidate(process.argv.slice(2));
   process.stdout.write(

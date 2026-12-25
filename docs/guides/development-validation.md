@@ -57,10 +57,11 @@ public registry access, run from the checkout root (no `npm ci` required):
 The check verifies the tarball against `npm pack`'s SHA-512 integrity, installs
 only core with scripts disabled in a new consumer with isolated npm settings
 and cache, and checks the generated lock against the same version and integrity.
-It runs `npm audit --omit=dev --audit-level=moderate`. Install or audit failures,
-invalid reports, and moderate or worse findings block the handoff. The build
-compares the release tarballs byte-for-byte with the candidate before recipient
-setup or attestation. The starter demo tests functionality separately.
+It runs `npm audit --omit=dev --audit-level=moderate`, whose report must cover
+every locked package. Install or audit failures, invalid reports, and moderate
+or worse findings block the handoff. The build compares the release tarballs
+byte-for-byte with the candidate before recipient setup or attestation. The
+starter demo tests functionality separately.
 
 Preview publication, finalization and recovery repeat the fresh audit before
 any GitHub or npm mutation. The publisher verifies and retains a private
