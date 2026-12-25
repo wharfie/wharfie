@@ -208,6 +208,9 @@ async function prepare(root, work, out) {
     `${JSON.stringify(inventory, null, 2)}\n`,
   );
   modules.set('package.json', '{"type":"module"}\n');
+  // Packaging bundles this directory again and would otherwise apply the
+  // project's undeclared tsconfig.json, which can redirect imports.
+  modules.set('tsconfig.json', '{}\n');
 
   const stage = path.join(out ? root : work, out ?? 'stage');
   try {

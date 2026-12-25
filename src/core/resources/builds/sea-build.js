@@ -1334,6 +1334,8 @@ class SeaBuild extends BaseResource {
         '.worker.js': 'text',
       },
       outfile: outputPath,
+      // Aliases resolve here, never beside a caller's tsconfig.json.
+      absWorkingDir: this.get('resolveDir'),
       write: false,
       bundle: true,
       platform: 'node',

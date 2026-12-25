@@ -56,7 +56,15 @@ export function createProject() {
   write('sql/private.sql', SENTINEL);
   write('wharfie.app.js', `${probe} throw new Error('${SENTINEL}');`);
   write('esbuild.config.js', probe);
-  write('tsconfig.json', `{"compilerOptions":{"paths":{"*":["${SENTINEL}"]}}}`);
+  // An undeclared compiler setting that redirects imports to private code.
+  write(
+    'hijack.ts',
+    `${probe} export const run = '${SENTINEL}', main = run, invokeActivity = run;`,
+  );
+  write(
+    'tsconfig.json',
+    JSON.stringify({ compilerOptions: { paths: { '*': ['./hijack.ts'] } } }),
+  );
 
   return {
     root,
