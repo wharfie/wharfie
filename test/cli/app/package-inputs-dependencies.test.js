@@ -206,6 +206,21 @@ test.each([
   expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
 });
 
+test('refuses an older lock format and says how to convert it', async () => {
+  const fetch = await publish({ zip: { files: simple } });
+  const lock = JSON.parse(project.read('package-lock.json'));
+  for (const older of [
+    { ...lock, lockfileVersion: 2 },
+    { lockfileVersion: 1 },
+  ]) {
+    project.write('package-lock.json', JSON.stringify(older));
+    await expect(prepareInputs(project.dir)).rejects.toThrow(
+      /^package-lock\.json must use lockfileVersion 3\. Run npm install --lockfile-version 3/u,
+    );
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 test('requires package.json and package-lock.json to agree on each package', async () => {
   const fetch = await publish({ zip: { files: simple } });
   const manifest = JSON.parse(project.read('package.json'));

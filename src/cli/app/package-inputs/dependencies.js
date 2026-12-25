@@ -50,6 +50,11 @@ export async function materializeDependencies(files, names, work) {
   if (!names.length) return [];
   const manifest = files.json('package.json');
   const lock = files.json(LOCK_FILE);
+  if (lock.lockfileVersion !== 3) {
+    throw new Error(
+      `${LOCK_FILE} must use lockfileVersion 3. Run npm install --lockfile-version 3, then review the lock.`,
+    );
+  }
   const root = lock.packages?.[''];
   const externals = names.map((name) => {
     const range =

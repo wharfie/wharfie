@@ -6,7 +6,8 @@ import {
   realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { helperVariable } from '../src/cli/app/package-inputs/declaration.js';
 import { readLocalStoreVolume } from '../src/core/lib/db/lmdb-volume.js';
 import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
 import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
@@ -23,7 +24,7 @@ function quote(value) {
 }
 
 /**
- * @typedef {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, accessCheck?: string[]}} LoginProfile
+ * @typedef {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, accessCheck?: string[], helpers?: Record<string, string>}} LoginProfile
  * @typedef {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string, accessPlist?: string}} LoginFiles
  */
 
@@ -47,6 +48,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     identityHash,
     executableName = 'app',
     accessCheck,
+    helpers = {},
   } = options;
   assertLogicalId(appId);
   const uid = process.geteuid?.();
@@ -63,9 +65,6 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     !/^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,62}$/.test(executableName) ||
     executableName.endsWith(' ') ||
     executableName.toLowerCase() === 'tmp' ||
-    !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
-    appRootVariable.startsWith('WHARFIE_') ||
-    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
     // One read-only command of the application, never an operator command.
     (accessCheck !== undefined &&
       (!Array.isArray(accessCheck) ||
@@ -74,7 +73,13 @@ export function renderMacOSLoginAgent(options, createTemporary) {
         accessCheck[0] === 'wharfie' ||
         accessCheck.some(
           (word) => typeof word !== 'string' || /\p{Cc}/u.test(word),
-        )))
+        ))) ||
+    !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
+    appRootVariable.startsWith('WHARFIE_') ||
+    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
+    Object.values(helpers).some(
+      (path) => !isAbsolute(path) || /\p{Cc}/u.test(path),
+    )
   ) {
     throw new Error('Invalid macOS login agent configuration.');
   }
@@ -84,6 +89,11 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     assertArtifactId(id);
     return Buffer.from(id.slice('waf1_'.length), 'base64url').toString('hex');
   });
+  // The launcher clears every other variable, so one added to the plist by
+  // hand never reaches the worker. The app checks each program by digest.
+  const bindings = Object.fromEntries(
+    Object.entries(helpers).map(([name, path]) => [helperVariable(name), path]),
+  );
   const roots = {
     HOME: home,
     WHARFIE_DATA_ROOT: dataRoot,
@@ -163,6 +173,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     : null;
   const environment = {
     ...roots,
+    ...bindings,
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
     TMPDIR: temporary,
   };

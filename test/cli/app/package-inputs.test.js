@@ -309,7 +309,7 @@ describe('application modules', () => {
          ];
          console.log(JSON.stringify(values));
        }
-       if (import.meta.main) main(process.argv);
+       if (import.meta.main) await main(process.argv);
        if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) main(process.argv);`,
     );
     project.write(
@@ -346,8 +346,16 @@ describe('application modules', () => {
       `readFileSync(new URL(process.argv[2], import.meta.url))`,
       /src\/cli\.ts:2 uses import\.meta\.url/u,
     ],
-    [`import.meta.dirname + '/x'`, /uses import\.meta\.dirname/u],
+    [
+      `process.argv[1] === fileURLToPath(import.meta.url)`,
+      /src\/cli\.ts:2 uses import\.meta\.url.* use if \(import\.meta\.main\) main\(\);$/u,
+    ],
+    [`import.meta.dirname + '/x'`, /uses import\.meta\.dirname.*'utf8'\)\.$/u],
     [`__dirname`, /uses __dirname/u],
+    [
+      `await 1`,
+      /src\/cli\.ts:2 Top-level await .* Move that await into a function\.$/u,
+    ],
     [`import(process.argv[2])`, /runtime-computed import/u],
     [`import('./other.js')`, /src\/cli\.ts:2 .*List that module in sources/u],
     [`import('left-pad')`, /List that npm package in dependencies/u],

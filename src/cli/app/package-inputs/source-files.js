@@ -207,10 +207,14 @@ export function portableSource(text, file, embed) {
       location = node.name;
     }
     if (location) {
+      // Comparing this module's path with argv is a common way to start a CLI.
+      const guard = /^import\.meta\.(?:url|filename)$/u.test(location)
+        ? ' To start a CLI only when it runs directly, use if (import.meta.main) main();'
+        : '';
       refuse(
         node,
         embed
-          ? `uses ${location}, but a packaged app has no source directory. To read a declared asset, use readFileSync(new URL('./name', import.meta.url), 'utf8').`
+          ? `uses ${location}, but a packaged app has no source directory. To read a declared asset, use readFileSync(new URL('./name', import.meta.url), 'utf8').${guard}`
           : `uses ${location} to find its own files, which bundling cannot keep.`,
       );
     }

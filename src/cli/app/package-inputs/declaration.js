@@ -141,11 +141,20 @@ function checkCollisions(files) {
 
 /**
  * @param {string} name - Declared logical name.
+ * @returns {string} - Host variable that holds the helper's absolute path.
+ */
+export function helperVariable(name) {
+  assertLogicalId(name, 'helpers');
+  return `WHARFIE_HELPER_${name.toUpperCase().replaceAll('-', '_')}`;
+}
+
+/**
+ * @param {string} name - Declared logical name.
  * @param {unknown} value - Authored helper.
  * @returns {HelperDeclaration} - Public declaration carried by the app.
  */
 function helper(name, value) {
-  assertLogicalId(name, 'helpers');
+  const variable = helperVariable(name);
   const label = `helpers.${name}`;
   const authored = object(value, label, ['required', 'run', 'sha256']);
   const { required, run = 'copy' } = authored;
@@ -170,7 +179,7 @@ function helper(name, value) {
     required,
     run,
     sha256: [...new Set(digests)].sort(),
-    variable: `WHARFIE_HELPER_${name.toUpperCase().replaceAll('-', '_')}`,
+    variable,
   };
 }
 

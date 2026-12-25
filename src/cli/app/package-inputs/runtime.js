@@ -10,6 +10,7 @@ import {
   mkdirSync,
   openSync,
   readSync,
+  realpathSync,
   rmSync,
   statSync,
   writeSync,
@@ -118,6 +119,34 @@ function assertUnchanged(helper, bound) {
 }
 
 /**
+ * macOS kills a copy of most programs that ship with it. The supervisor sees
+ * only a failed run, and verification has already succeeded, so name the fix.
+ * @param {HelperDeclaration} helper - Embedded declaration.
+ * @param {any} error - Failure from the supervised copy.
+ * @returns {any} - The same failure, or one that explains it.
+ */
+function explainCopyFailure(helper, error) {
+  if (
+    process.platform !== 'darwin' ||
+    error?.message !== 'Activity helper: failed.'
+  ) {
+    return error;
+  }
+  let program = '';
+  try {
+    program = realpathSync(process.env[helper.variable] || '');
+  } catch {
+    // The original may be gone. Keep the run's own outcome.
+  }
+  if (!/^\/(?:s?bin|usr\/(?:s?bin|libexec)|System)\//u.test(program)) {
+    return error;
+  }
+  return new Error(
+    `${error.message} macOS stops most copies of its own programs. Declare helper '${helper.name}' with "run": "in-place".`,
+  );
+}
+
+/**
  * Replace arbitrary executables with declared names. An app that declares no
  * helpers keeps the original runtime object.
  *
@@ -190,7 +219,11 @@ export function withHelpers(runtime, helpers) {
       if (status !== 'verified') {
         throw new Error(`Helper '${helper.name}' was refused (${status}).`);
       }
-      return await supervised.run({ ...request, executable });
+      try {
+        return await supervised.run({ ...request, executable });
+      } catch (error) {
+        throw explainCopyFailure(helper, error);
+      }
     } finally {
       try {
         rmSync(directory, { recursive: true, force: true });

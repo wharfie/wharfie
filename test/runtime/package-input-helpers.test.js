@@ -4,8 +4,10 @@ import { jest } from '@jest/globals';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -45,6 +47,7 @@ const PROGRAM = '#!/bin/sh\nprintf "verified:%s" "$1"\n';
 const OTHER = '#!/bin/sh\nprintf "unverified"\n';
 const originalCwd = process.cwd();
 const originalExitCode = process.exitCode;
+const originalPlatform = process.platform;
 /** @type {string} */
 let root;
 /** @type {string} */
@@ -62,6 +65,7 @@ beforeEach(() => {
 afterEach(() => {
   process.chdir(originalCwd);
   process.exitCode = originalExitCode;
+  Object.defineProperty(process, 'platform', { value: originalPlatform });
   delete process.env.WHARFIE_HELPER_RENDER;
   jest.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
@@ -161,6 +165,38 @@ describe('helper runs', () => {
     );
     expect(run).toHaveBeenCalledTimes(1);
     expect(readdirSync('.')).toEqual([]);
+  });
+
+  test('a failed copy of a macOS system program names the setting to change', async () => {
+    const failure = async (
+      /** @type {string} */ platform,
+      /** @type {string} */ file,
+      message = 'Activity helper: failed.',
+    ) => {
+      Object.defineProperty(process, 'platform', { value: platform });
+      process.env.WHARFIE_HELPER_RENDER = file;
+      const run = async () => {
+        throw new Error(message);
+      };
+      const helpers = [render({ sha256: [digest(readFileSync(file))] })];
+      return await withHelpers({ helpers: { run } }, helpers)
+        .helpers.run(request)
+        .catch((/** @type {Error} */ error) => error.message);
+    };
+    const link = path.join(root, 'shell');
+    symlinkSync('/bin/sh', link);
+    expect(await failure('darwin', link)).toBe(
+      `Activity helper: failed. macOS stops most copies of its own programs. Declare helper 'render' with "run": "in-place".`,
+    );
+    for (const [platform, file, message] of [
+      ['darwin', program, undefined],
+      ['darwin', link, 'Activity helper: timeout.'],
+      ['linux', link, undefined],
+    ]) {
+      expect(await failure(String(platform), String(file), message)).toBe(
+        message ?? 'Activity helper: failed.',
+      );
+    }
   });
 
   test('in-place keeps the bound path but refuses a result around a change', async () => {
@@ -264,6 +300,7 @@ test('a prepared activity uses the real worker and supervisor for a named helper
       'src/cli.ts',
       `import { writeFileSync } from 'node:fs';
        import { invokeActivity } from '@wharfie/wharfie/app';
+       writeFileSync(${JSON.stringify(project.ran)}, '');
        export function main() {}
        export async function draw(input: any, runtime: any) {
          const run = (executable: string) =>
@@ -339,6 +376,8 @@ test('a prepared activity uses the real worker and supervisor for a named helper
     expect(JSON.stringify(await attempt())).toContain(
       'Required helpers are unavailable: render (unbound)',
     );
+    // Not even the application module loads before the helper check.
+    expect(existsSync(project.ran)).toBe(false);
     process.env.WHARFIE_HELPER_RENDER = program;
     expect((await attempt()).result).toEqual([
       false,
@@ -347,6 +386,7 @@ test('a prepared activity uses the real worker and supervisor for a named helper
       "Helper 'render' was refused (mismatch).",
       'function',
     ]);
+    expect(existsSync(project.ran)).toBe(true);
 
     project.declaration.app.activities = undefined;
     project.save();
