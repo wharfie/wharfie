@@ -214,7 +214,7 @@ describe('createFileBatchStore', () => {
         bytes.fill(0xff, 4096, 8192);
         writeFileSync(file, bytes);
       },
-      // The structure is valid in the rest: only the checksums can tell.
+      // From here on SQLite itself finds nothing wrong with the file.
       (file) => edit(file, "UPDATE checkpoints SET state = 'unstarted'"),
       (file) => edit(file, 'UPDATE queue SET after = NULL'),
       (file) => edit(file, 'DROP TABLE checkpoints'),

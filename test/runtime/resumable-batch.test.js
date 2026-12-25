@@ -2,6 +2,8 @@
 
 import { afterAll, describe, expect, it } from '@jest/globals';
 import { setTimeout as delay } from 'node:timers/promises';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 
 import { createFileBatchStore, runResumableBatch } from '../../src/app.js';
 import {
@@ -230,6 +232,26 @@ describe('runResumableBatch', () => {
     );
     expect(destination.keys).toEqual(['a', 'b']);
     expect(overlapped).toBe(false);
+  });
+
+  it('keeps the queue held when nothing else refers to the stuck callback', async () => {
+    setFlagsFromString('--expose-gc');
+    const collectGarbage = runInNewContext('gc');
+    const options = batch({
+      itemBudgetMs: 20,
+      settleGraceMs: 5,
+      next: selectFrom({ a: '1' }),
+      perform: () => new Promise(() => {}),
+    });
+
+    await expect(runResumableBatch(options)).resolves.toMatchObject({
+      reason: 'unsettled',
+    });
+    for (let round = 0; round < 10; round++) {
+      collectGarbage();
+      await delay(10);
+    }
+    await expect(runResumableBatch(options)).resolves.toEqual(progress('busy'));
   });
 
   it('also stops for a selection or a check that never settles', async () => {

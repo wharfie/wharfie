@@ -6,7 +6,8 @@ import { invokeActivity } from '@wharfie/wharfie/app';
  * @returns {Promise<void>}
  */
 export async function main(argv = process.argv) {
-  const input = argv[2] ? { mode: argv[2] } : {};
-  const result = await invokeActivity('advance', { input });
+  const result = await invokeActivity('advance', {
+    input: { mode: argv[2] || 'drain' },
+  });
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
