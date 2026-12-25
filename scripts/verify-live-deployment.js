@@ -820,17 +820,19 @@ async function runAcceptance(options, dependencies) {
     );
     assert.equal(state.deploymentId, `acceptance-${state.runId}`);
     assert.equal(typeof state.applyAttempted, 'boolean');
-    if (state.applyAttempted)
+    if (state.applyAttempted || state.deploymentInstanceId !== null)
       assertSingleNodeDeploymentInstanceId(state.deploymentInstanceId);
     retirement = readRetirement(runDir, state);
     if (!state.applyAttempted && retirement === null) {
-      // A selected deployment without a retirement receipt could be stale
-      // pre-apply state. Do not remove possible recovery authority on retry.
-      assert.equal(state.deploymentInstanceId, null);
+      // Preview selects a deployment before the attempt marker is synced.
+      // A killed preview is safe to retire only if no retained evidence
+      // contradicts the marker and no controller state could be lost.
+      assert.ok(!options.resume);
       for (const name of [
-        'preview.json',
-        'preview-next.json',
+        'workspace/controller',
         'apply.json',
+        'status.json',
+        'fresh-controller.json',
         'cleanup.json',
         'destroy.json',
         'gate-request.json',
@@ -841,7 +843,13 @@ async function runAcceptance(options, dependencies) {
           undefined,
         );
       }
-      assert.ok(!options.resume);
+      for (const name of ['report.json', 'cleanup-report.json']) {
+        if (lstatSync(path.join(runDir, name), { throwIfNoEntry: false })) {
+          assert.deepEqual(readJson(runDir, name).cleanup, {
+            status: 'not-created',
+          });
+        }
+      }
     }
     if (options.resume) {
       assert.ok(

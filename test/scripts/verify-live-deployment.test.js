@@ -5,6 +5,8 @@ import { LIVE_DEPLOYMENT_INPUT_BYTES } from '../../scripts/live-deployment-packa
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
+  chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -866,6 +868,89 @@ describe('live acceptance orchestration without cloud calls', () => {
       );
     },
   );
+
+  /**
+   * Keep the exact on-disk state a killed runner leaves behind in one phase.
+   * @param {string} crashPhase
+   * @param {Record<string, any>} [settings]
+   */
+  async function crashedRun(crashPhase, settings = {}) {
+    const setup = fixture({ failAt: crashPhase, ...settings });
+    const crashed = `${setup.runDir}-crashed`;
+    const run = setup.ports.run;
+    /** @param {Record<string, any>} request */
+    setup.ports.run = async (request) => {
+      if (request.phase === crashPhase) {
+        cpSync(setup.runDir, crashed, { recursive: true });
+        // cpSync does not retain private directory modes.
+        for (const directory of [crashed, path.join(crashed, 'workspace')])
+          chmodSync(directory, 0o700);
+      }
+      return run(request);
+    };
+    await setup.run();
+    setup.commands.length = 0;
+    expect(existsSync(path.join(crashed, 'report.json'))).toBe(false);
+    return { ...setup, crashed };
+  }
+
+  test.each([
+    ['hetzner', 'fsn1', 'preview'],
+    ['hetzner', 'fsn1', 'preview-next'],
+    ['aws', 'us-east-2', 'preview-next'],
+  ])(
+    'cleanup retires a %s run in %s killed during %s, before any apply',
+    async (provider, placement, crashPhase) => {
+      const { crashed, commands, ports } = await crashedRun(crashPhase, {
+        options: { provider, placement },
+      });
+      const run = JSON.parse(
+        readFileSync(path.join(crashed, 'run.json'), 'utf8'),
+      );
+      expect(run).toMatchObject({
+        applyAttempted: false,
+        deploymentInstanceId: crashPhase === 'preview' ? null : INSTANCE_ID,
+      });
+      const report = await runLiveDeploymentAcceptance(
+        { cleanup: crashed },
+        ports,
+      );
+      expect(report).toMatchObject({
+        mode: 'cleanup',
+        cleanup: { status: 'not-created' },
+        workspaceRemoved: true,
+      });
+      expect(commands).toEqual([]);
+      expect(existsSync(path.join(crashed, 'workspace'))).toBe(false);
+    },
+  );
+
+  test('cleanup of a runner killed during apply requires inventory when no journal exists', async () => {
+    const { crashed, commands, ports } = await crashedRun('apply', {
+      missingJournal: true,
+    });
+    const report = await runLiveDeploymentAcceptance(
+      { cleanup: crashed },
+      ports,
+    );
+    expect(report).toMatchObject({
+      status: 'failed',
+      cleanup: { status: 'manual-inventory-required' },
+      workspaceRemoved: false,
+    });
+    expect(commands).toEqual([]);
+    expect(existsSync(path.join(crashed, 'workspace', 'app'))).toBe(true);
+  });
+
+  test('controller state contradicts a run that claims apply was never attempted', async () => {
+    const { crashed, ports } = await crashedRun('preview-next');
+    mkdirSync(path.join(crashed, 'workspace', 'controller'), { mode: 0o700 });
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: crashed }, ports),
+    ).rejects.toThrow();
+    expect(existsSync(path.join(crashed, 'workspace', 'app'))).toBe(true);
+    expect(existsSync(path.join(crashed, 'retirement.json'))).toBe(false);
+  });
 
   test.each(['not-created', 'absent'])(
     'losing the workspace cannot turn a bare %s report into proof after apply',

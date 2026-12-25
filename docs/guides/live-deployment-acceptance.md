@@ -204,6 +204,10 @@ uncertain ownership before taking any action. An empty listing alone does
 not authorize removal. If the journal becomes available, retry cleanup;
 otherwise retain the evidence for manual reconciliation. Do not rerun apply.
 
+If the runner was killed before apply started, `--cleanup` reports `not-created`
+and removes the workspace. It refuses if controller state or an earlier report
+contradicts that.
+
 With the original provider credentials available, resume cleanup using the
 same run directory:
 
