@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import { createSourceAppInitCommand } from './app_cmds/init.js';
 import { createSourceAppManifestCommand } from './app_cmds/manifest.js';
 import { createPackageCommand } from './app_cmds/package.js';
+import { createPrepareInputsCommand } from './app_cmds/prepare-inputs.js';
 import { createSourceAppRunCommand } from './app_cmds/run.js';
 
 /**
@@ -19,5 +20,8 @@ export function createSourceAppCommand() {
     )
     .addCommand(createSourceAppManifestCommand())
     .addCommand(createSourceAppRunCommand())
+    .addCommand(
+      Object.assign(createPrepareInputsCommand(), { skipPathSetup: true }),
+    )
     .addCommand(createPackageCommand());
 }
