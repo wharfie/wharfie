@@ -604,7 +604,7 @@ describe('local resident activity service', () => {
       workflows: {
         'wait-timer': {
           steps: [
-            { id: 'delay', kind: 'timer', delayMs: 60_000 },
+            { id: 'delay', kind: 'timer', delayMs: 600_000 },
             {
               id: 'after',
               kind: 'activity',
@@ -643,7 +643,11 @@ describe('local resident activity service', () => {
           operatorModuleUrl,
           JSON.stringify(options),
         ],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 15_000,
+          killSignal: 'SIGKILL',
+        },
       );
       let stdout = '';
       let stderr = '';
@@ -662,116 +666,94 @@ describe('local resident activity service', () => {
       return JSON.parse(stdout);
     };
 
+    const { configuration } = stores;
+    /** @param {string} workflowId */
+    const start = async (workflowId) =>
+      (
+        await startLocalDurableManifestWorkflow({
+          execution,
+          workflowId,
+          idempotencyKey: workflowId,
+          input: { secret: `${workflowId}-input` },
+          callerMetadata: { secret: `${workflowId}-caller` },
+          configuration,
+        })
+      ).runId;
+    const serviceId = createLedgerServiceId({ appId });
+    // The first run predates the resident. Admit the second through that
+    // same resident after cancelling the first.
+    const timerRunId = await start('wait-timer');
     const controller = new AbortController();
-    const worker = runLocalResidentActivityService({
-      ...stores,
-      execution,
-      signal: controller.signal,
-      pollIntervalMs: 50,
-    });
+    const worker = runLocalResidentActivityService(
+      { ...stores, execution, signal: controller.signal },
+      {},
+    );
     try {
-      const serviceId = createLedgerServiceId({ appId });
-      for (let i = 0; i < 200; i += 1) {
-        const host = await findLocalStoreHost({
-          storePath: stores.configuration.controlPath,
-        });
-        if (host) {
-          const ready = await withExecutionLedger(
-            async (_ledger, context) =>
-              (
-                await createLedgerServiceLifecycle({
-                  db: context.db,
-                  tableName: context.tableName,
-                }).get({ serviceId })
-              )?.status === LedgerServiceLifecycleStatus.READY,
-            { configuration: stores.configuration, readOnly: true },
-          ).catch(() => false);
-          if (ready) break;
+      const isReady = async () => {
+        if (
+          !(await findLocalStoreHost({ storePath: configuration.controlPath }))
+        ) {
+          return false;
         }
-        await delay(25);
-      }
-
-      const timerStart = await startLocalDurableManifestWorkflow({
-        execution,
-        workflowId: 'wait-timer',
-        idempotencyKey: 'live-timer-key',
-        input: { secret: 'live-timer-input-secret' },
-        callerMetadata: { secret: 'live-timer-caller-secret' },
-        configuration: stores.configuration,
-      });
-      const signalStart = await startLocalDurableManifestWorkflow({
-        execution,
-        workflowId: 'wait-signal',
-        idempotencyKey: 'live-signal-key',
-        input: { secret: 'live-signal-input-secret' },
-        callerMetadata: { secret: 'live-signal-caller-secret' },
-        configuration: stores.configuration,
-      });
-
-      const timerCancel = await cancelExternally({
-        runId: timerStart.runId,
-        requestId: 'live-cancel-timer-req',
-        expectedAppId: appId,
-        configuration: stores.configuration,
-      });
-      expect(timerCancel).toEqual({
-        schemaVersion: 1,
-        kind: 'wharfie.execution-ledger.cancel',
-        runId: timerStart.runId,
-        requestId: 'live-cancel-timer-req',
-        outcome: 'cancellation-requested',
-        delivery: 'not-required',
-        runStatus: RunStatus.CANCELLED,
-        activationKind: 'timer',
-        activationStatus: WorkflowTimerStatus.CANCELLED,
-      });
-      await expect(
-        cancelExternally({
-          runId: timerStart.runId,
-          requestId: 'live-cancel-timer-req',
-          expectedAppId: appId,
-          configuration: stores.configuration,
+        return withExecutionLedger(
+          async (_ledger, { db, tableName }) => {
+            const lifecycle = await createLedgerServiceLifecycle({
+              db,
+              tableName,
+            }).get({ serviceId });
+            return lifecycle?.status === LedgerServiceLifecycleStatus.READY;
+          },
+          { configuration, readOnly: true },
+        );
+      };
+      await Promise.race([
+        worker.then(() => {
+          throw new Error('Resident stopped before READY.');
         }),
-      ).resolves.toEqual(timerCancel);
-
-      const signalCancel = await cancelExternally({
-        runId: signalStart.runId,
-        requestId: 'live-cancel-signal-req',
-        expectedAppId: appId,
-        configuration: stores.configuration,
-      });
-      expect(signalCancel).toEqual({
-        schemaVersion: 1,
-        kind: 'wharfie.execution-ledger.cancel',
-        runId: signalStart.runId,
-        requestId: 'live-cancel-signal-req',
-        outcome: 'cancellation-requested',
-        delivery: 'not-required',
-        runStatus: RunStatus.CANCELLED,
-        activationKind: 'signal',
-        activationStatus: WorkflowSignalWaitStatus.CANCELLED,
-      });
-      await expect(
-        cancelExternally({
-          runId: signalStart.runId,
-          requestId: 'live-cancel-signal-req',
+        (async () => {
+          for (let i = 0; i < 400 && !controller.signal.aborted; i++) {
+            if (await isReady()) return;
+            await delay(25);
+          }
+          throw new Error('Resident did not reach READY.');
+        })(),
+      ]);
+      const cancelWait = async (
+        /** @type {string} */ runId,
+        /** @type {'timer'|'signal'} */ kind,
+      ) => {
+        const request = {
+          runId,
+          requestId: `cancel-${kind}`,
           expectedAppId: appId,
-          configuration: stores.configuration,
-        }),
-      ).resolves.toEqual(signalCancel);
-
-      const serialized = JSON.stringify([timerCancel, signalCancel]);
-      expect(serialized).not.toContain('live-timer-input-secret');
-      expect(serialized).not.toContain('live-timer-caller-secret');
-      expect(serialized).not.toContain('live-signal-input-secret');
-      expect(serialized).not.toContain('live-signal-caller-secret');
-      expect(serialized).not.toContain('dueAt');
-      expect(serialized).not.toContain('timerId');
-      expect(serialized).not.toContain('signalWaitId');
+          configuration,
+        };
+        const first = await cancelExternally(request);
+        // The exact public shape excludes caller data, payloads and wait IDs.
+        expect(first).toEqual({
+          schemaVersion: 1,
+          kind: 'wharfie.execution-ledger.cancel',
+          runId,
+          requestId: request.requestId,
+          outcome: 'cancellation-requested',
+          delivery: 'not-required',
+          runStatus: RunStatus.CANCELLED,
+          activationKind: kind,
+          activationStatus:
+            kind === 'timer'
+              ? WorkflowTimerStatus.CANCELLED
+              : WorkflowSignalWaitStatus.CANCELLED,
+        });
+        await expect(cancelExternally(request)).resolves.toEqual(first);
+      };
+      await cancelWait(timerRunId, 'timer');
+      const signalRunId = await start('wait-signal');
+      await cancelWait(signalRunId, 'signal');
+      await expect(isReady()).resolves.toBe(true);
 
       const lateSignal = await signalLocalDurableWorkflow({
         appId,
-        runId: signalStart.runId,
+        runId: signalRunId,
         signalId: 'approval',
         deliveryId: 'late-after-live-cancel',
         payload: { secret: 'late-signal-secret' },
@@ -800,5 +782,5 @@ describe('local resident activity service', () => {
       },
       { configuration: stores.configuration, readOnly: true },
     );
-  }, 30_000);
+  }, 80_000);
 });

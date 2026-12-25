@@ -2088,6 +2088,39 @@ async function cancelWorkflowWithoutResident(options) {
 }
 
 /**
+ * Reread the run once after a cancellation whose result was lost. Only the
+ * exact retained request establishes acceptance; any other, missing, or
+ * unreadable state proves nothing.
+ * @param {Record<string, any>} preflight - Verified run read before the request.
+ * @param {string} requestId - Stable cancellation request identity.
+ * @param {ReturnType<typeof resolveExecutionLedgerStoreConfiguration>} configuration - Immutable storage routing.
+ * @returns {Promise<ReturnType<typeof createCancellationOperatorResponse> | null>} - Durable acceptance, or null when unproven.
+ */
+async function readRetainedCancellationResponse(
+  preflight,
+  requestId,
+  configuration,
+) {
+  const current = await inspectExecutionLedgerRun({
+    runId: preflight.run.runId,
+    expectedAppId: preflight.run.appId,
+    configuration,
+  }).catch(() => null);
+  if (current?.run.cancellationRequest?.requestId !== requestId) return null;
+  return createCancellationOperatorResponse({
+    runId: current.run.runId,
+    requestId,
+    outcome: OwnerCancellationOutcome.CANCELLATION_REQUESTED,
+    delivery: classifyNonDeliverableCancellation(current)
+      ? 'not-required'
+      : 'unconfirmed',
+    runStatus: current.run.status,
+    invocationStatus: getCancellationInvocation(current)?.status,
+    ...cancellationActivationResponseFields(current),
+  });
+}
+
+/**
  * Ask the current same-principal LMDB owner to persist and, when applicable,
  * deliver cancellation. Manual runs retain their active-owner-only contract.
  * Workflow runs may instead acquire a short-lived owner when no resident is
@@ -2152,6 +2185,16 @@ export async function cancelExecutionLedgerRun(options) {
         appId: preflight.run.appId,
         configuration,
       });
+      if (owner?.ownership.ownerKind !== LedgerServiceOwnerKind.RESIDENT) {
+        // The short-lived owner can commit the request and then fail to
+        // release. Without a resident to ask, reread before denying delivery.
+        const retained = await readRetainedCancellationResponse(
+          preflight,
+          requestId,
+          configuration,
+        );
+        if (retained) return retained;
+      }
       if (!owner) {
         return createCancellationOperatorResponse({
           runId: preflight.run.runId,
@@ -2275,24 +2318,12 @@ export async function cancelExecutionLedgerRun(options) {
           'code' in error &&
           error.code === 'local-owner-command-response';
     if (ambiguous) {
-      const current = await inspectExecutionLedgerRun({
-        runId: preflight.run.runId,
-        expectedAppId: preflight.run.appId,
+      const retained = await readRetainedCancellationResponse(
+        preflight,
+        requestId,
         configuration,
-      }).catch(() => null);
-      if (current && current.run.cancellationRequest?.requestId === requestId) {
-        return createCancellationOperatorResponse({
-          runId: current.run.runId,
-          requestId,
-          outcome: OwnerCancellationOutcome.CANCELLATION_REQUESTED,
-          delivery: classifyNonDeliverableCancellation(current)
-            ? 'not-required'
-            : 'unconfirmed',
-          runStatus: current.run.status,
-          invocationStatus: getCancellationInvocation(current)?.status,
-          ...cancellationActivationResponseFields(current),
-        });
-      }
+      );
+      if (retained) return retained;
     }
     return createCancellationOperatorResponse({
       runId: preflight.run.runId,

@@ -1,7 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import {
   existsSync,
   mkdtempSync,
@@ -9,6 +9,7 @@ import {
   truncateSync,
   writeFileSync,
 } from 'node:fs';
+import { Server } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -1201,6 +1202,107 @@ describe('shared execution-ledger operator boundary', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    { id: 'delay', kind: 'timer', delayMs: 60_000 },
+    { id: 'approval', kind: 'signal' },
+  ])(
+    'cancels an offline $kind wait even when its owner cleanup fails after the commit',
+    async (wait) => {
+      const root = mkdtempSync(
+        path.join(os.tmpdir(), 'wharfie-operator-wait-cancel-'),
+      );
+      const configuration = createLmdbConfiguration(
+        root,
+        'operator-wait-cancel',
+      );
+      const appId = 'operator-wait-cancel-app';
+      const runIds = ['released', 'cleanup-failed'].map((idempotencyKey) =>
+        createWorkflowRunId({ appId, idempotencyKey }),
+      );
+      try {
+        const seeded = createLmdbLedger(configuration);
+        try {
+          for (const runId of runIds) {
+            await seeded.ledger.createWorkflowRun({
+              runId,
+              appId,
+              revisionId: RUN_REVISION_ID,
+              workflowId: 'waiting-workflow',
+              definition: { steps: [wait] },
+              input: {},
+              callerMetadata: {},
+              transitionId: 'create-waiting-workflow',
+            });
+          }
+        } finally {
+          await seeded.db.close();
+        }
+
+        for (const [index, runId] of runIds.entries()) {
+          const request = {
+            runId,
+            requestId: 'offline-wait-cancel',
+            expectedAppId: appId,
+            configuration,
+          };
+          const close = Server.prototype.close;
+          // Release the owner endpoint, then report a failure to its caller.
+          const cleanup = jest
+            .spyOn(Server.prototype, 'close')
+            .mockImplementation(
+              /** @this {Server} */ function (callback) {
+                return close.call(this, (error) =>
+                  callback?.(
+                    index === 1 ? new Error('endpoint cleanup failed') : error,
+                  ),
+                );
+              },
+            );
+          let first;
+          try {
+            first = await cancelExecutionLedgerRun(request);
+            expect(cleanup).toHaveBeenCalledTimes(1);
+          } finally {
+            cleanup.mockRestore();
+          }
+          expect(first).toEqual({
+            schemaVersion: 1,
+            kind: 'wharfie.execution-ledger.cancel',
+            runId,
+            requestId: request.requestId,
+            outcome: 'cancellation-requested',
+            delivery: 'not-required',
+            runStatus: RunStatus.CANCELLED,
+            activationKind: wait.kind,
+            activationStatus: 'CANCELLED',
+          });
+          await expect(cancelExecutionLedgerRun(request)).resolves.toEqual(
+            first,
+          );
+          expect((await readLmdbRun(configuration, runId))?.events).toEqual([
+            expect.objectContaining({ type: 'workflow-run-created' }),
+            expect.objectContaining({
+              type: 'workflow-cancellation-requested',
+            }),
+          ]);
+          // Replays never reacquire authority: one epoch per cancelled run.
+          await expect(
+            readOperatorAuthorityState(configuration, appId),
+          ).resolves.toMatchObject({
+            authority: {
+              status: CoordinatorAuthorityStatus.RELEASED,
+              epoch: index + 1,
+            },
+            ownership: null,
+          });
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 
   it('fails closed on an active predecessor during offline workflow cancellation and releases local ownership', async () => {
     const root = mkdtempSync(
