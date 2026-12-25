@@ -22,6 +22,7 @@ const SOURCE_TOP_LEVEL_KEYS = new Set([
   'schedules',
   'webhooks',
   'mcp',
+  'workloads',
 ]);
 const SOURCE_APP_KEYS = new Set(['id']);
 const SOURCE_CLI_KEYS = new Set(['entrypoint', 'durable']);
@@ -331,6 +332,9 @@ export async function compileAppManifest(sourceValue, options) {
   }
   if (Object.hasOwn(source, 'mcp')) {
     manifest.mcp = source.mcp;
+  }
+  if (Object.hasOwn(source, 'workloads')) {
+    manifest.workloads = source.workloads;
   }
 
   return validateAppManifest(manifest);

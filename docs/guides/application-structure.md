@@ -1,8 +1,9 @@
 # Wharfie Application Structure Guide
 
 This guide follows the development checkout. The published v0.0.17 preview
-rejects `mcp`, `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
-`overlap: 'coalesce'` in a manifest, and doesn't provide `runtime.helpers`.
+rejects `mcp`, `webhooks`, `workloads`, `uncertainty`, `timeoutMs`, `timeZone`,
+`runAtLogin` and `overlap: 'coalesce'` in a manifest, and doesn't provide
+`runtime.helpers`.
 
 For Rust, start with the [Rust SDK](rust-applications.md). For other compiled
 programs or mixed applications, see [native applications](native-applications.md).
@@ -124,7 +125,8 @@ export default {
 
 `schemaVersion`, `app`, and `cli` are required in the expanded v4 object;
 the compact `defineApp({ id, main })` form supplies them mechanically.
-`activities`, `workflows`, `schedules`, `webhooks`, `mcp`, and `targets` are optional,
+`activities`, `workflows`, `schedules`, `webhooks`, `mcp`, `workloads`, and
+`targets` are optional,
 although every declared map and the packaging target list must be nonempty.
 All entrypoints currently use
 `{ kind: 'node', path, export }`; both `path` and the named `export` are
@@ -278,6 +280,9 @@ HTTPS, and retry semantics.
 Protocol client can call. The tool names, descriptions, input schemas and
 targets are part of the application revision. See
 [Serve local MCP tools](cli-reference.md#serve-local-mcp-tools) for a runnable example.
+
+A `workloads` entry names a schedule, workflow or activity whose results should
+stay fresh. See [Report whether an application's work is current](./workload-health.md).
 
 The schema does not accept application- or activity-level `resources`; those
 are unknown fields. A property named `resources` inside caller metadata remains

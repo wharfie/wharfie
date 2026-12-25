@@ -14,6 +14,7 @@ import { assertManifestIsSecretFree } from './manifest-security.js';
 import { compileMcpInputSchema } from './mcp-input-schema.js';
 import { validateScheduleDefinitions } from './schedule-definition.js';
 import { validateWorkflowDefinitions } from './workflow-definition.js';
+import { assertWorkloadDefinitions } from './workload-definition.js';
 
 export const APP_MANIFEST_SCHEMA_VERSION = 4;
 export const MCP_MAX_TOOLS = 64;
@@ -29,6 +30,7 @@ const TOP_LEVEL_KEYS = new Set([
   'schedules',
   'webhooks',
   'mcp',
+  'workloads',
 ]);
 const APP_KEYS = new Set(['id']);
 const CLI_KEYS = new Set(['entrypoint', 'durable']);
@@ -487,6 +489,9 @@ export function validateAppManifest(value, valuePath = 'manifest') {
       normalizedTools[name] = tool;
     }
     manifest.mcp.tools = normalizedTools;
+  }
+  if (Object.hasOwn(manifest, 'workloads')) {
+    assertWorkloadDefinitions(manifest, valuePath);
   }
   // Keep rejected inline secrets out of compiled schemas and the cache.
   assertManifestIsSecretFree(manifest, valuePath);

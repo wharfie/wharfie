@@ -11,6 +11,7 @@ import appApi, {
   defineApp,
   invokeActivity,
   runResumableBatch,
+  workloadProgress,
 } from '../../src/app.js';
 import { createSourceAppCommand } from '../../src/cli/cmds/app.js';
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
@@ -269,12 +270,14 @@ describe('docs command surface', () => {
       'defineApp',
       'invokeActivity',
       'runResumableBatch',
+      'workloadProgress',
     ]);
     expect(appApi).toEqual({
       createFileBatchStore,
       defineApp,
       invokeActivity,
       runResumableBatch,
+      workloadProgress,
     });
   });
 
