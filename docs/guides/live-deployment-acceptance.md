@@ -206,7 +206,10 @@ otherwise retain the evidence for manual reconciliation. Do not rerun apply.
 
 If the runner was killed before apply started, `--cleanup` reports `not-created`
 and removes the workspace. It refuses if controller state or an earlier report
-contradicts that.
+contradicts that. For a soak, local cleanup alone does not authorize
+[controller teardown](../../scripts/soak-controller/README.md#terminal-collection-and-full-owned-cleanup).
+For example, a failure in `preview-next` leaves a deployment instance ID, so
+the supervisor cannot mark the run `neverCreated`.
 
 With the original provider credentials available, resume cleanup using the
 same run directory:
