@@ -87,9 +87,14 @@ function existsPrivately(path, kind) {
 function open(file) {
   const { DatabaseSync } = loadSqlite();
   const db = new DatabaseSync(file, { timeout: 0 });
-  // Flush every commit, on macOS past the drive's own cache as well.
-  db.exec('PRAGMA synchronous = EXTRA; PRAGMA fullfsync = ON;');
-  return db;
+  try {
+    // Flush every commit, on macOS past the drive's own cache as well.
+    db.exec('PRAGMA synchronous = EXTRA; PRAGMA fullfsync = ON;');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 /**
