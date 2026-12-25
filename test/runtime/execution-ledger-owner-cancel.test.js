@@ -34,6 +34,7 @@ import {
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
 import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
 import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
+import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
 import {
   requestWorkflowLedgerRunCancellation,
   runWorkflowLedgerActivity,
@@ -248,9 +249,10 @@ async function seedRunnableManualRun(ledger, options) {
 /**
  * @param {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ledger
  * @param {{appId: string, idempotencyKey: string}} options
+ * @param {{id: string, kind: 'signal'} | {id: string, kind: 'timer', delayMs: number}} [wait]
  * @returns {Promise<string>}
  */
-async function seedRunnableWorkflowRun(ledger, options) {
+async function seedWorkflowRun(ledger, options, wait) {
   const runId = createWorkflowRunId(options);
   await ledger.createWorkflowRun({
     runId,
@@ -259,6 +261,7 @@ async function seedRunnableWorkflowRun(ledger, options) {
     workflowId: 'main',
     definition: {
       steps: [
+        ...(wait ? [wait] : []),
         {
           id: 'work',
           kind: 'activity',
@@ -624,10 +627,15 @@ describe('execution-ledger local owner cancellation operator', () => {
     /** @type {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
     let heldAuthority;
     try {
-      const runId = await seedRunnableWorkflowRun(ledger, {
+      const runId = await seedWorkflowRun(ledger, {
         appId,
         idempotencyKey: 'resident-routed-workflow',
       });
+      const waiting = await seedWorkflowRun(
+        ledger,
+        { appId, idempotencyKey: 'signal-before-cancel' },
+        { id: 'approval', kind: 'signal' },
+      );
       const residentOwner = await acquireLocalLedgerServiceSession({
         appId,
         ownership,
@@ -657,6 +665,17 @@ describe('execution-ledger local owner cancellation operator', () => {
         },
         handleCommand: async (command) => {
           receivedRequestIds.push(command.requestId);
+          if (command.request.runId === waiting) {
+            // Advance from the preflight wait to the runnable activity.
+            await deliverWorkflowLedgerSignal({
+              ledger: residentLedger,
+              appId,
+              runId: waiting,
+              signalId: 'approval',
+              deliveryId: 'approved',
+              payload: {},
+            });
+          }
           const result = await requestWorkflowLedgerRunCancellation({
             ledger: residentLedger,
             runId: command.request.runId,
@@ -705,7 +724,17 @@ describe('execution-ledger local owner cancellation operator', () => {
         invocationStatus: InvocationStatus.CANCELLED,
       });
       await expect(externalCancellationResult(request)).resolves.toEqual(first);
-      expect(receivedRequestIds).toEqual([request.requestId]);
+      const raced = { ...request, runId: waiting, requestId: 'race-cancel' };
+      const accepted = await externalCancellationResult(raced);
+      expect(accepted).toEqual({
+        ...first,
+        runId: waiting,
+        requestId: raced.requestId,
+      });
+      await expect(externalCancellationResult(raced)).resolves.toEqual(
+        accepted,
+      );
+      expect(receivedRequestIds).toEqual([request.requestId, raced.requestId]);
       await expect(authorityStore.get({ appId })).resolves.toEqual(
         heldAuthority,
       );
@@ -770,18 +799,20 @@ describe('execution-ledger local owner cancellation operator', () => {
       accepted = () => resolve(undefined);
     });
     try {
-      const runId = await seedRunnableWorkflowRun(ledger, {
+      const runId = await seedWorkflowRun(ledger, {
         appId,
         idempotencyKey: 'lost-reply',
       });
-      const other = await seedRunnableWorkflowRun(ledger, {
-        appId,
-        idempotencyKey: 'after-commit',
-      });
-      const competing = await seedRunnableWorkflowRun(ledger, {
-        appId,
-        idempotencyKey: 'different-request',
-      });
+      const other = await seedWorkflowRun(
+        ledger,
+        { appId, idempotencyKey: 'after-commit' },
+        { id: 'delay', kind: 'timer', delayMs: 60_000 },
+      );
+      const competing = await seedWorkflowRun(
+        ledger,
+        { appId, idempotencyKey: 'different-request' },
+        { id: 'approval', kind: 'signal' },
+      );
       owner = await acquireLocalLedgerServiceSession({
         appId,
         ownership,
@@ -824,11 +855,13 @@ describe('execution-ledger local owner cancellation operator', () => {
       release();
       await committed;
       const replay = await externalCancellationResult(request);
-      const after = await externalCancellationResult({
+      const lost = {
         runId: other,
         configuration,
         requestId: 'lost-cancel',
-      });
+      };
+      const after = await externalCancellationResult(lost);
+      await expect(externalCancellationResult(lost)).resolves.toEqual(after);
       const different = await externalCancellationResult({
         runId: competing,
         configuration,
@@ -845,14 +878,23 @@ describe('execution-ledger local owner cancellation operator', () => {
         delivery: 'unconfirmed',
       });
       expect(after).toEqual({
-        ...replay,
+        schemaVersion: 1,
+        kind: 'wharfie.execution-ledger.cancel',
         runId: other,
         requestId: 'lost-cancel',
+        outcome: 'cancellation-requested',
+        delivery: 'not-required',
+        runStatus: RunStatus.CANCELLED,
+        activationKind: 'timer',
+        activationStatus: WorkflowTimerStatus.CANCELLED,
       });
       expect(different).toMatchObject({
         outcome: 'request-unavailable',
         delivery: 'unconfirmed',
         requestId: 'not-retained',
+        runStatus: RunStatus.RUNNING,
+        activationKind: 'signal',
+        activationStatus: WorkflowSignalWaitStatus.WAITING,
       });
       expect(
         (await ledger.rebuildRun(competing))?.run.cancellationRequest,
@@ -884,7 +926,7 @@ describe('execution-ledger local owner cancellation operator', () => {
     /** @type {Awaited<ReturnType<typeof createLocalOwnerCommandServer>> | undefined} */
     let server;
     try {
-      const runId = await seedRunnableWorkflowRun(ledger, {
+      const runId = await seedWorkflowRun(ledger, {
         appId,
         idempotencyKey: 'malformed-activation-status',
       });
@@ -1063,7 +1105,7 @@ describe('execution-ledger local owner cancellation operator', () => {
         const residentLedger = ledger.bindCoordinatorAuthority(
           acquisition.authority,
         );
-        const runId = await seedRunnableWorkflowRun(residentLedger, {
+        const runId = await seedWorkflowRun(residentLedger, {
           appId,
           idempotencyKey: 'retired-race-workflow',
         });

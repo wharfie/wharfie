@@ -644,8 +644,7 @@ async function persistWorkflowLedgerRunCancellation(options) {
       return nonAppliedCancellationResult(current, 'owner-not-ready');
     }
 
-    const attempt = current.attempt;
-    const invocation = current.invocation;
+    const { attempt, invocation, timer, signalWait } = current;
     try {
       const result = await options.ledger.requestWorkflowRunCancellation({
         runId: options.runId,
@@ -655,6 +654,15 @@ async function persistWorkflowLedgerRunCancellation(options) {
         requestId: options.requestId,
         reason: options.reason,
         actor: options.actor,
+        ...(timer
+          ? { timerId: timer.timerId, expectedTimerVersion: timer.version }
+          : {}),
+        ...(signalWait
+          ? {
+              signalWaitId: signalWait.signalWaitId,
+              expectedSignalWaitVersion: signalWait.version,
+            }
+          : {}),
         ...(invocation
           ? {
               invocationId: invocation.invocationId,
@@ -711,8 +719,8 @@ async function persistWorkflowLedgerRunCancellation(options) {
 }
 
 /**
- * Request durable run-level workflow cancellation. RUNNABLE, CLAIMED, and
- * uncertain work can be changed without a live physical owner. A fresh
+ * Request durable run-level workflow cancellation. Timer and signal waits,
+ * RUNNABLE, CLAIMED, and uncertain work need no live physical owner. A fresh
  * STARTED attempt requires its exact active port, which persists the request
  * before delivering the retained reason to the one-shot worker.
  * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, requestId: string, activeCancellationPort?: WorkflowLedgerActiveCancellationPort, actor?: {kind: string, id: string}, reason?: {code: string, name: string, message: string, details: Record<string, any>}}} options - Run-level cancellation command.

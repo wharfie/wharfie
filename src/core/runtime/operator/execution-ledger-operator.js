@@ -1801,10 +1801,10 @@ function isSupportedOwnerCancellationResult(outcome, delivery) {
  * relabel that owner's state.
  * @param {Record<string, unknown>} candidate - Authenticated owner response.
  * @param {OwnerCancellationDelivery} delivery - Validated delivery result.
- * @returns {{runStatus?: string, invocationStatus?: string, activationKind?: string, activationStatus?: string}} - Safe accepted-owner statuses.
+ * @returns {{runStatus: string, invocationStatus?: string, activationKind?: string, activationStatus?: string} | undefined} - Safe accepted-owner statuses, if delivered.
  */
 function getAcceptedOwnerStatuses(candidate, delivery) {
-  if (delivery === 'not-delivered') return {};
+  if (delivery === 'not-delivered') return undefined;
   const invocationStatus =
     typeof candidate.invocationStatus === 'string' &&
     OWNER_CANCELLATION_INVOCATION_STATUSES.has(candidate.invocationStatus)
@@ -2195,16 +2195,13 @@ export async function cancelExecutionLedgerRun(options) {
       requestId,
       outcome,
       delivery,
-      runStatus: ownerStatuses.runStatus || preflight.run.status,
-      invocationStatus:
-        ownerStatuses.invocationStatus ||
-        getCancellationInvocation(preflight)?.status,
-      activationKind:
-        ownerStatuses.activationKind ||
-        getCancellationActivation(preflight)?.kind,
-      activationStatus:
-        ownerStatuses.activationStatus ||
-        getCancellationActivation(preflight)?.status,
+      // A wait may have advanced to an activity (or vice versa) since
+      // preflight. Never mix statuses from two different activations.
+      ...(ownerStatuses ?? {
+        runStatus: preflight.run.status,
+        invocationStatus: getCancellationInvocation(preflight)?.status,
+        ...cancellationActivationResponseFields(preflight),
+      }),
     });
   } catch (error) {
     // The handler can outlive the socket, or fail after committing. Do not
