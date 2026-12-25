@@ -4,35 +4,43 @@ import { join } from 'node:path';
 import { createFileBatchStore, runResumableBatch } from '@wharfie/wharfie/app';
 
 /**
- * @param {unknown} _input
- * @param {import('@wharfie/wharfie/app').ActivityRuntime} runtime
+ * Append one line per effect to a file, so a repeated effect is visible.
+ * @param {{mode?: string}} input - `hold` stops the thread after the first commit, `stuck` never settles and never commits.
+ * @param {import('@wharfie/wharfie/app').ActivityRuntime} runtime - Activity context.
+ * @returns {Promise<import('@wharfie/wharfie/app').BatchProgress>} - Redacted counts.
  */
-export function advance(_input, runtime) {
+export function advance({ mode }, runtime) {
   const root = process.env.BATCH_FIXTURE_ROOT;
   if (!root) throw new Error('Missing test directory.');
-  const destination = join(root, 'receipt');
+  const destination = join(root, 'effects');
+  const committed = () =>
+    existsSync(destination)
+      ? readFileSync(destination, 'utf8').split('\n')
+      : [];
   return runResumableBatch({
     store: createFileBatchStore(root),
     queue: 'private-queue',
     signal: runtime.signal,
-    maxItems: 2,
-    totalBudgetMs: 5000,
-    itemBudgetMs: 2000,
-    next: ({ after }) =>
-      after === null ? { key: 'private-key', workId: 'private-work' } : null,
-    verify({ operationId, phase }) {
-      if (!existsSync(destination)) {
-        return phase === 'initial' ? 'safe-to-run' : 'unknown';
-      }
-      return readFileSync(destination, 'utf8') === operationId
-        ? 'committed'
-        : 'unknown';
+    maxItems: 10,
+    totalBudgetMs: 20_000,
+    itemBudgetMs: mode === 'stuck' ? 50 : 10_000,
+    next: ({ after }) => {
+      const key = ['private-key-1', 'private-key-2'].find(
+        (candidate) => after === null || candidate > after,
+      );
+      return key ? { key, workId: 'private-work' } : null;
     },
+    verify: ({ operationId }) =>
+      committed().includes(operationId) ? 'committed' : 'safe-to-run',
     perform({ operationId }) {
-      appendFileSync(destination, operationId, { flush: true, mode: 0o600 });
-      // Abrupt loss of the source child between the two durable writes.
-      if (process.env.BATCH_FIXTURE_CRASH === 'yes') {
-        process.kill(process.pid, 'SIGKILL');
+      if (mode === 'stuck') return new Promise(() => {});
+      appendFileSync(destination, `${operationId}\n`, {
+        flush: true,
+        mode: 0o600,
+      });
+      if (mode === 'hold') {
+        // The test kills the process here: committed, but not recorded.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
       }
     },
   });
