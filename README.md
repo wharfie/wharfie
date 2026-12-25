@@ -41,8 +41,20 @@ data. See the [known issue and workarounds for v0.0.17](docs/guides/recipient-pr
 ## Find your next step
 
 - [Quickstart](docs/guides/quickstart.md) — see how the hello-world CLI and its manifest fit together.
-- [Bring an existing CLI](docs/guides/existing-cli.md) — use `wharfie app init` from a development build, then optionally add a workflow.
 - [Installation](docs/guides/installation.md) — choose a builder, target, and release channel. The preview is separate from npm's `latest`.
-- [CLI and runtime reference](docs/guides/cli-reference.md) — package an app, operate a service, or inspect and recover work.
+- [CLI and runtime reference](docs/guides/cli-reference.md) — look up commands in the development checkout.
 - [Contributing](contributing/contributing.md) · [Roadmap](ROADMAP.md) · [Architecture decisions](docs/architecture/decisions/README.md) · [Implementation checkpoints](llm/checkpoints/)
 - [Give preview feedback](https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml)
+
+## New in source
+
+Use a [development checkout](docs/README.md#in-the-development-checkout) for
+these features. `v0.0.18` was tagged but never published; `v0.0.17` is still
+the [published preview](ROADMAP.md#release-state).
+
+- [Bring an existing CLI](docs/guides/existing-cli.md) with `wharfie app init` and optionally add a one-step workflow.
+- [Inspect work and schedules](docs/guides/operator-status.md) with `status` or [check an unattended worker](docs/guides/operator-status.md#check-an-unattended-worker) with `doctor`.
+- [Back up and restore a stopped packaged app](docs/guides/backup-restore.md), [drain work before an update](docs/guides/graceful-updates.md), or [roll back a deployment](docs/guides/remote-recovery.md#roll-back-a-settled-deployment).
+
+Checkout experiments (not generally available): [Rust resident and Linux comparison](experiments/rust-runtime/README.md)
+· [Trusted-node proof on one host](docs/guides/trusted-node-proof.md).

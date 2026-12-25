@@ -50,6 +50,7 @@ Node and npm versions:
 npm ci
 npm run verify:package
 npm run verify:provider-boundary
+version="$(node --print "require('./package.json').version")"
 mkdir -p /absolute/path/to/wharfie-handoff
 npm pack --ignore-scripts \
   --pack-destination /absolute/path/to/wharfie-handoff
@@ -57,10 +58,11 @@ npm pack --workspace @wharfie/aws --ignore-scripts \
   --pack-destination /absolute/path/to/wharfie-handoff
 ```
 
-The commands create two intentional handoff artifacts:
+Use the checkout version printed in the two filenames, even when it differs
+from the published preview:
 
-- `wharfie-wharfie-0.0.17.tgz` is the AWS-provider-free core builder.
-- `wharfie-aws-0.0.17.tgz` is the version-matched AWS companion.
+- `wharfie-wharfie-<version>.tgz` is the AWS-provider-free core builder.
+- `wharfie-aws-<version>.tgz` is the version-matched AWS companion.
 
 The verification commands create and remove their own temporary tarballs, npm
 caches, clean consumers, and relocated SEA proof. The final `npm pack` commands
@@ -68,12 +70,14 @@ write only to the explicit handoff directory.
 
 ## Build from the installed starter
 
-In a clean builder workspace, install core without bypassing package scripts:
+Switch to a clean builder workspace in the same shell. On a different builder,
+set `version` to the version from the handoff filenames first. Install core
+without bypassing package scripts:
 
 ```bash
 npm init -y
 npm install --no-audit --no-fund \
-  /absolute/path/to/wharfie-handoff/wharfie-wharfie-0.0.17.tgz
+  "/absolute/path/to/wharfie-handoff/wharfie-wharfie-${version}.tgz"
 
 cp -R node_modules/@wharfie/wharfie/examples/steady-file ./steady-file
 
@@ -94,8 +98,8 @@ install both handoff artifacts first when that outer operator must support AWS:
 
 ```bash
 npm install --no-audit --no-fund \
-  /absolute/path/to/wharfie-handoff/wharfie-wharfie-0.0.17.tgz \
-  /absolute/path/to/wharfie-handoff/wharfie-aws-0.0.17.tgz
+  "/absolute/path/to/wharfie-handoff/wharfie-wharfie-${version}.tgz" \
+  "/absolute/path/to/wharfie-handoff/wharfie-aws-${version}.tgz"
 
 ./node_modules/.bin/wharfie app package ./steady-file \
   --self-deployable \

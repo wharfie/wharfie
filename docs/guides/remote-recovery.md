@@ -5,6 +5,10 @@ the service does not replace that authority automatically. Use the packaged
 application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
+The published v0.0.17 preview includes the takeover commands. The wait
+described next and [deployment rollback](#roll-back-a-settled-deployment) are
+in the development checkout only.
+
 If `deployment recover` finds the selected service `starting` after takeover,
 it waits up to 60 seconds for the resident to prove readiness. A process that
 is running but has not yet recorded its startup can appear `degraded`; Wharfie
@@ -84,6 +88,8 @@ continues that update; the currently committed executable's `deployment recover`
 restores the committed release and clears the pending target.
 
 ## Roll back a settled deployment
+
+This command is in the development checkout, not the published v0.0.17 preview.
 
 If an update from A to B completed but B is faulty, run this with B's packaged
 controller (or another rollback-capable controller for the same app):

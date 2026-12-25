@@ -1,5 +1,7 @@
 # Start a workflow with a webhook
 
+Webhooks are in the development checkout, not the published v0.0.17 preview.
+
 The Wharfie worker can receive a POST directly and start a named workflow.
 Declare a route alongside `workflows` in `wharfie.app.js`. This example assumes
 your manifest already declares the `investigate` workflow:
@@ -67,13 +69,42 @@ export WHARFIE_WEBHOOK_TLS_KEY_FILE=/etc/wharfie/webhook-key.pem
 
 With these settings the same worker serves HTTPS. Point the sender at
 `https://<certificate-hostname>:8443/hooks/datadog`. DNS, a reachable port,
-and a trusted certificate are deployment inputs. For an installed systemd user
-service, supply these settings and tokens to the **service**, for example via
-an `EnvironmentFile` in a unit drop-in. Keep that file private and restart the
-service after rotation. `service install` does not copy your shell environment.
+and a trusted certificate are deployment inputs. Use a Linux host you manage:
+the hosts that Wharfie creates on AWS and Hetzner accept only SSH, and Wharfie
+treats any other inbound rule as a conflict.
 
 The listener accepts UTF-8 `application/json` up to 64 KiB, at most 64 levels
 deep. Bad credentials return `401`; unknown paths `404`; wrong methods `405`;
 invalid input or missing delivery ID `400`; oversized bodies `413`; unsupported
 media types `415`. A `503` means admission could not be confirmed: retry with
 the same delivery key and input.
+
+## Configure an installed Linux service
+
+`service install` does not copy your shell environment. **Don't add a systemd
+drop-in to the Wharfie unit.** With one present, `service status` reports
+`degraded`, and `start`, `stop`, `restart`, `update` and `uninstall` refuse to run.
+
+Use a dedicated service account: every service its systemd user manager
+starts inherits these values. As that account, create a private
+[`environment.d`](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html)
+file. This example configures loopback HTTP for an installed app:
+
+```sh
+umask 077
+mkdir -p ~/.config/environment.d
+cat > ~/.config/environment.d/60-wharfie-webhook.conf <<EOF
+WHARFIE_WEBHOOK_PORT=8443
+WHARFIE_WEBHOOK_TOKEN_DATADOG=$(openssl rand -hex 32)
+EOF
+systemctl --user daemon-reload
+./my-app wharfie service restart --json
+```
+
+Configure the sender with the token from that file. Add the host and TLS
+settings to the same file for HTTPS. Repeat the last two commands after
+changing a token.
+
+Repository tests don't cover this setup with a live systemd manager. Before
+relying on it, send one request with a bad token and one with the right token,
+and expect `401` and `202`.

@@ -1,14 +1,16 @@
 # CLI and runtime reference
 
 For a first run, start with the [hello-world quickstart](quickstart.md).
-This reference covers the source CLI and the operator commands embedded in a
-packaged application. `wharfie app` works on a source project; `wharfie ops`
+This reference follows the **development checkout**. See [what changed](../README.md#in-the-development-checkout)
+since the [published v0.0.17 preview](recipient-preview.md).
+
+`wharfie app` works on a source project; `wharfie ops`
 operates durable work from source. In a packaged executable, ordinary arguments
 belong to your application. `<app> wharfie …` selects its operator commands.
 
 - [Create an app](#create-an-app) or [package it](#package-the-app).
-- [Start a workflow](#start-a-durable-workflow) or [run a local resident](#run-a-local-resident).
-- [Check worker readiness, outstanding work and schedules](operator-status.md).
+- [Start a workflow](#start-a-durable-workflow), [trigger one from a webhook](workflow-webhooks.md), or [run a local resident](#run-a-local-resident).
+- [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
 - [Back up a stopped packaged app and restore it after machine loss](backup-restore.md).
 - [Inspect runs and output](#inspect-runs-and-output) or [reconcile an uncertain effect](#reconcile-an-uncertain-effect).
@@ -657,7 +659,7 @@ lingering:
 <app> wharfie service install
 <app> wharfie service status --json
 <desired-app> wharfie service converge
-<next-app> wharfie service update
+<next-app> wharfie service update [--drain]
 <next-app> wharfie service rollback
 <next-app> wharfie service recover
 <selected-app> wharfie service prune --json
@@ -780,7 +782,8 @@ because it cannot be distinguished from a stale retry. If target activation
 definitively fails, Wharfie restores the source.
 
 For a busy installed service use [`service update --drain`](graceful-updates.md)
-from the target SEA, or `deployment update --drain` for a journal-owned guest.
+from the target SEA, or `deployment update --drain` for a journal-owned guest
+(both require the development checkout; published v0.0.17 predates `--drain`).
 Both releases must support managed drains. Accepted runs continue on the
 source. A timeout or blocked run leaves admission paused for explicit retry.
 
@@ -1333,7 +1336,10 @@ destination; the receipt deliberately makes no `created` or `reused` claim.
 
 Build an application with `wharfie app package --self-deployable` to run
 these AWS and Hetzner deployment commands through its executable. This remains
-an experimental operator surface with focused automated evidence.
+an experimental operator surface with focused automated evidence. The published
+v0.0.17 preview includes `preview`, `apply`, `status`, `update` (without
+`--drain`), `recover`, `exec`, `coordinator`, and `destroy`; `update --drain`
+and `deployment rollback` require the development checkout.
 
 ```text
 <app> wharfie deployment preview --deployment <logical-id> --provider aws --region <region> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
@@ -1341,10 +1347,12 @@ an experimental operator surface with focused automated evidence.
 <app> wharfie deployment apply --deployment <logical-id> --provider aws --region <region> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment apply --deployment <logical-id> --provider hetzner --location <name> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
-<next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json] [--drain]
 <app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
+<app> wharfie deployment coordinator inspect --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment coordinator takeover --deployment-instance <id> [--data-root <absolute>] --inspection-file <local-path> --coordinator-id <stable-id> --request-id <stable-id> --confirm-authority-replacement [--json]
 <app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]
 ```
 
