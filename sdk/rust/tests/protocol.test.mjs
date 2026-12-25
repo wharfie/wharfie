@@ -1,0 +1,438 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import test from 'node:test';
+
+import {
+  attempt,
+  cancelFrame,
+  decode,
+  encode,
+  launch,
+  parseStrict,
+  startFrame,
+} from './host.mjs';
+
+const GUEST = 'conformance-guest';
+const ACTIVITY = { WHARFIE_NATIVE_MODE: 'activity' };
+const MAP = { WHARFIE_NATIVE_MODE: 'map' };
+
+test('typed values cross unchanged', async () => {
+  const input = {
+    text: 'é\n"\\\u2028😀',
+    numbers: [0, -1, 0.1, 1e-7, 5e-324, Number.MAX_SAFE_INTEGER, 1.5e10],
+    nested: { empty: {}, list: [[], null, true] },
+    '': 'a:b',
+  };
+  for (const value of [input, null, false, 0, '', []]) {
+    const { terminal, logs } = await attempt(GUEST, startFrame('echo', value));
+    assert.equal(terminal.type, 'completed');
+    assert.equal(terminal.sequence, 1);
+    assert.deepEqual(terminal.result, value);
+    assert.deepEqual(logs, []);
+  }
+  const { terminal } = await attempt(GUEST, startFrame('numbers'));
+  assert.deepEqual(terminal.result, [
+    1,
+    1e-7,
+    0.1,
+    5e-324,
+    Number.MIN_SAFE_INTEGER,
+  ]);
+});
+
+test('the context carries every host identity and separate metadata', async () => {
+  const deadlineUnixMs = Date.now() + 60_000;
+  const metadata = { attemptId: 'not-the-attempt' };
+  const start = startFrame('context', null, {
+    attemptId: '\u{1F600}'.repeat(128), // Exactly 512 bytes.
+    caller: { metadata },
+    deadlineUnixMs,
+  });
+  const { terminal } = await attempt(GUEST, start);
+  assert.deepEqual(terminal.result, {
+    ids: [
+      start.revisionId,
+      'context',
+      'run-1',
+      'invocation-1',
+      start.attemptId,
+      'fence-1',
+    ],
+    deadline: deadlineUnixMs,
+    metadata,
+  });
+  const without = await attempt(GUEST, startFrame('context'));
+  assert.equal(without.terminal.result.deadline, null);
+});
+
+test('a failed handler reports a typed error and still exits 0', async () => {
+  const { terminal } = await attempt(GUEST, startFrame('denied'));
+  assert.equal(terminal.type, 'failed');
+  assert.deepEqual(terminal.error, {
+    code: 'quota-exceeded',
+    name: 'QuotaError',
+    message: 'Too many é.',
+    details: { limit: 3 },
+  });
+});
+
+test('input of another type fails before the handler', async () => {
+  for (const input of [null, {}, { count: -1 }, { count: 1, extra: 2 }]) {
+    const { terminal } = await attempt(GUEST, startFrame('typed', input));
+    assert.equal(terminal.type, 'failed');
+    assert.equal(terminal.error.code, 'invalid-input');
+  }
+  const { terminal } = await attempt(GUEST, startFrame('typed', { count: 1 }));
+  assert.deepEqual(terminal.result, { count: 1 });
+});
+
+test('logs are ordered from 1 and share the sequence with the terminal', async () => {
+  const { logs, terminal } = await attempt(GUEST, startFrame('logs'));
+  assert.deepEqual(
+    logs.map(({ sequence, level, message, fields }) => [
+      sequence,
+      level,
+      message,
+      fields,
+    ]),
+    [
+      [1, 'trace', 'one', {}],
+      [2, 'debug', 'two', { n: 0.1 }],
+      [3, 'info', 'three\n\u2028"', { count: 3 }],
+      [4, 'warn', '', {}],
+      [5, 'error', 'five', {}],
+    ],
+  );
+  assert.equal(terminal.sequence, 6);
+});
+
+test('a rejected log leaves no gap', async () => {
+  const { logs, terminal } = await attempt(GUEST, startFrame('bad-logs'));
+  assert.deepEqual(
+    logs.map(({ sequence, message }) => [sequence, message]),
+    [[1, 'good']],
+  );
+  assert.equal(terminal.sequence, 2);
+  assert.deepEqual(terminal.result, Array(6).fill('invalid-log'));
+});
+
+test('logs stop before a host would discard the attempt', async () => {
+  const many = await attempt(GUEST, startFrame('many-logs', 1));
+  assert.deepEqual(many.terminal.result, { sent: 255, code: 'log-limit' });
+  assert.equal(many.terminal.sequence, 256);
+  const large = await attempt(GUEST, startFrame('many-logs', 500_000));
+  assert.deepEqual(large.terminal.result, { sent: 6, code: 'log-limit' });
+  assert.ok(large.stdout.length < 3 * 1024 * 1024);
+});
+
+test('printing and child processes cannot reach the frames', async () => {
+  const { logs, terminal, stdout, stderr } = await attempt(
+    GUEST,
+    startFrame('noisy'),
+  );
+  assert.equal(terminal.result, 3);
+  assert.equal(logs.length, 1);
+  assert.ok(!stdout.includes('secret'));
+  for (const text of ['line', 'without newline', 'child', 'at exit']) {
+    assert.ok(stderr.includes(`secret ${text}`), text);
+  }
+});
+
+test('a child cannot consume a cancellation', async () => {
+  // The child reads its stdin to the end before the handler looks.
+  const { terminal, stderr } = await attempt(GUEST, startFrame('child-reads'), {
+    cancel: 'after-log',
+  });
+  assert.equal(terminal.type, 'cancelled');
+  assert.match(stderr, /^child read 0 bytes$/mu);
+});
+
+test('a process left behind does not hold stdout open', async (t) => {
+  const { child, output } = launch(GUEST, [], ACTIVITY);
+  child.stdin.write(encode(startFrame('orphan')));
+  await once(child.stdout, 'end');
+  const [terminal] = decode(Buffer.concat(output));
+  t.after(() => {
+    child.stderr.destroy();
+    process.kill(terminal.result, 'SIGKILL');
+  });
+  // Throws if the process has already exited and closed the pipe by itself.
+  process.kill(terminal.result, 0);
+});
+
+test('a panic is a protocol failure without its message', async () => {
+  const { logs, terminal, stdout, stderr } = await attempt(
+    GUEST,
+    startFrame('panics'),
+  );
+  assert.equal(logs.length, 1);
+  assert.equal(terminal.type, 'protocol-failed');
+  assert.ok(!stdout.includes('secret'));
+  assert.ok(!stderr.includes('secret'));
+  assert.match(stderr, /panicked at .*main\.rs:\d+/u);
+});
+
+test('an unusable result or error is a protocol failure', async () => {
+  for (const activity of [
+    'nan',
+    'negative-zero',
+    'unsafe-integer',
+    'large-float',
+    'duplicate',
+    'large',
+    'large-frame',
+    'not-registered',
+  ]) {
+    const { terminal } = await attempt(GUEST, startFrame(activity));
+    assert.equal(terminal.type, 'protocol-failed', activity);
+    assert.equal(terminal.sequence, 1);
+  }
+  for (const input of ['code', 'name', 'details', 'message']) {
+    const { terminal } = await attempt(GUEST, startFrame('bad-error', input));
+    assert.equal(terminal.type, 'protocol-failed', input);
+  }
+});
+
+test('a cancellation that arrives with the start prevents the handler', async () => {
+  for (const activity of ['cooperative', 'oblivious', 'not-registered']) {
+    const { logs, terminal } = await attempt(GUEST, startFrame(activity, 1), {
+      cancel: 'with-start',
+    });
+    assert.deepEqual(logs, []);
+    assert.equal(terminal.type, 'cancelled');
+  }
+});
+
+test('a cancellation during the handler decides its outcome', async () => {
+  for (const [activity, input] of [
+    ['cooperative', null],
+    ['stubborn', null],
+    ['oblivious', 300],
+  ]) {
+    const { logs, terminal, stderr } = await attempt(
+      GUEST,
+      startFrame(/** @type {string} */ (activity), input),
+      { cancel: 'after-log' },
+    );
+    assert.equal(logs.length, 1);
+    assert.equal(terminal.type, 'cancelled', activity);
+    assert.equal(terminal.sequence, 2);
+    if (activity !== 'oblivious') assert.match(stderr, /saw Cancelled/u);
+  }
+});
+
+test('frames may arrive one byte at a time', async () => {
+  const { terminal } = await attempt(GUEST, startFrame('cooperative'), {
+    cancel: 'after-log',
+    split: 1,
+  });
+  assert.equal(terminal.type, 'cancelled');
+});
+
+test('a deadline before, during or after the handler decides its outcome', async () => {
+  const past = await attempt(
+    GUEST,
+    startFrame('oblivious', 0, { deadlineUnixMs: 1 }),
+  );
+  assert.deepEqual(past.logs, []);
+  assert.equal(past.terminal.type, 'deadline-exceeded');
+
+  for (const [activity, input] of [
+    ['cooperative', null],
+    ['stubborn', null],
+    ['oblivious', 1300],
+  ]) {
+    const deadlineUnixMs = Date.now() + 1000;
+    const { logs, terminal, stderr } = await attempt(
+      GUEST,
+      startFrame(/** @type {string} */ (activity), input, { deadlineUnixMs }),
+    );
+    assert.equal(logs.length, 1);
+    assert.equal(terminal.type, 'deadline-exceeded', activity);
+    assert.ok(Date.now() >= deadlineUnixMs);
+    if (activity !== 'oblivious') assert.match(stderr, /saw DeadlineExceeded/u);
+  }
+  const { terminal } = await attempt(
+    GUEST,
+    startFrame('oblivious', 0, { deadlineUnixMs: Date.now() + 60_000 }),
+  );
+  assert.equal(terminal.type, 'completed');
+});
+
+test('a cancellation that has arrived outranks a passed deadline', async () => {
+  // The host accepted it first, and then accepts no deadline outcome.
+  const { terminal } = await attempt(
+    GUEST,
+    startFrame('oblivious', 0, { deadlineUnixMs: 1 }),
+    { cancel: 'with-start' },
+  );
+  assert.equal(terminal.type, 'cancelled');
+});
+
+test('closing stdin is not a cancellation', async () => {
+  const { child, exited } = launch(GUEST, [], ACTIVITY);
+  child.stdin.end(encode(startFrame('oblivious', 100)));
+  const { status, stdout } = await exited;
+  assert.equal(status, 0);
+  assert.equal(decode(stdout).at(-1)?.type, 'completed');
+});
+
+test('an invalid control frame is a protocol failure', async () => {
+  const cancel = cancelFrame();
+  const cases = {
+    'another attempt': encode(cancelFrame({ attemptId: 'attempt-2' })),
+    'an unknown field': encode(cancelFrame({ extra: 1 })),
+    'an incomplete reason': encode(cancelFrame({ reason: { code: 'x' } })),
+    'a second start': encode(startFrame('stubborn')),
+    'an unsolicited effect result': encode({
+      ...cancel,
+      type: 'effect-result',
+    }),
+    'two cancellations': Buffer.concat([encode(cancel), encode(cancel)]),
+    'a zero length': Buffer.alloc(4),
+    'an excessive length': Buffer.from([0, 16, 0, 1]),
+    'text lines': Buffer.from('cancel\n'),
+  };
+  for (const [name, bytes] of Object.entries(cases)) {
+    const { child, exited, output } = launch(GUEST, [], ACTIVITY);
+    child.stdin.write(encode(startFrame('stubborn')));
+    while (!output.length) await once(child.stdout, 'data');
+    child.stdin.write(bytes);
+    const { status, stdout, stderr } = await exited;
+    assert.equal(status, 0, name);
+    assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed', name);
+    assert.match(stderr, /saw ProtocolFailed/u, name);
+  }
+});
+
+test('an unfinished control frame never blocks or succeeds', async () => {
+  const bytes = encode(cancelFrame());
+  for (const end of [false, true]) {
+    for (const length of [1, 4, bytes.length - 1]) {
+      const { child, exited, output } = launch(GUEST, [], ACTIVITY);
+      child.stdin.write(encode(startFrame('oblivious', 100)));
+      while (!output.length) await once(child.stdout, 'data');
+      child.stdin.write(bytes.subarray(0, length));
+      if (end) child.stdin.end();
+      const { status, stdout } = await exited;
+      assert.equal(status, 0);
+      assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed');
+    }
+  }
+});
+
+test('an invalid start produces no frame', async () => {
+  const valid = startFrame('echo');
+  const text = JSON.stringify(valid);
+  const cases = {
+    'no bytes': Buffer.alloc(0),
+    'a partial header': Buffer.from([0, 0]),
+    'a truncated frame': encode(valid).subarray(0, -1),
+    'a zero length': Buffer.alloc(4),
+    'an excessive length': Buffer.from([0, 16, 0, 1]),
+    'text without a length': Buffer.from(text),
+    'invalid UTF-8': Buffer.from([0, 0, 0, 3, 0x22, 0xff, 0x22]),
+    'two values': encode(`${text} ${text}`),
+    'a repeated key': encode(text.replace('{', '{"runId":"run-1",')),
+    'an escaped repeated key': encode(
+      text.replace('null', '{"a":1,"\\u0061":1}'),
+    ),
+    'negative zero': encode(text.replace('null', '-0')),
+    'an unsafe integer': encode(text.replace('null', '9007199254740993')),
+    'a cancellation first': encode(cancelFrame()),
+    'an unknown field': encode({ ...valid, extra: 1 }),
+    'another version': encode({ ...valid, protocolVersion: 2 }),
+    'another protocol': encode({ ...valid, protocol: 'other' }),
+    'a zero deadline': encode({ ...valid, deadlineUnixMs: 0 }),
+    'a null deadline': encode({ ...valid, deadlineUnixMs: null }),
+    'a fractional deadline': encode({ ...valid, deadlineUnixMs: 1.5 }),
+    'an unsafe activity ID': encode({ ...valid, activityId: 'Echo' }),
+    'a noncanonical revision': encode({
+      ...valid,
+      revisionId: `wrv1_${'A'.repeat(42)}B`,
+    }),
+    'an empty fence': encode({ ...valid, fencingToken: '' }),
+    'an oversized run ID': encode({ ...valid, runId: 'é'.repeat(257) }),
+    'an unknown caller field': encode({
+      ...valid,
+      caller: { metadata: {}, extra: 1 },
+    }),
+    ...Object.fromEntries(
+      Object.keys(valid).map((key) => [
+        `no ${key}`,
+        encode({ ...valid, [key]: undefined }),
+      ]),
+    ),
+  };
+  for (const [name, bytes] of Object.entries(cases)) {
+    const { child, exited } = launch(GUEST, [], ACTIVITY);
+    child.stdin.end(bytes);
+    const { status, stdout, stderr } = await exited;
+    assert.equal(status, 1, name);
+    assert.equal(stdout.length, 0, name);
+    assert.match(stderr, /^wharfie-app: /u, name);
+  }
+});
+
+test('exiting inside a handler leaves no terminal', async () => {
+  const { child, exited } = launch(GUEST, [], ACTIVITY);
+  child.stdin.write(encode(startFrame('exits')));
+  const { status, stdout } = await exited;
+  assert.equal(status, 0);
+  assert.equal(stdout.length, 0);
+});
+
+test('a host that stops reading gets no success status', async () => {
+  const { child, exited } = launch(GUEST, [], ACTIVITY);
+  child.stdout.destroy();
+  child.stdin.write(encode(startFrame('oblivious', 0)));
+  assert.equal((await exited).status, 1);
+});
+
+test('the mapper receives the exact arguments and prints one value', async () => {
+  const args = ['--help', '', '--', 'a b', '$HOME', 'é'];
+  const { status, stdout, stderr } = await launch(GUEST, args, MAP).exited;
+  assert.equal(status, 0);
+  assert.deepEqual(parseStrict(stdout), { args });
+  assert.equal(stderr, 'secret line\n');
+});
+
+test('a failed mapping prints no input', async () => {
+  for (const [flag, status, message] of [
+    ['--fail', 1, 'Usage: guest'],
+    ['--unsafe', 1, 'Workflow input must be exact JSON.'],
+    ['--large', 1, 'Workflow input must be exact JSON.'],
+    ['--panic', 101, 'panicked at'],
+  ]) {
+    const mapped = await launch(GUEST, [String(flag)], MAP).exited;
+    assert.equal(mapped.status, status);
+    assert.equal(mapped.stdout.length, 0);
+    assert.ok(mapped.stderr.includes(`wharfie-app: ${message}`));
+    assert.ok(!mapped.stderr.includes('secret panic'));
+  }
+});
+
+test('only the mode variable selects a role', async () => {
+  const cli = await launch(GUEST, ['activity', '--map', '']).exited;
+  assert.equal(cli.status, 7);
+  assert.equal(cli.stdout.toString(), '["activity", "--map", ""]\n');
+
+  for (const mode of ['', 'cli', 'ACTIVITY']) {
+    const { status, stdout } = await launch(GUEST, [], {
+      WHARFIE_NATIVE_MODE: mode,
+    }).exited;
+    assert.equal(status, 1);
+    assert.equal(stdout.length, 0);
+  }
+  const extra = launch(GUEST, ['argument'], ACTIVITY);
+  extra.child.stdin.write(encode(startFrame('echo')));
+  const { status, stdout } = await extra.exited;
+  assert.equal(status, 1);
+  assert.equal(stdout.length, 0);
+
+  for (const env of [{}, MAP]) {
+    const { status, stdout } = await launch('verify-digest', [], env).exited;
+    assert.equal(status, 1);
+    assert.equal(stdout.length, 0);
+  }
+});

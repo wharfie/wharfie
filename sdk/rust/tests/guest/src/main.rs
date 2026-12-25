@@ -1,7 +1,7 @@
 //! Good and bad handlers for the protocol tests in `sdk/rust/tests`.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,15 @@ fn noisy(_: Value, ctx: &Context) -> Reply {
     Ok(json!(child.ok().and_then(|status| status.code())))
 }
 
+/// Let a child read the inherited stdin before waiting for a cancellation.
+fn child_reads(input: Value, ctx: &Context) -> Reply<()> {
+    ctx.log(LogLevel::Info, "before the child", ())?;
+    let child = Command::new("/bin/cat").stdout(Stdio::piped()).spawn();
+    let output = child.and_then(Child::wait_with_output).expect("cat");
+    eprintln!("child read {} bytes", output.stdout.len());
+    cooperative(input, ctx)
+}
+
 /// A child left behind must not hold the host's pipe open.
 fn orphan(_: Value, _: &Context) -> Reply<u32> {
     let child = Command::new("/bin/sleep").arg("5").spawn();
@@ -206,6 +215,7 @@ fn main() -> ExitCode {
         .activity("bad-logs", bad_logs)
         .activity("many-logs", many_logs)
         .activity("noisy", noisy)
+        .activity("child-reads", child_reads)
         .activity("orphan", orphan)
         .activity("cooperative", cooperative)
         .activity("stubborn", stubborn)
