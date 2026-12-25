@@ -845,9 +845,12 @@ async function runAcceptance(options, dependencies) {
       }
       for (const name of ['report.json', 'cleanup-report.json']) {
         if (lstatSync(path.join(runDir, name), { throwIfNoEntry: false })) {
-          assert.deepEqual(readJson(runDir, name).cleanup, {
-            status: 'not-created',
-          });
+          // A failed retirement write can leave a diagnostic before the
+          // receipt exists. Recheck the persisted authority on this retry.
+          const { failure, ...prior } = readJson(runDir, name).cleanup;
+          assert.deepEqual(prior, { status: 'not-created' });
+          if (failure !== undefined)
+            assert.equal(failure.phase, 'prepare-removal');
         }
       }
     }
