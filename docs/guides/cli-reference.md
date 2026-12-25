@@ -1,14 +1,16 @@
 # CLI and runtime reference
 
 For a first run, start with the [hello-world quickstart](quickstart.md).
-This reference covers the source CLI and the operator commands embedded in a
-packaged application. `wharfie app` works on a source project; `wharfie ops`
+This reference follows the **development checkout**. See [what changed](../README.md#in-the-development-checkout)
+since the [published v0.0.17 preview](recipient-preview.md).
+
+`wharfie app` works on a source project; `wharfie ops`
 operates durable work from source. In a packaged executable, ordinary arguments
 belong to your application. `<app> wharfie …` selects its operator commands.
 
 - [Create an app](#create-an-app) or [package it](#package-the-app).
 - [Start a workflow](#start-a-durable-workflow) or [run a local resident](#run-a-local-resident).
-- [Check worker readiness, outstanding work and schedules](operator-status.md).
+- [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
 - [Back up a stopped packaged app and restore it after machine loss](backup-restore.md).
 - [Inspect runs and output](#inspect-runs-and-output) or [reconcile an uncertain effect](#reconcile-an-uncertain-effect).

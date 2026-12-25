@@ -110,13 +110,15 @@ exercises both clean installs, keeps the canonical core install within its
 dependency and 85 MiB limits, and runs a provider-enabled SEA after hiding its
 source install and clearing `PATH`.
 
-`wharfie app package --self-deployable` creates an application SEA whose
-packaged deployment surface has AWS and Hetzner `preview`, `apply`, `status`,
-`update`, `rollback`, `recover`, `exec`, and `destroy`:
+With the **development builder**, `wharfie app package --self-deployable`
+creates an application SEA with [deployment preview and apply](cli-reference.md#try-the-experimental-deployment-lifecycle)
+and the commands below. The published v0.0.17 builder predates
+[managed drain](graceful-updates.md) and
+[deployment rollback](remote-recovery.md#roll-back-a-settled-deployment).
 
 ```text
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
-<next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<next-app> wharfie deployment update [--drain] --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
@@ -134,8 +136,8 @@ observation and the pinned guest's packaged `service status`. It creates or
 mutates neither local nor remote state and is app-bound rather than bound to
 the current outer SEA revision. Update activates the invoking SEA's exact
 embedded Linux release while retaining committed current authority until
-settlement. Recover resumes only the exact apply, update/repair, or destroy
-frontier selected by the journal; during a failed update, the committed-current
+settlement. Recover follows the journal's recorded apply, update, rollback,
+repair or destroy operation; during a failed update, the committed-current
 SEA may reconverge current and abandon the target before a later update.
 Destroy reads only embedded app identity plus exact durable local deployment
 authority. Its journal supplies the bound provider and location, so destroy
@@ -146,8 +148,8 @@ deployment command. AWS preview/apply requires it before embedded payload
 reads. AWS status and destroy require it only after the local journal identifies
 AWS and before provider observation or mutation. Recover requires it for AWS
 apply phases and AWS destruction, but not for active release repair/restore or
-an already destroyed journal. Update and exec are provider-neutral. Help and
-every Hetzner path remain available without the companion.
+an already destroyed journal. Update, rollback and exec are provider-neutral.
+Help and every Hetzner path remain available without the companion.
 
 The AWS path requires suitable default-VPC public-network prerequisites;
 Hetzner uses its public network and Wharfie creates no private network. Destroy

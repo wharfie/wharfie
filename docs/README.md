@@ -12,7 +12,8 @@ The published preview is
 [v0.0.17](https://github.com/wharfie/wharfie/releases/tag/v0.0.17), built from
 [`ea93520d91d9020d8a192fd1fa0fa5779d6e02ad`](https://github.com/wharfie/wharfie/commit/ea93520d91d9020d8a192fd1fa0fa5779d6e02ad).
 The guide pins the matching downloads and checksums. npm's `preview` channel is
-separate from `latest`; use the exact version when reporting results.
+separate from `latest`. The [v0.0.18 candidate](../ROADMAP.md#release-state)
+was never published. Use the exact version or source commit when reporting results.
 
 ## Find the right guide
 
@@ -23,7 +24,7 @@ separate from `latest`; use the exact version when reporting results.
 | Write your own application                         | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
 | Inspect and recover a crashed cloud deployment     | [Remote recovery](guides/remote-recovery.md)                                                    |
 | Operate an existing Linux service                  | [Single-host developer preview](guides/developer-preview.md)                                    |
-| Look up packaged commands and persistence behavior | [CLI and runtime reference](guides/cli-reference.md)                                            |
+| Look up source and packaged commands (development) | [CLI and runtime reference](guides/cli-reference.md)                                            |
 | Share what worked or where you got stuck           | [Preview feedback](https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml) |
 
 ## Preview boundaries
@@ -49,9 +50,28 @@ in this preview. The
 [handoff's evidence record](guides/recipient-preview.md#release-evidence) keeps
 these boundaries next to the version being tested.
 
+## In the development checkout
+
+These features came after v0.0.17. Use the [contributor toolchain](../contributing/contributing.md)
+and rebuild the application to get new packaged commands. `wharfie app` and
+`wharfie ops` run on the builder; `<app> wharfie …` runs the embedded operator.
+
+- [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with `app init`, then optionally add one durable operation.
+- [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.
+- [Supervise a local worker](guides/cli-reference.md#supervise-one-packaged-worker) or [hand off schedules](guides/cli-reference.md#pause-drain-and-switch-revisions) between revisions.
+- [Inspect worker status](guides/operator-status.md) — see which revision is serving, what blocks a switch and when schedules are due.
+- [Check resident health](guides/operator-status.md#check-an-unattended-worker) — use `doctor` for an unattended worker and `--require-supervisor` to check its local parent.
+- [Back up and restore](guides/backup-restore.md) — export a stopped app and recover to a new data root after fencing the original.
+- [Drain before updating](guides/graceful-updates.md) — let accepted work finish on the installed release before switching a service or deployment.
+- [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.
+
+**Experiments:** [compare the Rust resident with Node on Linux](../experiments/rust-runtime/README.md#paired-linux-proof)
+or [run the trusted-node proof](guides/trusted-node-proof.md). The latter
+uses separate processes on one host. See the [roadmap](../ROADMAP.md) for
+the evidence still needed before changing runtimes or enabling public failover.
+
 ## Maintainers and contributors
 
-- [Webhook-triggered workflows](guides/workflow-webhooks.md): start a named workflow with an authenticated POST (development checkout, after v0.0.17).
 - [Development validation](guides/development-validation.md): clean installs,
   required checks, and retained failure reports.
 - [Preview releases](guides/preview-release.md): package identity, provenance,
