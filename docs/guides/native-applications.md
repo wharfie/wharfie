@@ -95,7 +95,7 @@ One binary can fill every role. It tells them apart by `WHARFIE_NATIVE_MODE`:
 | ---------- | ------------------------------ | ---------------------- | ---------------------------------- |
 | _(unset)_  | `<app> …`                      | The caller's arguments | Yours                              |
 | `map`      | `<app> wharfie run` or `start` | Arguments after `--`   | One JSON value: workflow input     |
-| `activity` | A workflow step                | None                   | Reserved for the activity protocol |
+| `activity` | An activity attempt            | None                   | Reserved for the activity protocol |
 
 ### Ordinary commands
 
@@ -112,8 +112,8 @@ Your program runs as a child of the packaged executable:
   executable are forwarded once.
 - In a terminal, Ctrl-C and Ctrl-\ reach your program directly, so they aren't
   forwarded as well. To stop it from another shell, send `SIGTERM`.
-- Any other signal sent to the whole process group arrives twice, once directly
-  and once forwarded.
+- Otherwise, a signal from this list sent to the whole process group arrives
+  twice: once directly and once forwarded.
 - `nohup` doesn't protect it from `SIGHUP`. Start it with `setsid` or a service
   manager instead.
 
@@ -133,14 +133,17 @@ into absolute ones because activities run in a different directory.
 An activity starts with an empty environment apart from
 `WHARFIE_NATIVE_MODE=activity`, in a private directory that is removed
 afterwards. It reads its input from stdin and writes its result to stdout as
-[Activity Protocol](../../src/core/runtime/activity-protocol.js) v1 frames. Each
-frame is a 4-byte big-endian length followed by that many bytes of UTF-8 JSON.
-The first frame names the activity, so one binary can serve several. Its stderr
-is discarded.
+length-prefixed JSON frames. The first frame names the activity, so one binary
+can serve several. The [native activity protocol](native-activity-protocol.md)
+specifies the frames, logs, errors, cancellation and deadlines.
 
-Native activities run as workflow steps, with the same supervision as
-[local helpers](application-structure.md#run-a-supervised-local-helper).
-`wharfie app run` and `invokeActivity()` can't start one directly.
+An activity that reports a failure ends the run as `FAILED`. One that crashes or
+replies incorrectly may already have done its work, so the run becomes `BLOCKED`
+and Wharfie doesn't repeat it.
+
+Native activities always run in a supervised worker: in a workflow, through
+`wharfie app run <activity>`, `wharfie ops run --activity` and
+`<app> wharfie activity run`, or from Node with `invokeActivity()`.
 
 ## Mix native programs and Node
 
@@ -169,9 +172,10 @@ itself adds about 130 MB to the executable.
 
 Each use writes the embedded program to a new directory that only the current
 user can open, checks the stored bytes against the SHA-256 in the revision and
-then starts it. The copy is deleted when that use ends. Commands use the
-system's temporary directory. If it doesn't allow programs to run, set `TMPDIR`
-to a directory that does.
+then starts it. The copy is deleted when that use ends. All copies go under the
+system's temporary directory. Set `TMPDIR` to another directory if that one
+doesn't allow programs to run, or if its path contains `=`, which activities
+can't use.
 
 `SIGKILL` gives the packaged executable no chance to clean up:
 
@@ -189,6 +193,7 @@ Leftover copies are never reused. Delete them once no process is using them.
 
 After `npm ci`, run `npm run verify:native-app` on macOS arm64 or glibc Linux
 with a C compiler. It installs a packed builder, compiles two small programs,
-packages them with a TypeScript activity, moves only the executable and checks
-arguments, streams, exit status, signals, durable replay and cleanup with an
-empty `PATH`.
+packages them with a TypeScript activity and moves only the executable. With an
+empty `PATH` it checks arguments, streams, exit status and mapping. It then stops
+a workflow at a timer and resumes it, and checks a reported failure, a crash, a
+cancellation and a killed host for leftover programs and processes.

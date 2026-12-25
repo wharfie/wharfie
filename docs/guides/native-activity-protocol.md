@@ -1,8 +1,9 @@
 # Native activity protocol
 
 This describes how a program written in any language runs as one Wharfie
-activity attempt on macOS or Linux. Use it to write an SDK or a generated
-adapter. The frames are
+activity attempt on macOS or Linux. Use it to write an SDK or a program that
+speaks the protocol itself. To declare and package that program, see
+[native applications](native-applications.md). The frames are
 [Activity Protocol v1](../architecture/decisions/0010-versioned-activity-attempt-protocol.md);
 supervision extends
 [local helpers](../architecture/decisions/0044-supervised-local-activity-helpers.md).
@@ -75,7 +76,9 @@ shows [the failure's category](cli-reference.md), such as
 
 ## Adapter
 
-`src/core/lib/code-execution/native-activity.js` is internal and bundles
+Packaging a [`wharfie.app.json`](native-applications.md) generates the adapter,
+so applications don't write one. It is built on
+`src/core/lib/code-execution/native-activity.js`, which is internal and bundles
 without other Wharfie modules:
 
 ```js
