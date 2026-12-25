@@ -3,6 +3,7 @@
 This directory runs Wharfie's two-provider [operational soak](../../docs/guides/operational-soak.md) unattended from one disposable EC2 controller, so the proof does not depend on a laptop staying awake. Run every command below from this directory. Each campaign uses a new private state directory outside the repository; never reuse a failed campaign's state. All local AWS operations explicitly use profile `wharfie`, account `411430101559`, and region `us-east-2`. The controller uses its scoped, rotating instance role; laptop SSO credentials are never copied.
 
 The candidate version and full commit are parameters. The same commit, `sourceCommit`, supplies both the acceptance harness and the candidate's package bytes: bootstrap fetches the harness at `sourceCommit` and runs `npm ci` there, so a candidate is judged by its own commit's harness. Every bootstrap attempt clones a fresh checkout; nothing from an earlier attempt is reused. Before handing the tree to the install user, bootstrap does two things as root:
+
 - It runs git once on that fresh clone and records every tracked path in `/opt/wharfie-soak/harness-manifest.json`, which is outside the checkout. Each entry has its kind (file, executable or symlink) and SHA-256.
 - It deletes the checkout's `.git`.
 
@@ -70,10 +71,12 @@ Guest SSH ingress is limited to the controller EIP `/32` by the runner (`--allow
 ## OS maintenance on the controller
 
 Bootstrap closes the one automatic path known to have restarted the supervisor: Ubuntu's daily APT run, followed by needrestart's automatic restart of services. It does two things, for the controller's whole life:
+
 - It masks `apt-daily.timer`, `apt-daily-upgrade.timer` and their two services, and disables `unattended-upgrades.service`, so the stock daily APT update and upgrade no longer run.
 - It installs `/etc/needrestart/conf.d/wharfie-soak.conf`, which contains exactly `$nrconf{override_rc}->{qr(^wharfie-soak\.service$)} = 0;`. needrestart matches each `override_rc` regex against the unit name, so its automatic mode, as run by the apt hook, does not restart this unit. That holds even after a package installed by hand over SSM; an interactive needrestart user can still select the unit.
 
 This is not a freeze of all OS maintenance. Known paths it does not block:
+
 - snap refreshes, including the snap-packaged SSM agent on images that use it;
 - Ubuntu Pro and ESM activity;
 - fwupd metadata refresh;
@@ -84,6 +87,7 @@ This is not a freeze of all OS maintenance. Known paths it does not block:
 None of these is known to restart this locally installed unit. On 2026-11-27 the stock `apt-daily-upgrade` run upgraded `libexpat1`, which `python3` maps. needrestart then restarted `wharfie-soak.service`, and the stop failed both full soaks 2 h 18 m in, while Wharfie stayed healthy.
 
 Leaving the daily APT run off is acceptable here. The controller is disposable: it lives at most the soak length plus six hours (54 or 78 h), boots the newest pinned Ubuntu image selected by the fresh preflight at `prepare`, and its security group has no inbound rules. A security update that lands during a campaign waits for the next campaign's image. Before writing `bootstrap-ready.json`, bootstrap verifies all of this and fails if any check does not hold:
+
 - `systemctl show` answers for every unit. A lookup failure refuses; it is never read as "off".
 - Each of the four units is exactly `LoadState=masked`, `UnitFileState=masked` and `ActiveState` `inactive` (or `failed`, which is not running).
 - `unattended-upgrades.service` is absent (`not-found`), or loaded with `disabled` or `masked` and `inactive`. Any other state refuses, including `enabled-runtime`, `static`, `activating` and `deactivating`.
@@ -102,6 +106,7 @@ The guests are unaffected and left unchanged. Their Wharfie resident is a system
 The supervisor now sleeps until the next anchored observation instead of repeatedly invoking `--resume --step` and reuploading unchanged reports. The wait is monotonic-bounded and rejects backwards wall time. Each actual observation still starts a fresh controller process; no existing run directory is recreated.
 
 Every run attempts to retain fsynced lifecycle metadata: child start/exit, termination request, escalation, fixed deadline values, first signal/stop reason, and wall/monotonic timestamps. Raw exception strings and credential values are excluded. A SIGTERM, SIGINT or SIGHUP is recorded as the fixed cause `signal-SIGTERM`, `signal-SIGINT` or `signal-SIGHUP`. The handler only notes the first signal and wakes a watcher thread, which requests the stop; it takes no lock. At process start, before signal handling, locking, network or credential work, the supervisor binds its stop record, `/var/lib/wharfie-soak/stop-<specSha256>.json`. Because the name is spec-specific, another campaign's record can never block it. A signal stops new launches the moment the handler runs, before any I/O completes. The watcher then sets the stop and writes the record (fsynced file, rename, fsynced directory). A failed write is printed as `stop-record-write-failed` and reported in diagnostics as `stopRecordFailed`; it is never ignored. The stop is also saved to `supervisor.json` as `stopReason` before any cleanup or export. The Hetzner token is fetched only when a Hetzner child needs it, so a failing parameter lookup affects only Hetzner work. A run ended early records one fixed `stopReason`, whether the run failed with an exception or its child was terminated:
+
 - a signal cause, or `full-build-start-deadline`, for a campaign stop;
 - `campaign-deadline` when the supervisor deadline passed;
 - `child-operation-timeout` when one child operation exceeded its own budget.
@@ -111,11 +116,13 @@ A cleanup child terminated by its budget records `cleanupStopReason`.
 **Only the first supervisor process ever started for a campaign may create runs.** At the end of a successful bootstrap, root publishes a one-shot creator token, `/var/lib/wharfie-soak/creator-token-<specSha256>`. Bootstrap deletes any stale token at entry, together with the readiness receipt. It issues a token at most once per spec: first it writes a durable, root-only record `/etc/wharfie-soak/creator-token-issued-<specSha256>`, atomically and fsynced, and while that record exists a re-run republishes only the readiness receipt.
 
 After reading `campaign.json` for the spec, and before signal handling, network calls or anything else, the supervisor makes three claims in order. The first that fails makes the process cleanup-only and stops the claim:
+
 - **In-boot latch:** `/run/wharfie-soak/started`, created exclusively on tmpfs, which is always writable. The unit's `RuntimeDirectory=wharfie-soak` with `RuntimeDirectoryPreserve=yes` keeps it across service restarts until a reboot. Because it comes first, a same-boot retry after any later failure, a full or unwritable state disk, say, is cleanup-only.
 - **Token:** the supervisor unlinks the token. An unlink needs only write permission on the state directory and no free space, and only one process can do it.
 - **Durable marker:** `/var/lib/wharfie-soak/first-start.json`, created exclusively (`O_CREAT|O_EXCL`), bound to `specSha256`, with the file and its directory fsynced.
 
 A reboot clears only the first; the marker still applies. A process is the creator only if it consumed the token, freshly created both latches and, before creating the marker, the state directory held no supervisor artifact. Supervisor artifacts are:
+
 - its summary and diagnostics (`supervisor*` other than the lock);
 - the marker;
 - stop records;
@@ -129,6 +136,7 @@ Inside the creator, the in-memory stop is the only thing that inhibits new work.
 **A supervisor crash or restart therefore ends the campaign, and a failed campaign stays failed.** A cleanup-only process never creates or resumes a run. It records the first recorded cause as `stopReason`, or `supervisor-restarted` if there is none, sets `restarted`, and finishes the campaign as `failed`. If `supervisor.json` is unreadable, it is kept as `supervisor.json.unreadable`, and cleanup proceeds from the run directories on disk (`summaryUnreadable`). To soak again, prepare a new campaign. `--repair-cleanup` never claims the marker.
 
 Both kinds of process end the same way:
+
 - **Inventory:** every run directory on disk without a settled, exported outcome is collected, including one whose outcome was never saved because the process died (`failureReason: outcome-not-saved`).
 - **Round-robin cleanup:** each round gives every such run one cleanup attempt before any retry, and before any proof upload. A slow or failing run therefore cannot take another run's first cleanup.
 - **Separate limits:** cleanup is capped at three attempts per run across all activations, and an attempt counts only once a cleanup child has started. A credential lookup failure or a spawn failure happens before any child exists. Either is retried with capped backoff (5 to 40 s) within the reserve, and if it persists it spends no attempt, so a later activation retries. The reserve is rechecked after every wait and again after the credential lookup, immediately before each cleanup spawn. Proof exports are not capped by the cleanup limit and are retried on every activation.
@@ -145,6 +153,10 @@ The independent EventBridge action stops only the exact controller at the fixed 
 
 For recovery, restart the same controller with its original EIP; stop the ordinary service, then use the existing `supervisor.py --repair-cleanup LABEL` command through SSM. This invokes only packaged cleanup for one of the four known labels and preserves the failed proof. Never rerun initial creation or widen guest ingress.
 
+`manualInventoryRequired: true` in a run outcome means the runner reported `manual-inventory-required` after an attempted apply with no journal. The run stays failed and cleanup stays outstanding: automatic retries remain capped, recovery files are exported, and `teardown` refuses. Keep the controller disk and EIP. Follow the [manual inventory steps](../../docs/guides/live-deployment-acceptance.md#receipts-and-interrupted-cleanup) and retry `--repair-cleanup` if the journal becomes available. Neither a missing journal nor a manual listing counts as a cleanup receipt.
+
+To confirm absence the supervisor and `teardown` require the run identity, a matching `retirement.json`, and the final runner report with a complete zero-count inventory for the provider and a removed workspace. A bare `absent` status does not suffice.
+
 ## Terminal collection and full owned cleanup
 
 After all terminal exports, collect and verify their hashes. Independently recheck both providers' exact guest IDs and ownership inventories using the collected run identities before deleting controller authority. The packaged cleanup receipts already include an independent provider inventory; a fresh operator-side check provides the final external confirmation.
@@ -154,6 +166,8 @@ python3 ops.py collect --state /absolute/private/new-campaign
 python3 ops.py teardown --state /absolute/private/new-campaign
 ```
 
-A run that fails in `package`, `verify-executable`, `local-cli`, or `preview` never created a guest. The runner records `applyAttempted: false` and cleanup status `not-created`. A failure in `preview-next` also precedes any mutation, but the runner has already recorded a deployment identity by then, so it is not accepted as never-created. Packaged cleanup then reports `not-created`, never `absent`, so the run cannot settle, and `teardown` refuses. Recover it with a reviewed manual teardown after a fresh read-only inventory of both providers. The supervisor settles such a run without packaged cleanup and records `neverCreated: true`, distinct from `cleanupVerifiedAbsent`, because nothing was observed absent. The run stays failed, and a failed rehearsal still prevents both soaks from starting.
+A failure in `package`, `verify-executable`, `local-cli`, or `preview` can settle as `neverCreated: true` when the receipts show `applyAttempted: false`, no deployment instance ID, cleanup status `not-created`, and a removed workspace. The supervisor leaves `cleanupVerifiedAbsent` false because no provider inventory established absence. The run stays failed, and a failed rehearsal still prevents both soaks from starting.
 
-`teardown` refuses any run with unverified guest absence/export. It accepts a never-created run only from that run's collected, hash-listed `run.json`, `report.json`, `retirement.json`, and cleanup report, and only when they show the run's provider and run ID, no apply attempt, no deployment identity, a failure in one of those phases, and a removed workspace. Before `teardown`, still take a fresh read-only inventory of both providers' owned resources, as the packaged cleanup receipts recommend. It removes only the exact tagged stack, verifies the controller instance, original root volume IDs, Elastic IP, security group, IAM roles/profile, Scheduler schedule/group, and campaign token are absent, and restores/verifies the retained bucket's TLS-only policy. It retains the private candidate/proof archive by default. `purge-proofs` is a separate operation: it verifies local proof hashes, bucket ownership, and the finite allowed key set before deleting the archive. Do not purge the fresh candidate's acceptance evidence as part of routine controller cleanup.
+By `preview-next` the runner has recorded a deployment instance ID. Even if apply never started, the runner's `not-created` receipt and removal of the local workspace do not settle that run. The supervisor leaves both flags false and `teardown` refuses. Preserve the collected evidence and take a fresh read-only inventory of both providers before a reviewed manual teardown.
+
+`teardown` checks the exported proof for each run. For a never-created run, it verifies the provider, run ID, failure phase and cleanup evidence in the collected, hash-listed `run.json`, `report.json`, `retirement.json`, and final cleanup report. Before `teardown`, still take a fresh read-only inventory of both providers' owned resources, as the packaged cleanup receipts recommend. It removes only the exact tagged stack, verifies the controller instance, original root volume IDs, Elastic IP, security group, IAM roles/profile, Scheduler schedule/group, and campaign token are absent, and restores/verifies the retained bucket's TLS-only policy. It retains the private candidate/proof archive by default. `purge-proofs` is a separate operation: it verifies local proof hashes, bucket ownership, and the finite allowed key set before deleting the archive. Do not purge the fresh candidate's acceptance evidence as part of routine controller cleanup.

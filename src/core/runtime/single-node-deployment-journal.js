@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
+import fs from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
@@ -71,7 +71,7 @@ const STORAGE_VERSION_DIRECTORY_NAME = 'v3';
 const JOURNAL_DIRECTORY_NAME = 'journal';
 const JOURNAL_FILE_PATTERN = /^journal-([0-9]{16})\.json$/u;
 const JOURNAL_TEMP_PATTERN =
-  /^\.journal-([0-9]{16})-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.tmp$/u;
+  /^\.journal-([0-9]{16})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/u;
 const SSH_FINGERPRINT_PATTERN = /^SHA256:([A-Za-z0-9+/]{43})$/u;
 const HETZNER_RESOURCE_ROLES = new Set(['firewall', 'primaryIp', 'server']);
 const HETZNER_DESTRUCTION_ROLES = Object.freeze([
@@ -2810,7 +2810,7 @@ export function createSingleNodeDeploymentJournalPaths(value) {
 }
 
 /**
- * @param {import('node:fs').Stats} stats - Filesystem stats.
+ * @param {import('node:fs').Stats|import('node:fs').BigIntStats} stats - Filesystem stats.
  * @param {'file'|'directory'} kind - Concrete required kind.
  * @param {number} uid - Required owner.
  * @param {number} mode - Exact private mode.
@@ -2863,7 +2863,7 @@ function assertSharedDirectoryStats(stats, uid) {
  * @param {boolean} [requirePrivate] - Whether exact 0700 is required.
  */
 async function syncDirectory(directory, uid, requirePrivate = true) {
-  const handle = await open(
+  const handle = await fs.open(
     directory,
     fsConstants.O_RDONLY |
       (fsConstants.O_DIRECTORY || 0) |
@@ -2880,6 +2880,18 @@ async function syncDirectory(directory, uid, requirePrivate = true) {
   } finally {
     await handle.close();
   }
+}
+
+const JOURNAL_DIRECTORY_SCAN_ATTEMPTS = 3;
+
+/** @param {unknown} error @returns {boolean} */
+function isDirectoryPathInvalidError(error) {
+  return (
+    hasCode(error, 'ENOENT') ||
+    hasCode(error, 'ENOTDIR') ||
+    hasCode(error, 'ELOOP') ||
+    hasCode(error, 'EMLINK')
+  );
 }
 
 /**
@@ -2900,7 +2912,7 @@ async function ensurePrivateTree(paths, uid) {
         directory === paths.sharedDirectories[0];
       let created = false;
       try {
-        const firstCreated = await mkdir(directory, {
+        const firstCreated = await fs.mkdir(directory, {
           recursive,
           mode: PRIVATE_DIRECTORY_MODE,
         });
@@ -2910,9 +2922,12 @@ async function ensurePrivateTree(paths, uid) {
       }
       let stats;
       try {
-        stats = await lstat(directory);
-      } catch {
-        throw new SingleNodeDeploymentJournalInvalidError();
+        stats = await fs.lstat(directory);
+      } catch (error) {
+        if (isDirectoryPathInvalidError(error)) {
+          throw new SingleNodeDeploymentJournalInvalidError();
+        }
+        throw error;
       }
       if (tier.requirePrivate) {
         assertPrivateStats(stats, 'directory', uid, PRIVATE_DIRECTORY_MODE);
@@ -2941,26 +2956,35 @@ async function ensurePrivateTree(paths, uid) {
  */
 async function inspectPrivateTree(paths, uid) {
   try {
-    await lstat(paths.journalRoot);
+    await fs.lstat(paths.journalRoot);
   } catch (error) {
     if (hasCode(error, 'ENOENT')) return false;
+    if (isDirectoryPathInvalidError(error)) {
+      throw new SingleNodeDeploymentJournalInvalidError();
+    }
     throw error;
   }
   for (const directory of paths.sharedDirectories) {
     let stats;
     try {
-      stats = await lstat(directory);
-    } catch {
-      throw new SingleNodeDeploymentJournalInvalidError();
+      stats = await fs.lstat(directory);
+    } catch (error) {
+      if (isDirectoryPathInvalidError(error)) {
+        throw new SingleNodeDeploymentJournalInvalidError();
+      }
+      throw error;
     }
     assertSharedDirectoryStats(stats, uid);
   }
   for (const directory of paths.privateDirectories) {
     let stats;
     try {
-      stats = await lstat(directory);
-    } catch {
-      throw new SingleNodeDeploymentJournalInvalidError();
+      stats = await fs.lstat(directory);
+    } catch (error) {
+      if (isDirectoryPathInvalidError(error)) {
+        throw new SingleNodeDeploymentJournalInvalidError();
+      }
+      throw error;
     }
     assertPrivateStats(stats, 'directory', uid, PRIVATE_DIRECTORY_MODE);
   }
@@ -2968,139 +2992,254 @@ async function inspectPrivateTree(paths, uid) {
 }
 
 /**
- * Read and authenticate one immutable generation file.
+ * Check whether listed generation files form a contiguous 0..N-1 prefix.
+ * @param {string[]} names
+ */
+function hasSequentialRecordNames(names) {
+  const recordNames = names
+    .filter((name) => JOURNAL_FILE_PATTERN.test(name))
+    .sort();
+  if (recordNames.length > SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS) {
+    return true;
+  }
+  for (let index = 0; index < recordNames.length; index += 1) {
+    if (Number(JOURNAL_FILE_PATTERN.exec(recordNames[index])?.[1]) !== index) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Bounded directory enumeration that tolerates transient non-atomic readdir
+ * duplicates or generation gaps during concurrent mutations.
+ * @param {string} root
+ * @param {boolean} requireSequential
+ */
+async function scanJournalDirectory(root, requireSequential) {
+  /** @type {string[]} */
+  let names = [];
+  for (let attempt = 0; attempt < JOURNAL_DIRECTORY_SCAN_ATTEMPTS; attempt++) {
+    names = await fs.readdir(root);
+    const unique = new Set(names).size === names.length;
+    if (unique && (!requireSequential || hasSequentialRecordNames(names))) {
+      return names;
+    }
+  }
+  return names;
+}
+
+/**
+ * Read exactly the authenticated length, including a trailing EOF check.
+ * @param {import('node:fs/promises').FileHandle} handle
+ * @param {bigint} size
+ */
+async function readRecordBytes(handle, size) {
+  if (size < 1n || size > BigInt(SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES)) {
+    throw new SingleNodeDeploymentJournalInvalidError();
+  }
+  const bytes = Buffer.alloc(Number(size));
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const { bytesRead } = await handle.read(
+      bytes,
+      offset,
+      bytes.byteLength - offset,
+      offset,
+    );
+    if (bytesRead === 0) throw new SingleNodeDeploymentJournalInvalidError();
+    offset += bytesRead;
+  }
+  const extra = await handle.read(Buffer.alloc(1), 0, 1, bytes.byteLength);
+  if (extra.bytesRead !== 0)
+    throw new SingleNodeDeploymentJournalInvalidError();
+  return bytes;
+}
+
+/**
+ * Read and authenticate one immutable generation file. The publishing writer
+ * may remove its temporary link once, even while the descriptor is open.
  * @param {string} filePath - Generation file.
  * @param {number} uid - Required owner.
- * @returns {Promise<{text: string, record: Readonly<Record<string, any>>, identity: Readonly<{dev: bigint, ino: bigint, nlink: number}>}>}
+ * @param {readonly {dev: bigint, ino: bigint}[]} temporaries
  */
-async function readRecordFile(filePath, uid) {
-  const handle = await open(
-    filePath,
-    fsConstants.O_RDONLY |
-      (fsConstants.O_NOFOLLOW || 0) |
-      fsConstants.O_NONBLOCK,
-  );
+async function readRecordFile(filePath, uid, temporaries) {
+  let handle;
   try {
-    const before = await handle.stat({ bigint: true });
-    assertPrivateStats(
-      /** @type {any} */ (before),
-      'file',
-      uid,
-      PRIVATE_FILE_MODE,
-      2,
+    handle = await fs.open(
+      filePath,
+      fsConstants.O_RDONLY |
+        (fsConstants.O_NOFOLLOW || 0) |
+        fsConstants.O_NONBLOCK,
     );
-    if (
-      before.size < 1n ||
-      before.size > BigInt(SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES)
-    ) {
+  } catch (error) {
+    if (hasCode(error, 'ELOOP') || hasCode(error, 'EMLINK')) {
       throw new SingleNodeDeploymentJournalInvalidError();
     }
-    const bytes = Buffer.alloc(Number(before.size));
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const { bytesRead } = await handle.read(
-        bytes,
-        offset,
-        bytes.byteLength - offset,
-        offset,
-      );
-      if (bytesRead === 0) {
+    throw error;
+  }
+  try {
+    let before = await handle.stat({ bigint: true });
+    assertPrivateStats(before, 'file', uid, PRIVATE_FILE_MODE, 2);
+    if (before.nlink === 2n) {
+      /** @param {{dev: bigint, ino: bigint}} temp */
+      const matches = (temp) =>
+        temp.dev === before.dev && temp.ino === before.ino;
+      if (!temporaries.some(matches)) {
+        // Directory enumeration isn't an atomic snapshot. A second link must
+        // either be authenticated on a fresh scan or have already gone away.
+        const root = path.dirname(filePath);
+        const refreshed = await inspectTemporaryFiles(
+          root,
+          uid,
+          await scanJournalDirectory(root, false),
+        );
+        if (!refreshed.some(matches)) {
+          const next = await handle.stat({ bigint: true });
+          if (
+            before.dev !== next.dev ||
+            before.ino !== next.ino ||
+            before.uid !== next.uid ||
+            before.mode !== next.mode ||
+            before.size !== next.size ||
+            before.mtimeNs !== next.mtimeNs
+          ) {
+            throw new SingleNodeDeploymentJournalInvalidError();
+          }
+          before = next;
+          assertPrivateStats(before, 'file', uid, PRIVATE_FILE_MODE);
+        }
+      }
+    }
+    let bytes;
+    for (;;) {
+      bytes = await readRecordBytes(handle, before.size);
+      const after = await handle.stat({ bigint: true });
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.uid !== after.uid ||
+        before.mode !== after.mode ||
+        before.size !== after.size ||
+        before.mtimeNs !== after.mtimeNs
+      ) {
         throw new SingleNodeDeploymentJournalInvalidError();
       }
-      offset += bytesRead;
+      if (before.nlink === 2n && after.nlink === 1n) {
+        // Unlink changes ctime. Require a stable reread on this same inode;
+        // starting at one link means this branch can only run once.
+        before = after;
+        continue;
+      }
+      if (before.nlink !== after.nlink || before.ctimeNs !== after.ctimeNs) {
+        throw new SingleNodeDeploymentJournalInvalidError();
+      }
+      break;
     }
-    const extra = Buffer.alloc(1);
-    const { bytesRead: extraBytes } = await handle.read(
-      extra,
-      0,
-      1,
-      bytes.byteLength,
-    );
-    const after = await handle.stat({ bigint: true });
-    if (
-      extraBytes !== 0 ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      before.mode !== after.mode ||
-      before.nlink !== after.nlink ||
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs
-    ) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
-    let text;
-    let parsed;
     try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      parsed = JSON.parse(text);
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      const record = validateSingleNodeDeploymentJournal(JSON.parse(text));
+      const canonical = `${JSON.stringify(sortCanonicalJsonValue(record))}\n`;
+      if (text !== canonical)
+        throw new SingleNodeDeploymentJournalInvalidError();
+      return record;
     } catch {
       throw new SingleNodeDeploymentJournalInvalidError();
     }
-    const record = validateSingleNodeDeploymentJournal(parsed);
-    const canonical = `${JSON.stringify(sortCanonicalJsonValue(record))}\n`;
-    if (text !== canonical) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
-    return {
-      text,
-      record,
-      identity: Object.freeze({
-        dev: before.dev,
-        ino: before.ino,
-        nlink: Number(before.nlink),
-      }),
-    };
-  } catch (error) {
-    if (error instanceof SingleNodeDeploymentJournalInvalidError) throw error;
-    throw new SingleNodeDeploymentJournalInvalidError();
   } finally {
     await handle.close();
   }
 }
 
 /**
- * Validate or reap bounded interrupted temporary publications.
- * @param {Readonly<Record<string, any>>} paths - Journal paths.
- * @param {number} uid - Required owner.
- * @param {string[]} names - Directory entries.
- * @param {boolean} reap - Whether safe temp names may be removed.
- * @returns {Promise<Readonly<{dev: bigint, ino: bigint}[]>>} - Remaining authenticated temporary links.
+ * Only a disappearing temp is benign; immutable generation names must never
+ * disappear. A stat racing that unlink can still succeed with no links left.
+ * @param {string} filePath
+ * @param {number} uid
  */
-async function inspectTemporaryFiles(paths, uid, names, reap) {
-  const temporaryNames = names.filter((name) =>
-    JOURNAL_TEMP_PATTERN.test(name),
-  );
-  if (temporaryNames.length > 16) {
+async function inspectTemporary(filePath, uid) {
+  let stats;
+  try {
+    stats = await fs.lstat(filePath, { bigint: true });
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return null;
+    throw error;
+  }
+  if (stats.nlink === 0n) return null;
+  assertPrivateStats(stats, 'file', uid, PRIVATE_FILE_MODE, 2);
+  if (stats.size > BigInt(SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES)) {
     throw new SingleNodeDeploymentJournalInvalidError();
   }
-  let removed = false;
-  /** @type {{dev: bigint, ino: bigint}[]} */
+  return stats;
+}
+
+/**
+ * Validate bounded temporary publications.
+ * @param {string} root - Journal directory.
+ * @param {number} uid - Required owner.
+ * @param {string[]} names - Directory entries.
+ */
+async function inspectTemporaryFiles(root, uid, names) {
+  const temporaryNames = names.filter(
+    (name) => !JOURNAL_FILE_PATTERN.test(name),
+  );
+  if (temporaryNames.length > 16 || new Set(names).size !== names.length) {
+    throw new SingleNodeDeploymentJournalInvalidError();
+  }
   const identities = [];
   for (const name of temporaryNames) {
-    const filePath = path.join(paths.journalRoot, name);
-    let stats;
-    try {
-      stats = await lstat(filePath);
-    } catch {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
-    assertPrivateStats(stats, 'file', uid, PRIVATE_FILE_MODE, 2);
-    if (stats.size > SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
-    if (reap) {
-      await unlink(filePath);
-      removed = true;
-    } else {
-      identities.push({
-        dev: BigInt(stats.dev),
-        ino: BigInt(stats.ino),
-      });
-    }
+    const match = JOURNAL_TEMP_PATTERN.exec(name);
+    if (!match) throw new SingleNodeDeploymentJournalInvalidError();
+    const filePath = path.join(root, name);
+    const stats = await inspectTemporary(filePath, uid);
+    if (!stats) continue;
+    identities.push({
+      filePath,
+      dev: stats.dev,
+      ino: stats.ino,
+      nlink: stats.nlink,
+      generation: Number(match[1]),
+    });
   }
-  if (removed) await syncDirectory(paths.journalRoot, uid);
-  return Object.freeze(identities);
+  return identities;
+}
+
+/** @param {string} filePath - Authenticated temporary path only. */
+async function unlinkTemporary(filePath) {
+  try {
+    await fs.unlink(filePath);
+    return true;
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+/**
+ * Reap only after validating the chain, and only temps that can no longer
+ * publish: already linked, or staged for a generation someone else claimed.
+ * Any other temp may belong to a live writer in this or another process, so it
+ * stays until its generation is claimed. Losing a spent temp cannot change its
+ * owner's outcome: a publisher ignores the missing link, and a loser still
+ * settles as a conflict.
+ * @param {string} root
+ * @param {number} uid
+ * @param {readonly {filePath: string, generation: number, dev: bigint, ino: bigint, nlink: bigint}[]} temps
+ * @param {number} recordCount
+ */
+async function reapTemporaryFiles(root, uid, temps, recordCount) {
+  let removed = false;
+  for (const temp of temps) {
+    if (temp.nlink === 1n && temp.generation >= recordCount) continue;
+    // Validating a long chain can take time. Never act on a replacement path.
+    const current = await inspectTemporary(temp.filePath, uid);
+    if (!current) continue;
+    if (current.dev !== temp.dev || current.ino !== temp.ino) {
+      throw new SingleNodeDeploymentJournalInvalidError();
+    }
+    if (await unlinkTemporary(temp.filePath)) removed = true;
+  }
+  if (removed) await syncDirectory(root, uid);
 }
 
 /**
@@ -3108,33 +3247,20 @@ async function inspectTemporaryFiles(paths, uid, names, reap) {
  * @param {Readonly<Record<string, any>>} paths - Journal paths.
  * @param {number} uid - Required owner.
  * @param {boolean} reapTemps - Whether to reap interrupted temp links.
+ * @param {{appId: string, deploymentInstanceId: string}} expectedIdentity - Store binding.
  * @returns {Promise<Readonly<Record<string, any>> | null>} - Latest record.
  */
-async function loadLatest(paths, uid, reapTemps) {
+async function loadLatest(paths, uid, reapTemps, expectedIdentity) {
   if (!(await inspectPrivateTree(paths, uid))) return null;
-  let names;
-  try {
-    names = await readdir(paths.journalRoot);
-  } catch {
-    throw new SingleNodeDeploymentJournalInvalidError();
-  }
+  const names = await scanJournalDirectory(paths.journalRoot, true);
   const temporaryIdentities = await inspectTemporaryFiles(
-    paths,
+    paths.journalRoot,
     uid,
     names,
-    reapTemps,
   );
   const recordNames = names
     .filter((name) => JOURNAL_FILE_PATTERN.test(name))
     .sort();
-  const recognized = new Set([
-    ...recordNames,
-    ...names.filter((name) => JOURNAL_TEMP_PATTERN.test(name)),
-  ]);
-  if (recognized.size !== names.length) {
-    throw new SingleNodeDeploymentJournalInvalidError();
-  }
-  if (recordNames.length === 0) return null;
   if (recordNames.length > SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS) {
     throw new SingleNodeDeploymentJournalCapacityError();
   }
@@ -3146,19 +3272,11 @@ async function loadLatest(paths, uid, reapTemps) {
     if (generation !== index) {
       throw new SingleNodeDeploymentJournalInvalidError();
     }
-    const { record, identity } = await readRecordFile(
+    const record = await readRecordFile(
       path.join(paths.journalRoot, name),
       uid,
+      temporaryIdentities,
     );
-    if (
-      identity.nlink === 2 &&
-      !temporaryIdentities.some(
-        (temporary) =>
-          temporary.dev === identity.dev && temporary.ino === identity.ino,
-      )
-    ) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
     if (record.generation !== generation) {
       throw new SingleNodeDeploymentJournalInvalidError();
     }
@@ -3175,6 +3293,22 @@ async function loadLatest(paths, uid, reapTemps) {
     }
     prior = record;
   }
+  if (
+    prior !== null &&
+    (prior.deploymentInstanceId !== expectedIdentity.deploymentInstanceId ||
+      prior.providerIntent.intent.plan.desired.intent.appId !==
+        expectedIdentity.appId)
+  ) {
+    throw new SingleNodeDeploymentJournalInvalidError();
+  }
+  if (reapTemps) {
+    await reapTemporaryFiles(
+      paths.journalRoot,
+      uid,
+      temporaryIdentities,
+      recordNames.length,
+    );
+  }
   return prior;
 }
 
@@ -3183,8 +3317,9 @@ async function loadLatest(paths, uid, reapTemps) {
  * @param {Readonly<Record<string, any>>} paths - Journal paths.
  * @param {number} uid - Required owner.
  * @param {Readonly<Record<string, any>>} record - Exact next record.
+ * @param {{appId: string, deploymentInstanceId: string}} expectedIdentity - Store binding.
  */
-async function publishRecord(paths, uid, record) {
+async function publishRecord(paths, uid, record, expectedIdentity) {
   const targetPath = path.join(
     paths.journalRoot,
     recordFileName(record.generation),
@@ -3200,7 +3335,7 @@ async function publishRecord(paths, uid, record) {
   if (encoded.byteLength > SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES) {
     throw new SingleNodeDeploymentJournalCapacityError();
   }
-  const handle = await open(
+  const handle = await fs.open(
     temporaryPath,
     fsConstants.O_WRONLY |
       fsConstants.O_CREAT |
@@ -3212,7 +3347,11 @@ async function publishRecord(paths, uid, record) {
   /** @type {unknown} */
   let primaryError;
   try {
-    assertPrivateStats(await handle.stat(), 'file', uid, PRIVATE_FILE_MODE);
+    const created = await handle.stat();
+    // Another writer can claim this generation and reap the temp first. An
+    // unlinked temp cannot publish, so let link() settle that lost race.
+    if (created.nlink !== 0)
+      assertPrivateStats(created, 'file', uid, PRIVATE_FILE_MODE);
     let offset = 0;
     while (offset < encoded.byteLength) {
       const { bytesWritten } = await handle.write(
@@ -3228,11 +3367,19 @@ async function publishRecord(paths, uid, record) {
     }
     await handle.sync();
     try {
-      await link(temporaryPath, targetPath);
+      await fs.link(temporaryPath, targetPath);
       linked = true;
     } catch (error) {
       if (hasCode(error, 'EEXIST')) {
         throw new SingleNodeDeploymentJournalConflictError();
+      }
+      // A missing source is not itself a conflict. Require a valid winner
+      // for this generation before translating a lost link race.
+      if (hasCode(error, 'ENOENT')) {
+        const winner = await loadLatest(paths, uid, false, expectedIdentity);
+        if (winner !== null && winner.generation >= record.generation) {
+          throw new SingleNodeDeploymentJournalConflictError();
+        }
       }
       throw error;
     }
@@ -3252,10 +3399,12 @@ async function publishRecord(paths, uid, record) {
           );
   }
   try {
-    await unlink(temporaryPath);
-    await syncDirectory(paths.journalRoot, uid);
+    if (await unlinkTemporary(temporaryPath))
+      await syncDirectory(paths.journalRoot, uid);
   } catch (error) {
-    if (!hasCode(error, 'ENOENT') && !linked) {
+    // Once linked, only the publication result matters. The next writer reaps
+    // a leftover link, so do not report a committed generation as failed.
+    if (!linked) {
       primaryError =
         primaryError === undefined
           ? error
@@ -3314,6 +3463,10 @@ export function createSingleNodeDeploymentJournalStore(value) {
     dataRoot,
   });
   const uid = Number(expectedUid);
+  const expectedIdentity = Object.freeze({
+    appId: input.appId,
+    deploymentInstanceId: input.deploymentInstanceId,
+  });
 
   /**
    * Establish the authenticated private namespace without publishing journal
@@ -3326,15 +3479,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
 
   /** @returns {Promise<Readonly<Record<string, any>> | null>} */
   async function read() {
-    const latest = await loadLatest(paths, uid, false);
-    if (
-      latest !== null &&
-      (latest.deploymentInstanceId !== input.deploymentInstanceId ||
-        latest.providerIntent.intent.plan.desired.intent.appId !== input.appId)
-    ) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
-    return latest;
+    return await loadLatest(paths, uid, false, expectedIdentity);
   }
 
   /** @param {unknown} request - Initialization authority. */
@@ -3349,7 +3494,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
       );
     }
     await ensurePrivateTree(paths, uid);
-    const latest = await loadLatest(paths, uid, true);
+    const latest = await loadLatest(paths, uid, true, expectedIdentity);
     if (latest !== null) {
       if (
         latest.deploymentInstanceId === initial.deploymentInstanceId &&
@@ -3361,7 +3506,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
       }
       throw new SingleNodeDeploymentJournalConflictError();
     }
-    await publishRecord(paths, uid, initial);
+    await publishRecord(paths, uid, initial, expectedIdentity);
     return initial;
   }
 
@@ -3386,7 +3531,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
       'singleNodeDeploymentJournal.commit.next',
     );
     await ensurePrivateTree(paths, uid);
-    const current = await loadLatest(paths, uid, true);
+    const current = await loadLatest(paths, uid, true, expectedIdentity);
     if (
       current === null ||
       current.generation !== expectedGeneration ||
@@ -3399,7 +3544,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
     if (current.generation + 1 >= SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS) {
       throw new SingleNodeDeploymentJournalCapacityError();
     }
-    await publishRecord(paths, uid, next);
+    await publishRecord(paths, uid, next, expectedIdentity);
     return next;
   }
 

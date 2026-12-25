@@ -37,3 +37,21 @@ and newly parsed disk records still receive full validation. Every store read
 and commit rereads disk history and verifies canonical bytes, predecessor links,
 and allowed transitions. This optimization changes neither the stored journal
 format nor its record limits or recovery reserve.
+
+## Concurrent publication and recovery
+
+Writers stage private `.journal-….tmp` files and claim an immutable generation
+with a hard link. If another writer wins, reread the journal before deciding on
+the next transition. Readers can see the previous generation or the newly linked
+one; they never clean up files.
+
+After validating the history, the next writer removes temps that can no longer
+publish: those already linked, and those staged for a generation that has since
+been claimed. A temp for the next generation might belong to a live writer, so
+it stays until that generation is claimed, even if its writer crashed. A journal
+with more than 16 temps is refused. Never delete a temp based on its age. If the
+journal refuses a scan, stop competing operations and preserve the private
+directory for inspection, including all links.
+
+Temp names have not changed, so controllers packaged with an earlier Wharfie
+version can still read and recover the same journal.

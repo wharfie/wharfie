@@ -375,7 +375,12 @@ function assertTerminalCleanup(cleanup, state) {
  * @returns {Record<string, any>|null}
  */
 function readRetirement(runDir, state) {
-  if (!existsSync(path.join(runDir, 'retirement.json'))) return null;
+  if (
+    lstatSync(path.join(runDir, 'retirement.json'), {
+      throwIfNoEntry: false,
+    }) === undefined
+  )
+    return null;
   const retirement = readJson(runDir, 'retirement.json');
   assert.equal(retirement.format, RETIREMENT_FORMAT);
   assert.deepEqual(retirement.binding, retirementBinding(state));
@@ -517,7 +522,6 @@ async function verifyExecutable(executable, record) {
  * @param {string} dataRoot
  */
 async function readJournal(state, dataRoot) {
-  if (state.deploymentInstanceId === null) return null;
   assertSingleNodeDeploymentInstanceId(state.deploymentInstanceId);
   const store = createSingleNodeDeploymentJournalStore({
     appId: state.appId,
@@ -810,9 +814,46 @@ async function runAcceptance(options, dependencies) {
       state.allowedIpv4,
     ]);
     assert.equal(checked.provider, state.provider);
-    assert.ok(/^acceptance-[0-9a-f-]{36}$/.test(state.deploymentId));
+    assert.match(
+      state.runId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    assert.equal(state.deploymentId, `acceptance-${state.runId}`);
     assert.equal(typeof state.applyAttempted, 'boolean');
+    if (state.applyAttempted || state.deploymentInstanceId !== null)
+      assertSingleNodeDeploymentInstanceId(state.deploymentInstanceId);
     retirement = readRetirement(runDir, state);
+    if (!state.applyAttempted && retirement === null) {
+      // Preview selects a deployment before the attempt marker is synced.
+      // A killed preview is safe to retire only if no retained evidence
+      // contradicts the marker and no controller state could be lost.
+      assert.ok(!options.resume);
+      for (const name of [
+        'workspace/controller',
+        'apply.json',
+        'status.json',
+        'fresh-controller.json',
+        'cleanup.json',
+        'destroy.json',
+        'gate-request.json',
+        'soak.json',
+      ]) {
+        assert.equal(
+          lstatSync(path.join(runDir, name), { throwIfNoEntry: false }),
+          undefined,
+        );
+      }
+      for (const name of ['report.json', 'cleanup-report.json']) {
+        if (lstatSync(path.join(runDir, name), { throwIfNoEntry: false })) {
+          // A failed retirement write can leave a diagnostic before the
+          // receipt exists. Recheck the persisted authority on this retry.
+          const { failure, ...prior } = readJson(runDir, name).cleanup;
+          assert.deepEqual(prior, { status: 'not-created' });
+          if (failure !== undefined)
+            assert.equal(failure.phase, 'prepare-removal');
+        }
+      }
+    }
     if (options.resume) {
       assert.ok(
         state.soak && state.soak.startedAt !== null,
@@ -820,7 +861,9 @@ async function runAcceptance(options, dependencies) {
       );
       assert.equal(retirement, null, 'This run is already retired.');
       assert.ok(
-        !existsSync(path.join(runDir, 'failure.json')),
+        lstatSync(path.join(runDir, 'failure.json'), {
+          throwIfNoEntry: false,
+        }) === undefined,
         'A failed soak can only resume cleanup.',
       );
       assert.ok([900000, 172800000, 259200000].includes(state.soak.durationMs));
@@ -831,21 +874,6 @@ async function runAcceptance(options, dependencies) {
       assert.ok(
         Number.isSafeInteger(state.soak.startedAt) && state.soak.startedAt > 0,
       );
-    }
-    if (
-      retirement === null &&
-      lstatSync(path.join(runDir, 'workspace'), { throwIfNoEntry: false }) ===
-        undefined
-    ) {
-      const report = readJson(
-        runDir,
-        existsSync(path.join(runDir, 'cleanup-report.json'))
-          ? 'cleanup-report.json'
-          : 'report.json',
-      );
-      assert.equal(report.workspaceRemoved, true);
-      assert.ok(['absent', 'not-created'].includes(report.cleanup.status));
-      return { runDir, ...report, mode: 'cleanup', status: 'passed' };
     }
   } else {
     // Validate programmatic callers through the same CLI boundary.
@@ -1331,10 +1359,18 @@ async function runAcceptance(options, dependencies) {
       await phase('cleanup', async () => {
         await ports.verifyExecutable(executable, state.artifactRecord);
         let journal = await ports.readJournal(state, dataRoot);
-        assert.ok(
-          journal !== null,
-          'Apply was attempted but cleanup authority could not be recovered.',
-        );
+        if (journal === null) {
+          // Even an early refusal or an empty inventory cannot rule out a
+          // delayed mutation. Only a later --cleanup may recover the journal.
+          cleanup = {
+            status: 'manual-inventory-required',
+            reason: 'apply-journal-missing',
+            provider: state.provider,
+            deploymentInstanceId: state.deploymentInstanceId,
+          };
+          writeJson(runDir, 'cleanup.json', cleanup);
+          throw new Error('Apply journal missing; manual inventory required.');
+        }
         if (journal.phase !== 'destroyed') {
           const result = JSON.parse(
             (
@@ -1428,7 +1464,12 @@ async function runAcceptance(options, dependencies) {
     options.cleanup ? 'cleanup-report.json' : 'report.json',
     report,
   );
-  ports.log({ status: report.status, runDir, workspaceRemoved });
+  ports.log({
+    status: report.status,
+    runDir,
+    workspaceRemoved,
+    cleanup: cleanup.status,
+  });
   return { runDir, ...report };
 }
 

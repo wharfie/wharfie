@@ -5,6 +5,8 @@ import { LIVE_DEPLOYMENT_INPUT_BYTES } from '../../scripts/live-deployment-packa
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
+  chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -29,7 +31,7 @@ import {
 
 /** @type {string[]} */
 const roots = [];
-const INSTANCE_ID = `wsnd1:${'a'.repeat(43)}`;
+const INSTANCE_ID = `wsnd1_${'A'.repeat(43)}`;
 const SECRET = 'acceptance-test-secret-must-not-be-retained';
 const ARTIFACT_RECORD = {
   artifactId: `wsaa1:${'b'.repeat(43)}`,
@@ -736,8 +738,100 @@ describe('live acceptance orchestration without cloud calls', () => {
     ).toMatchObject({ cleanup: { status: 'absent' } });
   });
 
-  test('an attempted apply with no recoverable journal preserves cleanup authority', async () => {
-    const setup = fixture({ missingJournal: true });
+  test.each([
+    ['hetzner', 'fsn1', 'apply'],
+    ['aws', 'us-east-2', undefined],
+  ])(
+    'missing %s journal requires manual inventory even on a cleanup retry',
+    async (provider, placement, failAt) => {
+      const setup = fixture({
+        options: { provider, placement, soakHours: 0.25, step: true },
+        missingJournal: true,
+        failAt,
+      });
+      const log = jest.spyOn(setup.ports, 'log');
+      const report = await setup.run();
+      const cleanup = {
+        status: 'manual-inventory-required',
+        reason: 'apply-journal-missing',
+        provider,
+        deploymentInstanceId: INSTANCE_ID,
+      };
+      expect(report).toMatchObject({
+        status: 'failed',
+        failure: { phase: 'apply', status: failAt ? 1 : null },
+        workspaceRemoved: false,
+        cleanup: { ...cleanup, failure: { phase: 'cleanup' } },
+      });
+      expect(log).toHaveBeenLastCalledWith(
+        expect.objectContaining({ cleanup: cleanup.status }),
+      );
+      const retry = await runLiveDeploymentAcceptance(
+        { cleanup: setup.runDir },
+        setup.ports,
+      );
+      expect(retry).toMatchObject({
+        mode: 'cleanup',
+        status: 'failed',
+        workspaceRemoved: false,
+        cleanup,
+      });
+      for (const name of ['report.json', 'cleanup-report.json']) {
+        const data = readFileSync(path.join(setup.runDir, name), 'utf8');
+        expect(data).not.toContain(SECRET);
+        expect(JSON.parse(data)).toMatchObject({ cleanup });
+      }
+      expect(
+        JSON.parse(
+          readFileSync(path.join(setup.runDir, 'cleanup.json'), 'utf8'),
+        ),
+      ).toEqual(cleanup);
+      expect(
+        JSON.parse(readFileSync(path.join(setup.runDir, 'run.json'), 'utf8')),
+      ).toMatchObject({
+        applyAttempted: true,
+        deploymentInstanceId: INSTANCE_ID,
+      });
+      expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(
+        false,
+      );
+      expect(existsSync(path.join(setup.workspace, 'app'))).toBe(true);
+      expect(
+        setup.commands.filter((call) => call.phase === 'apply'),
+      ).toHaveLength(1);
+      expect(setup.commands.some((call) => call.phase === 'destroy')).toBe(
+        false,
+      );
+      expect(setup.events).not.toContain('audit');
+    },
+  );
+
+  test('only a fresh cleanup can use a journal that appeared after the failed apply', async () => {
+    const setup = fixture({ failAt: 'apply' });
+    jest.spyOn(setup.ports, 'readJournal').mockResolvedValueOnce(null);
+    expect(await setup.run()).toMatchObject({
+      cleanup: { status: 'manual-inventory-required' },
+      workspaceRemoved: false,
+    });
+    expect(setup.events).not.toContain('destroy');
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: setup.runDir },
+      setup.ports,
+    );
+    expect(retry).toMatchObject({
+      cleanup: { status: 'absent' },
+      workspaceRemoved: true,
+    });
+    expect(setup.events.slice(-3)).toEqual([
+      'read-journal',
+      'audit',
+      'release-lock',
+    ]);
+  });
+
+  test('a journal read error is not a missing journal or permission to destroy', async () => {
+    const setup = fixture({ failAt: 'apply' });
+    jest.spyOn(setup.ports, 'readJournal').mockRejectedValue(commandFailure());
     const report = await setup.run();
     expect(report).toMatchObject({
       status: 'failed',
@@ -747,10 +841,200 @@ describe('live acceptance orchestration without cloud calls', () => {
     expect(existsSync(path.join(setup.workspace, 'app'))).toBe(true);
     expect(setup.commands.some((call) => call.phase === 'destroy')).toBe(false);
     expect(setup.events).not.toContain('audit');
-    expect(
-      JSON.parse(readFileSync(path.join(setup.runDir, 'run.json'), 'utf8'))
-        .applyAttempted,
-    ).toBe(true);
+    expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(false);
+  });
+
+  test.each([
+    { applyAttempted: false },
+    { applyAttempted: false, deploymentInstanceId: null },
+    { applyAttempted: 'false' },
+    { deploymentInstanceId: null },
+    { deploymentInstanceId: 'invalid' },
+    { runId: 'another-run' },
+  ])(
+    'refuses contradictory retained state after missing journal: %j',
+    async (change) => {
+      const setup = fixture({ failAt: 'apply', missingJournal: true });
+      await setup.run();
+      const file = path.join(setup.runDir, 'run.json');
+      const state = JSON.parse(readFileSync(file, 'utf8'));
+      writeFileSync(file, JSON.stringify({ ...state, ...change }));
+      await expect(
+        runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+      ).rejects.toThrow();
+      expect(existsSync(setup.workspace)).toBe(true);
+      expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(
+        false,
+      );
+    },
+  );
+
+  /**
+   * Keep the exact on-disk state a killed runner leaves behind in one phase.
+   * @param {string} crashPhase
+   * @param {Record<string, any>} [settings]
+   */
+  async function crashedRun(crashPhase, settings = {}) {
+    const setup = fixture({ failAt: crashPhase, ...settings });
+    const crashed = `${setup.runDir}-crashed`;
+    const run = setup.ports.run;
+    /** @param {Record<string, any>} request */
+    setup.ports.run = async (request) => {
+      if (request.phase === crashPhase) {
+        cpSync(setup.runDir, crashed, { recursive: true });
+        // cpSync does not retain private directory modes.
+        for (const directory of [crashed, path.join(crashed, 'workspace')])
+          chmodSync(directory, 0o700);
+      }
+      return run(request);
+    };
+    await setup.run();
+    setup.commands.length = 0;
+    expect(existsSync(path.join(crashed, 'report.json'))).toBe(false);
+    return { ...setup, crashed };
+  }
+
+  test.each([
+    ['hetzner', 'fsn1', 'preview'],
+    ['hetzner', 'fsn1', 'preview-next'],
+    ['aws', 'us-east-2', 'preview-next'],
+  ])(
+    'cleanup retires a %s run in %s killed during %s, before any apply',
+    async (provider, placement, crashPhase) => {
+      const { crashed, commands, ports } = await crashedRun(crashPhase, {
+        options: { provider, placement },
+      });
+      const run = JSON.parse(
+        readFileSync(path.join(crashed, 'run.json'), 'utf8'),
+      );
+      expect(run).toMatchObject({
+        applyAttempted: false,
+        deploymentInstanceId: crashPhase === 'preview' ? null : INSTANCE_ID,
+      });
+      const report = await runLiveDeploymentAcceptance(
+        { cleanup: crashed },
+        ports,
+      );
+      expect(report).toMatchObject({
+        mode: 'cleanup',
+        cleanup: { status: 'not-created' },
+        workspaceRemoved: true,
+      });
+      expect(commands).toEqual([]);
+      expect(existsSync(path.join(crashed, 'workspace'))).toBe(false);
+    },
+  );
+
+  test('cleanup of a runner killed during apply requires inventory when no journal exists', async () => {
+    const { crashed, commands, ports } = await crashedRun('apply', {
+      missingJournal: true,
+    });
+    const report = await runLiveDeploymentAcceptance(
+      { cleanup: crashed },
+      ports,
+    );
+    expect(report).toMatchObject({
+      status: 'failed',
+      cleanup: { status: 'manual-inventory-required' },
+      workspaceRemoved: false,
+    });
+    expect(commands).toEqual([]);
+    expect(existsSync(path.join(crashed, 'workspace', 'app'))).toBe(true);
+  });
+
+  test('controller state contradicts a run that claims apply was never attempted', async () => {
+    const { crashed, ports } = await crashedRun('preview-next');
+    mkdirSync(path.join(crashed, 'workspace', 'controller'), { mode: 0o700 });
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: crashed }, ports),
+    ).rejects.toThrow();
+    expect(existsSync(path.join(crashed, 'workspace', 'app'))).toBe(true);
+    expect(existsSync(path.join(crashed, 'retirement.json'))).toBe(false);
+  });
+
+  test.each(['not-created', 'absent'])(
+    'losing the workspace cannot turn a bare %s report into proof after apply',
+    async (status) => {
+      const setup = fixture({ failAt: 'apply', missingJournal: true });
+      const report = await setup.run();
+      rmSync(setup.workspace, { recursive: true });
+      writeFileSync(
+        path.join(setup.runDir, 'cleanup-report.json'),
+        JSON.stringify({
+          ...report,
+          workspaceRemoved: true,
+          cleanup: { status },
+        }),
+      );
+      await expect(
+        runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+      ).rejects.toThrow();
+    },
+  );
+
+  test('losing the workspace without retirement.json cannot pass cleanup even with a full absent report', async () => {
+    const setup = fixture({ failAt: 'apply', missingJournal: true });
+    const report = await setup.run();
+    rmSync(setup.workspace, { recursive: true });
+    const roles = ['firewall', 'primaryIp', 'server'];
+    writeFileSync(
+      path.join(setup.runDir, 'cleanup-report.json'),
+      JSON.stringify({
+        ...report,
+        workspaceRemoved: true,
+        cleanup: {
+          schemaVersion: 1,
+          kind: 'wharfie.live-deployment.cleanup',
+          provider: 'hetzner',
+          deploymentInstanceId: INSTANCE_ID,
+          status: 'absent',
+          reason: null,
+          resources: roles.map((role) => ({
+            role,
+            id: null,
+            status: 'unrecorded',
+          })),
+          inventory: roles.map((role) => ({
+            role,
+            status: 'absent',
+            count: 0,
+          })),
+        },
+      }),
+    );
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+    ).rejects.toThrow();
+  });
+
+  test('refuses cleanup when contradictory post-preview receipts or a dangling retirement symlink remain', async () => {
+    const setup = fixture({ failAt: 'apply', missingJournal: true });
+    await setup.run();
+    const runFile = path.join(setup.runDir, 'run.json');
+    const state = JSON.parse(readFileSync(runFile, 'utf8'));
+    rmSync(path.join(setup.runDir, 'preview.json'));
+    writeFileSync(
+      runFile,
+      JSON.stringify({
+        ...state,
+        applyAttempted: false,
+        deploymentInstanceId: null,
+      }),
+    );
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+    ).rejects.toThrow();
+    expect(existsSync(setup.workspace)).toBe(true);
+
+    writeFileSync(runFile, JSON.stringify(state));
+    symlinkSync(
+      path.join(path.dirname(setup.runDir), 'missing-retirement'),
+      path.join(setup.runDir, 'retirement.json'),
+    );
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+    ).rejects.toThrow();
+    expect(existsSync(setup.workspace)).toBe(true);
   });
 
   test('a failed destroy preserves the executable and controller journal', async () => {

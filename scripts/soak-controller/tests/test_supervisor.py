@@ -33,6 +33,29 @@ TOKEN = 'fixture-hetzner-token-not-a-real-credential'
 LABELS_FOR_TEST = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner')
 
 
+def absence_files(provider, run=None):
+    """Model the runner's durable removal authority after a successful audit."""
+    run = run or {'provider': provider, 'runId': 'fixture-run', 'deploymentId': 'acceptance-fixture-run',
+                  'applyAttempted': True, 'deploymentInstanceId': 'wsnd1_' + 'A' * 43}
+    binding = {key: run[key] for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider')}
+    roles = (('instance', 'rootVolume', 'securityGroup') if run['provider'] == 'aws'
+             else ('firewall', 'primaryIp', 'server'))
+    cleanup = {'kind': 'wharfie.live-deployment.cleanup', 'schemaVersion': 1, 'status': 'absent',
+               'reason': None, 'provider': run['provider'], 'deploymentInstanceId': run['deploymentInstanceId'],
+               'resources': [{'role': role, 'status': 'absent'} for role in roles],
+               'inventory': [{'role': role, 'status': 'absent', 'count': 0} for role in roles]}
+    return {'run.json': run,
+            'retirement.json': {'format': 'wharfie.live-deployment.retirement.v1',
+                                'binding': binding, 'cleanup': cleanup},
+            'report.json': {'status': 'passed', 'workspaceRemoved': True, 'provider': provider, 'cleanup': cleanup}}
+
+
+def retire(run_dir):
+    files = absence_files(run_dir.name.split('-')[-1], supervisor.read_json(run_dir / 'run.json'))
+    supervisor.atomic_json(run_dir / 'retirement.json', files['retirement.json'])
+    return files['report.json']['cleanup']
+
+
 class MemoryBody(io.BytesIO):
     def iter_chunks(self, size):
         while chunk := self.read(size):
@@ -1475,11 +1498,12 @@ class SupervisorTests(unittest.TestCase):
     def run_fixture(self, label='soak-hetzner', passed=False, workspace=True):
         run_dir = supervisor.safe_relative_run(label)
         run_dir.mkdir(parents=True)
-        self.write(run_dir / 'run.json', {'provider': label.split('-')[-1], 'runId': 'fixture-run'})
+        provider = label.split('-')[-1]
+        self.write(run_dir / 'run.json', absence_files(provider)['run.json'])
         self.write(run_dir / 'report.json', {
-            'status': 'passed' if passed else 'failed',
+            'status': 'passed' if passed else 'failed', 'provider': provider,
             'workspaceRemoved': not workspace,
-            'cleanup': {'status': 'unknown' if workspace else 'absent'},
+            'cleanup': {'status': 'unknown'} if workspace else retire(run_dir),
         })
         self.write(run_dir / 'soak-progress.json', {
             'complete': passed, 'completedRuns': 288 if passed else 16,
@@ -1505,8 +1529,8 @@ class SupervisorTests(unittest.TestCase):
     def cleanup_success(self, run_dir):
         shutil.rmtree(run_dir / 'workspace')
         self.write(run_dir / 'cleanup-report.json', {
-            'status': 'passed', 'workspaceRemoved': True,
-            'cleanup': {'status': 'absent'},
+            'status': 'passed', 'workspaceRemoved': True, 'provider': run_dir.name.split('-')[-1],
+            'cleanup': retire(run_dir),
         })
 
     def test_saved_passed_run_survives_restart_without_any_new_work(self):
