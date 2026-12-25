@@ -71,7 +71,7 @@ const STORAGE_VERSION_DIRECTORY_NAME = 'v3';
 const JOURNAL_DIRECTORY_NAME = 'journal';
 const JOURNAL_FILE_PATTERN = /^journal-([0-9]{16})\.json$/u;
 const JOURNAL_TEMP_PATTERN =
-  /^\.journal-([0-9]{16})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?:-p([1-9][0-9]{0,9}))?\.tmp$/u;
+  /^\.journal-([0-9]{16})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/u;
 const SSH_FINGERPRINT_PATTERN = /^SHA256:([A-Za-z0-9+/]{43})$/u;
 const HETZNER_RESOURCE_ROLES = new Set(['firewall', 'primaryIp', 'server']);
 const HETZNER_DESTRUCTION_ROLES = Object.freeze([
@@ -3153,7 +3153,7 @@ async function readRecordFile(filePath, uid, temporaries) {
 
 /**
  * Only a disappearing temp is benign; immutable generation names must never
- * disappear.
+ * disappear. A stat racing that unlink can still succeed with no links left.
  * @param {string} filePath
  * @param {number} uid
  */
@@ -3165,6 +3165,7 @@ async function inspectTemporary(filePath, uid) {
     if (hasCode(error, 'ENOENT')) return null;
     throw error;
   }
+  if (stats.nlink === 0n) return null;
   assertPrivateStats(stats, 'file', uid, PRIVATE_FILE_MODE, 2);
   if (stats.size > BigInt(SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES)) {
     throw new SingleNodeDeploymentJournalInvalidError();
@@ -3188,9 +3189,7 @@ async function inspectTemporaryFiles(root, uid, names) {
   const identities = [];
   for (const name of temporaryNames) {
     const match = JOURNAL_TEMP_PATTERN.exec(name);
-    if (!match || (match[2] !== undefined && Number(match[2]) > 0x7fffffff)) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
+    if (!match) throw new SingleNodeDeploymentJournalInvalidError();
     const filePath = path.join(root, name);
     const stats = await inspectTemporary(filePath, uid);
     if (!stats) continue;
@@ -3200,25 +3199,9 @@ async function inspectTemporaryFiles(root, uid, names) {
       ino: stats.ino,
       nlink: stats.nlink,
       generation: Number(match[1]),
-      pid: match[2] === undefined ? null : Number(match[2]),
     });
   }
   return identities;
-}
-
-/**
- * A process-local set or a time limit cannot protect another controller's
- * paused publication. Probe only for definite process death on this local
- * host. PID reuse or an inaccessible process conservatively delays reaping.
- * @param {number} pid
- */
-function writerExited(pid) {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return hasCode(error, 'ESRCH');
-  }
 }
 
 /** @param {string} filePath - Authenticated temporary path only. */
@@ -3233,19 +3216,21 @@ async function unlinkTemporary(filePath) {
 }
 
 /**
- * Reap only after validating the chain. Legacy temps lack a writer PID; leave
- * unlinked ones alone until their generation has already been claimed.
+ * Reap only after validating the chain, and only temps that can no longer
+ * publish: already linked, or staged for a generation someone else claimed.
+ * Any other temp may belong to a live writer in this or another process, so it
+ * stays until its generation is claimed. Losing a spent temp cannot change its
+ * owner's outcome: a publisher ignores the missing link, and a loser still
+ * settles as a conflict.
  * @param {string} root
  * @param {number} uid
- * @param {readonly {filePath: string, generation: number, dev: bigint, ino: bigint, nlink: bigint, pid: number|null}[]} temps
+ * @param {readonly {filePath: string, generation: number, dev: bigint, ino: bigint, nlink: bigint}[]} temps
  * @param {number} recordCount
  */
 async function reapTemporaryFiles(root, uid, temps, recordCount) {
   let removed = false;
   for (const temp of temps) {
-    if (temp.pid === null) {
-      if (temp.nlink === 1n && temp.generation >= recordCount) continue;
-    } else if (!writerExited(temp.pid)) continue;
+    if (temp.nlink === 1n && temp.generation >= recordCount) continue;
     // Validating a long chain can take time. Never act on a replacement path.
     const current = await inspectTemporary(temp.filePath, uid);
     if (!current) continue;
@@ -3341,7 +3326,7 @@ async function publishRecord(paths, uid, record, expectedIdentity) {
   );
   const temporaryPath = path.join(
     paths.journalRoot,
-    `.journal-${String(record.generation).padStart(16, '0')}-${randomUUID()}-p${process.pid}.tmp`,
+    `.journal-${String(record.generation).padStart(16, '0')}-${randomUUID()}.tmp`,
   );
   const encoded = Buffer.from(
     `${JSON.stringify(sortCanonicalJsonValue(record))}\n`,
@@ -3358,10 +3343,15 @@ async function publishRecord(paths, uid, record, expectedIdentity) {
       (fsConstants.O_NOFOLLOW || 0),
     PRIVATE_FILE_MODE,
   );
+  let linked = false;
   /** @type {unknown} */
   let primaryError;
   try {
-    assertPrivateStats(await handle.stat(), 'file', uid, PRIVATE_FILE_MODE);
+    const created = await handle.stat();
+    // Another writer can claim this generation and reap the temp first. An
+    // unlinked temp cannot publish, so let link() settle that lost race.
+    if (created.nlink !== 0)
+      assertPrivateStats(created, 'file', uid, PRIVATE_FILE_MODE);
     let offset = 0;
     while (offset < encoded.byteLength) {
       const { bytesWritten } = await handle.write(
@@ -3378,6 +3368,7 @@ async function publishRecord(paths, uid, record, expectedIdentity) {
     await handle.sync();
     try {
       await fs.link(temporaryPath, targetPath);
+      linked = true;
     } catch (error) {
       if (hasCode(error, 'EEXIST')) {
         throw new SingleNodeDeploymentJournalConflictError();
@@ -3411,13 +3402,17 @@ async function publishRecord(paths, uid, record, expectedIdentity) {
     if (await unlinkTemporary(temporaryPath))
       await syncDirectory(paths.journalRoot, uid);
   } catch (error) {
-    primaryError =
-      primaryError === undefined
-        ? error
-        : new AggregateError(
-            [primaryError, error],
-            'Journal publication and temporary cleanup both failed.',
-          );
+    // Once linked, only the publication result matters. The next writer reaps
+    // a leftover link, so do not report a committed generation as failed.
+    if (!linked) {
+      primaryError =
+        primaryError === undefined
+          ? error
+          : new AggregateError(
+              [primaryError, error],
+              'Journal publication and temporary cleanup both failed.',
+            );
+    }
   }
   if (primaryError !== undefined) throw primaryError;
 }
