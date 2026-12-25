@@ -933,6 +933,11 @@ status of a program. After host death verify group exit and reacquire the
 application's own write lock before an inspected handoff. A killed parent
 alone does not exclude a writing descendant.
 
+`native-program-failed` means a
+[native activity](native-activity-protocol.md) crashed, exited with a nonzero
+status or did not finish after its terminal. `protocol-invalid` covers a
+malformed reply. Neither shows whether the program did its work.
+
 Pass the exact app/run/attempt IDs to source `logs`, or the run/attempt
 IDs to the packaged command. Source log inspection does not load current app
 source; the packaged command uses its embedded app identity. Both require

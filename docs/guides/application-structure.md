@@ -371,6 +371,9 @@ An interrupted helper can already have made external writes. Check the
 destination under exclusion before deciding what may run next. A helper does
 not supply a managed-effect receipt or retry permission.
 
+A program can also be the whole activity, with its own logs, result and
+cancellation. See the [native activity protocol](native-activity-protocol.md).
+
 ### Build and run
 
 Use `wharfie app manifest ./path/to/app` to inspect the compiled manifest,

@@ -9,6 +9,7 @@ import {
   describe,
   expect,
   it,
+  jest,
 } from '@jest/globals';
 import { spawn } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
@@ -19,7 +20,11 @@ import { inspect } from 'node:util';
 import { runNativeActivity } from '../../src/core/lib/code-execution/native-activity.js';
 import { NativeActivityWire } from '../../src/core/lib/code-execution/native-activity-wire.js';
 import worker from '../../src/core/lib/code-execution/worker.js';
+import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
+import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { build } from '../../src/core/lib/esbuild.js';
+import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import FunctionResource from '../../src/core/resources/builds/function-resource.js';
 import WharfieFunction, {
   ActivityAttemptEvidenceError,
@@ -31,12 +36,16 @@ import {
 } from '../../src/core/runtime/activity-protocol.js';
 import { transportDiagnosticFields } from '../../src/core/runtime/activity-transport-diagnostic.js';
 import { localActivityWorkerGuard } from '../../src/core/runtime/activity-worker-guard.js';
+import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+import { runWorkflowLedgerActivity } from '../../src/core/runtime/workflow-ledger-run.js';
 
 const NAME = 'native-example';
-const TEST_TIMEOUT_MS = 30_000;
 // Generous enough that a loaded machine does not decide the outcome. Tests
 // of an ignored interruption choose a short grace instead.
 const GRACE_MS = 10_000;
+
+// Every case runs real processes, some with a deliberate wait.
+jest.setTimeout(30_000);
 
 /** @type {string} */
 let shared;
@@ -139,7 +148,7 @@ beforeAll(async () => {
     'helper',
     `return await runtime.helpers.run({ executable: '/bin/echo', args: ['ok'], env: {}, timeoutMs: 5000 });`,
   );
-}, TEST_TIMEOUT_MS);
+});
 
 afterAll(async () => {
   await fsp.rm(shared, { force: true, recursive: true });
@@ -322,15 +331,11 @@ describe('native activity outcomes', () => {
     expect(evidence.terminal.error).toEqual(error);
   });
 
-  it(
-    'ends a descendant before reporting a completed program',
-    async () => {
-      const evidence = await run({ mode: 'orphan' });
-      expect(evidence.terminal.result).toBe('done');
-      expectGone(await readPid('descendant'));
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('ends a descendant before reporting a completed program', async () => {
+    const evidence = await run({ mode: 'orphan' });
+    expect(evidence.terminal.result).toBe('done');
+    expectGone(await readPid('descendant'));
+  });
 
   it('leaves ordinary helpers unchanged', async () => {
     const evidence = await run({}, { bundle: 'helper' });
@@ -363,116 +368,87 @@ describe('native activity interruption', () => {
       });
       pids.forEach(expectGone);
     },
-    TEST_TIMEOUT_MS,
   );
 
-  it(
-    'bounds only the answer, not the shutdown, by the cancellation grace',
-    async () => {
-      const controller = new AbortController();
-      const execution = run(
-        { mode: 'wait', answer: 'cancelled', exitAfterMs: 3_000 },
-        { signal: controller.signal, cancellationGraceMs: 2_000 },
-      );
-      const pids = await running();
-      controller.abort();
-      expect((await execution).status).toBe('cancelled');
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('bounds only the answer, not the shutdown, by the cancellation grace', async () => {
+    const controller = new AbortController();
+    const execution = run(
+      { mode: 'wait', answer: 'cancelled', exitAfterMs: 3_000 },
+      { signal: controller.signal, cancellationGraceMs: 2_000 },
+    );
+    const pids = await running();
+    controller.abort();
+    expect((await execution).status).toBe('cancelled');
+    pids.forEach(expectGone);
+  });
 
-  it(
-    'reports cancelled when a cancellation follows the terminal',
-    async () => {
-      const controller = new AbortController();
-      const execution = run(
-        { mode: 'linger', exitAfterMs: 1_000 },
-        { signal: controller.signal },
-      );
-      const pid = await readPid('guest');
-      controller.abort();
-      expect((await execution).status).toBe('cancelled');
-      expectGone(pid);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('reports cancelled when a cancellation follows the terminal', async () => {
+    const controller = new AbortController();
+    const execution = run(
+      { mode: 'linger', exitAfterMs: 1_000 },
+      { signal: controller.signal },
+    );
+    const pid = await readPid('guest');
+    controller.abort();
+    expect((await execution).status).toBe('cancelled');
+    expectGone(pid);
+  });
 
-  it(
-    'reports deadline-exceeded when the deadline passes during shutdown',
-    async () => {
-      const evidence = await run(
-        { mode: 'linger', exitAfterMs: 4_000 },
-        { start: { deadlineUnixMs: Date.now() + 3_000 } },
-      );
-      expect(evidence.status).toBe('deadline-exceeded');
-      expectGone(await readPid('guest'));
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('reports deadline-exceeded when the deadline passes during shutdown', async () => {
+    const evidence = await run(
+      { mode: 'linger', exitAfterMs: 4_000 },
+      { start: { deadlineUnixMs: Date.now() + 3_000 } },
+    );
+    expect(evidence.status).toBe('deadline-exceeded');
+    expectGone(await readPid('guest'));
+  });
 
-  it(
-    'accepts deadline evidence from a program that reads its own deadline',
-    async () => {
-      const evidence = await run(
-        { mode: 'deadline' },
-        { start: { deadlineUnixMs: Date.now() + 3_000 } },
-      );
-      expect(evidence.status).toBe('deadline-exceeded');
-      expect(evidence.terminal.error.code).toBe('deadline-exceeded');
-      expectGone(await readPid('guest'));
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('accepts deadline evidence from a program that reads its own deadline', async () => {
+    const evidence = await run(
+      { mode: 'deadline' },
+      { start: { deadlineUnixMs: Date.now() + 3_000 } },
+    );
+    expect(evidence.status).toBe('deadline-exceeded');
+    expect(evidence.terminal.error.code).toBe('deadline-exceeded');
+    expectGone(await readPid('guest'));
+  });
 
-  it(
-    'rejects deadline evidence before the deadline',
-    async () => {
-      const error = { code: 'early', name: 'Early', message: '', details: {} };
-      await expectUncertain(
-        run(
-          { mode: 'raw', output: [{ type: 'deadline-exceeded', error }] },
-          { start: { deadlineUnixMs: Date.now() + 60_000 } },
-        ),
-        'protocol-invalid',
-      );
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('rejects deadline evidence before the deadline', async () => {
+    const error = { code: 'early', name: 'Early', message: '', details: {} };
+    await expectUncertain(
+      run(
+        { mode: 'raw', output: [{ type: 'deadline-exceeded', error }] },
+        { start: { deadlineUnixMs: Date.now() + 60_000 } },
+      ),
+      'protocol-invalid',
+    );
+  });
 
-  it(
-    'ends a program and its descendant that ignore a cancellation',
-    async () => {
-      const controller = new AbortController();
-      const execution = run(
-        { mode: 'hang' },
-        { signal: controller.signal, cancellationGraceMs: 50 },
-      );
-      const pids = await running();
-      controller.abort();
-      await expectUncertain(execution, 'cancellation-grace-timeout');
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('ends a program and its descendant that ignore a cancellation', async () => {
+    const controller = new AbortController();
+    const execution = run(
+      { mode: 'hang' },
+      { signal: controller.signal, cancellationGraceMs: 50 },
+    );
+    const pids = await running();
+    controller.abort();
+    await expectUncertain(execution, 'cancellation-grace-timeout');
+    pids.forEach(expectGone);
+  });
 
-  it(
-    'ends a program and its descendant that ignore the deadline',
-    async () => {
-      const execution = run(
-        { mode: 'hang' },
-        {
-          start: { deadlineUnixMs: Date.now() + 5_000 },
-          cancellationGraceMs: 50,
-        },
-      );
-      const check = expectUncertain(execution, 'deadline-exceeded');
-      const pids = await running();
-      await check;
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('ends a program and its descendant that ignore the deadline', async () => {
+    const execution = run(
+      { mode: 'hang' },
+      {
+        start: { deadlineUnixMs: Date.now() + 5_000 },
+        cancellationGraceMs: 50,
+      },
+    );
+    const check = expectUncertain(execution, 'deadline-exceeded');
+    const pids = await running();
+    await check;
+    pids.forEach(expectGone);
+  });
 
   it('never launches a program cancelled during supervisor registration', async () => {
     const controller = new AbortController();
@@ -572,14 +548,10 @@ describe('native activity without a verified outcome', () => {
     );
   });
 
-  it(
-    'bounds a program that stays alive after its terminal',
-    async () => {
-      await expectUncertain(run({ mode: 'linger' }), 'native-program-failed');
-      expectGone(await readPid('guest'));
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('bounds a program that stays alive after its terminal', async () => {
+    await expectUncertain(run({ mode: 'linger' }), 'native-program-failed');
+    expectGone(await readPid('guest'));
+  });
 
   it.each(['swallow', 'rewrite'])(
     'refuses a wrapper that would %s the outcome',
@@ -597,113 +569,220 @@ describe('native activity without a verified outcome', () => {
     },
   );
 
-  it(
-    'keeps supervising the program of a wrapper that returned early',
-    async () => {
-      const controller = new AbortController();
-      const execution = run(
-        { mode: 'hang' },
-        {
-          bundle: 'abandon',
-          signal: controller.signal,
-          cancellationGraceMs: 50,
-        },
-      );
-      const pids = await running();
-      controller.abort();
-      await expectUncertain(execution, 'cancellation-grace-timeout');
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('keeps supervising the program of a wrapper that returned early', async () => {
+    const controller = new AbortController();
+    const execution = run(
+      { mode: 'hang' },
+      {
+        bundle: 'abandon',
+        signal: controller.signal,
+        cancellationGraceMs: 50,
+      },
+    );
+    const pids = await running();
+    controller.abort();
+    await expectUncertain(execution, 'cancellation-grace-timeout');
+    pids.forEach(expectGone);
+  });
 });
 
 describe('native activity host loss', () => {
-  it(
-    'ends the program when its worker is wedged',
-    async () => {
-      const controller = new AbortController();
-      const execution = run(
-        { mode: 'hang' },
-        {
-          bundle: 'wedge',
-          signal: controller.signal,
-          cancellationGraceMs: 50,
-        },
-      );
-      const pids = await running();
-      controller.abort();
-      await expectUncertain(execution, 'cancellation-grace-timeout');
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('ends the program when its worker is wedged', async () => {
+    const controller = new AbortController();
+    const execution = run(
+      { mode: 'hang' },
+      {
+        bundle: 'wedge',
+        signal: controller.signal,
+        cancellationGraceMs: 50,
+      },
+    );
+    const pids = await running();
+    controller.abort();
+    await expectUncertain(execution, 'cancellation-grace-timeout');
+    pids.forEach(expectGone);
+  });
 
-  it(
-    'ends the program when its worker throws',
-    async () => {
-      const check = expectUncertain(
-        run({ mode: 'hang' }, { bundle: 'throw' }),
-        'worker-error',
-      );
-      const pids = await running();
-      await check;
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('ends the program when its worker throws', async () => {
+    const check = expectUncertain(
+      run({ mode: 'hang' }, { bundle: 'throw' }),
+      'worker-error',
+    );
+    const pids = await running();
+    await check;
+    pids.forEach(expectGone);
+  });
 
-  it(
-    'ends the program when its worker is terminated',
-    async () => {
-      const check = expectUncertain(run({ mode: 'hang' }), 'worker-terminated');
-      const pids = await running();
-      await worker._destroyWorker();
-      await check;
-      pids.forEach(expectGone);
-    },
-    TEST_TIMEOUT_MS,
-  );
+  it('ends the program when its worker is terminated', async () => {
+    const check = expectUncertain(run({ mode: 'hang' }), 'worker-terminated');
+    const pids = await running();
+    await worker._destroyWorker();
+    await check;
+    pids.forEach(expectGone);
+  });
 
-  it(
-    'ends the program and its descendant when the host is killed',
-    async () => {
-      const file = path.join(dir, 'bundle.js');
-      await fsp.writeFile(file, bundles.run);
-      const temp = path.join(dir, 'temp');
-      await fsp.mkdir(temp);
-      const host = spawn(
-        process.execPath,
-        [
-          path.resolve(
-            import.meta.dirname,
-            '../fixtures/native-activity-host-child.js',
-          ),
-          NAME,
-          file,
-          JSON.stringify(startFrame({ mode: 'hang' })),
-        ],
-        { stdio: 'ignore', env: { ...process.env, TMPDIR: temp } },
-      );
-      const closed = new Promise((resolve) => host.once('close', resolve));
-      const pids = await running();
-      host.kill('SIGKILL');
-      await closed;
-      const until = performance.now() + 5_000;
-      for (const pid of pids) {
-        while (performance.now() < until) {
-          try {
-            process.kill(pid, 0);
-          } catch {
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 20));
+  it('ends the program and its descendant when the host is killed', async () => {
+    const file = path.join(dir, 'bundle.js');
+    await fsp.writeFile(file, bundles.run);
+    const temp = path.join(dir, 'temp');
+    await fsp.mkdir(temp);
+    const host = spawn(
+      process.execPath,
+      [
+        path.resolve(
+          import.meta.dirname,
+          '../fixtures/native-activity-host-child.js',
+        ),
+        NAME,
+        file,
+        JSON.stringify(startFrame({ mode: 'hang' })),
+      ],
+      { stdio: 'ignore', env: { ...process.env, TMPDIR: temp } },
+    );
+    const closed = new Promise((resolve) => host.once('close', resolve));
+    const pids = await running();
+    host.kill('SIGKILL');
+    await closed;
+    const until = performance.now() + 5_000;
+    for (const pid of pids) {
+      while (performance.now() < until) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          break;
         }
-        expectGone(pid);
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
-    },
-    TEST_TIMEOUT_MS,
-  );
+      expectGone(pid);
+    }
+  });
+});
+
+describe('native activity in a durable workflow', () => {
+  const REVISION_ID = startFrame({}).revisionId;
+  const error = {
+    code: 'missing-file',
+    name: 'InputError',
+    message: 'The example input is missing.',
+    details: {},
+  };
+
+  /** @param {Record<string, any>} input - Guest instructions. */
+  async function runDurably(input) {
+    const db = createVanillaDB({ path: path.join(dir, 'control') });
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName: 'native-activity',
+        payloadStore: createLocalExecutionPayloadStore({
+          path: path.join(dir, 'payloads'),
+          storeId: 'native-activity',
+        }),
+      });
+      const runId = createWorkflowRunId({
+        appId: 'native-app',
+        idempotencyKey: 'once',
+      });
+      const actor = { kind: 'resident-workflow', id: 'native-activity-test' };
+      const created = await ledger.createWorkflowRun({
+        runId,
+        appId: 'native-app',
+        revisionId: REVISION_ID,
+        workflowId: 'native-workflow',
+        definition: /** @type {any} */ ({
+          steps: [
+            {
+              id: 'work',
+              kind: 'activity',
+              activity: NAME,
+              input: { kind: 'workflow-input' },
+            },
+          ],
+        }),
+        input: { dir, ...input },
+        callerMetadata: {},
+        transitionId: 'create',
+        actor,
+      });
+      const { planId, version, continuationId, stepId, stepIndex } =
+        created.workflowCursor;
+      const { invocationId, activityId, generation } = created.invocation;
+      let dispatched = 0;
+      const options = /** @type {any} */ ({
+        ledger,
+        runId,
+        appId: 'native-app',
+        revisionId: REVISION_ID,
+        workflowId: 'native-workflow',
+        planId,
+        invocationId,
+        activityId,
+        generation,
+        cursor: { version, continuationId, stepId, stepIndex },
+        actor,
+        createFencingToken: () => 'fence',
+        executeAttempt: (/** @type {any} */ start, /** @type {any} */ host) => {
+          dispatched++;
+          return WharfieFunction.runPreparedActivityAttempt(
+            NAME,
+            { codeString: bundles.run },
+            start,
+            host,
+          );
+        },
+      });
+      const { disposition } = await runWorkflowLedgerActivity(options);
+      // A second pass must find nothing it may start again.
+      await runWorkflowLedgerActivity(options);
+      expect(dispatched).toBe(1);
+      const ready = await ledger.listReadyWork({
+        appId: 'native-app',
+        revisionId: REVISION_ID,
+        observedAt: Number.MAX_SAFE_INTEGER,
+        limit: 10,
+      });
+      expect(ready.items).toEqual([]);
+      const rebuilt = await ledger.rebuildRun(runId);
+      if (!rebuilt) throw new Error('Expected a retained workflow.');
+      return {
+        disposition,
+        attempt: createExecutionLedgerOperatorView(rebuilt).attempts[0],
+        output: await ledger.readRunOutput({ appId: 'native-app', runId }),
+      };
+    } finally {
+      await db.close();
+    }
+  }
+
+  it('commits the result of a completed program', async () => {
+    const { disposition, attempt, output } = await runDurably({
+      mode: 'echo',
+      value: 'durable',
+    });
+    expect(disposition).toBe('completed');
+    expect(attempt.diagnostic).toBeUndefined();
+    expect(output).toMatchObject({
+      outputs: [{ value: { value: 'durable' } }],
+    });
+  });
+
+  it('shows an operator the error of a failed program', async () => {
+    const { disposition, output } = await runDurably({ mode: 'fail', error });
+    expect(disposition).toBe('failed');
+    expect(output).toMatchObject({ terminal: { type: 'failed', error } });
+  });
+
+  it.each([
+    ['native-program-failed', { output: [], status: 3 }],
+    ['protocol-invalid', { output: [{ hex: '00000000' }] }],
+  ])('blocks without a retry after %s', async (category, input) => {
+    const result = await runDurably({ mode: 'raw', ...input });
+    expect(result.disposition).toBe('blocked');
+    expect(result.attempt).toMatchObject({
+      status: 'ABANDONED',
+      diagnostic: { category, startFrame: 'sent', terminalFrame: 'none' },
+    });
+  });
 });
 
 describe('native activity framing', () => {
