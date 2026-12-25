@@ -2069,18 +2069,78 @@ async function withRetainedNpmCandidate(candidate, action) {
 }
 
 /**
- * Audit an ordinary core-only consumer before any publication mutation. Root
- * overrides and the checkout lock do not apply when the tarball is a dependency.
- * @param {PreviewReleaseCandidate} candidate - Validated exact local candidate.
- * @param {CommandRunner} command - Process boundary.
- * @param {string} npmTarballPath - Retained verified package bytes.
+ * @param {unknown} value - Candidate SHA-512 SRI string.
+ * @returns {value is string} Whether the value is one canonical SHA-512 SRI.
+ */
+export function isCanonicalSha512Integrity(value) {
+  if (typeof value !== 'string' || !value.startsWith('sha512-')) {
+    return false;
+  }
+  const encoded = value.slice('sha512-'.length);
+  if (!/^[A-Za-z0-9+/]{86}==$/u.test(encoded)) {
+    return false;
+  }
+  const bytes = Buffer.from(encoded, 'base64');
+  return bytes.length === 64 && bytes.toString('base64') === encoded;
+}
+
+/**
+ * @param {unknown} value - Candidate lockfile resolution URL.
+ * @param {string} packagePath - Lockfile package path.
+ * @returns {void}
+ */
+function assertCanonicalNpmRegistryTarballUrl(value, packagePath) {
+  const resolved = new URL(requireString(value, 'npm tarball URL'));
+  if (
+    resolved.origin !== NPM_REGISTRY ||
+    resolved.username !== '' ||
+    resolved.password !== '' ||
+    resolved.search !== '' ||
+    resolved.hash !== '' ||
+    resolved.pathname === '/'
+  ) {
+    throw new TypeError(
+      `Fresh consumer lock resolved ${packagePath} outside the canonical npm registry.`,
+    );
+  }
+}
+
+/**
+ * Run the same isolated check at pack time and again before publication.
+ * Both callers verify the bytes against their own authoritative integrity.
+ * @param {string} npmTarballPath - Absolute path to the verified core package.
+ * @param {string} integrity - SHA-512 SRI from npm pack or the release manifest.
+ * @param {CommandRunner} [command] - Process boundary.
  * @returns {Promise<void>} Resolves only after the consumer passes the policy.
  */
-async function assertFreshConsumerProductionAudit(
-  candidate,
-  command,
+export async function assertFreshConsumerProductionAudit(
   npmTarballPath,
+  integrity,
+  command = runCommand,
 ) {
+  if (
+    typeof npmTarballPath !== 'string' ||
+    npmTarballPath.length === 0 ||
+    npmTarballPath.includes('\0') ||
+    !path.isAbsolute(npmTarballPath)
+  ) {
+    throw new TypeError(
+      'Fresh consumer audit requires an absolute path to the verified core tarball.',
+    );
+  }
+  if (!isCanonicalSha512Integrity(integrity)) {
+    throw new TypeError(
+      'Fresh consumer audit requires a canonical SHA-512 SRI integrity value.',
+    );
+  }
+  if (typeof command !== 'function') {
+    throw new TypeError('Fresh consumer audit requires a command runner.');
+  }
+  if (packageMetadata.name !== '@wharfie/wharfie') {
+    throw new TypeError('Expected @wharfie/wharfie package metadata.');
+  }
+  parseExactReleaseVersion(packageMetadata.version, 'Package version');
+
   const root = await fsp.mkdtemp(
     path.join(os.tmpdir(), 'wharfie-preview-consumer-audit-'),
   );
@@ -2122,22 +2182,14 @@ async function assertFreshConsumerProductionAudit(
         '--no-audit',
         '--no-fund',
         '--save-exact',
+        '--package-lock=true',
+        '--offline=false',
         `--registry=${NPM_REGISTRY}`,
         npmTarballPath,
       ],
       options,
     );
-    const lock = JSON.parse(
-      await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
-    );
-    const installed =
-      lock.packages?.[`node_modules/${candidate.manifest.package}`];
-    if (
-      installed?.version !== candidate.manifest.version ||
-      installed?.integrity !== candidate.npmArtifact.integrity
-    ) {
-      throw new Error('Fresh consumer lock does not bind the exact candidate.');
-    }
+    const tree = await checkConsumerLock(root, npmTarballPath, integrity);
     const result = await command(
       'npm',
       [
@@ -2146,29 +2198,13 @@ async function assertFreshConsumerProductionAudit(
         '--omit=dev',
         '--audit-level=moderate',
         '--json',
+        '--package-lock=true',
+        '--offline=false',
         `--registry=${NPM_REGISTRY}`,
       ],
       options,
     );
-    const report = JSON.parse(result.stdout);
-    const counts = report?.metadata?.vulnerabilities;
-    const severities = ['info', 'low', 'moderate', 'high', 'critical'];
-    if (
-      report?.auditReportVersion !== 2 ||
-      report.error ||
-      !counts ||
-      ![...severities, 'total'].every(
-        (key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0,
-      ) ||
-      counts.total !== severities.reduce((sum, key) => sum + counts[key], 0) ||
-      counts.moderate !== 0 ||
-      counts.high !== 0 ||
-      counts.critical !== 0
-    ) {
-      throw new Error(
-        'Fresh consumer audit did not pass the moderate threshold.',
-      );
-    }
+    checkConsumerAudit(result.stdout, tree);
   } catch (cause) {
     throw new Error(
       'Preview publication blocked: the fresh core-only consumer must pass npm audit --omit=dev --audit-level=moderate. Checkout overrides do not establish release eligibility.',
@@ -2176,6 +2212,203 @@ async function assertFreshConsumerProductionAudit(
     );
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * @param {string} root - Private consumer working directory.
+ * @param {string} npmTarballPath - Absolute path to the audited candidate.
+ * @param {string} integrity - Expected SHA-512 SRI.
+ * @returns {Promise<{total: number, prod: number}>} Locked packages excluding the root.
+ */
+async function checkConsumerLock(root, npmTarballPath, integrity) {
+  const lock = requireObject(
+    parseJson(
+      await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
+      'Fresh consumer package-lock.json',
+    ),
+    'Fresh consumer package-lock.json',
+  );
+  if (lock.lockfileVersion !== 3) {
+    throw new Error('Fresh consumer lock does not use lockfileVersion 3.');
+  }
+  const lockPackages = requireObject(
+    lock.packages,
+    'Fresh consumer lock packages',
+  );
+  const rootPackage = requireObject(
+    lockPackages[''],
+    'Fresh consumer root lock entry',
+  );
+  for (const forbidden of [
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'overrides',
+    'workspaces',
+  ]) {
+    if (Object.hasOwn(rootPackage, forbidden)) {
+      throw new Error(
+        `Fresh consumer root lock entry must not define ${forbidden}.`,
+      );
+    }
+  }
+  const dependencies = requireObject(
+    rootPackage.dependencies,
+    'Fresh consumer root dependencies',
+  );
+  const candidatePath = `node_modules/${packageMetadata.name}`;
+  const installed = requireObject(
+    lockPackages[candidatePath],
+    'Fresh consumer candidate lock entry',
+  );
+  const dependencySpec = dependencies[packageMetadata.name];
+  if (
+    Object.keys(dependencies).length !== 1 ||
+    typeof dependencySpec !== 'string' ||
+    !dependencySpec.startsWith('file:') ||
+    dependencySpec.startsWith('file://') ||
+    dependencySpec.length <= 'file:'.length ||
+    installed.resolved !== dependencySpec ||
+    (installed.name !== undefined && installed.name !== packageMetadata.name) ||
+    installed.version !== packageMetadata.version ||
+    installed.integrity !== integrity ||
+    installed.optional ||
+    installed.peer ||
+    installed.peerOptional ||
+    installed.inBundle
+  ) {
+    throw new Error('Fresh consumer lock does not bind the exact candidate.');
+  }
+  const [realRoot, realTarball] = await Promise.all([
+    fsp.realpath(root),
+    fsp.realpath(npmTarballPath),
+  ]);
+  const resolvedTarball = await fsp.realpath(
+    path.resolve(realRoot, dependencySpec.slice('file:'.length)),
+  );
+  if (resolvedTarball !== realTarball) {
+    throw new Error(
+      'Fresh consumer lock does not resolve to the exact candidate tarball.',
+    );
+  }
+
+  let lockPackageCount = 0;
+  let lockProdCount = 0;
+  for (const [packagePath, rawEntry] of Object.entries(lockPackages)) {
+    if (packagePath === '') continue;
+    lockPackageCount += 1;
+    const entry = requireObject(
+      rawEntry,
+      `Fresh consumer lock entry ${packagePath}`,
+    );
+    if (
+      !packagePath.startsWith('node_modules/') ||
+      packagePath === 'node_modules/@wharfie/aws' ||
+      packagePath.endsWith('/node_modules/@wharfie/aws') ||
+      entry.name === '@wharfie/aws' ||
+      entry.dev ||
+      entry.devOptional ||
+      entry.link ||
+      entry.extraneous
+    ) {
+      throw new Error(
+        'Fresh consumer lock does not bind the exact core-only candidate.',
+      );
+    }
+    if (packagePath !== candidatePath && entry.resolved !== undefined) {
+      assertCanonicalNpmRegistryTarballUrl(entry.resolved, packagePath);
+    }
+    if (!entry.optional && !entry.peer && !entry.peerOptional) {
+      lockProdCount += 1;
+    }
+  }
+  if (installed.dependencies !== undefined) {
+    const directDependencies = requireObject(
+      installed.dependencies,
+      'Fresh consumer candidate dependencies',
+    );
+    for (const dependencyName of Object.keys(directDependencies)) {
+      const directPath = `node_modules/${dependencyName}`;
+      const nestedPath = `${candidatePath}/node_modules/${dependencyName}`;
+      if (
+        !Object.hasOwn(lockPackages, directPath) &&
+        !Object.hasOwn(lockPackages, nestedPath)
+      ) {
+        throw new Error(
+          `Fresh consumer lock is missing candidate dependency ${dependencyName}.`,
+        );
+      }
+    }
+  }
+
+  return { total: lockPackageCount, prod: lockProdCount };
+}
+
+/**
+ * @param {string} stdout - Output from npm audit --json.
+ * @param {{total: number, prod: number}} tree - Expected counts from the isolated lock.
+ * @returns {void}
+ */
+function checkConsumerAudit(stdout, tree) {
+  const report = requireObject(
+    parseJson(stdout, 'npm audit report'),
+    'npm audit report',
+  );
+  const findings = Object.values(
+    requireObject(report.vulnerabilities, 'npm audit vulnerabilities'),
+  );
+  const allowedSeverities = new Set(['info', 'low']);
+  let info = 0;
+  let low = 0;
+  const invalid = new Error(
+    'Fresh consumer audit did not pass the moderate threshold.',
+  );
+  for (const rawFinding of findings) {
+    const finding = requireObject(rawFinding, 'npm audit vulnerability');
+    if (!allowedSeverities.has(finding.severity)) throw invalid;
+    if (finding.via !== undefined) {
+      if (!Array.isArray(finding.via)) throw invalid;
+      for (const via of finding.via) {
+        // npm uses package names for indirect references and objects for advisories.
+        if (typeof via === 'string' && via.length > 0) continue;
+        if (!allowedSeverities.has(via?.severity)) throw invalid;
+      }
+    }
+    if (finding.severity === 'info') info += 1;
+    else low += 1;
+  }
+  const metadata = requireObject(report.metadata, 'npm audit metadata');
+  const dependencyCounts = requireObject(
+    metadata.dependencies,
+    'npm audit dependency metadata',
+  );
+  // npm exits successfully for an empty tree and counts the root itself
+  // as `prod`. Only `total` excludes the root. Require the whole locked
+  // tree and an exact summary of every below-threshold finding.
+  if (
+    report.auditReportVersion !== 2 ||
+    Object.hasOwn(report, 'error') ||
+    dependencyCounts.total !== tree.total ||
+    !Number.isSafeInteger(dependencyCounts.prod) ||
+    dependencyCounts.prod < tree.prod ||
+    dependencyCounts.prod > tree.prod + 1 ||
+    dependencyCounts.dev !== 0 ||
+    ['optional', 'peer', 'peerOptional'].some(
+      (key) =>
+        !Number.isSafeInteger(dependencyCounts[key]) ||
+        dependencyCounts[key] < 0,
+    ) ||
+    !sameJson(metadata.vulnerabilities, {
+      info,
+      low,
+      moderate: 0,
+      high: 0,
+      critical: 0,
+      total: findings.length,
+    })
+  ) {
+    throw invalid;
   }
 }
 
@@ -2201,9 +2434,9 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
     async (npmTarballPath, retainedCandidate) => {
       const command = dependencies.runCommand || runCommand;
       await assertFreshConsumerProductionAudit(
-        candidate,
-        command,
         npmTarballPath,
+        candidate.npmArtifact.integrity,
+        command,
       );
       /** @type {{now: () => number, wait: (milliseconds: number) => Promise<void>}} */
       const visibilityClock = {
@@ -2335,9 +2568,4 @@ export async function main(argv = process.argv.slice(2)) {
   );
 }
 
-const isDirect =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isDirect) {
-  await main();
-}
+if (import.meta.main) await main();

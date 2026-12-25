@@ -90,6 +90,59 @@ describe('preview release contract', () => {
     ).toBe('1111  a\n2222  z.tgz\n');
   });
 
+  it.each([
+    ['ci.yml', 'preview-candidate', 'preview-self-host', 'preview-consumer'],
+    ['release-preview.yml', 'candidate', 'build', 'consumer'],
+  ])(
+    'gates the no-root-install candidate handoff in %s',
+    (file, candidate, build, consumer) => {
+      const workflow = readFileSync(
+        path.join('.github', 'workflows', file),
+        'utf8',
+      );
+      const packJob = workflow
+        .split(`\n  ${candidate}:\n`)[1]
+        .split(/\n {2}\S/u)[0];
+      const buildJob = workflow
+        .split(`\n  ${build}:\n`)[1]
+        .split(/\n {2}\S/u)[0];
+      const consumerJob = workflow
+        .split(`\n  ${consumer}:\n`)[1]
+        .split(/\n {2}\S/u)[0];
+      const report = '"$RUNNER_TEMP/wharfie-preview-candidate/core-pack.json"';
+      const pack = packJob.indexOf(
+        `npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/wharfie-preview-candidate" > ${report}`,
+      );
+      const awsPack = packJob.indexOf(
+        'working-directory: packages/aws\n        run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/wharfie-preview-candidate"',
+      );
+      const audit = packJob.indexOf(
+        `run: node ./scripts/audit-preview-candidate.js --pack-report ${report}\n`,
+      );
+      expect(pack).toBeGreaterThan(-1);
+      expect(awsPack).toBeGreaterThan(pack);
+      expect(audit).toBeGreaterThan(awsPack);
+      expect(packJob.indexOf('uses: actions/upload-artifact@')).toBeGreaterThan(
+        audit,
+      );
+      expect(packJob).toContain(
+        'path: ${{ runner.temp }}/wharfie-preview-candidate/*.tgz',
+      );
+      expect(packJob).not.toMatch(/npm ci|npm install(?! --global)/u);
+      expect(packJob).not.toMatch(
+        /continue-on-error|^ {8}if:|: write|environment:|_TOKEN|WHARFIE_PREVIEW_PUBLISH/mu,
+      );
+      expect(buildJob).toContain(`needs: ${candidate}\n`);
+      expect(consumerJob).toContain(`needs: ${candidate}\n`);
+      expect(buildJob).toContain(
+        'cmp \\\n            "$RUNNER_TEMP/wharfie-preview-candidate/wharfie-wharfie-${version}.tgz"',
+      );
+      expect(buildJob).toContain(
+        'cmp \\\n            "$RUNNER_TEMP/wharfie-preview-candidate/wharfie-aws-${version}.tgz"',
+      );
+    },
+  );
+
   it('keeps release publication guarded and the dry run in ordinary CI', () => {
     const workflow = readFileSync(
       path.join(process.cwd(), '.github', 'workflows', 'release-preview.yml'),

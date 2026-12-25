@@ -39,17 +39,37 @@ tarball fetching uses bounded HTTPS with SHA-512 verification. The pinned
 Node/npm toolchain and the frozen dependency contract remain unchanged. No
 consumer override or release lifecycle hook is required.
 
-Every candidate must pass the production audit both in the checkout and in a
-fresh core-only consumer without inherited overrides, lock, or workspace:
+`npm run audit:prod` checks the checkout lock. Ordinary CI and the preview tag
+workflow also audit the core tarball in their candidate jobs, before handing
+off either package. To reproduce that check with the pinned toolchain and
+public registry access, run from the checkout root (no `npm ci` required):
 
 ```sh
-npm audit --omit=dev --audit-level=moderate
+(
+  set -e
+  candidate="$(mktemp -d)"
+  trap 'rm -rf "$candidate"' EXIT
+  npm pack --ignore-scripts --json --pack-destination "$candidate" > "$candidate/core-pack.json"
+  node ./scripts/audit-preview-candidate.js --pack-report "$candidate/core-pack.json"
+)
 ```
 
-Run that command from the consumer after installing the candidate. Retain any
-consumer failure instead of lowering the threshold or forcing dependency
-downgrades. Rerun the frozen dependency, native packaging, and provider-boundary
-checks whenever changing this dependency graph.
+The check verifies the tarball against `npm pack`'s SHA-512 integrity, installs
+only core with scripts disabled in a new consumer with isolated npm settings
+and cache, and checks the generated lock against the same version and integrity.
+It runs `npm audit --omit=dev --audit-level=moderate`, whose report must cover
+every locked package. Install or audit failures, invalid reports, and moderate
+or worse findings block the handoff. The build compares the release tarballs
+byte-for-byte with the candidate before recipient setup or attestation. The
+starter demo tests functionality separately.
+
+Preview publication, finalization and recovery repeat the fresh audit before
+any GitHub or npm mutation. The publisher verifies and retains a private
+read-only copy of the core tarball against the release manifest and uses that
+copy for the audit, GitHub asset and npm publication. An earlier pass cannot
+substitute for this recheck. Retain any consumer failure instead of lowering
+the threshold or forcing dependency downgrades. Rerun the frozen dependency,
+native packaging and provider-boundary checks when changing this graph.
 
 On December 5, 2026, the v0.0.18 publication stopped at this gate: the core
 range `tar@^7.5.20` had high-severity advisories fixed only in tar 8. The
@@ -71,18 +91,6 @@ ranges did not admit a patched version when they were added on December 5, 2026:
 They apply only in this checkout and never to a package consumer. Remove each
 override once its parent's own range admits a patched version, and keep
 `npm audit` at zero findings.
-
-Preview publication now enforces this separate release gate in the shared
-publisher before any GitHub or npm mutation, including finalization and recovery.
-It installs the exact core tarball alone into a new consumer with an empty root
-manifest, isolated npm configuration and cache, and no inherited overrides or
-lock. Install failures, audit failures, and malformed audit results block the
-release. The publisher verifies and retains a private read-only copy of the core
-tarball before installation, then uses those same bytes for its GitHub asset and
-npm publication; changing the source directory after audit cannot change the
-published package. Pull-request functional consumer checks remain independent,
-so their success does not claim release eligibility or repair the consumer
-dependencies.
 
 ## Failure reports
 

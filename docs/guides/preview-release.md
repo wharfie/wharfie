@@ -110,9 +110,13 @@ installed candidate. The output directory must not already exist, so a
 previous artifact set cannot be overwritten accidentally.
 
 The tag workflow accepts only `v<package version>` tags whose commit remains on
-`master`. Its unprivileged build job tests, builds, checksums, manifests, and
-retains the candidate artifacts. A small downstream job holds the attestation
-identity only long enough to attest those retained bytes. A separate consumer
+`master`. An unprivileged candidate job first packs both npm packages and hands
+them off only after the core tarball passes the
+[fresh consumer audit](development-validation.md#production-dependency-audit),
+which the publication helper repeats later. The unprivileged build job tests,
+builds, checksums, manifests, and retains the candidate artifacts. A small
+downstream job holds the attestation identity only long enough to attest those
+retained bytes. A separate consumer
 matrix proves the packed starter on the minimum supported Node 24 version and
 the current Node 24 release without first installing the repository dependency
 graph. Candidate publication waits for those jobs and fails closed unless all
