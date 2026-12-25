@@ -1411,8 +1411,13 @@ describe('execution-ledger local owner cancellation operator', () => {
               })
             ).authority;
             const residentLedger = ledger.bindCoordinatorAuthority(held);
+            // This synthetic owner executes an entire activity inside the
+            // command to force a cursor change after the client's preflight.
+            // Give both ends time for those extra commits under instrumentation.
+            const timeoutMs = 10_000;
             server = await createLocalOwnerCommandServer({
               session: owner.commandSession,
+              timeoutMs,
               isCurrentOwner: async () => true,
               handleCommand: async (command) => {
                 if (command.request.runId === activityToWait) {
@@ -1477,6 +1482,7 @@ describe('execution-ledger local owner cancellation operator', () => {
             const fromActivityToWait = await externalCancellationResult({
               runId: activityToWait,
               requestId: 'cancel-activity-to-wait',
+              timeoutMs,
               configuration,
             });
             expect(fromActivityToWait).toEqual({
@@ -1510,6 +1516,7 @@ describe('execution-ledger local owner cancellation operator', () => {
             const blockedRequest = {
               runId: blockedLostReply,
               requestId: 'cancel-blocked-lost-reply',
+              timeoutMs,
               configuration,
             };
             const blockedAfterLoss =
