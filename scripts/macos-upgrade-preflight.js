@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -58,14 +59,16 @@ function parse(args) {
     if ((step === 'handoff') !== (values.after !== undefined))
       throw new TypeError('--after is required for handoff only.');
   }
+  const path = (/** @type {string | undefined} */ value) =>
+    value && resolve(value);
   return {
     help: values.help,
     json: values.json,
-    plan: values.plan ?? '',
+    plan: path(values.plan) ?? '',
     step,
-    doctorPath: values.doctor,
-    admissionPath: values.admission,
-    previousPath: values.after,
+    doctorPath: path(values.doctor),
+    admissionPath: path(values.admission),
+    previousPath: path(values.after),
   };
 }
 
@@ -91,7 +94,7 @@ export async function main(args) {
     plan = new FileReader().json(request.plan, { secret: true });
   } catch {
     console.error(
-      'The plan must be a private 0600 JSON file at a canonical absolute path.',
+      'The plan must be a private 0600 JSON file. Its path must not contain a symbolic link.',
     );
     return 1;
   }

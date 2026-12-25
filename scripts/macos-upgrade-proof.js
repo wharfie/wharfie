@@ -28,9 +28,10 @@ const PREFLIGHT = fileURLToPath(
 const label = 'io.wharfie.upgrade-proof';
 
 /**
- * Upgrade and roll back two real packages with the preflight between each
- * existing step. The reference launcher and supervisor run in this process
- * tree. Nothing is loaded into launchd, and no schedule runs at login.
+ * Upgrade, roll back and upgrade again with two real packages and the
+ * preflight between each existing step. The reference launcher and supervisor
+ * run in this process tree. Nothing is loaded into launchd, and no schedule
+ * runs at login.
  * @param {{root: string, initial: Release, upgrade: Release}} input - Two packaged builds with their records.
  */
 export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
@@ -265,13 +266,15 @@ export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
     );
     stop = await transfer(initial, upgrade, stop);
     stop = await transfer(upgrade, initial, stop);
+    // The candidate's own calendar history is retained from the first round.
+    stop = await transfer(initial, upgrade, stop);
   } finally {
     await stop();
   }
   const digest = createHash('sha256').update(readFileSync(binary));
-  assert.equal(`waf1_${digest.digest('base64url')}`, initial.artifactId);
+  assert.equal(`waf1_${digest.digest('base64url')}`, upgrade.artifactId);
   console.log(
     'preflight',
-    'real packages upgraded and rolled back; live, unpaused, unanswered and denied states refused',
+    'real packages upgraded, rolled back and upgraded again; live, unpaused, unanswered and denied states refused',
   );
 }

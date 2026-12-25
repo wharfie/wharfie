@@ -8,6 +8,7 @@ import {
   describe,
   expect,
   it,
+  jest,
 } from '@jest/globals';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -24,9 +25,10 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { main } from '../../scripts/macos-upgrade-preflight.js';
 import { FileReader } from '../../scripts/macos-upgrade/files.js';
 import { formatPreflight } from '../../scripts/macos-upgrade/format.js';
 import { classifyJob } from '../../scripts/macos-upgrade/jobs.js';
@@ -218,6 +220,37 @@ describeAsUser('macOS upgrade preflight', () => {
       'old',
       '--json',
     ]);
+  });
+
+  it('hands off again to a release whose own retained calendar was dropped', async () => {
+    // Upgrade, roll back and upgrade again: the paused release dropped the
+    // calendar, so its history still belongs to this exact candidate.
+    const d = deploy({
+      candidate: { schedules: { daily: DAILY, own: DAILY } },
+    });
+    d.plan.acceptedResets = ['own'];
+    d.answerAccess(d.candidate, { calendar: 'granted' });
+    const rows = [
+      {
+        scheduleId: 'daily',
+        binding: 'transferable',
+        cursorRevisionId: d.installed.revision.revisionId,
+        overLimit: false,
+      },
+      {
+        scheduleId: 'own',
+        binding: 'current',
+        cursorRevisionId: d.candidate.revision.revisionId,
+        overLimit: false,
+      },
+    ];
+    const { report } = await d.handoff({
+      resets: ['own'],
+      doctor: { schedules: rows },
+      admission: { schedules: rows },
+    });
+    expect(codes(report)).toEqual([]);
+    expect(report.nextActions[0].argv).toContain('own');
   });
 
   it('refuses a handoff when the worker and the packages disagree about calendars', async () => {
@@ -731,12 +764,14 @@ describeAsUser('macOS upgrade preflight', () => {
           {
             doctor: {
               recorded: {
-                lifecycle: null,
+                lifecycle: {
+                  revisionId: createRevision().revisionId,
+                  status: 'STOPPED',
+                },
                 coordinatorStatus: 'ACTIVE',
                 activation: null,
               },
             },
-            admission: { lifecycle: null },
           },
           ['worker-not-stopped'],
         ],
@@ -806,6 +841,63 @@ describeAsUser('macOS upgrade preflight', () => {
       expect(report.issues[0].subject).toBe('installed');
     });
 
+    it('clears replacement again after a candidate that never took over', async () => {
+      const d = deploy();
+      d.answerAccess(d.candidate, { calendar: 'granted' });
+      const { previousPath } = await d.replace();
+      d.select(d.candidate);
+      // An interrupted handoff can raise the version without reopening.
+      const refused = await d.check('handoff', {
+        ...d.observe('ready', { version: 6 }),
+        previousPath,
+      });
+      expect(codes(refused)).toEqual(['admission-changed']);
+      expect(refused.issues[0].nextStep).toMatch(/repeat the replace step/);
+      d.select(d.installed);
+      const lifecycle = {
+        revisionId: d.candidate.revision.revisionId,
+        status: 'STOPPED',
+      };
+      const stopped = {
+        version: 6,
+        doctor: {
+          recorded: {
+            lifecycle,
+            coordinatorStatus: 'RELEASED',
+            activation: null,
+          },
+        },
+        admission: { lifecycle },
+      };
+      const again = await d.check('replace', d.observe('stopped', stopped));
+      expect(codes(again)).toEqual([]);
+      expect(again.worker.admissionVersion).toBe(6);
+      lifecycle.revisionId = createRevision({ source: 'other' }).revisionId;
+      expect(
+        codes(await d.check('replace', d.observe('stopped', stopped))),
+      ).toEqual(['worker-not-stopped']);
+    });
+
+    it('never repeats values from output it could not verify', async () => {
+      const d = deploy();
+      for (const admission of [
+        { version: '/private-value' },
+        { version: 6, pausedRevisionId: '/private-value' },
+        { timing: { startupMs: 1, note: '/private-value' } },
+      ]) {
+        const report = await d.check(
+          'replace',
+          d.observe('stopped', { admission }),
+        );
+        expect(report).toMatchObject({
+          cleared: false,
+          worker: null,
+          startup: null,
+        });
+        expect(JSON.stringify(report)).not.toContain('private-value');
+      }
+    });
+
     it('refuses an open admission barrier', async () => {
       const d = deploy();
       const open = { state: 'OPEN', version: 5, pausedRevisionId: null };
@@ -861,6 +953,19 @@ describeAsUser('macOS upgrade preflight', () => {
             },
           },
           ['supervisor-unconfirmed'],
+        ],
+        [
+          'a busy candidate',
+          {
+            doctor: {
+              serving: {
+                revisionId: null,
+                supervision: 'attached',
+                activeWork: { kind: 'workflow', runId: 'run' },
+              },
+            },
+          },
+          ['worker-not-ready'],
         ],
         ['a new admission version', { version: 7 }, ['admission-changed']],
       ]),
@@ -1101,38 +1206,70 @@ describeAsUser('command', () => {
       timeout: 60_000,
     });
 
-  it('separates usage and plan errors from a blocked step', () => {
-    const d = deploy();
-    const plan = d.write(d.at('output', 'plan.json'), d.plan);
-    expect(run('--help')).toMatchObject({ status: 0, stderr: '' });
-    for (const [args, message] of /** @type {[string[], RegExp][]} */ ([
-      [[], /Choose one step/],
-      [['install', '--plan', plan], /Choose one step/],
-      [['review'], /--plan is required/],
-      [['review', '--plan', plan, '--doctor', plan], /no captured output/],
-      [['handoff', '--plan', plan], /--after is required for handoff only/],
-      [['replace', '--plan', plan, '--after', plan], /for handoff only/],
-      [['review', '--plan', plan, '--force'], /--force/],
-      [['review', '--plan', d.at('missing')], /private 0600 JSON file/],
-    ])) {
-      const result = run(...args);
-      expect(result).toMatchObject({ status: 1, stdout: '' });
-      expect(result.stderr).toMatch(message);
+  it('separates usage and plan errors from a blocked step', async () => {
+    // In process: starting Node for every case is slow on a loaded host.
+    const output = { stdout: '', stderr: '' };
+    const spies = [
+      jest.spyOn(console, 'log').mockImplementation((text) => {
+        output.stdout += `${text}\n`;
+      }),
+      jest.spyOn(console, 'error').mockImplementation((text) => {
+        output.stderr += `${text}\n`;
+      }),
+    ];
+    const invoke = async (/** @type {string[]} */ ...args) => {
+      Object.assign(output, { stdout: '', stderr: '' });
+      const status = await main(args);
+      return { status, ...output };
+    };
+    try {
+      const d = deploy();
+      const plan = d.write(d.at('output', 'plan.json'), d.plan);
+      expect(await invoke('--help')).toMatchObject({ status: 0, stderr: '' });
+      for (const [args, message] of /** @type {[string[], RegExp][]} */ ([
+        [[], /Choose one step/],
+        [['install', '--plan', plan], /Choose one step/],
+        [['review'], /--plan is required/],
+        [['review', '--plan', plan, '--doctor', plan], /no captured output/],
+        [['handoff', '--plan', plan], /--after is required for handoff only/],
+        [['replace', '--plan', plan, '--after', plan], /for handoff only/],
+        [['review', '--plan', d.at('missing')], /private 0600 JSON file/],
+      ])) {
+        const result = await invoke(...args);
+        expect(result).toMatchObject({ status: 1, stdout: '' });
+        expect(result.stderr).toMatch(message);
+      }
+      chmodSync(plan, 0o644);
+      expect(await invoke('review', '--plan', plan)).toMatchObject({
+        status: 1,
+      });
+      chmodSync(plan, 0o600);
+      d.write(plan, { ...d.plan, helpers: undefined });
+      const invalid = await invoke('review', '--plan', plan, '--json');
+      expect(invalid).toMatchObject({ status: 1, stdout: '' });
+      expect(invalid.stderr).toBe('plan.helpers is required.\n');
+    } finally {
+      for (const spy of spies) spy.mockRestore();
     }
-    chmodSync(plan, 0o644);
-    expect(run('review', '--plan', plan)).toMatchObject({ status: 1 });
-    chmodSync(plan, 0o600);
-    d.write(plan, { ...d.plan, helpers: undefined });
-    const invalid = run('review', '--plan', plan, '--json');
-    expect(invalid).toMatchObject({ status: 1, stdout: '' });
-    expect(invalid.stderr).toBe('plan.helpers is required.\n');
+  });
+
+  it('names an unknown option', () => {
+    const result = run('review', '--force');
+    expect(result).toMatchObject({ status: 1, stdout: '' });
+    expect(result.stderr).toMatch(/--force/);
   }, 60_000);
 
   it('blocks with exit 2 and private output when Apple tools refuse a release', () => {
     const d = deploy();
     const plan = d.write(d.at('output', 'plan.json'), d.plan);
     const before = readdirSync(d.profile.directory);
-    const result = run('review', '--plan', plan, '--json');
+    // A path can be relative to the current directory.
+    const result = run(
+      'review',
+      '--plan',
+      relative(process.cwd(), plan),
+      '--json',
+    );
     expect(result).toMatchObject({ status: 2, stderr: '' });
     const report = JSON.parse(result.stdout);
     expect(report.cleared).toBe(false);
