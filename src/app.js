@@ -1,4 +1,6 @@
 import { isSea } from './core/lib/node-sea.js';
+import { createFileBatchStore } from './core/lib/batch/file-store.js';
+import { runResumableBatch } from './core/lib/batch/run.js';
 import { readEmbeddedAppManifest } from './core/resources/builds/lib/app-manifest-asset.js';
 import { readEmbeddedRevisionRuntimePair } from './core/resources/builds/lib/revision-runtime-assets.js';
 import { invokeManifestActivity } from './core/runtime/app-runs.js';
@@ -296,4 +298,10 @@ export async function invokeActivity(activityName, options = {}) {
   }
 }
 
-export default { defineApp, invokeActivity };
+export { createFileBatchStore, runResumableBatch };
+export default {
+  defineApp,
+  invokeActivity,
+  createFileBatchStore,
+  runResumableBatch,
+};
