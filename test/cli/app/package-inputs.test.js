@@ -361,6 +361,27 @@ describe('application modules', () => {
     expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
   });
 
+  test('keep an explicit v4 manifest whose CLI export is a command object', async () => {
+    project.write(
+      'src/cli.ts',
+      `import { readFileSync } from 'node:fs';
+       export default {
+         prefix: readFileSync(new URL('../sql/query.sql', import.meta.url), 'utf8').trim(),
+         async parseAsync(argv: string[]) { console.log(this.prefix, argv[2]); },
+       };`,
+    );
+    project.declaration.app = {
+      schemaVersion: 4,
+      app: { id: 'explicit' },
+      cli: {
+        entrypoint: { kind: 'node', path: './src/cli.ts', export: 'default' },
+      },
+    };
+    project.save();
+    expect((await prepare('prepared')).appId).toBe('explicit');
+    expect(runStaged('Ada')).toBe('select 1; Ada\n');
+  });
+
   test('refuse a missing export, an unused asset and an unlisted entrypoint', async () => {
     project.write('src/cli.ts', 'export function main() {}');
     await expect(prepare()).rejects.toThrow(/Nothing in the app uses: query/u);

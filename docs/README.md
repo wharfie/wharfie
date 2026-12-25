@@ -67,6 +67,7 @@ run on the builder; `<app> wharfie …` runs the embedded operator.
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
 - [Package a native program](guides/native-applications.md) — describe a compiled Rust, C or Go program in `wharfie.app.json` and ship one executable, with optional durable steps and no JavaScript. SDK authors can use the [activity protocol](guides/native-activity-protocol.md).
 - [Serve local MCP tools](guides/cli-reference.md#serve-local-mcp-tools) — expose selected activities and workflows from a packaged app over stdio.
+- [Package SQL, templates and npm packages](guides/package-inputs.md) — list what an app embeds with `wharfie app prepare-inputs`, and check the local programs it needs with `<app> wharfie inputs`.
 - [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.
 - [Set deadlines, writer groups and calendars](guides/application-structure.md) — limit an activity's run time, hold conflicting writers and schedule work in a time zone.
 - [Run a batch that can stop and resume](guides/resumable-batches.md) — work through your own queue within a time limit, with a checkpoint per item and a check for uncertain effects.
