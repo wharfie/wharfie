@@ -136,8 +136,9 @@ observation and the pinned guest's packaged `service status`. It creates or
 mutates neither local nor remote state and is app-bound rather than bound to
 the current outer SEA revision. Update activates the invoking SEA's exact
 embedded Linux release while retaining committed current authority until
-settlement. Recover follows the journal's recorded apply, update, rollback,
-repair or destroy operation; during a failed update, the committed-current
+settlement. Recover resumes the journal's pending apply, update, rollback,
+or destroy transition—or repairs a settled active release; during a failed
+update, the committed-current
 SEA may reconverge current and abandon the target before a later update.
 Destroy reads only embedded app identity plus exact durable local deployment
 authority. Its journal supplies the bound provider and location, so destroy
@@ -147,8 +148,9 @@ The companion gate follows durable provider authority rather than the whole
 deployment command. AWS preview/apply requires it before embedded payload
 reads. AWS status and destroy require it only after the local journal identifies
 AWS and before provider observation or mutation. Recover requires it for AWS
-apply phases and AWS destruction, but not for active release repair/restore or
-an already destroyed journal. Update, rollback and exec are provider-neutral.
+apply phases and AWS destruction, but not for active release update, rollback,
+repair, or restore, or an already destroyed journal. Update, rollback, exec,
+and [deployment coordinator commands](remote-recovery.md) are provider-neutral.
 Help and every Hetzner path remain available without the companion.
 
 The AWS path requires suitable default-VPC public-network prerequisites;

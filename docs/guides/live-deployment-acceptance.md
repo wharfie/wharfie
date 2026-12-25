@@ -82,6 +82,14 @@ Use `--output-dir /absolute/path/to/new-run-directory` to choose a new directory
 explicitly. Keep each run's output separate so its cleanup authority cannot be
 confused with another deployment.
 
+To test a frozen preview candidate instead of packing the checkout, add both
+`--artifact-dir /absolute/private/candidate` and
+`--expected-commit <40-character-source-commit>`. The directory must contain
+all six preview assets (`wharfie-wharfie-<version>.tgz`,
+`wharfie-aws-<version>.tgz`, `preview-release.json`, `SHA256SUMS`, and the
+standalone executable plus its `.artifact.json` record), which the runner
+validates before installing.
+
 The run:
 
 1. Packs the current core npm candidate and installs it in a fresh workspace

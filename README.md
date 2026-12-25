@@ -54,7 +54,7 @@ the [published preview](ROADMAP.md#release-state).
 
 - [Bring an existing CLI](docs/guides/existing-cli.md) with `wharfie app init` and optionally add a one-step workflow.
 - [Inspect work and schedules](docs/guides/operator-status.md) with `status` or [check an unattended worker](docs/guides/operator-status.md#check-an-unattended-worker) with `doctor`.
-- [Back up and restore a stopped app](docs/guides/backup-restore.md), [drain work before an update](docs/guides/graceful-updates.md), or [roll back a deployment](docs/guides/remote-recovery.md#roll-back-a-settled-deployment).
+- [Back up and restore a stopped packaged app](docs/guides/backup-restore.md), [drain work before an update](docs/guides/graceful-updates.md), or [roll back a deployment](docs/guides/remote-recovery.md#roll-back-a-settled-deployment).
 
-Experiments: [Rust resident and Linux comparison](experiments/rust-runtime/README.md)
+Checkout experiments (not generally available): [Rust resident and Linux comparison](experiments/rust-runtime/README.md)
 · [Trusted-node proof on one host](docs/guides/trusted-node-proof.md).
