@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs, {
   chmod,
   link,
@@ -2506,5 +2507,351 @@ describe('single-node deployment journal persistence', () => {
     await expect(store.read()).rejects.toBeInstanceOf(
       SingleNodeDeploymentJournalInvalidError,
     );
+  });
+
+  it('uses real OS process liveness to protect a live child temp and reap it after exit', async () => {
+    const { store } = await makeStore();
+    await store.prepareStorage();
+    const root = store.paths.journalRoot;
+    const child = spawn(
+      process.execPath,
+      ['-e', 'process.stdin.resume(); process.stdout.write("ready\\n");'],
+      { stdio: ['pipe', 'pipe', 'ignore'] },
+    );
+    try {
+      await new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.stdout.once('data', () => resolve(undefined));
+      });
+      const childPid = child.pid;
+      expect(typeof childPid).toBe('number');
+      const liveTemp = join(root, `${TEMP_PREFIX}-p${childPid}.tmp`);
+      await writeFile(liveTemp, 'in-flight', { mode: 0o600 });
+
+      const initial = await store.initialize(authority);
+      expect(await readdir(root)).toContain(`${TEMP_PREFIX}-p${childPid}.tmp`);
+      expect(await readFile(liveTemp, 'utf8')).toBe('in-flight');
+
+      const exited = new Promise((resolve) => {
+        child.once('exit', () => resolve(undefined));
+      });
+      child.stdin.end();
+      await exited;
+
+      expect(await store.initialize(authority)).toEqual(initial);
+      expect(await readdir(root)).toEqual(['journal-0000000000000000.json']);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('maintains CAS exclusivity and reader consistency under concurrent writers, readers, and dead-temp reaping', async () => {
+    const { store, dataRoot } = await makeStore();
+    let current = await store.initialize(authority);
+    current = await store.commit(
+      commitRequest(
+        current,
+        advanceSingleNodeDeploymentJournal(current, 'provisioning'),
+      ),
+    );
+    const root = store.paths.journalRoot;
+    const deadChild = spawn(process.execPath, ['-e', 'process.exit(0)'], {
+      stdio: 'ignore',
+    });
+    await new Promise((resolve, reject) => {
+      deadChild.once('error', reject);
+      deadChild.once('exit', () => resolve(undefined));
+    });
+    const staleTemp = join(root, `${TEMP_PREFIX}-p${deadChild.pid}.tmp`);
+    await writeFile(staleTemp, 'crashed', { mode: 0o600 });
+
+    const stores = Array.from({ length: 3 }, () =>
+      createSingleNodeDeploymentJournalStore({
+        appId: authority.desired.intent.appId,
+        deploymentInstanceId: authority.desired.deploymentInstanceId,
+        dataRoot,
+      }),
+    );
+    const roles = /** @type {const} */ (['firewall', 'primaryIp', 'server']);
+    /** @type {Set<string>} */
+    const completedRoles = new Set();
+    for (let round = 0; round < 2; round += 1) {
+      const remaining = roles.filter((role) => !completedRoles.has(role));
+      const candidates = stores.map((_, index) =>
+        round === 1 && index === stores.length - 1
+          ? advanceSingleNodeDeploymentJournal(current, 'destroying')
+          : prepareSingleNodeDeploymentMutation(
+              current,
+              providerAttempt(remaining[index % remaining.length]),
+            ),
+      );
+      let stopReading = false;
+      const readerLoop = async () => {
+        for (let reads = 0; ; reads += 1) {
+          const observed = await stores[0].read();
+          expect(observed).not.toBeNull();
+          expect(observed.generation).toBeGreaterThanOrEqual(
+            current.generation,
+          );
+          expect(observed.generation).toBeLessThanOrEqual(
+            current.generation + 1,
+          );
+          if (stopReading && reads >= 1) break;
+        }
+      };
+      const readers = [readerLoop(), readerLoop()];
+      /** @type {PromiseSettledResult<any>[]} */
+      let settled;
+      try {
+        settled = await Promise.allSettled(
+          stores.map((writer, index) =>
+            writer.commit(commitRequest(current, candidates[index])),
+          ),
+        );
+      } finally {
+        stopReading = true;
+        await Promise.all(readers);
+      }
+
+      const winners = settled.filter((result) => result.status === 'fulfilled');
+      const losers = settled.filter((result) => result.status === 'rejected');
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(stores.length - 1);
+      for (const loser of losers) {
+        expect(loser.reason).toBeInstanceOf(
+          SingleNodeDeploymentJournalConflictError,
+        );
+      }
+      current = /** @type {PromiseFulfilledResult<any>} */ (winners[0]).value;
+      if (current.phase === 'destroying') break;
+      if (round === 0) {
+        const committedRole =
+          current.mutationAttempts[current.mutationAttempts.length - 1].role;
+        completedRoles.add(committedRole);
+        const completed = completeSingleNodeDeploymentMutation(
+          current,
+          providerResource(committedRole, 100 + round),
+        );
+        current = await store.commit(commitRequest(current, completed));
+      }
+    }
+    const entries = await readdir(root);
+    expect(entries.filter((name) => name.startsWith('.journal-'))).toEqual([]);
+    expect(await store.read()).toEqual(current);
+  }, 30_000);
+
+  it('authenticates a refreshed double link that vanishes before rescan and rejects an external link added during read', async () => {
+    const { store, parent } = await makeStore();
+    const initial = await store.initialize(authority);
+    const root = store.paths.journalRoot;
+    const record = join(root, 'journal-0000000000000000.json');
+    const temp = join(root, `${TEMP_PREFIX}.tmp`);
+
+    // Temp is linked right before open (missed by initial scan), then unlinked
+    // before the refreshed lstat so readRecordFile must re-stat to nlink === 1.
+    const realLstat = fs.lstat;
+    jest.spyOn(fs, 'open').mockImplementationOnce(async (...args) => {
+      await link(record, temp);
+      return open(...args);
+    });
+    jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
+      if (file === temp) await unlink(temp);
+      return realLstat(file, options);
+    });
+    expect(await store.read()).toEqual(initial);
+    expect((await lstat(record)).nlink).toBe(1);
+    jest.restoreAllMocks();
+
+    // An external link added during the read must still fail closed.
+    const externalLink = join(parent, 'external-during-read');
+    jest.spyOn(fs, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      const before = await handle.stat({ bigint: true });
+      jest.spyOn(handle, 'stat').mockImplementationOnce(async () => {
+        await link(record, externalLink);
+        return before;
+      });
+      return handle;
+    });
+    await expect(store.read()).rejects.toBeInstanceOf(
+      SingleNodeDeploymentJournalInvalidError,
+    );
+    await unlink(externalLink);
+  });
+
+  it('recovers from a transient non-atomic readdir gap or duplicate while rejecting a genuinely missing generation', async () => {
+    const { store } = await makeStore();
+    const initial = await store.initialize(authority);
+    const provisioning = await store.commit(
+      commitRequest(
+        initial,
+        advanceSingleNodeDeploymentJournal(initial, 'provisioning'),
+      ),
+    );
+    const destroying = await store.commit(
+      commitRequest(
+        provisioning,
+        advanceSingleNodeDeploymentJournal(provisioning, 'destroying'),
+      ),
+    );
+    const root = store.paths.journalRoot;
+
+    jest
+      .spyOn(fs, 'readdir')
+      .mockResolvedValueOnce(
+        /** @type {any} */ ([
+          'journal-0000000000000000.json',
+          'journal-0000000000000002.json',
+        ]),
+      );
+    expect(await store.read()).toEqual(destroying);
+
+    jest
+      .spyOn(fs, 'readdir')
+      .mockResolvedValueOnce(
+        /** @type {any} */ ([
+          'journal-0000000000000000.json',
+          'journal-0000000000000000.json',
+          'journal-0000000000000001.json',
+          'journal-0000000000000002.json',
+        ]),
+      );
+    expect(await store.read()).toEqual(destroying);
+
+    await unlink(join(root, 'journal-0000000000000001.json'));
+    await expect(store.read()).rejects.toBeInstanceOf(
+      SingleNodeDeploymentJournalInvalidError,
+    );
+  });
+
+  it('retains unlinked legacy temps until their generation is superseded', async () => {
+    const { store } = await makeStore();
+    const initial = await store.initialize(authority);
+    const root = store.paths.journalRoot;
+    const legacyName =
+      '.journal-0000000000000001-00000000-0000-4000-8000-000000000000.tmp';
+    const legacyPath = join(root, legacyName);
+    await writeFile(legacyPath, 'legacy-in-flight', { mode: 0o600 });
+
+    expect(await store.initialize(authority)).toEqual(initial);
+    expect(await readdir(root)).toContain(legacyName);
+
+    const provisioning = await store.commit(
+      commitRequest(
+        initial,
+        advanceSingleNodeDeploymentJournal(initial, 'provisioning'),
+      ),
+    );
+    expect(await readdir(root)).toContain(legacyName);
+
+    expect(await store.initialize(authority)).toEqual(provisioning);
+    expect(await readdir(root)).not.toContain(legacyName);
+  });
+
+  it('preserves genuine EIO errors across directory, temp, record read, and reap operations', async () => {
+    const { store } = await makeStore();
+    await store.initialize(authority);
+    const root = store.paths.journalRoot;
+    const failure = Object.assign(new Error('disk I/O failure'), {
+      code: 'EIO',
+    });
+
+    jest.spyOn(fs, 'readdir').mockRejectedValueOnce(failure);
+    await expect(store.read()).rejects.toBe(failure);
+
+    const temp = join(root, `${TEMP_PREFIX}-p123.tmp`);
+    await writeFile(temp, 'partial', { mode: 0o600 });
+    const realLstat = fs.lstat;
+    jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
+      if (file === temp) throw failure;
+      return realLstat(file, options);
+    });
+    await expect(store.read()).rejects.toBe(failure);
+    jest.restoreAllMocks();
+
+    jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
+      if (file === store.paths.deploymentRoot) throw failure;
+      return realLstat(file, options);
+    });
+    await expect(store.read()).rejects.toBe(failure);
+    jest.restoreAllMocks();
+
+    jest.spyOn(fs, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      jest.spyOn(handle, 'read').mockRejectedValueOnce(failure);
+      return handle;
+    });
+    await expect(store.read()).rejects.toBe(failure);
+
+    jest.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error(), { code: 'ESRCH' });
+    });
+    jest.spyOn(fs, 'unlink').mockRejectedValueOnce(failure);
+    await expect(store.initialize(authority)).rejects.toBe(failure);
+    expect(await readdir(root)).toContain(`${TEMP_PREFIX}-p123.tmp`);
+  });
+
+  it('rejects symlinked generation files, swapped reap inodes, and foreign journals without reaping', async () => {
+    const { store, parent, dataRoot } = await makeStore();
+    await store.initialize(authority);
+    const root = store.paths.journalRoot;
+    const gen0 = join(root, 'journal-0000000000000000.json');
+
+    // Swapped temp inode between initial scan and reap must fail closed.
+    const deadTemp = join(root, `${TEMP_PREFIX}-p123.tmp`);
+    await writeFile(deadTemp, 'old', { mode: 0o600 });
+    jest.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error(), { code: 'ESRCH' });
+    });
+    let seenTemp = 0;
+    const realLstat = fs.lstat;
+    jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
+      if (file === deadTemp) {
+        seenTemp += 1;
+        if (seenTemp === 2) {
+          await unlink(deadTemp);
+          await writeFile(deadTemp, 'replaced', { mode: 0o600 });
+        }
+      }
+      return realLstat(file, options);
+    });
+    await expect(store.initialize(authority)).rejects.toBeInstanceOf(
+      SingleNodeDeploymentJournalInvalidError,
+    );
+    expect(await readFile(deadTemp, 'utf8')).toBe('replaced');
+    jest.restoreAllMocks();
+    await unlink(deadTemp);
+
+    // Symlinked generation file must report InvalidError, not raw ELOOP.
+    await unlink(gen0);
+    await symlink(join(parent, 'outside-target'), gen0);
+    await expect(store.read()).rejects.toBeInstanceOf(
+      SingleNodeDeploymentJournalInvalidError,
+    );
+    await unlink(gen0);
+
+    // A foreign deployment journal placed into another store's directory must
+    // fail closed as InvalidError before reaping temps or mapping ENOENT.
+    const foreignStore = createSingleNodeDeploymentJournalStore({
+      appId: awsAuthority.desired.intent.appId,
+      deploymentInstanceId: awsAuthority.desired.deploymentInstanceId,
+      dataRoot,
+    });
+    await foreignStore.initialize(awsAuthority);
+    const foreignBytes = await readFile(
+      join(foreignStore.paths.journalRoot, 'journal-0000000000000000.json'),
+      'utf8',
+    );
+    await writeFile(gen0, foreignBytes, { mode: 0o600 });
+    await writeFile(deadTemp, 'keep-for-inspection', { mode: 0o600 });
+    jest.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error(), { code: 'ESRCH' });
+    });
+    await expect(store.initialize(authority)).rejects.toBeInstanceOf(
+      SingleNodeDeploymentJournalInvalidError,
+    );
+    expect(await readdir(root)).toContain(`${TEMP_PREFIX}-p123.tmp`);
   });
 });

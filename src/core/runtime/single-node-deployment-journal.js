@@ -2882,6 +2882,18 @@ async function syncDirectory(directory, uid, requirePrivate = true) {
   }
 }
 
+const JOURNAL_DIRECTORY_SCAN_ATTEMPTS = 3;
+
+/** @param {unknown} error @returns {boolean} */
+function isDirectoryPathInvalidError(error) {
+  return (
+    hasCode(error, 'ENOENT') ||
+    hasCode(error, 'ENOTDIR') ||
+    hasCode(error, 'ELOOP') ||
+    hasCode(error, 'EMLINK')
+  );
+}
+
 /**
  * Establish each private namespace component and sync every publication.
  * @param {Readonly<Record<string, any>>} paths - Derived journal paths.
@@ -2911,8 +2923,11 @@ async function ensurePrivateTree(paths, uid) {
       let stats;
       try {
         stats = await fs.lstat(directory);
-      } catch {
-        throw new SingleNodeDeploymentJournalInvalidError();
+      } catch (error) {
+        if (isDirectoryPathInvalidError(error)) {
+          throw new SingleNodeDeploymentJournalInvalidError();
+        }
+        throw error;
       }
       if (tier.requirePrivate) {
         assertPrivateStats(stats, 'directory', uid, PRIVATE_DIRECTORY_MODE);
@@ -2944,14 +2959,20 @@ async function inspectPrivateTree(paths, uid) {
     await fs.lstat(paths.journalRoot);
   } catch (error) {
     if (hasCode(error, 'ENOENT')) return false;
+    if (isDirectoryPathInvalidError(error)) {
+      throw new SingleNodeDeploymentJournalInvalidError();
+    }
     throw error;
   }
   for (const directory of paths.sharedDirectories) {
     let stats;
     try {
       stats = await fs.lstat(directory);
-    } catch {
-      throw new SingleNodeDeploymentJournalInvalidError();
+    } catch (error) {
+      if (isDirectoryPathInvalidError(error)) {
+        throw new SingleNodeDeploymentJournalInvalidError();
+      }
+      throw error;
     }
     assertSharedDirectoryStats(stats, uid);
   }
@@ -2959,12 +2980,53 @@ async function inspectPrivateTree(paths, uid) {
     let stats;
     try {
       stats = await fs.lstat(directory);
-    } catch {
-      throw new SingleNodeDeploymentJournalInvalidError();
+    } catch (error) {
+      if (isDirectoryPathInvalidError(error)) {
+        throw new SingleNodeDeploymentJournalInvalidError();
+      }
+      throw error;
     }
     assertPrivateStats(stats, 'directory', uid, PRIVATE_DIRECTORY_MODE);
   }
   return true;
+}
+
+/**
+ * Check whether listed generation files form a contiguous 0..N-1 prefix.
+ * @param {string[]} names
+ */
+function hasSequentialRecordNames(names) {
+  const recordNames = names
+    .filter((name) => JOURNAL_FILE_PATTERN.test(name))
+    .sort();
+  if (recordNames.length > SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS) {
+    return true;
+  }
+  for (let index = 0; index < recordNames.length; index += 1) {
+    if (Number(JOURNAL_FILE_PATTERN.exec(recordNames[index])?.[1]) !== index) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Bounded directory enumeration that tolerates transient non-atomic readdir
+ * duplicates or generation gaps during concurrent mutations.
+ * @param {string} root
+ * @param {boolean} requireSequential
+ */
+async function scanJournalDirectory(root, requireSequential) {
+  /** @type {string[]} */
+  let names = [];
+  for (let attempt = 0; attempt < JOURNAL_DIRECTORY_SCAN_ATTEMPTS; attempt++) {
+    names = await fs.readdir(root);
+    const unique = new Set(names).size === names.length;
+    if (unique && (!requireSequential || hasSequentialRecordNames(names))) {
+      return names;
+    }
+  }
+  return names;
 }
 
 /**
@@ -3002,12 +3064,20 @@ async function readRecordBytes(handle, size) {
  * @param {readonly {dev: bigint, ino: bigint}[]} temporaries
  */
 async function readRecordFile(filePath, uid, temporaries) {
-  const handle = await fs.open(
-    filePath,
-    fsConstants.O_RDONLY |
-      (fsConstants.O_NOFOLLOW || 0) |
-      fsConstants.O_NONBLOCK,
-  );
+  let handle;
+  try {
+    handle = await fs.open(
+      filePath,
+      fsConstants.O_RDONLY |
+        (fsConstants.O_NOFOLLOW || 0) |
+        fsConstants.O_NONBLOCK,
+    );
+  } catch (error) {
+    if (hasCode(error, 'ELOOP') || hasCode(error, 'EMLINK')) {
+      throw new SingleNodeDeploymentJournalInvalidError();
+    }
+    throw error;
+  }
   try {
     let before = await handle.stat({ bigint: true });
     assertPrivateStats(before, 'file', uid, PRIVATE_FILE_MODE, 2);
@@ -3022,10 +3092,21 @@ async function readRecordFile(filePath, uid, temporaries) {
         const refreshed = await inspectTemporaryFiles(
           root,
           uid,
-          await fs.readdir(root),
+          await scanJournalDirectory(root, false),
         );
         if (!refreshed.some(matches)) {
-          before = await handle.stat({ bigint: true });
+          const next = await handle.stat({ bigint: true });
+          if (
+            before.dev !== next.dev ||
+            before.ino !== next.ino ||
+            before.uid !== next.uid ||
+            before.mode !== next.mode ||
+            before.size !== next.size ||
+            before.mtimeNs !== next.mtimeNs
+          ) {
+            throw new SingleNodeDeploymentJournalInvalidError();
+          }
+          before = next;
           assertPrivateStats(before, 'file', uid, PRIVATE_FILE_MODE);
         }
       }
@@ -3181,11 +3262,12 @@ async function reapTemporaryFiles(root, uid, temps, recordCount) {
  * @param {Readonly<Record<string, any>>} paths - Journal paths.
  * @param {number} uid - Required owner.
  * @param {boolean} reapTemps - Whether to reap interrupted temp links.
+ * @param {{appId: string, deploymentInstanceId: string}} expectedIdentity - Store binding.
  * @returns {Promise<Readonly<Record<string, any>> | null>} - Latest record.
  */
-async function loadLatest(paths, uid, reapTemps) {
+async function loadLatest(paths, uid, reapTemps, expectedIdentity) {
   if (!(await inspectPrivateTree(paths, uid))) return null;
-  const names = await fs.readdir(paths.journalRoot);
+  const names = await scanJournalDirectory(paths.journalRoot, true);
   const temporaryIdentities = await inspectTemporaryFiles(
     paths.journalRoot,
     uid,
@@ -3226,6 +3308,14 @@ async function loadLatest(paths, uid, reapTemps) {
     }
     prior = record;
   }
+  if (
+    prior !== null &&
+    (prior.deploymentInstanceId !== expectedIdentity.deploymentInstanceId ||
+      prior.providerIntent.intent.plan.desired.intent.appId !==
+        expectedIdentity.appId)
+  ) {
+    throw new SingleNodeDeploymentJournalInvalidError();
+  }
   if (reapTemps) {
     await reapTemporaryFiles(
       paths.journalRoot,
@@ -3242,8 +3332,9 @@ async function loadLatest(paths, uid, reapTemps) {
  * @param {Readonly<Record<string, any>>} paths - Journal paths.
  * @param {number} uid - Required owner.
  * @param {Readonly<Record<string, any>>} record - Exact next record.
+ * @param {{appId: string, deploymentInstanceId: string}} expectedIdentity - Store binding.
  */
-async function publishRecord(paths, uid, record) {
+async function publishRecord(paths, uid, record, expectedIdentity) {
   const targetPath = path.join(
     paths.journalRoot,
     recordFileName(record.generation),
@@ -3294,12 +3385,8 @@ async function publishRecord(paths, uid, record) {
       // A missing source is not itself a conflict. Require a valid winner
       // for this generation before translating a lost link race.
       if (hasCode(error, 'ENOENT')) {
-        const winner = await loadLatest(paths, uid, false);
-        if (
-          winner !== null &&
-          winner.deploymentInstanceId === record.deploymentInstanceId &&
-          winner.generation >= record.generation
-        ) {
+        const winner = await loadLatest(paths, uid, false, expectedIdentity);
+        if (winner !== null && winner.generation >= record.generation) {
           throw new SingleNodeDeploymentJournalConflictError();
         }
       }
@@ -3381,6 +3468,10 @@ export function createSingleNodeDeploymentJournalStore(value) {
     dataRoot,
   });
   const uid = Number(expectedUid);
+  const expectedIdentity = Object.freeze({
+    appId: input.appId,
+    deploymentInstanceId: input.deploymentInstanceId,
+  });
 
   /**
    * Establish the authenticated private namespace without publishing journal
@@ -3393,15 +3484,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
 
   /** @returns {Promise<Readonly<Record<string, any>> | null>} */
   async function read() {
-    const latest = await loadLatest(paths, uid, false);
-    if (
-      latest !== null &&
-      (latest.deploymentInstanceId !== input.deploymentInstanceId ||
-        latest.providerIntent.intent.plan.desired.intent.appId !== input.appId)
-    ) {
-      throw new SingleNodeDeploymentJournalInvalidError();
-    }
-    return latest;
+    return await loadLatest(paths, uid, false, expectedIdentity);
   }
 
   /** @param {unknown} request - Initialization authority. */
@@ -3416,7 +3499,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
       );
     }
     await ensurePrivateTree(paths, uid);
-    const latest = await loadLatest(paths, uid, true);
+    const latest = await loadLatest(paths, uid, true, expectedIdentity);
     if (latest !== null) {
       if (
         latest.deploymentInstanceId === initial.deploymentInstanceId &&
@@ -3428,7 +3511,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
       }
       throw new SingleNodeDeploymentJournalConflictError();
     }
-    await publishRecord(paths, uid, initial);
+    await publishRecord(paths, uid, initial, expectedIdentity);
     return initial;
   }
 
@@ -3453,7 +3536,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
       'singleNodeDeploymentJournal.commit.next',
     );
     await ensurePrivateTree(paths, uid);
-    const current = await loadLatest(paths, uid, true);
+    const current = await loadLatest(paths, uid, true, expectedIdentity);
     if (
       current === null ||
       current.generation !== expectedGeneration ||
@@ -3466,7 +3549,7 @@ export function createSingleNodeDeploymentJournalStore(value) {
     if (current.generation + 1 >= SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_RECORDS) {
       throw new SingleNodeDeploymentJournalCapacityError();
     }
-    await publishRecord(paths, uid, next);
+    await publishRecord(paths, uid, next, expectedIdentity);
     return next;
   }
 
