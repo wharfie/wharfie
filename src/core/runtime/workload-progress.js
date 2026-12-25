@@ -131,11 +131,19 @@ export function readWorkloadProgress(candidate) {
  * @returns {{wharfieWorkloadProgress: {schemaVersion: 1} & WorkloadProgress}} - Versioned result member.
  */
 export function workloadProgress(value) {
-  const input = cloneBoundedJsonObject(
-    value,
-    WORKLOAD_PROGRESS_MAX_BYTES,
-    'workloadProgress',
-  );
+  let input;
+  try {
+    input = cloneBoundedJsonObject(
+      value,
+      WORKLOAD_PROGRESS_MAX_BYTES,
+      'workloadProgress',
+    );
+  } catch {
+    // The cloning error names the exact field, which can be application data.
+    throw new TypeError(
+      `Workload progress must be plain JSON of at most ${WORKLOAD_PROGRESS_MAX_BYTES} bytes. Omit a field instead of passing undefined.`,
+    );
+  }
   const { counts } = input;
   const progress = normalizeProgress({
     reasonCodes: [],

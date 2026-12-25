@@ -16,13 +16,18 @@ import {
 import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
 import { createScheduleOccurrenceId } from '../../src/core/lib/ledger/schedule-occurrence.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
-import { createWorkloadScan } from '../../src/core/lib/ledger/workload-health.js';
+import {
+  createWorkloadScan,
+  observeWorkloadRun,
+  summarizeWorkloads,
+} from '../../src/core/lib/ledger/workload-health.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
 import {
   ARTIFACT_RUNTIME_KIND,
   ARTIFACT_RUNTIME_SCHEMA_VERSION,
 } from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
 import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
+import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
 import {
   createApplicationRevision,
   DEPENDENCY_LOCK_INPUT_FORMAT,
@@ -316,6 +321,11 @@ describe('workload progress reports', () => {
     ['negative coverage', { checkedThrough: -1 }],
     ['caller-chosen version', { schemaVersion: 1 }],
     ['oversized text', { privateMessage: 'private'.repeat(200) }],
+    ['undefined extra count', { counts: { completed: 1, private: undefined } }],
+    ['non-finite extra count', { counts: { completed: 1, private: NaN } }],
+    ['nested reason', { reasonCodes: [{ private: undefined }] }],
+    // Read as zero, a misspelled source property would report full success.
+    ['undefined count', { counts: { completed: 1, failed: undefined } }],
   ])('refuses %s without repeating it', (_label, change) => {
     const value = /** @type {any} */ ({
       checkedThrough: 5,
@@ -328,7 +338,7 @@ describe('workload progress reports', () => {
     } catch (error) {
       message = String(error);
     }
-    expect(message).toMatch(/progress/i);
+    expect(message).toMatch(/^TypeError: Workload progress/);
     expect(message).not.toContain('private');
   });
 
@@ -526,11 +536,41 @@ describe('workload health in operator status', () => {
         workflow: true,
       }),
     );
-    expect((await status()).workloads[1]).toMatchObject({
+    const { workloads: rows, nextSteps } = await status();
+    expect(rows[1]).toMatchObject({
       state: 'partial',
       lastFullSuccessAt: null,
       stale: null,
     });
+    // The first workload is unknown too, but it has no run to inspect.
+    expect(nextSteps).toContainEqual(
+      expect.objectContaining({
+        code: 'inspect-workload',
+        argv: ['inspect', '--run-id', rows[1].lastRunId, '--json'],
+      }),
+    );
+  });
+
+  test('suggests the failed workload before a partial one', async () => {
+    const { store, finish, status } = fixture(app);
+    const failed = await store(async (ledger) => {
+      await finish(ledger, report(noon, { failed: 1 }), { finishedAt: noon });
+      return await finish(ledger, fail, { finishedAt: noon, workflow: true });
+    });
+    const { workloads: rows, nextSteps } = await status();
+    expect(rows.map((/** @type {any} */ row) => row.state)).toEqual([
+      'partial',
+      'failed',
+    ]);
+    expect(
+      nextSteps.filter(
+        (/** @type {any} */ step) => step.code === 'inspect-workload',
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        argv: ['inspect', '--run-id', failed, '--json'],
+      }),
+    ]);
   });
 
   test.each([
@@ -672,6 +712,121 @@ describe('workload health in operator status', () => {
     });
   });
 
+  test('ignores a blocked run until an operator reconciles or retires it', async () => {
+    const { store, status, clock } = fixture(app);
+    /** @param {Ledger} ledger @param {string} idempotencyKey @param {number} at */
+    const lose = async (ledger, idempotencyKey, at) => {
+      const runId = createWorkflowRunId({ appId, idempotencyKey });
+      clock.mockReturnValue(at);
+      await ledger.createWorkflowRun({
+        appId,
+        revisionId: app.revisionId,
+        workflowId: 'sync',
+        definition: contract.workflows.sync,
+        runId,
+        transitionId: 'create',
+        input: {},
+        callerMetadata: {},
+      });
+      /** @type {any} */
+      let evidence;
+      await runWorkflow(ledger, runId, async (startFrame) => {
+        evidence = await attempt(clock, report(at), at)(startFrame);
+        throw new Error('private-lost-response');
+      });
+      const view = await ledger.rebuildRun(runId);
+      const uncertainty = view?.events.at(-1);
+      if (!view?.workflowCursor || !uncertainty)
+        throw new Error('Not blocked.');
+      return { runId, evidence, view, uncertainty };
+    };
+    /** @param {(ledger: Ledger) => Promise<void>} write */
+    const own = (write) =>
+      store(async (ledger, context) => {
+        const owners = createCoordinatorAuthority(context);
+        const { authority } = await owners.acquire({
+          appId,
+          coordinatorId: 'resident',
+          requestId: 'acquire',
+        });
+        await write(ledger.bindCoordinatorAuthority(authority));
+      });
+
+    await own(async (ledger) => {
+      const { runId, evidence, view, uncertainty } = await lose(
+        ledger,
+        'reconciled',
+        noon,
+      );
+      // A first run that blocks never becomes stale, however long it waits.
+      clock.mockReturnValue(noon + 60 * minute);
+      const blocked = await status();
+      expect(blocked.work.blocked).toBe(1);
+      expect(blocked.workloads[1]).toMatchObject({
+        state: 'unknown',
+        stale: null,
+        reasonCodes: ['no-finished-run'],
+        lastRunId: null,
+      });
+      expect(blocked.nextSteps[0]).toMatchObject({
+        code: 'inspect-run',
+        argv: ['inspect', '--run-id', runId, '--json'],
+      });
+
+      const { continuationId, version, stepId, stepIndex } =
+        view.workflowCursor;
+      const { invocationId, attemptId, fencingToken, generation } =
+        view.attempts[0];
+      await ledger.reconcileUncertainWorkflowActivityAttempt({
+        runId,
+        invocationId,
+        cursor: { continuationId, version, stepId, stepIndex },
+        attemptId,
+        fencingToken,
+        generation,
+        coordinatorEpoch: view.attempts[0].coordinatorEpoch,
+        expectedVersion: view.run.version,
+        uncertaintyEventId: uncertainty.event_id,
+        uncertaintySequence: uncertainty.sequence,
+        transitionId: 'reconcile',
+        reconciliationId: 'reconcile',
+        reason: { kind: 'private-reason' },
+        evidence,
+      });
+      expect((await status()).workloads[1]).toMatchObject({
+        state: 'stale',
+        lastRunId: runId,
+        checkedThrough: noon,
+        lastFinishedAt: noon + 60 * minute,
+      });
+
+      const retired = await lose(ledger, 'retired', noon + 61 * minute);
+      await ledger.retireUnknownWorkflowActivity({
+        actor: { kind: 'local', id: 'operator' },
+        decision: {
+          runId: retired.runId,
+          requestId: 'retire',
+          expectedVersion: retired.view.run.version,
+          attemptId: retired.view.attempts[0].attemptId,
+          uncertaintyEventId: retired.uncertainty.event_id,
+          effectCheckRef: 'private-check',
+          reason: 'private-reason',
+          runnerStopped: true,
+          helpersStopped: true,
+          noTranscript: true,
+        },
+      });
+      expect((await status()).workloads[1]).toMatchObject({
+        state: 'unknown',
+        stale: true,
+        reasonCodes: ['run-retired'],
+        counts: null,
+        lastRunId: retired.runId,
+        lastFullSuccessAt: noon + 60 * minute,
+      });
+    });
+  });
+
   test('starts an upgraded revision unknown and keeps the old revision separate', async () => {
     const { store, finish, status, clock } = fixture(app);
     const upgraded = build({ ...contract, workloads }, 'B');
@@ -750,9 +905,23 @@ describe('workload health in operator status', () => {
         tableName,
         payloadStore: { ...payloadStore, readBytes },
       });
-      const plain = await ledger.listRuns({ appId, limit: 100 });
-      const reads = readBytes.mock.calls.length;
-      readBytes.mockClear();
+      /** @param {Parameters<Ledger['listRuns']>[1]} [collect] */
+      const readAll = async (collect) => {
+        readBytes.mockClear();
+        const pages = [];
+        /** @type {string | undefined} */
+        let cursor;
+        do {
+          const page = await ledger.listRuns(
+            { appId, limit: 100, ...(cursor ? { cursor } : {}) },
+            collect,
+          );
+          pages.push(page);
+          cursor = page.nextCursor;
+        } while (cursor);
+        return { pages, reads: readBytes.mock.calls.length };
+      };
+      const plain = await readAll();
       const scan = createWorkloadScan(
         {
           appId,
@@ -761,9 +930,13 @@ describe('workload health in operator status', () => {
         },
         [],
       );
-      expect(await ledger.listRuns({ appId, limit: 100 }, scan)).toEqual(plain);
-      expect(readBytes).toHaveBeenCalledTimes(reads);
-      expect(scan?.histories.get('activity:refresh')?.latest).toBeDefined();
+      expect(plain.pages).toHaveLength(2);
+      expect(await readAll(scan)).toEqual(plain);
+      // The full report sits on the last page, behind the newer failure.
+      expect(scan?.histories.get('activity:refresh')).toMatchObject({
+        latest: { outcome: 'failed' },
+        full: { outcome: 'full' },
+      });
       expect(JSON.stringify([...(scan?.histories ?? [])])).not.toContain(
         'private',
       );
@@ -780,6 +953,69 @@ describe('scheduled workload identity', () => {
       often: { schedule: 'often', maxAgeMs: 5 * minute },
       started: { workflow: 'sync', maxAgeMs: 5 * minute },
     },
+  });
+
+  // The history scan follows creation order, so neither order may matter.
+  test.each([
+    ['creation time', { createdAt: 1 }, { createdAt: 2 }],
+    ['finish on a creation tie', { finishedAt: 5 }, { finishedAt: 6 }],
+    ['the worse outcome on an exact tie', {}, { status: 'FAILED' }],
+    [
+      'the scheduled minute after the clock was set back',
+      { scheduledAt: noon, createdAt: 4 },
+      { scheduledAt: noon + minute, createdAt: 3 },
+    ],
+  ])('selects the newest run by %s', async (_label, older, newer) => {
+    const bindings = resolveManifestScheduleBindings(calendar.execution);
+    const { scheduleId, workflowId, planId, definitionId } = bindings[0];
+    /** @param {string} runId @param {{createdAt?: number, finishedAt?: number, scheduledAt?: number, status?: string}} run */
+    const state = (runId, run) => {
+      const { createdAt = 1, finishedAt = 5, status = 'COMPLETED' } = run;
+      const cause = {
+        scheduleId,
+        definitionId,
+        scheduledAt: run.scheduledAt ?? noon,
+      };
+      return {
+        run: {
+          runId,
+          appId,
+          revisionId: calendar.revisionId,
+          status,
+          createdAt,
+          // A signal rejected after the end can move this, never the finish.
+          updatedAt: finishedAt + 100,
+          trigger: { kind: 'workflow', workflowId, planId, cause },
+        },
+        events: [
+          { observed_at: createdAt, payload: { run: { status: 'RUNNING' } } },
+          {
+            observed_at: finishedAt,
+            payload: { run: { status }, invocation: { activityId: 'refresh' } },
+          },
+          { observed_at: finishedAt + 100, payload: { run: { status } } },
+        ],
+        invocations: new Map(),
+      };
+    };
+    const states = [state('older', older), state('newer', newer)];
+    for (const order of [states, states.toReversed()]) {
+      const scan = createWorkloadScan(
+        resolveManifestActivityExecutionIdentity(calendar.execution),
+        bindings,
+      );
+      if (!scan) throw new Error('Missing scan.');
+      for (const run of order)
+        await observeWorkloadRun(scan, run, async () => report(1)());
+      expect(
+        summarizeWorkloads(scan, noon).find(
+          (row) => row.scheduleId === scheduleId,
+        ),
+      ).toMatchObject({
+        lastRunId: 'newer',
+        lastFinishedAt: 'finishedAt' in newer ? newer.finishedAt : 5,
+      });
+    }
   });
 
   test('separates schedules sharing a workflow, other starts and out-of-order occurrences', async () => {

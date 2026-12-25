@@ -282,9 +282,9 @@ export type WorkloadCounts = {
 };
 
 export type WorkloadProgress = {
-  /** Unix milliseconds through which the source was verified. Null only when incomplete work verified nothing. */
+  /** Whole Unix milliseconds through which the source was verified. Null only when incomplete work verified nothing. */
   checkedThrough: number | null;
-  /** Omitted counts are zero. Any failed, deferred or remaining work is partial. */
+  /** Omitted counts are zero, but undefined throws. Any failed, deferred or remaining work is partial. */
   counts: Partial<WorkloadCounts> & { completed: number };
   /** Up to four distinct codes. */
   reasonCodes?: readonly WorkloadReasonCode[];
