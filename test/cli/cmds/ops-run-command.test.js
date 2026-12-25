@@ -4,9 +4,16 @@
 import { afterEach, describe, expect, it } from '@jest/globals';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { compileApplicationRevision } from '../../../src/cli/app/compile-application-revision.js';
@@ -40,6 +47,7 @@ import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
 } from '../../helpers/isolated-authored-app.js';
+import { removeOwnedTempRoot } from '../../run-jest.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../..');
@@ -82,14 +90,16 @@ function createPayloadStore(dbPath) {
 /**
  * @param {string[]} args - CLI arguments.
  * @param {Record<string, string | undefined>} env - Child environment.
+ * @param {number} [timeout] - Optional command deadline in milliseconds.
  * @returns {import('node:child_process').SpawnSyncReturns<string>} - Child result.
  */
-function runCli(args, env) {
+function runCli(args, env, timeout) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [binPath, ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       env,
+      ...(timeout === undefined ? {} : { timeout, killSignal: 'SIGKILL' }),
     })
   );
 }
@@ -98,13 +108,15 @@ function runCli(args, env) {
  * Start the public source CLI without blocking the test process.
  * @param {string[]} args - CLI arguments.
  * @param {Record<string, string | undefined>} env - Child environment.
- * @returns {{child: import('node:child_process').ChildProcess, exited: Promise<{code: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string}>}} - Live process and captured completion.
  */
 function startCli(args, env) {
   const child = spawn(process.execPath, [binPath, ...args], {
     cwd: repoRoot,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
+    // Bound terminal shutdown too, leaving room for cleanup before Jest's deadline.
+    timeout: 25_000,
+    killSignal: 'SIGKILL',
   });
   if (!child.stdout || !child.stderr) {
     child.kill('SIGKILL');
@@ -118,65 +130,52 @@ function startCli(args, env) {
   child.stderr.on('data', (chunk) => {
     stderr += String(chunk);
   });
+  const output = () => ({ stdout, stderr });
   const exited = once(child, 'close').then(([code, signal]) => ({
     code,
     signal,
-    stdout,
-    stderr,
+    ...output(),
   }));
-  return { child, exited };
-}
-
-/** @returns {Promise<void>} - Resolves on the next short polling turn. */
-async function waitForPollingTurn() {
-  await new Promise((resolve) => setTimeout(resolve, 25));
+  return { child, exited, output };
 }
 
 /**
- * Wait until a distinct source CLI process has durably entered its physical
- * STARTED attempt. The reader is deliberately short-lived and read-only, the
- * same topology used by an external `wharfie ops cancel` invocation.
- * @param {{dbPath: string, tableName: string, runId: string, payloadStore: ReturnType<typeof createLocalExecutionPayloadStore>, timeoutMs?: number}} options - Exact run lookup.
- * @returns {Promise<Record<string, any>>} - Verified started run view.
+ * STARTED authorizes dispatch before the handler can listen for cancellation.
+ * Wait for that listener without opening the live owner's LMDB environment.
+ * @param {ReturnType<typeof startCli>} runner
+ * @param {string} readyPath
+ * @param {string} runId
  */
-async function waitForStartedRun(options) {
-  const deadline = Date.now() + (options.timeoutMs || 10_000);
-  /** @type {unknown} */
-  let lastError;
-  while (Date.now() < deadline) {
-    /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
-    let db;
-    try {
-      db = createLMDB({ path: options.dbPath, readOnly: true });
-      const view = await createExecutionLedger({
-        db,
-        tableName: options.tableName,
-        payloadStore: options.payloadStore,
-      }).rebuildRun(options.runId);
-      if (
-        view?.run.status === RunStatus.RUNNING &&
-        view.invocations.some(
-          (/** @type {Record<string, any>} */ invocation) =>
-            invocation.status === InvocationStatus.RUNNING,
-        ) &&
-        view.attempts.some(
-          (/** @type {Record<string, any>} */ attempt) =>
-            attempt.status === AttemptStatus.STARTED,
-        )
-      ) {
-        return view;
-      }
-    } catch (error) {
-      lastError = error;
-    } finally {
-      await db?.close?.();
+async function waitForCancellationListener(runner, readyPath, runId) {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(readyPath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for the cancellation listener for ${runId} (pid ${runner.child.pid}): ${JSON.stringify(runner.output())}`,
+      );
     }
-    await waitForPollingTurn();
+    const exit = await Promise.race([runner.exited, delay(25)]);
+    if (exit) {
+      throw new Error(
+        `ops run exited before the cancellation listener was ready for ${runId}: ${JSON.stringify(exit)}`,
+      );
+    }
   }
-  const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
-  throw new Error(
-    `Timed out waiting for durable STARTED attempt ${options.runId}${detail}`,
-  );
+}
+
+/**
+ * @param {string[]} args
+ * @param {Record<string, string | undefined>} env
+ */
+function runOperatorJson(args, env) {
+  const result = runCli(['ops', ...args, '--json'], env, 8_000);
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `ops ${args.join(' ')} failed (status=${result.status}, signal=${result.signal}, error=${result.error?.message || 'none'}): ${result.stderr} ${result.stdout}`,
+    );
+  }
+  expect(result.stderr).toBe('');
+  return JSON.parse(result.stdout);
 }
 
 describe('wharfie ops run', () => {
@@ -771,6 +770,8 @@ describe('wharfie ops run', () => {
     const idempotencyKey = 'wait-for-owner-cancellation';
     const requestId = 'source-cli-cancel-request';
     const runId = createManualLedgerRunId({ appId, idempotencyKey });
+    const readyPath = path.join(dbPath, 'listener-ready');
+    const abortedPath = path.join(dbPath, 'observed-abort');
     const appApiUrl = pathToFileURL(path.join(repoRoot, 'src', 'app.js')).href;
     const sessionPath = path.join(dbPath, 'ledger-service-sessions');
     const applicationStatePath = path.join(dbPath, 'application-state');
@@ -802,14 +803,14 @@ describe('wharfie ops run', () => {
       );
       writeFileSync(
         path.join(appDir, 'activity.js'),
-        `export async function waitForCancellation(_input, runtime) {
+        `import { writeFileSync } from 'node:fs';
+        export async function waitForCancellation(input, runtime) {
+          runtime.signal.throwIfAborted();
           await new Promise((resolve) => {
-            if (runtime.signal.aborted) {
-              resolve();
-              return;
-            }
             runtime.signal.addEventListener('abort', resolve, { once: true });
+            writeFileSync(input.readyPath, '', { flag: 'wx' });
           });
+          writeFileSync(input.abortedPath, runtime.invocation.attemptId, { flag: 'wx' });
           return { observedCancellation: true };
         }\n`,
       );
@@ -861,36 +862,33 @@ describe('wharfie ops run', () => {
           idempotencyKey,
           '--dir',
           appDir,
+          '--input',
+          JSON.stringify({ readyPath, abortedPath }),
         ],
         env,
       );
-      await expect(
-        waitForStartedRun({
-          dbPath,
-          tableName,
-          runId,
-          payloadStore: createPayloadStore(dbPath),
-        }),
-      ).resolves.toMatchObject({
-        run: { status: RunStatus.RUNNING },
-        attempts: [expect.objectContaining({ status: AttemptStatus.STARTED })],
-      });
+      await waitForCancellationListener(runner, readyPath, runId);
 
-      const cancelled = runCli(
-        [
-          'ops',
-          'cancel',
-          '--run-id',
-          runId,
-          '--request-id',
-          requestId,
-          '--json',
+      // Inspect through the foreground store host, once the handler is waiting.
+      const started = runOperatorJson(['inspect', '--run-id', runId], env);
+      expect(started).toMatchObject({
+        integrity: { verified: true },
+        run: { runId, appId, status: RunStatus.RUNNING },
+        invocations: [{ activityId: 'wait', status: InvocationStatus.RUNNING }],
+        attempts: [
+          {
+            attemptId: expect.any(String),
+            generation: 1,
+            status: AttemptStatus.STARTED,
+          },
         ],
+      });
+      const attemptId = started.attempts[0].attemptId;
+
+      const cancellationResponse = runOperatorJson(
+        ['cancel', '--run-id', runId, '--request-id', requestId],
         env,
       );
-      expect(cancelled.status).toBe(0);
-      expect(cancelled.stderr).toBe('');
-      const cancellationResponse = JSON.parse(cancelled.stdout);
       expect(cancellationResponse).toEqual({
         schemaVersion: 1,
         kind: 'wharfie.execution-ledger.cancel',
@@ -903,8 +901,12 @@ describe('wharfie ops run', () => {
       });
 
       const completed = await runner.exited;
-      expect(completed).toMatchObject({ code: 1, signal: null });
-      expect(completed.stderr).toContain(`finished ${RunStatus.CANCELLED}`);
+      expect(completed).toMatchObject({
+        code: 1,
+        signal: null,
+        stderr: expect.stringContaining(`finished ${RunStatus.CANCELLED}`),
+      });
+      expect(readFileSync(abortedPath, 'utf8')).toBe(attemptId);
 
       const db = createLMDB({ path: dbPath, readOnly: true });
       try {
@@ -919,31 +921,41 @@ describe('wharfie ops run', () => {
             cancellationRequest: { requestId },
           },
           invocations: [
-            expect.objectContaining({ status: InvocationStatus.CANCELLED }),
+            {
+              status: InvocationStatus.CANCELLED,
+              cancellationRequest: { requestId },
+            },
           ],
           attempts: [
-            expect.objectContaining({
+            {
+              attemptId,
               status: AttemptStatus.CANCELLED,
-              terminal: expect.objectContaining({ type: 'cancelled' }),
-            }),
+              cancellationRequest: { requestId },
+              terminal: { type: 'cancelled' },
+            },
           ],
-          events: expect.arrayContaining([
-            expect.objectContaining({
+          events: [
+            { type: 'manual-run-created' },
+            { type: 'attempt-claimed' },
+            { type: 'attempt-started' },
+            {
               type: 'manual-cancellation-requested',
               transition_id: expect.stringMatching(/^wlc_[A-Za-z0-9_-]{43}$/),
-            }),
-          ]),
+            },
+            { type: 'attempt-terminal' },
+          ],
         });
       } finally {
         await db.close();
       }
     } finally {
-      if (runner?.child.exitCode === null && !runner.child.killed) {
+      if (runner?.child.exitCode === null && runner.child.signalCode === null) {
         runner.child.kill('SIGKILL');
-        await runner.exited;
       }
-      rmSync(appDir, { recursive: true, force: true });
+      await runner?.exited.catch(() => undefined);
       rmSync(dbPath, { recursive: true, force: true });
+      // A killed runner can strand a read-only prepared source revision.
+      removeOwnedTempRoot(appDir, { recursive: true, force: true });
     }
   }, 30000);
 
