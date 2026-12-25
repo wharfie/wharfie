@@ -1,5 +1,9 @@
 # Wharfie Application Structure Guide
 
+This guide follows the development checkout. The published v0.0.17 preview
+rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
+`overlap: 'coalesce'` in a manifest, and doesn't provide `runtime.helpers`.
+
 A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
 `wharfie.app.js` manifest. Wharfie does not impose a generated project tree.
 Inside an ESM npm project where `@wharfie/wharfie` is installed, the smallest

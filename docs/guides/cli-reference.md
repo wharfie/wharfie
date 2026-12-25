@@ -659,7 +659,7 @@ lingering:
 <app> wharfie service install
 <app> wharfie service status --json
 <desired-app> wharfie service converge
-<next-app> wharfie service update
+<next-app> wharfie service update [--drain]
 <next-app> wharfie service rollback
 <next-app> wharfie service recover
 <selected-app> wharfie service prune --json
@@ -1339,7 +1339,7 @@ and `deployment rollback` require the development checkout.
 <app> wharfie deployment apply --deployment <logical-id> --provider aws --region <region> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment apply --deployment <logical-id> --provider hetzner --location <name> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
 <app> wharfie deployment status --deployment-instance <id> [--data-root <absolute>] [--json]
-<next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json]
+<next-app> wharfie deployment update --deployment-instance <id> [--data-root <absolute>] [--json] [--drain]
 <app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]

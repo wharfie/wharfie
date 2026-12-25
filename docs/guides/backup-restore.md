@@ -1,5 +1,9 @@
 # Recover a packaged app after losing its machine
 
+`backup` and `restore` are in the development checkout, not the published
+v0.0.17 preview. The executable already running your app must include them: a
+newer build can't export its data.
+
 Make a **cold backup while the machine is healthy**. Recovery needs three
 things kept off that machine: the checkpoint file, the trusted manifest digest
 from the export, and the **exact packaged executable** that exported it. A new
@@ -12,6 +16,10 @@ waiting timers, run history, attempts, logs, schedules and Wharfie application
 state. **Later changes are lost. External actions are not rolled back.** A job
 that paid an invoice after the backup may be ready to pay it again. Reconcile
 with external systems before resuming.
+
+Run these commands in a shell on the app's own host. For an AWS or Hetzner
+deployment, `deployment exec` can't run them, because it requires a running
+service and a backup requires a stopped one.
 
 ## 1. Stop and export
 

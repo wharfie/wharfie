@@ -41,11 +41,14 @@ doesn't change commands embedded in an existing app.
   workflow with `--durable` (#217). A worker can also start named workflows
   from [authenticated webhooks](docs/guides/workflow-webhooks.md) (#211).
 - **Supervise local work.** #215 adds optional workflow activity deadlines,
-  supervised helpers, writer groups, `retire-unknown`,
-  [packaged same-parent worker replacement](docs/guides/cli-reference.md#supervise-one-packaged-worker),
-  [scheduled revision handoff](docs/guides/cli-reference.md#pause-drain-and-switch-revisions),
-  and wall-clock time-zone and macOS login calendars. Inspected takeover
-  remains the default after a crash with active authority.
+  supervised helpers, writer groups,
+  [packaged same-parent worker replacement](docs/guides/cli-reference.md#supervise-one-packaged-worker)
+  and [scheduled revision handoff](docs/guides/cli-reference.md#pause-drain-and-switch-revisions).
+  Schedules can [use a time zone, coalesce overlapping runs and start at macOS
+  login](docs/guides/application-structure.md#choose-a-calendar-and-login-behavior).
+  [`retire-unknown`](docs/guides/cli-reference.md#retire-an-unknown-workflow-outcome)
+  ends scheduling for a blocked run without claiming how it finished.
+  Inspected takeover remains the default after a crash with active authority.
   [ADRs 0043–0048](docs/architecture/decisions/README.md) are still proposed.
 - **Diagnose a resident.** [`status`](docs/guides/operator-status.md) shows
   the serving revision, blocked work and schedule progress (#218).
@@ -66,6 +69,8 @@ doesn't change commands embedded in an existing app.
   current controller can
   [roll back to the verified prior release](docs/guides/remote-recovery.md#roll-back-a-settled-deployment)
   on the guest without a local copy of it (#223). This switches code, not data.
+  Draining needs support in the installed release, and rollback needs it in
+  the retained one. v0.0.17 has neither.
 
 Two opt-in checkout experiments also merged (neither is generally available or
 part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-resident)
@@ -78,7 +83,7 @@ part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-
 
 ## Now: verify the next preview
 
-1. **Move the consumer audit earlier.** Reuse the
+1. **Check the consumer audit before handoff.** Reuse the
    [publisher's check](scripts/publish-preview-release.js) in
    [CI](.github/workflows/ci.yml) and the
    [tag build](.github/workflows/release-preview.yml) before attestation.
@@ -93,16 +98,24 @@ part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-
    single-executable application (SEA), `remote-recovery`, `magnetic-first-run`
    with `verify-app-init`, `replacement-recovery` and recipient/consumer proofs)
    and the [Hetzner contract check](docs/guides/live-deployment-acceptance.md#prepare-the-controller).
-   Keep the full tag commit and six attested files together, holding publication
-   until the live checks below pass.
-3. **Exercise the packaged app.** On the frozen candidate's packaged executable
-   (not just source unit tests), run `start`, `list`, `inspect` and confirmed
+   Archive the full tag commit and six attested files together. Allow time for
+   the live checks below before publishing: the publish job needs the tag
+   build's artifact, which expires after 14 days.
+3. **Exercise the packaged app.** On the candidate's packaged executable,
+   run `start`, `list`, `inspect` and confirmed
    `output` during writes. Require current committed reads, a single store
    holder and no resident exit. `status` should exit 0 for a successful read
    even when the worker is stopped. Check `doctor` for healthy (0), attention
-   needed (2) and failed check (1). Replay a webhook after restarting the same
-   revision: expect `202` with the original run ID, `409` on changed input
-   and `401` on bad credentials.
+   needed (2) and failed check (1). Cancel a waiting timer and a signal wait,
+   replay each request and check that neither run resumes. Replay a webhook
+   after restarting the same revision: expect `202` with the original run ID,
+   `409` on changed input and `401` on bad credentials.
+4. **Run the packaged checks CI doesn't.** `npm run verify:checkpoint-worker`
+   covers supervision, deadlines and revision handoff; run it on Linux and
+   macOS. Back up a stopped app and restore it to an absent data root with the
+   packaged executable. Confirm the cancelled runs stay cancelled. On an
+   installed Linux service, check that [webhook settings](docs/guides/workflow-webhooks.md#configure-an-installed-linux-service)
+   survive a restart and an update.
 
 <a id="outcome-3-wharfie-can-fulfill-the-narrow-cloud-substrate-it-needs"></a>
 <a id="work-next-2"></a>
@@ -137,6 +150,10 @@ growth and anonymous versus file-backed memory. Verify guest and controller
 cleanup independently. A **72-hour run** (288 workflows per provider) is a
 separate experiment.
 
+**Decide the upgrade path.** The checks above don't upgrade a v0.0.17 host.
+Prove an idle update from it, or tell recipients to start with a new data
+root or deployment.
+
 **Publish the tested bytes.** Follow the [release procedure](docs/guides/preview-release.md#maintainer-release-boundary):
 publish core to `preview-candidate`, verify registry provenance, the published
 magnetic demo and the draft recipient, promote `preview`, finalize the
@@ -157,9 +174,9 @@ and close #183 only once recipients can obtain the fix.
   [resumable demo](docs/product/magnetic-first-run.md#target-journey). Keep the
   canonical `hello-world` starter small (with probes and experiments in its
   playground), keep the [split-VM `steady-file` proof](docs/guides/developer-preview.md#run-the-acceptance-proof)
-  as a separate-machine regression gate, and work down beginner-path install
-  and executable weight.
-- **Start the drain while busy.** Interrupt a managed switch with unfinished
+  as a separate-machine regression gate.
+- **Start the drain while busy.** The drain tests simulate systemd, and live
+  acceptance drains an idle A. Interrupt a managed switch with unfinished
   work. Verify a blocked attempt keeps admission closed, changed schedules
   require explicit review, and unchanged schedules retain their progress
   across A → B → A. Separately restore an offline backup on a clean target,
@@ -171,13 +188,24 @@ and close #183 only once recipients can obtain the fix.
   credential scope. Missing controller state alone cannot prove cleanup, and
   the proof must clean its own generated keys, temporary SEAs and caches.
   Measure interrupted updates and rollbacks against the [4,096-record journal
-  limit](docs/guides/deployment-journal-capacity.md) before designing rollover
-  or treating one coordinator as indefinitely evolving; retain the 32-record
-  recovery reserve. Decide and implement an explicit retained-data capability
-  before making any durability claim beyond the current root-disk lifecycle
-  (destroying a cloud host deletes its root-disk data; cold backup/restore is
-  offline only). Delete or quarantine legacy AWS provider abstractions that do
-  not serve this lifecycle before adding another provider or topology.
+  limit](docs/guides/deployment-journal-capacity.md) before designing rollover;
+  retain the 32-record recovery reserve. Until rollover exists, a deployment
+  can accept only a finite number of updates. Delete or quarantine legacy AWS
+  abstractions that don't serve this lifecycle before adding another provider
+  or topology.
+- **Report a rejected AWS launch.** [Provisioning](src/core/runtime/providers/aws/single-node-provisioning.js)
+  treats every EC2 launch error as a possible lost reply. A definite refusal,
+  such as a quota or permission error, therefore ends as a timeout, and
+  `destroy` can request the launch again. Surface the refusal without
+  weakening recovery from a real lost reply.
+- **Let data outlive a cloud host.** A destroyed or lost host takes its root
+  disk with it, and `deployment exec` can't run the [cold backup](docs/guides/backup-restore.md)
+  because it requires a running service. Design and prove a retained-data
+  capability before claiming durability beyond the root disk's lifetime.
+  Abrupt power and disk loss are untested.
+- **Trim the first install.** The [August 6 measurement](docs/product/magnetic-first-run.md#acceptance-check)
+  was 205 npm packages and a 148.5 MiB macOS executable. Measure the next
+  candidate, then reduce both.
 
 ## In parallel: measure the Rust resident
 
@@ -232,23 +260,19 @@ that proof. A committed outcome doesn't imply exactly-once execution.
 <a id="explicitly-not-now"></a>
 <a id="roadmap-discipline"></a>
 
-## Explicitly not now and roadmap discipline
+## Not now
 
-- **Not now:** compatibility with Wharfie v1 or incidental reset-era APIs; a
-  general cloud IaC engine; trustless or Byzantine mesh behavior;
-  zero-interruption or multi-active coordinator HA beyond single-active
-  replacement; a web UI before the CLI contract is excellent; a public
-  multi-language application framework (TypeScript/Node stays the public
-  authoring and orchestration boundary); a hosted Wharfie control plane
-  requirement; arbitrary physical exactly-once execution; or additional
-  providers, topologies or resource types before the two-provider proof and an
-  explicit capability decision.
-- **Discipline:** advance each outcome through an executable user-visible
-  proof; add abstractions only to remove a demonstrated blocker; keep
-  historical receipts in checkpoints, ADRs and tests; treat privileged, native,
-  Docker, systemd, block-device and cloud proofs as explicit gates that clean
-  their exact resources; and shrink or correct the design after a failed proof
-  before growing the roadmap.
+The [project boundaries](PROJECT.md#deliberate-boundaries) still apply.
+Defer multi-active coordinators and a web UI. Add single-host features only
+when a real application needs them. More providers, topologies or resource
+types need both a passing two-provider proof and an explicit capability decision.
+
+End each item with a proof someone can run. Keep historical results in
+checkpoints, ADRs and tests. Run privileged, native, Docker, systemd, block-device
+and cloud proofs explicitly and clean up the exact resources they create.
+If a proof fails, fix or shrink the design before growing this list.
+
+<a id="immediate-milestone-single-host-developer-preview"></a>
 
 ## Since September 2
 

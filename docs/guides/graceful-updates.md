@@ -1,5 +1,9 @@
 # Upgrade an installed service under load
 
+`--drain` is in the development checkout, not the published v0.0.17 preview.
+A v0.0.17 service can't drain, so its first update has to run without the flag
+while it's idle. No repository test covers that upgrade yet.
+
 Use two packaged releases of the same app, both built with managed drain
 support. Keep both executables. On the Linux systemd user host use the same
 account and `WHARFIE_DATA_ROOT` as installation. From a remote controller,
