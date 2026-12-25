@@ -63,8 +63,9 @@ export type BatchItemContext = BatchItem & {
 
 /**
  * - `committed`: the destination proves this exact work happened.
- * - `safe-to-run`: it proves the work did not happen and that no earlier
- *   attempt can still land.
+ * - `safe-to-run`: starting now cannot repeat the work. Either it is absent and
+ *   no earlier attempt can still land, or the destination ignores a repeated
+ *   operationId.
  * - `unknown`: anything else.
  */
 export type BatchVerification = 'committed' | 'safe-to-run' | 'unknown';
