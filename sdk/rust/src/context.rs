@@ -10,10 +10,11 @@ use serde_json::{Map, Value, json};
 use crate::protocol::{Outcome, component};
 use crate::{json, wire};
 
-/// Leave room for the largest result inside the 4 MiB and 256 frames that a
-/// host retains for one attempt.
-const MAX_LOGS: u64 = 255;
-const MAX_LOG_BYTES: usize = 3 * json::MAX_BYTES - 1024;
+/// Wharfie keeps this much for one attempt and refuses the next entry (see
+/// `docs/architecture/decisions/0022-durable-activity-log-append.md`). Stop
+/// first, so that the handler sees an error instead of losing its attempt.
+const MAX_LOGS: u64 = 256;
+const MAX_LOG_BYTES: usize = 8 * json::MAX_BYTES;
 
 /// An application failure. The host receives every field, so leave out secrets.
 ///
@@ -26,9 +27,10 @@ pub struct ActivityError {
     pub code: String,
     /// `ActivityError` unless you replace it with another name of 1–512 bytes.
     pub name: String,
-    /// A human-readable explanation.
+    /// A human-readable explanation. The host cuts it off after 16 KiB.
     pub message: String,
-    /// Optional structured data, empty by default.
+    /// Optional structured data, empty by default. The host drops more than
+    /// 64 KiB.
     pub details: Map<String, Value>,
 }
 
@@ -194,7 +196,7 @@ impl Context {
     /// pass `()` for none.
     ///
     /// This fails after an interruption, if the entry isn't valid JSON of at
-    /// most 1 MiB, or when the attempt has sent 255 entries or about 3 MiB.
+    /// most 1 MiB, or once the attempt has logged 256 entries or 8 MiB.
     /// A rejected entry isn't sent, so a handler may ignore the error.
     pub fn log(
         &self,
@@ -214,7 +216,7 @@ impl Context {
                 }))
             })
             .ok_or_else(|| ActivityError::new("invalid-log", "Invalid activity log."))?;
-        let total = self.log_bytes.get() + bytes.len() + 4;
+        let total = self.log_bytes.get() + bytes.len();
         if self.sequence.get() > MAX_LOGS || total > MAX_LOG_BYTES {
             return Err(ActivityError::new("log-limit", "Too many activity logs."));
         }

@@ -125,7 +125,7 @@ test('the mapper makes the same input as the JavaScript example', (t) => {
     const { status, stdout, stderr } = run(program(APP), args, cwd, map);
     assert.equal(status, 1);
     assert.equal(stdout, '');
-    assert.match(stderr, /Usage: steady-file-rs <file>/u);
+    assert.equal(stderr, 'Usage: steady-file-rs <file>\n');
   }
 });
 

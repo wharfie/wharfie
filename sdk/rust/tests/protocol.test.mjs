@@ -3,6 +3,10 @@ import { once } from 'node:events';
 import test from 'node:test';
 
 import {
+  EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES as MAX_LOG_BYTES,
+  EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES as MAX_LOGS,
+} from '../../../src/core/lib/ledger/attempt-log.js';
+import {
   attempt,
   cancelFrame,
   decode,
@@ -116,13 +120,15 @@ test('a rejected log leaves no gap', async () => {
   assert.deepEqual(terminal.result, Array(6).fill('invalid-log'));
 });
 
-test('logs stop before a host would discard the attempt', async () => {
+test('logs stop at the durable limits and the handler can finish', async () => {
   const many = await attempt(GUEST, startFrame('many-logs', 1));
-  assert.deepEqual(many.terminal.result, { sent: 255, code: 'log-limit' });
-  assert.equal(many.terminal.sequence, 256);
+  assert.deepEqual(many.terminal.result, { sent: MAX_LOGS, code: 'log-limit' });
+  assert.equal(many.terminal.sequence, MAX_LOGS + 1);
+
   const large = await attempt(GUEST, startFrame('many-logs', 500_000));
-  assert.deepEqual(large.terminal.result, { sent: 6, code: 'log-limit' });
-  assert.ok(large.stdout.length < 3 * 1024 * 1024);
+  assert.deepEqual(large.terminal.result, { sent: 16, code: 'log-limit' });
+  const size = JSON.stringify(large.logs[0]).length;
+  assert.ok(16 * size < MAX_LOG_BYTES && 17 * size > MAX_LOG_BYTES);
 });
 
 test('printing and child processes cannot reach the frames', async () => {
@@ -399,15 +405,15 @@ test('the mapper receives the exact arguments and prints one value', async () =>
 
 test('a failed mapping prints no input', async () => {
   for (const [flag, status, message] of [
-    ['--fail', 1, 'Usage: guest'],
-    ['--unsafe', 1, 'Workflow input must be exact JSON.'],
-    ['--large', 1, 'Workflow input must be exact JSON.'],
-    ['--panic', 101, 'panicked at'],
+    ['--fail', 1, /^secret line\nUsage: guest\n$/u],
+    ['--unsafe', 1, /exact JSON/u],
+    ['--large', 1, /at most 1 MiB/u],
+    ['--panic', 101, /^wharfie-app: panicked at /mu],
   ]) {
     const mapped = await launch(GUEST, [String(flag)], MAP).exited;
     assert.equal(mapped.status, status);
     assert.equal(mapped.stdout.length, 0);
-    assert.ok(mapped.stderr.includes(`wharfie-app: ${message}`));
+    assert.match(mapped.stderr, /** @type {RegExp} */ (message));
     assert.ok(!mapped.stderr.includes('secret panic'));
   }
 });

@@ -150,6 +150,7 @@
     "ignorePatterns": [
       "dist/",
       "experiments/rust-runtime/target/",
+      "sdk/rust/target/",
       "tmp/",
       "scratch/",
       "coverage/"

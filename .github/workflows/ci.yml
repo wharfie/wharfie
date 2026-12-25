@@ -135,6 +135,22 @@ jobs:
           python3 -B -m unittest discover -s experiments/rust-runtime -p '*_test.py'
       - name: install pinned Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
+      - name: check the Rust application SDK
+        working-directory: sdk/rust
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          ../../node_modules/.bin/eslint --max-warnings=0 tests/*.mjs
+          ../../node_modules/.bin/prettier --check tests/*.mjs
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo doc --locked --package wharfie-app --no-deps
+          cargo test --locked --workspace
+      - name: run Rust activities against the protocol validator
+        working-directory: sdk/rust
+        run: |
+          cargo build --locked --workspace
+          node --test --test-timeout=60000 tests/*.test.mjs
       - name: check formatting, lint and recover the bundled steady-file app
         working-directory: experiments/rust-runtime
         run: |

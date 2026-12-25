@@ -99,7 +99,7 @@ impl App {
 
     /// Register the mapper from the CLI's arguments to one durable workflow
     /// input. It should be quick and have no effects. An error prints its
-    /// message on stderr and starts nothing.
+    /// message on stderr, as a CLI would, and starts nothing.
     ///
     /// # Panics
     ///
@@ -111,7 +111,10 @@ impl App {
         assert!(self.mapper.is_none(), "duplicate mapper");
         self.mapper = Some(Box::new(move |args| {
             json::to_value(map(args).map_err(Into::into)?).ok_or_else(|| {
-                ActivityError::new("invalid-input", "Workflow input must be exact JSON.")
+                ActivityError::new(
+                    "invalid-input",
+                    "Workflow input must be exact JSON of at most 1 MiB.",
+                )
             })
         }));
         self
@@ -182,26 +185,33 @@ impl App {
         }));
         let result = match mode.to_str() {
             Some("map") => map(self.mapper, args),
-            Some("activity") if args.is_empty() => {
-                protocol::run(self.activities).map_err(|error| error.to_string())
-            }
+            Some("activity") if args.is_empty() => protocol::run(self.activities)
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(|error| error.to_string()),
             Some("activity") => Err("an activity takes no arguments".into()),
             _ => Err("unknown WHARFIE_NATIVE_MODE".into()),
         };
-        match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                report(message);
-                ExitCode::FAILURE
-            }
-        }
+        result.unwrap_or_else(|message| {
+            report(message);
+            ExitCode::FAILURE
+        })
     }
 }
 
-fn map(mapper: Option<Mapper>, args: Vec<OsString>) -> Result<(), String> {
+fn map(mapper: Option<Mapper>, args: Vec<OsString>) -> Result<ExitCode, String> {
     let mapper = mapper.ok_or("this program has no argument mapper")?;
     let mut output = wire::take_stdout().map_err(|error| error.to_string())?;
-    let input = mapper(args).map_err(|error| error.message)?;
+    let input = match mapper(args) {
+        Ok(input) => input,
+        Err(error) => {
+            // The person who typed these arguments reads this.
+            _ = writeln!(io::stderr(), "{error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     let bytes = json::encode(&input).ok_or("workflow input exceeds 1 MiB")?;
-    output.write_all(&bytes).map_err(|error| error.to_string())
+    output
+        .write_all(&bytes)
+        .map(|()| ExitCode::SUCCESS)
+        .map_err(|error| error.to_string())
 }
