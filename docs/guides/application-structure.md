@@ -223,7 +223,8 @@ waiting or blocked, later minutes form a single pending window. Once it settles,
 the worker admits the newest due minute and records the count and first and last
 times of the skipped slots. A blocked run needs reconciliation or retirement.
 Other schedules remain eligible. A long physical attempt still delays them;
-size the attempt budget to meet their latency requirements.
+size the attempt budget to meet their latency requirements. To start this work
+on demand and share its run with the calendar, use [`run-now`](run-now.md).
 
 The exact-revision resident observes schedules concurrently with its serial
 physical execution loop. A due occurrence advances its durable cursor and

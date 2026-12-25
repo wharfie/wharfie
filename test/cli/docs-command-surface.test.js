@@ -796,6 +796,16 @@ describe('docs command surface', () => {
           ...(operator === sourceOps ? ['--dir'] : []),
         ],
       });
+      expectCommandShape(findCommand(operator, 'run-now'), {
+        name: 'run-now',
+        options: [
+          '--schedule',
+          '--idempotency-key',
+          '--json',
+          ...(operator === sourceOps ? ['--dir'] : []),
+        ],
+        requiredOptions: ['--schedule', '--idempotency-key'],
+      });
     }
     expectCommandShape(findCommand(packagedOperator, 'run'), {
       name: 'run',

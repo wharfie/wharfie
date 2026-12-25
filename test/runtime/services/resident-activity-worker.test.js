@@ -55,6 +55,7 @@ import {
   RESIDENT_WORKFLOW_START_COMMAND,
   runResidentActivityWorker as runResidentActivityWorkerProduction,
 } from '../../../src/core/runtime/services/resident-activity-worker.js';
+import { RUN_NOW_COMMAND } from '../../../src/core/runtime/services/resident-run-now.js';
 
 /** @typedef {import('../../../src/core/lib/db/base.js').DBClient} DBClient */
 /** @typedef {import('../../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore */
@@ -1636,6 +1637,15 @@ describe('resident activity worker', () => {
       await expect(
         send(EXECUTION_LEDGER_CANCEL_OWNER_COMMAND, { runId: other }),
       ).rejects.toThrow(/named workflow/i);
+      // It hosts no calendar, so an operator gets a definite refusal.
+      await expect(
+        send(RUN_NOW_COMMAND, { appId, scheduleId: 'refresh' }),
+      ).resolves.toMatchObject({
+        scheduleId: 'refresh',
+        outcome: 'refused',
+        reason: 'foreground-worker',
+        runId: null,
+      });
       expect(ledger.rebuildRun).not.toHaveBeenCalled();
       expect(submitActivity).not.toHaveBeenCalled();
       await expect(
