@@ -56,7 +56,8 @@ export async function main(argv = process.argv) {
     return;
   }
 
-  const initializing = argv[2] === 'app' && argv[3] === 'init';
+  const initializing =
+    argv[2] === 'app' && ['init', 'prepare-inputs'].includes(argv[3]);
   if (!initializing && !process.stdin.isTTY) {
     process.env.stdin = '';
     process.stdin.on('readable', () => {

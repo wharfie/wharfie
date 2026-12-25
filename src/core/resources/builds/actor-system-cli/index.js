@@ -11,6 +11,7 @@ import { readEmbeddedRevisionRuntimePair } from '../lib/revision-runtime-assets.
 import { createPackagedCheckpointCommand } from './control_cmds/checkpoint.js';
 import { createPackagedCoordinatorAuthorityCommand } from './control_cmds/coordinator.js';
 import { createPackagedDurableWorkflowRunCommand } from './control_cmds/foreground-run.js';
+import { createPackagedInputsCommand } from './control_cmds/inputs.js';
 import { createPackagedManifestCommand } from './control_cmds/manifest.js';
 import { createPackagedMetadataCommand } from './control_cmds/metadata.js';
 import { createPackagedDeploymentCommand } from './control_cmds/deployment.js';
@@ -223,6 +224,11 @@ export function createProgram(options = {}) {
     .description('Wharfie operator commands for this packaged application')
     .addCommand(createPackagedManifestCommand())
     .addCommand(createPackagedMetadataCommand())
+    .addCommand(
+      createPackagedInputsCommand({
+        loadCliModule: options.loadDeveloperCliModule,
+      }),
+    )
     .addCommand(createOperatorStatusCommand(observation))
     .addCommand(createOperatorStatusCommand(observation, 'doctor'))
     .addCommand(runCommand)

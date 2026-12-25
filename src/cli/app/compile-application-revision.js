@@ -1153,6 +1153,17 @@ async function auditPortableJavaScriptSource(absolutePath, logicalPath) {
       `Behavior source '${logicalPath}'`,
     )
   ).toString('utf8');
+  auditPortableJavaScriptText(source, logicalPath);
+}
+
+/**
+ * Audit module text that is not yet part of a snapshot, before bundling can
+ * rewrite the loader syntax its author wrote.
+ * @param {string} source - Exact module text.
+ * @param {string} logicalPath - Logical path, including its extension.
+ * @returns {Record<string, any>} - Parsed Babel file.
+ */
+export function auditPortableJavaScriptText(source, logicalPath) {
   const extension = path.posix.extname(logicalPath).toLowerCase();
   /** @type {import('@babel/parser').ParserPlugin[]} */
   const plugins = [
@@ -1193,7 +1204,7 @@ async function auditPortableJavaScriptSource(absolutePath, logicalPath) {
   }
 
   const violation = findNativeModuleViolation(ast);
-  if (!violation) return;
+  if (!violation) return ast;
   const line = Number(violation.node.loc?.start?.line || 1);
   const column = Number(violation.node.loc?.start?.column || 0) + 1;
   throw new TypeError(
