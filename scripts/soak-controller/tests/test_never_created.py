@@ -284,6 +284,87 @@ class NeverCreatedSupervisorTests(unittest.TestCase):
                 supervisor.record_cleanup(run_dir, outcome)
                 self.assertFalse(supervisor.cleanup_settled(outcome))
 
+    def test_corrupt_report_does_not_block_cleanup_or_repair_and_dangling_cleanup_symlink_never_falls_back(self):
+        label = 'rehearsal-hetzner'
+        run_dir = self.write_run(label, {'run.json': missing_journal()['run.json']}, workspace=True)
+        (run_dir / 'report.json').write_text('{truncated', encoding='utf-8')
+        campaign = self.campaign()
+
+        def clean(_label, _args, cleanup=False):
+            self.assertTrue(cleanup)
+            supervisor.shutil.rmtree(run_dir / 'workspace')
+            supervisor.atomic_json(run_dir / 'cleanup-report.json', {
+                'status': 'passed', 'provider': 'hetzner', 'workspaceRemoved': True,
+                'cleanup': retire(run_dir)})
+            return 0
+
+        with patch.object(campaign, 'invoke', side_effect=clean) as invoke, \
+                patch.object(supervisor.time, 'sleep'):
+            result = campaign.settle(label, {'provider': 'hetzner', 'label': label, 'status': 'failed'})
+        self.assertEqual(invoke.call_count, 1)
+        self.assertIs(result['cleanupVerifiedAbsent'], True)
+        self.assertIs(result['manualInventoryRequired'], False)
+        self.assertFalse((run_dir / 'workspace').exists())
+
+        # Dangling cleanup-report.json symlink must never fall back to a valid report.json.
+        dangling_dir = self.write_run('rehearsal-aws', absence_files('aws'))
+        (dangling_dir / 'cleanup-report.json').symlink_to(self.root / 'missing-target')
+        outcome = {}
+        supervisor.record_cleanup(dangling_dir, outcome)
+        self.assertIs(outcome['cleanupVerifiedAbsent'], False)
+        self.assertFalse(supervisor.cleanup_settled(outcome))
+
+    def test_external_stop_deferral_still_records_manual_inventory_without_spawning_cleanup(self):
+        label = 'rehearsal-hetzner'
+        run_dir = self.write_run(label, missing_journal(), workspace=True)
+        self.config['stopAt'] = time.time() + 1800
+        campaign = self.campaign()
+        with patch.object(campaign, 'invoke') as invoke, patch.object(campaign, 'export_run') as export:
+            result = campaign.settle(label, {'provider': 'hetzner', 'label': label, 'status': 'failed'})
+        invoke.assert_not_called()
+        export.assert_not_called()
+        self.assertEqual(result['settlementDeferred'], 'external-stop-close-preserve-authority')
+        self.assertIs(result['manualInventoryRequired'], True)
+        self.assertIs(result['cleanupVerifiedAbsent'], False)
+        self.assertTrue((run_dir / 'workspace').is_dir())
+
+    def test_repair_cleanup_persists_settled_flags_before_export_failure_and_recovers_on_retry(self):
+        label = 'rehearsal-hetzner'
+        run_dir = self.write_run(label, missing_journal(), workspace=True)
+        campaign = self.campaign()
+        campaign.state['status'] = 'failed'
+        campaign.state['runs'][label] = {
+            'provider': 'hetzner', 'label': label, 'status': 'failed',
+            'manualInventoryRequired': True, 'cleanupVerifiedAbsent': False,
+            'settlementAttempts': supervisor.CLEANUP_ATTEMPTS, 'proofExported': True,
+        }
+        campaign.save()
+        self.client.fail_once_suffix = '/export.json'
+
+        def recovered(*_args, **_kwargs):
+            supervisor.shutil.rmtree(run_dir / 'workspace')
+            supervisor.atomic_json(run_dir / 'cleanup-report.json', {
+                'status': 'passed', 'provider': 'hetzner', 'workspaceRemoved': True,
+                'cleanup': retire(run_dir)})
+            return 0
+
+        with patch.object(campaign, 'invoke', side_effect=recovered) as invoke:
+            with self.assertRaisesRegex(RuntimeError, 'injected-export-failure'):
+                campaign.repair_cleanup(label)
+        self.assertEqual(invoke.call_count, 1)
+        persisted = supervisor.read_json(campaign.state_path)['runs'][label]
+        self.assertIs(persisted['manualInventoryRequired'], False)
+        self.assertIs(persisted['cleanupVerifiedAbsent'], True)
+        self.assertIs(persisted['proofExported'], False)
+        self.assertEqual(persisted['manualCleanupExitCode'], 0)
+
+        with patch.object(campaign, 'invoke') as invoke_again:
+            self.assertEqual(campaign.repair_cleanup(label), 0)
+        invoke_again.assert_not_called()
+        repaired = supervisor.read_json(campaign.state_path)['runs'][label]
+        self.assertIs(repaired['proofExported'], True)
+        self.assertIs(repaired['cleanupVerifiedAbsent'], True)
+
     def test_passed_run_with_unsettled_cleanup_becomes_failed(self):
         label = 'soak-aws'
         files = apply_failure(evidence('aws'))
@@ -417,6 +498,22 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         self.assertFalse(supervisor.cleanup_settled(outcome))
         operator = self.operator({'rehearsal-hetzner': (outcome, missing_journal())})
         with self.assertRaisesRegex(RuntimeError, 'manual-inventory-required'):
+            operator.teardown()
+        operator.delete_controller.assert_not_called()
+
+    def test_teardown_rejects_manual_inventory_report_even_without_summary_flag_and_blocks_missing_cleanup_report(self):
+        outcome = {'status': 'failed', 'proofExported': True, 'cleanupVerifiedAbsent': True}
+        operator = self.operator({'rehearsal-hetzner': (outcome, missing_journal())})
+        with self.assertRaisesRegex(RuntimeError, 'manual-inventory-required'):
+            operator.teardown()
+        operator.delete_controller.assert_not_called()
+
+        supervisor.shutil.rmtree(self.root / 'collected')
+        aws_outcome, aws_files = self.absent_aws()
+        aws_files['cleanup-report.json'] = copy.deepcopy(aws_files['report.json'])
+        operator = self.operator({'rehearsal-aws': (aws_outcome, aws_files)})
+        (self.root / 'collected' / 'rehearsal-aws' / 'cleanup-report.json').unlink()
+        with self.assertRaises(FileNotFoundError):
             operator.teardown()
         operator.delete_controller.assert_not_called()
 

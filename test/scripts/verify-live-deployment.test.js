@@ -887,6 +887,71 @@ describe('live acceptance orchestration without cloud calls', () => {
     },
   );
 
+  test('losing the workspace without retirement.json cannot pass cleanup even with a full absent report', async () => {
+    const setup = fixture({ failAt: 'apply', missingJournal: true });
+    const report = await setup.run();
+    rmSync(setup.workspace, { recursive: true });
+    const roles = ['firewall', 'primaryIp', 'server'];
+    writeFileSync(
+      path.join(setup.runDir, 'cleanup-report.json'),
+      JSON.stringify({
+        ...report,
+        workspaceRemoved: true,
+        cleanup: {
+          schemaVersion: 1,
+          kind: 'wharfie.live-deployment.cleanup',
+          provider: 'hetzner',
+          deploymentInstanceId: INSTANCE_ID,
+          status: 'absent',
+          reason: null,
+          resources: roles.map((role) => ({
+            role,
+            id: null,
+            status: 'unrecorded',
+          })),
+          inventory: roles.map((role) => ({
+            role,
+            status: 'absent',
+            count: 0,
+          })),
+        },
+      }),
+    );
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+    ).rejects.toThrow();
+  });
+
+  test('refuses cleanup when contradictory post-preview receipts or a dangling retirement symlink remain', async () => {
+    const setup = fixture({ failAt: 'apply', missingJournal: true });
+    await setup.run();
+    const runFile = path.join(setup.runDir, 'run.json');
+    const state = JSON.parse(readFileSync(runFile, 'utf8'));
+    rmSync(path.join(setup.runDir, 'preview.json'));
+    writeFileSync(
+      runFile,
+      JSON.stringify({
+        ...state,
+        applyAttempted: false,
+        deploymentInstanceId: null,
+      }),
+    );
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+    ).rejects.toThrow();
+    expect(existsSync(setup.workspace)).toBe(true);
+
+    writeFileSync(runFile, JSON.stringify(state));
+    symlinkSync(
+      path.join(path.dirname(setup.runDir), 'missing-retirement'),
+      path.join(setup.runDir, 'retirement.json'),
+    );
+    await expect(
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports),
+    ).rejects.toThrow();
+    expect(existsSync(setup.workspace)).toBe(true);
+  });
+
   test('a failed destroy preserves the executable and controller journal', async () => {
     const setup = fixture({ failAt: 'destroy' });
     const report = await setup.run();

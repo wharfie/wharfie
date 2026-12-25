@@ -429,12 +429,32 @@ def verified_absence(run_dir, report):
             and cleanup == retirement.get('cleanup'))
 
 
+def path_present(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def read_cleanup_report(run_dir):
+    """Read the latest cleanup report without letting damaged JSON block cleanup."""
+    cleanup_file = run_dir / 'cleanup-report.json'
+    selected = cleanup_file if path_present(cleanup_file) else run_dir / 'report.json'
+    if not path_present(selected):
+        return None
+    try:
+        value = read_json(selected)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def record_cleanup(run_dir, outcome):
     """Refresh the diagnostic and settlement flags together, including on repair."""
-    report = read_json(run_dir / 'report.json') if (run_dir / 'report.json').exists() else {}
-    cleanup_file = run_dir / 'cleanup-report.json'
-    cleanup = read_json(cleanup_file) if cleanup_file.exists() else report
-    status = (cleanup.get('cleanup') or {}).get('status')
+    cleanup = read_cleanup_report(run_dir)
+    info = cleanup.get('cleanup') if isinstance(cleanup, dict) else None
+    status = info.get('status') if isinstance(info, dict) else None
     # Missing journal is an operator action, never evidence of absence. Keep
     # retrying packaged cleanup and exporting recovery authority as usual.
     outcome.update(manualInventoryRequired=status == 'manual-inventory-required',
@@ -479,7 +499,7 @@ def never_created(run_dir):
         run, report, retirement = (read_json(run_dir / name)
                                    for name in ('run.json', 'report.json', 'retirement.json'))
         cleanup_file = run_dir / 'cleanup-report.json'
-        cleanup = read_json(cleanup_file) if cleanup_file.exists() else report
+        cleanup = read_json(cleanup_file) if path_present(cleanup_file) else report
     except (OSError, ValueError, RuntimeError):
         return False
     provider = run_dir.name.split('-')[-1]
@@ -803,7 +823,7 @@ class Campaign:
             entries.append(self.export_logs(label))
         except Exception:
             diagnostic_failures.append('diagnostics.tar.gz')
-        if recovery and (run_dir / 'workspace').exists():
+        if recovery and not workspace_removed(run_dir):
             archive = ROOT / (label + '-recovery.tar.gz')
             counts = recovery_archive(run_dir, archive)
             item = self.evidence.put_file('runs/' + label + '/recovery.tar.gz', archive, 536870912)
@@ -1057,22 +1077,26 @@ class Campaign:
         if (not run_dir.exists() or cleanup_settled(outcome)
                 or outcome.get('settlementAttempts', 0) >= CLEANUP_ATTEMPTS):
             return
-        if self.config['stopAt'] - time.time() < 2400:
-            outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
-            self.put_outcome(label, outcome)
-            return
         try:
-            if (run_dir / 'run.json').exists():
+            has_run = (run_dir / 'run.json').exists()
+            if has_run:
                 record_cleanup(run_dir, outcome)
-                if not cleanup_settled(outcome):
-                    # Only a started cleanup child counts against the cap, so
-                    # a credential outage leaves every attempt for later.
-                    if not self.start_cleanup(label, outcome):
-                        return
-                    cause = self.terminations.pop(label, None)
-                    if outcome['cleanupExitCode'] == 124 and cause is not None:
-                        outcome['cleanupStopReason'] = cause
-                    record_cleanup(run_dir, outcome)
+                if cleanup_settled(outcome):
+                    self.put_outcome(label, outcome)
+                    return
+            if self.config['stopAt'] - time.time() < 2400:
+                outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
+                self.put_outcome(label, outcome)
+                return
+            if has_run:
+                # Only a started cleanup child counts against the cap, so
+                # a credential outage leaves every attempt for later.
+                if not self.start_cleanup(label, outcome):
+                    return
+                cause = self.terminations.pop(label, None)
+                if outcome['cleanupExitCode'] == 124 and cause is not None:
+                    outcome['cleanupStopReason'] = cause
+                record_cleanup(run_dir, outcome)
         except Exception as error:
             outcome['cleanupFailureType'] = type(error).__name__
         self.put_outcome(label, outcome)
@@ -1292,7 +1316,12 @@ class Campaign:
         record_cleanup(run_dir, outcome)
         if not cleanup_settled(outcome):
             outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+            cause = self.terminations.pop(label, None)
+            if outcome['manualCleanupExitCode'] == 124 and cause is not None:
+                outcome['cleanupStopReason'] = cause
             record_cleanup(run_dir, outcome)
+        self.state['runs'][label] = dict(outcome)
+        self.save()
         self.export_run(label, recovery=not cleanup_settled(outcome))
         outcome['proofExported'] = True
         outcome['status'] = 'failed'

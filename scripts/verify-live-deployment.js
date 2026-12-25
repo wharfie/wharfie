@@ -375,7 +375,12 @@ function assertTerminalCleanup(cleanup, state) {
  * @returns {Record<string, any>|null}
  */
 function readRetirement(runDir, state) {
-  if (!existsSync(path.join(runDir, 'retirement.json'))) return null;
+  if (
+    lstatSync(path.join(runDir, 'retirement.json'), {
+      throwIfNoEntry: false,
+    }) === undefined
+  )
+    return null;
   const retirement = readJson(runDir, 'retirement.json');
   assert.equal(retirement.format, RETIREMENT_FORMAT);
   assert.deepEqual(retirement.binding, retirementBinding(state));
@@ -822,10 +827,20 @@ async function runAcceptance(options, dependencies) {
       // A selected deployment without a retirement receipt could be stale
       // pre-apply state. Do not remove possible recovery authority on retry.
       assert.equal(state.deploymentInstanceId, null);
-      assert.equal(
-        lstatSync(path.join(runDir, 'preview.json'), { throwIfNoEntry: false }),
-        undefined,
-      );
+      for (const name of [
+        'preview.json',
+        'preview-next.json',
+        'apply.json',
+        'cleanup.json',
+        'destroy.json',
+        'gate-request.json',
+        'soak.json',
+      ]) {
+        assert.equal(
+          lstatSync(path.join(runDir, name), { throwIfNoEntry: false }),
+          undefined,
+        );
+      }
       assert.ok(!options.resume);
     }
     if (options.resume) {
@@ -835,7 +850,9 @@ async function runAcceptance(options, dependencies) {
       );
       assert.equal(retirement, null, 'This run is already retired.');
       assert.ok(
-        !existsSync(path.join(runDir, 'failure.json')),
+        lstatSync(path.join(runDir, 'failure.json'), {
+          throwIfNoEntry: false,
+        }) === undefined,
         'A failed soak can only resume cleanup.',
       );
       assert.ok([900000, 172800000, 259200000].includes(state.soak.durationMs));
@@ -846,22 +863,6 @@ async function runAcceptance(options, dependencies) {
       assert.ok(
         Number.isSafeInteger(state.soak.startedAt) && state.soak.startedAt > 0,
       );
-    }
-    if (
-      retirement === null &&
-      lstatSync(path.join(runDir, 'workspace'), { throwIfNoEntry: false }) ===
-        undefined
-    ) {
-      const report = readJson(
-        runDir,
-        existsSync(path.join(runDir, 'cleanup-report.json'))
-          ? 'cleanup-report.json'
-          : 'report.json',
-      );
-      assert.equal(report.workspaceRemoved, true);
-      assert.equal(report.provider, state.provider);
-      assertTerminalCleanup(report.cleanup, state);
-      return { runDir, ...report, mode: 'cleanup', status: 'passed' };
     }
   } else {
     // Validate programmatic callers through the same CLI boundary.
