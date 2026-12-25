@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
@@ -60,6 +68,15 @@ describeCompiled('native command adapter', () => {
       runner,
       `const [node, , file, role, ...args] = process.argv;
 const adapter = await import(file);
+if (process.env.INTERRUPT) {
+  // Runs between the adapter's own steps, so it sees the first one.
+  const { readdirSync } = await import('node:fs');
+  const watch = () => {
+    if (!readdirSync(process.env.TMPDIR).length) setImmediate(watch);
+    else process.kill(process.pid, 'SIGTERM');
+  };
+  setImmediate(watch);
+}
 if (role === 'main') await adapter.main([node, file, ...args]);
 else {
   try {
@@ -73,6 +90,11 @@ else {
     );
   });
 
+  beforeEach(async () => {
+    await fs.rm(temporary, { recursive: true });
+    await fs.mkdir(temporary, { mode: 0o700 });
+  });
+
   afterAll(async () => {
     await prepared?.cleanup();
     if (root) await fs.rm(root, { recursive: true, force: true });
@@ -81,7 +103,7 @@ else {
   /**
    * @param {'main'|'map'} role - Adapter export.
    * @param {string[]} args - Application arguments.
-   * @param {{input?: string | Buffer, file?: string, temporary?: string, extra?: number[]}} [options] - Invocation changes, with extra descriptors from 3.
+   * @param {{input?: string | Buffer, file?: string, temporary?: string, extra?: number[], interrupt?: boolean}} [options] - Invocation changes, with extra descriptors from 3.
    */
   function run(role, args, options = {}) {
     return spawnSync(
@@ -93,6 +115,7 @@ else {
           PATH: '',
           TMPDIR: options.temporary ?? temporary,
           WHARFIE_NATIVE_MODE: 'activity',
+          ...(options.interrupt ? { INTERRUPT: '1' } : {}),
         },
         input: options.input ?? '',
         stdio: ['pipe', 'pipe', 'pipe', ...(options.extra ?? [])],
@@ -198,19 +221,36 @@ else {
     expect(status).toBe(7);
   });
 
+  it.each(
+    /** @type {['main'|'map', string][]} */ ([
+      ['main', 'sleep'],
+      ['map', 'map-wait'],
+    ]),
+  )(
+    'cleans up when a signal arrives before the program starts: %s',
+    async (role, command) => {
+      const result = run(role, [command], { interrupt: true });
+      expect(result).toMatchObject({ status: null, signal: 'SIGTERM' });
+      await expect(fs.readdir(temporary)).resolves.toEqual([]);
+    },
+  );
+
   it('leaves the program and its private copy after SIGKILL', async () => {
     const { child, closed } = await start('sleep');
     child.kill('SIGKILL');
     // The program still holds stdout, so only the exit is observable.
     await once(child, 'exit');
-    const [left, ...others] = await fs.readdir(temporary);
-    expect(left).toMatch(/^wharfie-native-/u);
-    expect(others).toEqual([]);
-    const { mode } = await fs.stat(path.join(temporary, left));
-    expect(mode & 0o777).toBe(0o700);
-    process.kill(-Number(child.pid), 'SIGTERM');
-    await closed;
-    await fs.rm(path.join(temporary, left), { recursive: true });
+    try {
+      const [left, ...others] = await fs.readdir(temporary);
+      expect(left).toMatch(/^wharfie-native-/u);
+      expect(others).toEqual([]);
+      const { mode } = await fs.stat(path.join(temporary, left));
+      expect(mode & 0o777).toBe(0o700);
+      await fs.rm(path.join(temporary, left), { recursive: true });
+    } finally {
+      process.kill(-Number(child.pid), 'SIGTERM');
+      await closed;
+    }
   });
 
   it.each(
@@ -261,6 +301,7 @@ else {
     ['map-usage', 'exited with status 64', 'usage: program <name>\n'],
     ['map-crash', 'ended with SIGKILL', ''],
     ['map-flood', 'wrote more than 1 MiB', ''],
+    ['map-wait', 'took longer than 10 seconds', ''],
     ['map-empty', 'must contain 1 to 1048576 bytes', ''],
     ['map-two', 'must be one strict UTF-8 JSON value', ''],
     ['map-duplicate', 'must be one strict UTF-8 JSON value', ''],

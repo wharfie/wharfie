@@ -59,28 +59,42 @@ function startProgram(executable, args, env, streams) {
 }
 
 /**
- * Wait for a program while passing on signals sent to this process alone. A
- * terminal already delivers Ctrl-C and Ctrl-\ to both processes. Forwarding
+ * Run a private copy of the program while passing on signals sent to this
+ * process alone. Listen before writing the copy: a signal that ended this
+ * process early would leave the copy behind, or a program without its host.
+ *
+ * A terminal already delivers Ctrl-C and Ctrl-\ to both processes. Forwarding
  * those as well would turn one key press into two, which many programs treat
  * as a demand to stop without cleaning up.
- * @param {import('node:child_process').ChildProcess} child - Started program.
+ * @param {import('./native-program.js').NativeProgram} program - Embedded CLI.
+ * @param {(executable: string) => import('node:child_process').ChildProcess} start - Start the verified copy.
  * @returns {Promise<{status: number | null, signal: NodeJS.Signals | null, received: NodeJS.Signals | undefined}>} - Exit and first signal seen here.
  */
-async function waitForProgram(child) {
+async function runProgram(program, start) {
   const interactive = [0, 1, 2].some((descriptor) => isatty(descriptor));
+  /** @type {import('node:child_process').ChildProcess | undefined} */
+  let child;
   /** @type {NodeJS.Signals | undefined} */
   let received;
   const listeners = FORWARDED_SIGNALS.map((name) => {
     const listener = () => {
       received ??= name;
-      if (!interactive || !KEYBOARD_SIGNALS.has(name)) child.kill(name);
+      if (!interactive || !KEYBOARD_SIGNALS.has(name)) child?.kill(name);
     };
     process.on(name, listener);
     return { name, listener };
   });
   try {
-    const [status, signal] = await once(child, 'close');
-    return { status, signal, received };
+    return await withNativeProgram(program, tmpdir(), async (executable) => {
+      if (received) return { status: null, signal: received, received };
+      try {
+        child = start(executable);
+        const [status, signal] = await once(child, 'close');
+        return { status, signal, received };
+      } catch (error) {
+        throw createLaunchError(error);
+      }
+    });
   } finally {
     for (const { name, listener } of listeners) process.off(name, listener);
   }
@@ -123,22 +137,8 @@ export async function runNativeCli(program, argv) {
   const args = argv.slice(2);
   const env = { ...process.env };
   delete env[MODE_VARIABLE];
-  const { status, signal } = await withNativeProgram(
-    program,
-    tmpdir(),
-    async (executable) => {
-      try {
-        return await waitForProgram(
-          startProgram(executable, args, env, [
-            'inherit',
-            'inherit',
-            'inherit',
-          ]),
-        );
-      } catch (error) {
-        throw createLaunchError(error);
-      }
-    },
+  const { status, signal } = await runProgram(program, (executable) =>
+    startProgram(executable, args, env, ['inherit', 'inherit', 'inherit']),
   );
   if (signal) endWithSignal(signal);
   else process.exitCode = status ?? 1;
@@ -157,42 +157,32 @@ export async function mapNativeInput(program, args) {
   const chunks = [];
   let size = 0;
   let failure = '';
-  const outcome = await withNativeProgram(
-    program,
-    tmpdir(),
-    async (executable) => {
-      /** @type {ReturnType<typeof setTimeout> | undefined} */
-      let timer;
-      try {
-        const child = startProgram(
-          executable,
-          args,
-          { ...process.env, [MODE_VARIABLE]: 'map' },
-          ['ignore', 'pipe', 'inherit'],
-        );
-        const stop = (/** @type {string} */ reason) => {
-          failure ||= reason;
-          child.kill('SIGKILL');
-          // A descendant could otherwise hold the pipe open.
-          child.stdout?.destroy();
-        };
-        timer = setTimeout(
-          () => stop(`took longer than ${MAPPING_TIMEOUT_MS / 1000} seconds`),
-          MAPPING_TIMEOUT_MS,
-        );
-        child.stdout?.on('data', (/** @type {Buffer} */ chunk) => {
-          size += chunk.length;
-          if (size > NATIVE_JSON_MAX_BYTES) stop('wrote more than 1 MiB');
-          else chunks.push(chunk);
-        });
-        return await waitForProgram(child);
-      } catch (error) {
-        throw createLaunchError(error);
-      } finally {
-        clearTimeout(timer);
-      }
-    },
-  );
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  const outcome = await runProgram(program, (executable) => {
+    const child = startProgram(
+      executable,
+      args,
+      { ...process.env, [MODE_VARIABLE]: 'map' },
+      ['ignore', 'pipe', 'inherit'],
+    );
+    const stop = (/** @type {string} */ reason) => {
+      failure ||= reason;
+      child.kill('SIGKILL');
+      // A descendant could otherwise hold the pipe open.
+      child.stdout?.destroy();
+    };
+    timer = setTimeout(
+      () => stop(`took longer than ${MAPPING_TIMEOUT_MS / 1000} seconds`),
+      MAPPING_TIMEOUT_MS,
+    );
+    child.stdout?.on('data', (/** @type {Buffer} */ chunk) => {
+      size += chunk.length;
+      if (size > NATIVE_JSON_MAX_BYTES) stop('wrote more than 1 MiB');
+      else chunks.push(chunk);
+    });
+    return child;
+  }).finally(() => clearTimeout(timer));
   if (outcome.received) endWithSignal(outcome.received);
   if (outcome.signal) failure ||= `ended with ${outcome.signal}`;
   if (outcome.status) failure ||= `exited with status ${outcome.status}`;

@@ -74,6 +74,9 @@ static int run_mapper(int argc, char **argv) {
   if (!strcmp(kind, "map-empty")) return 0;
   if (!strcmp(kind, "map-file") && argc == 3) return copy_input(argv[2]);
   if (!strcmp(kind, "map-crash")) raise(SIGKILL);
+  if (!strcmp(kind, "map-wait")) {
+    for (;;) pause();
+  }
   if (!strcmp(kind, "map-flood")) {
     for (;;) puts("0123456789012345678901234567890123456789");
   }

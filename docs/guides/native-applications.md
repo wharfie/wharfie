@@ -101,7 +101,8 @@ One binary can fill every role. It tells them apart by `WHARFIE_NATIVE_MODE`:
 
 Your program gets the caller's arguments, environment, working directory and
 standard streams. The executable exits with the same status or signal. Each
-command takes a few tenths of a second longer, because Node starts first.
+command takes a few tenths of a second longer: Node starts first, and macOS
+checks every new copy of your program before running it.
 
 Some things are not passed on:
 
