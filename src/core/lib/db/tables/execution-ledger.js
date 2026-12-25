@@ -173,6 +173,7 @@ import {
   reconcilePreparedScheduleWorkflowAdmission,
   resolvePreparedScheduleWorkflowAdmission,
 } from './schedule-control.js';
+import { prepareRunNowStart } from './schedule-run-now.js';
 
 export {
   AttemptStatus,
@@ -13633,7 +13634,7 @@ export function createExecutionLedger({
   /**
    * Create the first persisted continuation of one static workflow, headed by
    * an activity, timer, or signal wait.
-   * @param {{runId: string, appId: string, revisionId: string, workflowId: string, definition: Record<string, any>, input?: any, callerMetadata?: Record<string, any>, cause?: Record<string, any>, scheduleAdmission?: unknown, transitionId: string, actor?: {kind: string, id: string}, observedAt?: number}} options - Immutable workflow start.
+   * @param {{runId: string, appId: string, revisionId: string, workflowId: string, definition: Record<string, any>, input?: any, callerMetadata?: Record<string, any>, cause?: Record<string, any>, scheduleAdmission?: unknown, runNow?: Record<string, any>, transitionId: string, actor?: {kind: string, id: string}, observedAt?: number}} options - Immutable workflow start.
    * @returns {Promise<Record<string, any>>} - Created or exactly deduplicated workflow.
    */
   async function createWorkflowRun(options) {
@@ -13662,6 +13663,7 @@ export function createExecutionLedger({
         'input',
         'callerMetadata',
         'cause',
+        'runNow',
         'transitionId',
         'actor',
         'observedAt',
@@ -13986,11 +13988,32 @@ export function createExecutionLedger({
         'scheduled workflow occurrence exists without its workflow run',
       );
     }
+    // The request that asked for this run commits with it or not at all.
+    const runNowStart = Object.hasOwn(value, 'runNow')
+      ? prepareRunNowStart(value.runNow, {
+          appId,
+          revisionId,
+          workflowId,
+          planId: materialized.planId,
+          runId,
+          actor,
+          cause,
+          startPayload,
+          observedAt,
+          coordinatorAuthority: resolvedCoordinatorAuthority,
+        })
+      : undefined;
     const scheduleMutation =
-      resolvedScheduleMutation?.mode === 'create'
+      resolvedScheduleMutation?.mode === 'create' || runNowStart
         ? {
-            conditionChecks: [...resolvedScheduleMutation.conditionChecks],
-            putRequests: [...resolvedScheduleMutation.putRequests],
+            conditionChecks: [
+              ...(resolvedScheduleMutation?.conditionChecks ?? []),
+              ...(runNowStart?.conditionChecks ?? []),
+            ],
+            putRequests: [
+              ...(resolvedScheduleMutation?.putRequests ?? []),
+              ...(runNowStart?.putRequests ?? []),
+            ],
           }
         : undefined;
     const admissionCoordinatorAuthority = cause

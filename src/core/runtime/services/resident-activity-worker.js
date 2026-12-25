@@ -85,6 +85,7 @@ import {
 import { openLocalResidentSupervision } from './local-resident-supervision.js';
 import { reconstructResidentExecutionHistory } from './resident-execution-reconstruction.js';
 import { runResidentScheduleObserver } from './resident-schedule-observer.js';
+import { RUN_NOW_COMMAND, refuseRunNow } from './resident-run-now.js';
 import { openWorkflowWebhookServer } from './workflow-webhook-server.js';
 
 export const RESIDENT_ACTIVITY_SUBMIT_COMMAND = 'execution-ledger-submit';
@@ -1185,6 +1186,8 @@ export async function runResidentActivityWorker(
   };
   /** @type {unknown} */
   let scheduleObserverError;
+  /** @type {ReturnType<typeof import('./resident-schedule-observer.js').createResidentScheduleObserver> | undefined} */
+  let scheduleObserver;
   // Order local pause/resume commands with schedule observations, not with
   // physical attempts. A close must not turn a prepared schedule transaction
   // into a worker failure. The durable generation still fences every start.
@@ -1215,7 +1218,10 @@ export async function runResidentActivityWorker(
           ...(foregroundRunId === undefined ? {} : { ownershipOnly: true }),
           signal,
           onWorkflowReady: wake,
-          onReady: () => settleScheduleReady(true),
+          onReady: (observer) => {
+            scheduleObserver = observer;
+            settleScheduleReady(true);
+          },
         }),
     )
     .then(
@@ -1293,6 +1299,29 @@ export async function runResidentActivityWorker(
           ? 'attached'
           : 'lost';
       return { ...status, supervision };
+    }
+    if (command.command === RUN_NOW_COMMAND) {
+      const request =
+        /** @type {import('./resident-run-now.js').RunNowRequest} */ (
+          command.request
+        );
+      // A foreground run hosts no calendar, so it has no cursor to share.
+      if (foregroundRunId !== undefined)
+        return refuseRunNow(request, 'foreground-worker');
+      return await serializeAdmission(async () => {
+        if (
+          !scheduleObserver ||
+          !acceptingCommands ||
+          signal.aborted ||
+          !(await stillOwnsService())
+        ) {
+          return { outcome: 'request-unavailable', delivery: 'not-delivered' };
+        }
+        return await scheduleObserver.runNow({
+          request,
+          observedAt: Date.now(),
+        });
+      });
     }
     // A second CLI may follow the same run or deliver its signal/cancel.
     // Do not trust an envelope requestId as proof of the target.

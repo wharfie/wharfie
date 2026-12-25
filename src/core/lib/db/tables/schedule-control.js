@@ -23,6 +23,7 @@ import {
   assertScheduleOccurrenceId,
   normalizeScheduleRunCause,
 } from '../../ledger/schedule-occurrence.js';
+import { assertRunNowId, createRunNowRunId } from '../../ledger/run-now.js';
 import {
   assertWorkflowPlanId,
   assertWorkflowRunId,
@@ -58,6 +59,7 @@ const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
 const CURSOR_SORT_KEY = 'schedule-control/v1/cursor';
 const OCCURRENCE_SORT_KEY = 'schedule-control/v1/occurrence';
+const RUN_NOW_HOLD_SORT_KEY = 'schedule-control/v1/run-now-hold';
 const CURSOR_PARTITION_DOMAIN = 'wharfie:schedule-control-cursor:v1';
 const CURSOR_PARTITION_PREFIX = 'wscp';
 const OCCURRENCE_PARTITION_DOMAIN = 'wharfie:schedule-control-occurrence:v1';
@@ -103,6 +105,12 @@ const OCCURRENCE_STORAGE_KEYS_V1 = Object.freeze([
 const OCCURRENCE_STORAGE_KEYS_V2 = Object.freeze([
   ...OCCURRENCE_STORAGE_KEYS_V1,
   'coordinator_authority',
+]);
+// A calendar slot recorded against run-now work that was already active. Its
+// run is not derived from the slot, so an older reader must refuse it.
+const OCCURRENCE_STORAGE_KEYS_V3 = Object.freeze([
+  ...OCCURRENCE_STORAGE_KEYS_V2,
+  'run_now_id',
 ]);
 const OWNER_KEYS = Object.freeze([
   'schemaVersion',
@@ -467,6 +475,51 @@ export function scheduleCursorFence(cursor) {
   return cursorFence(normalizeCursor(cursor));
 }
 
+/** @param {Readonly<Record<string, any>>} cursor @param {string} requestId */
+function runNowHoldRecord(cursor, requestId) {
+  assertRunNowId(requestId, 'run-now hold requestId');
+  return {
+    [KEY_NAME]: cursorPartition(cursor.appId, cursor.scheduleId),
+    [SORT_KEY_NAME]: RUN_NOW_HOLD_SORT_KEY,
+    schema_version: 1,
+    record_kind: 'schedule-run-now-hold',
+    app_id: cursor.appId,
+    schedule_id: cursor.scheduleId,
+    revision_id: cursor.revisionId,
+    definition_id: cursor.definitionId,
+    cursor_version: cursor.version,
+    request_id: requestId,
+  };
+}
+
+/**
+ * Name the run-now request whose new run holds this schedule. Only the cursor
+ * version changes, so no calendar minute is consumed and an observation that
+ * prepared an admission first must lose. The hold applies to exactly that
+ * version: any later admission, advance, rebinding or handoff supersedes it
+ * without a cleanup write, including one by a worker that predates holds.
+ * @param {Readonly<Record<string, any>>} cursor
+ * @param {string} requestId
+ * @returns {import('../base.js').TransactionPutRequest[]}
+ */
+export function prepareRunNowHold(cursor, requestId) {
+  const current = normalizeCursor(cursor);
+  const next = normalizeCursor({ ...current, version: current.version + 1 });
+  return [
+    {
+      keyName: KEY_NAME,
+      sortKeyName: SORT_KEY_NAME,
+      record: cursorRecord(next),
+      conditions: cursorFence(current).conditions,
+    },
+    {
+      keyName: KEY_NAME,
+      sortKeyName: SORT_KEY_NAME,
+      record: runNowHoldRecord(next, requestId),
+    },
+  ];
+}
+
 /**
  * Rebinding resets the calendar, not the fact that a login was consumed.
  * Keep one independent pointer to corroborate the immutable session index.
@@ -685,8 +738,22 @@ function occurrenceFromRecord(record) {
       OCCURRENCE_STORAGE_KEYS_V2,
       'schedule occurrence record',
     );
+  } else if (schemaVersion === 3) {
+    assertExactKeys(
+      raw,
+      OCCURRENCE_STORAGE_KEYS_V3,
+      'schedule occurrence record',
+    );
   } else {
     throw new Error('Schedule occurrence record schema is invalid.');
+  }
+  const joined = schemaVersion === 3;
+  if (
+    joined &&
+    (raw.cause?.loginMode !== undefined ||
+      raw.run_id_value !== createRunNowRunId(raw.app_id, raw.run_now_id))
+  ) {
+    throw new Error('Joined schedule occurrence record is invalid.');
   }
   const expected = normalizeExpected({
     appId: raw.app_id,
@@ -695,7 +762,13 @@ function occurrenceFromRecord(record) {
     definitionId: raw.definition_id,
     workflowId: raw.workflow_id,
     planId: raw.plan_id,
-    runId: raw.run_id_value,
+    // The slot's own identity still has to be internally consistent.
+    runId: joined
+      ? createWorkflowRunId({
+          appId: raw.app_id,
+          idempotencyKey: raw.occurrence_id,
+        })
+      : raw.run_id_value,
     cause: raw.cause,
   });
   if (
@@ -753,7 +826,7 @@ function occurrenceFromRecord(record) {
     throw new Error('Schedule occurrence creation precedes its scan window.');
   }
   const coordinatorAuthority =
-    schemaVersion === 2
+    schemaVersion !== 1
       ? assertCoordinatorAuthorityToken(
           raw.coordinator_authority,
           'schedule occurrence.coordinatorAuthority',
@@ -769,6 +842,7 @@ function occurrenceFromRecord(record) {
   }
   return Object.freeze({
     ...expected,
+    ...(joined ? { runId: raw.run_id_value, runNowId: raw.run_now_id } : {}),
     occurrenceId: expected.cause.occurrenceId,
     scheduledAt: expected.cause.scheduledAt,
     windowAfterExclusive,
@@ -800,7 +874,11 @@ function occurrenceRecord(occurrence) {
   return {
     [KEY_NAME]: occurrencePartition(occurrence.occurrenceId),
     [SORT_KEY_NAME]: OCCURRENCE_SORT_KEY,
-    schema_version: coordinatorAuthority === undefined ? 1 : 2,
+    schema_version: occurrence.runNowId
+      ? 3
+      : coordinatorAuthority === undefined
+        ? 1
+        : 2,
     record_kind: 'schedule-occurrence',
     app_id: occurrence.appId,
     schedule_id: occurrence.scheduleId,
@@ -820,6 +898,7 @@ function occurrenceRecord(occurrence) {
     ...(coordinatorAuthority === undefined
       ? {}
       : { coordinator_authority: coordinatorAuthority }),
+    ...(occurrence.runNowId ? { run_now_id: occurrence.runNowId } : {}),
   };
 }
 
@@ -1702,6 +1781,93 @@ export function createScheduleControl({
     return prepared;
   }
 
+  /**
+   * Read the run-now request holding this exact cursor version.
+   * @param {Readonly<Record<string, any>>} expectedCursor
+   * @returns {Promise<string | null>}
+   */
+  async function getRunNowHold(expectedCursor) {
+    const cursor = normalizeCursor(expectedCursor);
+    const row = await db.get({
+      tableName: resolvedTableName,
+      keyName: KEY_NAME,
+      keyValue: cursorPartition(cursor.appId, cursor.scheduleId),
+      sortKeyName: SORT_KEY_NAME,
+      sortKeyValue: RUN_NOW_HOLD_SORT_KEY,
+      consistentRead: true,
+    });
+    if (!row || row.cursor_version !== cursor.version) return null;
+    if (!hasSameCanonicalJson(row, runNowHoldRecord(cursor, row.request_id))) {
+      throw new Error('Schedule run-now hold record is invalid.');
+    }
+    return row.request_id;
+  }
+
+  /**
+   * Record one due calendar slot against the active run-now work holding this
+   * cursor, instead of admitting another run. The slot, its skip accounting
+   * and the cursor commit together with a check of the run's exact head, so a
+   * run that settles, blocks or starts cancelling first leaves the window due.
+   * @param {{expectedCursor: Readonly<Record<string, any>>, scheduledAt: number, throughInclusive: number, skipped: null | {count: number, firstScheduledAtMs: number, lastScheduledAtMs: number}, workflowId: string, planId: string, runId: string, cause: unknown, owner: Readonly<Record<string, any>>, observedAt?: number, runNowId: string, runHead: import('../base.js').TransactionConditionCheck}} input
+   */
+  async function joinOccurrence(input) {
+    const { runNowId, runHead, ...admission } = input;
+    if (!resolvedCoordinatorAuthority) {
+      throw new TypeError('joinOccurrence requires coordinator authority.');
+    }
+    const prepared = await prepareWorkflowAdmission(admission);
+    const metadata = PREPARED_ADMISSIONS.get(prepared);
+    // These rows name another run. The ledger must never author one from them.
+    PREPARED_ADMISSIONS.delete(prepared);
+    const { appId, revisionId, cause } = metadata.expected;
+    if (
+      metadata.mode !== 'create' ||
+      cause.loginMode ||
+      (await getRunNowHold(admission.expectedCursor)) !== runNowId
+    ) {
+      throw new Error(
+        `Schedule occurrence cannot join run-now work: ${cause.occurrenceId}`,
+      );
+    }
+    const occurrence = Object.freeze({
+      ...metadata.occurrence,
+      runId: createRunNowRunId(appId, runNowId),
+      runNowId,
+    });
+    const admissionFence = await getLocalApplicationRunCreationFence({
+      db,
+      tableName: resolvedTableName,
+      appId,
+      revisionId,
+    });
+    try {
+      await transactionWrite(
+        {
+          tableName: resolvedTableName,
+          conditionChecks: [
+            admissionFence,
+            runHead,
+            ...metadata.conditionChecks,
+          ],
+          putRequests: metadata.putRequests.map(
+            (/** @type {Record<string, any>} */ request) =>
+              request.record.record_kind === 'schedule-occurrence'
+                ? { ...request, record: occurrenceRecord(occurrence) }
+                : request,
+          ),
+        },
+        appId,
+      );
+    } catch (error) {
+      const retained = await readOccurrence(cause.occurrenceId);
+      if (!retained || !sameOccurrenceRequest(retained, occurrence)) {
+        await assertCurrentCoordinatorAuthorityAfterFailure(error);
+        throw error;
+      }
+    }
+    return occurrence;
+  }
+
   /** @param {{occurrenceId: string}} input */
   async function getOccurrence(input) {
     assertInputKeys(input, ['occurrenceId'], [], 'getOccurrence');
@@ -1717,6 +1883,8 @@ export function createScheduleControl({
     activate,
     advance,
     prepareWorkflowAdmission,
+    joinOccurrence,
+    getRunNowHold,
     getOccurrence,
     getLoginOccurrence,
     getCursorLogin,
