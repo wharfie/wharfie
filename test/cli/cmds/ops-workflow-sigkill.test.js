@@ -15,8 +15,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
-import { resolveExecutionPayloadStoreId } from '../../../src/core/lib/config/db.js';
+import {
+  createControlDBClient,
+  resolveExecutionPayloadStoreId,
+} from '../../../src/core/lib/config/db.js';
 import {
   AttemptStatus,
   InvocationStatus,
@@ -33,6 +35,8 @@ import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
 } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
+import { waitForHostedState } from '../../helpers/hosted-control-store.js';
+import { startCli } from '../../helpers/source-cli.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
@@ -115,13 +119,16 @@ afterEach(() => {
 /**
  * @param {string[]} args
  * @param {Record<string, string | undefined>} env
+ * @param {number} [timeout]
  */
-function runCli(args, env) {
+function runCli(args, env, timeout = 30_000) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [binPath, ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       env,
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
 }
@@ -308,12 +315,12 @@ function markerEntries(fixture) {
   return readFileSync(fixture.markerPath, 'utf8').split('\n').filter(Boolean);
 }
 
-/** @param {WorkflowFixture} fixture @param {string} revisionId */
-async function readState(fixture, revisionId) {
-  const db = createLMDB({
-    path: fixture.configuration.controlPath,
-    readOnly: true,
-  });
+/**
+ * @param {WorkflowFixture} fixture
+ * @param {string} revisionId
+ * @param {import('../../../src/core/lib/db/base.js').DBClient} db
+ */
+async function readStateWithDb(fixture, revisionId, db) {
   const payloadStore = createLocalExecutionPayloadStore({
     path: fixture.configuration.payloadPath,
     storeId: fixture.configuration.payloadStoreId,
@@ -323,29 +330,51 @@ async function readState(fixture, revisionId) {
     tableName: fixture.configuration.tableName,
     payloadStore,
   });
-  try {
-    const view = await ledger.rebuildRun(fixture.runId);
-    if (!view) throw new Error(`Workflow ${fixture.runId} is unavailable.`);
-    return {
-      view,
-      events: await ledger.getEvents(fixture.runId),
-      ready: await ledger.listReadyWork({
-        appId: APP_ID,
-        revisionId,
-        observedAt: Number.MAX_SAFE_INTEGER,
-        limit: 100,
-      }),
-      ownership: await createLedgerServiceOwnership({
-        db,
-        tableName: fixture.configuration.tableName,
-      }).getOwnership({ serviceId: createLedgerServiceId({ appId: APP_ID }) }),
-      outputs: await Promise.all(
-        (view.workflowCursor?.outputs || []).map(
-          (/** @type {Record<string, any>} */ binding) =>
-            payloadStore.readJson(binding.outputRef),
-        ),
+  const view = await ledger.rebuildRun(fixture.runId);
+  if (!view) throw new Error(`Workflow ${fixture.runId} is unavailable.`);
+  return {
+    view,
+    events: await ledger.getEvents(fixture.runId),
+    ready: await ledger.listReadyWork({
+      appId: APP_ID,
+      revisionId,
+      observedAt: Number.MAX_SAFE_INTEGER,
+      limit: 100,
+    }),
+    ownership: await createLedgerServiceOwnership({
+      db,
+      tableName: fixture.configuration.tableName,
+    }).getOwnership({ serviceId: createLedgerServiceId({ appId: APP_ID }) }),
+    outputs: await Promise.all(
+      (view.workflowCursor?.outputs || []).map(
+        (/** @type {Record<string, any>} */ binding) =>
+          payloadStore.readJson(binding.outputRef),
       ),
-    };
+    ),
+  };
+}
+
+/**
+ * @param {WorkflowFixture} fixture
+ * @param {string} revisionId
+ * @param {LiveWorker} [worker] - When a worker is live, verify only through its store host.
+ */
+async function readState(fixture, revisionId, worker) {
+  if (worker) {
+    return await waitForWorkflowState(
+      fixture,
+      revisionId,
+      worker,
+      () => true,
+      'hosted workflow inspection',
+    );
+  }
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.configuration.controlPath,
+    readOnly: true,
+  });
+  try {
+    return await readStateWithDb(fixture, revisionId, db);
   } finally {
     await db.close();
   }
@@ -418,6 +447,7 @@ async function crashChild(fixture, options, expectedBoundary) {
     stdout,
     stderr,
   }));
+  exited.catch(() => undefined);
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
   const boundary = new Promise((resolve, reject) => {
@@ -481,33 +511,7 @@ async function crashChild(fixture, options, expectedBoundary) {
 
 /** @param {WorkflowFixture} fixture @returns {LiveWorker} */
 function startLiveWorker(fixture) {
-  const child = spawn(
-    process.execPath,
-    [binPath, 'ops', 'worker', '--dir', fixture.appDir],
-    {
-      cwd: repoRoot,
-      env: fixture.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-  let stdout = '';
-  let stderr = '';
-  child.stdout?.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr?.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  return {
-    child,
-    exited: once(child, 'close').then(([code, signal]) => ({
-      code,
-      signal,
-      stdout,
-      stderr,
-    })),
-    output: () => ({ stdout, stderr }),
-  };
+  return startCli(['ops', 'worker', '--dir', fixture.appDir], fixture.env);
 }
 
 /**
@@ -526,21 +530,13 @@ async function stopLiveWorker(worker, label) {
  * @param {LiveWorker} worker
  */
 async function waitForCompleted(fixture, revisionId, worker) {
-  const deadline = Date.now() + DURABLE_STATE_WAIT_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      const output = worker.output();
-      throw new Error(
-        `Workflow worker exited before completion: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
-      );
-    }
-    const state = await readState(fixture, revisionId).catch(() => null);
-    if (state?.view?.run.status === RunStatus.COMPLETED) {
-      return { ...state, view: state.view };
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`Timed out waiting for workflow ${fixture.runId}.`);
+  return await waitForWorkflowState(
+    fixture,
+    revisionId,
+    worker,
+    (state) => state.view.run.status === RunStatus.COMPLETED,
+    'workflow completion',
+  );
 }
 
 /**
@@ -557,19 +553,14 @@ async function waitForWorkflowState(
   predicate,
   label,
 ) {
-  const deadline = Date.now() + DURABLE_STATE_WAIT_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      const output = worker.output();
-      throw new Error(
-        `Workflow worker exited before ${label}: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
-      );
-    }
-    const state = await readState(fixture, revisionId).catch(() => null);
-    if (state?.view && predicate(state)) return state;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for ${label}: ${fixture.runId}.`);
+  return await waitForHostedState({
+    worker,
+    storePath: fixture.configuration.controlPath,
+    label: `${label} (${fixture.runId})`,
+    timeoutMs: DURABLE_STATE_WAIT_TIMEOUT_MS,
+    read: (db) => readStateWithDb(fixture, revisionId, db),
+    ready: predicate,
+  });
 }
 
 /**
@@ -732,7 +723,11 @@ describe('source workflow real-process SIGKILL recovery', () => {
           runStatus: RunStatus.CANCELLED,
           invocationStatus: InvocationStatus.CANCELLED,
         });
-        const afterReplay = await readState(fixture, started.revisionId);
+        const afterReplay = await readState(
+          fixture,
+          started.revisionId,
+          worker,
+        );
         expect(afterReplay.events).toHaveLength(eventCount);
         expect(afterReplay.view).toEqual(cancelled.view);
         expect(afterReplay.ready).toEqual(cancelled.ready);
@@ -1368,7 +1363,7 @@ describe('source workflow real-process SIGKILL recovery', () => {
           availableAt: timer.dueAt,
         });
 
-        // readState closes and reopens the real LMDB environment every time.
+        // Offline, readState closes and reopens the real LMDB environment.
         // Neither process death nor reopening may recompute now + delay.
         const reopened = await readState(fixture, started.revisionId);
         expect(reopened.view.timers).toEqual(scheduled.view.timers);
@@ -1675,6 +1670,7 @@ describe('source workflow real-process SIGKILL recovery', () => {
         const afterRejectedReplay = await readState(
           fixture,
           started.revisionId,
+          worker,
         );
         expect(afterRejectedReplay.events).toEqual(waiting.events);
         expect(afterRejectedReplay.view).toEqual(waiting.view);
@@ -1772,9 +1768,9 @@ describe('source workflow real-process SIGKILL recovery', () => {
         expect(
           `${acceptedReplayResult.stdout}\n${acceptedReplayResult.stderr}`,
         ).not.toContain(fixture.markerPath);
-        await expect(readState(fixture, started.revisionId)).resolves.toEqual(
-          completed,
-        );
+        await expect(
+          readState(fixture, started.revisionId, worker),
+        ).resolves.toEqual(completed);
 
         await stopLiveWorker(worker, 'signal response-loss resident worker');
         worker = undefined;

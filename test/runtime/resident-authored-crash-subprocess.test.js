@@ -1,8 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from '@jest/globals';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
+  createControlDBClient,
   resolveExecutionPayloadStoreId,
 } from '../../src/core/lib/config/db.js';
 import {
@@ -28,6 +27,8 @@ import {
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+import { waitForHostedState } from '../helpers/hosted-control-store.js';
+import { startCli } from '../helpers/source-cli.js';
 import {
   createManualLedgerRunId,
   runManualLedgerActivity,
@@ -125,13 +126,15 @@ function createFixture(label) {
   });
 }
 
-/** @param {Fixture} fixture @param {string[]} args */
-function runCli(fixture, args) {
+/** @param {Fixture} fixture @param {string[]} args @param {number} [timeout] */
+function runCli(fixture, args, timeout = 30_000) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [BIN_PATH, ...args], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
       env: fixture.env,
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
 }
@@ -203,27 +206,15 @@ async function readLedgerState(fixture, db, runId, revisionId) {
 
 /** @param {Fixture} fixture @param {string} runId @param {string} revisionId */
 async function readState(fixture, runId, revisionId) {
-  const db = createLMDB({ path: fixture.controlPath, readOnly: true });
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.controlPath,
+    readOnly: true,
+  });
   try {
     return await readLedgerState(fixture, db, runId, revisionId);
   } finally {
     await db.close();
   }
-}
-
-/**
- * Hold one read-only environment for as long as another process writes the
- * store. Opening and closing it per poll while a successor writes is the
- * lmdb-js #370 trigger; a long-lived reader is not.
- * @param {Fixture} fixture
- */
-function openStateObserver(fixture) {
-  const db = createLMDB({ path: fixture.controlPath, readOnly: true });
-  return {
-    read: (/** @type {string} */ runId, /** @type {string} */ revisionId) =>
-      readLedgerState(fixture, db, runId, revisionId),
-    close: () => db.close(),
-  };
 }
 
 /** @param {Fixture} fixture @param {string} idempotencyKey @param {Record<string, any>} input */
@@ -291,7 +282,9 @@ async function reconstructAfterKnownProcessDeath(
   revisionId,
   label,
 ) {
-  const db = createLMDB({ path: fixture.controlPath });
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.controlPath,
+  });
   const authorities = createCoordinatorAuthority({
     db,
     tableName: fixture.tableName,
@@ -406,33 +399,7 @@ async function replayRetainedTerminal(
 
 /** @param {Fixture} fixture @returns {LiveWorker} */
 function startSuccessorWorker(fixture) {
-  const child = spawn(
-    process.execPath,
-    [BIN_PATH, 'ops', 'worker', '--dir', fixture.appDir],
-    {
-      cwd: REPO_ROOT,
-      env: fixture.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-  let stdout = '';
-  let stderr = '';
-  child.stdout?.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr?.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  return {
-    child,
-    exited: once(child, 'close').then(([code, signal]) => ({
-      code,
-      signal,
-      stdout,
-      stderr,
-    })),
-    output: () => ({ stdout, stderr }),
-  };
+  return startCli(['ops', 'worker', '--dir', fixture.appDir], fixture.env);
 }
 
 /** @param {LiveWorker} worker @param {number} [timeoutMs] */
@@ -453,33 +420,19 @@ async function waitForExit(worker, timeoutMs = 15_000) {
   }
 }
 
-/** @param {ReturnType<typeof openStateObserver>} observer @param {string} runId @param {string} revisionId @param {LiveWorker} worker */
-async function waitForBlocked(observer, runId, revisionId, worker) {
-  const deadline = Date.now() + WAIT_TIMEOUT_MS;
-  let lastError;
-  while (Date.now() < deadline) {
-    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      const output = worker.output();
-      throw new Error(
-        `Successor exited before recovery: ${output.stderr || output.stdout}`,
-      );
-    }
-    try {
-      const state = await observer.read(runId, revisionId);
-      if (
-        state.view.run.status === RunStatus.BLOCKED &&
-        state.view.invocations[0]?.status === InvocationStatus.UNCERTAIN &&
-        state.view.attempts[0]?.status === AttemptStatus.ABANDONED
-      ) {
-        return state;
-      }
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
-  throw new Error(`Timed out waiting for stopped STARTED recovery${detail}`);
+/** @param {Fixture} fixture @param {string} runId @param {string} revisionId @param {LiveWorker} worker */
+async function waitForBlocked(fixture, runId, revisionId, worker) {
+  return await waitForHostedState({
+    worker,
+    storePath: fixture.controlPath,
+    label: 'successor recovery',
+    timeoutMs: WAIT_TIMEOUT_MS,
+    read: (db) => readLedgerState(fixture, db, runId, revisionId),
+    ready: (state) =>
+      state.view.run.status === RunStatus.BLOCKED &&
+      state.view.invocations[0]?.status === InvocationStatus.UNCERTAIN &&
+      state.view.attempts[0]?.status === AttemptStatus.ABANDONED,
+  });
 }
 
 /** @param {Fixture} fixture @param {Array<ReturnType<typeof spawnCrashChild>>} [handles] @param {LiveWorker[]} [workers] */
@@ -537,8 +490,6 @@ describe('resident authored work real-process crash semantics', () => {
       let crash;
       /** @type {ReturnType<typeof startSuccessorWorker> | undefined} */
       let successor;
-      /** @type {ReturnType<typeof openStateObserver> | undefined} */
-      let observer;
       try {
         const accepted = submit(fixture, idempotencyKey, {
           markerPath: fixture.markerPath,
@@ -614,10 +565,9 @@ describe('resident authored work real-process crash semantics', () => {
         });
         expect(markerEntries(fixture)).toEqual([marker]);
 
-        observer = openStateObserver(fixture);
         successor = startSuccessorWorker(fixture);
         const blocked = await waitForBlocked(
-          observer,
+          fixture,
           runId,
           accepted.revisionId,
           successor,
@@ -664,12 +614,14 @@ describe('resident authored work real-process crash semantics', () => {
         expect(drained).toMatchObject({ code: 0, signal: null, stderr: '' });
         successor = undefined;
       } finally {
-        // Close the observer only after the successor can no longer write.
-        if (successor && successor.child.exitCode === null) {
+        if (
+          successor &&
+          successor.child.exitCode === null &&
+          successor.child.signalCode === null
+        ) {
           successor.child.kill('SIGKILL');
           await successor.exited.catch(() => undefined);
         }
-        await observer?.close();
         await cleanupFixture(
           fixture,
           crash ? [crash] : [],

@@ -8,7 +8,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
 import {
   AttemptStatus,
   InvocationStatus,
@@ -26,6 +25,7 @@ import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-executio
 import { resolveExecutionPayloadStoreId } from '../../src/core/lib/config/db.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import { openHostedControlDb } from '../helpers/hosted-control-store.js';
 import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
@@ -40,6 +40,9 @@ import {
 } from '../../src/core/runtime/workflow-ledger-run.js';
 
 const REVISION_ID = `wrv1_${'A'.repeat(43)}`;
+// Most cases assert routing and durable outcomes, not the 1.5 s default bound,
+// which a loaded host can exceed and so turn a real answer into 'unconfirmed'.
+const OWNER_COMMAND_TIMEOUT_MS = 10_000;
 const EXECUTION_LEDGER_OPERATOR_MODULE_URL = new URL(
   '../../src/core/runtime/operator/execution-ledger-operator.js',
   import.meta.url,
@@ -67,14 +70,13 @@ const EXTERNAL_CANCELLATION_CLIENT = `
 `;
 
 /**
- * Invoke the public cancellation client in a distinct process. This is the
- * real operator topology: the active LMDB owner keeps its writable handle,
- * while a separately invoked CLI opens a short-lived read-only handle before
- * it connects to the authenticated local socket.
+ * Invoke the public cancellation client in a distinct process. Its preflight
+ * reads go through the store host before it contacts the command endpoint.
  * @param {Record<string, any>} options
  * @returns {Promise<{ok: true, result: Record<string, any>} | {ok: false, error: {name: string, message: string, runId?: string, expectedAppId?: string}}>}
  */
 async function cancelFromExternalProcess(options) {
+  const timeoutMs = options.timeoutMs ?? OWNER_COMMAND_TIMEOUT_MS;
   const child = spawn(
     process.execPath,
     [
@@ -82,14 +84,19 @@ async function cancelFromExternalProcess(options) {
       '--eval',
       EXTERNAL_CANCELLATION_CLIENT,
       EXECUTION_LEDGER_OPERATOR_MODULE_URL,
-      JSON.stringify(options),
+      JSON.stringify({ ...options, timeoutMs }),
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Allow for CLI startup and the store preflight before the command.
+      timeout: Math.max(15_000, timeoutMs + 10_000),
+      killSignal: 'SIGKILL',
+    },
   );
   const stdout = child.stdout;
   const stderr = child.stderr;
   if (!stdout || !stderr) {
-    child.kill();
+    child.kill('SIGKILL');
     throw new Error('External cancellation helper did not expose pipes.');
   }
   let output = '';
@@ -147,25 +154,23 @@ function createConfiguration(root, tableName) {
 
 /**
  * @param {ReturnType<typeof createConfiguration>} configuration
- * @param {{readOnly?: boolean}} [options]
- * @returns {{db: import('../../src/core/lib/db/base.js').DBClient, ledger: import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore}}
  */
-function createLedger(configuration, options = {}) {
-  const db = createLMDB({
-    path: configuration.controlPath,
-    ...(options.readOnly ? { readOnly: true } : {}),
-  });
-  return {
-    db,
-    ledger: createExecutionLedger({
+async function createLedger(configuration) {
+  const { db, close } = await openHostedControlDb(configuration.controlPath);
+  try {
+    const ledger = createExecutionLedger({
       db,
       tableName: configuration.tableName,
       payloadStore: createLocalExecutionPayloadStore({
         path: configuration.payloadPath,
         storeId: configuration.payloadStoreId,
       }),
-    }),
-  };
+    });
+    return { db, ledger, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 /**
@@ -340,20 +345,14 @@ async function startActiveManualOwner(configuration, options) {
   /** @type {string[]} */
   const receivedRunIds = [];
   /** @type {(value: void | PromiseLike<void>) => void} */
-  let resolvePortRegistered;
-  const portRegistered = new Promise((resolve) => {
-    resolvePortRegistered = resolve;
-  });
-  /** @type {(value: void | PromiseLike<void>) => void} */
   let resolveExecutionStarted;
-  /** @type {(reason?: unknown) => void} */
-  let rejectExecutionStarted;
-  const executionStarted = new Promise((resolve, reject) => {
+  /** @type {Promise<void>} */
+  const executionStarted = new Promise((resolve) => {
     resolveExecutionStarted = resolve;
-    rejectExecutionStarted = reject;
   });
 
   const server = await createLocalOwnerCommandServer({
+    timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
     session: owner.commandSession,
     isCurrentOwner: async () => {
       const current = await ownership.getOwnership({
@@ -399,6 +398,9 @@ async function startActiveManualOwner(configuration, options) {
         fencingToken: port.fencingToken,
       };
     },
+  }).catch(async (error) => {
+    await owner.release();
+    throw error;
   });
 
   const runner = runManualLedgerActivity({
@@ -421,24 +423,24 @@ async function startActiveManualOwner(configuration, options) {
     },
     registerActiveAttemptCancellationPort: (port) => {
       activePort = port;
-      resolvePortRegistered();
       return () => {
         if (activePort === port) activePort = undefined;
       };
     },
     executeAttempt: async (start, { signal }) => {
-      resolveExecutionStarted();
-      await new Promise((resolve) => {
+      if (!activePort) throw new Error('Missing active cancellation port.');
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
         const observeAbort = () => {
           Promise.resolve(options.ledger.rebuildRun(options.runId))
             .then((view) => {
               abortView = view || undefined;
               resolve(undefined);
             })
-            .catch(() => resolve(undefined));
+            .catch(reject);
         };
-        if (signal.aborted) observeAbort();
-        else signal.addEventListener('abort', observeAbort, { once: true });
+        signal.addEventListener('abort', observeAbort, { once: true });
+        resolveExecutionStarted();
       });
       if (!abortView?.run.cancellationRequest) {
         throw new Error(
@@ -447,14 +449,33 @@ async function startActiveManualOwner(configuration, options) {
       }
       return cancelledEvidence(start, abortView.run.cancellationRequest.reason);
     },
+  }).then((outcome) => {
+    // The durable runner records an execution error instead of rejecting.
+    if (outcome.invocation.uncertainty) {
+      throw new Error(
+        `Manual run ${options.runId} became uncertain: ${JSON.stringify(outcome.invocation.uncertainty)}`,
+      );
+    }
+    return outcome;
   });
-  // The explicit handler keeps a setup failure from becoming an unhandled
-  // rejection before the test body can assert it through the returned promise.
-  runner.catch((error) => {
-    rejectExecutionStarted(error);
-  });
-  await portRegistered;
-  await executionStarted;
+  // Keep async runner rejections observed after dispatch readiness resolves.
+  runner.catch(() => undefined);
+  // A failed setup can settle the runner without ever registering a port.
+  try {
+    const early = await Promise.race([executionStarted, runner]);
+    if (early) {
+      throw new Error(
+        `Manual run ${options.runId} ended before dispatch: ${early.run.status}.`,
+      );
+    }
+  } catch (error) {
+    try {
+      await server.close();
+    } finally {
+      await owner.release();
+    }
+    throw error;
+  }
 
   return {
     runner,
@@ -478,8 +499,11 @@ async function startActiveManualOwner(configuration, options) {
         // The assertion path reports runner failures; cleanup only releases
         // the private server/session resources.
       }
-      await server.close();
-      await owner.release();
+      try {
+        await server.close();
+      } finally {
+        await owner.release();
+      }
     },
   };
 }
@@ -489,7 +513,7 @@ describe('execution-ledger local owner cancellation operator', () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-cancel-'));
     const configuration = createConfiguration(root, 'owner-cancel-test');
     const appId = 'owner-cancel-demo';
-    const { db, ledger } = createLedger(configuration);
+    const { db, ledger, close } = await createLedger(configuration);
     /** @type {Awaited<ReturnType<typeof startActiveManualOwner>> | undefined} */
     let host;
     try {
@@ -594,10 +618,10 @@ describe('execution-ledger local owner cancellation operator', () => {
       expect(serialized).not.toContain(host.ownerCommandEndpoint);
     } finally {
       await host?.stop();
-      await db.close();
+      await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('routes runnable workflow cancellation through a live resident and replays locally', async () => {
     const root = mkdtempSync(
@@ -608,7 +632,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       'owner-workflow-cancel-test',
     );
     const appId = 'owner-workflow-cancel-demo';
-    const { db, ledger } = createLedger(configuration);
+    const { db, ledger, close } = await createLedger(configuration);
     const ownership = createLedgerServiceOwnership({
       db,
       tableName: configuration.tableName,
@@ -645,6 +669,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       /** @type {string[]} */
       const receivedRequestIds = [];
       server = await createLocalOwnerCommandServer({
+        timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
         session: residentOwner.commandSession,
         isCurrentOwner: async () => {
           const current = await ownership.getOwnership({
@@ -740,16 +765,16 @@ describe('execution-ledger local owner cancellation operator', () => {
         });
       }
       await owner?.release();
-      await db.close();
+      await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('distinguishes a lost cancellation reply before and after durable acceptance', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-ack-'));
     const configuration = createConfiguration(root, 'owner-ack-test');
     const appId = 'owner-ack-demo';
-    const { db, ledger } = createLedger(configuration);
+    const { db, ledger, close } = await createLedger(configuration);
     const ownership = createLedgerServiceOwnership({
       db,
       tableName: configuration.tableName,
@@ -798,6 +823,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       const residentLedger = ledger.bindCoordinatorAuthority(held);
       let calls = 0;
       server = await createLocalOwnerCommandServer({
+        timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
         session: owner.commandSession,
         isCurrentOwner: async () => true,
         handleCommand: async (command) => {
@@ -863,10 +889,10 @@ describe('execution-ledger local owner cancellation operator', () => {
       if (held)
         await authority.release({ authority: held, requestId: 'release' });
       await owner?.release();
-      await db.close();
+      await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('rejects owner activation statuses from a different lifecycle enum', async () => {
     const root = mkdtempSync(
@@ -874,7 +900,7 @@ describe('execution-ledger local owner cancellation operator', () => {
     );
     const configuration = createConfiguration(root, 'owner-cancel-status-test');
     const appId = 'owner-cancel-status-demo';
-    const { db, ledger } = createLedger(configuration);
+    const { db, ledger, close } = await createLedger(configuration);
     const ownership = createLedgerServiceOwnership({
       db,
       tableName: configuration.tableName,
@@ -906,6 +932,7 @@ describe('execution-ledger local owner cancellation operator', () => {
         ],
       ]);
       server = await createLocalOwnerCommandServer({
+        timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
         session: owner.commandSession,
         isCurrentOwner: async () => true,
         handleCommand: async (command) => {
@@ -940,16 +967,16 @@ describe('execution-ledger local owner cancellation operator', () => {
     } finally {
       await server?.close();
       await owner?.release();
-      await db.close();
+      await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('keeps terminal and scope outcomes local and reports a missing current owner without a fallback write', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-cancel-'));
     const configuration = createConfiguration(root, 'owner-cancel-outcomes');
     const appId = 'owner-cancel-demo';
-    const { db, ledger } = createLedger(configuration);
+    const { ledger, close } = await createLedger(configuration);
     try {
       const completedRunId = await seedCompletedManualRun(ledger, {
         appId,
@@ -1017,10 +1044,10 @@ describe('execution-ledger local owner cancellation operator', () => {
         unownedBefore,
       );
     } finally {
-      await db.close();
+      await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it.each([
     { retained: false, outcome: 'outcome-uncertain' },
@@ -1034,7 +1061,7 @@ describe('execution-ledger local owner cancellation operator', () => {
         'owner-workflow-cancel-retired',
       );
       const appId = 'owner-workflow-cancel-retired-demo';
-      const { db, ledger } = createLedger(configuration);
+      const { db, ledger, close } = await createLedger(configuration);
       const ownership = createLedgerServiceOwnership({
         db,
         tableName: configuration.tableName,
@@ -1102,6 +1129,7 @@ describe('execution-ledger local owner cancellation operator', () => {
         }
         let commands = 0;
         server = await createLocalOwnerCommandServer({
+          timeoutMs: OWNER_COMMAND_TIMEOUT_MS,
           session: residentOwner.commandSession,
           isCurrentOwner: async () => {
             const current = await ownership.getOwnership({
@@ -1176,10 +1204,10 @@ describe('execution-ledger local owner cancellation operator', () => {
       } finally {
         await server?.close();
         await owner?.release();
-        await db.close();
+        await close();
         rmSync(root, { recursive: true, force: true });
       }
     },
-    20000,
+    40_000,
   );
 });

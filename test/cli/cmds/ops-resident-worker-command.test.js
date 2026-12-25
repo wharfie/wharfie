@@ -2,11 +2,11 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it } from '@jest/globals';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -14,6 +14,8 @@ import {
   InvocationStatus,
   RunStatus,
 } from '../../../src/core/lib/db/tables/execution-ledger.js';
+import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
+import { startCli } from '../../helpers/source-cli.js';
 import { createManualLedgerRunId } from '../../../src/core/runtime/manual-ledger-run.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
@@ -50,60 +52,22 @@ function createHelloWorldDirectory() {
 /**
  * @param {string[]} args - Source CLI arguments.
  * @param {Record<string, string | undefined>} env - Isolated child environment.
+ * @param {number} [timeout] - Command deadline in milliseconds.
  * @returns {import('node:child_process').SpawnSyncReturns<string>} - Completed CLI result.
  */
-function runCli(args, env) {
+function runCli(args, env, timeout = 20_000) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [binPath, ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       env,
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
 }
 
-/**
- * @typedef LiveCli
- * @property {import('node:child_process').ChildProcess} child - Running source CLI process.
- * @property {Promise<{code: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string}>} exited - Captured process completion.
- * @property {() => {stdout: string, stderr: string}} output - Current captured output.
- */
-
-/**
- * @param {string[]} args - Source CLI arguments.
- * @param {Record<string, string | undefined>} env - Isolated child environment.
- * @returns {LiveCli} - Running process and its bounded-observation handles.
- */
-function startCli(args, env) {
-  const child = spawn(process.execPath, [binPath, ...args], {
-    cwd: repoRoot,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (!child.stdout || !child.stderr) {
-    child.kill('SIGKILL');
-    throw new Error('The source CLI child did not expose stdout and stderr.');
-  }
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (chunk) => {
-    stdout += String(chunk);
-  });
-  child.stderr.on('data', (chunk) => {
-    stderr += String(chunk);
-  });
-  const exited = once(child, 'close').then(([code, signal]) => ({
-    code,
-    signal,
-    stdout,
-    stderr,
-  }));
-  return {
-    child,
-    exited,
-    output: () => ({ stdout, stderr }),
-  };
-}
+/** @typedef {ReturnType<typeof startCli>} LiveCli */
 
 /**
  * @param {string} output - CLI stdout.
@@ -132,64 +96,71 @@ function parseJsonRow(output, label) {
 /**
  * @param {Record<string, string | undefined>} env - Isolated child environment.
  * @param {string} runId - Exact durable run identity.
+ * @param {number} [timeoutMs] - Command deadline in milliseconds.
  * @returns {Record<string, any>} - Redacted verified operator view.
  */
-function inspectRun(env, runId) {
-  const result = runCli(['ops', 'inspect', '--run-id', runId, '--json'], env);
-  if (result.status !== 0) {
+function inspectRun(env, runId, timeoutMs = 20_000) {
+  const result = runCli(
+    ['ops', 'inspect', '--run-id', runId, '--json'],
+    env,
+    timeoutMs,
+  );
+  if (result.error || result.status !== 0) {
     throw new Error(
-      `ops inspect failed with ${result.status}: ${result.stderr || result.stdout}`,
+      `ops inspect failed (status=${result.status}, signal=${result.signal}, error=${result.error?.message || 'none'}): ${result.stderr || result.stdout}`,
     );
   }
   return parseJsonRow(result.stdout, 'ops inspect');
 }
 
-/** @returns {Promise<void>} - Resolves on the next short polling turn. */
-async function waitForPollingTurn() {
-  await new Promise((resolve) => setTimeout(resolve, 50));
-}
-
 /**
- * @param {{env: Record<string, string | undefined>, runId: string, worker: LiveCli, timeoutMs?: number}} options - Terminal-run wait controls.
+ * Wait for the resident's store host before invoking ops inspect so startup
+ * never races a native read-only LMDB open.
+ * @param {{controlPath: string, env: Record<string, string | undefined>, runId: string, worker: LiveCli, timeoutMs?: number}} options - Terminal-run wait controls.
  * @returns {Promise<Record<string, any>>} - Completed verified operator view.
  */
 async function waitForCompletedRun(options) {
   const deadline = Date.now() + (options.timeoutMs || 30_000);
-  /** @type {unknown} */
-  let lastError;
-  while (Date.now() < deadline) {
+  const assertWorkerAlive = () => {
     if (
       options.worker.child.exitCode !== null ||
       options.worker.child.signalCode !== null
     ) {
       const output = options.worker.output();
       throw new Error(
-        `Resident worker exited before completion: ${output.stderr || output.stdout}`,
+        `Resident worker exited before completion: exitCode=${options.worker.child.exitCode} signalCode=${options.worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
       );
     }
-    try {
-      const view = inspectRun(options.env, options.runId);
-      if (
-        view.run?.status === RunStatus.COMPLETED &&
-        view.invocations?.some(
-          (/** @type {Record<string, any>} */ invocation) =>
-            invocation.status === InvocationStatus.COMPLETED,
-        ) &&
-        view.attempts?.some(
-          (/** @type {Record<string, any>} */ attempt) =>
-            attempt.status === AttemptStatus.COMPLETED,
-        )
-      ) {
-        return view;
-      }
-    } catch (error) {
-      lastError = error;
+  };
+  while (Date.now() < deadline) {
+    assertWorkerAlive();
+    if (!(await findLocalStoreHost({ storePath: options.controlPath }))) {
+      await Promise.race([options.worker.exited, delay(25)]);
+      continue;
     }
-    await waitForPollingTurn();
+    const remaining = Math.max(1, deadline - Date.now());
+    const view = inspectRun(
+      options.env,
+      options.runId,
+      Math.min(remaining, 20_000),
+    );
+    if (
+      view.run?.status === RunStatus.COMPLETED &&
+      view.invocations?.some(
+        (/** @type {Record<string, any>} */ invocation) =>
+          invocation.status === InvocationStatus.COMPLETED,
+      ) &&
+      view.attempts?.some(
+        (/** @type {Record<string, any>} */ attempt) =>
+          attempt.status === AttemptStatus.COMPLETED,
+      )
+    ) {
+      return view;
+    }
+    await Promise.race([options.worker.exited, delay(50)]);
   }
-  const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
   throw new Error(
-    `Timed out waiting for ${options.runId} to complete${detail}`,
+    `Timed out waiting for ${options.runId} to complete (pid ${options.worker.child.pid}): ${JSON.stringify(options.worker.output())}`,
   );
 }
 
@@ -310,6 +281,7 @@ describe('wharfie ops resident worker', () => {
 
         worker = startCli(['ops', 'worker', '--dir', helloWorldDir], env);
         const completed = await waitForCompletedRun({
+          controlPath,
           env,
           runId,
           worker,
