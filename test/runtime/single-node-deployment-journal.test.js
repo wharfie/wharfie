@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import fs, {
   chmod,
   link,
@@ -8,6 +7,7 @@ import fs, {
   open,
   readFile,
   readdir,
+  rename,
   rm,
   symlink,
   unlink,
@@ -2566,45 +2566,7 @@ describe('single-node deployment journal persistence', () => {
     );
   });
 
-  it('uses real OS process liveness to protect a live child temp and reap it after exit', async () => {
-    const { store } = await makeStore();
-    await store.prepareStorage();
-    const root = store.paths.journalRoot;
-    const child = spawn(
-      process.execPath,
-      ['-e', 'process.stdin.resume(); process.stdout.write("ready\\n");'],
-      { stdio: ['pipe', 'pipe', 'ignore'] },
-    );
-    try {
-      await new Promise((resolve, reject) => {
-        child.once('error', reject);
-        child.stdout.once('data', () => resolve(undefined));
-      });
-      const childPid = child.pid;
-      expect(typeof childPid).toBe('number');
-      const liveTemp = join(root, `${TEMP_PREFIX}-p${childPid}.tmp`);
-      await writeFile(liveTemp, 'in-flight', { mode: 0o600 });
-
-      const initial = await store.initialize(authority);
-      expect(await readdir(root)).toContain(`${TEMP_PREFIX}-p${childPid}.tmp`);
-      expect(await readFile(liveTemp, 'utf8')).toBe('in-flight');
-
-      const exited = new Promise((resolve) => {
-        child.once('exit', () => resolve(undefined));
-      });
-      child.stdin.end();
-      await exited;
-
-      expect(await store.initialize(authority)).toEqual(initial);
-      expect(await readdir(root)).toEqual(['journal-0000000000000000.json']);
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-    }
-  });
-
-  it('maintains CAS exclusivity and reader consistency under concurrent writers, readers, and dead-temp reaping', async () => {
+  it('maintains CAS exclusivity and reader consistency while reaping superseded temps', async () => {
     const { store, dataRoot } = await makeStore();
     let current = await store.initialize(authority);
     current = await store.commit(
@@ -2614,14 +2576,7 @@ describe('single-node deployment journal persistence', () => {
       ),
     );
     const root = store.paths.journalRoot;
-    const deadChild = spawn(process.execPath, ['-e', 'process.exit(0)'], {
-      stdio: 'ignore',
-    });
-    await new Promise((resolve, reject) => {
-      deadChild.once('error', reject);
-      deadChild.once('exit', () => resolve(undefined));
-    });
-    const staleTemp = join(root, `${TEMP_PREFIX}-p${deadChild.pid}.tmp`);
+    const staleTemp = join(root, `${TEMP_PREFIX}.tmp`);
     await writeFile(staleTemp, 'crashed', { mode: 0o600 });
 
     const stores = Array.from({ length: 3 }, () =>
@@ -2783,30 +2738,6 @@ describe('single-node deployment journal persistence', () => {
     );
   });
 
-  it('retains unlinked legacy temps until their generation is superseded', async () => {
-    const { store } = await makeStore();
-    const initial = await store.initialize(authority);
-    const root = store.paths.journalRoot;
-    const legacyName =
-      '.journal-0000000000000001-00000000-0000-4000-8000-000000000000.tmp';
-    const legacyPath = join(root, legacyName);
-    await writeFile(legacyPath, 'legacy-in-flight', { mode: 0o600 });
-
-    expect(await store.initialize(authority)).toEqual(initial);
-    expect(await readdir(root)).toContain(legacyName);
-
-    const provisioning = await store.commit(
-      commitRequest(
-        initial,
-        advanceSingleNodeDeploymentJournal(initial, 'provisioning'),
-      ),
-    );
-    expect(await readdir(root)).toContain(legacyName);
-
-    expect(await store.initialize(authority)).toEqual(provisioning);
-    expect(await readdir(root)).not.toContain(legacyName);
-  });
-
   it('preserves genuine EIO errors across directory, temp, record read, and reap operations', async () => {
     const { store } = await makeStore();
     await store.initialize(authority);
@@ -2818,7 +2749,7 @@ describe('single-node deployment journal persistence', () => {
     jest.spyOn(fs, 'readdir').mockRejectedValueOnce(failure);
     await expect(store.read()).rejects.toBe(failure);
 
-    const temp = join(root, `${TEMP_PREFIX}-p123.tmp`);
+    const temp = join(root, `${TEMP_PREFIX}.tmp`);
     await writeFile(temp, 'partial', { mode: 0o600 });
     const realLstat = fs.lstat;
     jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
@@ -2842,12 +2773,9 @@ describe('single-node deployment journal persistence', () => {
     });
     await expect(store.read()).rejects.toBe(failure);
 
-    jest.spyOn(process, 'kill').mockImplementation(() => {
-      throw Object.assign(new Error(), { code: 'ESRCH' });
-    });
     jest.spyOn(fs, 'unlink').mockRejectedValueOnce(failure);
     await expect(store.initialize(authority)).rejects.toBe(failure);
-    expect(await readdir(root)).toContain(`${TEMP_PREFIX}-p123.tmp`);
+    expect(await readdir(root)).toContain(`${TEMP_PREFIX}.tmp`);
   });
 
   it('rejects symlinked generation files, swapped reap inodes, and foreign journals without reaping', async () => {
@@ -2857,18 +2785,17 @@ describe('single-node deployment journal persistence', () => {
     const gen0 = join(root, 'journal-0000000000000000.json');
 
     // Swapped temp inode between initial scan and reap must fail closed.
-    const deadTemp = join(root, `${TEMP_PREFIX}-p123.tmp`);
+    const deadTemp = join(root, `${TEMP_PREFIX}.tmp`);
     await writeFile(deadTemp, 'old', { mode: 0o600 });
-    jest.spyOn(process, 'kill').mockImplementation(() => {
-      throw Object.assign(new Error(), { code: 'ESRCH' });
-    });
     let seenTemp = 0;
     const realLstat = fs.lstat;
     jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
       if (file === deadTemp) {
         seenTemp += 1;
         if (seenTemp === 2) {
-          await unlink(deadTemp);
+          // Keep the original inode allocated even on filesystems that
+          // immediately reuse an unlinked inode.
+          await rename(deadTemp, join(parent, 'old-temp'));
           await writeFile(deadTemp, 'replaced', { mode: 0o600 });
         }
       }
@@ -2903,12 +2830,9 @@ describe('single-node deployment journal persistence', () => {
     );
     await writeFile(gen0, foreignBytes, { mode: 0o600 });
     await writeFile(deadTemp, 'keep-for-inspection', { mode: 0o600 });
-    jest.spyOn(process, 'kill').mockImplementation(() => {
-      throw Object.assign(new Error(), { code: 'ESRCH' });
-    });
     await expect(store.initialize(authority)).rejects.toBeInstanceOf(
       SingleNodeDeploymentJournalInvalidError,
     );
-    expect(await readdir(root)).toContain(`${TEMP_PREFIX}-p123.tmp`);
+    expect(await readdir(root)).toContain(`${TEMP_PREFIX}.tmp`);
   });
 });
