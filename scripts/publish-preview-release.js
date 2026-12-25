@@ -1,10 +1,6 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
-  constants as fsConstants,
-  promises as fsp,
-  realpathSync,
-} from 'node:fs';
+import { constants as fsConstants, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -2596,23 +2592,4 @@ export async function main(argv = process.argv.slice(2)) {
   );
 }
 
-/**
- * @returns {boolean} Whether this module was invoked directly as the CLI entry point.
- */
-function isDirectExecution() {
-  if (typeof process.argv[1] !== 'string' || process.argv[1].length === 0) {
-    return false;
-  }
-  try {
-    return (
-      realpathSync(process.argv[1]) ===
-      realpathSync(fileURLToPath(import.meta.url))
-    );
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectExecution()) {
-  await main();
-}
+if (import.meta.main) await main();

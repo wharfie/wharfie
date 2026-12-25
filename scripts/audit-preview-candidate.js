@@ -1,11 +1,6 @@
 import { createHash } from 'node:crypto';
-import {
-  constants as fsConstants,
-  promises as fsp,
-  realpathSync,
-} from 'node:fs';
+import { constants as fsConstants, promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import packageMetadata from '../package.json' with { type: 'json' };
 import {
@@ -15,23 +10,6 @@ import {
 
 const MAX_PACK_REPORT_BYTES = 16 * 1024 * 1024;
 const MAX_PACKAGE_ARCHIVE_BYTES = 128 * 1024 * 1024;
-
-/**
- * @returns {boolean} Whether this module was invoked directly as the CLI entry point.
- */
-function isDirectExecution() {
-  if (typeof process.argv[1] !== 'string' || process.argv[1].length === 0) {
-    return false;
-  }
-  try {
-    return (
-      realpathSync(process.argv[1]) ===
-      realpathSync(fileURLToPath(import.meta.url))
-    );
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Read a bounded regular non-symlink npm pack report file.
@@ -184,7 +162,7 @@ export async function auditPreviewCandidate(argv, command) {
   return integrity;
 }
 
-if (isDirectExecution()) {
+if (import.meta.main) {
   const integrity = await auditPreviewCandidate(process.argv.slice(2));
   process.stdout.write(
     `Fresh core-only consumer passed npm audit at the moderate threshold: ${packageMetadata.name}@${packageMetadata.version} ${integrity}\n`,
