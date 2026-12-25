@@ -1,6 +1,7 @@
 //! Good and bad handlers for the protocol tests in `sdk/rust/tests`.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ fn context(_: Value, ctx: &Context) -> Reply {
             id.invocation_id, id.attempt_id, id.fencing_token
         ],
         "deadline": id.deadline_unix_ms,
+        "debug": format!("{id:?}"),
         "metadata": ctx.caller_metadata(),
     }))
 }
@@ -84,6 +86,8 @@ fn bad_logs(_: Value, ctx: &Context) -> Reply {
     }
     codes.push(ctx.log(LogLevel::Info, "bad", "not an object"));
     codes.push(ctx.log(LogLevel::Info, &"x".repeat(1 << 20), ()));
+    let tiny = BTreeMap::from([("n", vec![1e-6; 200_000])]);
+    codes.push(ctx.log(LogLevel::Info, "bad", tiny));
     ctx.log(LogLevel::Info, "good", ())?;
     let codes = codes.into_iter().map(|result| result.unwrap_err().code);
     Ok(codes.collect())
@@ -153,10 +157,15 @@ fn stubborn(input: Value, ctx: &Context) -> Reply<&'static str> {
     Ok("done anyway")
 }
 
-/// Finish without ever looking.
-fn oblivious(milliseconds: u64, ctx: &Context) -> Reply<&'static str> {
+/// Finish without ever looking, once the test has created the file `release`.
+fn oblivious(release: Option<PathBuf>, ctx: &Context) -> Reply<&'static str> {
+    eprintln!("handler ran");
     ctx.log(LogLevel::Info, "waiting", ())?;
-    thread::sleep(Duration::from_millis(milliseconds));
+    let started = Instant::now();
+    while release.as_ref().is_some_and(|file| !file.exists()) {
+        assert!(started.elapsed() < Duration::from_secs(20), "not released");
+        thread::sleep(Duration::from_millis(1));
+    }
     Ok("finished")
 }
 
@@ -236,6 +245,7 @@ fn main() -> ExitCode {
         )
         .activity("large", returns(large(1 << 20)))
         .activity("large-frame", returns(large((1 << 20) - 20)))
+        .activity("tiny-numbers", returns(vec![1e-6; 200_000]))
         .activity(
             "numbers",
             returns((1.0, 1e-7, 0.1_f32, 5e-324, -9007199254740991_i64)),

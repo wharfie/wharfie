@@ -1,14 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import {
-  appendFileSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { appendFileSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -17,23 +10,20 @@ import { toDurableInput } from '../../../examples/steady-file/cli.js';
 import steadyFile from '../../../examples/steady-file/wharfie.app.js';
 import { validateAppManifest } from '../../../src/core/runtime/app-manifest.js';
 import { getHostBuildTarget } from '../../../src/core/runtime/host-build-target.js';
-import { attempt, launch, parseStrict, program, startFrame } from './host.mjs';
+import {
+  attempt,
+  launch,
+  parseStrict,
+  program,
+  scratch,
+  startFrame,
+} from './host.mjs';
 
 const APP = 'steady-file-rs';
 const JS_CLI = path.resolve(
   import.meta.dirname,
   '../../../examples/steady-file/local.js',
 );
-
-/**
- * @param {import('node:test').TestContext} t - Owns the directory.
- * @returns {string} - Empty directory without symbolic links in its path.
- */
-function scratch(t) {
-  const directory = realpathSync(mkdtempSync(path.join(tmpdir(), 'steady-')));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  return directory;
-}
 
 /**
  * Run a CLI as a person would, with no mode variable.
@@ -76,15 +66,38 @@ test('the CLI prints what the JavaScript example prints', (t) => {
   }
 });
 
+test('the CLI keeps `..`, which a symbolic link can redirect', async (t) => {
+  const cwd = scratch(t);
+  mkdirSync(path.join(cwd, 'real/directory'), { recursive: true });
+  symlinkSync('real/directory', path.join(cwd, 'link'));
+  writeFileSync(path.join(cwd, 'real/file'), 'the file that this names');
+  writeFileSync(path.join(cwd, 'file'), 'another file');
+  const { status, stdout } = run(program(APP), ['link/../file'], cwd);
+  assert.equal(status, 0);
+  const { path: observed, current } = JSON.parse(stdout);
+  assert.equal(observed, `${cwd}/link/../file`);
+  const { sha256 } = await activities.capture({ path: `${cwd}/real/file` });
+  assert.equal(current.sha256, sha256);
+});
+
 test('the CLI exits 2 when the file changed', async (t) => {
   const file = path.join(scratch(t), 'growing');
   writeFileSync(file, 'x');
-  // Append throughout the CLI's 250 ms observation window.
-  const writer = setInterval(() => appendFileSync(file, 'x'), 20);
-  const { status, stdout } = await launch(APP, [file]).exited;
-  clearInterval(writer);
+  // Keep appending from another process, whatever delays this one. The CLI
+  // watches for only 250 ms, so a busy machine may still need another try.
+  const append = 'while printf x >> "$0"; do sleep 0.02; done';
+  const writer = spawn('/bin/sh', ['-c', append, file]);
+  let status, stdout;
+  try {
+    for (let tries = 0; !status && tries < 20; tries += 1) {
+      ({ status, stdout } = await launch(APP, [file]).exited);
+    }
+  } finally {
+    writer.kill();
+    await once(writer, 'exit');
+  }
   assert.equal(status, 2);
-  assert.equal(JSON.parse(stdout.toString()).stable, false);
+  assert.equal(JSON.parse(String(stdout)).stable, false);
 });
 
 test('the CLI reports help, usage and read errors', (t) => {

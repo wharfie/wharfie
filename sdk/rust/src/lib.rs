@@ -91,6 +91,7 @@ impl App {
     /// # Panics
     ///
     /// If a CLI is already registered.
+    #[track_caller]
     pub fn cli<R: Termination>(mut self, cli: impl FnOnce(Vec<OsString>) -> R + 'static) -> Self {
         assert!(self.cli.is_none(), "duplicate CLI");
         self.cli = Some(Box::new(move |args| cli(args).report()));
@@ -104,6 +105,7 @@ impl App {
     /// # Panics
     ///
     /// If a mapper is already registered.
+    #[track_caller]
     pub fn mapper<I: Serialize, E: Into<ActivityError>>(
         mut self,
         map: impl FnOnce(Vec<OsString>) -> Result<I, E> + 'static,
@@ -130,6 +132,7 @@ impl App {
     ///
     /// If the ID is already registered, or isn't 1–63 lowercase letters and
     /// digits in words separated by single hyphens, starting with a letter.
+    #[track_caller]
     pub fn activity<I: DeserializeOwned, O: Serialize, E: Into<ActivityError>>(
         mut self,
         id: &str,

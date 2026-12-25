@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 
 import {
@@ -13,7 +15,9 @@ import {
   encode,
   launch,
   parseStrict,
+  scratch,
   startFrame,
+  write,
 } from './host.mjs';
 
 const GUEST = 'conformance-guest';
@@ -53,7 +57,9 @@ test('the context carries every host identity and separate metadata', async () =
     deadlineUnixMs,
   });
   const { terminal } = await attempt(GUEST, start);
-  assert.deepEqual(terminal.result, {
+  const { debug, ...result } = terminal.result;
+  assert.ok(debug.includes('invocation-1') && !debug.includes('fence-1'));
+  assert.deepEqual(result, {
     ids: [
       start.revisionId,
       'context',
@@ -81,10 +87,21 @@ test('a failed handler reports a typed error and still exits 0', async () => {
 });
 
 test('input of another type fails before the handler', async () => {
-  for (const input of [null, {}, { count: -1 }, { count: 1, extra: 2 }]) {
-    const { terminal } = await attempt(GUEST, startFrame('typed', input));
+  for (const input of [
+    null,
+    {},
+    { count: -1 },
+    { count: 'secret' },
+    { count: 1, secret: 2 },
+  ]) {
+    const { terminal, stderr } = await attempt(
+      GUEST,
+      startFrame('typed', input),
+    );
     assert.equal(terminal.type, 'failed');
     assert.equal(terminal.error.code, 'invalid-input');
+    // Serde's own message would quote the input.
+    assert.ok(!(JSON.stringify(terminal) + stderr).includes('secret'));
   }
   const { terminal } = await attempt(GUEST, startFrame('typed', { count: 1 }));
   assert.deepEqual(terminal.result, { count: 1 });
@@ -117,7 +134,7 @@ test('a rejected log leaves no gap', async () => {
     [[1, 'good']],
   );
   assert.equal(terminal.sequence, 2);
-  assert.deepEqual(terminal.result, Array(6).fill('invalid-log'));
+  assert.deepEqual(terminal.result, Array(7).fill('invalid-log'));
 });
 
 test('logs stop at the durable limits and the handler can finish', async () => {
@@ -187,6 +204,7 @@ test('an unusable result or error is a protocol failure', async () => {
     'duplicate',
     'large',
     'large-frame',
+    'tiny-numbers',
     'not-registered',
   ]) {
     const { terminal } = await attempt(GUEST, startFrame(activity));
@@ -201,24 +219,25 @@ test('an unusable result or error is a protocol failure', async () => {
 
 test('a cancellation that arrives with the start prevents the handler', async () => {
   for (const activity of ['cooperative', 'oblivious', 'not-registered']) {
-    const { logs, terminal } = await attempt(GUEST, startFrame(activity, 1), {
-      cancel: 'with-start',
-    });
+    const { logs, terminal, stderr } = await attempt(
+      GUEST,
+      startFrame(activity),
+      { cancel: 'with-start' },
+    );
     assert.deepEqual(logs, []);
     assert.equal(terminal.type, 'cancelled');
+    assert.equal(stderr, ''); // A handler that ran would have printed.
   }
 });
 
-test('a cancellation during the handler decides its outcome', async () => {
-  for (const [activity, input] of [
-    ['cooperative', null],
-    ['stubborn', null],
-    ['oblivious', 300],
-  ]) {
+test('a cancellation during the handler decides its outcome', async (t) => {
+  const directory = scratch(t);
+  for (const activity of ['cooperative', 'stubborn', 'oblivious']) {
+    const release = path.join(directory, activity);
     const { logs, terminal, stderr } = await attempt(
       GUEST,
-      startFrame(/** @type {string} */ (activity), input),
-      { cancel: 'after-log' },
+      startFrame(activity, release),
+      { cancel: 'after-log', release },
     );
     assert.equal(logs.length, 1);
     assert.equal(terminal.type, 'cancelled', activity);
@@ -235,32 +254,36 @@ test('frames may arrive one byte at a time', async () => {
   assert.equal(terminal.type, 'cancelled');
 });
 
-test('a deadline before, during or after the handler decides its outcome', async () => {
+test('a deadline before, during or after the handler decides its outcome', async (t) => {
   const past = await attempt(
     GUEST,
-    startFrame('oblivious', 0, { deadlineUnixMs: 1 }),
+    startFrame('oblivious', null, { deadlineUnixMs: 1 }),
   );
   assert.deepEqual(past.logs, []);
+  assert.equal(past.stderr, '');
   assert.equal(past.terminal.type, 'deadline-exceeded');
 
-  for (const [activity, input] of [
-    ['cooperative', null],
-    ['stubborn', null],
-    ['oblivious', 1300],
-  ]) {
-    const deadlineUnixMs = Date.now() + 1000;
-    const { logs, terminal, stderr } = await attempt(
-      GUEST,
-      startFrame(/** @type {string} */ (activity), input, { deadlineUnixMs }),
-    );
-    assert.equal(logs.length, 1);
-    assert.equal(terminal.type, 'deadline-exceeded', activity);
-    assert.ok(Date.now() >= deadlineUnixMs);
-    if (activity !== 'oblivious') assert.match(stderr, /saw DeadlineExceeded/u);
-  }
+  // Leave a busy machine time to start all three before the deadline.
+  const release = path.join(scratch(t), 'release');
+  const deadlineUnixMs = Date.now() + 5000;
+  setTimeout(() => writeFileSync(release, ''), 5300);
+  await Promise.all(
+    ['cooperative', 'stubborn', 'oblivious'].map(async (activity) => {
+      const { logs, terminal, stderr } = await attempt(
+        GUEST,
+        startFrame(activity, release, { deadlineUnixMs }),
+      );
+      assert.equal(logs.length, 1);
+      assert.equal(terminal.type, 'deadline-exceeded', activity);
+      assert.ok(Date.now() >= deadlineUnixMs);
+      if (activity !== 'oblivious') {
+        assert.match(stderr, /saw DeadlineExceeded/u);
+      }
+    }),
+  );
   const { terminal } = await attempt(
     GUEST,
-    startFrame('oblivious', 0, { deadlineUnixMs: Date.now() + 60_000 }),
+    startFrame('oblivious', null, { deadlineUnixMs: Date.now() + 60_000 }),
   );
   assert.equal(terminal.type, 'completed');
 });
@@ -269,15 +292,18 @@ test('a cancellation that has arrived outranks a passed deadline', async () => {
   // The host accepted it first, and then accepts no deadline outcome.
   const { terminal } = await attempt(
     GUEST,
-    startFrame('oblivious', 0, { deadlineUnixMs: 1 }),
+    startFrame('oblivious', null, { deadlineUnixMs: 1 }),
     { cancel: 'with-start' },
   );
   assert.equal(terminal.type, 'cancelled');
 });
 
-test('closing stdin is not a cancellation', async () => {
-  const { child, exited } = launch(GUEST, [], ACTIVITY);
-  child.stdin.end(encode(startFrame('oblivious', 100)));
+test('closing stdin is not a cancellation', async (t) => {
+  const release = path.join(scratch(t), 'release');
+  const { child, exited, output } = launch(GUEST, [], ACTIVITY);
+  child.stdin.write(encode(startFrame('oblivious', release)));
+  while (!output.length) await once(child.stdout, 'data');
+  child.stdin.end(() => writeFileSync(release, ''));
   const { status, stdout } = await exited;
   assert.equal(status, 0);
   assert.equal(decode(stdout).at(-1)?.type, 'completed');
@@ -311,15 +337,18 @@ test('an invalid control frame is a protocol failure', async () => {
   }
 });
 
-test('an unfinished control frame never blocks or succeeds', async () => {
+test('an unfinished control frame never blocks or succeeds', async (t) => {
+  const directory = scratch(t);
   const bytes = encode(cancelFrame());
   for (const end of [false, true]) {
     for (const length of [1, 4, bytes.length - 1]) {
+      const release = path.join(directory, `${end}-${length}`);
       const { child, exited, output } = launch(GUEST, [], ACTIVITY);
-      child.stdin.write(encode(startFrame('oblivious', 100)));
+      child.stdin.write(encode(startFrame('oblivious', release)));
       while (!output.length) await once(child.stdout, 'data');
-      child.stdin.write(bytes.subarray(0, length));
-      if (end) child.stdin.end();
+      await write(child, bytes.subarray(0, length));
+      if (end) await new Promise((resolve) => child.stdin.end(resolve));
+      writeFileSync(release, '');
       const { status, stdout } = await exited;
       assert.equal(status, 0);
       assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed');
@@ -391,7 +420,7 @@ test('exiting inside a handler leaves no terminal', async () => {
 test('a host that stops reading gets no success status', async () => {
   const { child, exited } = launch(GUEST, [], ACTIVITY);
   child.stdout.destroy();
-  child.stdin.write(encode(startFrame('oblivious', 0)));
+  child.stdin.write(encode(startFrame('oblivious')));
   assert.equal((await exited).status, 1);
 });
 

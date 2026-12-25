@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import {
@@ -17,6 +19,16 @@ const TARGET_DIR =
  */
 export function program(name) {
   return path.resolve(TARGET_DIR, 'debug', name);
+}
+
+/**
+ * @param {import('node:test').TestContext} t - Owns the directory.
+ * @returns {string} - Empty directory without symbolic links in its path.
+ */
+export function scratch(t) {
+  const directory = realpathSync(mkdtempSync(path.join(tmpdir(), 'wharfie-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
 }
 
 /**
@@ -128,6 +140,17 @@ export function launch(name, args = [], env = {}) {
 }
 
 /**
+ * Write to a program and wait until the system has the bytes, so that they are
+ * there whenever the program looks next.
+ * @param {import('node:child_process').ChildProcessWithoutNullStreams} child - Running program.
+ * @param {Buffer} bytes - Bytes for its stdin.
+ * @returns {Promise<void>}
+ */
+export function write(child, bytes) {
+  return new Promise((resolve) => child.stdin.write(bytes, () => resolve()));
+}
+
+/**
  * Decode complete frames and refuse a partial one or anything after a terminal.
  * @param {Buffer} bytes - Everything the program wrote to stdout.
  * @returns {Record<string, any>[]} - Component frames.
@@ -139,7 +162,10 @@ export function decode(bytes) {
     assert.ok(size >= 1 && size <= MAX_FRAME_BYTES, `frame length ${size}`);
     offset += 4;
     assert.ok(offset + size <= bytes.length, 'truncated frame');
-    frames.push(parseStrict(bytes.subarray(offset, offset + size)));
+    const frame = parseStrict(bytes.subarray(offset, offset + size));
+    // The host measures a frame by encoding it again.
+    assert.equal(size, Buffer.byteLength(JSON.stringify(frame)));
+    frames.push(frame);
     offset += size;
   }
   return frames;
@@ -150,10 +176,10 @@ export function decode(bytes) {
  * validator. Stdin stays open, because the program must not wait for EOF.
  * @param {string} name - Executable.
  * @param {Record<string, any>} start - Start frame.
- * @param {{cancel?: 'with-start' | 'after-log', split?: number}} [options] - When to cancel, and how many bytes to write at a time.
+ * @param {{cancel?: 'with-start' | 'after-log', split?: number, release?: string}} [options] - When to cancel, how many bytes to write at a time, and a file to create after a late cancellation.
  * @returns {Promise<{logs: Record<string, any>[], terminal: Record<string, any>, stderr: string, stdout: Buffer}>} - Accepted transcript.
  */
-export async function attempt(name, start, { cancel, split } = {}) {
+export async function attempt(name, start, { cancel, split, release } = {}) {
   const validator = new ActivityProtocolTranscriptValidator();
   const { child, output, exited } = launch(name, [], {
     WHARFIE_NATIVE_MODE: 'activity',
@@ -161,7 +187,7 @@ export async function attempt(name, start, { cancel, split } = {}) {
   const send = async (/** @type {Buffer} */ bytes) => {
     const size = split ?? bytes.length;
     for (let offset = 0; offset < bytes.length; offset += size) {
-      child.stdin.write(bytes.subarray(offset, offset + size));
+      await write(child, bytes.subarray(offset, offset + size));
       if (split) await new Promise((resolve) => setTimeout(resolve, 2));
     }
   };
@@ -174,6 +200,7 @@ export async function attempt(name, start, { cancel, split } = {}) {
   if (cancel === 'after-log') {
     while (!output.length) await once(child.stdout, 'data');
     await send(encode(cancelFrame()));
+    if (release) writeFileSync(release, '');
   }
   if (cancel) validator.acceptHostFrame(cancelFrame());
 

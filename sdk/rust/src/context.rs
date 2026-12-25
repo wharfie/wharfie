@@ -19,15 +19,48 @@ const MAX_LOG_BYTES: usize = 8 * json::MAX_BYTES;
 /// An application failure. The host receives every field, so leave out secrets.
 ///
 /// Implement `From<YourError> for ActivityError` to return your own error type
-/// from a handler or mapper.
+/// from a handler or mapper. Implement the reverse too, so that `?` works on
+/// [`Context::checkpoint`] and [`Context::log`] there:
+///
+/// ```
+/// use wharfie_app::{ActivityError, Context};
+///
+/// enum Error {
+///     Io(std::io::Error),
+///     Wharfie(ActivityError),
+/// }
+///
+/// impl From<Error> for ActivityError {
+///     fn from(error: Error) -> Self {
+///         match error {
+///             Error::Io(error) => Self::new("io", error.kind().to_string()),
+///             Error::Wharfie(error) => error,
+///         }
+///     }
+/// }
+///
+/// impl From<ActivityError> for Error {
+///     fn from(error: ActivityError) -> Self {
+///         Self::Wharfie(error)
+///     }
+/// }
+///
+/// fn size(path: String, ctx: &Context) -> Result<u64, Error> {
+///     ctx.checkpoint()?;
+///     Ok(std::fs::metadata(path).map_err(Error::Io)?.len())
+/// }
+/// # wharfie_app::App::new().activity("size", size);
+/// ```
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct ActivityError {
     /// Stable, lowercase and hyphenated, for example `invalid-input`. At most
     /// 63 bytes. Any other form ends the attempt as a protocol failure.
     pub code: String,
     /// `ActivityError` unless you replace it with another name of 1–512 bytes.
+    /// The host keeps 256 characters.
     pub name: String,
-    /// A human-readable explanation. The host cuts it off after 16 KiB.
+    /// A human-readable explanation. The host keeps 16,384 characters.
     pub message: String,
     /// Optional structured data, empty by default. The host drops more than
     /// 64 KiB.
@@ -56,7 +89,6 @@ impl std::error::Error for ActivityError {}
 
 /// Who is running. The host supplies these values; caller metadata can't
 /// replace them.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct Invocation {
     /// The exact application revision.
@@ -70,10 +102,24 @@ pub struct Invocation {
     pub invocation_id: String,
     /// This execution only.
     pub attempt_id: String,
-    /// The opaque fence of this attempt. Keep it out of logs and results.
+    /// The opaque fence of this attempt. Keep it out of logs and results. The
+    /// `Debug` output leaves it out.
     pub fencing_token: String,
     /// The absolute deadline in milliseconds since the Unix epoch, if any.
     pub deadline_unix_ms: Option<u64>,
+}
+
+impl fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invocation")
+            .field("revision_id", &self.revision_id)
+            .field("activity_id", &self.activity_id)
+            .field("run_id", &self.run_id)
+            .field("invocation_id", &self.invocation_id)
+            .field("attempt_id", &self.attempt_id)
+            .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The severity of an activity log.
@@ -94,6 +140,7 @@ pub enum LogLevel {
 
 /// Why a handler should stop and return.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Interruption {
     /// The host cancelled this attempt.
     Cancelled,

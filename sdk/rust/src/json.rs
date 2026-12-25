@@ -1,7 +1,10 @@
 //! The one JSON boundary for both directions. A JavaScript host rounds large
 //! integers and drops the sign of `-0`, and serde_json keeps only the last of
 //! two equal keys. Reject all three instead of changing a value in transit.
+use std::io;
+
 use serde::Serialize;
+use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Number, Value};
 
 use crate::finite::Finite;
@@ -61,8 +64,25 @@ pub(crate) fn to_value(output: impl Serialize) -> Option<Value> {
     decode(&serde_json::to_vec(&Finite(&output)).ok()?)
 }
 
+/// Write doubles as JavaScript does. The host measures a frame by encoding it
+/// again, so `1e-6`, which it writes as `0.000001`, must count as that long.
+struct HostNumbers;
+
+impl Formatter for HostNumbers {
+    fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, n: f64) -> io::Result<()> {
+        if n != 0.0 && n.abs() < 1e-6 {
+            write!(writer, "{n:e}")
+        } else {
+            write!(writer, "{n}")
+        }
+    }
+}
+
 pub(crate) fn encode(value: &Value) -> Option<Vec<u8>> {
-    let bytes = serde_json::to_vec(value).ok()?;
+    let mut bytes = Vec::new();
+    value
+        .serialize(&mut Serializer::with_formatter(&mut bytes, HostNumbers))
+        .ok()?;
     (bytes.len() <= MAX_BYTES).then_some(bytes)
 }
 
@@ -102,6 +122,8 @@ mod tests {
                 0.1,
                 1e-7,
                 5e-324,
+                // Off by one bit without serde_json's float_roundtrip.
+                981.1497492526701,
                 9007199254740991_u64,
                 -9007199254740991_i64
             ]),
@@ -157,6 +179,17 @@ mod tests {
         ] {
             assert_eq!(value, Some(expected));
         }
+    }
+
+    #[test]
+    fn writes_numbers_as_javascript_does() {
+        let value = json!([1.0, 1.5e10, 1e-6, 0.00012, 1e-7, -1.5e-9, 5e-324, 0.0, 7]);
+        let text = "[1,15000000000,0.000001,0.00012,1e-7,-1.5e-9,5e-324,0,7]";
+        assert_eq!(encode(&value).unwrap(), text.as_bytes());
+        // Shorter than 1 MiB as serde_json writes it, but not for the host.
+        let value = to_value(vec![1e-6; 200_000]).unwrap();
+        assert!(serde_json::to_vec(&value).unwrap().len() < MAX_BYTES);
+        assert_eq!(encode(&value), None);
     }
 
     #[test]

@@ -153,3 +153,34 @@ pub fn verify(baseline: Fingerprint, ctx: &Context) -> Result<Comparison, Activi
     )?;
     Ok(comparison)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::time::UNIX_EPOCH;
+    use std::{env, process};
+
+    use super::*;
+
+    /// A checkpoint runs between opening the file and reading it, so it can
+    /// change the file at exactly that moment.
+    fn change_while_reading(name: &str, change: impl Fn(File) -> io::Result<()>) {
+        let path = env::temp_dir().join(format!("steady-file-{}-{name}", process::id()));
+        fs::write(&path, "contents").unwrap();
+        let baseline = fingerprint(path.clone(), || Ok(())).unwrap();
+        assert!(baseline.read_stable);
+        let writable = || File::options().append(true).open(&path);
+        let comparison = baseline.compare(|| writable().and_then(&change).map_err(read_error));
+        fs::remove_file(&path).unwrap();
+        let comparison = comparison.unwrap();
+        assert!(!comparison.current.read_stable, "{name}");
+        assert!(!comparison.stable, "{name}");
+    }
+
+    #[test]
+    fn a_change_while_reading_is_not_stable() {
+        change_while_reading("longer", |file| file.set_len(9));
+        change_while_reading("shorter", |file| file.set_len(7));
+        change_while_reading("rewritten", |file| file.set_modified(UNIX_EPOCH));
+    }
+}
