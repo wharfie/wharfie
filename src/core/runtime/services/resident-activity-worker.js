@@ -1454,11 +1454,13 @@ export async function runResidentActivityWorker(
           : {}),
       });
       wake();
-      const activation = result.timer
-        ? { kind: 'timer', status: result.timer.status }
-        : result.signalWait
-          ? { kind: 'signal', status: result.signalWait.status }
-          : undefined;
+      const activation = result.invocation
+        ? undefined
+        : result.timer
+          ? { kind: 'timer', status: result.timer.status }
+          : result.signalWait
+            ? { kind: 'signal', status: result.signalWait.status }
+            : undefined;
       return {
         outcome: result.outcome,
         delivery:

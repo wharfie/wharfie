@@ -21,6 +21,8 @@ import {
 import {
   InvocationStatus,
   RunStatus,
+  WorkflowSignalWaitStatus,
+  WorkflowTimerStatus,
 } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import {
   CoordinatorAuthorityConflictError,
@@ -44,9 +46,12 @@ import {
   createApplicationRevision,
 } from '../../../src/core/runtime/application-revision.js';
 import { MANUAL_LEDGER_INVOCATION_ID } from '../../../src/core/runtime/manual-ledger-run.js';
+import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
 import { withExecutionLedger } from '../../../src/core/runtime/operator/execution-ledger-store.js';
 import {
   runLocalResidentActivityService,
+  signalLocalDurableWorkflow,
+  startLocalDurableManifestWorkflow,
   submitLocalDurableManifestActivity,
 } from '../../../src/core/runtime/services/resident-activity-worker.js';
 
@@ -590,5 +595,210 @@ describe('local resident activity service', () => {
       holder.kill('SIGKILL');
       await exited;
     }
+  }, 30_000);
+
+  it('cancels timer and signal waits on a healthy live resident from an external operator process', async () => {
+    const appId = 'live-resident-wait-cancel';
+    const stores = createConfigurations();
+    const execution = makeEmbeddedExecution(appId, {
+      workflows: {
+        'wait-timer': {
+          steps: [
+            { id: 'delay', kind: 'timer', delayMs: 60_000 },
+            {
+              id: 'after',
+              kind: 'activity',
+              activity: 'greet',
+              input: { kind: 'workflow-input' },
+            },
+          ],
+        },
+        'wait-signal': {
+          steps: [
+            { id: 'approval', kind: 'signal' },
+            {
+              id: 'after',
+              kind: 'activity',
+              activity: 'greet',
+              input: { kind: 'workflow-input' },
+            },
+          ],
+        },
+      },
+    });
+    const operatorModuleUrl = new URL(
+      '../../../src/core/runtime/operator/execution-ledger-operator.js',
+      import.meta.url,
+    ).href;
+    const cancelExternally = async (
+      /** @type {Record<string, any>} */ options,
+    ) => {
+      const child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          `const { cancelExecutionLedgerRun } = await import(process.argv[1]);
+           process.stdout.write(JSON.stringify(await cancelExecutionLedgerRun(JSON.parse(process.argv[2]))));`,
+          operatorModuleUrl,
+          JSON.stringify(options),
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.on('data', (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr?.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+      const [code, signal] = await once(child, 'close');
+      if (code !== 0 || signal !== null) {
+        throw new Error(
+          `External cancel failed (code=${code}, signal=${signal}): ${stderr}`,
+        );
+      }
+      return JSON.parse(stdout);
+    };
+
+    const controller = new AbortController();
+    const worker = runLocalResidentActivityService({
+      ...stores,
+      execution,
+      signal: controller.signal,
+      pollIntervalMs: 50,
+    });
+    try {
+      const serviceId = createLedgerServiceId({ appId });
+      for (let i = 0; i < 200; i += 1) {
+        const host = await findLocalStoreHost({
+          storePath: stores.configuration.controlPath,
+        });
+        if (host) {
+          const ready = await withExecutionLedger(
+            async (_ledger, context) =>
+              (
+                await createLedgerServiceLifecycle({
+                  db: context.db,
+                  tableName: context.tableName,
+                }).get({ serviceId })
+              )?.status === LedgerServiceLifecycleStatus.READY,
+            { configuration: stores.configuration, readOnly: true },
+          ).catch(() => false);
+          if (ready) break;
+        }
+        await delay(25);
+      }
+
+      const timerStart = await startLocalDurableManifestWorkflow({
+        execution,
+        workflowId: 'wait-timer',
+        idempotencyKey: 'live-timer-key',
+        input: { secret: 'live-timer-input-secret' },
+        callerMetadata: { secret: 'live-timer-caller-secret' },
+        configuration: stores.configuration,
+      });
+      const signalStart = await startLocalDurableManifestWorkflow({
+        execution,
+        workflowId: 'wait-signal',
+        idempotencyKey: 'live-signal-key',
+        input: { secret: 'live-signal-input-secret' },
+        callerMetadata: { secret: 'live-signal-caller-secret' },
+        configuration: stores.configuration,
+      });
+
+      const timerCancel = await cancelExternally({
+        runId: timerStart.runId,
+        requestId: 'live-cancel-timer-req',
+        expectedAppId: appId,
+        configuration: stores.configuration,
+      });
+      expect(timerCancel).toEqual({
+        schemaVersion: 1,
+        kind: 'wharfie.execution-ledger.cancel',
+        runId: timerStart.runId,
+        requestId: 'live-cancel-timer-req',
+        outcome: 'cancellation-requested',
+        delivery: 'not-required',
+        runStatus: RunStatus.CANCELLED,
+        activationKind: 'timer',
+        activationStatus: WorkflowTimerStatus.CANCELLED,
+      });
+      await expect(
+        cancelExternally({
+          runId: timerStart.runId,
+          requestId: 'live-cancel-timer-req',
+          expectedAppId: appId,
+          configuration: stores.configuration,
+        }),
+      ).resolves.toEqual(timerCancel);
+
+      const signalCancel = await cancelExternally({
+        runId: signalStart.runId,
+        requestId: 'live-cancel-signal-req',
+        expectedAppId: appId,
+        configuration: stores.configuration,
+      });
+      expect(signalCancel).toEqual({
+        schemaVersion: 1,
+        kind: 'wharfie.execution-ledger.cancel',
+        runId: signalStart.runId,
+        requestId: 'live-cancel-signal-req',
+        outcome: 'cancellation-requested',
+        delivery: 'not-required',
+        runStatus: RunStatus.CANCELLED,
+        activationKind: 'signal',
+        activationStatus: WorkflowSignalWaitStatus.CANCELLED,
+      });
+      await expect(
+        cancelExternally({
+          runId: signalStart.runId,
+          requestId: 'live-cancel-signal-req',
+          expectedAppId: appId,
+          configuration: stores.configuration,
+        }),
+      ).resolves.toEqual(signalCancel);
+
+      const serialized = JSON.stringify([timerCancel, signalCancel]);
+      expect(serialized).not.toContain('live-timer-input-secret');
+      expect(serialized).not.toContain('live-timer-caller-secret');
+      expect(serialized).not.toContain('live-signal-input-secret');
+      expect(serialized).not.toContain('live-signal-caller-secret');
+      expect(serialized).not.toContain('dueAt');
+      expect(serialized).not.toContain('timerId');
+      expect(serialized).not.toContain('signalWaitId');
+
+      const lateSignal = await signalLocalDurableWorkflow({
+        appId,
+        runId: signalStart.runId,
+        signalId: 'approval',
+        deliveryId: 'late-after-live-cancel',
+        payload: { secret: 'late-signal-secret' },
+        configuration: stores.configuration,
+      });
+      expect(lateSignal).toMatchObject({
+        outcome: 'rejected',
+        rejectionReason: 'late-signal',
+      });
+    } finally {
+      controller.abort();
+      await expect(worker).resolves.toEqual({ processed: 0 });
+    }
+
+    await withExecutionLedger(
+      async (ledger) => {
+        expect(
+          (
+            await ledger.listReadyWork({
+              appId,
+              revisionId: execution.embeddedRevision.runtime.revisionId,
+              observedAt: Number.MAX_SAFE_INTEGER,
+            })
+          ).items,
+        ).toEqual([]);
+      },
+      { configuration: stores.configuration, readOnly: true },
+    );
   }, 30_000);
 });

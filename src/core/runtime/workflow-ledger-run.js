@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { CoordinatorAuthorityStaleError } from '../lib/db/tables/coordinator-authority.js';
 import {
   AttemptStatus,
   ExecutionLedgerConflictError,
@@ -677,11 +678,29 @@ async function persistWorkflowLedgerRunCancellation(options) {
             }
           : {}),
       });
+      if (
+        result.applied === false &&
+        result.outcome === 'cancellation-requested'
+      ) {
+        const durable = await readCurrentWorkflow(
+          options.ledger,
+          options.runId,
+        );
+        if (durable?.run.cancellationRequest) {
+          return retainedCancellationResult(durable, options);
+        }
+      }
       return /** @type {WorkflowLedgerCancellationResult} */ ({
         ...result,
         signalDelivered: false,
       });
     } catch (error) {
+      if (
+        error instanceof CoordinatorAuthorityStaleError ||
+        error instanceof ExecutionLedgerTransitionConflictError
+      ) {
+        throw error;
+      }
       let durable;
       try {
         durable = await readCurrentWorkflow(options.ledger, options.runId);

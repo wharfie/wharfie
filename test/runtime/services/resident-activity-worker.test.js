@@ -1838,6 +1838,128 @@ describe('resident activity worker', () => {
     await expect(running).resolves.toEqual({ processed: 0 });
   });
 
+  it.each(['timer', 'signal'])(
+    'cancels an idle %s-waiting workflow through the live command handler without invocationStatus',
+    async (kind) => {
+      const execution = makeEmbeddedExecution();
+      const harness = makeHarness(execution);
+      const controller = new AbortController();
+      const planId = workflowPlanId(execution);
+      const runId = createWorkflowRunId({
+        appId: harness.appId,
+        idempotencyKey: `idle-${kind}-wait-cancellation`,
+      });
+      const waitView =
+        kind === 'timer'
+          ? makeWorkflowTimerView({
+              ...harness,
+              runId,
+              planId,
+              timerId: 'wait-timer-1',
+              dueAt: Date.now() + 60_000,
+              stepId: 'hold',
+            })
+          : {
+              ...makeWorkflowTimerView({
+                ...harness,
+                runId,
+                planId,
+                timerId: 'unused',
+                dueAt: Date.now() + 60_000,
+                stepId: 'hold',
+              }),
+              timers: [],
+              workflowCursor: {
+                runId,
+                appId: harness.appId,
+                revisionId: harness.revisionId,
+                workflowId: WORKFLOW_ID,
+                planId,
+                signalWaitId: 'wait-signal-1',
+                continuationId: WORKFLOW_CONTINUATION_ID,
+                stepId: 'hold',
+                stepIndex: 0,
+                disposition: WorkflowCursorDisposition.SIGNAL_WAITING,
+                outputs: [],
+                version: 1,
+                lastSequence: 1,
+                updatedAt: Date.now(),
+              },
+              signalWaits: [
+                {
+                  runId,
+                  appId: harness.appId,
+                  revisionId: harness.revisionId,
+                  workflowId: WORKFLOW_ID,
+                  planId,
+                  signalWaitId: 'wait-signal-1',
+                  continuationId: WORKFLOW_CONTINUATION_ID,
+                  stepId: 'hold',
+                  stepIndex: 0,
+                  status: 'WAITING',
+                },
+              ],
+            };
+      const ledger = {
+        listReadyWork: jest.fn(async () => ({ items: [] })),
+        rebuildRun: jest.fn(async () => waitView),
+      };
+      const requestWorkflowCancellation = jest.fn(async () => ({
+        outcome: /** @type {const} */ ('cancellation-requested'),
+        applied: true,
+        cancellationDeliveryRequired: false,
+        signalDelivered: false,
+        run: { ...waitView.run, status: RunStatus.CANCELLED },
+        workflowCursor: {
+          ...waitView.workflowCursor,
+          disposition: WorkflowCursorDisposition.CANCELLED,
+        },
+        ...(kind === 'timer'
+          ? { timer: { ...waitView.timers[0], status: 'CANCELLED' } }
+          : {
+              signalWait: { ...waitView.signalWaits[0], status: 'CANCELLED' },
+            }),
+      }));
+      const requestCancellationHandler = /** @type {any} */ (
+        requestWorkflowCancellation
+      );
+      const running = runResidentActivityWorker({
+        ledger: asExecutionLedger(ledger),
+        execution,
+        controlContext: harness.controlContext,
+        owner: harness.owner,
+        signal: controller.signal,
+        pollIntervalMs: 10_000,
+        runActivity: asRunActivity(jest.fn()),
+        recoverActivity: asRecoverActivity(jest.fn()),
+        requestWorkflowCancellation: requestCancellationHandler,
+        createCommandServer: harness.createCommandServer,
+      });
+      await waitUntil(() => ledger.listReadyWork.mock.calls.length === 1);
+      const { handleCommand } = harness.getCommandServerOptions();
+
+      const response = await handleCommand(
+        {
+          requestId: `cancel-${kind}-wait-cmd`,
+          command: EXECUTION_LEDGER_CANCEL_OWNER_COMMAND,
+          request: { runId },
+        },
+        {},
+      );
+      expect(response).toEqual({
+        outcome: 'cancellation-requested',
+        delivery: 'not-required',
+        runStatus: RunStatus.CANCELLED,
+        activationKind: kind,
+        activationStatus: 'CANCELLED',
+      });
+      expect(response).not.toHaveProperty('invocationStatus');
+
+      controller.abort();
+      await expect(running).resolves.toEqual({ processed: 0 });
+    },
+  );
+
   it('cancels an inactive workflow while a different manual run is active', async () => {
     const execution = makeEmbeddedExecution();
     const harness = makeHarness(execution);

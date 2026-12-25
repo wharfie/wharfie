@@ -1726,8 +1726,26 @@ function createCancellationOperatorResponse(input) {
     outcome: input.outcome,
     delivery: input.delivery,
   };
-  if (typeof input.runStatus === 'string') response.runStatus = input.runStatus;
-  if (typeof input.invocationStatus === 'string') {
+  if (input.runStatus !== undefined) {
+    if (
+      typeof input.runStatus !== 'string' ||
+      !OWNER_CANCELLATION_RUN_STATUSES.has(input.runStatus)
+    ) {
+      throw new TypeError(
+        'Local owner returned an unsupported cancellation run status.',
+      );
+    }
+    response.runStatus = input.runStatus;
+  }
+  if (input.invocationStatus !== undefined) {
+    if (
+      typeof input.invocationStatus !== 'string' ||
+      !OWNER_CANCELLATION_INVOCATION_STATUSES.has(input.invocationStatus)
+    ) {
+      throw new TypeError(
+        'Local owner returned an unsupported cancellation invocation status.',
+      );
+    }
     response.invocationStatus = input.invocationStatus;
   }
   const hasActivationKind = input.activationKind !== undefined;
@@ -1741,6 +1759,16 @@ function createCancellationOperatorResponse(input) {
   ) {
     throw new TypeError(
       'Local owner returned an unsupported cancellation activation status.',
+    );
+  }
+  if (
+    response.invocationStatus !== undefined &&
+    hasActivationKind &&
+    (input.activationKind !== 'activity' ||
+      input.activationStatus !== response.invocationStatus)
+  ) {
+    throw new TypeError(
+      'Local owner returned conflicting cancellation activation statuses.',
     );
   }
   if (hasActivationKind && hasActivationStatus) {
@@ -1796,20 +1824,41 @@ function isSupportedOwnerCancellationResult(outcome, delivery) {
 
 /**
  * Validate statuses that an owner is permitted to report after an accepted
- * command. Undelivered responses intentionally use the caller's preflight
- * view instead, so a command for a different active run cannot leak or
- * relabel that owner's state.
+ * command. Non-accepted outcomes (such as owner-not-ready or
+ * request-unavailable) intentionally use the caller's preflight view instead,
+ * so a command for a different active run cannot leak or relabel that owner's
+ * state. Accepted cancellation-requested responses must still be validated
+ * even when signal delivery was not started (for example after a deadline race
+ * following a wait-to-activity transition).
  * @param {Record<string, unknown>} candidate - Authenticated owner response.
- * @param {OwnerCancellationDelivery} delivery - Validated delivery result.
- * @returns {{runStatus: string, invocationStatus?: string, activationKind?: string, activationStatus?: string} | undefined} - Safe accepted-owner statuses, if delivered.
+ * @param {OwnerCancellationOutcomeValue} outcome - Validated owner outcome.
+ * @returns {{runStatus: string, invocationStatus?: string, activationKind?: string, activationStatus?: string} | undefined} - Safe accepted-owner statuses, if accepted.
  */
-function getAcceptedOwnerStatuses(candidate, delivery) {
-  if (delivery === 'not-delivered') return undefined;
-  const invocationStatus =
-    typeof candidate.invocationStatus === 'string' &&
-    OWNER_CANCELLATION_INVOCATION_STATUSES.has(candidate.invocationStatus)
-      ? candidate.invocationStatus
-      : undefined;
+function getAcceptedOwnerStatuses(candidate, outcome) {
+  if (
+    outcome !== OwnerCancellationOutcome.CANCELLATION_REQUESTED &&
+    outcome !== OwnerCancellationOutcome.TERMINAL_AUTHORITATIVE &&
+    outcome !== OwnerCancellationOutcome.OUTCOME_UNCERTAIN
+  ) {
+    return undefined;
+  }
+  const hasInvocationStatus = Object.prototype.hasOwnProperty.call(
+    candidate,
+    'invocationStatus',
+  );
+  if (
+    hasInvocationStatus &&
+    (typeof candidate.invocationStatus !== 'string' ||
+      !OWNER_CANCELLATION_INVOCATION_STATUSES.has(candidate.invocationStatus))
+  ) {
+    throw Object.assign(
+      new Error('Local owner returned invalid cancellation statuses.'),
+      { code: 'local-owner-command-response' },
+    );
+  }
+  const invocationStatus = hasInvocationStatus
+    ? /** @type {string} */ (candidate.invocationStatus)
+    : undefined;
   const hasActivationKind = Object.prototype.hasOwnProperty.call(
     candidate,
     'activationKind',
@@ -1837,6 +1886,16 @@ function getAcceptedOwnerStatuses(candidate, delivery) {
   const activationStatus = hasActivationStatus
     ? /** @type {string} */ (candidate.activationStatus)
     : undefined;
+  if (
+    invocationStatus !== undefined &&
+    activationKind !== undefined &&
+    (activationKind !== 'activity' || activationStatus !== invocationStatus)
+  ) {
+    throw Object.assign(
+      new Error('Local owner returned invalid cancellation statuses.'),
+      { code: 'local-owner-command-response' },
+    );
+  }
   if (
     typeof candidate.runStatus !== 'string' ||
     !OWNER_CANCELLATION_RUN_STATUSES.has(candidate.runStatus) ||
@@ -1959,11 +2018,13 @@ function createWorkflowCancellationOperatorResponse(result, requestId) {
             ? 'not-delivered'
             : 'not-required'
         : 'not-required';
-  const activation = result.timer
-    ? { kind: 'timer', status: result.timer.status }
-    : result.signalWait
-      ? { kind: 'signal', status: result.signalWait.status }
-      : undefined;
+  const activation = result.invocation
+    ? undefined
+    : result.timer
+      ? { kind: 'timer', status: result.timer.status }
+      : result.signalWait
+        ? { kind: 'signal', status: result.signalWait.status }
+        : undefined;
   return createCancellationOperatorResponse({
     runId: result.run.runId,
     requestId,
@@ -2189,7 +2250,7 @@ export async function cancelExecutionLedgerRun(options) {
         { code: 'local-owner-command-response' },
       );
     }
-    const ownerStatuses = getAcceptedOwnerStatuses(candidate, delivery);
+    const ownerStatuses = getAcceptedOwnerStatuses(candidate, outcome);
     return createCancellationOperatorResponse({
       runId: preflight.run.runId,
       requestId,
@@ -2224,7 +2285,9 @@ export async function cancelExecutionLedgerRun(options) {
           runId: current.run.runId,
           requestId,
           outcome: OwnerCancellationOutcome.CANCELLATION_REQUESTED,
-          delivery: isTerminalRun(current.run) ? 'not-required' : 'unconfirmed',
+          delivery: classifyNonDeliverableCancellation(current)
+            ? 'not-required'
+            : 'unconfirmed',
           runStatus: current.run.status,
           invocationStatus: getCancellationInvocation(current)?.status,
           ...cancellationActivationResponseFields(current),

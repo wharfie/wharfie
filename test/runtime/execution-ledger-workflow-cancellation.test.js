@@ -14,6 +14,8 @@ import {
   ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
+  WorkflowSignalWaitStatus,
+  WorkflowTimerStatus,
   createExecutionLedger,
 } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
@@ -1025,6 +1027,470 @@ for (const adapter of getAdapterMatrix()) {
         });
       } finally {
         await harness.cleanup();
+      }
+    });
+
+    test.each(['timer', 'signal'])(
+      'cancels a %s wait with exact version guards, rejects mismatched fields, and classifies transaction races',
+      async (kind) => {
+        const label = `${adapter.name}-wait-${kind}`;
+        const harness = await createHarness(adapter, label);
+        try {
+          const { ledger } = harness;
+          const waitStep =
+            kind === 'timer'
+              ? { id: 'hold', kind: 'timer', delayMs: 60_000 }
+              : { id: 'hold', kind: 'signal' };
+          const { runId, created } = await createWorkflow(ledger, label, [
+            waitStep,
+            FIRST_STEP,
+          ]);
+          const activationKey = kind === 'timer' ? 'timer' : 'signalWait';
+          const idKey = kind === 'timer' ? 'timerId' : 'signalWaitId';
+          const versionKey =
+            kind === 'timer'
+              ? 'expectedTimerVersion'
+              : 'expectedSignalWaitVersion';
+          const wrongVersionKey =
+            kind === 'timer'
+              ? 'expectedSignalWaitVersion'
+              : 'expectedTimerVersion';
+          const activation = created[activationKey];
+          const request = {
+            runId,
+            [idKey]: activation[idKey],
+            [versionKey]: activation.version,
+            cursor: cursorGuard(created.workflowCursor),
+            expectedVersion: created.run.version,
+            transitionId: `${label}-cancel`,
+            requestId: `${label}-cancel-request`,
+            reason: CANCELLATION_REASON,
+            actor: ACTOR,
+            observedAt: BASE_TIME + 2,
+          };
+
+          await expect(
+            ledger.requestWorkflowRunCancellation({
+              ...request,
+              [wrongVersionKey]: 1,
+            }),
+          ).rejects.toThrow(TypeError);
+          await expect(
+            ledger.requestWorkflowRunCancellation({
+              ...request,
+              coordinatorEpoch: 1,
+            }),
+          ).rejects.toThrow(TypeError);
+          await expect(
+            ledger.requestWorkflowRunCancellation({
+              ...request,
+              [versionKey]: activation.version + 1,
+            }),
+          ).rejects.toBeInstanceOf(ExecutionLedgerConflictError);
+
+          const cancelled =
+            await ledger.requestWorkflowRunCancellation(request);
+          const replayed = await ledger.requestWorkflowRunCancellation(request);
+          const competing = await ledger.requestWorkflowRunCancellation({
+            ...request,
+            transitionId: `${label}-cancel-competing`,
+            requestId: `${label}-cancel-competing-request`,
+          });
+          expect(cancelled).toMatchObject({
+            applied: true,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            run: {
+              status: RunStatus.CANCELLED,
+              cancellationRequest: { requestId: request.requestId },
+            },
+            workflowCursor: { disposition: 'CANCELLED' },
+            [activationKey]: {
+              [idKey]: activation[idKey],
+              status:
+                kind === 'timer'
+                  ? WorkflowTimerStatus.CANCELLED
+                  : WorkflowSignalWaitStatus.CANCELLED,
+            },
+          });
+          expect(cancelled).not.toHaveProperty('invocation');
+          expect(cancelled).not.toHaveProperty('attempt');
+          expect(replayed).toMatchObject({
+            applied: false,
+            receipt: cancelled.receipt,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            [activationKey]: cancelled[activationKey],
+          });
+          expect(competing).toMatchObject({
+            applied: false,
+            receipt: cancelled.receipt,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+          });
+          await expect(
+            ledger.requestWorkflowRunCancellation({
+              ...request,
+              reason: { ...CANCELLATION_REASON, message: 'mutated' },
+            }),
+          ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
+          await expect(
+            ledger.requestWorkflowRunCancellation({
+              ...request,
+              transitionId: `${label}-cancel-same-request-mutated`,
+              reason: { ...CANCELLATION_REASON, message: 'mutated' },
+            }),
+          ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
+          expect(
+            (
+              await ledger.listReadyWork({
+                appId: APP_ID,
+                revisionId: REVISION_ID,
+                observedAt: Number.MAX_SAFE_INTEGER,
+              })
+            ).items,
+          ).toEqual([]);
+        } finally {
+          await harness.cleanup();
+        }
+      },
+    );
+
+    test.each(['timer', 'signal'])(
+      'projects the current cursor activation across %s wait/activity terminal and cancellation races',
+      async (kind) => {
+        const label = `${adapter.name}-transitions-${kind}`;
+        const harness = await createHarness(adapter, label);
+        try {
+          const { ledger } = harness;
+          const waitStep =
+            kind === 'timer'
+              ? { id: 'hold', kind: 'timer', delayMs: 10 }
+              : { id: 'hold', kind: 'signal' };
+          const idKey = kind === 'timer' ? 'timerId' : 'signalWaitId';
+          const activationKey = kind === 'timer' ? 'timer' : 'signalWait';
+          const versionKey =
+            kind === 'timer'
+              ? 'expectedTimerVersion'
+              : 'expectedSignalWaitVersion';
+
+          // Wait -> Activity -> Completed: stale wait cancellation returns step 1 invocation.
+          const waitFirst = await createWorkflow(
+            ledger,
+            `${label}-wait-first`,
+            [
+              waitStep,
+              {
+                id: 'work',
+                kind: 'activity',
+                activity: 'produce',
+                input: { kind: 'workflow-input' },
+              },
+            ],
+          );
+          const advanced =
+            kind === 'timer'
+              ? await ledger.fireWorkflowTimer({
+                  runId: waitFirst.runId,
+                  timerId: waitFirst.created.timer.timerId,
+                  actor: ACTOR,
+                  observedAt: BASE_TIME + 20,
+                })
+              : await ledger.deliverWorkflowSignal({
+                  appId: APP_ID,
+                  runId: waitFirst.runId,
+                  signalId: 'hold',
+                  deliveryId: `${label}-signal-1`,
+                  payload: { ok: true },
+                  actor: ACTOR,
+                  observedAt: BASE_TIME + 20,
+                });
+          const claimed1 = await claimWorkflow(
+            ledger,
+            waitFirst.runId,
+            {
+              run: advanced.run,
+              workflowCursor: advanced.workflowCursor,
+              invocation: advanced.nextInvocation,
+            },
+            `${label}-wait-first`,
+            BASE_TIME + 21,
+          );
+          const started1 = await startWorkflow(
+            ledger,
+            waitFirst.runId,
+            claimed1,
+            `${label}-wait-first`,
+            BASE_TIME + 22,
+          );
+          await ledger.commitVerifiedWorkflowActivityTerminal(
+            terminalRequest(
+              waitFirst.runId,
+              started1,
+              `${label}-wait-first-complete`,
+              completedEvidence(started1.startFrame, { done: true }),
+              BASE_TIME + 23,
+            ),
+          );
+          const staleWaitOnTerminal =
+            await ledger.requestWorkflowRunCancellation({
+              runId: waitFirst.runId,
+              [idKey]: waitFirst.created[activationKey][idKey],
+              [versionKey]: waitFirst.created[activationKey].version,
+              cursor: cursorGuard(waitFirst.created.workflowCursor),
+              expectedVersion: waitFirst.created.run.version,
+              transitionId: `${label}-stale-wait-terminal`,
+              requestId: `${label}-stale-wait-terminal-req`,
+              reason: CANCELLATION_REASON,
+              actor: ACTOR,
+              observedAt: BASE_TIME + 24,
+            });
+          expect(staleWaitOnTerminal).toMatchObject({
+            applied: false,
+            outcome: 'terminal-authoritative',
+            cancellationDeliveryRequired: false,
+            run: { status: RunStatus.COMPLETED },
+            invocation: {
+              invocationId: advanced.nextInvocation.invocationId,
+              status: InvocationStatus.COMPLETED,
+            },
+          });
+          expect(staleWaitOnTerminal).not.toHaveProperty('timer');
+          expect(staleWaitOnTerminal).not.toHaveProperty('signalWait');
+
+          // Activity -> Wait -> Completed: stale activity cancellation returns step 1 wait.
+          const actFirstDone = await createWorkflow(
+            ledger,
+            `${label}-act-first-done`,
+            [FIRST_STEP, waitStep],
+          );
+          const c2 = await claimWorkflow(
+            ledger,
+            actFirstDone.runId,
+            actFirstDone.created,
+            `${label}-act-first-done`,
+            BASE_TIME + 1,
+          );
+          const s2 = await startWorkflow(
+            ledger,
+            actFirstDone.runId,
+            c2,
+            `${label}-act-first-done`,
+            BASE_TIME + 2,
+          );
+          const toWaitDone =
+            await ledger.commitVerifiedWorkflowActivityTerminal(
+              terminalRequest(
+                actFirstDone.runId,
+                s2,
+                `${label}-act-first-done-step0`,
+                completedEvidence(s2.startFrame, { step0: true }),
+                BASE_TIME + 3,
+              ),
+            );
+          if (kind === 'timer') {
+            await ledger.fireWorkflowTimer({
+              runId: actFirstDone.runId,
+              timerId: toWaitDone.nextTimer.timerId,
+              actor: ACTOR,
+              observedAt: BASE_TIME + 20,
+            });
+          } else {
+            await ledger.deliverWorkflowSignal({
+              appId: APP_ID,
+              runId: actFirstDone.runId,
+              signalId: 'hold',
+              deliveryId: `${label}-signal-2`,
+              payload: { done: true },
+              actor: ACTOR,
+              observedAt: BASE_TIME + 20,
+            });
+          }
+          const staleActivityOnWaitTerminal =
+            await ledger.requestWorkflowRunCancellation(
+              cancellationRequest(
+                actFirstDone.runId,
+                actFirstDone.created,
+                `${label}-stale-act-terminal`,
+                BASE_TIME + 21,
+              ),
+            );
+          expect(staleActivityOnWaitTerminal).toMatchObject({
+            applied: false,
+            outcome: 'terminal-authoritative',
+            cancellationDeliveryRequired: false,
+            run: { status: RunStatus.COMPLETED },
+            [activationKey]: {
+              status:
+                kind === 'timer'
+                  ? WorkflowTimerStatus.FIRED
+                  : WorkflowSignalWaitStatus.CONSUMED,
+            },
+          });
+          expect(staleActivityOnWaitTerminal).not.toHaveProperty('invocation');
+          expect(staleActivityOnWaitTerminal).not.toHaveProperty('attempt');
+
+          // Activity -> Wait -> Cancelled: stale activity cancellation returns retained wait cancellation without projection error or step 0 attempt.
+          const actFirstCancel = await createWorkflow(
+            ledger,
+            `${label}-act-first-cancel`,
+            [FIRST_STEP, waitStep],
+          );
+          const c3 = await claimWorkflow(
+            ledger,
+            actFirstCancel.runId,
+            actFirstCancel.created,
+            `${label}-act-first-cancel`,
+            BASE_TIME + 1,
+          );
+          const s3 = await startWorkflow(
+            ledger,
+            actFirstCancel.runId,
+            c3,
+            `${label}-act-first-cancel`,
+            BASE_TIME + 2,
+          );
+          const toWaitCancel =
+            await ledger.commitVerifiedWorkflowActivityTerminal(
+              terminalRequest(
+                actFirstCancel.runId,
+                s3,
+                `${label}-act-first-cancel-step0`,
+                completedEvidence(s3.startFrame, { step0: true }),
+                BASE_TIME + 3,
+              ),
+            );
+          const nextWait =
+            kind === 'timer'
+              ? toWaitCancel.nextTimer
+              : toWaitCancel.nextSignalWait;
+          const waitCancelled = await ledger.requestWorkflowRunCancellation({
+            runId: actFirstCancel.runId,
+            [idKey]: nextWait[idKey],
+            [versionKey]: nextWait.version,
+            cursor: cursorGuard(toWaitCancel.workflowCursor),
+            expectedVersion: toWaitCancel.run.version,
+            transitionId: `${label}-step1-wait-cancel`,
+            requestId: `${label}-step1-wait-cancel-req`,
+            reason: CANCELLATION_REASON,
+            actor: ACTOR,
+            observedAt: BASE_TIME + 4,
+          });
+          const staleActivityOnWaitCancel =
+            await ledger.requestWorkflowRunCancellation(
+              cancellationRequest(
+                actFirstCancel.runId,
+                s3,
+                `${label}-stale-act-cancel`,
+                BASE_TIME + 5,
+              ),
+            );
+          expect(staleActivityOnWaitCancel).toMatchObject({
+            applied: false,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            receipt: waitCancelled.receipt,
+            run: {
+              status: RunStatus.CANCELLED,
+              cancellationRequest: {
+                requestId: `${label}-step1-wait-cancel-req`,
+              },
+            },
+            [activationKey]: waitCancelled[activationKey],
+          });
+          expect(staleActivityOnWaitCancel).not.toHaveProperty('invocation');
+          expect(staleActivityOnWaitCancel).not.toHaveProperty('attempt');
+
+          // Activity cancellation rejects wait version fields.
+          await expect(
+            ledger.requestWorkflowRunCancellation({
+              ...cancellationRequest(
+                actFirstCancel.runId,
+                actFirstCancel.created,
+                `${label}-mixed-wait-version`,
+                BASE_TIME + 6,
+              ),
+              [versionKey]: 1,
+            }),
+          ).rejects.toThrow(TypeError);
+        } finally {
+          await harness.cleanup();
+        }
+      },
+      20_000,
+    );
+
+    test('reclassifies a wait cancellation transaction race when a terminal timer fire wins first', async () => {
+      const label = `${adapter.name}-wait-append-race`;
+      const { db, cleanup: cleanupDb } = await adapter.create();
+      const payloadRoot = mkdtempSync(
+        join(tmpdir(), `wharfie-workflow-cancellation-race-${adapter.name}-`),
+      );
+      const payloadStore = createLocalExecutionPayloadStore({
+        path: payloadRoot,
+        storeId: `workflow-cancel-race-${createHash('sha256')
+          .update(`${adapter.name}:${label}`)
+          .digest('hex')
+          .slice(0, 12)}`,
+      });
+      const tableName = `workflow-cancellation-${label}`;
+      try {
+        const directLedger = createExecutionLedger({
+          db,
+          tableName,
+          payloadStore,
+        });
+        const { runId, created } = await createWorkflow(directLedger, label, [
+          { id: 'hold', kind: 'timer', delayMs: 10 },
+        ]);
+        let injectWinner = true;
+        const racingLedger = createExecutionLedger({
+          db: {
+            ...db,
+            async transactionWrite(params) {
+              if (injectWinner) {
+                injectWinner = false;
+                await directLedger.fireWorkflowTimer({
+                  runId,
+                  timerId: created.timer.timerId,
+                  actor: ACTOR,
+                  observedAt: BASE_TIME + 20,
+                });
+              }
+              return await db.transactionWrite(params);
+            },
+          },
+          tableName,
+          payloadStore,
+        });
+        const result = await racingLedger.requestWorkflowRunCancellation({
+          runId,
+          timerId: created.timer.timerId,
+          expectedTimerVersion: created.timer.version,
+          cursor: cursorGuard(created.workflowCursor),
+          expectedVersion: created.run.version,
+          transitionId: `${label}-losing-cancel`,
+          requestId: `${label}-losing-cancel-req`,
+          reason: CANCELLATION_REASON,
+          actor: ACTOR,
+          observedAt: BASE_TIME + 21,
+        });
+        expect(result).toMatchObject({
+          applied: false,
+          outcome: 'terminal-authoritative',
+          cancellationDeliveryRequired: false,
+          run: { status: RunStatus.COMPLETED },
+          timer: {
+            timerId: created.timer.timerId,
+            status: WorkflowTimerStatus.FIRED,
+          },
+        });
+      } finally {
+        try {
+          await cleanupDb();
+        } finally {
+          rmSync(payloadRoot, { recursive: true, force: true });
+        }
       }
     });
   });
