@@ -505,6 +505,117 @@ describe('runResumableBatch', () => {
     );
   });
 
+  it('keeps an error thrown while reading application values private', async () => {
+    const secret = 'private-sentinel';
+    const cause = Object.assign(new Error(secret), {
+      code: secret,
+      details: { secret },
+    });
+    /** @type {() => never} */
+    const fail = () => {
+      throw cause;
+    };
+    const lease = {
+      after: null,
+      read: () => null,
+      compareAndSet: () => true,
+      release: () => {},
+    };
+    const item = { key: 'a', workId: '1' };
+    /** @param {object} value */
+    const acquire = (value) => ({
+      store: { acquire: () => /** @type {any} */ (value) },
+    });
+    /** @type {Array<[string, Partial<Options>]>} */
+    const failures = [
+      [
+        'batch-store-failed',
+        acquire(Object.defineProperty({ ...lease }, 'after', { get: fail })),
+      ],
+      [
+        'batch-store-failed',
+        acquire({
+          ...lease,
+          read: () => Object.defineProperty({}, 'queue', { get: fail }),
+        }),
+      ],
+      [
+        'batch-selection-failed',
+        {
+          next: () => Object.defineProperty({ ...item }, 'key', { get: fail }),
+        },
+      ],
+    ];
+    for (const [code, options] of failures) {
+      const error = await runResumableBatch(
+        batch({ next: () => item, perform: () => {}, ...options }),
+      ).catch((rejection) => rejection);
+      expect(error).toMatchObject({ name: 'BatchError', code, cause });
+      expect(JSON.stringify([error.message, error.details])).not.toContain(
+        secret,
+      );
+    }
+  });
+
+  it('reports a store that returns undefined instead of a lease', async () => {
+    const store = /** @type {any} */ ({ acquire: () => undefined });
+    await expect(
+      runResumableBatch(batch({ store, next: () => null, perform: () => {} })),
+    ).rejects.toMatchObject({ code: 'batch-store-failed' });
+  });
+
+  it('rejects when the queue cannot be released, after counting its work', async () => {
+    const store = createFileBatchStore(createBatchDirectory());
+    const error = await runResumableBatch(
+      batch({
+        store: {
+          async acquire(queue) {
+            const lease = await store.acquire(queue);
+            return (
+              lease && {
+                ...lease,
+                async release() {
+                  await lease.release();
+                  throw new Error('private-sentinel');
+                },
+              }
+            );
+          },
+        },
+        next: selectFrom({ a: '1' }),
+        perform: () => {},
+      }),
+    ).catch((rejection) => rejection);
+    expect(error).toMatchObject({
+      code: 'batch-store-failed',
+      details: { visited: 1, completed: 1 },
+    });
+    expect(error.message).not.toContain('private-sentinel');
+  });
+
+  it('leaves no timer that would keep a finished script running', async () => {
+    const timers = () =>
+      process.getActiveResourcesInfo().filter((name) => name === 'Timeout')
+        .length;
+    const before = timers();
+    await runResumableBatch(
+      batch({ next: selectFrom({ a: '1' }), perform: () => {} }),
+    );
+    expect(timers()).toBe(before);
+  });
+
+  it('uses the default grace when it is undefined, as the types allow', async () => {
+    await expect(
+      runResumableBatch(
+        batch({
+          settleGraceMs: undefined,
+          next: () => null,
+          perform: () => {},
+        }),
+      ),
+    ).resolves.toEqual(progress('exhausted'));
+  });
+
   it('rejects invalid options, including a misspelled check', async () => {
     const valid = batch({ next: () => null, perform: () => {} });
     const invalid = /** @type {any[]} */ ([

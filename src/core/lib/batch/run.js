@@ -57,24 +57,29 @@ async function useStore(operation) {
 }
 
 /**
+ * Copy the fields inside the store call: a stored object may be backed by the
+ * store, so reading it can fail like any other store operation.
  * @param {Pass} pass - Current pass.
  * @param {string} key - Selected key.
  * @returns {Promise<Checkpoint | null>} - Checkpoint that belongs to this queue and key.
  */
-async function readCheckpoint({ options, lease }, key) {
-  const stored = await useStore(() => lease.read(key));
-  if (stored === null) return null;
-  if (
-    stored?.queue !== options.queue ||
-    stored.key !== key ||
-    !isIdentity(stored.workId) ||
-    !Number.isSafeInteger(stored.revision) ||
-    stored.revision < 1 ||
-    !CHECKPOINT_STATES.has(stored.state)
-  ) {
-    throw new BatchError('batch-store-corrupt');
-  }
-  return stored;
+function readCheckpoint({ options, lease }, key) {
+  return useStore(async () => {
+    const stored = await lease.read(key);
+    if (stored === null) return null;
+    const { queue, workId, revision, state } = stored ?? {};
+    if (
+      queue !== options.queue ||
+      stored.key !== key ||
+      !isIdentity(workId) ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1 ||
+      !CHECKPOINT_STATES.has(state)
+    ) {
+      throw new BatchError('batch-store-corrupt');
+    }
+    return { queue, key, workId, revision, state };
+  });
 }
 
 /**
@@ -219,7 +224,7 @@ async function visit(pass, item) {
  */
 async function iterate(pass) {
   const { options, lease, total, counts } = pass;
-  const start = lease.after;
+  const start = await useStore(() => lease.after);
   if (start !== null && !isIdentity(start)) {
     throw new BatchError('batch-store-corrupt');
   }
@@ -229,7 +234,11 @@ async function iterate(pass) {
     if (counts.visited === options.maxItems) return 'item-limit';
     const cursor = Object.freeze({ after, signal: total.signal });
     const selection = await settleWithin(
-      () => options.next(cursor),
+      async () => {
+        const item = await options.next(cursor);
+        // A getter on the application's item can fail like `next` itself.
+        return item === null ? null : { key: item?.key, workId: item?.workId };
+      },
       total.signal,
       options.settleGraceMs,
     );
@@ -247,7 +256,7 @@ async function iterate(pass) {
       after = null;
       continue;
     }
-    const { key, workId } = selection.value ?? {};
+    const { key, workId } = selection.value;
     if (!isIdentity(key) || !isIdentity(workId) || !isAfter(key, after)) {
       throw new BatchError('batch-selection-invalid');
     }

@@ -59,7 +59,8 @@ export function readOptions(input) {
   if (!input || typeof input !== 'object') {
     throw new TypeError('runResumableBatch requires options.');
   }
-  const options = { settleGraceMs: DEFAULT_SETTLE_GRACE_MS, ...input };
+  const { settleGraceMs = DEFAULT_SETTLE_GRACE_MS, ...rest } = input;
+  const options = { ...rest, settleGraceMs };
   for (const key of Object.keys(options)) {
     if (!OPTION_KEYS.has(key)) {
       throw new TypeError(`runResumableBatch.${key} is not supported.`);
