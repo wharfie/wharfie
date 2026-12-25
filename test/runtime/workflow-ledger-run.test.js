@@ -11,6 +11,7 @@ import { Worker } from 'node:worker_threads';
 import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
 import {
   CoordinatorAuthorityConflictError,
+  CoordinatorAuthorityStaleError,
   createCoordinatorAuthority,
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import {
@@ -1552,6 +1553,416 @@ describe('workflow ledger activity runner', () => {
     });
   });
 
+  test.each(['timer', 'signal'])(
+    'only the current coordinator can cancel a %s wait and replay needs no delivery',
+    async (kind) => {
+      await withLedger(
+        `cancel-${kind}`,
+        async ({ ledger, context, runId, created }) => {
+          const owners = createCoordinatorAuthority(context);
+          const first = await owners.acquire({
+            appId: APP_ID,
+            coordinatorId: 'first',
+            requestId: 'acquire',
+          });
+          const current = await owners.takeover({
+            appId: APP_ID,
+            coordinatorId: 'second',
+            requestId: 'takeover',
+            observedAuthority: first.authority,
+            confirmAuthorityReplacement: true,
+          });
+          const request = { runId, requestId: `cancel-${kind}-request` };
+          await expect(
+            requestWorkflowLedgerRunCancellation({
+              ...request,
+              ledger: ledger.bindCoordinatorAuthority(first.authority),
+            }),
+          ).rejects.toThrow(CoordinatorAuthorityStaleError);
+          expect((await ledger.rebuildRun(runId))?.run).toEqual(created.run);
+
+          const bound = ledger.bindCoordinatorAuthority(current.authority);
+          const cancel = () =>
+            requestWorkflowLedgerRunCancellation({ ...request, ledger: bound });
+          const activation = kind === 'timer' ? 'timer' : 'signalWait';
+          const result = await cancel();
+          expect(result).toMatchObject({
+            applied: true,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            signalDelivered: false,
+            run: {
+              status: RunStatus.CANCELLED,
+              cancellationRequest: { requestId: request.requestId },
+            },
+            workflowCursor: {
+              disposition: WorkflowCursorDisposition.CANCELLED,
+            },
+            [activation]: {
+              [`${activation}Id`]: created[activation][`${activation}Id`],
+              status: 'CANCELLED',
+            },
+          });
+          expect(result).not.toHaveProperty('invocation');
+          expect(result).not.toHaveProperty('attempt');
+          await expect(cancel()).resolves.toMatchObject({
+            applied: false,
+            signalDelivered: false,
+            cancellationDeliveryRequired: false,
+            run: result.run,
+            [activation]: result[activation],
+          });
+          expect((await listReadyWork(ledger)).items).toEqual([]);
+          expect(await ledger.getEvents(runId)).toMatchObject([
+            { type: 'workflow-run-created' },
+            {
+              type: 'workflow-cancellation-requested',
+              fence: { coordinatorEpoch: 0, invocationGeneration: 0 },
+            },
+          ]);
+        },
+        {
+          steps: [
+            kind === 'timer'
+              ? { id: 'hold', kind: 'timer', delayMs: 60_000 }
+              : { id: 'hold', kind: 'signal' },
+          ],
+        },
+      );
+    },
+  );
+
+  test('fails closed with CoordinatorAuthorityStaleError even when the new coordinator advances a waiting run', async () => {
+    await withLedger(
+      'cancel-wait-stale-after-advance',
+      async ({ ledger, context, runId }) => {
+        const owners = createCoordinatorAuthority(context);
+        const first = await owners.acquire({
+          appId: APP_ID,
+          coordinatorId: 'first',
+          requestId: 'acquire',
+        });
+        const current = await owners.takeover({
+          appId: APP_ID,
+          coordinatorId: 'second',
+          requestId: 'takeover',
+          observedAuthority: first.authority,
+          confirmAuthorityReplacement: true,
+        });
+        const staleBound = ledger.bindCoordinatorAuthority(first.authority);
+        const currentBound = ledger.bindCoordinatorAuthority(current.authority);
+        let advanced = false;
+        const racingStaleLedger = injectLedgerMethod(
+          staleBound,
+          'requestWorkflowRunCancellation',
+          async (requestCancellation, request) => {
+            if (!advanced) {
+              advanced = true;
+              await currentBound.deliverWorkflowSignal({
+                appId: APP_ID,
+                runId,
+                signalId: 'hold',
+                deliveryId: 'successor-signal',
+                payload: { ok: true },
+                actor: ACTOR,
+              });
+            }
+            return await requestCancellation(request);
+          },
+        );
+
+        await expect(
+          requestWorkflowLedgerRunCancellation({
+            ledger: racingStaleLedger,
+            runId,
+            requestId: 'stale-cancel-after-advance',
+          }),
+        ).rejects.toThrow(CoordinatorAuthorityStaleError);
+
+        const view = await ledger.rebuildRun(runId);
+        expect(view).toMatchObject({
+          run: { status: RunStatus.RUNNING },
+          workflowCursor: {
+            disposition: WorkflowCursorDisposition.ACTIVITY_RUNNABLE,
+          },
+        });
+        expect(view?.run).not.toHaveProperty('cancellationRequest');
+      },
+      {
+        steps: [
+          { id: 'hold', kind: 'signal' },
+          {
+            id: 'work',
+            kind: 'activity',
+            activity: ACTIVITY_ID,
+            input: { kind: 'workflow-input' },
+          },
+        ],
+      },
+    );
+  });
+
+  test.each([false, true])(
+    'rebases wait cancellation onto a successor activity (same request already won: %s)',
+    async (alreadyCancelled) => {
+      await withLedger(
+        'cancel-rebase-wait-to-activity',
+        async ({ ledger, runId }) => {
+          const requestId = 'rebase-wait-to-activity-req';
+          let delivered = false;
+          const racingLedger = injectLedgerMethod(
+            ledger,
+            'requestWorkflowRunCancellation',
+            async (requestCancellation, request) => {
+              if (!delivered) {
+                delivered = true;
+                await ledger.deliverWorkflowSignal({
+                  appId: APP_ID,
+                  runId,
+                  signalId: 'hold',
+                  deliveryId: 'rebase-signal',
+                  payload: { go: true },
+                  actor: ACTOR,
+                });
+                if (alreadyCancelled) {
+                  await requestWorkflowLedgerRunCancellation({
+                    ledger,
+                    runId,
+                    requestId,
+                  });
+                }
+              }
+              return await requestCancellation(request);
+            },
+          );
+          const result = await requestWorkflowLedgerRunCancellation({
+            ledger: racingLedger,
+            runId,
+            requestId,
+          });
+          expect(result).toMatchObject({
+            applied: !alreadyCancelled,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            signalDelivered: false,
+            run: { status: RunStatus.CANCELLED },
+            workflowCursor: {
+              disposition: WorkflowCursorDisposition.CANCELLED,
+              stepId: 'work',
+            },
+            invocation: { status: InvocationStatus.CANCELLED },
+          });
+          expect(result).not.toHaveProperty('signalWait');
+          const view = await ledger.rebuildRun(runId);
+          expect(
+            view?.events.filter(
+              (/** @type {Record<string, any>} */ event) =>
+                event.type === 'workflow-cancellation-requested',
+            ),
+          ).toHaveLength(1);
+          await expect(
+            requestWorkflowLedgerRunCancellation({
+              ledger,
+              runId,
+              requestId,
+              actor: { kind: 'local', id: 'another-operator' },
+            }),
+          ).rejects.toMatchObject({
+            name: 'ExecutionLedgerTransitionConflictError',
+          });
+        },
+        {
+          steps: [
+            { id: 'hold', kind: 'signal' },
+            {
+              id: 'work',
+              kind: 'activity',
+              activity: ACTIVITY_ID,
+              input: { kind: 'workflow-input' },
+            },
+          ],
+        },
+      );
+    },
+  );
+
+  test('rebases cancellation from a completed activity onto a waiting timer', async () => {
+    await withLedger(
+      'cancel-rebase-activity-to-wait',
+      async ({ ledger, runId, created }) => {
+        /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+        let port;
+        let cancellation;
+        const racingLedger = injectLedgerMethod(
+          ledger,
+          'commitVerifiedWorkflowActivityTerminal',
+          async (commit, request) => {
+            const terminal = await commit(request);
+            cancellation = await requestWorkflowLedgerRunCancellation({
+              ledger,
+              runId,
+              requestId: 'rebase-activity-to-wait-req',
+              activeCancellationPort: port,
+              actor: OWNER_CANCELLATION.actor,
+              reason: OWNER_CANCELLATION.reason,
+            });
+            return terminal;
+          },
+        );
+
+        const outcome = await runWorkflowLedgerActivity(
+          runOptions(racingLedger, created, runId, {
+            registerActiveWorkflowCancellationPort: (candidate) => {
+              port = candidate;
+            },
+            executeAttempt: async (/** @type {ActivityStartFrame} */ start) =>
+              terminalEvidence(start, 'completed', { movedToWait: true }),
+          }),
+        );
+
+        expect(cancellation).toMatchObject({
+          applied: true,
+          outcome: 'cancellation-requested',
+          cancellationDeliveryRequired: false,
+          signalDelivered: false,
+          run: { status: RunStatus.CANCELLED },
+          workflowCursor: {
+            disposition: WorkflowCursorDisposition.CANCELLED,
+            stepId: 'hold',
+          },
+          timer: { status: 'CANCELLED' },
+        });
+        expect(cancellation).not.toHaveProperty('invocation');
+        expect(cancellation).not.toHaveProperty('attempt');
+        expect(outcome).toMatchObject({
+          disposition: 'cancelled',
+          run: { status: RunStatus.CANCELLED },
+          timer: { status: 'CANCELLED' },
+        });
+      },
+      {
+        steps: [
+          DEFINITION.steps[0],
+          { id: 'hold', kind: 'timer', delayMs: 60_000 },
+        ],
+      },
+    );
+  });
+
+  test.each([
+    {
+      race: 'a rejected signal moves only the run head',
+      steps: [{ id: 'first', kind: 'timer', delayMs: 60_000 }],
+      advance: 'reject',
+      expected: { timer: { stepId: 'first', status: 'CANCELLED' } },
+    },
+    {
+      race: 'a timer fires into a signal wait',
+      steps: [
+        { id: 'first', kind: 'timer', delayMs: 1 },
+        { id: 'next', kind: 'signal' },
+      ],
+      advance: 'fire',
+      expected: { signalWait: { stepId: 'next', status: 'CANCELLED' } },
+    },
+    {
+      race: 'a signal is consumed into a timer wait',
+      steps: [
+        { id: 'first', kind: 'signal' },
+        { id: 'next', kind: 'timer', delayMs: 60_000 },
+      ],
+      advance: 'accept',
+      expected: { timer: { stepId: 'next', status: 'CANCELLED' } },
+    },
+    {
+      race: 'the final timer completes the run',
+      steps: [{ id: 'first', kind: 'timer', delayMs: 1 }],
+      advance: 'fire',
+      expected: { timer: { stepId: 'first', status: 'FIRED' } },
+      completed: true,
+    },
+    {
+      race: 'the final signal completes the run',
+      steps: [{ id: 'first', kind: 'signal' }],
+      advance: 'accept',
+      expected: { signalWait: { stepId: 'first', status: 'CONSUMED' } },
+      completed: true,
+    },
+  ])(
+    'cancellation rereads its guard when $race',
+    async ({ race, steps, advance, expected, completed = false }) => {
+      await withLedger(
+        `cancel-race-${race}`,
+        async ({ ledger, runId, created }) => {
+          let writes = 0;
+          const racingLedger = injectLedgerMethod(
+            ledger,
+            'requestWorkflowRunCancellation',
+            async (requestCancellation, request) => {
+              writes += 1;
+              if (writes === 1) {
+                // Win after cancellation read its wait but before it wrote.
+                const { outcome } =
+                  advance === 'fire'
+                    ? await ledger.fireWorkflowTimer({
+                        runId,
+                        timerId: created.timer.timerId,
+                        actor: ACTOR,
+                      })
+                    : await ledger.deliverWorkflowSignal({
+                        appId: APP_ID,
+                        runId,
+                        signalId: advance === 'accept' ? 'first' : 'unexpected',
+                        deliveryId: 'racing-delivery',
+                        payload: {},
+                        actor: ACTOR,
+                      });
+                expect(outcome).toBe(
+                  { fire: 'fired', accept: 'accepted', reject: 'rejected' }[
+                    advance
+                  ],
+                );
+              }
+              return await requestCancellation(request);
+            },
+          );
+          const result = await requestWorkflowLedgerRunCancellation({
+            ledger: racingLedger,
+            runId,
+            requestId: 'cancel-raced-wait',
+          });
+
+          expect(result).toMatchObject({
+            applied: !completed,
+            outcome: completed
+              ? 'terminal-authoritative'
+              : 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            signalDelivered: false,
+            run: {
+              status: completed ? RunStatus.COMPLETED : RunStatus.CANCELLED,
+            },
+            ...expected,
+          });
+          expect(
+            ['timer', 'signalWait', 'invocation'].filter(
+              (activation) => activation in result,
+            ),
+          ).toEqual(Object.keys(expected));
+          expect(writes).toBe(completed ? 1 : 2);
+          expect((await listReadyWork(ledger)).items).toEqual([]);
+          expect(
+            (await ledger.getEvents(runId)).filter(
+              (/** @type {Record<string, any>} */ event) =>
+                event.type === 'workflow-cancellation-requested',
+            ),
+          ).toHaveLength(completed ? 0 : 1);
+        },
+        /** @type {WorkflowDefinition} */ ({ steps }),
+      );
+    },
+  );
+
   test('refuses to persist fresh STARTED cancellation without its exact live port', async () => {
     await withLedger(
       'cancel-started-without-port',
@@ -1871,6 +2282,81 @@ describe('workflow ledger activity runner', () => {
       TWO_STEP_DEFINITION,
     );
   });
+
+  test.each([
+    { id: 'delay', kind: 'timer', delayMs: 60_000 },
+    { id: 'approval', kind: 'signal' },
+  ])(
+    'a live port cancels the $kind wait its finished attempt opened without signalling the attempt',
+    async (wait) => {
+      await withLedger(
+        `port-cancels-next-${wait.kind}`,
+        async ({ ledger, runId, created }) => {
+          /** @type {import('../../src/core/runtime/workflow-ledger-run.js').WorkflowLedgerActiveCancellationPort | undefined} */
+          let port;
+          /** @type {AbortSignal | undefined} */
+          let attemptSignal;
+          let cancellation;
+          const racingLedger = injectLedgerMethod(
+            ledger,
+            'commitVerifiedWorkflowActivityTerminal',
+            async (commit, request) => {
+              const terminal = await commit(request);
+              cancellation = await port?.requestCancellation({
+                requestId: 'cancel-next-wait',
+              });
+              return terminal;
+            },
+          );
+          const outcome = await runWorkflowLedgerActivity(
+            runOptions(racingLedger, created, runId, {
+              ownerCancellation: OWNER_CANCELLATION,
+              registerActiveWorkflowCancellationPort: (candidate) => {
+                port = candidate;
+              },
+              executeAttempt: async (
+                /** @type {ActivityStartFrame} */ start,
+                /** @type {{signal: AbortSignal}} */ { signal },
+              ) => {
+                attemptSignal = signal;
+                return terminalEvidence(start, 'completed');
+              },
+            }),
+          );
+
+          const activation = {
+            [wait.kind === 'timer' ? 'timer' : 'signalWait']: {
+              stepId: wait.id,
+              status: 'CANCELLED',
+            },
+          };
+          expect(cancellation).toMatchObject({
+            applied: true,
+            outcome: 'cancellation-requested',
+            cancellationDeliveryRequired: false,
+            signalDelivered: false,
+            run: { status: RunStatus.CANCELLED },
+            ...activation,
+          });
+          // The earlier activity stays completed and is not reported here.
+          expect(cancellation).not.toHaveProperty('invocation');
+          expect(cancellation).not.toHaveProperty('attempt');
+          expect(attemptSignal?.aborted).toBe(false);
+          expect(outcome).toMatchObject({
+            disposition: 'cancelled',
+            ...activation,
+          });
+          expect(await ledger.rebuildRun(runId)).toMatchObject({
+            invocations: [{ status: InvocationStatus.COMPLETED }],
+            attempts: [{ status: AttemptStatus.COMPLETED }],
+          });
+        },
+        /** @type {WorkflowDefinition} */ ({
+          steps: [...DEFINITION.steps, wait],
+        }),
+      );
+    },
+  );
 
   test('a lost cancellation response never sends the physical signal on replay', async () => {
     await withLedger(

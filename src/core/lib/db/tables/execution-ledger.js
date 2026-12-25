@@ -350,7 +350,7 @@ const WORKFLOW_ATTEMPT_UNCERTAINTY_REASON_RESERVE = Object.freeze({
  * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', receipt?: Record<string, any>, run: Record<string, any>, invocation: Record<string, any>, attempt?: Record<string, any>}} ManualCancellationResult
  */
 /**
- * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', cancellationDeliveryRequired: boolean, receipt?: Record<string, any>, run: Record<string, any>, workflowCursor: Record<string, any>, invocation: Record<string, any>, attempt?: Record<string, any>}} WorkflowCancellationResult
+ * @typedef {{applied: boolean, outcome: 'cancellation-requested'|'terminal-authoritative'|'outcome-uncertain', cancellationDeliveryRequired: boolean, receipt?: Record<string, any>, run: Record<string, any>, workflowCursor: Record<string, any>, invocation?: Record<string, any>, timer?: Record<string, any>, signalWait?: Record<string, any>, attempt?: Record<string, any>}} WorkflowCancellationResult
  */
 
 /**
@@ -10202,13 +10202,14 @@ function cancellationNoMutationResult(state, invocation, attempt, outcome) {
 /**
  * Return a cursor-aware no-mutation cancellation result for an aggregate
  * whose terminal or retired-unknown state already won the run-head race.
+ * Always project the current cursor's activation rather than a caller's
+ * possibly stale pre-transition guard.
  * @param {Record<string, any>} state - Verified folded workflow state.
- * @param {Record<string, any>} invocation - Current cursor-bound invocation.
- * @param {Record<string, any> | undefined} attempt - Current generation attempt.
  * @returns {WorkflowCancellationResult} - Current terminal or unknown authority.
  */
-function workflowCancellationNoMutationResult(state, invocation, attempt) {
-  if (!state.workflowCursor) {
+function workflowCancellationNoMutationResult(state) {
+  const cursor = state.workflowCursor;
+  if (!cursor) {
     throw new ExecutionLedgerProjectionError(
       state.run.runId,
       'workflow cancellation result cursor is unavailable',
@@ -10223,16 +10224,56 @@ function workflowCancellationNoMutationResult(state, invocation, attempt) {
         : 'terminal-authoritative',
     cancellationDeliveryRequired: false,
     run: cloneJsonObject(state.run, 'run result'),
-    workflowCursor: cloneJsonObject(
-      state.workflowCursor,
-      'workflow cursor result',
-    ),
-    invocation: cloneJsonObject(invocation, 'invocation result'),
+    workflowCursor: cloneJsonObject(cursor, 'workflow cursor result'),
   };
-  if (attempt) {
-    result.attempt = cloneJsonObject(attempt, 'attempt result');
+  if (Object.prototype.hasOwnProperty.call(cursor, 'invocationId')) {
+    const invocation = state.invocations.get(cursor.invocationId);
+    if (!invocation) {
+      throw new ExecutionLedgerProjectionError(
+        state.run.runId,
+        'workflow cancellation result invocation is unavailable',
+      );
+    }
+    result.invocation = cloneJsonObject(invocation, 'invocation result');
+    const attempt = getCurrentGenerationAttempt(
+      state,
+      invocation,
+      state.run.runId,
+    );
+    if (attempt) {
+      result.attempt = cloneJsonObject(attempt, 'attempt result');
+    }
+    return result;
   }
-  return result;
+  if (Object.prototype.hasOwnProperty.call(cursor, 'timerId')) {
+    const timer = state.timers.get(cursor.timerId);
+    if (!timer) {
+      throw new ExecutionLedgerProjectionError(
+        state.run.runId,
+        'workflow cancellation result timer is unavailable',
+      );
+    }
+    result.timer = cloneJsonObject(timer, 'workflow cancellation timer result');
+    return result;
+  }
+  if (Object.prototype.hasOwnProperty.call(cursor, 'signalWaitId')) {
+    const signalWait = state.signalWaits.get(cursor.signalWaitId);
+    if (!signalWait) {
+      throw new ExecutionLedgerProjectionError(
+        state.run.runId,
+        'workflow cancellation result signal wait is unavailable',
+      );
+    }
+    result.signalWait = cloneJsonObject(
+      signalWait,
+      'workflow cancellation signal wait result',
+    );
+    return result;
+  }
+  throw new ExecutionLedgerProjectionError(
+    state.run.runId,
+    'workflow cancellation result activation is unavailable',
+  );
 }
 
 /**
@@ -11354,10 +11395,178 @@ export function createExecutionLedger({
   }
 
   /**
+   * Classify a durable workflow state that already settles run-level
+   * cancellation without a new append: an already-retained first-wins request,
+   * or a terminal or retired-unknown run. Always checks and returns the
+   * current cursor's activation rather than a caller's possibly stale
+   * pre-transition activation identity.
+   * @param {Record<string, any>} durableState - Fresh verified workflow fold.
+   * @param {{common: {runId: string, transitionId: string, expectedVersion: number, actor: {kind: string, id: string}, observedAt: number, coordinatorEpoch: number}, requestId: string, reason: Record<string, any>, requestDigest: string}} request - Normalized caller cancellation request.
+   * @returns {Promise<WorkflowCancellationResult | undefined>} - Authoritative no-append result, if settled.
+   */
+  async function classifyDurableWorkflowCancellation(durableState, request) {
+    if (
+      durableState.run.trigger?.kind !== 'workflow' ||
+      !durableState.workflowCursor
+    ) {
+      throw new ExecutionLedgerConflictError(
+        request.common.runId,
+        'requestWorkflowRunCancellation requires a workflow run',
+      );
+    }
+    const cursor = durableState.workflowCursor;
+    const retainedRequest = durableState.run.cancellationRequest;
+    if (retainedRequest) {
+      if (Object.prototype.hasOwnProperty.call(cursor, 'invocationId')) {
+        const cursorInvocation = durableState.invocations.get(
+          cursor.invocationId,
+        );
+        const cursorAttempt = cursorInvocation
+          ? getCurrentGenerationAttempt(
+              durableState,
+              cursorInvocation,
+              request.common.runId,
+            )
+          : undefined;
+        const attemptHasRequest = Boolean(
+          cursorAttempt &&
+          Object.prototype.hasOwnProperty.call(
+            cursorAttempt,
+            'cancellationRequest',
+          ),
+        );
+        if (
+          !cursorInvocation ||
+          !hasSameCanonicalJson(
+            cursorInvocation.cancellationRequest,
+            retainedRequest,
+          ) ||
+          (attemptHasRequest &&
+            !hasSameCanonicalJson(
+              cursorAttempt?.cancellationRequest,
+              retainedRequest,
+            )) ||
+          (!attemptHasRequest &&
+            cursorAttempt &&
+            cursorAttempt.status !== AttemptStatus.ABANDONED)
+        ) {
+          throw new ExecutionLedgerProjectionError(
+            request.common.runId,
+            'retained workflow cancellation request projection mismatch',
+          );
+        }
+      } else if (Object.prototype.hasOwnProperty.call(cursor, 'timerId')) {
+        const cursorTimer = durableState.timers.get(cursor.timerId);
+        if (
+          !cursorTimer ||
+          !hasSameCanonicalJson(
+            cursorTimer.cancellationRequest,
+            retainedRequest,
+          )
+        ) {
+          throw new ExecutionLedgerProjectionError(
+            request.common.runId,
+            'retained workflow cancellation request projection mismatch',
+          );
+        }
+      } else if (Object.prototype.hasOwnProperty.call(cursor, 'signalWaitId')) {
+        const cursorSignalWait = durableState.signalWaits.get(
+          cursor.signalWaitId,
+        );
+        if (
+          !cursorSignalWait ||
+          !hasSameCanonicalJson(
+            cursorSignalWait.cancellationRequest,
+            retainedRequest,
+          )
+        ) {
+          throw new ExecutionLedgerProjectionError(
+            request.common.runId,
+            'retained workflow cancellation request projection mismatch',
+          );
+        }
+      } else {
+        throw new ExecutionLedgerProjectionError(
+          request.common.runId,
+          'retained workflow cancellation request projection mismatch',
+        );
+      }
+
+      const retainedReceipt = await getTransitionReceipt(
+        db,
+        resolvedTableName,
+        request.common.runId,
+        retainedRequest.transitionId,
+      );
+      if (
+        !retainedReceipt ||
+        retainedReceipt.type !== 'workflow-cancellation-requested'
+      ) {
+        throw new ExecutionLedgerProjectionError(
+          request.common.runId,
+          'retained workflow cancellation request receipt missing',
+        );
+      }
+      if (
+        request.requestId === retainedRequest.requestId &&
+        (!hasSameCanonicalJson(request.common.actor, retainedRequest.actor) ||
+          !hasSameCanonicalJson(request.reason, retainedRequest.reason))
+      ) {
+        throw new ExecutionLedgerTransitionConflictError(
+          request.common.runId,
+          request.common.transitionId,
+        );
+      }
+      if (request.common.transitionId === retainedRequest.transitionId) {
+        assertMatchingReceipt(
+          durableState,
+          retainedReceipt,
+          request.requestDigest,
+        );
+      }
+      const replayed = await existingTransitionResult(
+        durableState,
+        /** @type {Record<string, any>} */ (retainedReceipt),
+      );
+      const replayedInvocation = replayed.invocation
+        ? durableState.invocations.get(replayed.invocation.invocationId)
+        : undefined;
+      const replayedAttempt =
+        !replayed.attempt && replayedInvocation
+          ? getCurrentGenerationAttempt(
+              durableState,
+              replayedInvocation,
+              request.common.runId,
+            )
+          : undefined;
+      return /** @type {WorkflowCancellationResult} */ ({
+        ...replayed,
+        ...(replayedAttempt
+          ? {
+              attempt: cloneJsonObject(
+                replayedAttempt,
+                'workflow cancellation attempt result',
+              ),
+            }
+          : {}),
+        outcome: 'cancellation-requested',
+        cancellationDeliveryRequired: false,
+      });
+    }
+    if (
+      TERMINAL_RUN_STATUSES.has(durableState.run.status) ||
+      durableState.run.status === RunStatus.RETIRED_UNKNOWN
+    ) {
+      return workflowCancellationNoMutationResult(durableState);
+    }
+    return undefined;
+  }
+
+  /**
    * Cancel a timer or signal wait without inventing an activity invocation.
    * @param {Record<string, any>} value - Normalized public request.
-   * @param {Record<string, any>} common - Normalized transition coordinates.
-   * @returns {Promise<Record<string, any>>} - Durable cancellation result.
+   * @param {{runId: string, transitionId: string, expectedVersion: number, actor: {kind: string, id: string}, observedAt: number, coordinatorEpoch: number}} common - Normalized transition coordinates.
+   * @returns {Promise<WorkflowCancellationResult>} - Durable cancellation result.
    */
   async function requestWorkflowWaitCancellation(value, common) {
     const hasTimer = Object.prototype.hasOwnProperty.call(value, 'timerId');
@@ -11383,6 +11592,14 @@ export function createExecutionLedger({
     ) {
       throw new TypeError(
         'requestWorkflowRunCancellation waiting activation must not include activity fencing fields.',
+      );
+    }
+    const mismatchedVersionField = hasTimer
+      ? 'expectedSignalWaitVersion'
+      : 'expectedTimerVersion';
+    if (Object.prototype.hasOwnProperty.call(value, mismatchedVersionField)) {
+      throw new TypeError(
+        `requestWorkflowRunCancellation waiting activation must not include ${mismatchedVersionField}.`,
       );
     }
     if (common.coordinatorEpoch !== 0) {
@@ -11439,47 +11656,26 @@ export function createExecutionLedger({
       'workflow-cancellation-requested',
       digestValue,
     );
+    const classificationInput = {
+      common,
+      requestId,
+      reason,
+      requestDigest,
+    };
     const state = await readVerifiedRun(common.runId);
     if (!state) throw new ExecutionLedgerNotFoundError(common.runId);
-    if (state.run.trigger?.kind !== 'workflow' || !state.workflowCursor) {
+    const settled = await classifyDurableWorkflowCancellation(
+      state,
+      classificationInput,
+    );
+    if (settled) return settled;
+    const cursor = state.workflowCursor;
+    if (!cursor) {
       throw new ExecutionLedgerConflictError(
         common.runId,
         'requestWorkflowRunCancellation requires a workflow run',
       );
     }
-    const retained = state.run.cancellationRequest;
-    if (retained) {
-      const receipt = await getTransitionReceipt(
-        db,
-        resolvedTableName,
-        common.runId,
-        retained.transitionId,
-      );
-      if (!receipt) {
-        throw new ExecutionLedgerProjectionError(
-          common.runId,
-          'retained waiting cancellation receipt missing',
-        );
-      }
-      if (retained.transitionId === common.transitionId) {
-        assertMatchingReceipt(state, receipt, requestDigest);
-      } else if (
-        retained.requestId === requestId &&
-        (!hasSameCanonicalJson(retained.actor, common.actor) ||
-          !hasSameCanonicalJson(retained.reason, reason))
-      ) {
-        throw new ExecutionLedgerTransitionConflictError(
-          common.runId,
-          common.transitionId,
-        );
-      }
-      return {
-        ...(await existingTransitionResult(state, receipt)),
-        outcome: 'cancellation-requested',
-        cancellationDeliveryRequired: false,
-      };
-    }
-    const cursor = state.workflowCursor;
     const activation = hasTimer
       ? state.timers.get(activationId)
       : state.signalWaits.get(activationId);
@@ -11498,32 +11694,6 @@ export function createExecutionLedger({
       activation.version !== expectedActivationVersion ||
       !hasSameCanonicalJson(workflowCursorGuard(cursor), guard)
     ) {
-      if (
-        TERMINAL_RUN_STATUSES.has(state.run.status) ||
-        state.run.status === RunStatus.RETIRED_UNKNOWN
-      ) {
-        return {
-          applied: false,
-          outcome:
-            state.run.status === RunStatus.RETIRED_UNKNOWN
-              ? 'outcome-uncertain'
-              : 'terminal-authoritative',
-          cancellationDeliveryRequired: false,
-          run: cloneJsonObject(state.run, 'workflow cancellation run result'),
-          workflowCursor: cloneJsonObject(
-            cursor,
-            'workflow cancellation cursor result',
-          ),
-          ...(activation
-            ? {
-                [hasTimer ? 'timer' : 'signalWait']: cloneJsonObject(
-                  activation,
-                  'workflow cancellation activation result',
-                ),
-              }
-            : {}),
-        };
-      }
       throw new ExecutionLedgerConflictError(
         common.runId,
         'workflow waiting activation is not current',
@@ -11585,29 +11755,42 @@ export function createExecutionLedger({
         [hasTimer ? 'timer' : 'signalWait']: nextActivation,
       },
     );
-    const result = await appendOrReplay(
-      /** @type {any} */ ({
-        state,
-        runId: common.runId,
-        transitionId: common.transitionId,
-        requestDigest,
-        event,
-        nextRun,
-        nextInvocation: undefined,
-        nextWorkflowCursor,
-        ...(hasTimer
-          ? { currentTimer: activation, nextTimer: nextActivation }
-          : {
-              currentSignalWait: activation,
-              nextSignalWait: nextActivation,
-            }),
-      }),
-    );
-    return {
+    let result;
+    try {
+      result = await appendOrReplay(
+        /** @type {any} */ ({
+          state,
+          runId: common.runId,
+          transitionId: common.transitionId,
+          requestDigest,
+          event,
+          nextRun,
+          nextInvocation: undefined,
+          nextWorkflowCursor,
+          ...(hasTimer
+            ? { currentTimer: activation, nextTimer: nextActivation }
+            : {
+                currentSignalWait: activation,
+                nextSignalWait: nextActivation,
+              }),
+        }),
+      );
+    } catch (error) {
+      if (!(error instanceof ExecutionLedgerConflictError)) throw error;
+      const racedState = await readVerifiedRun(common.runId);
+      if (!racedState) throw error;
+      const raced = await classifyDurableWorkflowCancellation(
+        racedState,
+        classificationInput,
+      );
+      if (raced) return raced;
+      throw error;
+    }
+    return /** @type {WorkflowCancellationResult} */ ({
       ...result,
       outcome: 'cancellation-requested',
       cancellationDeliveryRequired: false,
-    };
+    });
   }
 
   /**
@@ -16897,8 +17080,14 @@ export function createExecutionLedger({
       Object.prototype.hasOwnProperty.call(value, 'timerId') ||
       Object.prototype.hasOwnProperty.call(value, 'signalWaitId')
     ) {
-      return /** @type {any} */ (
-        await requestWorkflowWaitCancellation(value, common)
+      return await requestWorkflowWaitCancellation(value, common);
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(value, 'expectedTimerVersion') ||
+      Object.prototype.hasOwnProperty.call(value, 'expectedSignalWaitVersion')
+    ) {
+      throw new TypeError(
+        'requestWorkflowRunCancellation activity activation must not include wait version fields.',
       );
     }
     const invocationId = assertOpaqueId(
@@ -16946,172 +17135,64 @@ export function createExecutionLedger({
           'requestWorkflowRunCancellation.fencingToken',
         )
       : undefined;
-
-    /**
-     * @param {Record<string, any>} durableState - Fresh verified state.
-     * @returns {Promise<{cursor: Record<string, any>, invocation: Record<string, any>, currentAttempt?: Record<string, any>, result?: WorkflowCancellationResult}>} - Current authority and optional no-append result.
-     */
-    async function classifyDurableCancellation(durableState) {
-      if (
-        durableState.run.trigger?.kind !== 'workflow' ||
-        !durableState.workflowCursor
-      ) {
-        throw new ExecutionLedgerConflictError(
-          common.runId,
-          'requestWorkflowRunCancellation requires a workflow run',
-        );
-      }
-      const cursor = durableState.workflowCursor;
-      const durableInvocation = durableState.invocations.get(invocationId);
-      if (!durableInvocation) {
-        throw new ExecutionLedgerConflictError(
-          common.runId,
-          'workflow invocation does not exist',
-        );
-      }
-      const durableAttempt = getCurrentGenerationAttempt(
-        durableState,
-        durableInvocation,
-        common.runId,
-      );
-      const retainedRequest = durableState.run.cancellationRequest;
-      if (retainedRequest) {
-        const attemptHasRequest = Boolean(
-          durableAttempt &&
-          Object.prototype.hasOwnProperty.call(
-            durableAttempt,
-            'cancellationRequest',
-          ),
-        );
-        if (
-          !hasSameCanonicalJson(
-            durableInvocation.cancellationRequest,
-            retainedRequest,
-          ) ||
-          (attemptHasRequest &&
-            !hasSameCanonicalJson(
-              durableAttempt?.cancellationRequest,
-              retainedRequest,
-            )) ||
-          (!attemptHasRequest &&
-            durableAttempt &&
-            durableAttempt.status !== AttemptStatus.ABANDONED)
-        ) {
-          throw new ExecutionLedgerProjectionError(
-            common.runId,
-            'retained workflow cancellation request projection mismatch',
-          );
-        }
-        const retainedReceipt = await getTransitionReceipt(
-          db,
-          resolvedTableName,
-          common.runId,
-          retainedRequest.transitionId,
-        );
-        if (
-          !retainedReceipt ||
-          retainedReceipt.type !== 'workflow-cancellation-requested'
-        ) {
-          throw new ExecutionLedgerProjectionError(
-            common.runId,
-            'retained workflow cancellation request receipt missing',
-          );
-        }
-        if (
-          requestId === retainedRequest.requestId &&
-          (!hasSameCanonicalJson(common.actor, retainedRequest.actor) ||
-            !hasSameCanonicalJson(reason, retainedRequest.reason))
-        ) {
-          throw new ExecutionLedgerTransitionConflictError(
-            common.runId,
-            common.transitionId,
-          );
-        }
-        if (common.transitionId === retainedRequest.transitionId) {
-          const replayedRequestDigest = createTransitionRequestDigest(
-            'workflow-cancellation-requested',
-            {
-              runId: common.runId,
-              activation: {
-                kind: 'activity',
-                invocationId,
-                expectedGeneration,
-              },
-              cursor: guard,
-              expectedVersion: common.expectedVersion,
-              transitionId: common.transitionId,
-              requestId,
-              reason,
-              actor: common.actor,
-              coordinatorEpoch: common.coordinatorEpoch,
-              ...(requestedAttemptId !== undefined &&
-              requestedFencingToken !== undefined
-                ? {
-                    attemptId: requestedAttemptId,
-                    fencingToken: requestedFencingToken,
-                  }
-                : {}),
-            },
-          );
-          if (retainedReceipt.request_digest !== replayedRequestDigest) {
-            throw new ExecutionLedgerTransitionConflictError(
-              common.runId,
-              common.transitionId,
-            );
-          }
-        }
-        const replayed = await existingTransitionResult(
-          durableState,
-          /** @type {Record<string, any>} */ (retainedReceipt),
-        );
-        return {
-          cursor,
-          invocation: durableInvocation,
-          ...(durableAttempt ? { currentAttempt: durableAttempt } : {}),
-          result: /** @type {WorkflowCancellationResult} */ ({
-            ...replayed,
-            ...(replayed.attempt || !durableAttempt
-              ? {}
-              : {
-                  attempt: cloneJsonObject(
-                    durableAttempt,
-                    'workflow cancellation attempt result',
-                  ),
-                }),
-            outcome: 'cancellation-requested',
-            cancellationDeliveryRequired: false,
-          }),
-        };
-      }
-      if (
-        TERMINAL_RUN_STATUSES.has(durableState.run.status) ||
-        durableState.run.status === RunStatus.RETIRED_UNKNOWN
-      ) {
-        return {
-          cursor,
-          invocation: durableInvocation,
-          ...(durableAttempt ? { currentAttempt: durableAttempt } : {}),
-          result: workflowCancellationNoMutationResult(
-            durableState,
-            durableInvocation,
-            durableAttempt,
-          ),
-        };
-      }
-      return {
-        cursor,
-        invocation: durableInvocation,
-        ...(durableAttempt ? { currentAttempt: durableAttempt } : {}),
-      };
-    }
+    const requestDigest = createTransitionRequestDigest(
+      'workflow-cancellation-requested',
+      {
+        runId: common.runId,
+        activation: {
+          kind: 'activity',
+          invocationId,
+          expectedGeneration,
+        },
+        cursor: guard,
+        expectedVersion: common.expectedVersion,
+        transitionId: common.transitionId,
+        requestId,
+        reason,
+        actor: common.actor,
+        coordinatorEpoch: common.coordinatorEpoch,
+        ...(requestedAttemptId !== undefined &&
+        requestedFencingToken !== undefined
+          ? {
+              attemptId: requestedAttemptId,
+              fencingToken: requestedFencingToken,
+            }
+          : {}),
+      },
+    );
+    const classificationInput = {
+      common,
+      requestId,
+      reason,
+      requestDigest,
+    };
 
     const state = await readVerifiedRun(common.runId);
     if (!state) throw new ExecutionLedgerNotFoundError(common.runId);
-    const classified = await classifyDurableCancellation(state);
-    if (classified.result) return classified.result;
-    const cursor = classified.cursor;
-    const invocation = classified.invocation;
-    const currentAttempt = classified.currentAttempt;
+    const settled = await classifyDurableWorkflowCancellation(
+      state,
+      classificationInput,
+    );
+    if (settled) return settled;
+    const cursor = state.workflowCursor;
+    if (!cursor) {
+      throw new ExecutionLedgerConflictError(
+        common.runId,
+        'requestWorkflowRunCancellation requires a workflow run',
+      );
+    }
+    const invocation = state.invocations.get(invocationId);
+    if (!invocation) {
+      throw new ExecutionLedgerConflictError(
+        common.runId,
+        'workflow invocation does not exist',
+      );
+    }
+    const currentAttempt = getCurrentGenerationAttempt(
+      state,
+      invocation,
+      common.runId,
+    );
     if (state.head.version !== common.expectedVersion) {
       throw new ExecutionLedgerConflictError(common.runId, 'stale run version');
     }
@@ -17219,30 +17300,6 @@ export function createExecutionLedger({
       actor: common.actor,
       reason,
     };
-    const requestDigest = createTransitionRequestDigest(
-      'workflow-cancellation-requested',
-      {
-        runId: common.runId,
-        activation: {
-          kind: 'activity',
-          invocationId,
-          expectedGeneration,
-        },
-        cursor: guard,
-        expectedVersion: common.expectedVersion,
-        transitionId: common.transitionId,
-        requestId,
-        reason,
-        actor: common.actor,
-        coordinatorEpoch: common.coordinatorEpoch,
-        ...(currentAttempt
-          ? {
-              attemptId: currentAttempt.attemptId,
-              fencingToken: currentAttempt.fencingToken,
-            }
-          : {}),
-      },
-    );
     const sequence = state.head.sequence + 1;
     const terminalizes = isRunnable || isClaimed;
     const nextRun = {
@@ -17328,8 +17385,11 @@ export function createExecutionLedger({
       if (!(error instanceof ExecutionLedgerConflictError)) throw error;
       const racedState = await readVerifiedRun(common.runId);
       if (!racedState) throw error;
-      const raced = await classifyDurableCancellation(racedState);
-      if (raced.result) return raced.result;
+      const raced = await classifyDurableWorkflowCancellation(
+        racedState,
+        classificationInput,
+      );
+      if (raced) return raced;
       throw error;
     }
     const beforeDeadline =

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { CoordinatorAuthorityStaleError } from '../lib/db/tables/coordinator-authority.js';
 import {
   AttemptStatus,
   ExecutionLedgerConflictError,
@@ -644,8 +645,7 @@ async function persistWorkflowLedgerRunCancellation(options) {
       return nonAppliedCancellationResult(current, 'owner-not-ready');
     }
 
-    const attempt = current.attempt;
-    const invocation = current.invocation;
+    const { attempt, invocation, timer, signalWait } = current;
     try {
       const result = await options.ledger.requestWorkflowRunCancellation({
         runId: options.runId,
@@ -655,6 +655,15 @@ async function persistWorkflowLedgerRunCancellation(options) {
         requestId: options.requestId,
         reason: options.reason,
         actor: options.actor,
+        ...(timer
+          ? { timerId: timer.timerId, expectedTimerVersion: timer.version }
+          : {}),
+        ...(signalWait
+          ? {
+              signalWaitId: signalWait.signalWaitId,
+              expectedSignalWaitVersion: signalWait.version,
+            }
+          : {}),
         ...(invocation
           ? {
               invocationId: invocation.invocationId,
@@ -669,11 +678,24 @@ async function persistWorkflowLedgerRunCancellation(options) {
             }
           : {}),
       });
+      if (
+        result.applied === false &&
+        result.outcome === 'cancellation-requested'
+      ) {
+        const durable = await readCurrentWorkflow(
+          options.ledger,
+          options.runId,
+        );
+        if (durable?.run.cancellationRequest) {
+          return retainedCancellationResult(durable, options);
+        }
+      }
       return /** @type {WorkflowLedgerCancellationResult} */ ({
         ...result,
         signalDelivered: false,
       });
     } catch (error) {
+      if (error instanceof CoordinatorAuthorityStaleError) throw error;
       let durable;
       try {
         durable = await readCurrentWorkflow(options.ledger, options.runId);
@@ -688,6 +710,18 @@ async function persistWorkflowLedgerRunCancellation(options) {
           [error],
           `Workflow run disappeared while cancellation was being persisted: ${options.runId}.`,
         );
+      }
+      // A concurrent retry of this public request can win on a newer cursor.
+      // Its ledger digest includes the new guard. Reconcile only that request;
+      // retainedCancellationResult still checks transition, actor and reason.
+      if (error instanceof ExecutionLedgerTransitionConflictError) {
+        if (
+          durable.run.version !== current.run.version &&
+          durable.run.cancellationRequest?.requestId === options.requestId
+        ) {
+          return retainedCancellationResult(durable, options);
+        }
+        throw error;
       }
       if (
         error instanceof ExecutionLedgerConflictError ||
@@ -711,8 +745,8 @@ async function persistWorkflowLedgerRunCancellation(options) {
 }
 
 /**
- * Request durable run-level workflow cancellation. RUNNABLE, CLAIMED, and
- * uncertain work can be changed without a live physical owner. A fresh
+ * Request durable run-level workflow cancellation. Timer and signal waits,
+ * RUNNABLE, CLAIMED, and uncertain work need no live physical owner. A fresh
  * STARTED attempt requires its exact active port, which persists the request
  * before delivering the retained reason to the one-shot worker.
  * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, requestId: string, activeCancellationPort?: WorkflowLedgerActiveCancellationPort, actor?: {kind: string, id: string}, reason?: {code: string, name: string, message: string, details: Record<string, any>}}} options - Run-level cancellation command.
