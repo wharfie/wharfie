@@ -199,7 +199,7 @@ export const finish = async (input: unknown) => ({ label, input });
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /usage: program <name>/u);
   const list = runCommand(executable, ['wharfie', 'list', '--json'], run);
-  assert.equal(JSON.parse(list.stdout).runs.length, 1);
+  assert.equal(JSON.parse(list.stdout).items.length, 1);
   assert.deepEqual(
     readdirSync(temporary, { recursive: true })
       .map(String)

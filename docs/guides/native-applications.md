@@ -103,8 +103,8 @@ Your program gets the caller's arguments, environment, working directory and
 standard streams. The executable exits with the same status or signal.
 Arguments must be valid UTF-8.
 
-Two leading words are not passed on. `wharfie` selects operator commands, and
-the embedded Node consumes arguments that start with `--node-options=`.
+Two things are not passed on. A leading `wharfie` selects operator commands, and
+the embedded Node removes any argument that starts with `--node-options=`.
 
 Your program runs as a child of the packaged executable:
 
