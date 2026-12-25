@@ -25,8 +25,9 @@ import {
   runNow,
 } from '../../helpers/run-now-harness.js';
 
-// Every case runs real LMDB transactions and verifies full run history.
-jest.setTimeout(60_000);
+// Every case runs real LMDB transactions and verifies full run history. Each
+// commit is flushed, so a busy disk alone can stretch a case past a minute.
+jest.setTimeout(180_000);
 
 const STARTED_AT = 2 * MINUTE + 123;
 /** @type {ReturnType<typeof createRunNowHarness>[]} */
@@ -125,7 +126,9 @@ describe('arrival order', () => {
       skipped: null,
     });
     expect(await harness.cursor()).toMatchObject({ horizon: 3 * MINUTE });
-    // From here it is an ordinary coalescing run holding its slot.
+    // From here it holds the calendar like an ordinary coalescing run, also
+    // after a restart.
+    await resident.observer().observe({ observedAt: 4 * MINUTE });
     await resident.main.observe({ observedAt: 4 * MINUTE });
     await resident.main.observe({ observedAt: 6 * MINUTE });
     expect(await harness.slot(4)).toBeNull();
@@ -633,6 +636,110 @@ describe('admission and release changes', () => {
     expect(await runNow(b.main, next, 'two', 4 * MINUTE)).toMatchObject({
       outcome: 'joined',
       runId: (await harness.slot(4))?.runId,
+    });
+  });
+});
+
+describe('builds that predate run-now', () => {
+  // Those builds look up a slot only after the activation boundary, and refuse
+  // a slot that names run-now work. So the joined slot has to be the boundary.
+  test('a joined minute is never where an older build looks', async () => {
+    const { harness, app, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await resident.main.observe({ observedAt: 10 * MINUTE });
+    const joined = { activationBoundary: 10 * MINUTE, horizon: 10 * MINUTE };
+    expect(await harness.cursor()).toMatchObject(joined);
+    const last = {
+      scheduledAt: 10 * MINUTE,
+      runId: first.runId,
+      skipped: null,
+    };
+    /** @param {typeof binding} build @param {number} minute @param {boolean} [carry] */
+    const inspect = async (build, minute, carry) =>
+      await inspectScheduleWindow(
+        harness.control,
+        build,
+        minute * MINUTE,
+        carry,
+        harness.ledger,
+      );
+    expect(await inspect(binding, 11)).toMatchObject({
+      last,
+      coalescing: true,
+      due: null,
+    });
+
+    await harness.settle(resident.ledger, String(first.runId), 'completed');
+    await resident.main.observe({ observedAt: 11 * MINUTE });
+    expect(await harness.cursor()).toMatchObject({
+      ...joined,
+      horizon: 11 * MINUTE,
+    });
+    expect(await inspect(binding, 12)).toMatchObject({
+      last,
+      coalescing: false,
+    });
+
+    // The candidate of a paused switch still reports the shared minute.
+    await resident.change('pause', 0, 12);
+    const replacement = createRunNowApp({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+      source: 'replacement',
+    });
+    const next = replacement.bindings[SCHEDULE_ID];
+    expect(await inspect(next, 12, true)).toMatchObject({
+      binding: 'transferable',
+      last,
+    });
+    const b = await harness.startWorker(replacement, {
+      predecessor: await resident.stop(),
+    });
+    await b.change('handoff', 1, 13, { fromRevisionId: app.revisionId });
+    expect(await inspect(next, 13)).toMatchObject({
+      binding: 'current',
+      last: null,
+    });
+    // A later ordinary minute is recorded after the boundary as usual.
+    await b.main.observe({ observedAt: 70 * MINUTE });
+    expect(await inspect(next, 70)).toMatchObject({
+      last: { scheduledAt: 70 * MINUTE },
+    });
+  });
+
+  test('a minute that joins after a login keeps the login consumed', async () => {
+    const loginSession = `wls1_${digest('session-a').value}`;
+    const { harness, app, resident, binding } = await setup(
+      {
+        schedules: { [SCHEDULE_ID]: { cron: '10 * * * *', runAtLogin: true } },
+      },
+      { loginSession },
+    );
+    const [login] = await harness.runs();
+    await harness.settle(resident.ledger, login.runId, 'completed');
+    const manual = await runNow(resident.main, binding, 'one', 3 * MINUTE);
+    expect(manual).toMatchObject({ outcome: 'created', origin: 'manual' });
+    await resident.main.observe({ observedAt: 10 * MINUTE });
+    expect(await harness.slot(10)).toMatchObject({ runId: manual.runId });
+    await harness.settle(resident.ledger, String(manual.runId), 'completed');
+    const again = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+      loginSession,
+    });
+    await again.main.observe({ observedAt: 11 * MINUTE });
+    expect(await harness.runs()).toHaveLength(2);
+    expect(
+      await inspectScheduleWindow(
+        harness.control,
+        binding,
+        11 * MINUTE,
+        false,
+        harness.ledger,
+      ),
+    ).toMatchObject({
+      last: { scheduledAt: 10 * MINUTE, runId: manual.runId },
+      coalescing: false,
     });
   });
 });

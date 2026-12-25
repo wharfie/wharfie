@@ -141,14 +141,27 @@ export async function inspectScheduleWindow(
         ? { loginMode: occurrence.cause.loginMode }
         : {}),
     };
+  } else if (store && cursor && (matches || carry)) {
+    // Only a slot that joined run-now work is recorded at its own boundary.
+    const joined = await store.getOccurrence({
+      occurrenceId: createScheduleOccurrenceId({
+        appId,
+        scheduleId,
+        scheduledAt: cursor.activationBoundary,
+      }),
+    });
+    if (joined?.runNowId && joined.definitionId === cursor.definitionId) {
+      const { scheduledAt, runId, skipped } = joined;
+      last = { scheduledAt, runId, skipped };
+    }
   }
-  // Active run-now work also holds a coalescing calendar, without a slot.
-  const heldBy =
+  // Active run-now work also holds a coalescing calendar.
+  const hold =
     ledger && matches && scheduleDefinition.overlap === 'coalesce'
       ? await store?.getRunNowHold(cursor)
       : null;
-  if (ledger && heldBy) {
-    const run = await readRunNowRun(ledger, binding, heldBy);
+  if (ledger && hold) {
+    const run = await readRunNowRun(ledger, binding, hold.requestId);
     coalescing = run.status === RunStatus.RUNNING;
   }
   const overLimit =

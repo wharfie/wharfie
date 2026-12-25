@@ -475,8 +475,12 @@ export function scheduleCursorFence(cursor) {
   return cursorFence(normalizeCursor(cursor));
 }
 
-/** @param {Readonly<Record<string, any>>} cursor @param {string} requestId */
-function runNowHoldRecord(cursor, requestId) {
+/**
+ * @param {Readonly<Record<string, any>>} cursor
+ * @param {string} requestId
+ * @param {boolean} [joined] - A calendar minute already shares this run.
+ */
+function runNowHoldRecord(cursor, requestId, joined = false) {
   assertRunNowId(requestId, 'run-now hold requestId');
   return {
     [KEY_NAME]: cursorPartition(cursor.appId, cursor.scheduleId),
@@ -489,6 +493,7 @@ function runNowHoldRecord(cursor, requestId) {
     definition_id: cursor.definitionId,
     cursor_version: cursor.version,
     request_id: requestId,
+    joined,
   };
 }
 
@@ -1784,7 +1789,7 @@ export function createScheduleControl({
   /**
    * Read the run-now request holding this exact cursor version.
    * @param {Readonly<Record<string, any>>} expectedCursor
-   * @returns {Promise<string | null>}
+   * @returns {Promise<Readonly<{requestId: string, joined: boolean}> | null>}
    */
   async function getRunNowHold(expectedCursor) {
     const cursor = normalizeCursor(expectedCursor);
@@ -1797,10 +1802,16 @@ export function createScheduleControl({
       consistentRead: true,
     });
     if (!row || row.cursor_version !== cursor.version) return null;
-    if (!hasSameCanonicalJson(row, runNowHoldRecord(cursor, row.request_id))) {
+    const { request_id: requestId, joined } = row;
+    if (
+      !hasSameCanonicalJson(
+        row,
+        runNowHoldRecord(cursor, requestId, joined === true),
+      )
+    ) {
       throw new Error('Schedule run-now hold record is invalid.');
     }
-    return row.request_id;
+    return Object.freeze({ requestId, joined });
   }
 
   /**
@@ -1808,6 +1819,9 @@ export function createScheduleControl({
    * cursor, instead of admitting another run. The slot, its skip accounting
    * and the cursor commit together with a check of the run's exact head, so a
    * run that settles, blocks or starts cancelling first leaves the window due.
+   * The slot becomes the cursor's boundary, and the hold keeps naming the run.
+   * A build that predates run-now looks up slots only after the boundary, so
+   * it can inspect and take over this cursor without reading the slot.
    * @param {{expectedCursor: Readonly<Record<string, any>>, scheduledAt: number, throughInclusive: number, skipped: null | {count: number, firstScheduledAtMs: number, lastScheduledAtMs: number}, workflowId: string, planId: string, runId: string, cause: unknown, owner: Readonly<Record<string, any>>, observedAt?: number, runNowId: string, runHead: import('../base.js').TransactionConditionCheck}} input
    */
   async function joinOccurrence(input) {
@@ -1820,10 +1834,12 @@ export function createScheduleControl({
     // These rows name another run. The ledger must never author one from them.
     PREPARED_ADMISSIONS.delete(prepared);
     const { appId, revisionId, cause } = metadata.expected;
+    const hold = await getRunNowHold(admission.expectedCursor);
     if (
       metadata.mode !== 'create' ||
       cause.loginMode ||
-      (await getRunNowHold(admission.expectedCursor)) !== runNowId
+      hold?.requestId !== runNowId ||
+      hold.joined
     ) {
       throw new Error(
         `Schedule occurrence cannot join run-now work: ${cause.occurrenceId}`,
@@ -1833,6 +1849,20 @@ export function createScheduleControl({
       ...metadata.occurrence,
       runId: createRunNowRunId(appId, runNowId),
       runNowId,
+    });
+    // An earlier login now precedes the boundary, as after a rebinding.
+    const {
+      loginOccurrenceId: _login,
+      loginScheduledAt: _loginAt,
+      ...cursor
+    } = normalizeCursor(admission.expectedCursor);
+    const nextCursor = normalizeCursor({
+      ...cursor,
+      ...priorLogin(admission.expectedCursor),
+      activationBoundary: occurrence.scheduledAt,
+      horizon: occurrence.throughInclusive,
+      version: cursor.version + 1,
+      updatedAt: occurrence.createdAt,
     });
     const admissionFence = await getLocalApplicationRunCreationFence({
       db,
@@ -1849,12 +1879,22 @@ export function createScheduleControl({
             runHead,
             ...metadata.conditionChecks,
           ],
-          putRequests: metadata.putRequests.map(
-            (/** @type {Record<string, any>} */ request) =>
-              request.record.record_kind === 'schedule-occurrence'
-                ? { ...request, record: occurrenceRecord(occurrence) }
-                : request,
-          ),
+          putRequests: [
+            ...metadata.putRequests.map(
+              (/** @type {Record<string, any>} */ request) => ({
+                ...request,
+                record:
+                  request.record.record_kind === 'schedule-occurrence'
+                    ? occurrenceRecord(occurrence)
+                    : cursorRecord(nextCursor),
+              }),
+            ),
+            {
+              keyName: KEY_NAME,
+              sortKeyName: SORT_KEY_NAME,
+              record: runNowHoldRecord(nextCursor, runNowId, true),
+            },
+          ],
         },
         appId,
       );

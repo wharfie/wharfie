@@ -78,11 +78,11 @@ the same fields. Times are Unix milliseconds.
 | `requestId`                                       | A digest of the application and key. The key itself is not printed or stored.                              |
 | `appId`, `revisionId`, `scheduleId`, `workflowId` | The exact work requested. `workflowId` is null for an unknown schedule.                                    |
 
-| Exit | Meaning                                                                                 |
-| ---- | --------------------------------------------------------------------------------------- |
-| `0`  | `created`, `joined` or `replayed`. Check `status`; a replayed run may have failed.      |
-| `2`  | `refused` or `unavailable`. This request recorded nothing.                              |
-| `1`  | `unconfirmed`, or an error without a report. Repeat the same key to learn the decision. |
+| Exit | Meaning                                                                            |
+| ---- | ---------------------------------------------------------------------------------- |
+| `0`  | `created`, `joined` or `replayed`. Check `status`; a replayed run may have failed. |
+| `2`  | `refused` or `unavailable`. This request recorded nothing.                         |
+| `1`  | `unconfirmed`, or an error on stderr. Repeat the same key to learn the decision.   |
 
 Without `--json`, the command prints one line: on stdout when a run is named,
 otherwise on stderr.
@@ -105,19 +105,20 @@ Follow the run from either side with `inspect --run-id <runId> --json`. The
 calendar's `last.runId` in `admission status --json` names the same run once a
 minute has joined it.
 
-## Stored records and older workers
+## Stored records and other builds
 
 A decision is one transaction in the control store. It compares the worker's
 ownership, the coordinator, the admission version, the schedule cursor and the
 exact state of the active run. A crash leaves either the whole decision or
 nothing.
 
-Schedule cursors keep their existing format, so a worker built before this
-feature can still read them after a rollback or handoff. Two limits apply to
-such a worker:
+Another Wharfie build is another application revision, including one built
+before this feature. To upgrade or roll back, use
+[admission handoff](cli-reference.md#pause-drain-and-switch-revisions). It
+requires requested runs to settle first and carries the calendar over. An older
+build can inspect the paused store and take it over, but its `last` leaves out
+a minute that joined a requested run.
 
-- It ignores a requested run that is still active, so the next minute can start
-  a second run. Let the run settle before switching builds.
-- It cannot read a minute that joined a requested run, and stops rather than
-  guess. That minute must no longer be the schedule's latest. Handing off
-  through admission also clears it.
+If you switch builds without a handoff while a requested run is active, the
+other build starts its own calendar. It does not join that run, so the next
+minute can start a second one.
