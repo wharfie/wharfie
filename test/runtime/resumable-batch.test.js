@@ -31,6 +31,35 @@ function batch(options) {
   };
 }
 
+/** @returns {import('../../src/app.js').BatchStore} - In-memory store for tight timing checks. */
+function createMemoryStore() {
+  /** @type {Map<string, import('../../src/app.js').BatchCheckpoint>} */
+  const records = new Map();
+  let after = /** @type {string | null} */ (null);
+  let held = false;
+  return {
+    acquire() {
+      if (held) return null;
+      held = true;
+      return {
+        after,
+        read: (key) => records.get(key) ?? null,
+        compareAndSet(expected, next) {
+          if ((records.get(next.key)?.revision ?? null) !== expected) {
+            return false;
+          }
+          records.set(next.key, next);
+          after = next.key;
+          return true;
+        },
+        release() {
+          held = false;
+        },
+      };
+    },
+  };
+}
+
 /**
  * @param {AbortSignal} signal
  * @returns {Promise<void>} - Rejects on abort, like a cooperative client.
@@ -185,6 +214,92 @@ describe('runResumableBatch', () => {
     });
   });
 
+  it('notices synchronous work that runs through the total budget', async () => {
+    const spin = (/** @type {number} */ ms) => {
+      const end = performance.now() + ms;
+      while (performance.now() < end);
+    };
+
+    await expect(
+      runResumableBatch(
+        batch({
+          store: createMemoryStore(),
+          totalBudgetMs: 30,
+          itemBudgetMs: 5_000,
+          next: selectFrom({ a: '1' }),
+          perform: () => spin(60),
+        }),
+      ),
+    ).resolves.toEqual(
+      progress('total-budget', {
+        visited: 1,
+        attempted: 1,
+        uncertain: 1,
+        timedOut: 1,
+      }),
+    );
+
+    let performCalls = 0;
+    await expect(
+      runResumableBatch(
+        batch({
+          store: createMemoryStore(),
+          totalBudgetMs: 30,
+          itemBudgetMs: 5_000,
+          next: selectFrom({ a: '1' }),
+          verify: () => {
+            spin(60);
+            return 'safe-to-run';
+          },
+          perform: () => {
+            performCalls++;
+          },
+        }),
+      ),
+    ).resolves.toEqual(
+      progress('total-budget', {
+        visited: 1,
+        deferred: 1,
+        timedOut: 1,
+      }),
+    );
+    expect(performCalls).toBe(0);
+
+    const backing = createMemoryStore();
+    await expect(
+      runResumableBatch(
+        batch({
+          store: {
+            async acquire(queue) {
+              const lease = await backing.acquire(queue);
+              if (!lease) return null;
+              return {
+                ...lease,
+                compareAndSet(expected, next) {
+                  if (next.state === 'started') spin(60);
+                  return lease.compareAndSet(expected, next);
+                },
+              };
+            },
+          },
+          totalBudgetMs: 30,
+          itemBudgetMs: 5_000,
+          next: selectFrom({ a: '1' }),
+          perform: () => {
+            performCalls++;
+          },
+        }),
+      ),
+    ).resolves.toEqual(
+      progress('total-budget', {
+        visited: 1,
+        deferred: 1,
+        timedOut: 1,
+      }),
+    );
+    expect(performCalls).toBe(0);
+  });
+
   it('holds the queue while a callback that ignored its signal may still run', async () => {
     const destination = createDestination();
     let finish = () => {};
@@ -298,6 +413,43 @@ describe('runResumableBatch', () => {
       progress('aborted'),
     );
     expect(started).toEqual(['a']);
+  });
+
+  it('stops without writing checkpoints when cancelled during read', async () => {
+    const controller = new AbortController();
+    const backing = createMemoryStore();
+    let writes = 0;
+    let effects = 0;
+    await expect(
+      runResumableBatch(
+        batch({
+          signal: controller.signal,
+          store: {
+            async acquire(queue) {
+              const lease = await backing.acquire(queue);
+              if (!lease) return null;
+              return {
+                ...lease,
+                async read(key) {
+                  controller.abort();
+                  return lease.read(key);
+                },
+                compareAndSet(expected, next) {
+                  writes++;
+                  return lease.compareAndSet(expected, next);
+                },
+              };
+            },
+          },
+          next: selectFrom({ a: '1' }),
+          perform: () => {
+            effects++;
+          },
+        }),
+      ),
+    ).resolves.toEqual(progress('aborted'));
+    expect(writes).toBe(0);
+    expect(effects).toBe(0);
   });
 
   it('keeps an item startable when it was stopped before its effect', async () => {
