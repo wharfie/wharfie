@@ -121,18 +121,21 @@ keys, work IDs, errors or content.
 Three more counts overlap with those. `attempted` is how many effects were
 started. `recovered` is the part of `completed` that `verify` proved without a new
 effect. `timedOut` is the part of `deferred`, `uncertain` and `blocked` that ran
-out of time.
+out of time. After `store-conflict`, an item whose outcome was refused counts as
+`uncertain`, even if no effect was started.
 
 To process new content for the same thing, put a version in the key, such as
 `report-17@v2`. An item whose effect never started may change its `workId`
 freely.
 
 The runner discards errors from `perform` and `verify`, because they can hold
-private data. Log what you need inside the callback.
+private data. Log what you need inside the callback. A `verify` that always fails
+leaves new items `deferred` on every pass.
 
 A pass rejects with a `BatchError` when `next` or the store fails. Its `message`,
 `code` and `details` (the counts so far) are safe to record. Its `cause` is the
-original error and may hold private data.
+original error and may hold private data. An activity's recorded failure leaves
+`cause` out, so catch the error inside the activity if you need it.
 
 ## Time limits and cancellation
 
@@ -158,9 +161,10 @@ beyond its budget. So can a callback that blocks the thread.
 directory first, on a local macOS or Linux disk, with access only for its owner
 (`chmod 700`). Network filesystems are not supported.
 
-- **Access:** files are created with mode `0600`. A directory or file that is a
-  symbolic link, belongs to another user or is open to others is refused
-  (`batch-store-unsafe`). Links higher up in the path are not checked.
+- **Access:** files are created with mode `0600`. A missing directory, or a
+  directory or file that is a symbolic link, belongs to another user or is open to
+  others, is refused (`batch-store-unsafe`). Links higher up in the path are not
+  checked.
 - **One pass at a time:** a kernel file lock covers other processes and other
   passes in the same process. The kernel drops it when its process ends, so a dead
   holder leaves no stale lock to clear. An item it was working on needs `verify`.
@@ -171,7 +175,8 @@ directory first, on a local macOS or Linux disk, with access only for its owner
   filesystem and drive honor that flush.
 - **Damage:** each time a pass opens a queue, it checks the file's structure, and
   it checks a checksum on every record it reads. Damage, including an emptied file,
-  is refused (`batch-store-corrupt`) and never treated as a new queue.
+  is refused (`batch-store-corrupt`) and never treated as a new queue. To start
+  over, move the file away together with any `-journal` file beside it.
 
 Checksums catch accidents, not a deliberate edit. Nothing can detect a deleted
 file or an older copy put back in its place: the items it has forgotten count as
@@ -207,6 +212,8 @@ declarations give each signature. The store must keep these rules:
    `true` only once that is durable. When the condition fails, it changes nothing
    and returns `false`. When it can't tell, it throws.
 5. `after` is the key of the last checkpoint saved by any pass, or `null`.
+6. `read` returns the saved checkpoint with all its fields. For a key without one
+   it returns `null`, not `undefined`.
 
 The runner calls `release` once, after its callbacks have settled. A working
 example that keeps its checkpoints in an application's own SQLite database is in

@@ -134,7 +134,7 @@ describe('a resumable batch inside an activity', () => {
     const codeString = await resource.esbuild();
     let attempts = 0;
     /** @param {Record<string, string>} input */
-    const run = async (input) => {
+    const attempt = async (input) => {
       const evidence = await WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString },
@@ -152,8 +152,13 @@ describe('a resumable batch inside an activity', () => {
           caller: { metadata: {} },
         },
       );
-      expect(evidence.status).toBe('completed');
       expect(JSON.stringify(evidence)).not.toContain('private');
+      return evidence;
+    };
+    /** @param {Record<string, string>} input */
+    const run = async (input) => {
+      const evidence = await attempt(input);
+      expect(evidence.status).toBe('completed');
       return evidence.terminal.result;
     };
 
@@ -174,5 +179,19 @@ describe('a resumable batch inside an activity', () => {
       progress('exhausted', { visited: 2, skipped: 2 }),
     );
     expect(effects(root)).toHaveLength(2);
+
+    // A rejected pass is recorded without the application's own error.
+    const { reason, ...counts } = progress('exhausted');
+    await expect(attempt({ mode: 'broken' })).resolves.toMatchObject({
+      status: 'failed',
+      terminal: {
+        error: {
+          code: 'batch-selection-failed',
+          name: 'BatchError',
+          message: 'The batch could not select its next item.',
+          details: counts,
+        },
+      },
+    });
   }, 60_000);
 });

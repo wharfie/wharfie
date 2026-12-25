@@ -29,6 +29,7 @@ export type BatchCheckpoint = BatchItem & {
 export interface BatchLease {
   /** Key of the last checkpoint written to this queue, or null if none. */
   readonly after: string | null;
+  /** The saved checkpoint with all its fields, or null if there is none. */
   read(key: string): Awaitable<BatchCheckpoint | null>;
   /**
    * If the stored revision for `next.key` equals `expectedRevision` (null means
@@ -131,7 +132,10 @@ export type BatchCounts = {
   readonly deferred: number;
   /** An earlier effect is unproven, so nothing ran. */
   readonly blocked: number;
-  /** An effect was started in this pass and is unproven. */
+  /**
+   * An effect was started in this pass and is unproven, or the store refused to
+   * save the item's outcome (`store-conflict`).
+   */
   readonly uncertain: number;
   /** The part of deferred, blocked and uncertain that ran out of time. */
   readonly timedOut: number;

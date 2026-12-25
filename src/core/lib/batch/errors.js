@@ -7,9 +7,9 @@ const MESSAGES = Object.freeze({
     'The batch selected an invalid item or a key out of order.',
   'batch-store-failed': 'The batch checkpoint store failed.',
   'batch-store-unsafe':
-    'The batch checkpoint directory and files must be real, owned by this user and closed to other users.',
+    'The batch checkpoint directory must already exist. It and its files must not be links, and only this user may own or access them.',
   'batch-store-corrupt':
-    'The batch checkpoint store is damaged. Nothing was run from it.',
+    'The batch checkpoint store is damaged. The pass stopped without replacing it.',
 });
 
 /**

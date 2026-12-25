@@ -5,7 +5,7 @@ import { createFileBatchStore, runResumableBatch } from '@wharfie/wharfie/app';
 
 /**
  * Append one line per effect to a file, so a repeated effect is visible.
- * @param {{mode?: string}} input - `hold` stops the thread after the first commit, `stuck` never settles and never commits.
+ * @param {{mode?: string}} input - `hold` stops the thread after the first commit, `stuck` never settles and never commits, `broken` cannot select.
  * @param {import('@wharfie/wharfie/app').ActivityRuntime} runtime - Activity context.
  * @returns {Promise<import('@wharfie/wharfie/app').BatchProgress>} - Redacted counts.
  */
@@ -25,6 +25,12 @@ export function advance({ mode }, runtime) {
     totalBudgetMs: 20_000,
     itemBudgetMs: mode === 'stuck' ? 50 : 10_000,
     next: ({ after }) => {
+      if (mode === 'broken') {
+        throw Object.assign(new Error('private-error'), {
+          code: 'private-code',
+          details: { path: 'private-path' },
+        });
+      }
       const key = ['private-key-1', 'private-key-2'].find(
         (candidate) => after === null || candidate > after,
       );

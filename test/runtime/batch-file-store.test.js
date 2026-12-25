@@ -234,6 +234,32 @@ describe('createFileBatchStore', () => {
     }
   });
 
+  it('does not deny earlier effects when it finds damage later in a pass', async () => {
+    const { directory, file } = await createStartedQueue();
+    edit(file, "UPDATE checkpoints SET state = 'unstarted'");
+    let effects = 0;
+    const error = await runResumableBatch({
+      store: createFileBatchStore(directory),
+      queue: QUEUE,
+      maxItems: 10,
+      totalBudgetMs: 60_000,
+      itemBudgetMs: 60_000,
+      // The pass starts after `a`, so it reaches the damaged record second.
+      next: selectFrom({ a: '1', b: '1' }),
+      perform: () => {
+        effects++;
+      },
+    }).catch((rejection) => rejection);
+
+    expect(error).toMatchObject({
+      code: 'batch-store-corrupt',
+      message:
+        'The batch checkpoint store is damaged. The pass stopped without replacing it.',
+      details: { visited: 1, attempted: 1, completed: 1 },
+    });
+    expect(effects).toBe(1);
+  });
+
   it('does not use the file of another queue', async () => {
     const { directory, file } = await createStartedQueue();
     const other = createFileBatchStore(directory);

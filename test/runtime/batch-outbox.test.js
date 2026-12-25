@@ -98,6 +98,27 @@ describe('a queue that keeps its checkpoints in its own database', () => {
     outbox.db.close();
   });
 
+  it('counts an item as uncertain when its outcome is refused', async () => {
+    const outbox = createOutbox('m1');
+    await expect(
+      runResumableBatch({
+        ...LIMITS,
+        store: outbox.store,
+        next: outbox.next,
+        verify: () => {
+          outbox.takeOver(LIMITS.queue);
+          return 'unknown';
+        },
+        perform: () => {
+          throw new Error('The effect must not run.');
+        },
+      }),
+    ).resolves.toEqual(
+      progress('store-conflict', { visited: 1, uncertain: 1 }),
+    );
+    outbox.db.close();
+  });
+
   it('starts nothing when the intent is refused', async () => {
     const outbox = createOutbox('m1');
     await expect(
