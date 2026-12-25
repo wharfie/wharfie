@@ -353,7 +353,7 @@ itOnMac(
   'rejects private path and artifact policy errors before creating a profile',
   () => {
     const options = fixture();
-    for (const invalid of [
+    for (const invalid of /** @type {Record<string, any>[]} */ ([
       { artifactIds: [] },
       { artifactIds: ['waf1_invalid'] },
       { label: '../escape' },
@@ -372,7 +372,7 @@ itOnMac(
       { accessCheck: ['wharfie', 'worker'] },
       { accessCheck: ['--flag'] },
       { accessCheck: ['check-access', 'line\nbreak'] },
-    ]) {
+    ])) {
       expect(() =>
         prepareMacOSLoginAgent({ ...options, ...invalid }),
       ).toThrow();
