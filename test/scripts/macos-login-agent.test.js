@@ -3,9 +3,11 @@
 
 import { afterEach, expect, it } from '@jest/globals';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -19,7 +21,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareMacOSLoginAgent } from '../../scripts/macos-login-agent.js';
+import {
+  prepareMacOSLoginAgent,
+  renderMacOSLoginAgent,
+} from '../../scripts/macos-login-agent.js';
 import { createSha256Id } from '../../src/core/runtime/content-id.js';
 
 const itOnMac =
@@ -240,6 +245,91 @@ itOnMac(
 );
 
 itOnMac(
+  'records what the login job could access for the exact executable, never from a terminal',
+  () => {
+    const options = fixture();
+    const app = join(options.directory, 'app');
+    const answer = join(options.directory, 'answer');
+    writeFileSync(
+      app,
+      `#!/bin/sh
+[ "$*" = "check-access it's \\$(read-only)" ] || exit 99
+/bin/cat ./answer
+[ -s ./answer ]
+`,
+      { mode: 0o700 },
+    );
+    execFileSync('/usr/bin/codesign', ['--sign', '-', app]);
+    const digest = createHash('sha256').update(readFileSync(app)).digest('hex');
+    const plain = renderMacOSLoginAgent(options, (path) =>
+      mkdirSync(path, { mode: 0o700 }),
+    );
+    rmSync(join(options.directory, 'tmp'), { recursive: true });
+    const { launcher, accessPlist } = prepareMacOSLoginAgent({
+      ...options,
+      artifactIds: [
+        createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
+      ],
+      accessCheck: ['check-access', "it's $(read-only)"],
+    });
+    // Existing profiles keep their launcher, jobs and files.
+    expect(plain.script).not.toMatch(/access|XPC/);
+    expect(plain.jobs.size).toBe(2);
+    expect(plain.files).not.toHaveProperty('accessPlist');
+    const job = JSON.parse(
+      execFileSync(
+        '/usr/bin/plutil',
+        ['-convert', 'json', '-o', '-', String(accessPlist)],
+        { encoding: 'utf8' },
+      ),
+    );
+    expect(job).toMatchObject({
+      Label: `${options.label}.access`,
+      ProgramArguments: ['/bin/sh', launcher, 'access'],
+      LimitLoadToSessionType: 'Aqua',
+      RunAtLoad: false,
+      KeepAlive: false,
+    });
+    expect(job).not.toHaveProperty('StartInterval');
+    const check = (service = job.Label) =>
+      spawnSync('/bin/sh', [launcher, 'access'], {
+        env: { ...job.EnvironmentVariables, XPC_SERVICE_NAME: service },
+        timeout: 5000,
+      }).status;
+    const report = join(options.directory, `access.${digest}.json`);
+    writeFileSync(answer, '{"calendar":"granted"}');
+    for (const service of ['', '0', options.label])
+      expect(check(service)).toBe(78);
+    expect(existsSync(report)).toBe(false);
+    const before = Date.now();
+    expect(check()).toBe(0);
+    const observed = JSON.parse(readFileSync(report, 'utf8'));
+    expect(observed).toEqual({
+      schemaVersion: 1,
+      kind: 'wharfie.macos-access-check',
+      job: job.Label,
+      artifactDigest: digest,
+      osBuild: expect.stringMatching(/^[0-9A-Za-z]+$/),
+      observedAt: expect.any(Number),
+      exitCode: 0,
+      permissions: { calendar: 'granted' },
+    });
+    expect(observed.observedAt).toBeGreaterThan(before - 1000);
+    expect(lstatSync(report).mode & 0o777).toBe(0o600);
+    // A failed check replaces the earlier answer instead of preserving it.
+    writeFileSync(answer, '');
+    expect(check()).toBe(1);
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({
+      exitCode: 1,
+      permissions: null,
+    });
+    expect(readdirSync(job.EnvironmentVariables.TMPDIR)).toEqual([]);
+    chmodSync(app, 0o755);
+    expect(check()).toBe(78);
+  },
+);
+
+itOnMac(
   'rejects the exact allowed bytes when the signing requirement fails',
   () => {
     const { launcher, binary } = prepareMacOSLoginAgent({
@@ -277,6 +367,11 @@ itOnMac(
       { appRootVariable: 'X;false_HOME' },
       { appRoot: options.appRoot + '/' },
       { identityHash: '-' },
+      { accessCheck: [] },
+      { accessCheck: 'check-access' },
+      { accessCheck: ['wharfie', 'worker'] },
+      { accessCheck: ['--flag'] },
+      { accessCheck: ['check-access', 'line\nbreak'] },
     ]) {
       expect(() =>
         prepareMacOSLoginAgent({ ...options, ...invalid }),
