@@ -6,13 +6,14 @@ import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, test } from '@jest/globals';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
+  createControlDBClient,
   resolveExecutionPayloadStoreId,
 } from '../../src/core/lib/config/db.js';
 import {
@@ -28,6 +29,10 @@ import {
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+import {
+  LocalStoreHostReadError,
+  connectLocalStoreHost,
+} from '../../src/core/runtime/local-store-host.js';
 import {
   createManualLedgerRunId,
   runManualLedgerActivity,
@@ -125,13 +130,15 @@ function createFixture(label) {
   });
 }
 
-/** @param {Fixture} fixture @param {string[]} args */
-function runCli(fixture, args) {
+/** @param {Fixture} fixture @param {string[]} args @param {number} [timeout] */
+function runCli(fixture, args, timeout = 30_000) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [BIN_PATH, ...args], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
       env: fixture.env,
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
 }
@@ -203,27 +210,15 @@ async function readLedgerState(fixture, db, runId, revisionId) {
 
 /** @param {Fixture} fixture @param {string} runId @param {string} revisionId */
 async function readState(fixture, runId, revisionId) {
-  const db = createLMDB({ path: fixture.controlPath, readOnly: true });
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.controlPath,
+    readOnly: true,
+  });
   try {
     return await readLedgerState(fixture, db, runId, revisionId);
   } finally {
     await db.close();
   }
-}
-
-/**
- * Hold one read-only environment for as long as another process writes the
- * store. Opening and closing it per poll while a successor writes is the
- * lmdb-js #370 trigger; a long-lived reader is not.
- * @param {Fixture} fixture
- */
-function openStateObserver(fixture) {
-  const db = createLMDB({ path: fixture.controlPath, readOnly: true });
-  return {
-    read: (/** @type {string} */ runId, /** @type {string} */ revisionId) =>
-      readLedgerState(fixture, db, runId, revisionId),
-    close: () => db.close(),
-  };
 }
 
 /** @param {Fixture} fixture @param {string} idempotencyKey @param {Record<string, any>} input */
@@ -291,7 +286,9 @@ async function reconstructAfterKnownProcessDeath(
   revisionId,
   label,
 ) {
-  const db = createLMDB({ path: fixture.controlPath });
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.controlPath,
+  });
   const authorities = createCoordinatorAuthority({
     db,
     tableName: fixture.tableName,
@@ -423,14 +420,16 @@ function startSuccessorWorker(fixture) {
   child.stderr?.on('data', (chunk) => {
     stderr += String(chunk);
   });
+  const exited = once(child, 'close').then(([code, signal]) => ({
+    code,
+    signal,
+    stdout,
+    stderr,
+  }));
+  exited.catch(() => undefined);
   return {
     child,
-    exited: once(child, 'close').then(([code, signal]) => ({
-      code,
-      signal,
-      stdout,
-      stderr,
-    })),
+    exited,
     output: () => ({ stdout, stderr }),
   };
 }
@@ -453,33 +452,141 @@ async function waitForExit(worker, timeoutMs = 15_000) {
   }
 }
 
-/** @param {ReturnType<typeof openStateObserver>} observer @param {string} runId @param {string} revisionId @param {LiveWorker} worker */
-async function waitForBlocked(observer, runId, revisionId, worker) {
+/** @param {Fixture} fixture @param {string} runId @param {string} revisionId @param {LiveWorker} worker */
+async function waitForBlocked(fixture, runId, revisionId, worker) {
   const deadline = Date.now() + WAIT_TIMEOUT_MS;
-  let lastError;
-  while (Date.now() < deadline) {
+  /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+  let hosted;
+  const assertWorkerAlive = () => {
     if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
       const output = worker.output();
       throw new Error(
-        `Successor exited before recovery: ${output.stderr || output.stdout}`,
+        `Successor exited before recovery: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
       );
     }
+  };
+  const throwIfWorkerExited = async () => {
+    assertWorkerAlive();
+    const controller = new AbortController();
     try {
-      const state = await observer.read(runId, revisionId);
-      if (
-        state.view.run.status === RunStatus.BLOCKED &&
-        state.view.invocations[0]?.status === InvocationStatus.UNCERTAIN &&
-        state.view.attempts[0]?.status === AttemptStatus.ABANDONED
-      ) {
-        return state;
+      const exit = await Promise.race([
+        worker.exited,
+        delay(250, undefined, { signal: controller.signal }).catch(
+          () => undefined,
+        ),
+      ]);
+      if (exit) {
+        throw new Error(
+          `Successor exited before recovery: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
+        );
       }
-    } catch (error) {
-      lastError = error;
+    } finally {
+      controller.abort();
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+  };
+  try {
+    while (Date.now() < deadline) {
+      assertWorkerAlive();
+      if (!hosted) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const pending = connectLocalStoreHost({
+          storePath: fixture.controlPath,
+          timeoutMs: remaining,
+          responseTimeoutMs: Math.min(remaining, 10_000),
+          callTimeoutMs: Math.min(remaining, 15_000),
+          readDeadlineMs: Math.min(remaining, 15_000),
+        });
+        const outcome = await Promise.race([
+          pending.then(
+            (client) => ({ kind: /** @type {const} */ ('client'), client }),
+            (error) => ({ kind: /** @type {const} */ ('error'), error }),
+          ),
+          worker.exited.then((exit) => ({
+            kind: /** @type {const} */ ('exit'),
+            exit,
+          })),
+        ]);
+        if (outcome.kind === 'exit') {
+          pending.then((late) => late?.close?.()).catch(() => undefined);
+          throw new Error(
+            `Successor exited before recovery: exitCode=${outcome.exit.code} signalCode=${outcome.exit.signal || 'none'} ${outcome.exit.stderr || outcome.exit.stdout}`,
+          );
+        }
+        if (outcome.kind === 'error') {
+          if (outcome.error instanceof LocalStoreHostReadError) {
+            await throwIfWorkerExited();
+          }
+          throw outcome.error;
+        }
+        hosted = outcome.client;
+      }
+      if (hosted) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const readController = new AbortController();
+        let state;
+        try {
+          const readOutcome = await Promise.race([
+            readLedgerState(fixture, hosted, runId, revisionId).then(
+              (value) => ({ kind: /** @type {const} */ ('state'), value }),
+              (error) => ({ kind: /** @type {const} */ ('error'), error }),
+            ),
+            worker.exited.then((exit) => ({
+              kind: /** @type {const} */ ('exit'),
+              exit,
+            })),
+            delay(remaining, undefined, { signal: readController.signal })
+              .then(() => ({ kind: /** @type {const} */ ('timeout') }))
+              .catch(() => ({ kind: /** @type {const} */ ('timeout') })),
+          ]);
+          if (readOutcome.kind === 'exit') {
+            throw new Error(
+              `Successor exited before recovery: exitCode=${readOutcome.exit.code} signalCode=${readOutcome.exit.signal || 'none'} ${readOutcome.exit.stderr || readOutcome.exit.stdout}`,
+            );
+          }
+          if (readOutcome.kind === 'timeout') break;
+          if (readOutcome.kind === 'error') {
+            if (readOutcome.error instanceof LocalStoreHostReadError) {
+              await throwIfWorkerExited();
+            }
+            throw readOutcome.error;
+          }
+          state = readOutcome.value;
+        } finally {
+          readController.abort();
+        }
+        if (
+          state.view.run.status === RunStatus.BLOCKED &&
+          state.view.invocations[0]?.status === InvocationStatus.UNCERTAIN &&
+          state.view.attempts[0]?.status === AttemptStatus.ABANDONED
+        ) {
+          return state;
+        }
+      }
+      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
+      if (sleepMs <= 0) break;
+      const sleepController = new AbortController();
+      try {
+        const exit = await Promise.race([
+          worker.exited,
+          delay(sleepMs, undefined, { signal: sleepController.signal }).catch(
+            () => undefined,
+          ),
+        ]);
+        if (exit) {
+          throw new Error(
+            `Successor exited before recovery: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
+          );
+        }
+      } finally {
+        sleepController.abort();
+      }
+    }
+    throw new Error(
+      `Timed out waiting for stopped STARTED recovery (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
+    );
+  } finally {
+    await hosted?.close().catch(() => undefined);
   }
-  const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
-  throw new Error(`Timed out waiting for stopped STARTED recovery${detail}`);
 }
 
 /** @param {Fixture} fixture @param {Array<ReturnType<typeof spawnCrashChild>>} [handles] @param {LiveWorker[]} [workers] */
@@ -537,8 +644,6 @@ describe('resident authored work real-process crash semantics', () => {
       let crash;
       /** @type {ReturnType<typeof startSuccessorWorker> | undefined} */
       let successor;
-      /** @type {ReturnType<typeof openStateObserver> | undefined} */
-      let observer;
       try {
         const accepted = submit(fixture, idempotencyKey, {
           markerPath: fixture.markerPath,
@@ -614,10 +719,9 @@ describe('resident authored work real-process crash semantics', () => {
         });
         expect(markerEntries(fixture)).toEqual([marker]);
 
-        observer = openStateObserver(fixture);
         successor = startSuccessorWorker(fixture);
         const blocked = await waitForBlocked(
-          observer,
+          fixture,
           runId,
           accepted.revisionId,
           successor,
@@ -664,12 +768,14 @@ describe('resident authored work real-process crash semantics', () => {
         expect(drained).toMatchObject({ code: 0, signal: null, stderr: '' });
         successor = undefined;
       } finally {
-        // Close the observer only after the successor can no longer write.
-        if (successor && successor.child.exitCode === null) {
+        if (
+          successor &&
+          successor.child.exitCode === null &&
+          successor.child.signalCode === null
+        ) {
           successor.child.kill('SIGKILL');
           await successor.exited.catch(() => undefined);
         }
-        await observer?.close();
         await cleanupFixture(
           fixture,
           crash ? [crash] : [],

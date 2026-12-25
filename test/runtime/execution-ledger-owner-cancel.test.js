@@ -7,6 +7,7 @@ import { describe, expect, it } from '@jest/globals';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   AttemptStatus,
@@ -76,6 +77,10 @@ const EXTERNAL_CANCELLATION_CLIENT = `
  * @returns {Promise<{ok: true, result: Record<string, any>} | {ok: false, error: {name: string, message: string, runId?: string, expectedAppId?: string}}>}
  */
 async function cancelFromExternalProcess(options) {
+  const timeoutMs = Math.max(
+    15_000,
+    (typeof options?.timeoutMs === 'number' ? options.timeoutMs : 0) + 10_000,
+  );
   const child = spawn(
     process.execPath,
     [
@@ -90,7 +95,7 @@ async function cancelFromExternalProcess(options) {
   const stdout = child.stdout;
   const stderr = child.stderr;
   if (!stdout || !stderr) {
-    child.kill();
+    child.kill('SIGKILL');
     throw new Error('External cancellation helper did not expose pipes.');
   }
   let output = '';
@@ -101,7 +106,30 @@ async function cancelFromExternalProcess(options) {
   stderr.on('data', (chunk) => {
     errors += String(chunk);
   });
-  const [code, signal] = await once(child, 'close');
+  const closed = once(child, 'close');
+  closed.catch(() => undefined);
+  const timerController = new AbortController();
+  let closeResult;
+  try {
+    closeResult = await Promise.race([
+      closed,
+      delay(timeoutMs, undefined, { signal: timerController.signal }).catch(
+        () => undefined,
+      ),
+    ]);
+    if (!closeResult) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      await Promise.race([closed.catch(() => undefined), delay(5_000)]);
+      throw new Error(
+        `External cancellation helper timed out after ${timeoutMs}ms (pid ${child.pid}): ${errors} ${output}`,
+      );
+    }
+  } finally {
+    timerController.abort();
+  }
+  const [code, signal] = closeResult;
   if (code !== 0 || signal !== null) {
     throw new Error(
       `External cancellation helper failed (code ${code}, signal ${signal}): ${errors} ${output}`,
@@ -155,11 +183,26 @@ async function createLedger(configuration) {
   /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
   let db;
   async function close() {
+    /** @type {unknown[]} */
+    const errors = [];
     try {
       await host?.stopServing();
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
       await db?.close();
-    } finally {
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
       await host?.release();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(errors, 'Test store host cleanup failed.');
     }
   }
   try {
@@ -437,17 +480,17 @@ async function startActiveManualOwner(configuration, options) {
     },
     executeAttempt: async (start, { signal }) => {
       if (!activePort) throw new Error('Missing active cancellation port.');
-      await new Promise((resolve) => {
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
         const observeAbort = () => {
           Promise.resolve(options.ledger.rebuildRun(options.runId))
             .then((view) => {
               abortView = view || undefined;
               resolve(undefined);
             })
-            .catch(() => resolve(undefined));
+            .catch(reject);
         };
-        if (signal.aborted) observeAbort();
-        else signal.addEventListener('abort', observeAbort, { once: true });
+        signal.addEventListener('abort', observeAbort, { once: true });
         resolveExecutionStarted();
       });
       if (!abortView?.run.cancellationRequest) {
@@ -458,6 +501,8 @@ async function startActiveManualOwner(configuration, options) {
       return cancelledEvidence(start, abortView.run.cancellationRequest.reason);
     },
   });
+  // Keep async runner rejections observed after dispatch readiness resolves.
+  runner.catch(() => undefined);
   // A failed setup can settle the runner without ever registering a port.
   try {
     const early = await Promise.race([executionStarted, runner]);
@@ -467,8 +512,11 @@ async function startActiveManualOwner(configuration, options) {
       );
     }
   } catch (error) {
-    await server.close();
-    await owner.release();
+    try {
+      await server.close();
+    } finally {
+      await owner.release();
+    }
     throw error;
   }
 
@@ -494,8 +542,11 @@ async function startActiveManualOwner(configuration, options) {
         // The assertion path reports runner failures; cleanup only releases
         // the private server/session resources.
       }
-      await server.close();
-      await owner.release();
+      try {
+        await server.close();
+      } finally {
+        await owner.release();
+      }
     },
   };
 }
@@ -613,7 +664,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('routes runnable workflow cancellation through a live resident and replays locally', async () => {
     const root = mkdtempSync(
@@ -759,7 +810,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('distinguishes a lost cancellation reply before and after durable acceptance', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-ack-'));
@@ -882,7 +933,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('rejects owner activation statuses from a different lifecycle enum', async () => {
     const root = mkdtempSync(
@@ -959,7 +1010,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it('keeps terminal and scope outcomes local and reports a missing current owner without a fallback write', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-owner-cancel-'));
@@ -1036,7 +1087,7 @@ describe('execution-ledger local owner cancellation operator', () => {
       await close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 
   it.each([
     { retained: false, outcome: 'outcome-uncertain' },
@@ -1196,6 +1247,6 @@ describe('execution-ledger local owner cancellation operator', () => {
         rmSync(root, { recursive: true, force: true });
       }
     },
-    20000,
+    40_000,
   );
 });

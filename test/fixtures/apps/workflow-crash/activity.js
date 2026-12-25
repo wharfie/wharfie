@@ -43,20 +43,20 @@ export async function crashStep(input, runtime = {}) {
   if (!Number.isSafeInteger(stepIndex) || stepIndex < 0) {
     throw new TypeError('workflow crash activity stepIndex is invalid.');
   }
-  appendMarker(input.markerPath, `enter:${stepIndex}`);
   if (input.waitForCancellation === true && stepIndex === 0) {
     if (!runtime.signal) {
       throw new TypeError(
         'workflow cancellation fixture requires an activity AbortSignal.',
       );
     }
-    if (!runtime.signal.aborted) {
-      await new Promise((resolve) =>
-        runtime.signal?.addEventListener('abort', resolve, { once: true }),
-      );
-    }
+    runtime.signal.throwIfAborted();
+    await new Promise((resolve) => {
+      runtime.signal?.addEventListener('abort', resolve, { once: true });
+      appendMarker(input.markerPath, `enter:${stepIndex}`);
+    });
     appendMarker(input.markerPath, `cancel:${stepIndex}`);
     throw runtime.signal.reason || new Error('workflow activity cancelled');
   }
+  appendMarker(input.markerPath, `enter:${stepIndex}`);
   return { markerPath: input.markerPath, stepIndex: stepIndex + 1 };
 }

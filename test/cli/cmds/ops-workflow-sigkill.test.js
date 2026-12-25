@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -35,7 +36,10 @@ import {
   WorkflowCursorDisposition,
   createWorkflowRunId,
 } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
-import { connectLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
+import {
+  LocalStoreHostReadError,
+  connectLocalStoreHost,
+} from '../../../src/core/runtime/local-store-host.js';
 import {
   cleanupIsolatedAuthoredAppFixtures,
   createIsolatedAuthoredAppFixture,
@@ -118,13 +122,16 @@ afterEach(() => {
 /**
  * @param {string[]} args
  * @param {Record<string, string | undefined>} env
+ * @param {number} [timeout]
  */
-function runCli(args, env) {
+function runCli(args, env, timeout = 30_000) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [binPath, ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       env,
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
 }
@@ -314,47 +321,159 @@ function markerEntries(fixture) {
 /**
  * @param {WorkflowFixture} fixture
  * @param {string} revisionId
- * @param {import('../../../src/core/lib/db/base.js').DBClient} [hosted] - Worker read facade to consume and close.
+ * @param {import('../../../src/core/lib/db/base.js').DBClient} db
  */
-async function readState(fixture, revisionId, hosted) {
-  const db =
-    hosted ??
-    (await createControlDBClient('lmdb', {
-      path: fixture.configuration.controlPath,
-      readOnly: true,
-    }));
-  try {
-    const payloadStore = createLocalExecutionPayloadStore({
-      path: fixture.configuration.payloadPath,
-      storeId: fixture.configuration.payloadStoreId,
-    });
-    const ledger = createExecutionLedger({
+async function readStateWithDb(fixture, revisionId, db) {
+  const payloadStore = createLocalExecutionPayloadStore({
+    path: fixture.configuration.payloadPath,
+    storeId: fixture.configuration.payloadStoreId,
+  });
+  const ledger = createExecutionLedger({
+    db,
+    tableName: fixture.configuration.tableName,
+    payloadStore,
+  });
+  const view = await ledger.rebuildRun(fixture.runId);
+  if (!view) throw new Error(`Workflow ${fixture.runId} is unavailable.`);
+  return {
+    view,
+    events: await ledger.getEvents(fixture.runId),
+    ready: await ledger.listReadyWork({
+      appId: APP_ID,
+      revisionId,
+      observedAt: Number.MAX_SAFE_INTEGER,
+      limit: 100,
+    }),
+    ownership: await createLedgerServiceOwnership({
       db,
       tableName: fixture.configuration.tableName,
-      payloadStore,
-    });
-    const view = await ledger.rebuildRun(fixture.runId);
-    if (!view) throw new Error(`Workflow ${fixture.runId} is unavailable.`);
-    return {
-      view,
-      events: await ledger.getEvents(fixture.runId),
-      ready: await ledger.listReadyWork({
-        appId: APP_ID,
-        revisionId,
-        observedAt: Number.MAX_SAFE_INTEGER,
-        limit: 100,
-      }),
-      ownership: await createLedgerServiceOwnership({
-        db,
-        tableName: fixture.configuration.tableName,
-      }).getOwnership({ serviceId: createLedgerServiceId({ appId: APP_ID }) }),
-      outputs: await Promise.all(
-        (view.workflowCursor?.outputs || []).map(
-          (/** @type {Record<string, any>} */ binding) =>
-            payloadStore.readJson(binding.outputRef),
-        ),
+    }).getOwnership({ serviceId: createLedgerServiceId({ appId: APP_ID }) }),
+    outputs: await Promise.all(
+      (view.workflowCursor?.outputs || []).map(
+        (/** @type {Record<string, any>} */ binding) =>
+          payloadStore.readJson(binding.outputRef),
       ),
-    };
+    ),
+  };
+}
+
+/**
+ * @param {LiveWorker} worker
+ * @param {string} label
+ */
+function assertWorkerAlive(worker, label) {
+  if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
+    const output = worker.output();
+    throw new Error(
+      `Workflow worker exited before ${label}: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
+    );
+  }
+}
+
+/**
+ * @param {LiveWorker} worker
+ * @param {string} label
+ * @param {number} [graceMs]
+ */
+async function throwIfWorkerExited(worker, label, graceMs = 250) {
+  assertWorkerAlive(worker, label);
+  const controller = new AbortController();
+  try {
+    const exit = await Promise.race([
+      worker.exited,
+      delay(graceMs, undefined, { signal: controller.signal }).catch(
+        () => undefined,
+      ),
+    ]);
+    if (exit) {
+      throw new Error(
+        `Workflow worker exited before ${label}: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
+      );
+    }
+  } finally {
+    controller.abort();
+  }
+}
+
+/**
+ * @param {WorkflowFixture} fixture
+ * @param {LiveWorker} worker
+ * @param {number} deadline
+ * @param {string} label
+ * @returns {Promise<import('../../../src/core/lib/db/base.js').DBClient | undefined>}
+ */
+async function connectHostedStore(fixture, worker, deadline, label) {
+  const remaining = Math.max(1, deadline - Date.now());
+  const pending = connectLocalStoreHost({
+    storePath: fixture.configuration.controlPath,
+    timeoutMs: remaining,
+    responseTimeoutMs: Math.min(remaining, 10_000),
+    callTimeoutMs: Math.min(remaining, 15_000),
+    readDeadlineMs: Math.min(remaining, 15_000),
+  });
+  const outcome = await Promise.race([
+    pending.then(
+      (client) => ({ kind: /** @type {const} */ ('client'), client }),
+      (error) => ({ kind: /** @type {const} */ ('error'), error }),
+    ),
+    worker.exited.then((exit) => ({
+      kind: /** @type {const} */ ('exit'),
+      exit,
+    })),
+  ]);
+  if (outcome.kind === 'exit') {
+    pending.then((late) => late?.close?.()).catch(() => undefined);
+    throw new Error(
+      `Workflow worker exited before ${label}: exitCode=${outcome.exit.code} signalCode=${outcome.exit.signal || 'none'} ${outcome.exit.stderr || outcome.exit.stdout}`,
+    );
+  }
+  if (outcome.kind === 'error') {
+    if (outcome.error instanceof LocalStoreHostReadError) {
+      await throwIfWorkerExited(worker, label);
+    }
+    throw outcome.error;
+  }
+  return outcome.client;
+}
+
+/**
+ * @param {WorkflowFixture} fixture
+ * @param {string} revisionId
+ * @param {LiveWorker} [worker] - When a worker is live, verify only through its store host.
+ */
+async function readState(fixture, revisionId, worker) {
+  if (worker) {
+    const label = 'hosted workflow inspection';
+    assertWorkerAlive(worker, label);
+    const hosted = await connectHostedStore(
+      fixture,
+      worker,
+      Date.now() + 15_000,
+      label,
+    );
+    if (!hosted) {
+      await throwIfWorkerExited(worker, label);
+      throw new Error(
+        `Live workflow worker store host is unavailable for ${fixture.runId} (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
+      );
+    }
+    try {
+      return await readStateWithDb(fixture, revisionId, hosted);
+    } catch (error) {
+      if (error instanceof LocalStoreHostReadError) {
+        await throwIfWorkerExited(worker, label);
+      }
+      throw error;
+    } finally {
+      await hosted.close().catch(() => undefined);
+    }
+  }
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.configuration.controlPath,
+    readOnly: true,
+  });
+  try {
+    return await readStateWithDb(fixture, revisionId, db);
   } finally {
     await db.close();
   }
@@ -427,6 +546,7 @@ async function crashChild(fixture, options, expectedBoundary) {
     stdout,
     stderr,
   }));
+  exited.catch(() => undefined);
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
   const boundary = new Promise((resolve, reject) => {
@@ -507,14 +627,16 @@ function startLiveWorker(fixture) {
   child.stderr?.on('data', (chunk) => {
     stderr += String(chunk);
   });
+  const exited = once(child, 'close').then(([code, signal]) => ({
+    code,
+    signal,
+    stdout,
+    stderr,
+  }));
+  exited.catch(() => undefined);
   return {
     child,
-    exited: once(child, 'close').then(([code, signal]) => ({
-      code,
-      signal,
-      stdout,
-      stderr,
-    })),
+    exited,
     output: () => ({ stdout, stderr }),
   };
 }
@@ -559,27 +681,77 @@ async function waitForWorkflowState(
   label,
 ) {
   const deadline = Date.now() + DURABLE_STATE_WAIT_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      const output = worker.output();
-      throw new Error(
-        `Workflow worker exited before ${label}: exitCode=${worker.child.exitCode} signalCode=${worker.child.signalCode || 'none'} ${output.stderr || output.stdout}`,
-      );
+  /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+  let hosted;
+  try {
+    while (Date.now() < deadline) {
+      assertWorkerAlive(worker, label);
+      if (!hosted) {
+        // Wait for the worker's read host, never compete for a native open
+        // while it starts. Once connected, verification failures are failures.
+        hosted = await connectHostedStore(fixture, worker, deadline, label);
+      }
+      if (hosted) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const readController = new AbortController();
+        let state;
+        try {
+          const readOutcome = await Promise.race([
+            readStateWithDb(fixture, revisionId, hosted).then(
+              (value) => ({ kind: /** @type {const} */ ('state'), value }),
+              (error) => ({ kind: /** @type {const} */ ('error'), error }),
+            ),
+            worker.exited.then((exit) => ({
+              kind: /** @type {const} */ ('exit'),
+              exit,
+            })),
+            delay(remaining, undefined, { signal: readController.signal })
+              .then(() => ({ kind: /** @type {const} */ ('timeout') }))
+              .catch(() => ({ kind: /** @type {const} */ ('timeout') })),
+          ]);
+          if (readOutcome.kind === 'exit') {
+            throw new Error(
+              `Workflow worker exited before ${label}: exitCode=${readOutcome.exit.code} signalCode=${readOutcome.exit.signal || 'none'} ${readOutcome.exit.stderr || readOutcome.exit.stdout}`,
+            );
+          }
+          if (readOutcome.kind === 'timeout') break;
+          if (readOutcome.kind === 'error') {
+            if (readOutcome.error instanceof LocalStoreHostReadError) {
+              await throwIfWorkerExited(worker, label);
+            }
+            throw readOutcome.error;
+          }
+          state = readOutcome.value;
+        } finally {
+          readController.abort();
+        }
+        if (predicate(state)) return state;
+      }
+      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
+      if (sleepMs <= 0) break;
+      const sleepController = new AbortController();
+      try {
+        const exit = await Promise.race([
+          worker.exited,
+          delay(sleepMs, undefined, { signal: sleepController.signal }).catch(
+            () => undefined,
+          ),
+        ]);
+        if (exit) {
+          throw new Error(
+            `Workflow worker exited before ${label}: exitCode=${exit.code} signalCode=${exit.signal || 'none'} ${exit.stderr || exit.stdout}`,
+          );
+        }
+      } finally {
+        sleepController.abort();
+      }
     }
-    // Wait for the worker's read host, never compete for a native open while
-    // it starts. Once connected, verification failures are test failures.
-    const hosted = await connectLocalStoreHost({
-      storePath: fixture.configuration.controlPath,
-    });
-    if (hosted) {
-      const state = await readState(fixture, revisionId, hosted);
-      if (predicate(state)) return state;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    throw new Error(
+      `Timed out waiting for ${label}: ${fixture.runId} (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
+    );
+  } finally {
+    await hosted?.close().catch(() => undefined);
   }
-  throw new Error(
-    `Timed out waiting for ${label}: ${fixture.runId} (pid ${worker.child.pid}): ${JSON.stringify(worker.output())}`,
-  );
 }
 
 /**
@@ -742,7 +914,11 @@ describe('source workflow real-process SIGKILL recovery', () => {
           runStatus: RunStatus.CANCELLED,
           invocationStatus: InvocationStatus.CANCELLED,
         });
-        const afterReplay = await readState(fixture, started.revisionId);
+        const afterReplay = await readState(
+          fixture,
+          started.revisionId,
+          worker,
+        );
         expect(afterReplay.events).toHaveLength(eventCount);
         expect(afterReplay.view).toEqual(cancelled.view);
         expect(afterReplay.ready).toEqual(cancelled.ready);
@@ -1685,6 +1861,7 @@ describe('source workflow real-process SIGKILL recovery', () => {
         const afterRejectedReplay = await readState(
           fixture,
           started.revisionId,
+          worker,
         );
         expect(afterRejectedReplay.events).toEqual(waiting.events);
         expect(afterRejectedReplay.view).toEqual(waiting.view);
@@ -1782,9 +1959,9 @@ describe('source workflow real-process SIGKILL recovery', () => {
         expect(
           `${acceptedReplayResult.stdout}\n${acceptedReplayResult.stderr}`,
         ).not.toContain(fixture.markerPath);
-        await expect(readState(fixture, started.revisionId)).resolves.toEqual(
-          completed,
-        );
+        await expect(
+          readState(fixture, started.revisionId, worker),
+        ).resolves.toEqual(completed);
 
         await stopLiveWorker(worker, 'signal response-loss resident worker');
         worker = undefined;

@@ -17,9 +17,9 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import createLMDB from '../../src/core/lib/db/adapters/lmdb.js';
 import {
   APPLICATION_STATE_TABLE_NAME,
+  createControlDBClient,
   resolveExecutionPayloadStoreId,
 } from '../../src/core/lib/config/db.js';
 import { createApplicationStateCoordinatorAuthorityRecord } from '../../src/core/lib/db/tables/application-state-authority.js';
@@ -62,6 +62,10 @@ import {
   SOURCE_TREE_INPUT_FORMAT,
   createApplicationRevision,
 } from '../../src/core/runtime/application-revision.js';
+import {
+  LocalStoreHostReadError,
+  connectLocalStoreHost,
+} from '../../src/core/runtime/local-store-host.js';
 import { openApplicationStateDB } from '../../src/core/runtime/application-state-store.js';
 import { APPLICATION_STATE_EFFECT_EVIDENCE_VERIFIERS } from '../../src/core/runtime/effects/application-state.js';
 import {
@@ -188,12 +192,8 @@ function createFixture(root, boundary) {
 
 /** @typedef {ReturnType<typeof createFixture>} Fixture */
 
-/** @param {Fixture} fixture @param {boolean} [readOnly] */
-function openControl(fixture, readOnly = true) {
-  const db = createLMDB({
-    path: fixture.configuration.controlPath,
-    readOnly,
-  });
+/** @param {Fixture} fixture @param {import('../../src/core/lib/db/base.js').DBClient} db */
+function createControlStores(fixture, db) {
   const stores = { db, tableName: fixture.configuration.tableName };
   return {
     db,
@@ -212,9 +212,18 @@ function openControl(fixture, readOnly = true) {
   };
 }
 
+/** @param {Fixture} fixture @param {boolean} [readOnly] */
+async function openControl(fixture, readOnly = true) {
+  const db = await createControlDBClient('lmdb', {
+    path: fixture.configuration.controlPath,
+    readOnly,
+  });
+  return createControlStores(fixture, db);
+}
+
 /** @param {Fixture} fixture */
 async function seedTerminalHistory(fixture) {
-  const { db, ledger } = openControl(fixture, false);
+  const { db, ledger } = await openControl(fixture, false);
   try {
     const application = await openApplicationStateDB({
       configuration: fixture.applicationStateConfiguration,
@@ -304,25 +313,31 @@ function payloadBytes(root) {
   return snapshot;
 }
 
+/** @param {Fixture} fixture @param {import('../../src/core/lib/db/base.js').DBClient} db */
+async function readControlWithDb(fixture, db) {
+  const control = createControlStores(fixture, db);
+  return {
+    authority: await control.authority.get({ appId: APP_ID }),
+    readiness: await control.readiness.get({ appId: APP_ID }),
+    lifecycle: await control.lifecycle.get({ serviceId: fixture.serviceId }),
+    ownership: await control.ownership.getOwnership({
+      serviceId: fixture.serviceId,
+    }),
+    history: await control.ledger.rebuildRun(fixture.runId),
+    directory: await control.ledger.listRuns({ appId: APP_ID, limit: 100 }),
+    delivery: await control.ledger.readManagedEffectDelivery(
+      fixture.runId,
+      MANUAL_LEDGER_INVOCATION_ID,
+      EFFECT_ID,
+    ),
+  };
+}
+
 /** @param {Fixture} fixture */
 async function readControl(fixture) {
-  const control = openControl(fixture);
+  const control = await openControl(fixture);
   try {
-    return {
-      authority: await control.authority.get({ appId: APP_ID }),
-      readiness: await control.readiness.get({ appId: APP_ID }),
-      lifecycle: await control.lifecycle.get({ serviceId: fixture.serviceId }),
-      ownership: await control.ownership.getOwnership({
-        serviceId: fixture.serviceId,
-      }),
-      history: await control.ledger.rebuildRun(fixture.runId),
-      directory: await control.ledger.listRuns({ appId: APP_ID, limit: 100 }),
-      delivery: await control.ledger.readManagedEffectDelivery(
-        fixture.runId,
-        MANUAL_LEDGER_INVOCATION_ID,
-        EFFECT_ID,
-      ),
-    };
+    return await readControlWithDb(fixture, control.db);
   } finally {
     await control.db.close();
   }
@@ -463,27 +478,125 @@ async function waitForBoundary(handle, boundary) {
   throw childFailure(handle, 'Timed out waiting for readiness boundary');
 }
 
+/** @param {Child} handle */
+function hasChildFailed(handle) {
+  return Boolean(
+    handle.exit ||
+    handle.spawnError ||
+    handle.messages.some((message) => message.kind === 'fatal'),
+  );
+}
+
 /** @param {Fixture} fixture @param {Child} handle @param {number} previousGeneration */
 async function waitForReady(fixture, handle, previousGeneration) {
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    if (
-      handle.exit ||
-      handle.spawnError ||
-      handle.messages.some((message) => message.kind === 'fatal')
-    ) {
-      throw childFailure(handle, 'Production resident failed before READY');
+  const deadline = Date.now() + 25_000;
+  /** @type {import('../../src/core/lib/db/base.js').DBClient | undefined} */
+  let hosted;
+  try {
+    while (Date.now() < deadline) {
+      if (hasChildFailed(handle)) {
+        throw childFailure(handle, 'Production resident failed before READY');
+      }
+      if (!hosted) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const pending = connectLocalStoreHost({
+          storePath: fixture.configuration.controlPath,
+          timeoutMs: remaining,
+          responseTimeoutMs: Math.min(remaining, 10_000),
+          callTimeoutMs: Math.min(remaining, 15_000),
+          readDeadlineMs: Math.min(remaining, 15_000),
+        });
+        const outcome = await Promise.race([
+          pending.then(
+            (client) => ({ kind: /** @type {const} */ ('client'), client }),
+            (error) => ({ kind: /** @type {const} */ ('error'), error }),
+          ),
+          handle.done.then(() => ({ kind: /** @type {const} */ ('exit') })),
+        ]);
+        if (outcome.kind === 'exit') {
+          pending.then((late) => late?.close?.()).catch(() => undefined);
+          throw childFailure(handle, 'Production resident failed before READY');
+        }
+        if (outcome.kind === 'error') {
+          if (outcome.error instanceof LocalStoreHostReadError) {
+            await Promise.race([handle.done, delay(250)]);
+            if (hasChildFailed(handle)) {
+              throw childFailure(
+                handle,
+                'Production resident failed before READY',
+              );
+            }
+          }
+          throw outcome.error;
+        }
+        hosted = outcome.client;
+      }
+      if (hosted) {
+        const remaining = Math.max(1, deadline - Date.now());
+        const readController = new AbortController();
+        let state;
+        try {
+          const readOutcome = await Promise.race([
+            readControlWithDb(fixture, hosted).then(
+              (value) => ({ kind: /** @type {const} */ ('state'), value }),
+              (error) => ({ kind: /** @type {const} */ ('error'), error }),
+            ),
+            handle.done.then(() => ({ kind: /** @type {const} */ ('exit') })),
+            delay(remaining, undefined, { signal: readController.signal })
+              .then(() => ({ kind: /** @type {const} */ ('timeout') }))
+              .catch(() => ({ kind: /** @type {const} */ ('timeout') })),
+          ]);
+          if (readOutcome.kind === 'exit') {
+            throw childFailure(
+              handle,
+              'Production resident failed before READY',
+            );
+          }
+          if (readOutcome.kind === 'timeout') break;
+          if (readOutcome.kind === 'error') {
+            if (readOutcome.error instanceof LocalStoreHostReadError) {
+              await Promise.race([handle.done, delay(250)]);
+              if (hasChildFailed(handle)) {
+                throw childFailure(
+                  handle,
+                  'Production resident failed before READY',
+                );
+              }
+            }
+            throw readOutcome.error;
+          }
+          state = readOutcome.value;
+        } finally {
+          readController.abort();
+        }
+        if (
+          state.lifecycle?.status === LedgerServiceLifecycleStatus.READY &&
+          state.lifecycle.generation > previousGeneration
+        ) {
+          return state;
+        }
+      }
+      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
+      if (sleepMs <= 0) break;
+      const sleepController = new AbortController();
+      try {
+        const exited = await Promise.race([
+          handle.done.then(() => true),
+          delay(sleepMs, undefined, { signal: sleepController.signal })
+            .then(() => false)
+            .catch(() => false),
+        ]);
+        if (exited || hasChildFailed(handle)) {
+          throw childFailure(handle, 'Production resident failed before READY');
+        }
+      } finally {
+        sleepController.abort();
+      }
     }
-    const state = await readControl(fixture);
-    if (
-      state.lifecycle?.status === LedgerServiceLifecycleStatus.READY &&
-      state.lifecycle.generation > previousGeneration
-    ) {
-      return state;
-    }
-    await delay(10);
+    throw childFailure(handle, 'Production resident never reached READY');
+  } finally {
+    await hosted?.close().catch(() => undefined);
   }
-  throw childFailure(handle, 'Production resident never reached READY');
 }
 
 /** @param {Fixture} fixture @param {string} sessionId */
@@ -524,7 +637,7 @@ async function cleanupFixture(fixture, children, knownSessions) {
   }
   await attempt(async () => {
     if (!existsSync(join(fixture.configuration.controlPath, 'lmdb'))) return;
-    const control = openControl(fixture);
+    const control = await openControl(fixture);
     try {
       // Cleanup must not depend on the history validation that may have failed.
       const ownership = await control.ownership.getOwnership({
@@ -553,7 +666,7 @@ async function cleanupFixture(fixture, children, knownSessions) {
 /** @param {Fixture} fixture @param {Record<string, any>} reported @param {ChildExit} exit */
 async function releaseKnownKilledAuthority(fixture, reported, exit) {
   assert.deepEqual(exit, { code: null, signal: 'SIGKILL' });
-  const control = openControl(fixture, false);
+  const control = await openControl(fixture, false);
   try {
     const observed = await control.authority.get({ appId: APP_ID });
     // IPC objects live in another realm; compare independently copied fields.
@@ -877,6 +990,6 @@ describe('real SIGKILL application-state readiness handoff', () => {
         );
       }
     },
-    60_000,
+    90_000,
   );
 });

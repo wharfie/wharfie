@@ -3,15 +3,18 @@
 
 import { describe, expect, it } from '@jest/globals';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
 import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import {
   createApplicationStateDBClient,
+  createControlDBClient,
   resolveExecutionPayloadStoreId,
 } from '../../../src/core/lib/config/db.js';
 import {
@@ -36,6 +39,7 @@ import {
   MANUAL_LEDGER_INVOCATION_ID,
   createManualLedgerRunId,
 } from '../../../src/core/runtime/manual-ledger-run.js';
+import { acquireLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
 import { acquireLocalLedgerServiceSession } from '../../../src/core/runtime/services/ledger-service.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -62,14 +66,110 @@ function createPayloadStore(dbPath) {
  * @param {string} cwd - Child working directory.
  * @returns {import('node:child_process').SpawnSyncReturns<string>} - Child result.
  */
-function runCli(args, env, cwd) {
+function runCli(args, env, cwd, timeout = 30_000) {
   return /** @type {import('node:child_process').SpawnSyncReturns<string>} */ (
     spawnSync(process.execPath, [binPath, ...args], {
       cwd,
       encoding: 'utf8',
       env,
+      timeout,
+      killSignal: 'SIGKILL',
     })
   );
+}
+
+/**
+ * Run the CLI asynchronously so an in-process store host can serve read-only
+ * preflight checks while refusing writable opens without a second native open.
+ * @param {string[]} args - CLI arguments.
+ * @param {Record<string, string | undefined>} env - Child environment.
+ * @param {string} cwd - Child working directory.
+ * @param {number} [timeoutMs] - Command deadline in milliseconds.
+ */
+async function runCliAsync(args, env, cwd, timeoutMs = 20_000) {
+  const child = spawn(process.execPath, [binPath, ...args], {
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (!child.stdout || !child.stderr) {
+    child.kill('SIGKILL');
+    throw new Error('CLI child did not expose stdout and stderr.');
+  }
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += String(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += String(chunk);
+  });
+  const closed = once(child, 'close');
+  closed.catch(() => undefined);
+  const controller = new AbortController();
+  try {
+    const exit = await Promise.race([
+      closed,
+      delay(timeoutMs, undefined, { signal: controller.signal }).catch(
+        () => undefined,
+      ),
+    ]);
+    if (!exit) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      await Promise.race([closed.catch(() => undefined), delay(5_000)]);
+      throw new Error(
+        `wharfie ${args.join(' ')} timed out after ${timeoutMs}ms (pid ${child.pid}): ${stderr} ${stdout}`,
+      );
+    }
+    const [status, signal] = exit;
+    return { status, signal, stdout, stderr };
+  } finally {
+    controller.abort();
+  }
+}
+
+/**
+ * @param {string} dbPath
+ */
+async function openHostedControlDb(dbPath) {
+  const host = await acquireLocalStoreHost({ storePath: dbPath });
+  /** @type {import('../../../src/core/lib/db/base.js').DBClient | undefined} */
+  let db;
+  async function close() {
+    /** @type {unknown[]} */
+    const errors = [];
+    try {
+      await host?.stopServing();
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      await db?.close();
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      await host?.release();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(errors, 'Hosted control-store cleanup failed.');
+    }
+  }
+  try {
+    db = await createControlDBClient('lmdb', { path: dbPath });
+    host?.serve(() =>
+      createControlDBClient('lmdb', { path: dbPath, readOnly: true }),
+    );
+    return { db, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 /**
@@ -425,38 +525,46 @@ describe('ledger-native operator commands', () => {
       WHARFIE_EXECUTION_PAYLOAD_PATH: path.join(dbPath, 'execution-payloads'),
       WHARFIE_LEDGER_SERVICE_SESSION_PATH: sessionRoot,
     };
-    const { runId } = await createManualRun(
-      dbPath,
-      tableName,
-      {
-        appId,
-        idempotencyKey: 'blocked-recovery',
-      },
-      createLMDB,
-    );
-    const ownerDb = createLMDB({ path: dbPath });
-    const ownership = createLedgerServiceOwnership({ db: ownerDb, tableName });
-    const owner = await acquireLocalLedgerServiceSession({
-      appId,
-      ownership,
-      ownerKind: 'resident',
-      sessionRoot,
-    });
-
+    /** @type {Awaited<ReturnType<typeof openHostedControlDb>> | undefined} */
+    let hosted;
+    /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+    let owner;
     try {
-      const result = runCli(
+      const { runId } = await createManualRun(
+        dbPath,
+        tableName,
+        {
+          appId,
+          idempotencyKey: 'blocked-recovery',
+        },
+        createLMDB,
+      );
+      hosted = await openHostedControlDb(dbPath);
+      const ownership = createLedgerServiceOwnership({
+        db: hosted.db,
+        tableName,
+      });
+      owner = await acquireLocalLedgerServiceSession({
+        appId,
+        ownership,
+        ownerKind: 'resident',
+        sessionRoot,
+      });
+
+      const result = await runCliAsync(
         ['ops', 'recover', '--run-id', runId, '--confirm-runner-stopped'],
         env,
         emptyDir,
       );
 
       expect(result.status).toBe(1);
+      expect(result.signal).toBeNull();
       expect(result.stderr).toContain(
         'Local service session is already active',
       );
       await expect(
         createExecutionLedger({
-          db: ownerDb,
+          db: hosted.db,
           tableName,
           payloadStore: createPayloadStore(dbPath),
         }).rebuildRun(runId),
@@ -464,12 +572,18 @@ describe('ledger-native operator commands', () => {
         attempts: [expect.objectContaining({ status: AttemptStatus.CLAIMED })],
       });
     } finally {
-      await owner.release();
-      await ownerDb.close();
-      rmSync(dbPath, { recursive: true, force: true });
-      rmSync(emptyDir, { recursive: true, force: true });
+      try {
+        await owner?.release();
+      } finally {
+        try {
+          await hosted?.close();
+        } finally {
+          rmSync(dbPath, { recursive: true, force: true });
+          rmSync(emptyDir, { recursive: true, force: true });
+        }
+      }
     }
-  }, 20000);
+  }, 30_000);
 
   it('refuses evidence reconciliation while its application resident session is active', async () => {
     const dbPath = mkdtempSync(
@@ -491,29 +605,36 @@ describe('ledger-native operator commands', () => {
       WHARFIE_EXECUTION_PAYLOAD_PATH: path.join(dbPath, 'execution-payloads'),
       WHARFIE_LEDGER_SERVICE_SESSION_PATH: sessionRoot,
     };
-    const { runId, evidence } = await createManualRun(
-      dbPath,
-      tableName,
-      {
-        appId,
-        idempotencyKey: 'blocked-reconciliation',
-        started: true,
-        uncertain: true,
-      },
-      createLMDB,
-    );
-    writeFileSync(evidenceFile, JSON.stringify(evidence), 'utf8');
-    const ownerDb = createLMDB({ path: dbPath });
-    const ownership = createLedgerServiceOwnership({ db: ownerDb, tableName });
-    const owner = await acquireLocalLedgerServiceSession({
-      appId,
-      ownership,
-      ownerKind: 'resident',
-      sessionRoot,
-    });
-
+    /** @type {Awaited<ReturnType<typeof openHostedControlDb>> | undefined} */
+    let hosted;
+    /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+    let owner;
     try {
-      const result = runCli(
+      const { runId, evidence } = await createManualRun(
+        dbPath,
+        tableName,
+        {
+          appId,
+          idempotencyKey: 'blocked-reconciliation',
+          started: true,
+          uncertain: true,
+        },
+        createLMDB,
+      );
+      writeFileSync(evidenceFile, JSON.stringify(evidence), 'utf8');
+      hosted = await openHostedControlDb(dbPath);
+      const ownership = createLedgerServiceOwnership({
+        db: hosted.db,
+        tableName,
+      });
+      owner = await acquireLocalLedgerServiceSession({
+        appId,
+        ownership,
+        ownerKind: 'resident',
+        sessionRoot,
+      });
+
+      const result = await runCliAsync(
         [
           'ops',
           'reconcile',
@@ -530,12 +651,13 @@ describe('ledger-native operator commands', () => {
       );
 
       expect(result.status).toBe(1);
+      expect(result.signal).toBeNull();
       expect(result.stderr).toContain(
         'Local service session is already active',
       );
       await expect(
         createExecutionLedger({
-          db: ownerDb,
+          db: hosted.db,
           tableName,
           payloadStore: createPayloadStore(dbPath),
         }).rebuildRun(runId),
@@ -549,12 +671,18 @@ describe('ledger-native operator commands', () => {
         ],
       });
     } finally {
-      await owner.release();
-      await ownerDb.close();
-      rmSync(dbPath, { recursive: true, force: true });
-      rmSync(emptyDir, { recursive: true, force: true });
+      try {
+        await owner?.release();
+      } finally {
+        try {
+          await hosted?.close();
+        } finally {
+          rmSync(dbPath, { recursive: true, force: true });
+          rmSync(emptyDir, { recursive: true, force: true });
+        }
+      }
     }
-  }, 20000);
+  }, 30_000);
 
   it('inspects and releases a claimed run without a manifest while redacting payloads', async () => {
     const dbPath = mkdtempSync(path.join(os.tmpdir(), 'wharfie-ops-ledger-'));
