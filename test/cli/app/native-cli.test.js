@@ -238,6 +238,15 @@ else {
     },
   );
 
+  it('starts the program when arguments name descriptors that Node opened', () => {
+    const args = Array.from({ length: 30 }, (_, index) => `/dev/fd/${index}`);
+    for (const role of /** @type {const} */ (['main', 'map'])) {
+      const result = run(role, args);
+      expect(result.stderr).toBe('');
+      expect(JSON.parse(result.stdout).args).toEqual(args);
+    }
+  });
+
   it('maps arguments to one JSON value in the caller directory', () => {
     const result = run('map', ['two words', '--flag']);
     expect(JSON.parse(result.stdout)).toEqual({

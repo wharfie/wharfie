@@ -20,32 +20,42 @@ const FORWARDED_SIGNALS = [
 ];
 const KEYBOARD_SIGNALS = new Set(['SIGINT', 'SIGQUIT']);
 const SIGNALS_IGNORED_BY_NODE = new Set(['SIGPIPE', 'SIGXFSZ']);
-const DESCRIPTOR_PATH = /\/(?:dev|proc\/self)\/fd\/(\d{1,3})(?!\d)/gu;
+const DESCRIPTOR_PATH = /\/(?:dev|proc\/self)\/fd\/(\d{1,3})$/u;
 
 /**
- * Pass on the descriptors that arguments name. Shells hand over the pipe of a
- * process substitution as a path such as /dev/fd/63, but Node closes every
- * descriptor after the standard streams when it starts a program.
+ * Start a program with the descriptors that its arguments name. Shells hand
+ * over the pipe of a process substitution as a path such as /dev/fd/63, but
+ * Node closes every descriptor after the standard streams.
+ * @param {string} executable - Verified program.
  * @param {string[]} args - Application arguments.
- * @param {('inherit'|'pipe'|'ignore')[]} stdio - Standard streams.
- * @returns {('inherit'|'pipe'|'ignore')[]} - Streams and named descriptors.
+ * @param {NodeJS.ProcessEnv} env - Program environment.
+ * @param {('inherit'|'pipe'|'ignore')[]} streams - Standard streams.
+ * @returns {import('node:child_process').ChildProcess} - Started program.
  */
-function withNamedDescriptors(args, stdio) {
-  const named = args.flatMap((argument) =>
-    Array.from(argument.matchAll(DESCRIPTOR_PATH), ([, name]) => Number(name)),
-  );
-  const all = [...stdio];
-  for (const descriptor of named) {
-    if (descriptor < stdio.length) continue;
+function startProgram(executable, args, env, streams) {
+  const options = { argv0: process.argv0, env };
+  const stdio = [...streams];
+  for (const argument of args) {
+    const descriptor = Number(DESCRIPTOR_PATH.exec(argument)?.[1] ?? 0);
+    if (descriptor < streams.length) continue;
     try {
       fstatSync(descriptor);
     } catch {
       continue; // The program reports a descriptor that is not open.
     }
-    while (all.length <= descriptor) all.push('ignore');
-    all[descriptor] = 'inherit';
+    while (stdio.length <= descriptor) stdio.push('ignore');
+    stdio[descriptor] = 'inherit';
   }
-  return all;
+  try {
+    return spawn(executable, args, { ...options, stdio });
+  } catch (error) {
+    // The caller never opened it: the number belongs to Node's event loop,
+    // which macOS cannot pass on.
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EBADF') {
+      throw error;
+    }
+    return spawn(executable, args, { ...options, stdio: streams });
+  }
 }
 
 /**
@@ -119,15 +129,11 @@ export async function runNativeCli(program, argv) {
     async (executable) => {
       try {
         return await waitForProgram(
-          spawn(executable, args, {
-            argv0: process.argv0,
-            env,
-            stdio: withNamedDescriptors(args, [
-              'inherit',
-              'inherit',
-              'inherit',
-            ]),
-          }),
+          startProgram(executable, args, env, [
+            'inherit',
+            'inherit',
+            'inherit',
+          ]),
         );
       } catch (error) {
         throw createLaunchError(error);
@@ -158,11 +164,12 @@ export async function mapNativeInput(program, args) {
       /** @type {ReturnType<typeof setTimeout> | undefined} */
       let timer;
       try {
-        const child = spawn(executable, args, {
-          argv0: process.argv0,
-          env: { ...process.env, [MODE_VARIABLE]: 'map' },
-          stdio: withNamedDescriptors(args, ['ignore', 'pipe', 'inherit']),
-        });
+        const child = startProgram(
+          executable,
+          args,
+          { ...process.env, [MODE_VARIABLE]: 'map' },
+          ['ignore', 'pipe', 'inherit'],
+        );
         const stop = (/** @type {string} */ reason) => {
           failure ||= reason;
           child.kill('SIGKILL');
