@@ -108,6 +108,7 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
 /**
  * @typedef LoadedAppForCommand
  * @property {string} [appDir] - Source application directory.
+ * @property {import('./native-inputs.js').NativeInputs} [native] - Captured data-only app inputs.
  * @property {any} manifest - manifest.
  * @property {'disk' | 'embedded'} source - source.
  * @property {import('../../core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} [embeddedRevision] - SEA revision/runtime identity.
@@ -1542,6 +1543,7 @@ export async function runLocalApp(options) {
   const preparedRevision = await prepareApplicationRevision({
     appDir: loaded.appDir,
     manifest,
+    native: loaded.native,
   });
   try {
     const result = await invokeManifestActivity({
@@ -1575,6 +1577,11 @@ async function packageLocalAppInternal(options, preparation = {}) {
   );
   const loaded = await loadApp({ dir: options.dir });
   const manifest = cloneJson(loaded.manifest);
+  if (loaded.native && options.targetOverrides !== undefined) {
+    throw new TypeError(
+      'A native application can be packaged only for the host that builds it. --self-deployable is not supported.',
+    );
+  }
 
   const targetFilters = Array.isArray(options.targetFilters)
     ? options.targetFilters
@@ -1657,8 +1664,7 @@ async function packageLocalAppInternal(options, preparation = {}) {
     manifest: loaded.manifest,
   });
   const preparedRevision = await prepareApplicationRevision({
-    appDir: loaded.appDir,
-    manifest: loaded.manifest,
+    ...loaded,
     outputDir,
     ...(typeof preparation.dependencyLockPath === 'string'
       ? { dependencyLockPath: preparation.dependencyLockPath }

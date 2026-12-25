@@ -40,10 +40,7 @@ export async function loadPreparedDurableExecution(options = {}) {
     }
   }
 
-  const prepared = await prepareApplicationRevision({
-    appDir: loadedApp.appDir,
-    manifest: loadedApp.manifest,
-  });
+  const prepared = await prepareApplicationRevision(loadedApp);
   try {
     // Fail sealed-source drift before a durable command opens control state.
     // Physical source executors repeat this check around activity dispatch.

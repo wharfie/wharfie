@@ -29,9 +29,12 @@ async function printManifest(dir, options) {
 export function createSourceAppManifestCommand() {
   return new Command('manifest')
     .description(
-      'Print the public manifest from wharfie.app.js or this SEA artifact',
+      'Print the compiled public manifest from source or this SEA artifact',
     )
-    .argument('[dir]', 'Directory containing wharfie.app.js (default: cwd)')
+    .argument(
+      '[dir]',
+      'Directory containing wharfie.app.js or wharfie.app.json (default: cwd)',
+    )
     .option('--json', 'Output JSON (default)')
     .option('--no-pretty', 'Disable pretty JSON output')
     .action(async (dir, options) => {

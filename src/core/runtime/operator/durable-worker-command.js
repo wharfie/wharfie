@@ -199,7 +199,7 @@ export function createDurableWorkerCommand(options) {
       typeof processRef.cwd === 'function' ? processRef.cwd() : process.cwd();
     command.option(
       '--dir <dir>',
-      'Directory containing wharfie.app.js',
+      'Directory containing wharfie.app.js or wharfie.app.json',
       defaultDir,
     );
   } else {

@@ -19,6 +19,7 @@ import { sha256Base64Url } from '../../core/runtime/content-id.js';
 import { cloneJsonObject } from '../../core/runtime/json-value.js';
 import { assertLogicalId } from '../../core/runtime/logical-id.js';
 import { build as esbuild } from '../../core/lib/esbuild.js';
+import { writeNativeSources } from './native-adapters.js';
 
 const compileApplicationRevisionMetaUrl =
   typeof import.meta.url === 'string' ? import.meta.url : '';
@@ -175,7 +176,7 @@ async function readStableHandleBytes(handle, size) {
  * @param {string} valuePath - Human-readable path label.
  * @returns {Promise<Buffer>} - Stable exact bytes.
  */
-async function readStableRegularFile(filePath, valuePath) {
+export async function readStableRegularFile(filePath, valuePath) {
   const noFollow =
     typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
   let handle;
@@ -1676,7 +1677,7 @@ function hasSameDigest(left, right) {
  * Prepare one immutable source/asset snapshot and derive its logical revision.
  * Both packaging and durable source execution must consume the returned paths,
  * never the mutable authored tree used to create them.
- * @param {{ appDir: string, manifest: unknown, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string, trustInstalledRuntimeGraph?: boolean }} options - Revision preparation inputs. The trusted graph escape is reserved for Wharfie's installed-package self-host build.
+ * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string, trustInstalledRuntimeGraph?: boolean }} options - Revision preparation inputs. The trusted graph escape is reserved for Wharfie's installed-package self-host build.
  * @returns {Promise<PreparedApplicationRevision>} - Sealed snapshot handle.
  */
 export async function prepareApplicationRevision(options) {
@@ -1717,7 +1718,11 @@ export async function prepareApplicationRevision(options) {
   const snapshotAppDir = path.join(snapshotRoot, 'app');
 
   try {
-    await copyBehaviorTree(authoredAppDir, snapshotAppDir, excludedPaths);
+    if (options.native) {
+      await writeNativeSources(snapshotAppDir, options.native);
+    } else {
+      await copyBehaviorTree(authoredAppDir, snapshotAppDir, excludedPaths);
+    }
     const snapshotAssets = await snapshotBehaviorAssets(
       authoredAssets,
       snapshotRoot,
@@ -1726,7 +1731,9 @@ export async function prepareApplicationRevision(options) {
     const authoredLockPath =
       typeof options.dependencyLockPath === 'string'
         ? path.resolve(options.dependencyLockPath)
-        : await findDependencyLockPath(authoredAppDir);
+        : options.native
+          ? undefined
+          : await findDependencyLockPath(authoredAppDir);
     const snapshotLockPath = path.join(snapshotRoot, 'package-lock.json');
     if (authoredLockPath) {
       await fsp.writeFile(
@@ -1819,7 +1826,7 @@ export async function prepareApplicationRevision(options) {
  * Compile a revision for inspection without leaking its temporary source
  * snapshot. Callers that execute or package behavior must use
  * prepareApplicationRevision instead.
- * @param {{ appDir: string, manifest: unknown, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string }} options - Revision compilation inputs.
+ * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string }} options - Revision compilation inputs.
  * @returns {Promise<import('../../core/runtime/application-revision.js').ApplicationRevision>} - Immutable logical revision.
  */
 export async function compileApplicationRevision(options) {

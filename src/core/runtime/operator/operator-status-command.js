@@ -309,7 +309,7 @@ export function createOperatorStatusCommand(options, mode = 'status') {
   if (source)
     command.option(
       '--dir <dir>',
-      'Directory containing wharfie.app.js',
+      'Directory containing wharfie.app.js or wharfie.app.json',
       parseDirectory,
     );
   return command.action(async (flags) => {
