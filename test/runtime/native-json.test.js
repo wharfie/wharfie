@@ -23,6 +23,8 @@ describe('strict native JSON', () => {
     ['nested repeated key', '[{"a":{"b":1,"b":1}}]'],
     ['unsafe integer', '9007199254740993'],
     ['rounded fraction', '0.12345678901234567890123'],
+    ['fraction as C writes it with %.17g', '0.10000000000000001'],
+    ['whole number in exponent form', '1e+20'],
     ['overflow', '1e400'],
     ['underflow', '1e-400'],
     ['negative zero', '-0'],

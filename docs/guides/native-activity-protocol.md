@@ -44,9 +44,41 @@ For example, these are the bodies of a whole successful conversation:
 {"protocol":"wharfie.activity","protocolVersion":1,"type":"completed","attemptId":"attempt-1","sequence":2,"result":2}
 ```
 
-Both sides reject repeated keys, unpaired surrogates, negative zero, integers
-beyond 2^53 − 1 and decimals that a double would round. An input that breaks these rules fails with
+Every field below is required, and any other field is an error:
+
+| Frame                | Fields besides `protocol`, `protocolVersion`, `type` and `attemptId` |
+| -------------------- | -------------------------------------------------------------------- |
+| `cancel` (from host) | `reason`, an error object                                            |
+| `log`                | `sequence`, `level`, `message` and `fields`, an object               |
+| `completed`          | `sequence` and `result`, any JSON value                              |
+| Other terminals      | `sequence` and `error`, an error object                              |
+
+`level` is `trace`, `debug`, `info`, `warn` or `error`. An error object has
+exactly these fields:
+
+```json
+{
+  "code": "missing-name",
+  "name": "InputError",
+  "message": "A name is required.",
+  "details": {}
+}
+```
+
+`code` is 1 to 63 lowercase letters and digits, starting with a letter, in words
+joined by single hyphens. `NO_NAME` is an error. `name` is 1 to 512 bytes and
+`details` is an object. `start` also has `deadlineUnixMs` when the step has a
+`timeoutMs`. Ignore the `start` fields you don't need.
+
+Both sides reject repeated keys, unpaired surrogates, negative zero, more than
+128 levels of nesting and whole numbers beyond 2^53 − 1, including `1e20`. Write
+other numbers with the fewest digits that read back as the same double, as most
+JSON encoders do. C's `%.17g` writes `0.1` as `0.10000000000000001`, which is an
+error. An input that breaks these rules fails with
 `native-activity-input-unsupported` before the program starts.
+
+A reply that breaks any rule here is a transport failure, even if the work
+succeeded. Check values that your program doesn't control before starting work.
 
 An attempt can send 256 logs and 9 MiB in total. Managed effects are not
 available: the host ends a program that sends `effect-request`.
@@ -56,7 +88,8 @@ available: the host ends a program that sends `effect-request`.
 The host sends `cancel` when an operator cancels the attempt. It does not
 announce the deadline: compare the clock with `deadlineUnixMs` from `start`.
 Answer either with the matching terminal within 250 ms, or the host ends the
-process group. Logs are still accepted during that time.
+process group. Logs are still accepted during that time. A `deadline-exceeded`
+sent before the deadline is an error, so check the clock again after a timer.
 
 An interruption owns the outcome. If `completed` or `failed` crosses it, the
 attempt is still reported as `cancelled` or `deadline-exceeded`.

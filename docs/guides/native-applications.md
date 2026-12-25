@@ -100,11 +100,19 @@ One binary can fill every role. It tells them apart by `WHARFIE_NATIVE_MODE`:
 ### Ordinary commands
 
 Your program gets the caller's arguments, environment, working directory and
-standard streams. The executable exits with the same status or signal.
-Arguments must be valid UTF-8.
+standard streams. The executable exits with the same status or signal. Each
+command takes a few tenths of a second longer, because Node starts first.
 
-Two things are not passed on. A leading `wharfie` selects operator commands, and
-the embedded Node removes any argument that starts with `--node-options=`.
+Some things are not passed on:
+
+- A leading `wharfie` selects operator commands, and the embedded Node removes
+  any argument that starts with `--node-options=`.
+- Arguments and environment values must be valid UTF-8. Other bytes are
+  replaced without a warning.
+- Of the open descriptors, only the standard streams and any that an argument
+  names, as in `/dev/fd/63`, are sure to arrive. Process substitution such as
+  `<(sort names)` works. Socket activation and `make` job servers don't.
+- Changes to terminal settings, such as turning off echo, are undone on exit.
 
 Your program runs as a child of the packaged executable:
 
@@ -184,7 +192,9 @@ can't use.
   with a copy of the program stays in the temporary directory.
 - **Activities:** the supervisor stops the program's process group. The
   attempt's directory can remain under `wharfie-nodejs/vms` in the temporary
-  directory. Follow [recovery](../../src/cli/README.md#recover-a-local-coordinator) before
+  directory. On Linux that is inside a subdirectory named after your home
+  directory. Follow
+  [recovery](../../src/cli/README.md#recover-a-local-coordinator) before
   repeating interrupted work.
 
 Leftover copies are never reused. Delete them once no process is using them.
