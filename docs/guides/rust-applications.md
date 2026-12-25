@@ -57,12 +57,15 @@ fn main() -> ExitCode {
 ```
 
 - **`cli`** gets the arguments after the program name, unchanged. Parse them
-  with any library. It owns stdio, the working directory and the exit status.
+  with any library, but check whether it expects the program name first, as
+  clap's `parse_from` does. It owns stdio, the working directory and the exit
+  status.
 - **`mapper`** gets the same arguments and returns the workflow's input. Make
   paths absolute here, because activities run in another directory. An error
   prints its message on stderr and starts nothing.
-- **`activity`** registers a handler under its ID in the manifest. Its input
-  and result are your own Serde types.
+- **`activity`** registers a handler under its ID in the manifest, which must be
+  lowercase words joined by hyphens. Its input and result are your own Serde
+  types.
 
 Register only what a program needs. A program that only runs activities has no
 `cli` or `mapper`. `cargo doc --open` in `sdk/rust` shows the whole API.
@@ -95,27 +98,55 @@ invocation ID stays the same if the host starts another attempt.
 | The handler panics, or its result or error can't be sent                 | `protocol-failed`   |
 | The program aborts or calls `process::exit`, or the first frame is wrong | No outcome          |
 
-Return `ActivityError` for a failure, or implement `From<YourError> for
-ActivityError` and return your own type. The code must be lowercase words
-joined by hyphens. The host receives the code, name, message and details, so
-leave out secrets.
+Return `ActivityError` for a failure. The code must be lowercase words joined by
+hyphens. The host receives the code, name, message and details, so leave out
+secrets.
+
+To return your own error type, convert it in both directions. `?` needs the
+second one on `ctx.checkpoint()` and `ctx.log()`:
+
+```rust
+enum Error {
+    Io(std::io::Error),
+    Wharfie(ActivityError),
+}
+
+impl From<Error> for ActivityError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Io(error) => Self::new("io", error.kind().to_string()),
+            Error::Wharfie(error) => error,
+        }
+    }
+}
+
+impl From<ActivityError> for Error {
+    fn from(error: ActivityError) -> Self {
+        Self::Wharfie(error)
+    }
+}
+```
 
 A panic is reported without its message, on stderr too, because the message may
 contain application data. Panics need the default `panic = "unwind"`. With
 `panic = "abort"` the attempt has no outcome.
 
 **Printing is safe but goes to stderr.** While mapping or running an activity,
-the SDK keeps the real stdin and stdout for itself. `println!`, C libraries and
-child processes write to stderr instead, and child processes read an empty
-stdin. A host discards an activity's stderr, so use `ctx.log` for anything you
-want to keep. Don't print before `run()`: that would precede the reply, and the
-host would reject it.
+the SDK keeps the real stdout for itself. `println!`, C libraries and child
+processes write to stderr instead. A host discards an activity's stderr, so use
+`ctx.log` for anything you want to keep. Don't print before `run()`: that would
+precede the reply, and the host would reject it.
+
+An activity's stdin is also reserved, so your code and child processes read an
+empty one. A mapper's stdin isn't, so don't read it there.
 
 ## Limits
 
 - Results, errors, logs and mapped input must be JSON that JavaScript can read
-  without changing it. NaN, infinities, `-0.0`, integers beyond ±(2⁵³ − 1) and
-  duplicate keys are refused. Send large integers as strings.
+  without changing it. NaN, infinities, `-0.0`, duplicate keys and all numbers
+  beyond ±(2⁵³ − 1), including floats, are refused. Send them as strings.
+- An activity's input has the same limits, but breaking them leaves no outcome.
+  Check that an earlier JavaScript step can't return such a number.
 - An encoded frame holds at most 1 MiB. Pass larger data as a file path.
 - One attempt can log 256 entries and 8 MiB. After that `ctx.log` returns an
   error, and the handler can still finish.
@@ -132,6 +163,10 @@ the same. It prints the same JSON as the
 [JavaScript example](../../examples/steady-file): `path`, `stable`, and `bytes`,
 `sha256` and `readStable` for the `baseline` and `current` observations. It
 exits 0 if the file is stable, 2 if it changed and 1 on an error.
+
+One difference is deliberate: it keeps `..` and a trailing `/` in `path`, which
+JavaScript's `path.resolve` removes. After a symbolic link to a directory, `..`
+leads elsewhere, so removing it could check another file.
 
 From `sdk/rust`:
 
@@ -216,8 +251,14 @@ result with `"matches": false`, not a failure.
 ## Test your program
 
 Keep the work in ordinary functions and test those with `cargo test`. The
-example passes `|| ctx.checkpoint()` into its hashing function, so the CLI can
-use the same function without a `Context`.
+example passes `|| ctx.checkpoint()` into its hashing function, so the CLI and
+the tests can use the same function without a `Context`.
+
+To see the workflow input for some arguments, select the mapper yourself:
+
+```sh
+WHARFIE_NATIVE_MODE=map target/release/steady-file-rs Cargo.toml
+```
 
 To test a compiled program as a host runs it, see `attempt` in
 [`sdk/rust/tests/host.mjs`](../../sdk/rust/tests/host.mjs). It starts one
