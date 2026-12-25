@@ -1,0 +1,234 @@
+//! Good and bad handlers for the protocol tests in `sdk/rust/tests`.
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use wharfie_app::{ActivityError, App, Context, Interruption, LogLevel};
+
+type Reply<T = Value> = Result<T, ActivityError>;
+
+/// An application's own error type.
+enum Denied {
+    Quota { limit: u32 },
+    Interrupted(ActivityError),
+}
+
+impl From<ActivityError> for Denied {
+    fn from(error: ActivityError) -> Self {
+        Self::Interrupted(error)
+    }
+}
+
+impl From<Denied> for ActivityError {
+    fn from(error: Denied) -> Self {
+        match error {
+            Denied::Quota { limit } => {
+                let mut error = Self::new("quota-exceeded", "Too many é.");
+                error.name = "QuotaError".into();
+                error.details.insert("limit".into(), limit.into());
+                error
+            }
+            Denied::Interrupted(error) => error,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Typed {
+    count: u32,
+}
+
+#[derive(Serialize)]
+struct Flattened {
+    id: u8,
+    #[serde(flatten)]
+    rest: BTreeMap<&'static str, u8>,
+}
+
+fn context(_: Value, ctx: &Context) -> Reply {
+    let id = ctx.invocation();
+    Ok(json!({
+        "ids": [
+            id.revision_id, id.activity_id, id.run_id,
+            id.invocation_id, id.attempt_id, id.fencing_token
+        ],
+        "deadline": id.deadline_unix_ms,
+        "metadata": ctx.caller_metadata(),
+    }))
+}
+
+fn denied(_: Value, ctx: &Context) -> Result<(), Denied> {
+    ctx.checkpoint()?;
+    Err(Denied::Quota { limit: 3 })
+}
+
+fn logs(_: Value, ctx: &Context) -> Reply<u8> {
+    ctx.log(LogLevel::Trace, "one", ())?;
+    ctx.log(LogLevel::Debug, "two", json!({"n": 0.1}))?;
+    ctx.log(LogLevel::Info, "three\n\u{2028}\"", Typed { count: 3 })?;
+    ctx.log(LogLevel::Warn, "", ())?;
+    ctx.log(LogLevel::Error, "five", ())?;
+    Ok(5)
+}
+
+/// Rejected entries must leave the stream and the sequence usable.
+fn bad_logs(_: Value, ctx: &Context) -> Reply {
+    let mut codes = Vec::new();
+    for fields in [f64::NAN, f64::INFINITY, -0.0, 1e300] {
+        codes.push(ctx.log(LogLevel::Info, "bad", BTreeMap::from([("n", fields)])));
+    }
+    codes.push(ctx.log(LogLevel::Info, "bad", "not an object"));
+    codes.push(ctx.log(LogLevel::Info, &"x".repeat(1 << 20), ()));
+    ctx.log(LogLevel::Info, "good", ())?;
+    let codes = codes.into_iter().map(|result| result.unwrap_err().code);
+    Ok(codes.collect())
+}
+
+fn many_logs(message_bytes: usize, ctx: &Context) -> Reply {
+    let message = "x".repeat(message_bytes);
+    let mut sent = 0;
+    loop {
+        match ctx.log(LogLevel::Info, &message, ()) {
+            Ok(()) => sent += 1,
+            Err(error) => return Ok(json!({"sent": sent, "code": error.code})),
+        }
+    }
+}
+
+/// Everything that usually writes to stdout, and a child that reads stdin.
+fn noisy(_: Value, ctx: &Context) -> Reply {
+    println!("secret line");
+    print!("secret without newline");
+    let child = Command::new("/bin/sh")
+        .args(["-c", "echo secret child; cat; exit 3"])
+        .status();
+    ctx.log(LogLevel::Info, "after noise", ())?;
+    print!("secret at exit");
+    Ok(json!(child.ok().and_then(|status| status.code())))
+}
+
+/// A child left behind must not hold the host's pipe open.
+fn orphan(_: Value, _: &Context) -> Reply<u32> {
+    let child = Command::new("/bin/sleep").arg("5").spawn();
+    Ok(child.expect("sleep").id())
+}
+
+/// Report what the handler saw, although the host only sees the terminal.
+fn wait(_: Value, ctx: &Context) -> Option<Interruption> {
+    _ = ctx.log(LogLevel::Info, "waiting", ());
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        if let Some(interruption) = ctx.interruption() {
+            eprintln!("saw {interruption:?}");
+            return Some(interruption);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+fn cooperative(input: Value, ctx: &Context) -> Reply<()> {
+    wait(input, ctx);
+    ctx.checkpoint()
+}
+
+/// Return success although interrupted.
+fn stubborn(input: Value, ctx: &Context) -> Reply<&'static str> {
+    wait(input, ctx);
+    assert!(ctx.log(LogLevel::Info, "too late", ()).is_err());
+    Ok("done anyway")
+}
+
+/// Finish without ever looking.
+fn oblivious(milliseconds: u64, ctx: &Context) -> Reply<&'static str> {
+    ctx.log(LogLevel::Info, "waiting", ())?;
+    thread::sleep(Duration::from_millis(milliseconds));
+    Ok("finished")
+}
+
+fn panics(_: Value, ctx: &Context) -> Reply<()> {
+    ctx.log(LogLevel::Info, "before", ())?;
+    panic!("secret panic");
+}
+
+/// Bind an activity to one result, whatever its input.
+fn returns<T: Serialize>(result: T) -> impl FnOnce(Value, &Context) -> Reply<T> {
+    |_, _| Ok(result)
+}
+
+fn bad_error(kind: String, _: &Context) -> Reply<()> {
+    let mut error = ActivityError::new("valid-code", "message");
+    match kind.as_str() {
+        "code" => error.code = "Not A Code".into(),
+        "name" => error.name = "x".repeat(513),
+        "details" => _ = error.details.insert("n".into(), json!(-0.0)),
+        _ => error.message = "x".repeat(1 << 20),
+    }
+    Err(error)
+}
+
+fn exits(_: Value, _: &Context) -> Result<(), ActivityError> {
+    std::process::exit(0);
+}
+
+/// The first argument selects a mapping, so that arguments pass through too.
+fn map(args: Vec<OsString>) -> Reply {
+    println!("secret line");
+    let args = args.into_iter().map(OsString::into_string);
+    let args: Vec<_> = args.collect::<Result<_, _>>().expect("UTF-8");
+    match args.first().map(String::as_str) {
+        Some("--fail") => Err(ActivityError::new("invalid-arguments", "Usage: guest")),
+        Some("--panic") => panic!("secret panic"),
+        Some("--unsafe") => Ok(json!(u64::MAX)),
+        Some("--large") => Ok(json!("x".repeat(1 << 20))),
+        _ => Ok(json!({"args": args})),
+    }
+}
+
+fn main() -> ExitCode {
+    let large = |bytes| "x".repeat(bytes);
+    App::new()
+        .cli(|args| {
+            println!("{args:?}");
+            ExitCode::from(7)
+        })
+        .mapper(map)
+        .activity("echo", |input: Value, _| Ok::<_, ActivityError>(input))
+        .activity("typed", |input: Typed, _| Ok::<_, ActivityError>(input))
+        .activity("context", context)
+        .activity("denied", denied)
+        .activity("logs", logs)
+        .activity("bad-logs", bad_logs)
+        .activity("many-logs", many_logs)
+        .activity("noisy", noisy)
+        .activity("orphan", orphan)
+        .activity("cooperative", cooperative)
+        .activity("stubborn", stubborn)
+        .activity("oblivious", oblivious)
+        .activity("panics", panics)
+        .activity("exits", exits)
+        .activity("bad-error", bad_error)
+        .activity("nan", returns([Some(f32::NAN)]))
+        .activity("negative-zero", returns(-0.0))
+        .activity("unsafe-integer", returns(1_u64 << 53))
+        .activity("large-float", returns(1e20))
+        .activity(
+            "duplicate",
+            returns(Flattened {
+                id: 1,
+                rest: BTreeMap::from([("id", 2)]),
+            }),
+        )
+        .activity("large", returns(large(1 << 20)))
+        .activity("large-frame", returns(large((1 << 20) - 20)))
+        .activity(
+            "numbers",
+            returns((1.0, 1e-7, 0.1_f32, 5e-324, -9007199254740991_i64)),
+        )
+        .run()
+}
