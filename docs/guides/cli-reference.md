@@ -607,6 +607,7 @@ const { launcher, plist, binary, monitorPlist } = prepareMacOSLoginAgent({
   directory: '/absolute/private/deployment',
   label: 'io.example.worker',
   appId: 'example',
+  executableName: 'Example Worker',
   home: '/absolute/user/home',
   dataRoot: '/absolute/private/wharfie-data',
   appRoot: '/absolute/private/example-data',
@@ -618,7 +619,11 @@ const { launcher, plist, binary, monitorPlist } = prepareMacOSLoginAgent({
 
 This prepares files only. Review the plist with `plutil -lint` and inspect
 the launcher before loading it. Stage a private, single-link `0700` copy of
-the executable and rename it to `binary` (`app` in the deployment directory).
+the executable and rename it to the returned `binary` path. macOS can use
+the executable's filename in permission prompts. Set `executableName` to a
+recognizable name (default `app`): up to 63 ASCII letters, digits, spaces,
+underscores or hyphens, beginning with a letter or digit, with no trailing
+space. `tmp` is reserved. A new path may require new privacy grants.
 The launcher checks the exact bytes and signature on every start, including
 a supervised replacement. Omitting `identityHash` still checks the artifact
 and signature but allows ad-hoc builds. Those do not establish a stable
