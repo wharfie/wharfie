@@ -75,6 +75,36 @@ const withoutAge = {
 // @ts-expect-error Freshness needs an explicit limit.
 defineApp(withoutAge);
 
+const twoSources = {
+  ...expandedBase,
+  workflows: {
+    sync: {
+      steps: [
+        {
+          id: 'refresh',
+          kind: 'activity',
+          activity: 'refresh',
+          input: { kind: 'workflow-input' },
+        },
+      ],
+    },
+  },
+  workloads: {
+    direct: { activity: 'refresh', workflow: 'sync', maxAgeMs: 60_000 },
+  },
+} as const;
+// @ts-expect-error Each workload names exactly one source.
+defineApp(twoSources);
+
+const extraField = {
+  ...expandedBase,
+  workloads: {
+    direct: { activity: 'refresh', maxAgeMs: 60_000, note: 'private' },
+  },
+} as const;
+// @ts-expect-error A declaration has no free-form fields.
+defineApp(extraField);
+
 const withoutWorkloads = { ...expandedBase, workloads: {} } as const;
 // @ts-expect-error A declared workload map must not be empty.
 defineApp(withoutWorkloads);

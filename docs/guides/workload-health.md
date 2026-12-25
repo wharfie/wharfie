@@ -59,7 +59,7 @@ output to the last step and report from there. Declare 1 to 32 workloads, with
 each source used once.
 
 `workloads` is part of the manifest, so adding or changing it creates a new
-revision. Apps without it keep their revision ID and `status` output.
+revision. Apps without it keep the same manifest and `status` output.
 
 ## Report progress
 
@@ -87,9 +87,9 @@ export async function refresh() {
 }
 ```
 
-- **`checkedThrough`** is the time, in Unix milliseconds, through which you
-  verified the source. Take it before you read, not after. Use `null` only for
-  incomplete work that verified nothing.
+- **`checkedThrough`** is the time, in whole Unix milliseconds, through which
+  you verified the source. Take it before you read, not after. Use `null` only
+  for incomplete work that verified nothing.
 - **`counts`** are nonnegative integers for this run. `completed` is required
   and the others default to zero. `failed` was tried and didn't work,
   `deferred` was left for a later run, and `remaining` is known work this run
@@ -103,8 +103,10 @@ there are no reason codes. Otherwise it is **partial**. A run that found
 nothing to do is full.
 
 `workloadProgress()` throws a `TypeError` for an invalid report, which fails
-the activity like any other exception. It doesn't compare `checkedThrough` with
-the clock, so clock skew can't fail finished work.
+the activity like any other exception. Omit a count you don't have. Passing
+`undefined` is an error rather than zero, even where TypeScript allows it, so a
+misspelled property can't report full success. The helper doesn't compare
+`checkedThrough` with the clock, so clock skew can't fail finished work.
 
 The helper only builds this JSON member, so you can also write it yourself.
 Every field is required and no others are allowed:
@@ -165,24 +167,52 @@ milliseconds, and every field is always present:
 | `lastRunId`, `lastFinishedAt`, `checkedThrough`, `counts`          | The newest finished run. The last two are `null` without a usable report         |
 | `lastFullSuccessAt`, `lastFullCheckedThrough`                      | The newest full success, which a later partial or failed run doesn't erase       |
 
+## Decide what to do
+
 If a workload is failed, partial or unknown after a run, `nextSteps` includes
-an `inspect-workload` command for that run.
+an `inspect-workload` command for one such run, a failed one first. `inspect`
+shows which step ended and how, but leaves out errors and results. To see why,
+read the run's output privately, since it can contain secrets:
+
+```sh
+./my-app wharfie output --run-id "$run_id" --confirm-sensitive-output --json
+wharfie ops output --app-id catalog --run-id "$run_id" --confirm-sensitive-output --json
+```
+
+| Result                                                 | What to do                                                                                                  |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `failed`                                               | Read the error in the output, fix the cause, then start another run or wait for the next one                |
+| `partial`                                              | Read the counts and reason codes. Act if later runs stay partial or `stale` isn't `false`                   |
+| `stale`                                                | Runs aren't finishing, or they verify old data. Run `doctor`, then check **Durable work** and **Calendars** |
+| `no-finished-run`                                      | Expected after an upgrade until the next run finishes. After that, treat it like `stale`                    |
+| `run-cancelled`, `run-retired`                         | An operator ended the run. Check what it changed, then start another run or wait for the next one           |
+| `report-missing`, `report-invalid`, `report-in-future` | The run completed, but its report is unusable. Compare the output with [the format](#report-progress)       |
+| `clock-moved-back`                                     | Check the host's clock                                                                                      |
 
 `doctor` prints the same rows, but they never change `healthy`, `issues` or its
-exit code. `status` also exits zero whatever the workload states are. To alert
-on them, check `workloads[].state` and `workloads[].stale`.
+exit code. `status` also exits zero whatever the workload states are.
+
+To alert, check for any `workloads[].state` other than `current`, and for a rise
+in `work.blocked`, because a blocked run changes no workload. Don't alert on
+`stale` alone: it stays `null` until the revision has a full success.
+After an upgrade, allow time for one run to finish before you alert on
+`no-finished-run`.
 
 ## What changes the state
 
 - **A failure after a success** shows `failed`. The last full success stays
   visible, and `stale` still tells you whether that data is too old.
 - **A later full run** clears `failed`, `partial` and `unknown`.
-- **A run in progress, waiting or blocked** hasn't finished, so the state
-  doesn't change. It appears under **Durable work**. If it stays there, the
-  workload becomes stale.
-- **An upgrade** starts at `unknown` until the new revision finishes a run.
-  Results never carry over between revisions. Run `status` with the old build
-  to see its history.
+- **A run in progress, waiting or blocked** hasn't finished, so it changes
+  nothing here and appears under **Durable work**. A `current` workload still
+  becomes `stale` with age, but `failed`, `partial` and `unknown` stay as they
+  are. A blocked run needs an operator to
+  [reconcile or retire it](cli-reference.md#retire-an-unknown-workflow-outcome).
+  With `overlap: 'coalesce'`, it also holds back that schedule's later runs.
+- **An upgrade** starts at `unknown` until the new revision finishes a run,
+  which can take a full schedule interval. Any change to the app, its
+  dependencies or Wharfie makes a new revision, and results never carry over
+  between revisions. Run `status` with the old build to see its history.
 - **Missing history**, such as a new data root, shows `unknown`. Wharfie
   doesn't prune run history. If records are removed, the state comes from what
   is left and is never filled in.
