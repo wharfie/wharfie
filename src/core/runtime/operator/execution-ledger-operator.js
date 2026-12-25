@@ -99,6 +99,7 @@ import {
   createExecutionLedgerRecoveryOperatorView,
   formatExecutionLedgerOperatorRows,
 } from './execution-ledger-view.js';
+import { describeRunTiming, formatRunTimingRows } from './execution-timing.js';
 
 /**
  * The evidence is published into the ledger's immutable referenced-payload
@@ -3538,6 +3539,7 @@ export function createExecutionLedgerOperatorCommands(options = {}) {
   const inspectCommand = new Command('inspect')
     .description('Inspect one verified durable ledger run by persisted run ID')
     .option('--run-id <runId>', 'Persisted execution-ledger run ID')
+    .option('--timing', 'Separate queue, dispatch and execution time')
     .option('--json', 'Write a redacted machine-readable inspection view')
     .action(async (commandOptions) => {
       try {
@@ -3550,11 +3552,14 @@ export function createExecutionLedgerOperatorCommands(options = {}) {
         if (!view) {
           throw new Error(`No durable execution-ledger run exists: ${runId}`);
         }
+        const report = createExecutionLedgerOperatorView(view);
+        const timing = commandOptions.timing && describeRunTiming(report);
         if (commandOptions.json === true) {
-          output.json(createExecutionLedgerOperatorView(view));
+          output.json(timing ? { ...report, timing } : report);
           return;
         }
         output.table(formatExecutionLedgerOperatorRows(view));
+        if (timing) output.table(formatRunTimingRows(timing));
         output.success(
           `Verified durable run ${view.run.runId} with ${view.events.length} ledger events.`,
         );

@@ -748,7 +748,7 @@ describe('docs command surface', () => {
     });
     expectCommandShape(findCommand(sourceOps, 'inspect'), {
       name: 'inspect',
-      options: ['--run-id', '--json'],
+      options: ['--run-id', '--timing', '--json'],
     });
     expectCommandShape(findCommand(sourceOps, 'output'), {
       name: 'output',
@@ -792,6 +792,7 @@ describe('docs command surface', () => {
           '--if-version',
           '--from-revision',
           '--reset-schedule',
+          '--timing',
           '--json',
           ...(operator === sourceOps ? ['--dir'] : []),
         ],
@@ -839,7 +840,7 @@ describe('docs command surface', () => {
     });
     expectCommandShape(findCommand(packagedOperator, 'inspect'), {
       name: 'inspect',
-      options: ['--run-id', '--json'],
+      options: ['--run-id', '--timing', '--json'],
     });
     expectCommandShape(findCommand(packagedOperator, 'output'), {
       name: 'output',

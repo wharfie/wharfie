@@ -31,6 +31,7 @@ import { LOCAL_ADMISSION_COMMAND } from '../services/local-admission.js';
 import { inspectLocalApplicationQuiescence } from '../services/local-application-quiescence.js';
 import { verifyCoalescedRunStatus } from '../services/resident-schedule-observer.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
+import { describeWorkerStartup } from './execution-timing.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
@@ -180,7 +181,7 @@ export async function inspectScheduleWindow(
  * a direct store write or an unreviewed generation.
  * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Selected sealed app.
  * @param {'pause'|'resume'|'status'|'handoff'} action - Operation.
- * @param {{ifVersion?: string, fromRevision?: string, resetSchedule?: string[]}} flags - Reviewed generation and handoff policy.
+ * @param {{ifVersion?: string, fromRevision?: string, resetSchedule?: string[], timing?: boolean}} flags - Reviewed generation and handoff policy.
  * @returns {Promise<Record<string, any>>} - Redacted report or receipt.
  */
 async function operate(execution, action, flags) {
@@ -193,6 +194,8 @@ async function operate(execution, action, flags) {
       'Only handoff accepts --from-revision and --reset-schedule.',
     );
   }
+  if (flags.timing && action !== 'status')
+    throw new TypeError('Only status accepts --timing.');
   const { appId, revisionId } =
     resolveManifestActivityExecutionIdentity(execution);
   const configuration = resolveExecutionLedgerStoreConfiguration();
@@ -245,6 +248,7 @@ async function operate(execution, action, flags) {
           lifecycle: service
             ? { revisionId: service.revisionId, status: service.status }
             : null,
+          ...(flags.timing ? { timing: describeWorkerStartup(service) } : {}),
           quiescence,
           schedules,
         };
@@ -368,6 +372,7 @@ export function createLocalAdmissionCommand(options) {
       '--reset-schedule <ids...>',
       'Accept new boundaries for exactly these changed schedules',
     )
+    .option('--timing', 'Include recorded worker startup times in status')
     .option('--json', 'Print one compact JSON report');
   if (options.includeDirOption)
     command.option('--dir <dir>', 'Directory containing wharfie.app.js');
