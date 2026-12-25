@@ -335,7 +335,8 @@ function assertStartup(program) {
 }
 
 /**
- * Packaging can lock npm packages for activities but not for the CLI module.
+ * Without prepared inputs, packaging can lock npm packages for activities but
+ * not for the CLI module.
  * Match declared dependencies so an import alias is never mistaken for one.
  * @param {import('@babel/types').Program} program - Parsed entry module.
  * @param {Record<string, any>} metadata - Parsed package.json.
@@ -362,7 +363,7 @@ function assertNoPackageImports(program, metadata) {
       ].some((key) => Object.hasOwn(metadata[key] ?? {}, name))
     ) {
       throw new Error(
-        `--entry imports the npm package ${name}, but app package cannot include npm packages in a CLI module yet. Use an --entry that needs only local files and Node built-ins.`,
+        `--entry imports the npm package ${name}, which app package cannot include by itself. Declare it in wharfie.inputs.json and run app prepare-inputs, or use an --entry that needs only local files and Node built-ins.`,
       );
     }
   }

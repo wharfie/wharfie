@@ -98,6 +98,7 @@ export async function publishPackages(project, packages, roots) {
   const locked = {};
   for (const [name, item] of Object.entries(packages)) {
     const parent = path.join(project.root, 'registry', name);
+    /** @type {Record<string, any>} */
     const manifest = { name, version: '1.2.3', ...item.manifest };
     const files = {
       'package.json': JSON.stringify(manifest),

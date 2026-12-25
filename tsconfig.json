@@ -37,6 +37,7 @@
     "scripts/sea-inspector.js",
     "scripts/verify-package-contents.js",
     "scripts/verify-app-init.js",
+    "scripts/verify-package-inputs.js",
     "scripts/verify-magnetic-first-run.js",
     "scripts/verify-provider-boundary.js",
     "scripts/verify-provider-free-sea.js",
