@@ -324,7 +324,14 @@ export async function report(input: { label: string }, runtime: any) {
   );
   assert.equal(app([archive]).output, 'function from-zip\n');
   const report = app(['wharfie', 'run', '--name', 'first', '--', 'Ada']);
-  assert.ok(report.ok, report.output);
+  if (!report.ok) {
+    // This store is deleted below, so report what the run retained.
+    const run = /wfr_[\w-]{43}/u.exec(report.output)?.[0] ?? '';
+    const retained = ['output', '--run-id', run, '--confirm-sensitive-output'];
+    assert.fail(
+      `${report.output}\n${app(['wharfie', ...retained, '--json']).output}`,
+    );
+  }
   assert.match(report.output, /rendered:Ada/u);
   assert.match(report.output, new RegExp(DECLARED, 'u'));
   assert.match(report.output, /"computed":\s*"42"/u);

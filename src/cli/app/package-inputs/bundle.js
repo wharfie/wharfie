@@ -65,7 +65,9 @@ function describeFailure(error) {
   const { text, location } = problem;
   const missing = /^Could not resolve "([^"]+)"/u.exec(text)?.[1];
   const hint = !missing
-    ? ''
+    ? /^Top-level await/u.test(text)
+      ? ' Move that await into a function.'
+      : ''
     : missing.startsWith('.')
       ? ' List that module in sources.'
       : ' List that npm package in dependencies.';

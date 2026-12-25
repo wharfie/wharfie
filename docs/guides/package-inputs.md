@@ -78,7 +78,9 @@ receipt has no file contents, absolute paths or user names, and its
 `revisionId` matches the one from `wharfie app package`.
 
 Preparation never replaces an existing directory. Remove `prepared` yourself
-before you stage again, and keep it out of version control.
+before you stage again, and keep it out of version control. If you stopped
+`app package` partway, run `chmod -R u+w prepared` first: it leaves a read-only
+copy there.
 
 Your code, npm packages, install scripts and helpers don't run during
 preparation. It ignores `tsconfig.json`, bundler configuration, `node_modules`
@@ -101,7 +103,8 @@ const page = await readFile(path.join(__dirname, 'page.html'), 'utf8');
 The file name must be a literal. Use `utf8`, or leave out the encoding to get a
 `Buffer`. `import.meta.dirname` works too. A packaged app has no source
 directory, so preparation stops with a file and line if a module uses its own
-location in any other way.
+location in any other way. If your CLI module also starts itself, end it with
+`if (import.meta.main) main();`.
 
 ### What cannot be prepared
 
@@ -115,7 +118,10 @@ location in any other way.
 | Packages with install scripts, native addons or platform restrictions    | Use `externalPackages` in an ordinary app                      |
 | Packages that compute module names or look for their own installed files | Choose another package, or ship its standalone build as source |
 | Packages that can load an optional package missing from the lock         | Add the optional package, or choose another                    |
-| Lock files with `overrides`, links, or `package.json` ranges out of date | Run `npm install`, and use registry versions                   |
+| Lock files with links, or `package.json` ranges out of date              | Run `npm install`, and use registry versions                   |
+| Overrides outside the range that a package asks for                      | Remove the override                                            |
+| Lock files older than `lockfileVersion` 3                                | Run `npm install --lockfile-version 3`                         |
+| Top-level `await`, except after `if (import.meta.main)`                  | Move it into a function                                        |
 
 ## Provide helpers on each host
 
@@ -145,8 +151,11 @@ can be a link. The digest decides whether it is accepted.
 
 An installed service doesn't see variables from your shell. For a Linux user
 service, put them in a file under `~/.config/environment.d/`, run
-`systemctl --user daemon-reload` and restart the service. For a macOS login
-agent, add them to its `EnvironmentVariables` and load it again.
+`systemctl --user daemon-reload` and restart the service. The launcher for a
+[macOS login worker](cli-reference.md#bind-a-macos-login-worker) clears every
+variable it doesn't know, so editing the plist has no effect. Pass
+`helpers: { renderer: '/usr/local/bin/renderer' }` when you prepare its profile.
+`launch.sh ops inputs` then checks what the worker sees.
 
 ### Run a helper
 
@@ -171,7 +180,15 @@ export async function report(input, runtime) {
 }
 ```
 
+The helper gets only the variables in `env`. A script that starts with
+`#!/usr/bin/env python3` needs a `PATH` there, such as `/usr/bin:/bin`.
+
 If a required helper isn't verified, no activity in the app starts its handler.
+The run fails and names the helper and its status. To read the reason for a
+failed scheduled run, find it with `"$app" wharfie list`, then run
+`"$app" wharfie output --run-id <id> --confirm-sensitive-output`. Later runs
+work again once the program is back, without a worker restart.
+
 An unavailable optional helper disables only itself: `available` returns
 `false`, and running it fails. Once an app declares helpers, it can't run other
 executables through `runtime.helpers`. Supervised helpers need a packaged app
@@ -189,9 +206,11 @@ in the declaration chooses how to handle that:
   100 MB binary can take several seconds, which counts toward `timeoutMs`.
 - `"in-place"` starts the bound path. Use it for programs that find libraries
   beside themselves, as many interpreters do, or when scratch doesn't allow
-  execution. Wharfie compares the file just before and after the run and
-  refuses the result if it changed. A program replaced in the moment between
-  still **runs**, so its side effects can happen.
+  execution. Most programs that ship with macOS, such as `/bin/sh` and
+  `/usr/bin/sqlite3`, also need it: macOS stops a copy of them, although
+  `wharfie inputs` reports them as `verified`. Wharfie compares the file just
+  before and after the run and refuses the result if it changed. A program
+  replaced in the moment between still **runs**, so its side effects can happen.
 
 The digest covers one file. It doesn't cover libraries, plugins, configuration
 or the interpreter named in a script's `#!` line. Another process running as

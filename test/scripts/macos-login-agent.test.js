@@ -201,9 +201,11 @@ itOnMac(
     const app = join(options.directory, executableName);
     writeFileSync(app, '#!/bin/sh\n/usr/bin/env\n', { mode: 0o700 });
     execFileSync('/usr/bin/codesign', ['--sign', '-', app], { timeout: 3000 });
+    const helper = join(options.directory, 'private helper');
     const { launcher, health, binary } = prepareMacOSLoginAgent({
       ...options,
       executableName,
+      helpers: { 'draw-pdf': helper },
       artifactIds: [
         createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
       ],
@@ -216,6 +218,8 @@ itOnMac(
           TMPDIR: '/wrong',
           NODE_OPTIONS: 'private-sentinel',
           OTHER: 'private-sentinel',
+          // Adding a binding to the job instead of the profile has no effect.
+          WHARFIE_HELPER_OTHER: 'private-sentinel',
         },
         encoding: 'utf8',
         timeout: 3000,
@@ -229,6 +233,7 @@ itOnMac(
           `EXAMPLE_HOME=${options.appRoot}`,
           `TMPDIR=${join(options.directory, 'tmp')}`,
           'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
+          `WHARFIE_HELPER_DRAW_PDF=${helper}`,
         ]),
       );
       expect(output).not.toMatch(/wrong|private-sentinel/);
@@ -263,7 +268,7 @@ itOnMac(
   'rejects private path and artifact policy errors before creating a profile',
   () => {
     const options = fixture();
-    for (const invalid of [
+    for (const invalid of /** @type {Record<string, any>[]} */ ([
       { artifactIds: [] },
       { artifactIds: ['waf1_invalid'] },
       { label: '../escape' },
@@ -277,7 +282,10 @@ itOnMac(
       { appRootVariable: 'X;false_HOME' },
       { appRoot: options.appRoot + '/' },
       { identityHash: '-' },
-    ]) {
+      { helpers: { renderer: 'relative/renderer' } },
+      { helpers: { renderer: '/line\nbreak' } },
+      { helpers: { '../escape': '/bin/sh' } },
+    ])) {
       expect(() =>
         prepareMacOSLoginAgent({ ...options, ...invalid }),
       ).toThrow();

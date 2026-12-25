@@ -1368,13 +1368,25 @@ describe('SeaBuild', () => {
       '@wharfie',
       'wharfie',
     );
+    // Compiler settings where the command happens to run are not the app's.
+    const caller = path.join(tmpRoot, 'caller');
+    const originalCwd = process.cwd();
 
     try {
       await Promise.all([
         fsp.mkdir(buildDir, { recursive: true }),
         fsp.mkdir(localWharfie, { recursive: true }),
+        fsp.mkdir(caller, { recursive: true }),
       ]);
       await Promise.all([
+        fsp.writeFile(
+          path.join(caller, 'tsconfig.json'),
+          '{"compilerOptions":{"paths":{"*":["./any.ts"]}}}',
+        ),
+        fsp.writeFile(
+          path.join(caller, 'any.ts'),
+          "export const defineApp = () => ({ source: 'poisoned-caller' });\n",
+        ),
         fsp.writeFile(
           path.join(localWharfie, 'package.json'),
           JSON.stringify({
@@ -1404,11 +1416,14 @@ describe('SeaBuild', () => {
         },
       });
 
+      process.chdir(caller);
       await build.esbuild(buildDir);
       const code = await fsp.readFile(build.get('codeBundlePath'), 'utf8');
       expect(code).toContain('revision-runtime');
       expect(code).not.toContain('poisoned-app-local-runtime');
+      expect(code).not.toContain('poisoned-caller');
     } finally {
+      process.chdir(originalCwd);
       await fsp.rm(tmpRoot, { force: true, recursive: true });
     }
   });

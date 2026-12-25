@@ -6,7 +6,8 @@ import {
   realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { helperVariable } from '../src/cli/app/package-inputs/declaration.js';
 import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
 import { assertLogicalId } from '../src/core/runtime/logical-id.js';
 
@@ -24,7 +25,7 @@ function quote(value) {
  * Nothing is installed or loaded. The operator and agent share one launcher;
  * replacing the executable never changes the selected storage or user. As with the
  * reference parent, the enclosing private deployment is trusted.
- * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
+ * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, helpers?: Record<string, string>}} options - Reviewed absolute local bindings and exact eligible package receipts.
  * @returns {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string}} - Files to review before activation.
  */
 export function prepareMacOSLoginAgent(options) {
@@ -39,6 +40,7 @@ export function prepareMacOSLoginAgent(options) {
     artifactIds,
     identityHash,
     executableName = 'app',
+    helpers = {},
   } = options;
   assertLogicalId(appId);
   const uid = process.geteuid?.();
@@ -57,7 +59,10 @@ export function prepareMacOSLoginAgent(options) {
     executableName.toLowerCase() === 'tmp' ||
     !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
     appRootVariable.startsWith('WHARFIE_') ||
-    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash))
+    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
+    Object.values(helpers).some(
+      (path) => !isAbsolute(path) || /\p{Cc}/u.test(path),
+    )
   ) {
     throw new Error('Invalid macOS login agent configuration.');
   }
@@ -67,6 +72,11 @@ export function prepareMacOSLoginAgent(options) {
     assertArtifactId(id);
     return Buffer.from(id.slice('waf1_'.length), 'base64url').toString('hex');
   });
+  // The launcher clears every other variable, so one added to the plist by
+  // hand never reaches the worker. The app checks each program by digest.
+  const bindings = Object.fromEntries(
+    Object.entries(helpers).map(([name, path]) => [helperVariable(name), path]),
+  );
   const roots = {
     HOME: home,
     WHARFIE_DATA_ROOT: dataRoot,
@@ -110,6 +120,7 @@ export function prepareMacOSLoginAgent(options) {
   checks.push(pinDirectory(temporary));
   const environment = {
     ...roots,
+    ...bindings,
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
     TMPDIR: temporary,
   };

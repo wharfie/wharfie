@@ -630,6 +630,11 @@ a supervised replacement. Omitting `identityHash` still checks the artifact
 and signature but allows ad-hoc builds. Those do not establish a stable
 [signing identity](#package-the-app).
 
+If the app declares [helpers](package-inputs.md#provide-helpers-on-each-host),
+add `helpers` with the absolute path of each one, for example
+`helpers: { renderer: '/usr/local/bin/renderer' }`. The launcher passes no
+other `WHARFIE_HELPER_` variables to the worker.
+
 Load the reviewed plist in the user's `gui/<uid>` domain. It requests a
 90-second shutdown allowance and leaves the job stopped on exit. Run
 `/absolute/private/deployment/launch.sh ops admission status --json` and
