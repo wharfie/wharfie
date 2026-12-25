@@ -6,7 +6,11 @@ import { promises as fsp } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
-import appApi, { defineApp, invokeActivity } from '../../src/app.js';
+import appApi, {
+  defineApp,
+  invokeActivity,
+  workloadProgress,
+} from '../../src/app.js';
 import { createSourceAppCommand } from '../../src/cli/cmds/app.js';
 import { createSourceOpsCommand } from '../../src/cli/cmds/ops.js';
 import { createProgram as createPackagedOperatorProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
@@ -262,8 +266,9 @@ describe('docs command surface', () => {
       'default',
       'defineApp',
       'invokeActivity',
+      'workloadProgress',
     ]);
-    expect(appApi).toEqual({ defineApp, invokeActivity });
+    expect(appApi).toEqual({ defineApp, invokeActivity, workloadProgress });
   });
 
   it('exposes the provider-neutral single-node authoring API', () => {

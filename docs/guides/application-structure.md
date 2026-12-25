@@ -1,8 +1,9 @@
 # Wharfie Application Structure Guide
 
 This guide follows the development checkout. The published v0.0.17 preview
-rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
-`overlap: 'coalesce'` in a manifest, and doesn't provide `runtime.helpers`.
+rejects `webhooks`, `workloads`, `uncertainty`, `timeoutMs`, `timeZone`,
+`runAtLogin` and `overlap: 'coalesce'` in a manifest, and doesn't provide
+`runtime.helpers`.
 
 A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
 `wharfie.app.js` manifest. Wharfie does not impose a generated project tree.
@@ -121,7 +122,7 @@ export default {
 
 `schemaVersion`, `app`, and `cli` are required in the expanded v4 object;
 the compact `defineApp({ id, main })` form supplies them mechanically.
-`activities`, `workflows`, `schedules`, `webhooks`, and `targets` are optional,
+`activities`, `workflows`, `schedules`, `webhooks`, `workloads`, and `targets` are optional,
 although every declared map and the packaging target list must be nonempty.
 All entrypoints currently use
 `{ kind: 'node', path, export }`; both `path` and the named `export` are
@@ -270,6 +271,9 @@ A `webhooks` entry exposes `POST /hooks/<id>` to start one declared workflow
 with the JSON body as input. The resident serves only explicitly enabled routes.
 See [Start a workflow with a webhook](./workflow-webhooks.md) for authentication,
 HTTPS, and retry semantics.
+
+A `workloads` entry names a schedule, workflow or activity whose results should
+stay fresh. See [Report whether an application's work is current](./workload-health.md).
 
 The schema does not accept application- or activity-level `resources`; those
 are unknown fields. A property named `resources` inside caller metadata remains

@@ -21,6 +21,10 @@ import {
 } from '../../lib/ledger/local-admission.js';
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
 import { assertWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
+import {
+  createWorkloadScan,
+  summarizeWorkloads,
+} from '../../lib/ledger/workload-health.js';
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import {
   getLocalServiceSessionPrincipalId,
@@ -64,6 +68,7 @@ import { summarizeOperatorWork } from './operator-status-work.js';
  * @property {{state: string, version: number, selectedRevisionId: string | null, pausedRevisionId: string | null} | null} admission - Local coordinator barrier.
  * @property {import('./operator-status-work.js').WorkSummary} work - All revisions of this app.
  * @property {Calendar[]} schedules - Calendar projections for the inspecting build.
+ * @property {import('../../lib/ledger/workload-health.js').WorkloadHealth[]} [workloads] - Opt-in progress for this revision.
  */
 
 /**
@@ -290,9 +295,10 @@ async function observeResident(ledger, context, appId) {
  * @returns {Promise<OperatorStatus>} - Status V1, without command-specific next steps.
  */
 async function observe(execution, ledger, context) {
-  const { appId, revisionId } =
-    resolveManifestActivityExecutionIdentity(execution);
+  const identity = resolveManifestActivityExecutionIdentity(execution);
+  const { appId, revisionId } = identity;
   const bindings = resolveManifestScheduleBindings(execution);
+  const workloads = createWorkloadScan(identity, bindings);
   const barrier = context && createCoordinatorQuiescenceBarrier(context);
   const current = barrier && (await barrier.get({ appId }));
   const pause = isLocalAdmission(current) ? localPause(current) : undefined;
@@ -305,7 +311,7 @@ async function observe(execution, ledger, context) {
     if (context)
       await yieldToLocalStoreHost({ storePath: context.controlPath });
   };
-  const work = await summarizeOperatorWork(ledger, appId, giveWay);
+  const work = await summarizeOperatorWork(ledger, appId, giveWay, workloads);
   const activation =
     context && (await createLocalApplicationActivation(context).get({ appId }));
   // A starting resident activates its schedules before it can answer READY.
@@ -399,6 +405,9 @@ async function observe(execution, ledger, context) {
       : null,
     work,
     schedules,
+    ...(workloads
+      ? { workloads: summarizeWorkloads(workloads, observedAt) }
+      : {}),
   };
 }
 

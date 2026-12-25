@@ -105,6 +105,7 @@ import {
   parseExecutionLedgerRunDirectorySortKey,
 } from '../../ledger/run-directory.js';
 import { EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES } from '../../ledger/run-output.js';
+import { observeWorkloadRun } from '../../ledger/workload-health.js';
 import {
   EXECUTION_LEDGER_READY_WORK_SORT_KEY_PREFIX,
   ExecutionLedgerReadyWorkKind,
@@ -9393,14 +9394,14 @@ function sameSnapshot(left, right) {
  * against that fold before returning state that may authorize another write.
  * @param {Record<string, any>[]} records - All partition records.
  * @param {string} runId - Expected run identity.
- * @param {{readBytes: (reference: unknown) => Promise<unknown>}} payloadStore - Immutable payload store.
+ * @param {ReturnType<typeof createLedgerPayloadReader>} payloadReader - Verified reader created for this fold alone.
  * @param {Map<string, {descriptor: {kind: string, version: number}, verify: (input: Record<string, any>) => boolean}>} effectVerifierRegistry - Versioned deterministic effect verifiers.
  * @returns {Promise<{head: Record<string, any>, run: Record<string, any>, workflowCursor?: Record<string, any>, invocations: Map<string, Record<string, any>>, timers: Map<string, Record<string, any>>, signalWaits: Map<string, Record<string, any>>, signalDeliveries: Map<string, Record<string, any>>, attempts: Map<string, Record<string, any>>, effects: Map<string, Record<string, any>>, events: Record<string, any>[]}|null>} - Verified current state, if the run exists.
  */
 async function foldAndVerifyRun(
   records,
   runId,
-  payloadStore,
+  payloadReader,
   effectVerifierRegistry,
 ) {
   if (records.length === 0) return null;
@@ -9716,7 +9717,6 @@ async function foldAndVerifyRun(
     eventsBySequence: new Map(),
     eventsById: new Map(),
   };
-  const payloadReader = createLedgerPayloadReader(payloadStore, runId);
   for (const [index, event] of events.entries()) {
     const expectedSequence = index + 1;
     if (
@@ -11356,13 +11356,17 @@ export function createExecutionLedger({
 
   /**
    * @param {string} runId - Run identity.
+   * @param {ReturnType<typeof createLedgerPayloadReader>} [payloadReader] - Unused reader the caller keeps for this one fold.
    * @returns {Promise<ReturnType<typeof foldAndVerifyRun>>} - Verified run state.
    */
-  async function readFoldedRun(runId) {
+  async function readFoldedRun(
+    runId,
+    payloadReader = createLedgerPayloadReader(payloadStore, runId),
+  ) {
     return await foldAndVerifyRun(
       await readRunRecords(db, resolvedTableName, runId),
       runId,
-      payloadStore,
+      payloadReader,
       effectVerifierRegistry,
     );
   }
@@ -11932,10 +11936,11 @@ export function createExecutionLedger({
 
   /**
    * @param {string} runId - Run identity.
+   * @param {ReturnType<typeof createLedgerPayloadReader>} [payloadReader] - Unused reader the caller keeps for this one fold.
    * @returns {Promise<ReturnType<typeof foldAndVerifyRun>>} - Fully verified run state.
    */
-  async function readVerifiedRun(runId) {
-    const state = await readFoldedRun(runId);
+  async function readVerifiedRun(runId, payloadReader) {
+    const state = await readFoldedRun(runId, payloadReader);
     if (state) {
       await verifyManagedEffectSuccessorLinks(state);
       await verifyWorkflowSignalDeliveryLinks(state);
@@ -22792,24 +22797,42 @@ export function createExecutionLedger({
    * row: verifying the rest of the page again takes longer than the next
    * transition of a busy run, so a page-wide retry need never succeed.
    * @param {Record<string, any>} listed - Normalized row from the page.
+   * @param {import('../../ledger/workload-health.js').WorkloadScan} [workloads] - Collects declared progress from this fold.
    * @returns {Promise<Record<string, any>>} - Row that matches its verified run.
    */
-  async function readVerifiedRunDirectoryRow(listed) {
+  async function readVerifiedRunDirectoryRow(listed, workloads) {
     const runId = listed.ledger_run_id;
     let directory = listed;
     for (let retry = 1; ; retry += 1) {
-      const state = await readVerifiedRun(runId);
+      const payloadReader = createLedgerPayloadReader(payloadStore, runId);
+      const state = await readVerifiedRun(runId, payloadReader);
       if (!state) {
         throw new ExecutionLedgerProjectionError(
           runId,
           'directory run missing',
         );
       }
+      let matches = true;
       try {
         assertRunDirectoryMatchesRun(directory, state.run);
-        return directory;
       } catch (error) {
         if (retry >= RUN_DIRECTORY_MAX_ROW_RETRIES) throw error;
+        matches = false;
+      }
+      if (matches) {
+        // The fold already read and verified this evidence, so a declared
+        // report costs no further store read.
+        if (workloads) {
+          await observeWorkloadRun(workloads, state, async (invocation) => {
+            const terminal = await readRunOutputActivityTerminal(
+              state,
+              invocation,
+              payloadReader,
+            );
+            return terminal.result;
+          });
+        }
+        return directory;
       }
       const row = await db.get({
         tableName: resolvedTableName,
@@ -22835,9 +22858,10 @@ export function createExecutionLedger({
    * run projection before it is returned. This is deliberately not a ready
    * queue and has no scheduling or cancellation authority.
    * @param {{appId: string, limit?: number, cursor?: string}} options - Scoped page request.
+   * @param {import('../../ledger/workload-health.js').WorkloadScan} [workloads] - Collects declared progress. The page itself never contains it.
    * @returns {Promise<{items: ReturnType<typeof createRunDirectoryPageItem>[], nextCursor?: string}>} - Verified history page.
    */
-  async function listRuns(options) {
+  async function listRuns(options, workloads) {
     if (typeof db.queryPage !== 'function') {
       throw new Error(
         'createExecutionLedger requires a DB client with queryPage for run history.',
@@ -22922,7 +22946,7 @@ export function createExecutionLedger({
 
     const verified = [];
     for (const directory of directories) {
-      verified.push(await readVerifiedRunDirectoryRow(directory));
+      verified.push(await readVerifiedRunDirectoryRow(directory, workloads));
     }
     return {
       items: verified.map(createRunDirectoryPageItem),
@@ -24368,7 +24392,7 @@ export function prepareExecutionLedgerCoordinatorAuthorityBinding(
  * @property {(runId: string) => Promise<Record<string, any>[]>} getEvents - Reads a verified event stream.
  * @property {(options: {appId: string, revisionId: string, limit?: number, observedAt?: number, cursor?: string}) => Promise<{items: Record<string, any>[], nextCursor?: string}>} listReadyWork - Reads an exact-revision page of current-work locators; each must be rebuilt before use.
  * @property {(options: {appId: string, revisionId: string, runId: string, observed?: Record<string, any>}) => Promise<{applied: boolean, runId: string, expected?: Record<string, any>}>} repairReadyWork - Rebuilds one known run's replaceable ready-work locator under an exact head condition.
- * @property {(options: {appId: string, limit?: number, cursor?: string}) => Promise<{items: Record<string, any>[], nextCursor?: string}>} listRuns - Reads a verified bounded run-history page.
+ * @property {(options: {appId: string, limit?: number, cursor?: string}, workloads?: import('../../ledger/workload-health.js').WorkloadScan) => Promise<{items: Record<string, any>[], nextCursor?: string}>} listRuns - Reads a verified bounded run-history page and optionally collects declared progress from it.
  * @property {(runId: string) => Promise<Record<string, any> | null>} rebuildRun - Rebuilds and verifies a whole run.
  */
 

@@ -1,0 +1,899 @@
+import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { workloadProgress } from '../../src/app.js';
+import { withLocalAppStorageLayout } from '../../src/core/lib/config/local-app-storage-context.js';
+import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
+import { createExecutionLedger } from '../../src/core/lib/db/tables/execution-ledger.js';
+import {
+  createLedgerServiceId,
+  createLedgerServiceOwnership,
+  createLedgerServiceSessionId,
+} from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
+import { createScheduleOccurrenceId } from '../../src/core/lib/ledger/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
+import { createWorkloadScan } from '../../src/core/lib/ledger/workload-health.js';
+import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
+import {
+  ARTIFACT_RUNTIME_KIND,
+  ARTIFACT_RUNTIME_SCHEMA_VERSION,
+} from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
+import {
+  createApplicationRevision,
+  DEPENDENCY_LOCK_INPUT_FORMAT,
+  RUNTIME_INPUT_FORMAT,
+  SOURCE_TREE_INPUT_FORMAT,
+} from '../../src/core/runtime/application-revision.js';
+import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+import { resolveManifestScheduleBindings } from '../../src/core/runtime/manifest-schedule-binding.js';
+import {
+  createManualLedgerRunId,
+  runManualLedgerActivity,
+} from '../../src/core/runtime/manual-ledger-run.js';
+import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
+import { readWorkloadProgress } from '../../src/core/runtime/workload-progress.js';
+import {
+  requestWorkflowLedgerRunCancellation,
+  runWorkflowLedgerActivity,
+} from '../../src/core/runtime/workflow-ledger-run.js';
+
+/** @typedef {import('../../src/core/lib/db/tables/execution-ledger.js').ExecutionLedgerStore} Ledger */
+
+// Every write syncs to disk, which is slow on a busy machine.
+jest.setTimeout(60_000);
+
+const appId = 'catalog';
+const minute = 60_000;
+const noon = Date.UTC(2026, 10, 25, 12);
+const target = Object.freeze({
+  nodeVersion: '24.13.1',
+  platform: 'linux',
+  architecture: 'x64',
+  libc: 'glibc',
+});
+/** @param {string} cron */
+const schedule = (cron) => ({
+  cron,
+  workflow: 'sync',
+  input: { subject: 'private-schedule' },
+  missed: 'latest',
+  overlap: 'allow',
+});
+const contract = {
+  schemaVersion: 4,
+  app: { id: appId },
+  cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
+  activities: {
+    refresh: {
+      entrypoint: { kind: 'node', path: 'refresh.js', export: 'refresh' },
+    },
+  },
+  workflows: {
+    sync: {
+      steps: [
+        {
+          id: 'refresh',
+          kind: 'activity',
+          activity: 'refresh',
+          input: { kind: 'workflow-input' },
+        },
+      ],
+    },
+  },
+};
+const workloads = {
+  direct: { activity: 'refresh', maxAgeMs: 10 * minute },
+  started: { workflow: 'sync', maxAgeMs: 10 * minute },
+};
+
+/**
+ * @param {Record<string, any>} appContract
+ * @param {string} [source] - Distinguishes otherwise identical revisions.
+ */
+function build(appContract, source = 'A') {
+  const digest = { algorithm: 'sha256', value: source.repeat(42) + 'A' };
+  const revision = createApplicationRevision({
+    contract: appContract,
+    inputs: {
+      source: { format: SOURCE_TREE_INPUT_FORMAT, digest },
+      dependencies: { format: DEPENDENCY_LOCK_INPUT_FORMAT, digest },
+      runtime: { format: RUNTIME_INPUT_FORMAT, digest },
+    },
+  });
+  const { revisionId } = revision;
+  return {
+    revisionId,
+    execution:
+      /** @type {import('../../src/core/runtime/durable-activity-host.js').ManifestActivityExecution} */ ({
+        kind: 'embedded',
+        manifest: { ...appContract, targets: [target] },
+        embeddedRevision: {
+          revision,
+          runtime: {
+            schemaVersion: ARTIFACT_RUNTIME_SCHEMA_VERSION,
+            kind: ARTIFACT_RUNTIME_KIND,
+            appId,
+            revisionId,
+            target,
+          },
+        },
+      }),
+  };
+}
+
+/** @type {string[]} */
+const roots = [];
+afterEach(() => {
+  jest.restoreAllMocks();
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true });
+});
+
+/** @param {ReturnType<typeof build>} built */
+function fixture(built) {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'wharfie-workload-health-'));
+  roots.push(dataRoot);
+  const layout = createLocalAppStorageLayout({ dataRoot, appId });
+  const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+  const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(noon);
+  const processRef = Object.assign(new EventEmitter(), { exitCode: 0 });
+  let keys = 0;
+
+  /** @param {string[]} args @param {ReturnType<typeof build>} [reader] */
+  const print = async (args, reader = built) => {
+    log.mockClear();
+    error.mockClear();
+    processRef.exitCode = 0;
+    const program = createProgram({
+      loadDurableWorkerExecution: async () => ({ execution: reader.execution }),
+      processRef,
+    });
+    await withLocalAppStorageLayout(layout, () =>
+      program.parseAsync(args, { from: 'user' }),
+    );
+    expect(error).not.toHaveBeenCalled();
+    const text = String(log.mock.calls[0]?.[0]);
+    // A fixed next step says "privately". Everything else is a planted value.
+    expect(text).not.toMatch(/private(?!ly)|wharfieWorkloadProgress/);
+    expect(text).not.toContain(dataRoot);
+    return text;
+  };
+  return {
+    layout,
+    clock,
+    processRef,
+    print,
+    /** @param {ReturnType<typeof build>} [reader] */
+    async status(reader) {
+      return JSON.parse(await print(['status', '--json'], reader));
+    },
+    /**
+     * @template T
+     * @param {(ledger: Ledger, context: Parameters<Parameters<typeof withExecutionLedger>[0]>[1]) => Promise<T>} write
+     */
+    store: async (write) =>
+      await withLocalAppStorageLayout(layout, () => withExecutionLedger(write)),
+    /**
+     * Run the reporting activity to a real committed end.
+     * @param {Ledger} ledger
+     * @param {() => unknown} handler
+     * @param {{workflow?: boolean, startedAt?: number, finishedAt: number, revisionId?: string}} options
+     */
+    async finish(ledger, handler, options) {
+      const { workflow = false, finishedAt, startedAt = finishedAt } = options;
+      const revisionId = options.revisionId ?? built.revisionId;
+      const idempotencyKey = `private-${keys++}`;
+      clock.mockReturnValue(startedAt);
+      const executeAttempt = attempt(clock, handler, finishedAt);
+      if (!workflow) {
+        const runId = createManualLedgerRunId({ appId, idempotencyKey });
+        await runManualLedgerActivity({
+          ledger,
+          runId,
+          appId,
+          revisionId,
+          activityId: 'refresh',
+          input: { subject: 'private-input' },
+          executeAttempt,
+        });
+        return runId;
+      }
+      const runId = createWorkflowRunId({ appId, idempotencyKey });
+      await ledger.createWorkflowRun({
+        appId,
+        revisionId,
+        workflowId: 'sync',
+        definition: contract.workflows.sync,
+        runId,
+        transitionId: 'create',
+        input: { subject: 'private-input' },
+        callerMetadata: { caller: 'private-caller' },
+      });
+      await runWorkflow(ledger, runId, executeAttempt);
+      return runId;
+    },
+  };
+}
+
+/** @param {jest.SpiedFunction<typeof Date.now>} clock @param {() => unknown} handler @param {number} finishedAt */
+function attempt(clock, handler, finishedAt) {
+  return async (/** @type {Readonly<Record<string, any>>} */ startFrame) => {
+    clock.mockReturnValue(finishedAt);
+    return await runNodeActivityAttempt({ startFrame, handler });
+  };
+}
+
+/** @param {Ledger} ledger @param {string} runId @param {Parameters<typeof runWorkflowLedgerActivity>[0]['executeAttempt']} executeAttempt */
+async function runWorkflow(ledger, runId, executeAttempt) {
+  const view = await ledger.rebuildRun(runId);
+  if (!view?.workflowCursor) throw new Error('Missing workflow.');
+  const { continuationId, version, stepId, stepIndex } = view.workflowCursor;
+  const { invocationId, generation, activityId } = view.invocations[0];
+  return await runWorkflowLedgerActivity({
+    ledger,
+    appId,
+    runId,
+    revisionId: view.run.revisionId,
+    workflowId: 'sync',
+    planId: view.run.trigger.planId,
+    invocationId,
+    generation,
+    activityId,
+    cursor: { continuationId, version, stepId, stepIndex },
+    executeAttempt,
+  });
+}
+
+/** @param {number} checkedThrough @param {Partial<Parameters<typeof workloadProgress>[0]['counts']>} [counts] @param {import('../../src/app.js').WorkloadReasonCode[]} [reasonCodes] */
+const report = (checkedThrough, counts, reasonCodes) => () => ({
+  privateResult: 'private-result',
+  ...workloadProgress({
+    checkedThrough,
+    counts: { completed: 3, ...counts },
+    ...(reasonCodes ? { reasonCodes } : {}),
+  }),
+});
+const fail = () => {
+  throw new Error('private-failure at /private/path');
+};
+
+describe('workload progress reports', () => {
+  test('fills omitted counts and returns only the versioned member', () => {
+    expect(
+      workloadProgress({ checkedThrough: 5, counts: { completed: 2 } }),
+    ).toEqual({
+      wharfieWorkloadProgress: {
+        schemaVersion: 1,
+        checkedThrough: 5,
+        counts: { completed: 2, failed: 0, deferred: 0, remaining: 0 },
+        reasonCodes: [],
+      },
+    });
+    // The helper never consults a clock: skew must not fail finished work.
+    expect(
+      workloadProgress({
+        checkedThrough: Date.now() + 86_400_000,
+        counts: { completed: 0 },
+      }).wharfieWorkloadProgress.counts.completed,
+    ).toBe(0);
+  });
+
+  test.each([
+    ['free text reason', { reasonCodes: ['private upstream said no'] }],
+    ['URL reason', { reasonCodes: ['https://private.invalid/a'] }],
+    ['repeated reason', { reasonCodes: ['incomplete', 'incomplete'] }],
+    [
+      'too many reasons',
+      {
+        reasonCodes: [
+          'access-denied',
+          'batch-limit',
+          'incomplete',
+          'rate-limited',
+          'unavailable',
+        ],
+      },
+    ],
+    ['reason object', { reasonCodes: [{ message: 'private' }] }],
+    ['extra field', { privateMessage: 'private' }],
+    ['extra count', { counts: { completed: 1, 'private-count': 2 } }],
+    ['missing completed', { counts: {} }],
+    ['negative count', { counts: { completed: -1 } }],
+    ['fractional count', { counts: { completed: 0.5 } }],
+    ['unsafe count', { counts: { completed: 2 ** 53 } }],
+    ['text count', { counts: { completed: 'private' } }],
+    ['array counts', { counts: [] }],
+    ['number for counts', { counts: 4 }],
+    ['full work without coverage', { checkedThrough: null }],
+    ['text coverage', { checkedThrough: 'private' }],
+    ['negative coverage', { checkedThrough: -1 }],
+    ['caller-chosen version', { schemaVersion: 1 }],
+    ['oversized text', { privateMessage: 'private'.repeat(200) }],
+  ])('refuses %s without repeating it', (_label, change) => {
+    const value = /** @type {any} */ ({
+      checkedThrough: 5,
+      counts: { completed: 1 },
+      ...change,
+    });
+    let message = '';
+    try {
+      workloadProgress(value);
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toMatch(/progress/i);
+    expect(message).not.toContain('private');
+  });
+
+  test('decodes committed reports without trusting the author helper', () => {
+    const valid = workloadProgress({
+      checkedThrough: null,
+      counts: { completed: 0, remaining: 4 },
+      reasonCodes: ['unavailable'],
+    }).wharfieWorkloadProgress;
+    expect(readWorkloadProgress(valid)).toEqual({
+      checkedThrough: null,
+      counts: { completed: 0, failed: 0, deferred: 0, remaining: 4 },
+      reasonCodes: ['unavailable'],
+    });
+    for (const malformed of [
+      null,
+      'private',
+      [],
+      {},
+      { ...valid, schemaVersion: 2 },
+      { ...valid, note: 'private' },
+      { ...valid, counts: { completed: 1 } },
+      { ...valid, counts: { ...valid.counts, note: 'private' } },
+      { ...valid, reasonCodes: ['private'] },
+      { ...valid, reasonCodes: 'unavailable' },
+      { ...valid, note: 'x'.repeat(5_000_000) },
+    ])
+      expect(readWorkloadProgress(malformed)).toBeNull();
+  });
+});
+
+describe('workload health in operator status', () => {
+  const app = build({ ...contract, workloads });
+
+  test('leaves an undeclared app with its existing revision and report', async () => {
+    const undeclared = build(contract);
+    // Computed before workloads existed. A change would strand retained runs.
+    expect(undeclared.revisionId).toBe(
+      'wrv1_K3OtkFC8Km2a8jRerUpWBgWTNB63ITXVY58ua3TuZFU',
+    );
+    expect(app.revisionId).not.toBe(undeclared.revisionId);
+    const { store, finish, status, print } = fixture(undeclared);
+    await store((ledger) => finish(ledger, report(noon), { finishedAt: noon }));
+    expect(Object.keys(await status())).toEqual([
+      'schemaVersion',
+      'kind',
+      'authority',
+      'appId',
+      'revisionId',
+      'observedAt',
+      'controlStore',
+      'readiness',
+      'serving',
+      'ownerProbe',
+      'recorded',
+      'admission',
+      'work',
+      'schedules',
+      'nextSteps',
+    ]);
+    expect(await print(['status'])).not.toMatch(/workload/i);
+  });
+
+  test('reports unknown before any run and with no store', async () => {
+    const { status, print } = fixture(app);
+    const { controlStore, workloads: rows, nextSteps } = await status();
+    expect(controlStore).toBe('absent');
+    expect(rows).toEqual([
+      {
+        workloadId: 'direct',
+        scheduleId: null,
+        workflowId: null,
+        activityId: 'refresh',
+        maxAgeMs: 10 * minute,
+        state: 'unknown',
+        stale: null,
+        reasonCodes: ['no-finished-run'],
+        counts: null,
+        checkedThrough: null,
+        lastRunId: null,
+        lastFinishedAt: null,
+        lastFullSuccessAt: null,
+        lastFullCheckedThrough: null,
+      },
+      expect.objectContaining({
+        workloadId: 'started',
+        workflowId: 'sync',
+        activityId: 'refresh',
+        state: 'unknown',
+      }),
+    ]);
+    expect(nextSteps).toEqual([expect.objectContaining({ argv: null })]);
+    expect(await print(['status'])).toContain(
+      [
+        'Workloads (inspecting revision): 2',
+        '  direct (activity refresh): unknown · no-finished-run',
+        '    last finished run: none',
+        '    last full success: none',
+        '  started (workflow sync): unknown · no-finished-run',
+      ].join('\n'),
+    );
+  });
+
+  test('moves through current, stale, failed, partial and back while keeping the last full success', async () => {
+    const { store, finish, status, print, clock, processRef } = fixture(app);
+    /** @param {() => unknown} handler @param {number} finishedAt */
+    const run = (handler, finishedAt) =>
+      store((ledger) => finish(ledger, handler, { finishedAt }));
+    const direct = async () => (await status()).workloads[0];
+
+    await run(report(noon - minute), noon);
+    const success = {
+      lastFullSuccessAt: noon,
+      lastFullCheckedThrough: noon - minute,
+    };
+    expect(await direct()).toMatchObject({
+      ...success,
+      state: 'current',
+      stale: false,
+      reasonCodes: [],
+      counts: { completed: 3, failed: 0, deferred: 0, remaining: 0 },
+      checkedThrough: noon - minute,
+      lastFinishedAt: noon,
+    });
+    // The age limit counts from verified coverage, not from the run.
+    clock.mockReturnValue(noon + 9 * minute);
+    expect((await direct()).state).toBe('current');
+    clock.mockReturnValue(noon + 9 * minute + 1);
+    expect(await direct()).toMatchObject({ state: 'stale', stale: true });
+    expect(await print(['status'])).toContain(
+      `last full success: 2026-11-25T12:00:00.000Z · checked through 2026-11-25T11:59:00.000Z (stale)`,
+    );
+
+    const failedRun = await run(fail, noon + 2 * minute);
+    expect(await direct()).toMatchObject({
+      ...success,
+      state: 'failed',
+      stale: false,
+      reasonCodes: ['run-failed'],
+      counts: null,
+      checkedThrough: null,
+      lastRunId: failedRun,
+      lastFinishedAt: noon + 2 * minute,
+    });
+    expect((await status()).nextSteps).toContainEqual({
+      code: 'inspect-workload',
+      message: 'Inspect the last finished run of workload direct.',
+      argv: ['inspect', '--run-id', failedRun, '--json'],
+    });
+
+    // A partial run is newer, but it can't refresh full coverage.
+    await run(
+      report(noon + 11 * minute, { failed: 1, deferred: 2, remaining: 40 }, [
+        'rate-limited',
+        'time-budget',
+      ]),
+      noon + 12 * minute,
+    );
+    expect(await direct()).toMatchObject({
+      ...success,
+      state: 'partial',
+      stale: true,
+      reasonCodes: ['rate-limited', 'time-budget'],
+      counts: { completed: 3, failed: 1, deferred: 2, remaining: 40 },
+      checkedThrough: noon + 11 * minute,
+    });
+    expect(await print(['status'])).toMatch(
+      /direct \(activity refresh\): partial · rate-limited, time-budget\n.*3 completed, 1 failed, 2 deferred, 40 remaining\n.*\(stale\)/,
+    );
+
+    await run(report(noon + 13 * minute), noon + 13 * minute);
+    expect(await direct()).toMatchObject({
+      state: 'current',
+      reasonCodes: [],
+      lastFullSuccessAt: noon + 13 * minute,
+      lastFullCheckedThrough: noon + 13 * minute,
+    });
+    // The other workload never ran, whatever its shared activity did.
+    expect((await status()).workloads[1].reasonCodes).toEqual([
+      'no-finished-run',
+    ]);
+    expect(processRef.exitCode).toBe(0);
+  });
+
+  test.each([
+    ['deferred', { deferred: 1 }, undefined],
+    ['failed', { failed: 1 }, undefined],
+    ['remaining', { remaining: 1 }, undefined],
+    ['a reason code', {}, ['incomplete']],
+  ])('treats any %s work as partial', async (_label, counts, reasons) => {
+    const { store, finish, status } = fixture(app);
+    await store((ledger) =>
+      finish(ledger, report(noon, counts, /** @type {any} */ (reasons)), {
+        finishedAt: noon,
+        workflow: true,
+      }),
+    );
+    expect((await status()).workloads[1]).toMatchObject({
+      state: 'partial',
+      lastFullSuccessAt: null,
+      stale: null,
+    });
+  });
+
+  test.each([
+    ['report-missing', () => ({ note: 'private' })],
+    ['report-missing', () => null],
+    ['report-missing', () => ['private']],
+    ['report-invalid', () => ({ wharfieWorkloadProgress: 'private' })],
+    [
+      'report-invalid',
+      () => ({
+        wharfieWorkloadProgress: {
+          ...report(noon)().wharfieWorkloadProgress,
+          reasonCodes: ['/private/path'],
+        },
+      }),
+    ],
+    [
+      'report-invalid',
+      () => ({
+        wharfieWorkloadProgress: {
+          ...report(noon)().wharfieWorkloadProgress,
+          note: 'private'.repeat(1_000),
+        },
+      }),
+    ],
+    ['report-in-future', report(noon + 1)],
+    ['report-in-future', report(Number.MAX_SAFE_INTEGER, { failed: 1 })],
+  ])('never calls a completed run healthy with %s', async (reason, handler) => {
+    const { store, finish, status, print } = fixture(app);
+    await store(async (ledger) => {
+      await finish(ledger, report(noon - minute), {
+        finishedAt: noon - minute,
+      });
+      await finish(ledger, handler, { finishedAt: noon });
+    });
+    expect((await status()).workloads[0]).toMatchObject({
+      state: 'unknown',
+      reasonCodes: [reason],
+      counts: null,
+      checkedThrough: null,
+      lastFinishedAt: noon,
+      lastFullSuccessAt: noon - minute,
+    });
+    expect(await print(['status'])).toContain(`unknown · ${reason}`);
+  });
+
+  test('orders runs by their start, so an older run that settles late hides nothing', async () => {
+    const { store, finish, status, clock } = fixture(app);
+    await store(async (ledger) => {
+      await finish(ledger, fail, { finishedAt: noon });
+      await finish(ledger, report(noon + 2 * minute), {
+        startedAt: noon - minute,
+        finishedAt: noon + 2 * minute,
+      });
+    });
+    clock.mockReturnValue(noon + 3 * minute);
+    expect((await status()).workloads[0]).toMatchObject({
+      state: 'failed',
+      lastFinishedAt: noon,
+      lastFullSuccessAt: noon + 2 * minute,
+    });
+  });
+
+  test('reports unknown, not healthy, for a finish later than now or before its start', async () => {
+    const { store, finish, status, clock } = fixture(app);
+    const run = await store((ledger) =>
+      finish(ledger, report(noon), { finishedAt: noon }),
+    );
+    clock.mockReturnValue(noon - 1);
+    const moved = {
+      state: 'unknown',
+      stale: null,
+      reasonCodes: ['clock-moved-back'],
+      counts: null,
+      checkedThrough: null,
+      lastRunId: run,
+      lastFinishedAt: null,
+      lastFullSuccessAt: null,
+      lastFullCheckedThrough: null,
+    };
+    expect((await status()).workloads[0]).toMatchObject(moved);
+    clock.mockReturnValue(noon);
+    expect((await status()).workloads[0].state).toBe('current');
+    const backwards = await store((ledger) =>
+      finish(ledger, report(noon), {
+        startedAt: noon + 5 * minute,
+        finishedAt: noon + 4 * minute,
+      }),
+    );
+    clock.mockReturnValue(noon + 6 * minute);
+    expect((await status()).workloads[0]).toMatchObject({
+      ...moved,
+      lastRunId: backwards,
+    });
+  });
+
+  test('shows a cancelled run as unknown and an uncertain one as outstanding work', async () => {
+    const { store, finish, status, clock } = fixture(app);
+    const cancelled = createWorkflowRunId({ appId, idempotencyKey: 'cancel' });
+    const uncertain = createWorkflowRunId({ appId, idempotencyKey: 'lost' });
+    /** @param {Ledger} ledger @param {string} runId */
+    const create = (ledger, runId) =>
+      ledger.createWorkflowRun({
+        appId,
+        revisionId: app.revisionId,
+        workflowId: 'sync',
+        definition: contract.workflows.sync,
+        runId,
+        transitionId: 'create',
+        input: {},
+        callerMetadata: {},
+      });
+    await store(async (ledger) => {
+      await finish(ledger, report(noon), { finishedAt: noon, workflow: true });
+      clock.mockReturnValue(noon + minute);
+      await create(ledger, uncertain);
+      await runWorkflow(ledger, uncertain, async () => {
+        throw new Error('private-lost-response');
+      });
+    });
+    // Nothing committed an outcome, so only the durable work count changes.
+    const blocked = await status();
+    expect(blocked.work.blocked).toBe(1);
+    expect(blocked.workloads[1].state).toBe('current');
+    await store(async (ledger) => {
+      clock.mockReturnValue(noon + 2 * minute);
+      await create(ledger, cancelled);
+      await requestWorkflowLedgerRunCancellation({
+        ledger,
+        runId: cancelled,
+        requestId: 'cancel-request',
+      });
+    });
+    expect((await status()).workloads[1]).toMatchObject({
+      state: 'unknown',
+      reasonCodes: ['run-cancelled'],
+      lastRunId: cancelled,
+      lastFullSuccessAt: noon,
+    });
+  });
+
+  test('starts an upgraded revision unknown and keeps the old revision separate', async () => {
+    const { store, finish, status, clock } = fixture(app);
+    const upgraded = build({ ...contract, workloads }, 'B');
+    expect(upgraded.revisionId).not.toBe(app.revisionId);
+    await store(async (ledger) => {
+      await finish(ledger, report(noon), { finishedAt: noon });
+    });
+    expect((await status(upgraded)).workloads[0]).toMatchObject({
+      state: 'unknown',
+      reasonCodes: ['no-finished-run'],
+      lastFullSuccessAt: null,
+    });
+    await store((ledger) =>
+      finish(ledger, fail, {
+        finishedAt: noon + minute,
+        revisionId: upgraded.revisionId,
+      }),
+    );
+    clock.mockReturnValue(noon + 2 * minute);
+    expect((await status(upgraded)).workloads[0].state).toBe('failed');
+    expect((await status(app)).workloads[0].state).toBe('current');
+  });
+
+  test('keeps the doctor verdict and exit status independent of the application', async () => {
+    const undeclared = build(contract);
+    const { store, finish, print, processRef } = fixture(app);
+    await store((ledger) => finish(ledger, fail, { finishedAt: noon }));
+    const declared = JSON.parse(await print(['doctor', '--json']));
+    const { exitCode } = processRef;
+    const plain = JSON.parse(await print(['doctor', '--json'], undeclared));
+    expect(declared.workloads[0].state).toBe('failed');
+    expect(plain.workloads).toBeUndefined();
+    expect(declared).toMatchObject({
+      kind: 'wharfie.resident-health',
+      healthy: plain.healthy,
+      issues: plain.issues,
+    });
+    expect([exitCode, processRef.exitCode]).toEqual([2, 2]);
+  });
+
+  test('scans many pages with no write, no extra payload read and one row per workload', async () => {
+    const { store, finish, status, layout } = fixture(app);
+    await store(async (ledger) => {
+      await finish(ledger, report(noon), { finishedAt: noon });
+      // Queued runs of another activity push the failure past the first page.
+      for (let index = 1; index <= 101; index++)
+        await ledger.createManualRun({
+          runId: `queued-${index}`,
+          appId,
+          revisionId: app.revisionId,
+          invocationId: 'main',
+          activityId: 'other',
+          input: {},
+          callerMetadata: {},
+          transitionId: 'create',
+          observedAt: noon + index,
+        });
+      await finish(ledger, fail, { finishedAt: noon + minute });
+    });
+    const dataPath = join(layout.controlPath, 'lmdb', 'data.mdb');
+    const before = readFileSync(dataPath);
+    const { work, workloads: rows } = await status();
+    expect(work.scanned).toBe(103);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      state: 'failed',
+      lastFinishedAt: noon + minute,
+      lastFullSuccessAt: noon,
+    });
+    expect(readFileSync(dataPath).equals(before)).toBe(true);
+
+    await store(async (_ledger, { db, tableName, payloadStore }) => {
+      const readBytes = jest.fn(payloadStore.readBytes);
+      const ledger = createExecutionLedger({
+        db,
+        tableName,
+        payloadStore: { ...payloadStore, readBytes },
+      });
+      const plain = await ledger.listRuns({ appId, limit: 100 });
+      const reads = readBytes.mock.calls.length;
+      readBytes.mockClear();
+      const scan = createWorkloadScan(
+        {
+          appId,
+          revisionId: app.revisionId,
+          manifest: { ...contract, workloads },
+        },
+        [],
+      );
+      expect(await ledger.listRuns({ appId, limit: 100 }, scan)).toEqual(plain);
+      expect(readBytes).toHaveBeenCalledTimes(reads);
+      expect(scan?.histories.get('activity:refresh')?.latest).toBeDefined();
+      expect(JSON.stringify([...(scan?.histories ?? [])])).not.toContain(
+        'private',
+      );
+    });
+  });
+});
+
+describe('scheduled workload identity', () => {
+  const calendar = build({
+    ...contract,
+    schedules: { hourly: schedule('0 * * * *'), often: schedule('* * * * *') },
+    workloads: {
+      hourly: { schedule: 'hourly', maxAgeMs: 90 * minute },
+      often: { schedule: 'often', maxAgeMs: 5 * minute },
+      started: { workflow: 'sync', maxAgeMs: 5 * minute },
+    },
+  });
+
+  test('separates schedules sharing a workflow, other starts and out-of-order occurrences', async () => {
+    const { store, finish, status, clock } = fixture(calendar);
+    /** @type {{one: string, hour: string, two: string}} */
+    const runs = await store(async (ledger, context) => {
+      const start = noon - 90_000;
+      clock.mockReturnValue(start);
+      const sessionId = createLedgerServiceSessionId();
+      const { ownership } = await createLedgerServiceOwnership(
+        context,
+      ).claimOwnership({
+        serviceId: createLedgerServiceId({ appId }),
+        appId,
+        scopeId: 'schedule-scope',
+        principalId: 'schedule-principal',
+        sessionId,
+        ownerKind: 'resident',
+        expected: null,
+        claimedAt: start,
+      });
+      const { authority } = await createCoordinatorAuthority(context).acquire({
+        appId,
+        coordinatorId: sessionId,
+        requestId: 'acquire',
+        observedAt: start,
+      });
+      const bound = ledger.bindCoordinatorAuthority(authority);
+      const observer = createResidentScheduleObserver({
+        ledger: bound,
+        execution: calendar.execution,
+        controlContext: context,
+        ownership,
+      });
+      /** @param {string} scheduleId @param {number} scheduledAt */
+      const runFor = async (scheduleId, scheduledAt) => {
+        const found = await createScheduleControl(context).getOccurrence({
+          occurrenceId: createScheduleOccurrenceId({
+            appId,
+            scheduleId,
+            scheduledAt,
+          }),
+        });
+        if (!found) throw new Error(`Missing ${scheduleId} occurrence.`);
+        return found.runId;
+      };
+      await observer.observe({ observedAt: start });
+      for (const observedAt of [noon + 1_000, noon + minute + 1_000]) {
+        clock.mockReturnValue(observedAt);
+        await observer.observe({ observedAt });
+      }
+      const found = {
+        one: await runFor('often', noon),
+        hour: await runFor('hourly', noon),
+        two: await runFor('often', noon + minute),
+      };
+      const finishedAt = noon + 2 * minute;
+      // The 12:01 occurrence fails first. 12:00 then succeeds late.
+      await runWorkflow(bound, found.two, attempt(clock, fail, finishedAt));
+      await runWorkflow(
+        bound,
+        found.one,
+        attempt(clock, report(noon + minute), finishedAt + 1),
+      );
+      await runWorkflow(
+        bound,
+        found.hour,
+        attempt(clock, report(noon, { remaining: 9 }), finishedAt + 2),
+      );
+      // An ordinary start of the same workflow belongs to neither schedule.
+      await finish(bound, report(finishedAt), {
+        startedAt: finishedAt + 3,
+        finishedAt: finishedAt + 4,
+        workflow: true,
+      });
+      return found;
+    });
+    const { workloads: rows } = await status();
+    expect(rows).toEqual([
+      expect.objectContaining({
+        workloadId: 'hourly',
+        scheduleId: 'hourly',
+        workflowId: 'sync',
+        state: 'partial',
+        lastRunId: runs.hour,
+        counts: { completed: 3, failed: 0, deferred: 0, remaining: 9 },
+        lastFullSuccessAt: null,
+      }),
+      expect.objectContaining({
+        workloadId: 'often',
+        state: 'failed',
+        lastRunId: runs.two,
+        lastFullSuccessAt: noon + 2 * minute + 1,
+        lastFullCheckedThrough: noon + minute,
+      }),
+      expect.objectContaining({
+        workloadId: 'started',
+        scheduleId: null,
+        state: 'current',
+        lastFinishedAt: noon + 2 * minute + 4,
+      }),
+    ]);
+    // An edited schedule is a different revision with its own history.
+    const edited = build({
+      ...contract,
+      schedules: { often: schedule('0 0 * * *') },
+      workloads: { often: { schedule: 'often', maxAgeMs: 5 * minute } },
+    });
+    expect((await status(edited)).workloads).toEqual([
+      expect.objectContaining({
+        workloadId: 'often',
+        reasonCodes: ['no-finished-run'],
+      }),
+    ]);
+    expect(resolveManifestScheduleBindings(edited.execution)).toHaveLength(1);
+  });
+});
