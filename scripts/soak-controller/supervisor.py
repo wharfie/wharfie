@@ -9,6 +9,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import stat
@@ -374,13 +375,71 @@ def latest_start(config):
             - soak_hours(config) * 3600 - FINAL_OBSERVATION_MARGIN)
 
 
-def cleanup_verified(run_dir):
+def workspace_removed(run_dir):
+    try:
+        (run_dir / 'workspace').lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def verified_absence(run_dir, report):
+    """A lost workspace and a status string cannot supersede a missing journal."""
+    if (not isinstance(report, dict) or not isinstance(report.get('cleanup'), dict)
+            or report.get('workspaceRemoved') is not True or not workspace_removed(run_dir)):
+        return False
+    try:
+        run = read_json(run_dir / 'run.json')
+        retirement = read_json(run_dir / 'retirement.json')
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not isinstance(run, dict) or not isinstance(retirement, dict) or run_dir.name not in LABELS:
+        return False
+    binding = retirement.get('binding')
+    cleanup = report['cleanup']
+    provider = run_dir.name.split('-')[-1]
+    roles = (('instance', 'rootVolume', 'securityGroup') if provider == 'aws'
+             else ('firewall', 'primaryIp', 'server'))
+    for field in ('resources', 'inventory'):
+        entries = cleanup.get(field)
+        if not isinstance(entries, list) or len(entries) != len(roles):
+            return False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get('role') not in roles:
+                return False
+            if field == 'inventory':
+                if entry.get('status') != 'absent' or type(entry.get('count')) is not int or entry['count'] != 0:
+                    return False
+            elif entry.get('status') not in ('absent', 'unrecorded'):
+                return False
+        if len({entry['role'] for entry in entries}) != len(roles):
+            return False
+    return (run.get('applyAttempted') is True and isinstance(binding, dict)
+            and retirement.get('format') == 'wharfie.live-deployment.retirement.v1'
+            and all(isinstance(run.get(key), str) and run[key] and run[key] == binding.get(key)
+                    for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider'))
+            and run['deploymentId'] == 'acceptance-' + run['runId']
+            and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', run['deploymentInstanceId']) is not None
+            and run['provider'] == report.get('provider') == cleanup.get('provider') == provider
+            and cleanup.get('deploymentInstanceId') == run['deploymentInstanceId']
+            and cleanup.get('kind') == 'wharfie.live-deployment.cleanup'
+            and type(cleanup.get('schemaVersion')) is int and cleanup['schemaVersion'] == 1
+            and 'reason' in cleanup and cleanup['reason'] is None
+            and cleanup.get('status') == 'absent' and 'failure' not in cleanup
+            and cleanup == retirement.get('cleanup'))
+
+
+def record_cleanup(run_dir, outcome):
+    """Refresh the diagnostic and settlement flags together, including on repair."""
     report = read_json(run_dir / 'report.json') if (run_dir / 'report.json').exists() else {}
     cleanup_file = run_dir / 'cleanup-report.json'
     cleanup = read_json(cleanup_file) if cleanup_file.exists() else report
-    return (cleanup.get('workspaceRemoved') is True
-            and (cleanup.get('cleanup') or {}).get('status') == 'absent'
-            and not (run_dir / 'workspace').exists())
+    status = (cleanup.get('cleanup') or {}).get('status')
+    # Missing journal is an operator action, never evidence of absence. Keep
+    # retrying packaged cleanup and exporting recovery authority as usual.
+    outcome.update(manualInventoryRequired=status == 'manual-inventory-required',
+                   cleanupVerifiedAbsent=status == 'absent' and verified_absence(run_dir, cleanup),
+                   neverCreated=status == 'not-created' and never_created(run_dir))
 
 
 def never_created_evidence(provider, run, report, retirement, cleanup):
@@ -425,12 +484,13 @@ def never_created(run_dir):
         return False
     provider = run_dir.name.split('-')[-1]
     return (never_created_evidence(provider, run, report, retirement, cleanup)
-            and not (run_dir / 'workspace').exists())
+            and workspace_removed(run_dir))
 
 
 def cleanup_settled(outcome):
     """Guest cleanup is finished: verified absent, or proven never created."""
-    return outcome.get('cleanupVerifiedAbsent') is True or outcome.get('neverCreated') is True
+    return (not outcome.get('manualInventoryRequired')
+            and (outcome.get('cleanupVerifiedAbsent') is True or outcome.get('neverCreated') is True))
 
 
 def recovery_archive(run_dir, destination):
@@ -1003,7 +1063,8 @@ class Campaign:
             return
         try:
             if (run_dir / 'run.json').exists():
-                if not cleanup_verified(run_dir) and not never_created(run_dir):
+                record_cleanup(run_dir, outcome)
+                if not cleanup_settled(outcome):
                     # Only a started cleanup child counts against the cap, so
                     # a credential outage leaves every attempt for later.
                     if not self.start_cleanup(label, outcome):
@@ -1011,8 +1072,7 @@ class Campaign:
                     cause = self.terminations.pop(label, None)
                     if outcome['cleanupExitCode'] == 124 and cause is not None:
                         outcome['cleanupStopReason'] = cause
-                outcome['cleanupVerifiedAbsent'] = cleanup_verified(run_dir)
-                outcome['neverCreated'] = never_created(run_dir)
+                    record_cleanup(run_dir, outcome)
         except Exception as error:
             outcome['cleanupFailureType'] = type(error).__name__
         self.put_outcome(label, outcome)
@@ -1196,7 +1256,7 @@ class Campaign:
         required = set(LABELS)
         passed = set(self.state['runs']) == required and all(
             x.get('status') == 'passed' and x.get('complete') and x.get('cleanupVerifiedAbsent')
-            and x.get('proofExported') for x in self.state['runs'].values())
+            and not x.get('manualInventoryRequired') and x.get('proofExported') for x in self.state['runs'].values())
         if 'finishedAt' in self.state:
             # A restarted supervisor keeps the first terminal time, status and
             # stopReason, even a null one; its own signals go to diagnostics.
@@ -1229,10 +1289,10 @@ class Campaign:
         outcome['proofExported'] = False
         self.state['runs'][label] = dict(outcome)
         self.save()
-        if not cleanup_verified(run_dir) and not never_created(run_dir):
+        record_cleanup(run_dir, outcome)
+        if not cleanup_settled(outcome):
             outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
-        outcome['cleanupVerifiedAbsent'] = cleanup_verified(run_dir)
-        outcome['neverCreated'] = never_created(run_dir)
+            record_cleanup(run_dir, outcome)
         self.export_run(label, recovery=not cleanup_settled(outcome))
         outcome['proofExported'] = True
         outcome['status'] = 'failed'

@@ -145,6 +145,10 @@ The independent EventBridge action stops only the exact controller at the fixed 
 
 For recovery, restart the same controller with its original EIP; stop the ordinary service, then use the existing `supervisor.py --repair-cleanup LABEL` command through SSM. This invokes only packaged cleanup for one of the four known labels and preserves the failed proof. Never rerun initial creation or widen guest ingress.
 
+`manualInventoryRequired: true` in a run outcome means the runner reported `manual-inventory-required` after an attempted apply with no journal. The run stays failed and cleanup stays outstanding: automatic retries remain capped, recovery files are exported, and `teardown` refuses. Keep the controller disk and EIP. Follow the [manual inventory steps](../../docs/guides/live-deployment-acceptance.md#receipts-and-interrupted-cleanup) and retry `--repair-cleanup` if the journal becomes available. Neither a missing journal nor a manual listing counts as a cleanup receipt.
+
+To confirm absence the supervisor and `teardown` require the run identity, a matching `retirement.json`, and the final runner report with a complete zero-count inventory for the provider and a removed workspace. A bare `absent` status does not suffice.
+
 ## Terminal collection and full owned cleanup
 
 After all terminal exports, collect and verify their hashes. Independently recheck both providers' exact guest IDs and ownership inventories using the collected run identities before deleting controller authority. The packaged cleanup receipts already include an independent provider inventory; a fresh operator-side check provides the final external confirmation.

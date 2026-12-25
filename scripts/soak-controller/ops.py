@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 
 from template import render, runtime_bundle, RUNTIME_FILES
 from supervisor import (atomic_json, read_json, MAX_JSON, never_created_evidence, soak_hours,
-                        latest_start, SETUP_BUDGET)
+                        latest_start, SETUP_BUDGET, verified_absence)
 
 HERE = Path(__file__).resolve().parent
 ACCOUNT = '411430101559'
@@ -786,13 +786,16 @@ class Operator:
         # only from its own collected, hash-listed runner evidence.
         listed = {(entry['label'], entry['name']) for entry in collection['files']}
         for label, outcome in summary['runs'].items():
+            if outcome.get('manualInventoryRequired'):
+                raise RuntimeError('manual-inventory-required-before-controller-deletion')
             if not outcome.get('proofExported'):
                 raise RuntimeError('recover-guest-authority-before-controller-deletion')
             directory = self.root / 'collected' / label
             cleanup_name = 'cleanup-report.json' if (directory / 'cleanup-report.json').exists() else 'report.json'
             cleanup = read_json(directory / cleanup_name)
             if outcome.get('cleanupVerifiedAbsent') is True:
-                if not (cleanup.get('workspaceRemoved') and (cleanup.get('cleanup') or {}).get('status') == 'absent'):
+                names = ('run.json', 'retirement.json', cleanup_name)
+                if not all((label, name) in listed for name in names) or not verified_absence(directory, cleanup):
                     raise RuntimeError('independent-guest-audit-not-absent')
             elif outcome.get('neverCreated') is True:
                 names = ('run.json', 'report.json', 'retirement.json', cleanup_name)

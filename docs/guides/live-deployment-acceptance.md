@@ -192,6 +192,18 @@ preserves the workspace, controller executable, deployment journal, and SSH
 identity. These files are the authority needed to continue cleanup. Keep that
 directory private and do not remove it while cloud cleanup is unconfirmed.
 
+`manual-inventory-required` with reason `apply-journal-missing` means apply
+was attempted but the runner found no journal to authorize destruction. Even
+an immediate command failure can hide a delayed provider operation. Keep the
+entire run directory. Confirm the original apply has stopped, then use
+`run.json` and `preview.json` to check the original account and Region or
+project and location. Inventory the deployment instance's ownership tags
+or labels across AWS instances, volumes and security groups, or Hetzner
+servers, primary IPs and firewalls. Recheck for late arrivals and resolve
+uncertain ownership before taking any action. An empty listing alone does
+not authorize removal. If the journal becomes available, retry cleanup;
+otherwise retain the evidence for manual reconciliation. Do not rerun apply.
+
 With the original provider credentials available, resume cleanup using the
 same run directory:
 

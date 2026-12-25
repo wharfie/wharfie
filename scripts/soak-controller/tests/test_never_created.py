@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ops
 import template
 from test_controller import config as controller_config, fake_gate
-from test_supervisor import supervisor, MemoryEvidenceClient, TOKEN
+from test_supervisor import supervisor, MemoryEvidenceClient, TOKEN, absence_files, retire
 
 RUN_ID = '00000000-0000-4000-8000-000000000001'
 # Hours before the external stop that `apply` and `start` must leave beyond the soak.
@@ -68,6 +68,18 @@ def apply_failure(files):
     for name in ('report.json', 'cleanup-report.json'):
         files[name]['cleanup'] = {'status': 'unknown'}
     files['retirement.json']['cleanup'] = {'status': 'unknown'}
+    return files
+
+
+def missing_journal():
+    files = apply_failure(evidence())
+    del files['retirement.json']
+    instance = 'wsnd1_' + 'A' * 43
+    files['run.json']['deploymentInstanceId'] = instance
+    for name in ('report.json', 'cleanup-report.json'):
+        files[name].update(status='failed', workspaceRemoved=False, cleanup={
+            'status': 'manual-inventory-required', 'reason': 'apply-journal-missing',
+            'provider': 'hetzner', 'deploymentInstanceId': instance, 'failure': {'phase': 'cleanup'}})
     return files
 
 
@@ -218,6 +230,60 @@ class NeverCreatedSupervisorTests(unittest.TestCase):
                 supervisor.shutil.rmtree(run_dir)
                 (self.root / 'supervisor.json').unlink()
 
+    def test_missing_journal_keeps_recovery_and_retries_until_packaged_cleanup_verifies_absence(self):
+        label = 'rehearsal-hetzner'
+        run_dir = self.write_run(label, missing_journal(), workspace=True)
+        app = run_dir / 'workspace' / 'app'
+        app.write_bytes(b'retained')
+        campaign = self.campaign()
+        with patch.object(campaign, 'invoke', return_value=1) as invoke, patch.object(supervisor.time, 'sleep'):
+            result = campaign.settle(label, {'provider': 'hetzner', 'label': label, 'status': 'failed'})
+        self.assertEqual(invoke.call_count, supervisor.CLEANUP_ATTEMPTS)
+        invoke.assert_called_with(label, ['--cleanup', str(run_dir)], cleanup=True)
+        self.assertIs(result['manualInventoryRequired'], True)
+        self.assertIs(result['cleanupVerifiedAbsent'], False)
+        self.assertIs(result['neverCreated'], False)
+        self.assertFalse(supervisor.cleanup_settled(result))
+        self.assertTrue(campaign.unsettled(label))
+        self.assertIs(result['proofExported'], True)
+        self.assertIn('fixture-campaign/runs/rehearsal-hetzner/recovery.tar.gz', self.client.puts)
+        self.assertEqual(app.read_bytes(), b'retained')
+        campaign.finish()
+        restarted = self.campaign()
+        with patch.object(restarted, 'invoke', return_value=1):
+            self.assertEqual(restarted.repair_cleanup(label), 1)
+        self.assertTrue(restarted.state['runs'][label]['manualInventoryRequired'])
+
+        def recovered(*args, **kwargs):
+            supervisor.shutil.rmtree(run_dir / 'workspace')
+            supervisor.atomic_json(run_dir / 'cleanup-report.json', {
+                'status': 'passed', 'provider': 'hetzner', 'workspaceRemoved': True, 'cleanup': retire(run_dir)})
+            return 0
+
+        with patch.object(restarted, 'invoke', side_effect=recovered):
+            self.assertEqual(restarted.repair_cleanup(label), 0)
+        repaired = restarted.state['runs'][label]
+        self.assertIs(repaired['manualInventoryRequired'], False)
+        self.assertIs(repaired['cleanupVerifiedAbsent'], True)
+        self.assertEqual(repaired['status'], 'failed')
+        self.assertEqual(repaired['settlementAttempts'], supervisor.CLEANUP_ATTEMPTS)
+
+    def test_lost_workspace_and_unbound_absence_do_not_settle_missing_journal(self):
+        run_dir = self.write_run('rehearsal-hetzner', missing_journal())
+        report = {'status': 'passed', 'provider': 'hetzner', 'workspaceRemoved': True,
+                  'cleanup': retire(run_dir)}
+        supervisor.atomic_json(run_dir / 'cleanup-report.json', report)
+        retirement = supervisor.read_json(run_dir / 'retirement.json')
+        retirement['binding']['runId'] = 'foreign'
+        supervisor.atomic_json(run_dir / 'retirement.json', retirement)
+        for case in ('foreign', 'missing'):
+            with self.subTest(case):
+                if case == 'missing':
+                    (run_dir / 'retirement.json').unlink()
+                outcome = {}
+                supervisor.record_cleanup(run_dir, outcome)
+                self.assertFalse(supervisor.cleanup_settled(outcome))
+
     def test_passed_run_with_unsettled_cleanup_becomes_failed(self):
         label = 'soak-aws'
         files = apply_failure(evidence('aws'))
@@ -332,9 +398,8 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         return operator
 
     def absent_aws(self):
-        report = {'status': 'passed', 'workspaceRemoved': True, 'cleanup': {'status': 'absent'}}
         return ({'status': 'passed', 'cleanupVerifiedAbsent': True, 'proofExported': True},
-                {'report.json': report})
+                absence_files('aws'))
 
     def never_created_hetzner(self, files=None):
         return ({'provider': 'hetzner', 'status': 'failed', 'cleanupVerifiedAbsent': False,
@@ -345,6 +410,33 @@ class NeverCreatedTeardownTests(unittest.TestCase):
                                   'rehearsal-hetzner': self.never_created_hetzner()})
         operator.teardown()
         operator.delete_controller.assert_called_once_with()
+
+    def test_manual_inventory_cannot_authorize_teardown_even_with_stale_absent_flag(self):
+        outcome = {'status': 'failed', 'proofExported': True, 'manualInventoryRequired': True,
+                   'cleanupVerifiedAbsent': True}
+        self.assertFalse(supervisor.cleanup_settled(outcome))
+        operator = self.operator({'rehearsal-hetzner': (outcome, missing_journal())})
+        with self.assertRaisesRegex(RuntimeError, 'manual-inventory-required'):
+            operator.teardown()
+        operator.delete_controller.assert_not_called()
+
+    def test_teardown_requires_collected_bound_absence_and_complete_inventory(self):
+        for case in ('unlisted', 'missing role', 'late resource', 'foreign identity'):
+            with self.subTest(case):
+                outcome, files = self.absent_aws()
+                inventory = files['report.json']['cleanup']['inventory']
+                if case == 'missing role':
+                    inventory.pop()
+                if case == 'late resource':
+                    inventory[0]['count'] = 1
+                if case == 'foreign identity':
+                    files['run.json']['deploymentInstanceId'] = 'other'
+                operator = self.operator({'rehearsal-aws': (outcome, files)},
+                                         [('rehearsal-aws', 'retirement.json')] if case == 'unlisted' else [])
+                with self.assertRaisesRegex(RuntimeError, 'independent-guest-audit-not-absent'):
+                    operator.teardown()
+                operator.delete_controller.assert_not_called()
+                supervisor.shutil.rmtree(self.root / 'collected')
 
     def test_refuses_never_created_claims_the_collected_evidence_does_not_prove(self):
         identity = evidence()

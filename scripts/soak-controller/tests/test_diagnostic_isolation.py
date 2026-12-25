@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ops
 import template
-from test_supervisor import supervisor, MemoryEvidenceClient
+from test_supervisor import supervisor, MemoryEvidenceClient, absence_files
 
 
 class DiagnosticIsolationTests(unittest.TestCase):
@@ -144,11 +144,13 @@ class DiagnosticIsolationTests(unittest.TestCase):
                 *template.RUNTIME_FILES, 'wharfie-soak.service', 'policy.py', 'template.py', 'ops.py']}}
         operator.identity = Mock()
         operator.delete_controller = Mock()
-        report = json.dumps({'workspaceRemoved': True, 'cleanup': {'status': 'absent'}}).encode()
-        key = 'fixture-campaign/runs/soak-aws/report.json'
+        files = {'fixture-campaign/runs/soak-aws/' + name: json.dumps(value).encode()
+                 for name, value in absence_files('aws').items()}
         manifest = {'campaignId': 'fixture-campaign', 'label': self.label, 'files': [
-            {'key': key, 'size': len(report), 'sha256': hashlib.sha256(report).hexdigest()},
-            {'key': 'fixture-campaign/runs/soak-aws/diagnostics.tar.gz', 'size': 42, 'sha256': 'b' * 64}]}
+            {'key': key, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+            for key, data in files.items()]}
+        manifest['files'].append({'key': 'fixture-campaign/runs/soak-aws/diagnostics.tar.gz',
+                                  'size': 42, 'sha256': 'b' * 64})
         summary = {**self.config, 'status': 'failed', 'runs': {
             self.label: {'cleanupVerifiedAbsent': True, 'proofExported': True}}}
         def remote(suffix, optional=False):
@@ -163,11 +165,11 @@ class DiagnosticIsolationTests(unittest.TestCase):
             return diagnostics
         def aws(service, action, request, **options):
             self.assertEqual((service, action), ('s3api', 'get-object'))
-            if request['Key'] != key:
+            if request['Key'] not in files:
                 # A corrupt downloaded diagnostic must not become evidence.
                 Path(options['extra'][0]).write_bytes(b'corrupt diagnostic')
                 return {}
-            Path(options['extra'][0]).write_bytes(report)
+            Path(options['extra'][0]).write_bytes(files[request['Key']])
             return {}
         operator.remote_json, operator.aws = remote, Mock(side_effect=aws)
         return operator
@@ -181,7 +183,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
                     operator.teardown()
                 collection = ops.read_json(self.root / 'collection.json')
                 self.assertIsNone(collection['diagnosticsSha256'])
-                self.assertEqual(len(collection['files']), 1)
+                self.assertEqual(len(collection['files']), 3)
                 self.assertEqual(collection['optionalDiagnosticsUnavailable'],
                     ['soak-aws/diagnostics.tar.gz', 'supervisor-diagnostics.json'])
                 self.assertFalse((self.root / 'collected/soak-aws/diagnostics.tar.gz').exists())
