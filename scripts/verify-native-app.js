@@ -232,7 +232,7 @@ export const finish = async (input: unknown) => ({ label, input });
   /**
    * @param {string[]} commandArgs - Executable arguments.
    * @param {Record<string, string | undefined>} environment - Process environment.
-   * @returns {{child: import('node:child_process').ChildProcess, closed: Promise<any[]>, output: () => string}} - Running process.
+   * @returns {{child: import('node:child_process').ChildProcess, closed: Promise<any[]>, ended: () => any[] | null, output: () => string}} - Running process.
    */
   const start = (commandArgs, environment) => {
     const child = spawn(executable, commandArgs, {
@@ -246,17 +246,25 @@ export const finish = async (input: unknown) => ({ label, input });
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding('utf8').on('data', (chunk) => (output += chunk));
     }
-    return { child, closed: once(child, 'close'), output: () => output };
+    /** @type {any[] | null} */
+    let ended = null;
+    const closed = once(child, 'close').then((result) => (ended = result));
+    return { child, closed, ended: () => ended, output: () => output };
   };
   /**
    * @param {string} description - Awaited condition.
    * @param {() => boolean} condition - Observation.
+   * @param {{ended: () => any[] | null, output: () => string}} [host] - Process that meets the condition. Its exit ends the wait.
    * @returns {Promise<void>}
    */
-  const until = async (description, condition) => {
+  const until = async (description, condition, host) => {
     const deadline = Date.now() + 90_000;
     while (!condition()) {
-      assert.ok(Date.now() < deadline, `Timed out waiting for ${description}.`);
+      const ended = host?.ended() ?? null;
+      assert.ok(
+        ended === null && Date.now() < deadline,
+        `${ended === null ? 'Timed out' : `The application ended (${ended.join(', ')})`} waiting for ${description}.\n${host?.output() ?? ''}`,
+      );
       await delay(25);
     }
   };
@@ -302,8 +310,10 @@ export const finish = async (input: unknown) => ({ label, input });
   const resumed = scenario('resumed');
   const resumable = foreground('resumed', 'Ada', resumed.marker);
   const interrupted = start(resumable, resumed.env);
-  await until('the timer', () =>
-    interrupted.output().includes('durable timer'),
+  await until(
+    'the timer',
+    () => interrupted.output().includes('durable timer'),
+    interrupted,
   );
   interrupted.child.kill('SIGTERM');
   assert.deepEqual(await interrupted.closed, [143, null]);
@@ -381,7 +391,11 @@ export const finish = async (input: unknown) => ({ label, input });
     foreground('cancelled', 'activity-wait', cancelled.marker),
     cancelled.env,
   );
-  await until('the waiting program', () => cancelled.attempts().length === 1);
+  await until(
+    'the waiting program',
+    () => cancelled.attempts().length === 1,
+    waiting,
+  );
   const cancelledId = runIdOf(waiting.output());
   const request = invoke(
     [
@@ -407,7 +421,11 @@ export const finish = async (input: unknown) => ({ label, input });
     foreground('killed', 'activity-wait', killed.marker),
     killed.env,
   );
-  await until('the waiting program', () => killed.attempts().length === 1);
+  await until(
+    'the waiting program',
+    () => killed.attempts().length === 1,
+    host,
+  );
   host.child.kill('SIGKILL');
   await until('the supervised program to exit', () => processes().length === 0);
   assert.equal(

@@ -105,8 +105,10 @@ describeCompiled('native activities from source', () => {
   let dir;
 
   beforeAll(async () => {
+    // Linux names Wharfie's scratch directory after HOME, which is this one.
+    // Keep it distinct from the `wharfie-native-` copies checked below.
     root = await fs.realpath(
-      await fs.mkdtemp(path.join(tmpdir(), 'wharfie-native-source-')),
+      await fs.mkdtemp(path.join(tmpdir(), 'native-source-')),
     );
     dir = path.join(root, 'app');
     await fs.mkdir(dir);
