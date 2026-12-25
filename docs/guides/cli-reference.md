@@ -1172,6 +1172,14 @@ second transition or signal. Verified completion or failure evidence remains
 authoritative, but a non-final completion observed after cancellation cannot
 create a successor; unconfirmed termination remains blocked uncertainty.
 
+If cancellation wins while the workflow is waiting for a timer or signal,
+both the wait and the run become `CANCELLED`. The JSON result identifies
+the wait in `activationKind` (`timer` or `signal`) and reports
+`delivery: "not-required"` because no activity needs to be interrupted.
+The resident handles the request when running. With no resident, the operator
+can cancel the wait under temporary local ownership. If the reply is lost,
+retry with the same request ID. A later signal cannot restart the run.
+
 The public run-history surface exposes the verified bounded V8 directory paired
 with the V10 ledger only as read-only, non-authoritative discovery data. The
 resident submits, claims, and executes exact-revision manual activities
