@@ -2069,17 +2069,17 @@ async function withRetainedNpmCandidate(candidate, action) {
 }
 
 /**
- * Audit an ordinary core-only consumer before any publication mutation. Root
- * overrides and the checkout lock do not apply when the tarball is a dependency.
- * @param {PreviewReleaseCandidate} candidate - Validated exact local candidate.
- * @param {CommandRunner} command - Process boundary.
- * @param {string} npmTarballPath - Retained verified package bytes.
+ * Run the same isolated check at pack time and again before publication.
+ * Both callers verify the bytes against their own authoritative integrity.
+ * @param {string} npmTarballPath - Absolute path to the verified core package.
+ * @param {string} integrity - SHA-512 SRI from npm pack or the release manifest.
+ * @param {CommandRunner} [command] - Process boundary.
  * @returns {Promise<void>} Resolves only after the consumer passes the policy.
  */
-async function assertFreshConsumerProductionAudit(
-  candidate,
-  command,
+export async function assertFreshConsumerProductionAudit(
   npmTarballPath,
+  integrity,
+  command = runCommand,
 ) {
   const root = await fsp.mkdtemp(
     path.join(os.tmpdir(), 'wharfie-preview-consumer-audit-'),
@@ -2130,11 +2130,18 @@ async function assertFreshConsumerProductionAudit(
     const lock = JSON.parse(
       await fsp.readFile(path.join(root, 'package-lock.json'), 'utf8'),
     );
-    const installed =
-      lock.packages?.[`node_modules/${candidate.manifest.package}`];
+    const dependencies = lock.packages?.['']?.dependencies;
+    const installed = lock.packages?.[`node_modules/${packageMetadata.name}`];
     if (
-      installed?.version !== candidate.manifest.version ||
-      installed?.integrity !== candidate.npmArtifact.integrity
+      !dependencies ||
+      Object.keys(dependencies).length !== 1 ||
+      !dependencies[packageMetadata.name]?.startsWith('file:') ||
+      installed?.resolved !== dependencies[packageMetadata.name] ||
+      installed.version !== packageMetadata.version ||
+      installed.integrity !== integrity ||
+      installed.dev ||
+      installed.link ||
+      lock.packages['node_modules/@wharfie/aws']
     ) {
       throw new Error('Fresh consumer lock does not bind the exact candidate.');
     }
@@ -2150,20 +2157,28 @@ async function assertFreshConsumerProductionAudit(
       ],
       options,
     );
-    const report = JSON.parse(result.stdout);
-    const counts = report?.metadata?.vulnerabilities;
-    const severities = ['info', 'low', 'moderate', 'high', 'critical'];
+    const report = requireObject(JSON.parse(result.stdout), 'npm audit report');
+    const findings = Object.values(
+      requireObject(report.vulnerabilities, 'npm audit vulnerabilities'),
+    );
+    // A passing report must account for every finding below the threshold,
+    // and its summary must agree even when npm returned success.
+    const info = findings.filter((item) => item?.severity === 'info').length;
+    const low = findings.filter((item) => item?.severity === 'low').length;
     if (
-      report?.auditReportVersion !== 2 ||
-      report.error ||
-      !counts ||
-      ![...severities, 'total'].every(
-        (key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0,
-      ) ||
-      counts.total !== severities.reduce((sum, key) => sum + counts[key], 0) ||
-      counts.moderate !== 0 ||
-      counts.high !== 0 ||
-      counts.critical !== 0
+      report.auditReportVersion !== 2 ||
+      Object.hasOwn(report, 'error') ||
+      !Number.isSafeInteger(report.metadata?.dependencies?.prod) ||
+      report.metadata.dependencies.prod < 1 ||
+      info + low !== findings.length ||
+      !sameJson(report.metadata.vulnerabilities, {
+        info,
+        low,
+        moderate: 0,
+        high: 0,
+        critical: 0,
+        total: findings.length,
+      })
     ) {
       throw new Error(
         'Fresh consumer audit did not pass the moderate threshold.',
@@ -2201,9 +2216,9 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
     async (npmTarballPath, retainedCandidate) => {
       const command = dependencies.runCommand || runCommand;
       await assertFreshConsumerProductionAudit(
-        candidate,
-        command,
         npmTarballPath,
+        candidate.npmArtifact.integrity,
+        command,
       );
       /** @type {{now: () => number, wait: (milliseconds: number) => Promise<void>}} */
       const visibilityClock = {

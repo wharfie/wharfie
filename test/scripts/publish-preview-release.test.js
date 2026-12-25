@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 
+import { auditPreviewCandidate } from '../../scripts/audit-preview-candidate.js';
 import {
   loadPreviewReleaseCandidate,
   parsePreviewPublicationArgs,
@@ -336,6 +337,40 @@ function matchingNpmVersion(candidate) {
   };
 }
 
+function packReportArgs(candidate, overrides = {}) {
+  const { fileName, integrity, size, version } = candidate.npmArtifact;
+  const report = path.join(candidate.artifactDir, 'core-pack.json');
+  const entry = {
+    name: candidate.manifest.package,
+    filename: fileName,
+    integrity,
+    size,
+    version,
+    ...overrides,
+  };
+  writeFileSync(report, JSON.stringify([entry]));
+  return ['--pack-report', report];
+}
+
+function consumerAuditReport(severity) {
+  return {
+    auditReportVersion: 2,
+    vulnerabilities: severity ? { example: { severity } } : {},
+    metadata: {
+      dependencies: { prod: 1 },
+      vulnerabilities: {
+        info: 0,
+        low: 0,
+        moderate: 0,
+        high: 0,
+        critical: 0,
+        total: severity ? 1 : 0,
+        ...(severity ? { [severity]: 1 } : {}),
+      },
+    },
+  };
+}
+
 function createFakeCommands(candidate, initial = {}) {
   const initialNpmVersion = initial.npmVersion || null;
   const state = {
@@ -381,15 +416,19 @@ function createFakeCommands(candidate, initial = {}) {
     if (command === 'npm' && args[0] === 'install') {
       state.consumerTarballPath = args.at(-1);
       if (initial.consumerInstallFailure) throw initial.consumerInstallFailure;
+      const resolved = `file:${path.relative(options.cwd, state.consumerTarballPath)}`;
       writeFileSync(
         path.join(options.cwd, 'package-lock.json'),
         JSON.stringify({
           packages: {
+            '': { dependencies: { [candidate.manifest.package]: resolved } },
             [`node_modules/${candidate.manifest.package}`]: {
-              version: candidate.manifest.version,
+              resolved,
+              version: initial.consumerVersion ?? candidate.manifest.version,
               integrity:
                 initial.consumerIntegrity ?? candidate.npmArtifact.integrity,
             },
+            ...initial.extraConsumerPackages,
           },
         }),
       );
@@ -399,20 +438,7 @@ function createFakeCommands(candidate, initial = {}) {
       if (initial.consumerAuditFailure) throw initial.consumerAuditFailure;
       return {
         stdout:
-          initial.consumerAuditOutput ??
-          JSON.stringify({
-            auditReportVersion: 2,
-            metadata: {
-              vulnerabilities: {
-                info: 0,
-                low: 0,
-                moderate: 0,
-                high: 0,
-                critical: 0,
-                total: 0,
-              },
-            },
-          }),
+          initial.consumerAuditOutput ?? JSON.stringify(consumerAuditReport()),
         stderr: '',
       };
     }
@@ -687,6 +713,96 @@ describe('preview publication reconciliation', () => {
     );
   }
 
+  it('audits just the packed core without publication authority and rechecks before publishing', async () => {
+    const { artifactDir, candidate } = await fixture();
+    const argv = packReportArgs(candidate);
+    const early = createFakeCommands(candidate, {
+      consumerAuditOutput: JSON.stringify(consumerAuditReport('low')),
+    });
+    await expect(auditPreviewCandidate(argv, early.runCommand)).resolves.toBe(
+      candidate.npmArtifact.integrity,
+    );
+    const { calls } = early.state;
+    expect(calls.map(({ command, args }) => [command, args[0]])).toEqual([
+      ['npm', 'install'],
+      ['npm', 'audit'],
+    ]);
+    expect(calls[0].args.filter((arg) => arg.endsWith('.tgz'))).toEqual([
+      path.join(artifactDir, candidate.npmArtifact.fileName),
+    ]);
+    expect(calls[0].args).toEqual(
+      expect.arrayContaining([
+        '--workspaces=false',
+        '--omit=dev',
+        '--ignore-scripts',
+      ]),
+    );
+    expect(calls[1].args).toEqual(
+      expect.arrayContaining([
+        '--workspaces=false',
+        '--omit=dev',
+        '--audit-level=moderate',
+        '--json',
+      ]),
+    );
+    expect(calls[0].options.cwd).toBe(calls[1].options.cwd);
+    expect(existsSync(calls[0].options.cwd)).toBe(false);
+
+    // Only tarballs are handed off. A later advisory must still block release.
+    rmSync(argv[1]);
+    const later = createFakeCommands(candidate, {
+      consumerAuditOutput: JSON.stringify(consumerAuditReport('moderate')),
+    });
+    await expect(
+      publishPreviewRelease(
+        { artifactDir, deferFinalize: true },
+        publicationDependencies(later),
+      ),
+    ).rejects.toThrow('Preview publication blocked');
+    expect(later.state.calls[0].options.cwd).not.toBe(calls[0].options.cwd);
+    expect(mutationCalls(later.state)).toEqual([]);
+  });
+
+  it.each([
+    { name: '@wharfie/aws' },
+    { version: '0.0.0' },
+    { filename: `../wharfie-wharfie-${VERSION}.tgz` },
+    { integrity: `sha512-${Buffer.alloc(64).toString('base64')}` },
+  ])(
+    'refuses mismatched npm pack metadata before install: %j',
+    async (override) => {
+      const { candidate } = await fixture();
+      const fake = createFakeCommands(candidate);
+      await expect(
+        auditPreviewCandidate(
+          packReportArgs(candidate, override),
+          fake.runCommand,
+        ),
+      ).rejects.toThrow(/npm pack/u);
+      expect(fake.state.calls).toEqual([]);
+    },
+  );
+
+  it('refuses to hand off a same-size replacement after audit', async () => {
+    const { candidate } = await fixture();
+    const fake = createFakeCommands(candidate);
+    await expect(
+      auditPreviewCandidate(
+        packReportArgs(candidate),
+        async (command, args, options) => {
+          const result = await fake.runCommand(command, args, options);
+          if (args[0] === 'audit') {
+            writeFileSync(
+              fake.state.consumerTarballPath,
+              Buffer.alloc(candidate.npmArtifact.size),
+            );
+          }
+          return result;
+        },
+      ),
+    ).rejects.toThrow('does not match npm pack integrity');
+  });
+
   it.each(['deferFinalize', 'finalizeOnly', 'recovery'])(
     'blocks %s before every mutation when the fresh consumer audit fails',
     async (mode) => {
@@ -755,38 +871,52 @@ describe('preview publication reconciliation', () => {
   it.each([
     { consumerInstallFailure: new Error('registry unavailable') },
     { consumerIntegrity: 'sha512-wrong-candidate' },
+    { consumerVersion: '0.0.0' },
+    {
+      extraConsumerPackages: {
+        'node_modules/@wharfie/aws': { version: VERSION },
+      },
+    },
+    {
+      consumerAuditFailure: Object.assign(new Error('audit failed'), {
+        stdout: JSON.stringify(consumerAuditReport()),
+      }),
+    },
     { consumerAuditOutput: 'not json' },
     { consumerAuditOutput: '{}' },
-    {
-      consumerAuditOutput: JSON.stringify({
-        auditReportVersion: 2,
+    ...[
+      { ...consumerAuditReport(), error: { code: 'EAUDIT' } },
+      { ...consumerAuditReport(), auditReportVersion: 1 },
+      { ...consumerAuditReport(), vulnerabilities: undefined },
+      {
+        ...consumerAuditReport(),
         metadata: {
+          dependencies: { prod: 1 },
           vulnerabilities: {
-            info: 0,
-            low: 0,
-            moderate: 0,
-            high: 0,
-            critical: 0,
+            ...consumerAuditReport().metadata.vulnerabilities,
             total: 19,
           },
         },
-      }),
-    },
-    {
-      consumerAuditOutput: JSON.stringify({
-        auditReportVersion: 2,
+      },
+      {
+        ...consumerAuditReport(),
+        vulnerabilities: { hidden: { severity: 'high' } },
+      },
+      {
+        ...consumerAuditReport('low'),
+        vulnerabilities: { hidden: { severity: 'critical' } },
+      },
+      {
+        ...consumerAuditReport(),
         metadata: {
-          vulnerabilities: {
-            info: 0,
-            low: 0,
-            moderate: 19,
-            high: 0,
-            critical: 0,
-            total: 19,
-          },
+          ...consumerAuditReport().metadata,
+          dependencies: { prod: 0 },
         },
-      }),
-    },
+      },
+      consumerAuditReport('moderate'),
+      consumerAuditReport('high'),
+      consumerAuditReport('critical'),
+    ].map((report) => ({ consumerAuditOutput: JSON.stringify(report) })),
   ])('fails closed on an unsuccessful consumer check: %j', async (fault) => {
     const { artifactDir, candidate } = await fixture();
     const fake = createFakeCommands(candidate, fault);
@@ -801,6 +931,13 @@ describe('preview publication reconciliation', () => {
     expect(existsSync(path.dirname(fake.state.consumerTarballPath))).toBe(
       false,
     );
+
+    const early = createFakeCommands(candidate, fault);
+    await expect(
+      auditPreviewCandidate(packReportArgs(candidate), early.runCommand),
+    ).rejects.toThrow('Preview publication blocked');
+    expect(mutationCalls(early.state)).toEqual([]);
+    expect(existsSync(early.state.calls[0].options.cwd)).toBe(false);
   });
 
   it('publishes the retained audited bytes when the source tarball changes after audit', async () => {

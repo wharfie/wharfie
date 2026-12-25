@@ -232,16 +232,18 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           package-manager-cache: false
-      - name: install pinned pack-only npm
+      - name: install pinned candidate npm
         working-directory: ${{ runner.temp }}
         run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
       - name: pack candidate without a root dependency install
         run: |
           mkdir -p "$RUNNER_TEMP/wharfie-preview-candidate"
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/wharfie-preview-candidate"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/wharfie-preview-candidate" > "$RUNNER_TEMP/wharfie-preview-candidate/core-pack.json"
       - name: pack AWS companion handoff without a root dependency install
         working-directory: packages/aws
         run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/wharfie-preview-candidate"
+      - name: audit the exact core candidate in a fresh production consumer
+        run: node ./scripts/audit-preview-candidate.js --pack-report "$RUNNER_TEMP/wharfie-preview-candidate/core-pack.json"
       - name: retain clean npm candidate
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
