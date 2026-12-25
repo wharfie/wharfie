@@ -695,12 +695,7 @@ async function persistWorkflowLedgerRunCancellation(options) {
         signalDelivered: false,
       });
     } catch (error) {
-      if (
-        error instanceof CoordinatorAuthorityStaleError ||
-        error instanceof ExecutionLedgerTransitionConflictError
-      ) {
-        throw error;
-      }
+      if (error instanceof CoordinatorAuthorityStaleError) throw error;
       let durable;
       try {
         durable = await readCurrentWorkflow(options.ledger, options.runId);
@@ -715,6 +710,18 @@ async function persistWorkflowLedgerRunCancellation(options) {
           [error],
           `Workflow run disappeared while cancellation was being persisted: ${options.runId}.`,
         );
+      }
+      // A concurrent retry of this public request can win on a newer cursor.
+      // Its ledger digest includes the new guard. Reconcile only that request;
+      // retainedCancellationResult still checks transition, actor and reason.
+      if (error instanceof ExecutionLedgerTransitionConflictError) {
+        if (
+          durable.run.version !== current.run.version &&
+          durable.run.cancellationRequest?.requestId === options.requestId
+        ) {
+          return retainedCancellationResult(durable, options);
+        }
+        throw error;
       }
       if (
         error instanceof ExecutionLedgerConflictError ||

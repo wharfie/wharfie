@@ -32,6 +32,7 @@ import {
   runManualLedgerActivity,
 } from '../../src/core/runtime/manual-ledger-run.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
+import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
 import { createLocalOwnerCommandServer } from '../../src/core/runtime/operator/local-owner-command.js';
 import { acquireLocalLedgerServiceSession } from '../../src/core/runtime/services/ledger-service.js';
 import { deliverWorkflowLedgerSignal } from '../../src/core/runtime/workflow-ledger-continuation.js';
@@ -1254,46 +1255,27 @@ describe('execution-ledger local owner cancellation operator', () => {
     20000,
   );
 
-  it('keeps activity-to-wait, wait-to-started-not-delivered, offline wait, and blocked lost-reply statuses coherent', async () => {
-    const root = mkdtempSync(
-      path.join(os.tmpdir(), 'wharfie-owner-wait-transitions-'),
-    );
-    const configuration = createConfiguration(
-      root,
-      'owner-wait-transitions-test',
-    );
-    const appId = 'owner-wait-transitions-demo';
-    const { db, ledger } = createLedger(configuration);
-    const ownership = createLedgerServiceOwnership({
-      db,
-      tableName: configuration.tableName,
-    });
-    const authority = createCoordinatorAuthority({
-      db,
-      tableName: configuration.tableName,
-    });
-    /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
-    let owner;
-    /** @type {Awaited<ReturnType<typeof createLocalOwnerCommandServer>> | undefined} */
-    let server;
-    /** @type {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
-    let held;
-    try {
-      // Offline timer and signal wait cancellation before any resident starts.
-      const offlineTimer = await seedWorkflowRun(
-        ledger,
-        { appId, idempotencyKey: 'offline-timer-wait' },
-        { id: 'delay', kind: 'timer', delayMs: 60_000 },
-      );
-      const offlineSignal = await seedWorkflowRun(
-        ledger,
-        { appId, idempotencyKey: 'offline-signal-wait' },
-        { id: 'approval', kind: 'signal' },
-      );
-      for (const [runId, kind, status] of /** @type {const} */ ([
-        [offlineTimer, 'timer', WorkflowTimerStatus.CANCELLED],
-        [offlineSignal, 'signal', WorkflowSignalWaitStatus.CANCELLED],
-      ])) {
+  it.each(['timer', 'signal'])(
+    'cancels and replays a %s wait without a live owner',
+    async (kind) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), 'wharfie-offline-wait-'));
+      const configuration = createConfiguration(root, 'offline-wait-test');
+      try {
+        // Close the seed store before the external operator becomes the writer.
+        const runId = await withExecutionLedger(
+          (ledger) =>
+            seedWorkflowRun(
+              ledger,
+              {
+                appId: 'offline-waits',
+                idempotencyKey: `offline-${kind}-wait`,
+              },
+              kind === 'timer'
+                ? { id: 'delay', kind: 'timer', delayMs: 60_000 }
+                : { id: 'approval', kind: 'signal' },
+            ),
+          { configuration },
+        );
         const request = { runId, requestId: `offline-${kind}`, configuration };
         const first = await externalCancellationResult(request);
         expect(first).toEqual({
@@ -1305,215 +1287,261 @@ describe('execution-ledger local owner cancellation operator', () => {
           delivery: 'not-required',
           runStatus: RunStatus.CANCELLED,
           activationKind: kind,
-          activationStatus: status,
+          activationStatus:
+            kind === 'timer'
+              ? WorkflowTimerStatus.CANCELLED
+              : WorkflowSignalWaitStatus.CANCELLED,
         });
         await expect(externalCancellationResult(request)).resolves.toEqual(
           first,
         );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
       }
+    },
+    30_000,
+  );
 
-      // Activity -> Timer wait transition between preflight and owner handling.
-      const activityToWait = createWorkflowRunId({
-        appId,
-        idempotencyKey: 'activity-to-timer-wait',
-      });
-      await ledger.createWorkflowRun({
-        runId: activityToWait,
-        appId,
-        revisionId: REVISION_ID,
-        workflowId: 'main',
-        definition: {
-          steps: [
-            {
-              id: 'work',
-              kind: 'activity',
-              activity: 'work',
-              input: { kind: 'workflow-input' },
-            },
-            { id: 'delay', kind: 'timer', delayMs: 60_000 },
-          ],
-        },
-        input: { secret: 'activity-to-wait-input' },
-        callerMetadata: { secret: 'activity-to-wait-caller' },
-        transitionId: 'create:activity-to-timer-wait',
-        actor: { kind: 'local', id: 'test' },
-      });
-
-      // Wait -> Started activity accepted with delivery=not-delivered.
-      const waitToStartedNotDelivered = await seedWorkflowRun(
-        ledger,
-        { appId, idempotencyKey: 'wait-to-started-not-delivered' },
-        { id: 'approval', kind: 'signal' },
-      );
-
-      // Blocked/uncertain workflow whose reply is lost after durable acceptance.
-      const blockedLostReply = await seedWorkflowRun(ledger, {
-        appId,
-        idempotencyKey: 'blocked-lost-reply',
-      });
-      const createdBlocked = await ledger.rebuildRun(blockedLostReply);
-      if (!createdBlocked?.workflowCursor || !createdBlocked.invocations[0]) {
-        throw new Error('Expected blocked workflow fixture.');
-      }
-      await runWorkflowLedgerActivity({
-        ledger,
-        runId: blockedLostReply,
-        appId,
-        revisionId: REVISION_ID,
-        workflowId: createdBlocked.workflowCursor.workflowId,
-        planId: createdBlocked.workflowCursor.planId,
-        invocationId: createdBlocked.invocations[0].invocationId,
-        activityId: 'work',
-        generation: 0,
-        cursor: {
-          version: createdBlocked.workflowCursor.version,
-          continuationId: createdBlocked.workflowCursor.continuationId,
-          stepId: createdBlocked.workflowCursor.stepId,
-          stepIndex: createdBlocked.workflowCursor.stepIndex,
-        },
-        actor: { kind: 'local', id: 'test' },
-        executeAttempt: async () => {
-          throw new Error('physical outcome lost');
-        },
-      });
-
-      owner = await acquireLocalLedgerServiceSession({
-        appId,
-        ownership,
-        ownerKind: LedgerServiceOwnerKind.RESIDENT,
-        sessionRoot: configuration.sessionPath,
-      });
-      held = (
-        await authority.acquire({
-          appId,
-          coordinatorId: owner.sessionId,
-          requestId: 'acquire-transitions',
-        })
-      ).authority;
-      const residentLedger = ledger.bindCoordinatorAuthority(held);
-      server = await createLocalOwnerCommandServer({
-        session: owner.commandSession,
-        isCurrentOwner: async () => true,
-        handleCommand: async (command) => {
-          if (command.request.runId === activityToWait) {
-            const view = await residentLedger.rebuildRun(activityToWait);
-            if (!view?.workflowCursor || !view.invocations[0]) {
-              throw new Error('Expected activity-to-wait view.');
-            }
-            await runWorkflowLedgerActivity({
-              ledger: residentLedger,
+  it('uses owner statuses across activity and wait transitions and reconciles a lost blocked reply', async () => {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), 'wharfie-owner-wait-transitions-'),
+    );
+    const configuration = createConfiguration(
+      root,
+      'owner-wait-transitions-test',
+    );
+    const appId = 'owner-wait-transitions-demo';
+    try {
+      await withExecutionLedger(
+        async (ledger, { db }) => {
+          const ownership = createLedgerServiceOwnership({
+            db,
+            tableName: configuration.tableName,
+          });
+          const authority = createCoordinatorAuthority({
+            db,
+            tableName: configuration.tableName,
+          });
+          /** @type {Awaited<ReturnType<typeof acquireLocalLedgerServiceSession>> | undefined} */
+          let owner;
+          /** @type {Awaited<ReturnType<typeof createLocalOwnerCommandServer>> | undefined} */
+          let server;
+          /** @type {import('../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | undefined} */
+          let held;
+          try {
+            // Activity -> Timer wait transition between preflight and owner handling.
+            const activityToWait = createWorkflowRunId({
+              appId,
+              idempotencyKey: 'activity-to-timer-wait',
+            });
+            await ledger.createWorkflowRun({
               runId: activityToWait,
               appId,
               revisionId: REVISION_ID,
-              workflowId: view.workflowCursor.workflowId,
-              planId: view.workflowCursor.planId,
-              invocationId: view.invocations[0].invocationId,
+              workflowId: 'main',
+              definition: {
+                steps: [
+                  {
+                    id: 'work',
+                    kind: 'activity',
+                    activity: 'work',
+                    input: { kind: 'workflow-input' },
+                  },
+                  { id: 'delay', kind: 'timer', delayMs: 60_000 },
+                ],
+              },
+              input: { secret: 'activity-to-wait-input' },
+              callerMetadata: { secret: 'activity-to-wait-caller' },
+              transitionId: 'create:activity-to-timer-wait',
+              actor: { kind: 'local', id: 'test' },
+            });
+
+            // Wait -> Started activity accepted with delivery=not-delivered.
+            const waitToStartedNotDelivered = await seedWorkflowRun(
+              ledger,
+              { appId, idempotencyKey: 'wait-to-started-not-delivered' },
+              { id: 'approval', kind: 'signal' },
+            );
+
+            // Blocked/uncertain workflow whose reply is lost after durable acceptance.
+            const blockedLostReply = await seedWorkflowRun(ledger, {
+              appId,
+              idempotencyKey: 'blocked-lost-reply',
+            });
+            const createdBlocked = await ledger.rebuildRun(blockedLostReply);
+            if (
+              !createdBlocked?.workflowCursor ||
+              !createdBlocked.invocations[0]
+            ) {
+              throw new Error('Expected blocked workflow fixture.');
+            }
+            await runWorkflowLedgerActivity({
+              ledger,
+              runId: blockedLostReply,
+              appId,
+              revisionId: REVISION_ID,
+              workflowId: createdBlocked.workflowCursor.workflowId,
+              planId: createdBlocked.workflowCursor.planId,
+              invocationId: createdBlocked.invocations[0].invocationId,
               activityId: 'work',
               generation: 0,
               cursor: {
-                version: view.workflowCursor.version,
-                continuationId: view.workflowCursor.continuationId,
-                stepId: view.workflowCursor.stepId,
-                stepIndex: view.workflowCursor.stepIndex,
+                version: createdBlocked.workflowCursor.version,
+                continuationId: createdBlocked.workflowCursor.continuationId,
+                stepId: createdBlocked.workflowCursor.stepId,
+                stepIndex: createdBlocked.workflowCursor.stepIndex,
               },
               actor: { kind: 'local', id: 'test' },
-              executeAttempt: async (start) => completedEvidence(start),
+              executeAttempt: async () => {
+                throw new Error('physical outcome lost');
+              },
             });
-            const result = await requestWorkflowLedgerRunCancellation({
-              ledger: residentLedger,
+
+            owner = await acquireLocalLedgerServiceSession({
+              appId,
+              ownership,
+              ownerKind: LedgerServiceOwnerKind.RESIDENT,
+              sessionRoot: configuration.sessionPath,
+            });
+            held = (
+              await authority.acquire({
+                appId,
+                coordinatorId: owner.sessionId,
+                requestId: 'acquire-transitions',
+              })
+            ).authority;
+            const residentLedger = ledger.bindCoordinatorAuthority(held);
+            server = await createLocalOwnerCommandServer({
+              session: owner.commandSession,
+              isCurrentOwner: async () => true,
+              handleCommand: async (command) => {
+                if (command.request.runId === activityToWait) {
+                  const view = await residentLedger.rebuildRun(activityToWait);
+                  if (!view?.workflowCursor || !view.invocations[0]) {
+                    throw new Error('Expected activity-to-wait view.');
+                  }
+                  await runWorkflowLedgerActivity({
+                    ledger: residentLedger,
+                    runId: activityToWait,
+                    appId,
+                    revisionId: REVISION_ID,
+                    workflowId: view.workflowCursor.workflowId,
+                    planId: view.workflowCursor.planId,
+                    invocationId: view.invocations[0].invocationId,
+                    activityId: 'work',
+                    generation: 0,
+                    cursor: {
+                      version: view.workflowCursor.version,
+                      continuationId: view.workflowCursor.continuationId,
+                      stepId: view.workflowCursor.stepId,
+                      stepIndex: view.workflowCursor.stepIndex,
+                    },
+                    actor: { kind: 'local', id: 'test' },
+                    executeAttempt: async (start) => completedEvidence(start),
+                  });
+                  const result = await requestWorkflowLedgerRunCancellation({
+                    ledger: residentLedger,
+                    runId: activityToWait,
+                    requestId: command.requestId,
+                    actor: { kind: 'local-owner-command', id: appId },
+                  });
+                  return {
+                    outcome: result.outcome,
+                    delivery: 'not-required',
+                    runStatus: result.run.status,
+                    activationKind: 'timer',
+                    activationStatus: result.timer?.status,
+                  };
+                }
+                if (command.request.runId === waitToStartedNotDelivered) {
+                  return {
+                    outcome: 'cancellation-requested',
+                    delivery: 'not-delivered',
+                    runStatus: RunStatus.RUNNING,
+                    invocationStatus: InvocationStatus.RUNNING,
+                  };
+                }
+                if (command.request.runId === blockedLostReply) {
+                  await requestWorkflowLedgerRunCancellation({
+                    ledger: residentLedger,
+                    runId: blockedLostReply,
+                    requestId: command.requestId,
+                    actor: { kind: 'local-owner-command', id: appId },
+                  });
+                  throw new Error('lost reply after blocked cancellation');
+                }
+                throw new Error('Unexpected runId.');
+              },
+            });
+
+            const fromActivityToWait = await externalCancellationResult({
               runId: activityToWait,
-              requestId: command.requestId,
-              actor: { kind: 'local-owner-command', id: appId },
+              requestId: 'cancel-activity-to-wait',
+              configuration,
             });
-            return {
-              outcome: result.outcome,
+            expect(fromActivityToWait).toEqual({
+              schemaVersion: 1,
+              kind: 'wharfie.execution-ledger.cancel',
+              runId: activityToWait,
+              requestId: 'cancel-activity-to-wait',
+              outcome: 'cancellation-requested',
               delivery: 'not-required',
-              runStatus: result.run.status,
+              runStatus: RunStatus.CANCELLED,
               activationKind: 'timer',
-              activationStatus: result.timer?.status,
-            };
-          }
-          if (command.request.runId === waitToStartedNotDelivered) {
-            return {
+              activationStatus: WorkflowTimerStatus.CANCELLED,
+            });
+
+            const acceptedNotDelivered = await externalCancellationResult({
+              runId: waitToStartedNotDelivered,
+              requestId: 'cancel-wait-to-started-not-delivered',
+              configuration,
+            });
+            expect(acceptedNotDelivered).toEqual({
+              schemaVersion: 1,
+              kind: 'wharfie.execution-ledger.cancel',
+              runId: waitToStartedNotDelivered,
+              requestId: 'cancel-wait-to-started-not-delivered',
               outcome: 'cancellation-requested',
               delivery: 'not-delivered',
               runStatus: RunStatus.RUNNING,
               invocationStatus: InvocationStatus.RUNNING,
-            };
-          }
-          if (command.request.runId === blockedLostReply) {
-            await requestWorkflowLedgerRunCancellation({
-              ledger: residentLedger,
-              runId: blockedLostReply,
-              requestId: command.requestId,
-              actor: { kind: 'local-owner-command', id: appId },
             });
-            throw new Error('lost reply after blocked cancellation');
+
+            const blockedRequest = {
+              runId: blockedLostReply,
+              requestId: 'cancel-blocked-lost-reply',
+              configuration,
+            };
+            const blockedAfterLoss =
+              await externalCancellationResult(blockedRequest);
+            expect(blockedAfterLoss).toEqual({
+              schemaVersion: 1,
+              kind: 'wharfie.execution-ledger.cancel',
+              runId: blockedLostReply,
+              requestId: blockedRequest.requestId,
+              outcome: 'cancellation-requested',
+              delivery: 'not-required',
+              runStatus: RunStatus.BLOCKED,
+              invocationStatus: InvocationStatus.UNCERTAIN,
+            });
+            await expect(
+              externalCancellationResult(blockedRequest),
+            ).resolves.toEqual(blockedAfterLoss);
+          } finally {
+            await server?.close();
+            if (held) {
+              await authority.release({
+                authority: held,
+                requestId: 'release',
+              });
+            }
+            await owner?.release();
           }
-          throw new Error('Unexpected runId.');
         },
-      });
-
-      const fromActivityToWait = await externalCancellationResult({
-        runId: activityToWait,
-        requestId: 'cancel-activity-to-wait',
-        configuration,
-      });
-      expect(fromActivityToWait).toEqual({
-        schemaVersion: 1,
-        kind: 'wharfie.execution-ledger.cancel',
-        runId: activityToWait,
-        requestId: 'cancel-activity-to-wait',
-        outcome: 'cancellation-requested',
-        delivery: 'not-required',
-        runStatus: RunStatus.CANCELLED,
-        activationKind: 'timer',
-        activationStatus: WorkflowTimerStatus.CANCELLED,
-      });
-
-      const acceptedNotDelivered = await externalCancellationResult({
-        runId: waitToStartedNotDelivered,
-        requestId: 'cancel-wait-to-started-not-delivered',
-        configuration,
-      });
-      expect(acceptedNotDelivered).toEqual({
-        schemaVersion: 1,
-        kind: 'wharfie.execution-ledger.cancel',
-        runId: waitToStartedNotDelivered,
-        requestId: 'cancel-wait-to-started-not-delivered',
-        outcome: 'cancellation-requested',
-        delivery: 'not-delivered',
-        runStatus: RunStatus.RUNNING,
-        invocationStatus: InvocationStatus.RUNNING,
-      });
-
-      const blockedRequest = {
-        runId: blockedLostReply,
-        requestId: 'cancel-blocked-lost-reply',
-        configuration,
-      };
-      const blockedAfterLoss = await externalCancellationResult(blockedRequest);
-      expect(blockedAfterLoss).toEqual({
-        schemaVersion: 1,
-        kind: 'wharfie.execution-ledger.cancel',
-        runId: blockedLostReply,
-        requestId: blockedRequest.requestId,
-        outcome: 'cancellation-requested',
-        delivery: 'not-required',
-        runStatus: RunStatus.BLOCKED,
-        invocationStatus: InvocationStatus.UNCERTAIN,
-      });
-      await expect(externalCancellationResult(blockedRequest)).resolves.toEqual(
-        blockedAfterLoss,
+        { configuration, hostReads: true },
       );
     } finally {
-      await server?.close();
-      if (held) {
-        await authority.release({ authority: held, requestId: 'release' });
-      }
-      await owner?.release();
-      await db.close();
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20000);
+  }, 40_000);
 });
