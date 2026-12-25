@@ -61,6 +61,7 @@ itOnMac(
   () => {
     const options = fixture();
     const { launcher, plist, binary } = prepareMacOSLoginAgent(options);
+    expect(binary).toBe(join(options.directory, 'app'));
     const definition = JSON.parse(
       execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plist], {
         encoding: 'utf8',
@@ -193,18 +194,21 @@ exit "$code"
 );
 
 itOnMac(
-  'uses a private, minimal environment even when invoked from a shell',
+  'runs the named binary for every role with a private, minimal environment',
   () => {
     const options = fixture();
-    const app = join(options.directory, 'app');
+    const executableName = 'Example Worker';
+    const app = join(options.directory, executableName);
     writeFileSync(app, '#!/bin/sh\n/usr/bin/env\n', { mode: 0o700 });
     execFileSync('/usr/bin/codesign', ['--sign', '-', app], { timeout: 3000 });
-    const { launcher, health } = prepareMacOSLoginAgent({
+    const { launcher, health, binary } = prepareMacOSLoginAgent({
       ...options,
+      executableName,
       artifactIds: [
         createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
       ],
     });
+    expect(binary).toBe(app);
     for (const args of [['ops', 'list'], ['worker'], ['monitor']]) {
       const stdout = execFileSync('/bin/sh', [launcher, ...args], {
         env: {
@@ -229,6 +233,9 @@ itOnMac(
       );
       expect(output).not.toMatch(/wrong|private-sentinel/);
     }
+    renameSync(binary, join(options.directory, 'app'));
+    symlinkSync('app', binary);
+    expect(spawnSync(launcher, ['ops', 'list'], { env: {} }).status).toBe(78);
   },
 );
 
@@ -260,6 +267,12 @@ itOnMac(
       { artifactIds: [] },
       { artifactIds: ['waf1_invalid'] },
       { label: '../escape' },
+      { executableName: '../escape' },
+      { executableName: 'launch.sh' },
+      { executableName: 'TMP' },
+      { executableName: 'Example\nWorker' },
+      { executableName: 'Example ' },
+      { executableName: '' },
       { appRootVariable: 'WHARFIE_CONTROL_ROOT' },
       { appRootVariable: 'X;false_HOME' },
       { appRoot: options.appRoot + '/' },

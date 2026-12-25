@@ -22,9 +22,9 @@ function quote(value) {
 /**
  * Prepare an offline reference profile in an existing private directory.
  * Nothing is installed or loaded. The operator and agent share one launcher;
- * replacing `app` never changes the selected storage or user. As with the
+ * replacing the executable never changes the selected storage or user. As with the
  * reference parent, the enclosing private deployment is trusted.
- * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
+ * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
  * @returns {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string}} - Files to review before activation.
  */
 export function prepareMacOSLoginAgent(options) {
@@ -38,6 +38,7 @@ export function prepareMacOSLoginAgent(options) {
     appRootVariable,
     artifactIds,
     identityHash,
+    executableName = 'app',
   } = options;
   assertLogicalId(appId);
   const uid = process.geteuid?.();
@@ -48,6 +49,12 @@ export function prepareMacOSLoginAgent(options) {
     artifactIds.length === 0 ||
     artifactIds.length > 2 ||
     !/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,126}$/.test(label) ||
+    // macOS may show this basename in consent prompts. Keep it distinct
+    // from the profile's dotted files and private scratch directory.
+    typeof executableName !== 'string' ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,62}$/.test(executableName) ||
+    executableName.endsWith(' ') ||
+    executableName.toLowerCase() === 'tmp' ||
     !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
     appRootVariable.startsWith('WHARFIE_') ||
     (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash))
@@ -95,7 +102,7 @@ export function prepareMacOSLoginAgent(options) {
   );
   const launcher = join(directory, 'launch.sh');
   const parent = join(directory, 'supervise-local-worker.sh');
-  const binary = join(directory, 'app');
+  const binary = join(directory, executableName);
   const plist = join(directory, `${label}.plist`);
   const monitorPlist = join(directory, `${label}.doctor.plist`);
   const health = join(directory, 'health.json');
@@ -126,21 +133,22 @@ ${Object.entries(roots)
   .join('\n')}
 ${checks.join('\n')}
 cd ${quote(directory)} || refuse
-[ -f ./app ] && [ -x ./app ] && [ ! -L ./app ] || refuse
-[ "$(/usr/bin/stat -f '%u:%l:%Lp' ./app 2>/dev/null)" = '${uid}:1:700' ] || refuse
-digest=$(/usr/bin/env -i /usr/bin/openssl dgst -sha256 -r ./app 2>/dev/null) || refuse
+binary=${quote(binary)}
+[ -f "$binary" ] && [ -x "$binary" ] && [ ! -L "$binary" ] || refuse
+[ "$(/usr/bin/stat -f '%u:%l:%Lp' "$binary" 2>/dev/null)" = '${uid}:1:700' ] || refuse
+digest=$(/usr/bin/env -i /usr/bin/openssl dgst -sha256 -r "$binary" 2>/dev/null) || refuse
 case "\${digest%% *}" in
   ${hashes.join('|')}) ;;
   *) refuse ;;
 esac
-/usr/bin/codesign --verify --strict ${signature}./app >/dev/null 2>&1 || refuse
+/usr/bin/codesign --verify --strict ${signature}"$binary" >/dev/null 2>&1 || refuse
 case "\${1-}" in
   monitor)
     [ "$#" -eq 1 ] || refuse
     report=$(/usr/bin/mktemp ./tmp/health.XXXXXXXX) || refuse
     trap '/bin/rm -f "$report"' EXIT
     result=0
-    ${run} ${quote(binary)} wharfie doctor --require-supervisor --json >"$report" || result=$?
+    ${run} "$binary" wharfie doctor --require-supervisor --json >"$report" || result=$?
     case "$result" in 0|2) ;; *) exit "$result" ;; esac
     [ -s "$report" ] && [ ! -L ./health.json ] && [ ! -d ./health.json ] || refuse
     /bin/mv -f "$report" ./health.json
@@ -155,12 +163,12 @@ case "\${1-}" in
     # The parent re-enters this check on each launch, including replacement.
     [ "$#" -eq 4 ] && [ "$2" = worker ] || refuse
     case "$3" in --enroll-supervisor|--supervised) ;; *) refuse ;; esac
-    set -- ${quote(binary)} "$@"
+    set -- "$binary" "$@"
     ;;
   ops)
     shift
     case "\${1-}" in ''|-*|worker) refuse ;; esac
-    set -- ${quote(binary)} wharfie "$@"
+    set -- "$binary" wharfie "$@"
     ;;
   *) refuse ;;
 esac
