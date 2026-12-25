@@ -37,3 +37,17 @@ and newly parsed disk records still receive full validation. Every store read
 and commit rereads disk history and verifies canonical bytes, predecessor links,
 and allowed transitions. This optimization changes neither the stored journal
 format nor its record limits or recovery reserve.
+
+## Concurrent publication and recovery
+
+Keep a deployment's data root on one local host in a single PID namespace.
+Writers stage private `.journal-…-p<PID>.tmp` files and claim an immutable
+generation with a hard link. If another writer wins, reread the journal before
+deciding on the next transition. Readers can see the previous generation or
+the newly linked one; they never clean up files.
+
+The next writer can remove a crashed process's temps after validating the
+history. A reused PID or inconclusive process check delays removal. Older
+temps without a PID are retained until linked or superseded. Never delete a
+temp based on its age. If the journal refuses a scan, stop competing operations
+and preserve the private directory for inspection, including all links.
