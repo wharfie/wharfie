@@ -1515,11 +1515,13 @@ function handleActivityAttemptMessage(state, msg) {
       } else if (
         deadlinePassed &&
         componentType !== 'log' &&
-        componentType !== 'deadline-exceeded'
+        componentType !== 'deadline-exceeded' &&
+        componentType !== 'protocol-failed'
       ) {
         // Cooperative cleanup may log until the existing grace expires.
         // A log neither extends the watchdog nor authorizes effects or an
-        // alternative terminal after expiry.
+        // alternative terminal after expiry. A protocol failure may still be
+        // reported instead of an ordinary outcome.
         throw new Error(
           'The activity runner emitted an incompatible frame after the host deadline.',
         );

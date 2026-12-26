@@ -413,6 +413,21 @@ describe('native activity interruption', () => {
     expectGone(await readPid('guest'));
   });
 
+  it('preserves protocol-failed evidence emitted after the deadline', async () => {
+    const evidence = await run(
+      { mode: 'deadline', answer: 'protocol-failed' },
+      { start: { deadlineUnixMs: Date.now() + 3_000 } },
+    );
+    expect(evidence.status).toBe('protocol-failed');
+    expect(evidence.terminal.error).toMatchObject({
+      code: 'guest',
+      name: 'Guest',
+      message: 'protocol-failed',
+      details: {},
+    });
+    expectGone(await readPid('guest'));
+  });
+
   it('rejects deadline evidence before the deadline', async () => {
     const error = { code: 'early', name: 'Early', message: '', details: {} };
     await expectUncertain(

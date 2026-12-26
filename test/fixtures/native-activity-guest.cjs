@@ -96,7 +96,7 @@ const modes = {
     mark('guest');
     setTimeout(
       () => {
-        terminal('deadline-exceeded');
+        terminal(start.input.answer ?? 'deadline-exceeded');
         process.exit(0);
       },
       Math.max(0, start.deadlineUnixMs - Date.now()) + 5,
