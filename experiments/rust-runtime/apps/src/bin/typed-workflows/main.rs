@@ -56,6 +56,10 @@ fn sleeper() -> Result<u32, ActivityError> {
 }
 
 fn probe(kind: String, ctx: &Context) -> Result<Value, ActivityError> {
+    if kind == "vanish" {
+        // Unlike the others, without writing to anything first.
+        exit(0);
+    }
     println!("never part of a transcript");
     ctx.log(LogLevel::Info, "Probing", json!({"kind": kind}))?;
     match kind.as_str() {
@@ -84,6 +88,13 @@ fn repeat(count: usize, _: &Context) -> Result<String, ActivityError> {
 }
 
 fn main() -> ExitCode {
+    // Under this name, it reads its configuration first, as many programs do.
+    if env::args_os()
+        .next()
+        .is_some_and(|name| name == "configured")
+    {
+        env::var("CONFIGURATION").expect("CONFIGURATION is required");
+    }
     let app = App::new()
         .cli(|args| println!("{args:?}"))
         .activity("echo", echo)

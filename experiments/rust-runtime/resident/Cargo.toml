@@ -10,7 +10,7 @@ publish = false
 anyhow = "1"
 base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"

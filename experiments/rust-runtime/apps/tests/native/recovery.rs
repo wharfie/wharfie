@@ -3,11 +3,17 @@
 //! `../../tests`, with the same library behind a Node host.
 use crate::{
     CRASH, TYPED,
-    support::{Gate, Sandbox, wait},
+    support::{Gate, Resident, Sandbox, wait},
 };
 use anyhow::{Context, Result, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
-use std::fs;
+use std::{
+    fs,
+    io::{self, Write},
+    process::Stdio,
+    thread,
+};
 
 fn ended(transcript: &std::path::Path) -> Result<bool> {
     let bytes = fs::read(transcript)?;
@@ -233,5 +239,30 @@ fn draining_waits_for_started_activities_and_leaves_the_rest_queued() -> Result<
     assert!(worker.exit()?.success());
     assert_eq!(app.inspect("three")?["status"], "READY");
     assert_eq!(gate.visits().lines().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_stderr_that_nobody_reads_stops_neither_runs_nor_timers() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let (reader, stderr) = io::pipe()?;
+    let mut filler = stderr.try_clone()?;
+    let filler = thread::spawn(move || while filler.write_all(&[b'.'; 512]).is_ok() {});
+    wait(|| {
+        let mut pipe = [PollFd::new(&stderr, PollFlags::OUT)];
+        Ok(poll(&mut pipe, Some(&Timespec::default()))? == 0)
+    })?;
+
+    let mut worker = app.command(&["worker"]);
+    let worker = Resident(worker.stdout(Stdio::null()).stderr(stderr).spawn()?);
+    let lost = ["submit", "--name", "lost", "--activity", "probe"];
+    app.call(&[&lost[..], &["--input", r#""vanish""#]].concat())?;
+    // The worker has something to say about this one, but nobody to tell.
+    app.until("lost", "UNCERTAIN")?;
+    app.start("next", "elapsed", Value::Null)?;
+    app.until("next", "COMPLETED")?;
+    app.drain(worker, "1")?;
+    drop(reader);
+    filler.join().expect("the filler stops with its reader");
     Ok(())
 }

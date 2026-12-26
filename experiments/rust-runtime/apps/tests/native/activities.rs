@@ -5,7 +5,9 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command, thread, time::Duration};
+use std::{
+    fs, os::unix::process::CommandExt, path::Path, process::Command, thread, time::Duration,
+};
 
 impl Sandbox {
     fn probe(&self, kind: &str) -> Result<(bool, Value)> {
@@ -95,6 +97,31 @@ fn a_launch_that_fails_claims_nothing_and_resumes_once_repaired() -> Result<()> 
     fs::remove_file(&attempts)?;
     let resumed = app.call(&["resume", "--name", "now", "--takeover", "2"])?;
     assert_eq!(resumed["output"], 1);
+    Ok(())
+}
+
+#[test]
+fn a_program_that_cannot_reach_its_activities_starts_nothing() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    app.start("queued", "fixed", Value::Null)?;
+    let direct = ["run", "--name", "now", "--activity", "echo", "--input", "1"];
+    // Without the check, the first would claim its run, the second never end.
+    for args in [&direct[..], &["worker"]] {
+        // The resident itself has what this program needs. An activity doesn't.
+        let mut command = app.command(args);
+        command.arg0("configured").env("CONFIGURATION", "set");
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("CONFIGURATION is required"), "{error}");
+        assert!(error.contains("can't run an activity"), "{error}");
+    }
+    let status = app.call(&["worker-status"])?;
+    assert_eq!((&status["epoch"], &status["ready"]), (&json!(0), &json!(1)));
+    assert!(app.inspect("now").is_err());
+    let left = fs::read_dir(app.root.path())?.count();
+    assert_eq!(left, 2, "expected only the store and the empty PATH");
     Ok(())
 }
 
@@ -196,9 +223,8 @@ fn the_mapper_owns_usage_errors_and_the_cli_needs_no_data_root() -> Result<()> {
     assert_eq!(queued["workflowId"], "verify-stable");
     // The same absolute input, whatever the caller's spelling of it was.
     let input = json!({"path": app.root.path().canonicalize()?.join("file")});
-    let relative = app.call(&["start", "--name", "check", "--", "./file"]);
-    let named = app.start("check", "verify-stable", input);
-    assert!(relative.is_ok() || named.is_ok());
+    app.call(&["start", "--name", "check", "--", "./file"])?;
+    app.start("check", "verify-stable", input)?;
     let changed = app
         .command(&["start", "--name", "check", "--", "other"])
         .output()?;

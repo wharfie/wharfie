@@ -74,15 +74,17 @@ The commands for [queues and signals](#queue-runs-and-deliver-a-signal),
 [workers](#stop-or-replace-a-worker) and direct activities are the same for
 both kinds of application. These things are particular to Rust applications:
 
-- **An attempt runs the program again** with an empty environment, in a private
-  directory that is removed afterwards. Whatever it prints goes to the
-  resident's stderr. It has 30 seconds, and everything in its process group
-  ends with it.
-- **A launch that fails claims nothing.** The process starts first and waits
-  for its input. If it can't start, the run stays `READY`, and a worker prints
-  `activities paused` and tries again every five seconds. If the input can't be
-  sent, for example because an earlier result makes it larger than 1 MiB, the
-  run fails with `activity-not-started`.
+- **An attempt runs the program again**, from the start of `main`. It has an
+  empty environment and a private directory that is removed afterwards. Whatever
+  it prints goes to the resident's stderr. It has 30 seconds, and everything in
+  its process group ends with it.
+- **Work is claimed only once its process is running.** `run`, `resume` and
+  `worker` first rehearse an activity without calling any handler. They start
+  nothing if `main` needs an environment variable or prints before `run`. After
+  that, a launch that fails leaves its run `READY`, and so does a disk with less
+  than 10 MiB free. A worker prints `activities paused` and tries again every
+  five seconds. If the input can't be sent, for example because an earlier
+  result makes it larger than 1 MiB, the run fails with `activity-not-started`.
 - **The program is the revision.** The revision ID is a hash of the executable
   and its manifest. A copy under any name is the same revision. Any other bytes
   are a new one, even after stripping or signing, and it refuses the old store.
@@ -121,8 +123,8 @@ and other runs carry on. The file still has the input and the logs from before,
 so check what the activity did, then start a new run under another name.
 
 Transcripts contain inputs, logs and results. The resident deletes each one
-when its outcome is committed. It leaves the others for you to delete, as well
-as the private `scratch-*` directory of any activity it was killed during.
+when its outcome is committed, and leaves the others for you to delete. If it is
+killed, it can also leave `scratch-*` and `unclaimed-*` entries beside them.
 `WHARFIE_EVIDENCE_DIR` is only for JavaScript applications.
 
 ## Build and run a JavaScript application

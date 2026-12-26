@@ -5,6 +5,7 @@ use crate::{
     operator::USAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -26,9 +27,18 @@ struct Active<'scope> {
     calls: mpsc::Receiver<EffectCall>,
 }
 
-// Best effort: a closed stderr must not stop the resident.
+/// Best effort: neither a closed stderr nor a full pipe that nobody reads may
+/// stop the resident.
 fn warn(message: fmt::Arguments) {
-    let _ = writeln!(io::stderr(), "{message}");
+    let mut stderr = io::stderr().lock();
+    // A pipe that is ready has room for this much without blocking.
+    for part in format!("{message}\n").as_bytes().chunks(512) {
+        let mut pipe = [PollFd::new(&stderr, PollFlags::OUT)];
+        let full = poll(&mut pipe, Some(&Timespec::default())) == Ok(0);
+        if full || stderr.write_all(part).is_err() {
+            return;
+        }
+    }
 }
 
 // SQLite stays on one thread. Each occupied slot owns one physical attempt;

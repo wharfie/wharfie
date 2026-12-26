@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use manifest::Manifest;
 use program::{Program, supervise};
+use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -92,6 +93,72 @@ impl Native {
         reply.take(MAX_FRAME + 1).read_to_end(&mut bytes)?;
         decode(&bytes).context("expected one JSON value")
     }
+
+    /// Go through an attempt that is over before it starts, so that the SDK
+    /// runs no handler. A program that fails here would lose every attempt,
+    /// and each run with it.
+    fn rehearse(&self, root: &Path) -> Result<()> {
+        let id = "rehearsal";
+        let start = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "start",
+            "runId": id,
+            "revisionId": self.revision_id,
+            "activityId": id,
+            "invocationId": id,
+            "attemptId": id,
+            "fencingToken": id,
+            "deadlineUnixMs": 1,
+            "caller": {"metadata": {}},
+            "input": null,
+        });
+        // A new data root doesn't exist yet. A small container may have no /tmp.
+        let scratch = tempfile::Builder::new()
+            .prefix("rehearsal-")
+            .tempdir_in(root)
+            .or_else(|_| tempfile::tempdir())?;
+        let transcript = tempfile::tempfile_in(scratch.path())?;
+        let mut child = activity(&self.program, scratch.path(), &transcript)?;
+        let frame = encode(&start).context("a rehearsal frame")?;
+        let frames = exchange(&mut child, transcript, &frame, || {})?;
+        ensure!(
+            matches!(&frames[..], [end] if end["type"] == "deadline-exceeded"),
+            "it did not answer a rehearsal"
+        );
+        Ok(())
+    }
+}
+
+/// Start this program as an activity, which then waits for its start frame.
+fn activity(program: &Program, directory: &Path, transcript: &fs::File) -> Result<Child> {
+    let mut activity = program.role("activity");
+    activity
+        .env_clear()
+        .env(MODE, "activity")
+        .current_dir(directory)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(transcript.try_clone()?);
+    program.spawn(&mut activity)
+}
+
+/// Deliver the start frame, wait for the process and read its transcript.
+fn exchange(
+    child: &mut Child,
+    mut transcript: fs::File,
+    frame: &[u8],
+    delivering: impl FnOnce(),
+) -> Result<Vec<Value>> {
+    let mut stdin = child.stdin.take().context("missing stdin")?;
+    let status = supervise(child, Duration::from_secs(30), true, move || {
+        delivering();
+        // If the program has gone, its status and transcript say so.
+        let _ = write_frame(&mut stdin, frame);
+    })?;
+    ensure!(status.success(), "the activity ended with {status}");
+    transcript.rewind()?;
+    read_frames(transcript)
 }
 
 impl Host for Native {
@@ -119,6 +186,10 @@ impl Host for Native {
     }
 
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
+        self.rehearse(root).context(
+            "this program can't run an activity, so nothing was started. An activity runs \
+             `main` again, with an empty environment and without printing before `run`",
+        )?;
         Ok(Box::new(Attempts {
             program: self.program.clone(),
             directory: root.join("rust-demo/attempts"),
@@ -152,6 +223,19 @@ impl Attempts {
         let name = attempt.replace(':', "-");
         self.directory.join(format!("{name}.frames"))
     }
+
+    /// A full disk would lose the outcome of any activity that runs now.
+    fn check_space(&self) -> Result<()> {
+        let disk = statvfs(&self.directory)?;
+        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+        // A filesystem without a size of its own reports no blocks at all.
+        ensure!(
+            disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT,
+            "less than 10 MiB is free in {}",
+            self.directory.display()
+        );
+        Ok(())
+    }
 }
 
 impl Runner for Attempts {
@@ -161,6 +245,7 @@ impl Runner for Attempts {
             .mode(0o700)
             .create(&self.directory)
             .with_context(|| format!("create {}", self.directory.display()))?;
+        self.check_space()?;
         let transcript = tempfile::Builder::new()
             .prefix("unclaimed-")
             .append(true)
@@ -168,17 +253,9 @@ impl Runner for Attempts {
         let scratch = tempfile::Builder::new()
             .prefix("scratch-")
             .tempdir_in(&self.directory)?;
-        let mut activity = self.program.role("activity");
-        activity
-            .env_clear()
-            .env(MODE, "activity")
-            .current_dir(scratch.path())
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(transcript.as_file().try_clone()?);
         Ok(Box::new(Waiting {
             attempts: self,
-            child: self.program.spawn(&mut activity)?,
+            child: activity(&self.program, scratch.path(), transcript.as_file())?,
             transcript: Some(transcript),
             _scratch: scratch,
         }))
@@ -233,18 +310,10 @@ impl Waiting<'_> {
         let frame = encode(start).context("the input does not fit in a 1 MiB start frame")?;
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let transcript = self.transcript.take().context("already claimed")?;
-        let mut transcript = transcript.persist_noclobber(self.attempts.transcript(fence))?;
+        let mut transcript = transcript.persist(self.attempts.transcript(fence))?;
         write_frame(&mut transcript, &frame)?;
-        let mut stdin = self.child.stdin.take().context("missing stdin")?;
-        let limit = Duration::from_secs(30);
-        let status = supervise(&mut self.child, limit, true, move || {
-            *delivered = true;
-            // If the program has gone, its status and transcript say so.
-            let _ = write_frame(&mut stdin, &frame);
-        })?;
-        ensure!(status.success(), "the activity ended with {status}");
-        transcript.rewind()?;
-        let mut frames = read_frames(transcript)?;
+        let started = || *delivered = true;
+        let mut frames = exchange(&mut self.child, transcript, &frame, started)?;
         ensure!(frames.first() == Some(start), "the start frame changed");
         transcript::outcome(start, frames.split_off(1), &[])
     }

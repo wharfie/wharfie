@@ -20,12 +20,13 @@ use std::{
 };
 use wharfie_app::host::MODE;
 
-/// Device, inode, size and modification time.
+/// Device, inode, size and the time of the last change of any kind. Unlike the
+/// modification time, nobody can set that back.
 type FileId = (u64, u64, u64, i64, i64);
 
 fn file_id(meta: &fs::Metadata) -> FileId {
-    let modified = (meta.mtime(), meta.mtime_nsec());
-    (meta.dev(), meta.ino(), meta.len(), modified.0, modified.1)
+    let changed = (meta.ctime(), meta.ctime_nsec());
+    (meta.dev(), meta.ino(), meta.len(), changed.0, changed.1)
 }
 
 fn read(path: &Path) -> Result<(String, FileId)> {
@@ -66,9 +67,6 @@ impl Program {
 
     /// Whether a child would still run the bytes of this revision.
     pub fn check(&self) -> Result<()> {
-        if cfg!(target_os = "linux") {
-            return Ok(());
-        }
         let mut seen = self.seen.lock().unwrap_or_else(|error| error.into_inner());
         if file_id(&self.path.metadata()?) == *seen {
             return Ok(());
@@ -116,11 +114,11 @@ pub fn supervise(
 ) -> Result<ExitStatus> {
     let pid = Pid::from_child(child);
     let stop = move || {
-        let _ = if group {
-            kill_process_group(pid, Signal::KILL)
-        } else {
-            kill_process(pid, Signal::KILL)
-        };
+        // A handler can leave its group, but not its process.
+        let _ = kill_process(pid, Signal::KILL);
+        if group {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
     };
     let (exited, timer) = mpsc::channel::<()>();
     let late = thread::scope(|scope| -> Result<bool> {
@@ -146,4 +144,42 @@ pub fn supervise(
         limit.as_secs()
     );
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_change_to_the_program_is_noticed_and_only_the_same_bytes_are_accepted() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("program");
+        fs::write(&path, "original")?;
+        let (digest, seen) = read(&path)?;
+        let program = Program {
+            path: path.clone(),
+            digest,
+            seen: Mutex::new(seen),
+        };
+        program.check()?;
+
+        // Overwrite it in place, then hide that as well as anyone can.
+        let modified = path.metadata()?.modified()?;
+        fs::write(&path, "replaced")?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        assert_eq!(path.metadata()?.modified()?, modified);
+        assert!(program.check().is_err());
+
+        // The original program under the same name is accepted again.
+        let copy = directory.path().join("copy");
+        fs::write(&copy, "original")?;
+        fs::rename(&copy, &path)?;
+        program.check()?;
+        fs::remove_file(&path)?;
+        assert!(program.check().is_err());
+        Ok(())
+    }
 }
