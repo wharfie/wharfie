@@ -1,5 +1,5 @@
 //! This executable, which is also the program of every child it starts.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::{
     io::retry_on_intr,
@@ -22,7 +22,7 @@ use wharfie_app::host::MODE;
 
 /// Device, inode, size and the time of the last change of any kind. Unlike the
 /// modification time, nobody can set that back.
-type FileId = (u64, u64, u64, i64, i64);
+pub type FileId = (u64, u64, u64, i64, i64);
 
 fn file_id(meta: &fs::Metadata) -> FileId {
     let changed = (meta.ctime(), meta.ctime_nsec());
@@ -30,16 +30,17 @@ fn file_id(meta: &fs::Metadata) -> FileId {
 }
 
 fn read(path: &Path) -> Result<(String, FileId)> {
-    let mut file = fs::File::open(path)?;
-    let before = file_id(&file.metadata()?);
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    ensure!(
-        file_id(&file.metadata()?) == before,
-        "{} changed while it was read",
-        path.display()
-    );
-    Ok((URL_SAFE_NO_PAD.encode(hash.finalize()), before))
+    // A new link or attribute counts as a change too, so look again.
+    for _ in 0..5 {
+        let mut file = fs::File::open(path)?;
+        let before = file_id(&file.metadata()?);
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        if file_id(&file.metadata()?) == before {
+            return Ok((URL_SAFE_NO_PAD.encode(hash.finalize()), before));
+        }
+    }
+    bail!("{} keeps changing", path.display())
 }
 
 pub struct Program {
@@ -65,11 +66,12 @@ impl Program {
         })
     }
 
-    /// Whether a child would still run the bytes of this revision.
-    pub fn check(&self) -> Result<()> {
+    /// Find the file that a child would run now. It must still hold the bytes
+    /// of this revision.
+    pub fn check(&self) -> Result<FileId> {
         let mut seen = self.seen.lock().unwrap_or_else(|error| error.into_inner());
         if file_id(&self.path.metadata()?) == *seen {
-            return Ok(());
+            return Ok(*seen);
         }
         let (digest, now) = read(&self.path)?;
         ensure!(
@@ -78,7 +80,7 @@ impl Program {
             self.path.display()
         );
         *seen = now;
-        Ok(())
+        Ok(now)
     }
 
     /// Run this program in one of the SDK's roles.
@@ -91,14 +93,14 @@ impl Program {
         command
     }
 
-    pub fn spawn(&self, command: &mut Command) -> Result<Child> {
-        self.check()?;
+    /// Start one of those roles from a file that was just checked.
+    pub fn spawn(&self, command: &mut Command, file: FileId) -> Result<Child> {
         let mut child = command.spawn().context("start this program again")?;
         // The same file before and after means that the child is that file.
-        if let Err(error) = self.check() {
+        if !self.path.metadata().is_ok_and(|now| file_id(&now) == file) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(error);
+            bail!("{} changed while it was started", self.path.display());
         }
         Ok(child)
     }
@@ -163,7 +165,9 @@ mod tests {
         };
         program.check()?;
 
-        // Overwrite it in place, then hide that as well as anyone can.
+        // Overwrite it in place, then hide that as well as anyone can. Linux
+        // may count the time in ticks of up to 10 ms.
+        thread::sleep(Duration::from_millis(20));
         let modified = path.metadata()?.modified()?;
         fs::write(&path, "replaced")?;
         fs::File::options()

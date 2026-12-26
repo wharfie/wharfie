@@ -152,8 +152,9 @@ empty one. A mapper's stdin isn't, so don't read it there.
   error, and the handler can still finish.
 - There are no managed effects, such as `runtime.effects` in JavaScript.
 - Pass everything through the input. Don't rely on environment variables or on
-  the working directory in an activity. `main` runs again for each one, so don't
-  require them there either before `run()`.
+  the working directory in an activity.
+- `main` runs again for each attempt, and a host may also run it without one.
+  Before `run()`, do nothing that needs the environment or has side effects.
 - A child process inherits `WHARFIE_NATIVE_MODE`. Remove that variable if you
   run your own program's CLI from a handler.
 

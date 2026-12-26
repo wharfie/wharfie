@@ -87,14 +87,19 @@ fn repeat(count: usize, _: &Context) -> Result<String, ActivityError> {
     Ok("x".repeat(count))
 }
 
-fn main() -> ExitCode {
-    // Under this name, it reads its configuration first, as many programs do.
-    if env::args_os()
-        .next()
-        .is_some_and(|name| name == "configured")
-    {
+/// Many programs can fail before they reach `run`. A test chooses how through
+/// this one's name, which an activity inherits, unlike the environment.
+fn prelude() {
+    let name = env::args_os().next().unwrap_or_default();
+    if name == "configured" {
         env::var("CONFIGURATION").expect("CONFIGURATION is required");
     }
+    let broken = PathBuf::from(name).with_extension("broken");
+    assert!(!broken.exists(), "{} exists", broken.display());
+}
+
+fn main() -> ExitCode {
+    prelude();
     let app = App::new()
         .cli(|args| println!("{args:?}"))
         .activity("echo", echo)

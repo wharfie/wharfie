@@ -13,6 +13,7 @@ use std::{
     io::{self, Write},
     process::Stdio,
     thread,
+    time::Duration,
 };
 
 fn ended(transcript: &std::path::Path) -> Result<bool> {
@@ -243,26 +244,36 @@ fn draining_waits_for_started_activities_and_leaves_the_rest_queued() -> Result<
 }
 
 #[test]
-fn a_stderr_that_nobody_reads_stops_neither_runs_nor_timers() -> Result<()> {
+fn a_full_stderr_delays_a_warning_but_neither_runs_nor_timers() -> Result<()> {
     let app = Sandbox::new(TYPED)?;
     let (reader, stderr) = io::pipe()?;
+    // This is more than a pipe can hold, so it stays full until somebody reads.
     let mut filler = stderr.try_clone()?;
-    let filler = thread::spawn(move || while filler.write_all(&[b'.'; 512]).is_ok() {});
+    let filler = thread::spawn(move || filler.write_all(&vec![b'.'; 1 << 20]));
     wait(|| {
         let mut pipe = [PollFd::new(&stderr, PollFlags::OUT)];
         Ok(poll(&mut pipe, Some(&Timespec::default()))? == 0)
     })?;
+    // macOS enlarges a pipe first.
+    thread::sleep(Duration::from_millis(200));
 
-    let mut worker = app.command(&["worker"]);
-    let worker = Resident(worker.stdout(Stdio::null()).stderr(stderr).spawn()?);
+    let mut command = app.command(&["worker"]);
+    command.stdout(Stdio::null()).stderr(stderr);
+    let worker = Resident(command.spawn()?);
+    // It would hold the pipe open as well.
+    drop(command);
     let lost = ["submit", "--name", "lost", "--activity", "probe"];
     app.call(&[&lost[..], &["--input", r#""vanish""#]].concat())?;
     // The worker has something to say about this one, but nobody to tell.
     app.until("lost", "UNCERTAIN")?;
     app.start("next", "elapsed", Value::Null)?;
     app.until("next", "COMPLETED")?;
+
+    // Whoever looks again later still learns why.
+    let text = thread::spawn(move || io::read_to_string(reader));
     app.drain(worker, "1")?;
-    drop(reader);
-    filler.join().expect("the filler stops with its reader");
+    filler.join().expect("the filler")?;
+    let text = text.join().expect("the reader")?.replace('.', "");
+    assert_eq!(text, "lost: outcome unknown: missing activity terminal\n");
     Ok(())
 }

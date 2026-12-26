@@ -1,7 +1,7 @@
 use crate::{
     host::{Host, Runner, Start},
     ledger::{self, Event, Ledger, Phase, Resolution, Run, Session, Step},
-    now_ms, scheduler,
+    now_ms, scheduler, warning,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -92,6 +92,12 @@ fn report(run: &Run, show_output: bool) -> Result<ExitCode> {
 
 /// Serve one `<app> wharfie …` command. `args` are those after `wharfie`.
 pub fn operate(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
+    let result = dispatch(host, args);
+    warning::flush();
+    result
+}
+
+fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     let root = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context(USAGE)?);
     ensure!(!root.as_os_str().is_empty(), "{USAGE}");
     ledger::identify(host.identity());

@@ -157,10 +157,10 @@ impl Run {
             .filter(|e| e.decision.is_none())
             .and_then(|effect| {
                 destination::recover(db, &effect.intent).unwrap_or_else(|_| {
-                    eprintln!(
+                    crate::warning::warn(format_args!(
                         "Could not verify destination receipt for {}; effect remains UNCERTAIN",
                         self.request.run_id
-                    );
+                    ));
                     None
                 })
             });

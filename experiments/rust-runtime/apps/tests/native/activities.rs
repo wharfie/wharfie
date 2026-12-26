@@ -126,6 +126,47 @@ fn a_program_that_cannot_reach_its_activities_starts_nothing() -> Result<()> {
 }
 
 #[test]
+fn a_changed_program_must_reach_an_activity_again() -> Result<()> {
+    let mut app = Sandbox::new(TYPED)?;
+    let installed = app.path("installed");
+    fs::copy(TYPED, &installed)?;
+    app.program = installed.clone();
+    let worker = app.worker(&[])?;
+    app.start("first", "fixed", Value::Null)?;
+    app.until("first", "COMPLETED")?;
+
+    // The bytes stay the same, but something about the file changes. macOS
+    // then sometimes refuses to run it, and here its own `main` does.
+    app.program = TYPED.into();
+    fs::write(app.path("installed.broken"), "")?;
+    fs::hard_link(&installed, app.path("link"))?;
+    app.start("second", "fixed", Value::Null)?;
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(app.inspect("second")?["status"], "READY");
+    fs::remove_file(app.path("installed.broken"))?;
+    app.until("second", "COMPLETED")?;
+    app.drain(worker, "1")
+}
+
+#[test]
+fn a_new_data_root_needs_no_temporary_directory() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let mut run = app.command(&["run", "--name", "now", "--activity", "echo", "--input", "1"]);
+    run.env("WHARFIE_DATA_ROOT", app.path("new/data"));
+    run.env("TMPDIR", app.path("missing"));
+    let output = run.output()?;
+    assert!(output.status.success(), "{output:?}");
+    for (directory, only) in [("new", "data"), ("new/data", "rust-demo")] {
+        let mut left = Vec::new();
+        for entry in fs::read_dir(app.path(directory))? {
+            left.push(entry?.file_name());
+        }
+        assert_eq!(left, [only]);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "waits for the 30-second limit"]
 fn a_hung_activity_is_stopped_with_everything_it_started() -> Result<()> {
     let app = Sandbox::new(TYPED)?;

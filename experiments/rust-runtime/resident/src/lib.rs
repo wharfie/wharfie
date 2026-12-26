@@ -7,6 +7,7 @@ mod native;
 mod operator;
 mod scheduler;
 pub mod transcript;
+mod warning;
 
 pub use host::{Effects, Host, Identity, Launch, Runner, Start};
 pub use native::run;

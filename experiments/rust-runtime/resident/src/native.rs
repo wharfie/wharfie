@@ -9,19 +9,20 @@ use crate::{
     ledger::{Event, Request},
     operator::operate,
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
+    warning,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use manifest::Manifest;
-use program::{Program, supervise};
+use program::{FileId, Program, supervise};
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{self, Read, Seek, Write},
     os::unix::{fs::DirBuilderExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, absolute},
     process::{Child, ExitCode, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -52,7 +53,8 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
         .collect::<Result<Vec<_>>>()
         .and_then(|args| operate(&Native::open(&app, manifest)?, &args));
     result.unwrap_or_else(|error| {
-        let _ = writeln!(io::stderr(), "Error: {error:?}");
+        warning::warn(format_args!("Error: {error:?}"));
+        warning::flush();
         ExitCode::FAILURE
     })
 }
@@ -85,7 +87,7 @@ impl Native {
             .args(args)
             .stdin(Stdio::null())
             .stdout(reply.try_clone()?);
-        let mut child = self.program.spawn(&mut mapper)?;
+        let mut child = self.program.spawn(&mut mapper, self.program.check()?)?;
         let status = supervise(&mut child, Duration::from_secs(10), false, || {})?;
         ensure!(status.success(), "{status}");
         let mut bytes = Vec::new();
@@ -93,45 +95,15 @@ impl Native {
         reply.take(MAX_FRAME + 1).read_to_end(&mut bytes)?;
         decode(&bytes).context("expected one JSON value")
     }
-
-    /// Go through an attempt that is over before it starts, so that the SDK
-    /// runs no handler. A program that fails here would lose every attempt,
-    /// and each run with it.
-    fn rehearse(&self, root: &Path) -> Result<()> {
-        let id = "rehearsal";
-        let start = json!({
-            "protocol": "wharfie.activity",
-            "protocolVersion": 1,
-            "type": "start",
-            "runId": id,
-            "revisionId": self.revision_id,
-            "activityId": id,
-            "invocationId": id,
-            "attemptId": id,
-            "fencingToken": id,
-            "deadlineUnixMs": 1,
-            "caller": {"metadata": {}},
-            "input": null,
-        });
-        // A new data root doesn't exist yet. A small container may have no /tmp.
-        let scratch = tempfile::Builder::new()
-            .prefix("rehearsal-")
-            .tempdir_in(root)
-            .or_else(|_| tempfile::tempdir())?;
-        let transcript = tempfile::tempfile_in(scratch.path())?;
-        let mut child = activity(&self.program, scratch.path(), &transcript)?;
-        let frame = encode(&start).context("a rehearsal frame")?;
-        let frames = exchange(&mut child, transcript, &frame, || {})?;
-        ensure!(
-            matches!(&frames[..], [end] if end["type"] == "deadline-exceeded"),
-            "it did not answer a rehearsal"
-        );
-        Ok(())
-    }
 }
 
 /// Start this program as an activity, which then waits for its start frame.
-fn activity(program: &Program, directory: &Path, transcript: &fs::File) -> Result<Child> {
+fn activity(
+    program: &Program,
+    file: FileId,
+    directory: &Path,
+    transcript: &fs::File,
+) -> Result<Child> {
     let mut activity = program.role("activity");
     activity
         .env_clear()
@@ -140,7 +112,7 @@ fn activity(program: &Program, directory: &Path, transcript: &fs::File) -> Resul
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(transcript.try_clone()?);
-    program.spawn(&mut activity)
+    program.spawn(&mut activity, file)
 }
 
 /// Deliver the start frame, wait for the process and read its transcript.
@@ -186,14 +158,17 @@ impl Host for Native {
     }
 
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
-        self.rehearse(root).context(
-            "this program can't run an activity, so nothing was started. An activity runs \
-             `main` again, with an empty environment and without printing before `run`",
-        )?;
-        Ok(Box::new(Attempts {
+        let attempts = Attempts {
             program: self.program.clone(),
+            revision_id: self.revision_id.clone(),
             directory: root.join("rust-demo/attempts"),
-        }))
+            rehearsed: Mutex::default(),
+        };
+        // The store creates a data root that doesn't exist yet.
+        let root = absolute(root)?;
+        let existing = root.ancestors().find(|path| path.is_dir());
+        attempts.rehearse(existing.context("missing data root")?)?;
+        Ok(Box::new(attempts))
     }
 
     fn evidence(&self, path: &Path) -> Result<Value> {
@@ -213,7 +188,10 @@ impl Host for Native {
 /// Starts one process for each attempt.
 struct Attempts {
     program: Arc<Program>,
+    revision_id: String,
     directory: PathBuf,
+    /// The file that can run an activity.
+    rehearsed: Mutex<Option<FileId>>,
 }
 
 impl Attempts {
@@ -222,6 +200,55 @@ impl Attempts {
         let (_, attempt) = fence.split_once(':').unwrap_or_default();
         let name = attempt.replace(':', "-");
         self.directory.join(format!("{name}.frames"))
+    }
+
+    /// Go through an attempt that is over before it starts, so that the SDK
+    /// runs no handler. A program that fails here would lose every attempt,
+    /// and each run with it.
+    ///
+    /// Do this again for every new file, even one with the same bytes: macOS
+    /// won't run a program that was overwritten in place.
+    fn rehearse(&self, parent: &Path) -> Result<FileId> {
+        let file = self.program.check()?;
+        let mut rehearsed = self.rehearsed.lock().unwrap_or_else(|e| e.into_inner());
+        if *rehearsed != Some(file) {
+            let scratch = tempfile::Builder::new()
+                .prefix(".wharfie-rehearsal-")
+                .tempdir_in(parent)?;
+            self.attempt_nothing(file, scratch.path()).context(
+                "this program can't run an activity, so nothing was started. An activity runs \
+                 `main` again, with an empty environment and without printing before `run`",
+            )?;
+            *rehearsed = Some(file);
+        }
+        Ok(file)
+    }
+
+    fn attempt_nothing(&self, file: FileId, scratch: &Path) -> Result<()> {
+        let id = "rehearsal";
+        let start = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "start",
+            "runId": id,
+            "revisionId": self.revision_id,
+            "activityId": id,
+            "invocationId": id,
+            "attemptId": id,
+            "fencingToken": id,
+            "deadlineUnixMs": 1,
+            "caller": {"metadata": {}},
+            "input": null,
+        });
+        let transcript = tempfile::tempfile_in(scratch)?;
+        let mut child = activity(&self.program, file, scratch, &transcript)?;
+        let frame = encode(&start).context("a rehearsal frame")?;
+        let frames = exchange(&mut child, transcript, &frame, || {})?;
+        ensure!(
+            matches!(&frames[..], [end] if end["type"] == "deadline-exceeded"),
+            "it did not answer a rehearsal"
+        );
+        Ok(())
     }
 
     /// A full disk would lose the outcome of any activity that runs now.
@@ -246,6 +273,7 @@ impl Runner for Attempts {
             .create(&self.directory)
             .with_context(|| format!("create {}", self.directory.display()))?;
         self.check_space()?;
+        let file = self.rehearse(&self.directory)?;
         let transcript = tempfile::Builder::new()
             .prefix("unclaimed-")
             .append(true)
@@ -255,7 +283,7 @@ impl Runner for Attempts {
             .tempdir_in(&self.directory)?;
         Ok(Box::new(Waiting {
             attempts: self,
-            child: activity(&self.program, scratch.path(), transcript.as_file())?,
+            child: activity(&self.program, file, scratch.path(), transcript.as_file())?,
             transcript: Some(transcript),
             _scratch: scratch,
         }))

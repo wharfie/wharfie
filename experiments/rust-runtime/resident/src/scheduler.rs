@@ -3,13 +3,11 @@ use crate::{
     ledger::{Delivery, Event, Ledger, Session, Work},
     now_ms,
     operator::USAGE,
+    warning::warn,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use std::{
-    fmt,
-    io::{self, Write},
     path::Path,
     sync::mpsc,
     thread,
@@ -25,20 +23,6 @@ struct Active<'scope> {
     session: Box<Session>,
     attempt: thread::ScopedJoinHandle<'scope, Result<Event>>,
     calls: mpsc::Receiver<EffectCall>,
-}
-
-/// Best effort: neither a closed stderr nor a full pipe that nobody reads may
-/// stop the resident.
-fn warn(message: fmt::Arguments) {
-    let mut stderr = io::stderr().lock();
-    // A pipe that is ready has room for this much without blocking.
-    for part in format!("{message}\n").as_bytes().chunks(512) {
-        let mut pipe = [PollFd::new(&stderr, PollFlags::OUT)];
-        let full = poll(&mut pipe, Some(&Timespec::default())) == Ok(0);
-        if full || stderr.write_all(part).is_err() {
-            return;
-        }
-    }
 }
 
 // SQLite stays on one thread. Each occupied slot owns one physical attempt;
