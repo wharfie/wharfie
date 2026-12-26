@@ -202,6 +202,17 @@ exports.toDurableInput = (args) => ({ name: args[0] });`,
       'toDurableInput',
     ],
     [
+      'CJS entry exporting a function marked __esModule',
+      'cli.cjs',
+      `const main = (argv) => console.log('OUT:' + argv[2]);
+main.__esModule = true;
+main.main = main;
+main.toDurableInput = (args) => ({ name: args[0] });
+module.exports = main;`,
+      'main',
+      'toDurableInput',
+    ],
+    [
       'CJS entry with a proxy-provided then',
       'cli.cjs',
       `exports.__esModule = true;
