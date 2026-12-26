@@ -68,9 +68,15 @@ function classify(view) {
  * @param {Pick<Ledger, 'listRuns'|'rebuildRun'> | null} ledger - Existing ledger, or confirmed absent.
  * @param {string} appId - Application scope.
  * @param {() => Promise<void>} [beforeNextPage] - May reject to abandon a long scan.
+ * @param {import('../../lib/ledger/workload-health.js').WorkloadScan} [workloads] - Optional terminal progress projection.
  * @returns {Promise<WorkSummary>} - Redacted observations, not a quiescence proof.
  */
-export async function summarizeOperatorWork(ledger, appId, beforeNextPage) {
+export async function summarizeOperatorWork(
+  ledger,
+  appId,
+  beforeNextPage,
+  workloads,
+) {
   const counts = {
     blocked: 0,
     signal: 0,
@@ -88,11 +94,14 @@ export async function summarizeOperatorWork(ledger, appId, beforeNextPage) {
   let cursor;
   do {
     if (!ledger) break;
-    const page = await ledger.listRuns({
-      appId,
-      limit: LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE,
-      ...(cursor === undefined ? {} : { cursor }),
-    });
+    const page = await ledger.listRuns(
+      {
+        appId,
+        limit: LOCAL_APPLICATION_QUIESCENCE_PAGE_SIZE,
+        ...(cursor === undefined ? {} : { cursor }),
+      },
+      workloads,
+    );
     if (
       !page ||
       !Array.isArray(page.items) ||
@@ -116,7 +125,9 @@ export async function summarizeOperatorWork(ledger, appId, beforeNextPage) {
         item.status !== RunStatus.BLOCKED
       )
         continue;
-      const view = await ledger.rebuildRun(item.runId);
+      const view = workloads
+        ? await ledger.rebuildRun(item.runId, workloads)
+        : await ledger.rebuildRun(item.runId);
       if (
         !view ||
         view.run.runId !== item.runId ||

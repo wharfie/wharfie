@@ -137,7 +137,9 @@ export interface ExternalPackage {
 }
 
 /** Opt in for every activity together. A read-only activity must never write external state. */
-export type ActivityUncertaintyPolicy = 'read-only' | { writerGroup: LogicalId };
+export type ActivityUncertaintyPolicy =
+  | 'read-only'
+  | { writerGroup: LogicalId };
 
 export interface ActivityDefinition {
   entrypoint: NodeEntrypoint;
@@ -245,6 +247,59 @@ export interface WorkflowWebhookDefinition {
   deliveryIdField?: string;
 }
 
+/** Whose completed runs report progress. Declare each source once. */
+export type WorkloadDefinition = {
+  /** Verified full coverage older than this is stale. Positive milliseconds. */
+  maxAgeMs: number;
+} & (
+  | {
+      /** Scheduled runs only. The workflow's last step reports. */ schedule: LogicalId;
+    }
+  | {
+      /** Starts outside a schedule. The last step reports. */ workflow: LogicalId;
+    }
+  | { /** Direct durable runs, never a workflow step. */ activity: LogicalId }
+);
+
+/** Status prints only these codes. Any code makes the report partial. */
+export type WorkloadReasonCode =
+  | 'access-denied'
+  | 'batch-limit'
+  | 'incomplete'
+  | 'invalid-data'
+  | 'rate-limited'
+  | 'retry-pending'
+  | 'time-budget'
+  | 'unavailable';
+
+export type WorkloadCounts = {
+  completed: number;
+  failed: number;
+  /** Tried or seen, and left for a later run. */
+  deferred: number;
+  /** Known work this run never reached. */
+  remaining: number;
+};
+
+export type WorkloadProgress = {
+  /** Whole Unix milliseconds through which the source was verified. Null only when incomplete work verified nothing. */
+  checkedThrough: number | null;
+  /** Omitted counts are zero, but undefined throws. Any failed, deferred or remaining work is partial. */
+  counts: Partial<WorkloadCounts> & { completed: number };
+  /** Up to four distinct codes. */
+  reasonCodes?: readonly WorkloadReasonCode[];
+};
+
+/** Return this member, or spread it into the reporting activity's result. */
+export declare function workloadProgress(value: WorkloadProgress): {
+  wharfieWorkloadProgress: {
+    schemaVersion: 1;
+    checkedThrough: number | null;
+    counts: WorkloadCounts;
+    reasonCodes: WorkloadReasonCode[];
+  };
+};
+
 interface WharfieAppDefinitionBase {
   app: AppIdentity;
   cli: AppCliDefinition;
@@ -253,6 +308,7 @@ interface WharfieAppDefinitionBase {
   workflows?: Readonly<Record<LogicalId, WorkflowDefinition>>;
   schedules?: Readonly<Record<LogicalId, WorkflowScheduleDefinition>>;
   webhooks?: Readonly<Record<LogicalId, WorkflowWebhookDefinition>>;
+  workloads?: Readonly<Record<LogicalId, WorkloadDefinition>>;
 }
 
 export type WharfieAppDefinition = WharfieAppDefinitionBase & {
@@ -286,6 +342,7 @@ export interface WharfieAppShorthand {
   workflows?: Readonly<Record<LogicalId, WorkflowDefinition>>;
   schedules?: Readonly<Record<LogicalId, WorkflowScheduleDefinition>>;
   webhooks?: Readonly<Record<LogicalId, WorkflowWebhookDefinition>>;
+  workloads?: Readonly<Record<LogicalId, WorkloadDefinition>>;
 }
 
 type ExpandedShorthandActivity<
@@ -429,6 +486,9 @@ export type ExpandedWharfieAppShorthand<App extends WharfieAppShorthand> = {
     : unknown) &
   (App extends { readonly webhooks: infer Webhooks }
     ? { readonly webhooks: Webhooks }
+    : unknown) &
+  (App extends { readonly workloads: infer Workloads }
+    ? { readonly workloads: Workloads }
     : unknown);
 
 type StrictShape<Actual, Shape> = Shape extends unknown
@@ -489,6 +549,15 @@ type DurableCliReferencesDeclaredWorkflow<Actual> = Actual extends {
     : never
   : unknown;
 
+type WorkloadTargets<App> = App extends { readonly workloads: infer Workloads }
+  ? Workloads[keyof Workloads] extends
+      | { schedule: App extends { schedules: infer S } ? keyof S : never }
+      | { workflow: App extends { workflows: infer W } ? keyof W : never }
+      | { activity: App extends { activities: infer A } ? keyof A : never }
+    ? NonEmptyWhenDeclared<App, 'workloads'>
+    : never
+  : unknown;
+
 export declare function defineApp<const App>(
   definition: App &
     WharfieAppDefinition &
@@ -496,6 +565,7 @@ export declare function defineApp<const App>(
     NonEmptyWhenDeclared<App, 'workflows'> &
     NonEmptyWhenDeclared<App, 'schedules'> &
     NonEmptyWhenDeclared<App, 'webhooks'> &
+    WorkloadTargets<App> &
     TriggerReferencesDeclaredWorkflow<App, 'webhooks'> &
     TriggerReferencesDeclaredWorkflow<App, 'schedules'> &
     DurableCliReferencesDeclaredWorkflow<App>,
@@ -508,6 +578,7 @@ export declare function defineApp<const App extends WharfieAppShorthand>(
     NonEmptyWhenDeclared<App, 'workflows'> &
     NonEmptyWhenDeclared<App, 'schedules'> &
     NonEmptyWhenDeclared<App, 'webhooks'> &
+    WorkloadTargets<App> &
     TriggerReferencesDeclaredWorkflow<App, 'webhooks'> &
     TriggerReferencesDeclaredWorkflow<App, 'schedules'> &
     ShorthandDurableReferencesDeclaredWorkflow<App> &
@@ -529,6 +600,7 @@ export declare function invokeActivity<
 declare const appApi: {
   defineApp: typeof defineApp;
   invokeActivity: typeof invokeActivity;
+  workloadProgress: typeof workloadProgress;
 };
 
 export default appApi;

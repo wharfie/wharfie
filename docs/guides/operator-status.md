@@ -65,6 +65,9 @@ and the [remote recovery guide](remote-recovery.md).
   started at login or waiting for a timer or signal. `overLimit` means
   catch-up exceeded 366 days; a null `next` means no match within the search
   window. Calendar times exclude login triggers.
+- **Workloads** appear only if the app declares them. They show whether its
+  results are current, partial, stale, failed or unknown. See
+  [workload health](workload-health.md).
 
 ## Automate a read
 
@@ -80,6 +83,7 @@ and the [remote recovery guide](remote-recovery.md).
 | `admission`                                         | `state`, `version`, `selectedRevisionId`, `pausedRevisionId`; `null` without a store                                                 |
 | `work`                                              | `scanned`, `nonterminal`, `blocked`, `waiting.signal`, `waiting.timer`, `runnable`, `inProgress`, `blockers` and `blockersTruncated` |
 | `schedules[]`                                       | `scheduleId`, `binding`, `cursorRevisionId`, `timeZone`, `runAtLogin`, `coalescing`, `due`, `earlierDueCount`, `overLimit`, `next`   |
+| `workloads[]`                                       | Only for apps that [declare workloads](workload-health.md#read-the-result): whether the inspecting build's results are current       |
 | `nextSteps[]`                                       | `code`, human `message` and `argv` (read-only arguments after `wharfie ops` or `<app> wharfie`, or `null` for a manual check)        |
 
 Run source follow-ups from the app directory. Treat `argv` as separate

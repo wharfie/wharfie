@@ -13,6 +13,7 @@ import { assertLogicalId } from './logical-id.js';
 import { assertManifestIsSecretFree } from './manifest-security.js';
 import { validateScheduleDefinitions } from './schedule-definition.js';
 import { validateWorkflowDefinitions } from './workflow-definition.js';
+import { assertWorkloadDefinitions } from './workload-definition.js';
 
 export const APP_MANIFEST_SCHEMA_VERSION = 4;
 
@@ -25,6 +26,7 @@ const TOP_LEVEL_KEYS = new Set([
   'workflows',
   'schedules',
   'webhooks',
+  'workloads',
 ]);
 const APP_KEYS = new Set(['id']);
 const CLI_KEYS = new Set(['entrypoint', 'durable']);
@@ -427,6 +429,9 @@ export function validateAppManifest(value, valuePath = 'manifest') {
         );
       }
     }
+  }
+  if (Object.hasOwn(manifest, 'workloads')) {
+    assertWorkloadDefinitions(manifest, valuePath);
   }
   assertManifestIsSecretFree(manifest, valuePath);
   return manifest;

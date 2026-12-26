@@ -2,6 +2,7 @@ import { isSea } from './core/lib/node-sea.js';
 import { readEmbeddedAppManifest } from './core/resources/builds/lib/app-manifest-asset.js';
 import { readEmbeddedRevisionRuntimePair } from './core/resources/builds/lib/revision-runtime-assets.js';
 import { invokeManifestActivity } from './core/runtime/app-runs.js';
+import { workloadProgress } from './core/runtime/workload-progress.js';
 
 const SOURCE_APP_LOADER_PATH = './cli/app/load-app.js';
 const SOURCE_REVISION_COMPILER_PATH =
@@ -21,6 +22,7 @@ const APP_SHORTHAND_KEYS = new Set([
   'workflows',
   'schedules',
   'webhooks',
+  'workloads',
 ]);
 const APP_SHORTHAND_ACTIVITY_KEYS = new Set([
   'path',
@@ -209,7 +211,7 @@ export function defineApp(definition) {
     }
   }
 
-  for (const key of ['workflows', 'schedules', 'webhooks']) {
+  for (const key of ['workflows', 'schedules', 'webhooks', 'workloads']) {
     if (Object.prototype.hasOwnProperty.call(definition, key)) {
       expanded[key] = definition[key];
     }
@@ -296,4 +298,5 @@ export async function invokeActivity(activityName, options = {}) {
   }
 }
 
-export default { defineApp, invokeActivity };
+export { workloadProgress };
+export default { defineApp, invokeActivity, workloadProgress };
