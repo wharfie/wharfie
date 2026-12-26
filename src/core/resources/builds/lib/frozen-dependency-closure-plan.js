@@ -259,7 +259,11 @@ function normalizePeerDependenciesMeta(value, peers, valuePath) {
     compareCanonicalStrings(left, right),
   );
   for (const [name, metadata] of entries) {
-    if (!NPM_PACKAGE_NAME_PATTERN.test(name) || !peers?.[name]) {
+    if (
+      !NPM_PACKAGE_NAME_PATTERN.test(name) ||
+      !peers ||
+      !Object.hasOwn(peers, name)
+    ) {
       throw new TypeError(
         `${valuePath}.${name} must name a declared peer dependency.`,
       );
@@ -774,16 +778,26 @@ export function validateFrozenDependencyClosurePlan(
       }
       const declaredSpec =
         edge.type === 'prod'
-          ? dependencies?.[edgeName]
+          ? dependencies && Object.hasOwn(dependencies, edgeName)
+            ? dependencies[edgeName]
+            : undefined
           : edge.type === 'optional'
-            ? optionalDependencies?.[edgeName]
-            : peerDependencies?.[edgeName];
+            ? optionalDependencies &&
+              Object.hasOwn(optionalDependencies, edgeName)
+              ? optionalDependencies[edgeName]
+              : undefined
+            : peerDependencies && Object.hasOwn(peerDependencies, edgeName)
+              ? peerDependencies[edgeName]
+              : undefined;
       if (declaredSpec !== edge.spec) {
         throw new TypeError(
           `${edgePath} does not match its package manifest contract.`,
         );
       }
-      const optionalPeer = peerDependenciesMeta?.[edgeName]?.optional === true;
+      const optionalPeer =
+        Boolean(
+          peerDependenciesMeta && Object.hasOwn(peerDependenciesMeta, edgeName),
+        ) && peerDependenciesMeta?.[edgeName]?.optional === true;
       if (
         (edge.type === 'peerOptional' && !optionalPeer) ||
         (edge.type === 'peer' && optionalPeer)

@@ -120,7 +120,8 @@ async function assertRegularMaterializedTree(root) {
 async function validatePackageTarball(bytes, location, rejectCollisions) {
   /** @type {Map<string, 'file'|'directory'>} */
   const entries = new Map();
-  const foldedPaths = new Set();
+  /** @type {Map<string, { exact: string, kind: 'file'|'directory' }>} */
+  const foldedEntries = new Map();
   let packageJsonSeen = false;
   await listTar({
     input: bytes,
@@ -163,7 +164,12 @@ async function validatePackageTarball(bytes, location, rejectCollisions) {
           `Frozen dependency '${location}' archive path '${rawPath}' is not canonical.`,
         );
       }
-      if (logicalPath.split('/').includes('node_modules')) {
+      if (
+        logicalPath &&
+        logicalPath
+          .split('/')
+          .some((component) => component.toLowerCase() === 'node_modules')
+      ) {
         throw new Error(
           `Frozen dependency '${location}' archive contains an embedded node_modules tree.`,
         );
@@ -183,14 +189,46 @@ async function validatePackageTarball(bytes, location, rejectCollisions) {
           `Frozen dependency '${location}' archive contains duplicate path '${rawPath}'.`,
         );
       }
-      const foldedPath = logicalPath.normalize('NFC').toLowerCase();
-      if (rejectCollisions && foldedPaths.has(foldedPath)) {
-        throw new Error(
-          `Frozen dependency '${location}' archive path '${rawPath}' differs from another only by case or Unicode form.`,
-        );
+      const kind = entry.type === 'File' ? 'file' : 'directory';
+      if (logicalPath) {
+        const components = logicalPath.split('/');
+        for (let index = 1; index < components.length; index += 1) {
+          const parent = components.slice(0, index).join('/');
+          const foldedParent = parent.normalize('NFC').toLowerCase();
+          const existingParent = foldedEntries.get(foldedParent);
+          if (
+            rejectCollisions &&
+            existingParent &&
+            (existingParent.exact !== parent ||
+              existingParent.kind !== 'directory')
+          ) {
+            throw new Error(
+              `Frozen dependency '${location}' archive path '${rawPath}' differs from another only by case or Unicode form.`,
+            );
+          }
+          if (!existingParent) {
+            foldedEntries.set(foldedParent, {
+              exact: parent,
+              kind: 'directory',
+            });
+          }
+        }
+        const foldedPath = logicalPath.normalize('NFC').toLowerCase();
+        const existing = foldedEntries.get(foldedPath);
+        if (
+          rejectCollisions &&
+          existing &&
+          (existing.exact !== logicalPath || existing.kind !== kind)
+        ) {
+          throw new Error(
+            `Frozen dependency '${location}' archive path '${rawPath}' differs from another only by case or Unicode form.`,
+          );
+        }
+        if (!existing) {
+          foldedEntries.set(foldedPath, { exact: logicalPath, kind });
+        }
       }
-      foldedPaths.add(foldedPath);
-      entries.set(logicalPath, entry.type === 'File' ? 'file' : 'directory');
+      entries.set(logicalPath, kind);
       if (logicalPath === 'package.json') {
         if (entry.type !== 'File') {
           throw new Error(

@@ -339,7 +339,11 @@ function normalizePeerDependenciesMeta(value, peers, valuePath) {
     compareCanonicalStrings(left, right),
   );
   for (const [name, metadata] of entries) {
-    if (!NPM_PACKAGE_NAME_PATTERN.test(name) || !peers?.[name]) {
+    if (
+      !NPM_PACKAGE_NAME_PATTERN.test(name) ||
+      !peers ||
+      !Object.hasOwn(peers, name)
+    ) {
       throw new TypeError(
         `${valuePath}.${name} must name a declared peer dependency.`,
       );
