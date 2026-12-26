@@ -17,8 +17,15 @@ dedicated thread or open transaction.
 ## Run a Rust application without Node
 
 Write the application with the
-[Rust SDK](../../docs/guides/rust-applications.md). Then end `main` with
-`wharfie_resident::run` instead of `App::run`:
+[Rust SDK](../../docs/guides/rust-applications.md), and depend on the resident
+in this checkout too:
+
+```toml
+[dependencies]
+wharfie-resident = { path = "/path/to/wharfie/experiments/rust-runtime/resident" }
+```
+
+Then end `main` with `wharfie_resident::run` instead of `App::run`:
 
 ```rust
 fn main() -> ExitCode {
