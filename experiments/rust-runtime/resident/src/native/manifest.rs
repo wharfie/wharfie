@@ -66,7 +66,31 @@ enum Entrypoint {
 #[serde(deny_unknown_fields)]
 struct Activity {
     entrypoint: Option<Entrypoint>,
-    uncertainty: Option<IgnoredAny>,
+    #[serde(default)]
+    uncertainty: Policy,
+}
+
+// Missing means no opt-in. In particular an explicit null is not read-only.
+#[derive(Default, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Policy {
+    #[default]
+    #[serde(skip)]
+    Absent,
+    Reader(String),
+    Writer {
+        #[serde(rename = "writerGroup")]
+        group: String,
+    },
+}
+
+impl Activity {
+    fn writer_group(&self) -> Option<String> {
+        match &self.uncertainty {
+            Policy::Writer { group } => Some(group.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -184,6 +208,7 @@ impl Manifest {
                     Step::Activity {
                         id,
                         activity: activity.clone(),
+                        writer_group: self.document.activities[activity].writer_group(),
                         attempt_id: ids::attempt(&run_id, &invocation_id),
                         invocation_id,
                         input: input.clone(),
@@ -220,6 +245,7 @@ impl Manifest {
         let step = Step::Activity {
             id: activity_id.to_owned(),
             activity: activity_id.to_owned(),
+            writer_group: self.document.activities[activity_id].writer_group(),
             invocation_id: "manual".into(),
             attempt_id: ids::attempt(&run_id, "manual"),
             input: Binding::WorkflowInput {},
@@ -280,10 +306,19 @@ impl Document {
             paths.all(|Entrypoint::Native { path }| Some(path) == first),
             "every entrypoint must be this program, but the paths differ"
         );
+        let opted_in = self
+            .activities
+            .values()
+            .any(|a| !matches!(a.uncertainty, Policy::Absent));
         for (id, activity) in &self.activities {
+            let valid = match &activity.uncertainty {
+                Policy::Absent => !opted_in,
+                Policy::Reader(kind) => kind == "read-only",
+                Policy::Writer { group } => logical_id(group),
+            };
             ensure!(
-                activity.uncertainty.is_none(),
-                "activity {id}: the Rust resident does not support uncertainty policies"
+                valid,
+                "activity {id}: declare read-only or a valid writerGroup on every activity"
             );
         }
         let declared: BTreeSet<_> = self.activities.keys().map(String::as_str).collect();
@@ -393,6 +428,29 @@ mod tests {
     }
 
     #[test]
+    fn writer_policies_are_complete_and_strict() -> Result<()> {
+        let mut manifest = valid();
+        manifest["activities"]["a"]["uncertainty"] = json!("read-only");
+        let writer = json!({"writerGroup":"orders"});
+        manifest["activities"]["b"]["uncertainty"] = writer;
+        let parsed = Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        let plan = parsed.start_workflow("v", "named", "work", Value::Null)?;
+        let steps = serde_json::to_value(plan)?["steps"].clone();
+        assert!(steps[0].get("writerGroup").is_none());
+        assert_eq!(steps[2]["writerGroup"], "orders");
+        for invalid in [
+            json!(null),
+            json!("readonly"),
+            json!({"writerGroup":"UPPER"}),
+            json!({"writerGroup":"orders", "extra":true}),
+        ] {
+            manifest["activities"]["b"]["uncertainty"] = invalid;
+            refusal(&manifest.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn anything_this_resident_would_ignore_is_refused_by_name() {
         for (pointer, value, reason) in [
             ("/schedules", json!({}), "does not support schedules"),
@@ -400,7 +458,7 @@ mod tests {
             (
                 "/activities/a/uncertainty",
                 json!("read-only"),
-                "activity a: the Rust resident does not support uncertainty",
+                "activity b: declare read-only or a valid writerGroup",
             ),
             (
                 "/workflows/work/steps/0/timeoutMs",

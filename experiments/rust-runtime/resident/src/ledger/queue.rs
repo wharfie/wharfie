@@ -1,4 +1,4 @@
-use super::{Event, Ledger, Session, append, load, publish, started};
+use super::{Event, Ledger, Session, append, load, publish, started, writers};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior::Immediate};
 use serde_json::{Value, json};
@@ -85,12 +85,7 @@ impl Ledger {
 
     /// Whether this worker may claim an activity now.
     pub fn has_ready_work(&self, epoch: i64) -> Result<bool> {
-        Ok(self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM authority, pending
-             WHERE mode='RUNNING' AND epoch=?1 AND phase='READY')",
-            [epoch],
-            |row| row.get(0),
-        )?)
+        Ok(writers::ready(&self.0, epoch)?.is_some())
     }
 
     // Advance at most one due timer and claim at most one activity per turn.
@@ -124,13 +119,7 @@ impl Ledger {
         }
         if capacity {
             // Each successor goes to the back of the ready queue.
-            let name: Option<String> = tx
-                .query_row(
-                    "SELECT name FROM pending WHERE phase='READY' ORDER BY due_ms, rowid LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let name = writers::ready(&tx, epoch)?;
             if let Some(name) = name {
                 let mut session = Box::new(Session {
                     run: load(&tx, &name)?.context("missing ready run")?,

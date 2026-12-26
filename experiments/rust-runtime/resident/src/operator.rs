@@ -23,6 +23,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie resume --name NAME --takeover EPOCH
 <app> wharfie reconcile --name NAME --reconciliation-id ID --evidence-file PATH --confirm-runner-stopped
 <app> wharfie reconcile-effect --name NAME --effect-id ID --reconciliation-id ID --confirm-runner-stopped
+<app> wharfie retire-unknown --name NAME --decision-file PATH --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript
 
 Set WHARFIE_DATA_ROOT to a private directory for durable commands.";
 
@@ -67,7 +68,9 @@ pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Res
                 thread::sleep(Duration::from_millis(200));
                 db.refresh(session)?;
             }
-            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain => return Ok(()),
+            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain | Phase::Retired { .. } => {
+                return Ok(());
+            }
             Phase::Started => unreachable!("dispatch must settle or leave the driver"),
         }
     }
@@ -130,6 +133,16 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     let mut session = match (command.as_str(), rest) {
         ("inspect", []) => return report(&Ledger::inspect(&root, name)?, false),
         ("output", []) => return report(&Ledger::inspect(&root, name)?, true),
+        ("retire-unknown", [flag, path, stopped, helpers, missing])
+            if flag == "--decision-file"
+                && stopped == "--confirm-runner-stopped"
+                && helpers == "--confirm-helpers-stopped"
+                && missing == "--confirm-no-transcript" =>
+        {
+            let receipt = Ledger::open(&root, false)?.retire_unknown(name, path.as_ref())?;
+            println!("{receipt}");
+            return Ok(ExitCode::SUCCESS);
+        }
         ("signal", [flag, id, delivery_flag, delivery, payload_flag, payload])
             if flag == "--signal"
                 && delivery_flag == "--delivery-id"

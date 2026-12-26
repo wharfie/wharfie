@@ -4,6 +4,7 @@ mod activities;
 mod recovery;
 mod steady_file;
 mod support;
+mod writers;
 
 const STEADY: &str = env!("CARGO_BIN_EXE_steady-file");
 const TYPED: &str = env!("CARGO_BIN_EXE_typed-workflows");

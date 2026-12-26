@@ -2,7 +2,9 @@ mod destination;
 mod effects;
 mod queue;
 mod reconcile;
+mod retire;
 mod signals;
+mod writers;
 
 pub use effects::Delivery;
 pub use queue::Work;
@@ -91,6 +93,8 @@ pub enum Step {
     Activity {
         id: String,
         activity: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_group: Option<String>,
         invocation_id: String,
         attempt_id: String,
         input: Binding,
@@ -173,6 +177,9 @@ pub enum Event {
     Uncertain {
         recovered: Option<destination::Decision>,
     },
+    Retired {
+        decision: Box<retire::Retirement>,
+    },
 }
 
 // Run and attempt IDs are deterministic across stores. A fresh nonce makes
@@ -187,11 +194,19 @@ fn started(db: &Connection) -> Result<Event> {
 pub enum Phase {
     Ready,
     Started,
-    Waiting { due_ms: u64 },
+    Waiting {
+        due_ms: u64,
+    },
     SignalWaiting,
     Completed,
-    Failed { error: Value },
+    Failed {
+        error: Value,
+    },
     Uncertain,
+    Retired {
+        decision: Box<retire::Retirement>,
+        at: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -348,7 +363,7 @@ impl Run {
     fn stopped(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain
+            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain | Phase::Retired { .. }
         )
     }
 
@@ -489,6 +504,9 @@ impl Run {
                 }
                 Phase::Uncertain
             }
+            (Phase::Uncertain, _, Event::Retired { decision }) => {
+                self.retire(*decision, observed_ms)?
+            }
             _ => bail!("invalid workflow transition at step {}", self.cursor),
         };
         self.seq += 1;
@@ -504,6 +522,7 @@ impl Run {
             Phase::Completed => "COMPLETED",
             Phase::Failed { .. } => "FAILED",
             Phase::Uncertain => "UNCERTAIN",
+            Phase::Retired { .. } => "RETIRED_UNKNOWN",
         }
     }
 
@@ -530,6 +549,10 @@ impl Run {
             summary["activityId"] = json!(activity);
             summary["effects"] = self.effect_summary();
         }
+        if let Some((group, held)) = self.writer() {
+            summary["writerGroup"] = json!(group);
+            summary["holdsWriterGroup"] = json!(held);
+        }
         if let Some(step) = self.step() {
             match step {
                 Step::Activity { id, attempt_id, .. } => {
@@ -550,6 +573,7 @@ impl Run {
                 }
             }
         }
+        self.describe_retirement(&mut summary);
         summary
     }
 }
@@ -625,6 +649,7 @@ fn load(db: &Connection, name: &str) -> Result<Option<Run>> {
         .optional()?;
     let expected = (!run.stopped()).then(|| (run.seq, run.status().to_owned(), run.due_ms()));
     ensure!(pending == expected, "queue disagrees with retained events");
+    run.verify_writer(db)?;
     Ok(Some(run))
 }
 
@@ -656,6 +681,7 @@ fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
         _ => {}
     }
     db.execute("DELETE FROM pending WHERE name=?1", [&run.name])?;
+    run.publish_writer(db)?;
     if run.stopped() {
         db.execute(
             "UPDATE authority SET mode='IDLE', owner=NULL WHERE owner=?1 AND epoch=?2",
@@ -716,6 +742,7 @@ impl Ledger {
             tx.commit()?;
         }
         check_store(&db)?;
+        db.execute_batch(writers::SCHEMA)?;
         Ok(Self(db))
     }
 
@@ -755,6 +782,9 @@ impl Ledger {
                 "run already active; inspect before explicit takeover"
             );
             return Ok(Session { run });
+        }
+        if !queued {
+            writers::check_foreground(&tx, &request)?;
         }
         let mut run = Run::new(name, request)?;
         tx.execute(

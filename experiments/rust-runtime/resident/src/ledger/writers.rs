@@ -1,0 +1,96 @@
+//! Project each writer's current step in the same transaction as its queue
+//! entry. Uncertain runs have no queue entry but still own their group.
+use super::{Phase, Request, Run, Step};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub(super) const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS writers (
+        name TEXT PRIMARY KEY REFERENCES runs(name),
+        writer_group TEXT NOT NULL, held INTEGER NOT NULL CHECK(held IN (0,1))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS held_writer ON writers(writer_group) WHERE held=1;";
+
+/// Skip fenced writers without blocking unrelated work. Repeat this selection
+/// under the claim transaction after launching a child.
+pub(super) fn ready(db: &Connection, epoch: i64) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT p.name FROM pending p
+         LEFT JOIN writers w ON w.name=p.name
+         WHERE p.phase='READY'
+           AND EXISTS(SELECT 1 FROM authority WHERE mode='RUNNING' AND epoch=?1)
+           AND NOT EXISTS(SELECT 1 FROM writers h WHERE h.writer_group=w.writer_group AND h.held=1)
+         ORDER BY p.due_ms, p.rowid LIMIT 1",
+            [epoch],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+// A foreground session holds exclusive authority. Refuse before installing
+// a run that would wait forever for an offline reconciliation.
+pub(super) fn check_foreground(db: &Connection, request: &Request) -> Result<()> {
+    for step in &request.steps {
+        if let Step::Activity {
+            writer_group: Some(group),
+            ..
+        } = step
+        {
+            let held: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM writers WHERE writer_group=?1 AND held=1)",
+                [group],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !held,
+                "writer group {group} is fenced; inspect the earlier attempt"
+            );
+        }
+    }
+    Ok(())
+}
+
+impl Run {
+    pub(super) fn writer(&self) -> Option<(&str, bool)> {
+        let Step::Activity {
+            writer_group: Some(group),
+            ..
+        } = self.step()?
+        else {
+            return None;
+        };
+        match self.phase {
+            Phase::Ready => Some((group, false)),
+            Phase::Started | Phase::Uncertain => Some((group, true)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn publish_writer(&self, db: &Connection) -> Result<()> {
+        db.execute("DELETE FROM writers WHERE name=?1", [&self.name])?;
+        if let Some((group, held)) = self.writer() {
+            // The unique index is the final gate on every dispatch path.
+            db.execute(
+                "INSERT INTO writers(name, writer_group, held) VALUES (?1, ?2, ?3)",
+                params![self.name, group, held],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_writer(&self, db: &Connection) -> Result<()> {
+        let row = db
+            .query_row(
+                "SELECT writer_group, held FROM writers WHERE name=?1",
+                [&self.name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        ensure!(
+            row.as_ref().map(|(g, held)| (g.as_str(), *held)) == self.writer(),
+            "writer fence disagrees with retained events"
+        );
+        Ok(())
+    }
+}
