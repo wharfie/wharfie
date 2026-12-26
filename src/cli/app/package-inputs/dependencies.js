@@ -55,10 +55,22 @@ export async function materializeDependencies(files, names, work) {
       `${LOCK_FILE} must use lockfileVersion 3. Run npm install --lockfile-version 3, then review the lock.`,
     );
   }
-  const root = lock.packages?.[''];
+  /**
+   * @param {unknown} map - Candidate dependency map.
+   * @param {string} key - Property name.
+   * @returns {unknown} - Own value only, never Object.prototype.
+   */
+  const own = (map, key) =>
+    map && typeof map === 'object' && Object.hasOwn(map, key)
+      ? /** @type {Record<string, unknown>} */ (map)[key]
+      : undefined;
+  const root = /** @type {Record<string, any> | undefined} */ (
+    own(lock.packages, '')
+  );
   const externals = names.map((name) => {
     const range =
-      manifest.dependencies?.[name] ?? manifest.optionalDependencies?.[name];
+      own(manifest.dependencies, name) ??
+      own(manifest.optionalDependencies, name);
     if (typeof range !== 'string') {
       throw new Error(
         `${name} is not in the dependencies of package.json. Add it with npm install.`,
@@ -66,13 +78,16 @@ export async function materializeDependencies(files, names, work) {
     }
     if (
       range !==
-      (root?.dependencies?.[name] ?? root?.optionalDependencies?.[name])
+      (own(root?.dependencies, name) ?? own(root?.optionalDependencies, name))
     ) {
       throw new Error(
         `package.json and ${LOCK_FILE} disagree about ${name}. Run npm install, then review the lock.`,
       );
     }
-    return { name, version: lock.packages[`node_modules/${name}`]?.version };
+    const locked = /** @type {Record<string, any> | undefined} */ (
+      own(lock.packages, `node_modules/${name}`)
+    );
+    return { name, version: locked?.version };
   });
 
   // The closure reader authenticates a private copy against this descriptor.

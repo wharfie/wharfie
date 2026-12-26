@@ -201,8 +201,19 @@ export function portableSource(text, file, embed) {
       node.type === 'Identifier' &&
       ['__dirname', '__filename'].includes(node.name) &&
       !(parent?.type === 'VariableDeclarator' && parent.id === node) &&
-      !(parent?.type === 'MemberExpression' && parent.property === node) &&
-      !(parent?.type === 'ObjectProperty' && parent.value !== node)
+      !(
+        ['MemberExpression', 'OptionalMemberExpression'].includes(
+          parent?.type,
+        ) &&
+        !parent.computed &&
+        parent.property === node
+      ) &&
+      !(
+        parent?.type === 'ObjectProperty' &&
+        !parent.computed &&
+        parent.key === node &&
+        parent.value !== node
+      )
     ) {
       location = node.name;
     }
