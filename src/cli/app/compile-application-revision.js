@@ -1101,8 +1101,9 @@ function findNativeModuleViolation(ast) {
         (parent.local === node || parent.imported === node)
       ) &&
       !(
+        parent &&
         ['MemberExpression', 'OptionalMemberExpression'].includes(
-          parent?.type,
+          parent.type,
         ) &&
         !parent.computed &&
         parent.property === node
