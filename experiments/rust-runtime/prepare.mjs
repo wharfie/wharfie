@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -24,23 +24,24 @@ const assets = {
   build: resolve('build.rs'),
   lock: resolve('Cargo.lock'),
   cargo: resolve('Cargo.toml'),
-  node: resolve('../../.nvmrc'),
-  main: resolve('src/main.rs'),
-  worker: resolve('src/worker.rs'),
-  resident: resolve('resident/src/lib.rs'),
   'resident-cargo': resolve('resident/Cargo.toml'),
-  host: resolve('resident/src/host.rs'),
-  operator: resolve('resident/src/operator.rs'),
-  scheduler: resolve('resident/src/scheduler.rs'),
-  transcript: resolve('resident/src/transcript.rs'),
-  ledger: resolve('resident/src/ledger.rs'),
-  queue: resolve('resident/src/ledger/queue.rs'),
-  signals: resolve('resident/src/ledger/signals.rs'),
-  effects: resolve('resident/src/ledger/effects.rs'),
-  destination: resolve('resident/src/ledger/destination.rs'),
-  reconcile: resolve('resident/src/ledger/reconcile.rs'),
-  image: resolve('src/node_image.rs'),
+  'sdk-cargo': resolve('../../sdk/rust/Cargo.toml'),
+  node: resolve('../../.nvmrc'),
 };
+// The resident takes its protocol rules from the Rust SDK.
+for (const [name, dir] of [
+  ['main', 'src'],
+  ['resident', 'resident/src'],
+  ['sdk', '../../sdk/rust/src'],
+]) {
+  for (const file of await readdir(dir, { recursive: true })) {
+    if (!file.endsWith('.rs')) continue;
+    const path = `${name}-${file.slice(0, -'.rs'.length)}`;
+    const id = path.replaceAll(/[/_]/g, '-');
+    assert.ok(!Object.hasOwn(assets, id), `${id} names two sources`);
+    assets[id] = resolve(dir, file);
+  }
+}
 
 // Resolve the public authoring API to this checkout while loading the app
 // definition, even when the example belongs to a separate npm workspace.

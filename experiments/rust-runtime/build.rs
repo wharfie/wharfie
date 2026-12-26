@@ -10,6 +10,8 @@ fn main() {
         "Cargo.lock",
         "../../bin/wharfie",
         "../../src",
+        "../../sdk/rust/Cargo.toml",
+        "../../sdk/rust/src",
         "../../package.json",
         "../../package-lock.json",
         "../../.nvmrc",
