@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fstatSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
@@ -23,6 +23,23 @@ const SIGNALS_IGNORED_BY_NODE = new Set(['SIGPIPE', 'SIGXFSZ']);
 const DESCRIPTOR_PATH = /\/(?:dev|proc\/self)\/fd\/(\d{1,3})$/u;
 
 /**
+ * Check whether a descriptor can be passed to a child without starting one.
+ * @param {number} descriptor - Open descriptor number.
+ * @returns {boolean} - Whether spawn accepts the descriptor.
+ */
+function canInheritDescriptor(descriptor) {
+  /** @type {('inherit'|'ignore')[]} */
+  const stdio = ['ignore', 'ignore', 'ignore'];
+  while (stdio.length <= descriptor) stdio.push('ignore');
+  stdio[descriptor] = 'inherit';
+  return (
+    /** @type {NodeJS.ErrnoException | undefined} */ (
+      spawnSync('/dev/null', [], { stdio }).error
+    )?.code !== 'EBADF'
+  );
+}
+
+/**
  * Start a program with the descriptors that its arguments name. Shells hand
  * over the pipe of a process substitution as a path such as /dev/fd/63, but
  * Node closes every descriptor after the standard streams.
@@ -35,14 +52,17 @@ const DESCRIPTOR_PATH = /\/(?:dev|proc\/self)\/fd\/(\d{1,3})$/u;
 function startProgram(executable, args, env, streams) {
   const options = { argv0: process.argv0, env };
   const stdio = [...streams];
+  /** @type {Set<number>} */
+  const descriptors = new Set();
   for (const argument of args) {
     const descriptor = Number(DESCRIPTOR_PATH.exec(argument)?.[1] ?? 0);
-    if (descriptor < streams.length) continue;
+    if (descriptor < streams.length || descriptors.has(descriptor)) continue;
     try {
       fstatSync(descriptor);
     } catch {
       continue; // The program reports a descriptor that is not open.
     }
+    descriptors.add(descriptor);
     while (stdio.length <= descriptor) stdio.push('ignore');
     stdio[descriptor] = 'inherit';
   }
@@ -50,9 +70,23 @@ function startProgram(executable, args, env, streams) {
     return spawn(executable, args, { ...options, stdio });
   } catch (error) {
     // The caller never opened it: the number belongs to Node's event loop,
-    // which macOS cannot pass on.
+    // which macOS cannot pass on. Keep every passable descriptor.
     if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EBADF') {
       throw error;
+    }
+    if (descriptors.size > 1) {
+      for (const descriptor of descriptors) {
+        if (!canInheritDescriptor(descriptor)) stdio[descriptor] = 'ignore';
+      }
+      try {
+        return spawn(executable, args, { ...options, stdio });
+      } catch (retryError) {
+        if (
+          /** @type {NodeJS.ErrnoException} */ (retryError).code !== 'EBADF'
+        ) {
+          throw retryError;
+        }
+      }
     }
     return spawn(executable, args, { ...options, stdio: streams });
   }

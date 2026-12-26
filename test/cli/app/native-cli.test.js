@@ -287,6 +287,34 @@ else {
     }
   });
 
+  it.each(
+    /** @type {['main'|'map', string][]} */ ([
+      ['main', 'cat'],
+      ['map', 'map-file'],
+    ]),
+  )(
+    'keeps caller descriptors when another argument names Node internal descriptors: %s',
+    async (role, command) => {
+      const file = path.join(root, 'substituted-with-internal-fds');
+      await fs.writeFile(file, '{"from":"shell"}');
+      const handle = await fs.open(file);
+      const internal = Array.from(
+        { length: 25 },
+        (_, index) => `/dev/fd/${index + 4}`,
+      );
+      try {
+        const result = run(role, [command, '/dev/fd/3', ...internal], {
+          extra: [handle.fd],
+        });
+        expect(result.status).toBe(0);
+        expect(result.stderr).toBe(role === 'main' ? 'done\n' : '');
+        expect(result.stdout).toBe('{"from":"shell"}');
+      } finally {
+        await handle.close();
+      }
+    },
+  );
+
   it('maps arguments to one JSON value in the caller directory', () => {
     const result = run('map', ['two words', '--flag']);
     expect(JSON.parse(result.stdout)).toEqual({

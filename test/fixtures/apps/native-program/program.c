@@ -72,7 +72,7 @@ static int run_mapper(int argc, char **argv) {
   if (!strcmp(kind, "map-duplicate")) return puts("{\"a\":1,\"a\":2}") < 0;
   if (!strcmp(kind, "map-two")) return puts("{}{}") < 0;
   if (!strcmp(kind, "map-empty")) return 0;
-  if (!strcmp(kind, "map-file") && argc == 3) return copy_input(argv[2]);
+  if (!strcmp(kind, "map-file") && argc >= 3) return copy_input(argv[2]);
   if (!strcmp(kind, "map-crash")) raise(SIGKILL);
   if (!strcmp(kind, "map-wait")) {
     for (;;) pause();
@@ -218,7 +218,7 @@ static int run_command(int argc, char **argv) {
   }
   if (!strcmp(kind, "terminal") && argc > 2) return run_terminal(argv + 2);
   if (!strcmp(kind, "cat")) {
-    int status = copy_input(argc == 3 ? argv[2] : NULL);
+    int status = copy_input(argc >= 3 ? argv[2] : NULL);
     if (!status) fputs("done\n", stderr);
     return status;
   }
