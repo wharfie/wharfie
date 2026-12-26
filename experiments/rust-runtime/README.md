@@ -7,7 +7,7 @@ application:
 
 | Application              | Runs its CLI, mapper and activities in | Executable | Extracts           |
 | ------------------------ | -------------------------------------- | ---------: | ------------------ |
-| Rust                     | The same executable                    |     3.3 MB | Nothing            |
+| Rust                     | The same executable                    |     3.4 MB | Nothing            |
 | JavaScript or TypeScript | Embedded Node                          |      43 MB | 119 MB Node binary |
 
 The sizes are for `steady-file` on arm64 macOS. Either way an activity is one
@@ -651,18 +651,18 @@ Node image. The inode and modification time matched across starts. Including
 both executables the logical total was 205,160,464 bytes. This is a disk
 check at admission, not a Linux memory measurement.
 
-Running the short workload separately on each packaged runtime on the same
-arm64 Mac gave these samples. The first Rust installation was **larger**;
-the second app reused the image. This host was under heavy concurrent build
-load, so these are smoke checks only. No Linux peak or latency conclusion
-follows from them.
+Running the short workload on each runtime on the same arm64 Mac gave these
+samples. The first `rust` installation was **larger** than `sea`; its second app
+reused the Node image. The host was also busy with other builds, so these are
+smoke checks only. No Linux peak or latency conclusion follows from them.
 
-| Runtime | One app (bytes) | Two apps (bytes) | 32 waits (RSS KiB) |
-| ------- | --------------: | ---------------: | -----------------: |
-| SEA     |     134,470,866 |      267,935,445 |             75,824 |
-| Rust    |     162,164,528 |      205,180,944 |              3,248 |
+| Runtime  | One app (bytes) | Two apps (bytes) | 32 waits (RSS KiB) |
+| -------- | --------------: | ---------------: | -----------------: |
+| `sea`    |     134,979,762 |      268,952,719 |             98,752 |
+| `rust`   |     162,340,896 |      205,533,680 |              4,048 |
+| `native` |       3,403,472 |        6,736,496 |              4,208 |
 
-Earlier foreground and worker measurements:
+Earlier foreground and worker measurements of `rust`:
 
 Bundled arm64 macOS release builds, Rust 1.100.1 and Node 24.13.1.
 Each v4 example executable measured 40.98 MiB. RSS is a `ps` sample while idle,
