@@ -14,11 +14,12 @@ const TARGET_DIR =
   process.env.CARGO_TARGET_DIR ?? path.join(import.meta.dirname, '../target');
 
 /**
- * @param {string} name - Executable built by `cargo build --workspace`.
+ * @param {string} name - Executable built by Cargo.
+ * @param {'debug'|'release'} [profile] - Build profile directory.
  * @returns {string} - Its absolute path.
  */
-export function program(name) {
-  return path.resolve(TARGET_DIR, 'debug', name);
+export function program(name, profile = 'debug') {
+  return path.resolve(TARGET_DIR, profile, name);
 }
 
 /**

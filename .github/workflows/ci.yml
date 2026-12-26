@@ -151,6 +151,11 @@ jobs:
         run: |
           cargo build --locked --workspace
           node --test --test-timeout=60000 tests/*.test.mjs
+      - name: package and resume the Rust SDK example on the Node resident
+        working-directory: sdk/rust
+        run: |
+          cargo build --locked --release --package steady-file-example
+          node --test --test-timeout=240000 tests/packaged.mjs
       - name: build and recover applications that contain no Node
         working-directory: experiments/rust-runtime
         run: |

@@ -2,10 +2,13 @@
 
 <img src="./docs/assets/beanie.svg" align="right" alt="" width="78">
 
-Wharfie turns a TypeScript or JavaScript CLI into an executable you can share.
+Wharfie turns a TypeScript, JavaScript or Rust CLI into an executable you can share.
 Run it with ordinary arguments, or give it a workflow and let a trusted Linux
 server keep that work running after you disconnect. The builder uses Node;
 the person running the executable doesn't need Node or your source tree.
+
+**Writing Rust?** Start with the [Rust guide](docs/guides/rust-applications.md)
+in a development checkout. The published preview below is for JS/TS.
 
 [Documentation](https://docs.wharfie.dev/) · [Published preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.17) · [CI](https://github.com/wharfie/wharfie/actions/workflows/ci.yml)
 
@@ -52,7 +55,8 @@ Use a [development checkout](docs/README.md#in-the-development-checkout) for
 these features. `v0.0.18` was tagged but never published; `v0.0.17` is still
 the [published preview](ROADMAP.md#release-state).
 
-- [Bring an existing CLI](docs/guides/existing-cli.md) with `wharfie app init` and optionally add a one-step workflow.
+- [Bring an existing JS or TS CLI](docs/guides/existing-cli.md) with `wharfie app init` and optionally add a one-step workflow.
+- [Package a native program](docs/guides/native-applications.md) with `wharfie.app.json`, including Rust activities alongside JS/TS.
 - [Inspect work and schedules](docs/guides/operator-status.md) with `status` or [check an unattended worker](docs/guides/operator-status.md#check-an-unattended-worker) with `doctor`.
 - [Back up and restore a stopped packaged app](docs/guides/backup-restore.md), [drain work before an update](docs/guides/graceful-updates.md), or [roll back a deployment](docs/guides/remote-recovery.md#roll-back-a-settled-deployment).
 

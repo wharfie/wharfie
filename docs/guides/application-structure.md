@@ -4,9 +4,11 @@ This guide follows the development checkout. The published v0.0.17 preview
 rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
 `overlap: 'coalesce'` in a manifest, and doesn't provide `runtime.helpers`.
 
-A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
+For Rust, start with the [Rust SDK](rust-applications.md). For other compiled
+programs or mixed applications, see [native applications](native-applications.md).
+
+A TypeScript or JavaScript application is an ordinary CLI plus a small
 `wharfie.app.js` manifest. Wharfie does not impose a generated project tree.
-For a compiled Rust, C or Go program, see [native applications](native-applications.md).
 Inside an ESM npm project where `@wharfie/wharfie` is installed, the smallest
 application-specific surface is two files:
 

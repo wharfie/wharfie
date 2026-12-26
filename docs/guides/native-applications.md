@@ -5,6 +5,11 @@ other language that produces a native executable. You describe it in one JSON
 file and write no JavaScript. The result is a single executable. The recipient
 needs no Node, compiler, original program or project checkout.
 
+For Rust, the [Rust SDK and example](rust-applications.md) handle the CLI,
+input mapper and activity protocol. The package described here embeds Node.
+The [Node-free Rust resident](../../experiments/rust-runtime/README.md#run-a-rust-application-without-node)
+is a separate experiment.
+
 This works in the development checkout, not the published v0.0.17 preview. You
 need Node 24.13.1 to build. Build on the platform you are targeting:
 

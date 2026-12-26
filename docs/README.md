@@ -1,6 +1,6 @@
 # Wharfie documentation
 
-Wharfie turns a TypeScript or JavaScript CLI into a portable executable, then
+Wharfie turns a TypeScript, JavaScript or Rust CLI into a portable executable, then
 lets that application run as a persistent service on a trusted Linux machine.
 
 **Start with [Build, share, and run a preview](guides/recipient-preview.md).**
@@ -21,7 +21,8 @@ was never published. Use the exact version or source commit when reporting resul
 | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Build a CLI, share it, and keep it running         | [Recipient preview](guides/recipient-preview.md)                                                |
 | Install the builder or matching AWS companion      | [Installation](guides/installation.md)                                                          |
-| Write your own application                         | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
+| Write a JS or TS application                      | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
+| Write a Rust application (development)             | [Rust SDK and worked example](guides/rust-applications.md)                                     |
 | Inspect and recover a crashed cloud deployment     | [Remote recovery](guides/remote-recovery.md)                                                    |
 | Operate an existing Linux service                  | [Single-host developer preview](guides/developer-preview.md)                                    |
 | Look up source and packaged commands (development) | [CLI and runtime reference](guides/cli-reference.md)                                            |
@@ -62,7 +63,7 @@ Use the [contributor toolchain](../contributing/contributing.md) and rebuild
 the application to get new packaged commands. `wharfie app` and `wharfie ops`
 run on the builder; `<app> wharfie …` runs the embedded operator.
 
-- [Write an application in Rust](guides/rust-applications.md) — build a CLI and typed activities with the Rust SDK. Packaging them needs a builder with native application support.
+- [Write an application in Rust](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo, then package them with the checkout's Node builder.
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
 - [Package a native program](guides/native-applications.md) — describe a compiled Rust, C or Go program in `wharfie.app.json` and ship one executable, with optional durable steps and no JavaScript. SDK authors can use the [activity protocol](guides/native-activity-protocol.md).
 - [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.

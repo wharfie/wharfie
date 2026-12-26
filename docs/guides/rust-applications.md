@@ -4,12 +4,27 @@ The Rust SDK in [`sdk/rust`](../../sdk/rust) turns one ordinary program into a
 Wharfie application. The program is the CLI, it maps CLI arguments to workflow
 input, and it runs the workflow's activities. You write no JavaScript.
 
-The SDK is in the development checkout. It isn't on crates.io or in the npm
-package. Packaging `wharfie.app.json` also needs a Wharfie builder with native
-application support. Without one you can still build, run and test the program.
+Use a development checkout. The SDK isn't on crates.io or in the npm package,
+and the published v0.0.17 preview can't package Rust apps. Build on the target
+platform: macOS on Apple silicon or glibc Linux on x64 or arm64. CI uses
+Rust 1.100.1.
 
-It targets macOS on Apple silicon and glibc Linux on x64 or arm64, and is
-tested with Rust 1.100.1. Build on the platform that will run the program.
+## Choose a host
+
+- **Default: package with Node.** Cargo builds your program. The checkout's
+  [native application builder](native-applications.md) bundles it with Node
+  in one executable. The recipient needs neither Node nor Cargo installed.
+  Use this path for schedules, webhooks, per-step deadlines, cancellation,
+  `status` and `doctor`. You can mix Rust and JS/TS activities. Native
+  packaging doesn't support `--self-deployable`.
+- **Experimental: [run without Node](#run-it-without-node).** Cargo builds a
+  single executable with the Rust resident and SQLite. It supports activities,
+  timers and signals, but has a 30-second activity watchdog and no schedules,
+  webhooks, step deadlines or writer groups. Each store requires the exact
+  executable revision that created it.
+
+Both paths use `wharfie-app`. Neither offers managed effects to Rust
+activities. Use separate data roots: you can't resume a run on the other host.
 
 ## Write the program
 
@@ -226,16 +241,44 @@ built for, so you can also write the file by hand. This one is for macOS:
 ```
 
 On Linux the target is `linux`, with `x64` or `arm64`, and also has
-`"libc": "glibc"`. With a builder that supports native applications, run
-`wharfie app package dist/steady-file --output-dir <new-directory> --json`.
+`"libc": "glibc"`.
+
+### Package and resume the example
+
+Use Node 24.13.1 and npm 11.12.0. Run `npm ci` at the repository root once.
+Then, from `sdk/rust`, use the builder in that checkout:
+
+```sh
+out="$(mktemp -d)"
+node ../../bin/wharfie app package dist/steady-file --output-dir "$out/package" --json > "$out/receipt.json"
+app="$(node -p 'require(process.argv[1]).artifacts[0].path' "$out/receipt.json")"
+export WHARFIE_DATA_ROOT="$out/state"
+echo before > "$out/sample"
+"$app" wharfie run --name check -- "$out/sample"
+```
+
+When you see `durable timer`, press Ctrl-C and wait for the command to exit.
+Change the file, then repeat the same command:
+
+```sh
+echo changed > "$out/sample"
+"$app" wharfie run --name check -- "$out/sample"
+```
+
+The first observation is retained. The second runs at the original deadline,
+and the result reports `"stable":false`. Repeating the command again returns
+the recorded result. For an abrupt kill, follow the
+[coordinator recovery procedure](../../src/cli/README.md#recover-a-local-coordinator)
+before resuming.
 
 ## Run it without Node
 
-A packaged application contains Node, which runs its workflows. An experiment
-replaces that with a [resident written in Rust](../../experiments/rust-runtime/README.md#run-a-rust-application-without-node).
 Return `wharfie_resident::run(app, manifest)` from `main` instead of
-`app.run()`, and Cargo builds one executable that contains the CLI, the durable
-workflows and their SQLite store. It needs neither the builder nor Node.
+`app.run()`. The [Node-free walkthrough](../../experiments/rust-runtime/README.md#run-a-rust-application-without-node)
+uses the same `steady-file` handlers and manifest, kills the host during the
+timer and resumes with an explicit takeover. If a host dies during an activity,
+inspect its transcript before [reconciling the attempt](../../experiments/rust-runtime/README.md#settle-an-activity-that-outlived-its-resident).
+Without trustworthy evidence the run stays `UNCERTAIN`.
 
 ## Add Rust to a JavaScript application
 
@@ -279,4 +322,12 @@ run from `sdk/rust` with Node 24.13.1, after `npm ci` at the repository root:
 cargo test --locked --workspace
 cargo build --locked --workspace
 node --test tests/*.test.mjs
+```
+
+To check the complete Node-hosted package, including the one-minute timer,
+resume and replay, run:
+
+```sh
+cargo build --locked --release --package steady-file-example
+node --test --test-timeout=240000 tests/packaged.mjs
 ```
