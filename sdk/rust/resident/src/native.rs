@@ -6,7 +6,7 @@ mod manifest;
 mod program;
 
 use crate::{
-    host::{Effects, Host, Identity, Launch, Runner, Start},
+    host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start},
     ledger::{Event, Request},
     operator::operate,
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
@@ -187,6 +187,20 @@ impl Host for Native {
         Ok(json!({
             "status": terminal["type"], "start": start, "terminal": terminal, "frames": frames,
         }))
+    }
+
+    fn health(&self, root: &Path) -> HostHealth {
+        let program_intact = Some(self.program.check().is_ok());
+        let disk_space_ok = absolute(root).ok().and_then(|abs| {
+            let existing = abs.ancestors().find(|path| path.is_dir())?;
+            let disk = statvfs(existing).ok()?;
+            let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+            Some(disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT)
+        });
+        HostHealth {
+            program_intact,
+            disk_space_ok,
+        }
     }
 }
 

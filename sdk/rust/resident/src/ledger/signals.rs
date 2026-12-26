@@ -1,4 +1,4 @@
-use super::{Event, Ledger, Phase, Run, Step, append, load, normalize_payload, publish};
+use super::{Event, Ledger, Phase, Run, Step, append, load_for_app, normalize_payload, publish};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
@@ -55,6 +55,14 @@ impl Ledger {
         let encoded = serde_json::to_string(&payload)?;
         ensure!(encoded.len() <= 64 * 1024, "signal exceeds 64 KiB");
         let tx = self.0.transaction_with_behavior(Immediate)?;
+        let active: String =
+            tx.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            active == self.1.revision_id,
+            "data root belongs to a different application revision"
+        );
         let previous: Option<(bool, String)> = tx
             .query_row(
                 "SELECT name=?2 AND signal_id=?3 AND payload=?4, receipt
@@ -72,7 +80,11 @@ impl Ledger {
 
         // The delivery decision and any resulting cursor change share the
         // same SQLite writer lock, even if the worker is currently offline.
-        let mut run = load(&tx, name)?.context("unknown run")?;
+        let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("unknown run")?;
+        ensure!(
+            run.request.revision_id == self.1.revision_id,
+            "run belongs to a different application revision"
+        );
         let now = crate::now_ms()?;
         let mut receipt = json!({
             "runId": run.request.run_id, "signalId": signal, "deliveryId": delivery_id,

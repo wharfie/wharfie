@@ -1,6 +1,6 @@
-use super::{Event, Ledger, Session, append, load, publish, started, writers};
+use super::{Event, Ledger, Session, append, load_for_app, publish, started, writers};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior::Immediate};
+use rusqlite::{OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 
 pub enum Work {
@@ -43,8 +43,8 @@ impl Ledger {
         service: Option<&crate::service::Service>,
     ) -> Result<i64> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        super::check_store(&tx)?;
-        writers::verify_holders(&tx)?;
+        super::check_store(&tx, &self.1, true)?;
+        writers::verify_holders(&tx, &self.1.app_id)?;
         let mut draining = false;
         let expected = if service.is_some() {
             // Only an earlier service can authorize automatic recovery. A
@@ -70,10 +70,11 @@ impl Ledger {
         let epoch = tx
             .query_row(
                 "UPDATE authority SET epoch=epoch+1, mode='RUNNING'
-                 WHERE (mode='IDLE' AND ?1 IS NULL)
-                    OR (mode IN ('RUNNING','DRAINING') AND epoch=?1)
+                 WHERE revision=?2
+                   AND ((mode='IDLE' AND ?1 IS NULL)
+                    OR (mode IN ('RUNNING','DRAINING') AND epoch=?1))
                  RETURNING epoch",
-                [expected],
+                params![expected, &self.1.revision_id],
                 |row| row.get(0),
             )
             .context("worker unavailable or stale takeover; check worker-status")?;
@@ -94,7 +95,12 @@ impl Ledger {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let now = crate::now_ms()?;
         for name in abandoned {
-            let mut run = load(&tx, &name)?.context("missing started run")?;
+            let mut run =
+                load_for_app(&tx, &name, &self.1.app_id)?.context("missing started run")?;
+            ensure!(
+                run.request.revision_id == self.1.revision_id,
+                "started run belongs to a different application revision"
+            );
             let event = run.interrupted(&tx);
             append(&tx, &mut run, event, now)?;
             publish(&tx, &mut run, now)?;
@@ -106,8 +112,8 @@ impl Ledger {
     pub fn request_stop(&self, epoch: i64) -> Result<()> {
         let changed = self.0.execute(
             "UPDATE authority SET mode='DRAINING'
-             WHERE epoch=?1 AND mode IN ('RUNNING','DRAINING')",
-            [epoch],
+             WHERE epoch=?1 AND mode IN ('RUNNING','DRAINING') AND revision=?2",
+            params![epoch, &self.1.revision_id],
         )?;
         ensure!(changed == 1, "stale or inactive worker");
         Ok(())
@@ -116,9 +122,9 @@ impl Ledger {
     pub fn release_worker(&self, epoch: i64) -> Result<()> {
         let changed = self.0.execute(
             "UPDATE authority SET mode='IDLE'
-             WHERE epoch=?1 AND mode='DRAINING'
+             WHERE epoch=?1 AND mode='DRAINING' AND revision=?2
                AND NOT EXISTS(SELECT 1 FROM pending WHERE phase='STARTED')",
-            [epoch],
+            params![epoch, &self.1.revision_id],
         )?;
         ensure!(changed == 1, "stale worker or outstanding attempts");
         Ok(())
@@ -126,7 +132,7 @@ impl Ledger {
 
     /// Whether this worker may claim an activity now.
     pub fn has_ready_work(&self, epoch: i64) -> Result<bool> {
-        Ok(writers::ready(&self.0, epoch)?.is_some())
+        Ok(writers::ready(&self.0, epoch, &self.1.revision_id)?.is_some())
     }
 
     // Advance at most one due timer and claim at most one activity per turn.
@@ -135,8 +141,9 @@ impl Ledger {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let mode: String = tx
             .query_row(
-                "SELECT mode FROM authority WHERE epoch=?1 AND mode IN ('RUNNING','DRAINING')",
-                [epoch],
+                "SELECT mode FROM authority
+                 WHERE epoch=?1 AND revision=?2 AND mode IN ('RUNNING','DRAINING')",
+                params![epoch, &self.1.revision_id],
                 |r| r.get(0),
             )
             .context("worker lost coordinator authority")?;
@@ -154,17 +161,25 @@ impl Ledger {
             .optional()?;
         let due = timer.as_ref().filter(|(_, due)| *due <= now);
         if let Some((name, _)) = due {
-            let mut run = load(&tx, name)?.context("missing timed run")?;
+            let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("missing timed run")?;
+            ensure!(
+                run.request.revision_id == self.1.revision_id,
+                "nonterminal run belongs to a different application revision"
+            );
             append(&tx, &mut run, Event::Fired, now)?;
             publish(&tx, &mut run, now)?;
         }
         if capacity {
             // Each successor goes to the back of the ready queue.
-            let name = writers::ready(&tx, epoch)?;
+            let name = writers::ready(&tx, epoch, &self.1.revision_id)?;
             if let Some(name) = name {
                 let mut session = Box::new(Session {
-                    run: load(&tx, &name)?.context("missing ready run")?,
+                    run: load_for_app(&tx, &name, &self.1.app_id)?.context("missing ready run")?,
                 });
+                ensure!(
+                    session.run.request.revision_id == self.1.revision_id,
+                    "nonterminal run belongs to a different application revision"
+                );
                 append(&tx, &mut session.run, started(&tx)?, now)?;
                 let frame = session.run.start_frame()?;
                 publish(&tx, &mut session.run, now)?;

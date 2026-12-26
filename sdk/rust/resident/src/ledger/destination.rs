@@ -254,3 +254,46 @@ pub(super) fn decide(control: &Connection, intent: &Intent, action: Action) -> R
     tx.commit()?;
     Ok(decision)
 }
+
+pub(crate) fn state_path_for(control: &Connection, app: &str) -> Result<std::path::PathBuf> {
+    Ok(Path::new(control.path().context("missing control path")?)
+        .with_file_name(format!("state-{app}.sqlite3")))
+}
+
+pub(crate) fn bound_store_id(control: &Connection) -> Result<Option<String>> {
+    Ok(control
+        .query_row("SELECT store_id FROM destination WHERE slot=1", [], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn verify_state_file(path: &Path, app: &str, expected_store_id: &str) -> Result<()> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let integrity: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    ensure!(
+        integrity == "ok",
+        "destination database integrity check failed: {integrity}"
+    );
+    let actual: String =
+        db.query_row("SELECT store_id FROM identity WHERE app=?1", [app], |r| {
+            r.get(0)
+        })?;
+    ensure!(
+        actual == expected_store_id,
+        "destination store identity mismatch"
+    );
+    Ok(())
+}
+
+pub(crate) fn open_state_rw(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    Ok(db)
+}

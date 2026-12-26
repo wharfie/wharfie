@@ -1,0 +1,695 @@
+//! Quiescent revision admission control and handoff for upgrades and rollback.
+//! Auxiliary tables are created via `CREATE TABLE IF NOT EXISTS`, preserving
+//! `PRAGMA user_version = 4` and keeping all prior run history immutable.
+use super::{Ledger, destination, inspect};
+use crate::host::Identity;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const ADMISSION_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS admission (
+        slot INTEGER PRIMARY KEY CHECK (slot = 1),
+        state TEXT NOT NULL CHECK (state IN ('OPEN', 'PAUSED')),
+        version INTEGER NOT NULL CHECK (version >= 0),
+        selected_revision TEXT,
+        paused_revision TEXT,
+        previous_revision TEXT,
+        updated_ms INTEGER NOT NULL,
+        CHECK ((state = 'OPEN') = (selected_revision IS NOT NULL AND paused_revision IS NULL)),
+        CHECK ((state = 'PAUSED') = (paused_revision IS NOT NULL AND selected_revision IS NULL))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS revision_handoffs (
+        version INTEGER PRIMARY KEY,
+        from_revision TEXT NOT NULL,
+        to_revision TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        observed_ms INTEGER NOT NULL
+    ) STRICT;";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthoritySnapshot {
+    pub revision: String,
+    pub epoch: i64,
+    pub mode: String,
+    pub owner: Option<String>,
+}
+
+impl AuthoritySnapshot {
+    pub fn is_idle(&self) -> bool {
+        self.mode == "IDLE" && self.owner.is_none()
+    }
+
+    pub fn to_json(&self, inspecting_revision: &str) -> Value {
+        json!({
+            "revisionId": self.revision,
+            "epoch": self.epoch,
+            "mode": self.mode,
+            "owner": self.owner,
+            "revisionMatches": self.revision == inspecting_revision,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionSnapshot {
+    pub state: String,
+    pub version: u64,
+    pub selected_revision: Option<String>,
+    pub paused_revision: Option<String>,
+    pub previous_revision: Option<String>,
+    pub handoff_count: usize,
+    pub updated_ms: u64,
+}
+
+impl AdmissionSnapshot {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "state": self.state,
+            "version": self.version,
+            "selectedRevisionId": self.selected_revision,
+            "pausedRevisionId": self.paused_revision,
+            "previousRevisionId": self.previous_revision,
+            "handoffCount": self.handoff_count,
+            "updatedAtUnixMs": self.updated_ms,
+        })
+    }
+}
+
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn read_authority(db: &Connection) -> Result<AuthoritySnapshot> {
+    let authority = db
+        .query_row(
+            "SELECT revision, epoch, mode, owner FROM authority WHERE slot=1",
+            [],
+            |row| {
+                Ok(AuthoritySnapshot {
+                    revision: row.get(0)?,
+                    epoch: row.get(1)?,
+                    mode: row.get(2)?,
+                    owner: row.get(3)?,
+                })
+            },
+        )
+        .context("missing store authority row")?;
+    ensure!(!authority.revision.is_empty(), "empty authority revision");
+    ensure!(authority.epoch >= 0, "negative authority epoch");
+    ensure!(
+        matches!(
+            authority.mode.as_str(),
+            "IDLE" | "FOREGROUND" | "RUNNING" | "DRAINING"
+        ),
+        "unknown authority mode {}",
+        authority.mode
+    );
+    ensure!(
+        (authority.mode == "FOREGROUND") == authority.owner.is_some(),
+        "inconsistent authority owner"
+    );
+    Ok(authority)
+}
+
+pub(crate) fn read_admission(
+    db: &Connection,
+    authority: &AuthoritySnapshot,
+) -> Result<AdmissionSnapshot> {
+    let handoff_count = if table_exists(db, "revision_handoffs")? {
+        db.query_row("SELECT count(*) FROM revision_handoffs", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    if !table_exists(db, "admission")? {
+        return Ok(AdmissionSnapshot {
+            state: "OPEN".into(),
+            version: 0,
+            selected_revision: Some(authority.revision.clone()),
+            paused_revision: None,
+            previous_revision: None,
+            handoff_count,
+            updated_ms: 0,
+        });
+    }
+    let row: Option<AdmissionSnapshot> = db
+        .query_row(
+            "SELECT state, version, selected_revision, paused_revision, previous_revision, updated_ms
+             FROM admission WHERE slot=1",
+            [],
+            |row| {
+                Ok(AdmissionSnapshot {
+                    state: row.get(0)?,
+                    version: row.get(1)?,
+                    selected_revision: row.get(2)?,
+                    paused_revision: row.get(3)?,
+                    previous_revision: row.get(4)?,
+                    handoff_count,
+                    updated_ms: row.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(snapshot) = row else {
+        return Ok(AdmissionSnapshot {
+            state: "OPEN".into(),
+            version: 0,
+            selected_revision: Some(authority.revision.clone()),
+            paused_revision: None,
+            previous_revision: None,
+            handoff_count,
+            updated_ms: 0,
+        });
+    };
+    match snapshot.state.as_str() {
+        "OPEN" => {
+            ensure!(
+                snapshot.selected_revision.as_deref() == Some(authority.revision.as_str())
+                    && snapshot.paused_revision.is_none(),
+                "admission open state disagrees with authority revision"
+            );
+        }
+        "PAUSED" => {
+            ensure!(
+                snapshot.paused_revision.as_deref() == Some(authority.revision.as_str())
+                    && snapshot.selected_revision.is_none(),
+                "admission paused state disagrees with authority revision"
+            );
+        }
+        other => anyhow::bail!("invalid admission state {other}"),
+    }
+    Ok(snapshot)
+}
+
+pub(crate) fn is_paused(db: &Connection) -> Result<bool> {
+    let authority = read_authority(db)?;
+    let admission = read_admission(db, &authority)?;
+    Ok(admission.state == "PAUSED")
+}
+
+pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<Value> {
+    let Some(mut ledger) = inspect::open_read_only_app_for(root, identity)? else {
+        return Ok(json!({
+            "schemaVersion": 1,
+            "kind": "wharfie.resident.admission-status",
+            "authority": "none",
+            "appId": identity.app_id,
+            "revisionId": identity.revision_id,
+            "observedAtUnixMs": now_ms,
+            "controlStore": "absent",
+            "state": "OPEN",
+            "version": 0,
+            "selectedRevisionId": Value::Null,
+            "pausedRevisionId": Value::Null,
+            "previousRevisionId": Value::Null,
+            "handoffCount": 0,
+            "updatedAtUnixMs": 0,
+            "recorded": Value::Null,
+            "quiescence": {
+                "quiescent": true,
+                "authorityIdle": true,
+                "runsQuiescent": true,
+                "readyForHandoff": false,
+                "totalRuns": 0,
+                "openOrUncertain": 0,
+                "nonterminal": 0,
+                "uncertain": 0,
+                "unsettledEffects": 0,
+                "blockers": [],
+                "blockersTruncated": false,
+            },
+        }));
+    };
+    let tx = ledger.0.transaction()?;
+    let authority = read_authority(&tx)?;
+    let admission = read_admission(&tx, &authority)?;
+    let scan = inspect::scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
+    let runs_quiescent = scan.runs_quiescent();
+    let authority_idle = authority.is_idle();
+    let quiescent = runs_quiescent && authority_idle;
+    let ready_for_handoff = admission.state == "PAUSED" && quiescent;
+    Ok(json!({
+        "schemaVersion": 1,
+        "kind": "wharfie.resident.admission-status",
+        "authority": "none",
+        "appId": identity.app_id,
+        "revisionId": identity.revision_id,
+        "observedAtUnixMs": now_ms,
+        "controlStore": "present",
+        "state": admission.state,
+        "version": admission.version,
+        "selectedRevisionId": admission.selected_revision,
+        "pausedRevisionId": admission.paused_revision,
+        "previousRevisionId": admission.previous_revision,
+        "handoffCount": admission.handoff_count,
+        "updatedAtUnixMs": admission.updated_ms,
+        "recorded": authority.to_json(&identity.revision_id),
+        "quiescence": scan.quiescence_json(&authority, ready_for_handoff),
+    }))
+}
+
+impl Ledger {
+    pub fn pause_admission(&mut self, expected_version: u64) -> Result<Value> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let authority = read_authority(&tx)?;
+        ensure!(
+            authority.revision == self.1.revision_id,
+            "data root belongs to a different application revision"
+        );
+        let current = read_admission(&tx, &authority)?;
+        ensure!(current.state == "OPEN", "admission is already paused");
+        ensure!(
+            current.version == expected_version,
+            "admission version mismatch (expected {}, actual {}); inspect admission status",
+            expected_version,
+            current.version
+        );
+        tx.execute_batch(ADMISSION_SCHEMA)?;
+        let next_version = current
+            .version
+            .checked_add(1)
+            .context("admission version overflow")?;
+        let now = crate::now_ms()?;
+        tx.execute(
+            "INSERT INTO admission
+                (slot, state, version, selected_revision, paused_revision, previous_revision, updated_ms)
+             VALUES (1, 'PAUSED', ?1, NULL, ?2, ?3, ?4)
+             ON CONFLICT(slot) DO UPDATE SET
+                state='PAUSED',
+                version=excluded.version,
+                selected_revision=NULL,
+                paused_revision=excluded.paused_revision,
+                updated_ms=excluded.updated_ms",
+            params![
+                next_version,
+                &self.1.revision_id,
+                &current.previous_revision,
+                now
+            ],
+        )?;
+        let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
+        let ready_for_handoff = scan.runs_quiescent() && authority.is_idle();
+        tx.commit()?;
+        Ok(json!({
+            "schemaVersion": 1,
+            "kind": "wharfie.resident.admission",
+            "action": "pause",
+            "appId": self.1.app_id,
+            "revisionId": self.1.revision_id,
+            "state": "PAUSED",
+            "version": next_version,
+            "selectedRevisionId": Value::Null,
+            "pausedRevisionId": self.1.revision_id,
+            "previousRevisionId": current.previous_revision,
+            "handoffCount": current.handoff_count,
+            "updatedAtUnixMs": now,
+            "recorded": authority.to_json(&self.1.revision_id),
+            "quiescence": scan.quiescence_json(&authority, ready_for_handoff),
+        }))
+    }
+
+    pub fn resume_admission(&mut self, expected_version: u64) -> Result<Value> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let authority = read_authority(&tx)?;
+        ensure!(
+            authority.revision == self.1.revision_id,
+            "data root belongs to a different application revision"
+        );
+        let current = read_admission(&tx, &authority)?;
+        ensure!(current.state == "PAUSED", "admission is not paused");
+        ensure!(
+            current.version == expected_version,
+            "admission version mismatch (expected {}, actual {}); inspect admission status",
+            expected_version,
+            current.version
+        );
+        ensure!(
+            current.paused_revision.as_deref() == Some(self.1.revision_id.as_str()),
+            "paused revision does not match this executable"
+        );
+        let next_version = current
+            .version
+            .checked_add(1)
+            .context("admission version overflow")?;
+        let now = crate::now_ms()?;
+        let changed = tx.execute(
+            "UPDATE admission
+             SET state='OPEN', version=?1, selected_revision=?2, paused_revision=NULL, updated_ms=?3
+             WHERE slot=1 AND state='PAUSED' AND version=?4 AND paused_revision=?2",
+            params![next_version, &self.1.revision_id, now, expected_version],
+        )?;
+        ensure!(changed == 1, "admission changed concurrently");
+        tx.commit()?;
+        Ok(json!({
+            "schemaVersion": 1,
+            "kind": "wharfie.resident.admission",
+            "action": "resume",
+            "appId": self.1.app_id,
+            "revisionId": self.1.revision_id,
+            "state": "OPEN",
+            "version": next_version,
+            "selectedRevisionId": self.1.revision_id,
+            "pausedRevisionId": Value::Null,
+            "previousRevisionId": current.previous_revision,
+            "handoffCount": current.handoff_count,
+            "updatedAtUnixMs": now,
+            "recorded": authority.to_json(&self.1.revision_id),
+        }))
+    }
+
+    /// Atomically hand off a paused, idle, fully quiescent store from
+    /// `from_revision` to this executable's revision.
+    ///
+    /// Bumps `authority.epoch` in addition to replacing `authority.revision` so
+    /// every stale writer from earlier epochs (including on a later rollback)
+    /// remains permanently fenced, while all historical runs stay immutable.
+    pub fn handoff_revision(
+        &mut self,
+        from_revision: &str,
+        expected_version: u64,
+    ) -> Result<Value> {
+        ensure!(!from_revision.is_empty(), "expected --from-revision");
+        ensure!(
+            from_revision != self.1.revision_id,
+            "candidate revision matches --from-revision; use admission resume instead"
+        );
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let authority = read_authority(&tx)?;
+        let current = read_admission(&tx, &authority)?;
+        ensure!(
+            current.state == "PAUSED",
+            "pause admission before revision handoff"
+        );
+        ensure!(
+            current.version == expected_version,
+            "admission version mismatch (expected {}, actual {}); inspect admission status",
+            expected_version,
+            current.version
+        );
+        ensure!(
+            current.paused_revision.as_deref() == Some(from_revision)
+                && authority.revision == from_revision,
+            "paused revision does not match --from-revision"
+        );
+        ensure!(
+            authority.is_idle(),
+            "stop the worker or foreground run before revision handoff (current mode: {})",
+            authority.mode
+        );
+        let now = crate::now_ms()?;
+        let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
+        let pending_count: usize =
+            tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
+        ensure!(
+            pending_count == 0 && scan.open_or_uncertain() == 0 && scan.unsettled_effects == 0,
+            "cannot hand off revision while {} open or uncertain run(s) remain (ready={}, started={}, timers={}, signals={}, uncertain={}, unsettledEffects={}); drain and reconcile first",
+            scan.open_or_uncertain(),
+            scan.ready,
+            scan.started,
+            scan.timers,
+            scan.signals,
+            scan.uncertain,
+            scan.unsettled_effects
+        );
+        ensure!(
+            scan.foreign_nonterminal == 0,
+            "cannot hand off revision with foreign nonterminal runs"
+        );
+        if let Some(store_id) = destination::bound_store_id(&tx)? {
+            let state_path = destination::state_path_for(&tx, &self.1.app_id)?;
+            destination::verify_state_file(&state_path, &self.1.app_id, &store_id)
+                .context("cannot hand off revision: bound destination store failed verification")?;
+        }
+        tx.execute_batch(ADMISSION_SCHEMA)?;
+        let next_epoch: i64 = tx
+            .query_row(
+                "UPDATE authority
+                 SET revision=?1, epoch=epoch+1
+                 WHERE slot=1 AND revision=?2 AND mode='IDLE' AND owner IS NULL
+                 RETURNING epoch",
+                params![&self.1.revision_id, from_revision],
+                |r| r.get(0),
+            )
+            .context("authority changed concurrently during revision handoff")?;
+        let next_version = current
+            .version
+            .checked_add(1)
+            .context("admission version overflow")?;
+        let changed = tx.execute(
+            "UPDATE admission
+             SET state='OPEN', version=?1, selected_revision=?2, paused_revision=NULL,
+                 previous_revision=?3, updated_ms=?4
+             WHERE slot=1 AND state='PAUSED' AND version=?5 AND paused_revision=?3",
+            params![
+                next_version,
+                &self.1.revision_id,
+                from_revision,
+                now,
+                expected_version
+            ],
+        )?;
+        ensure!(changed == 1, "admission changed concurrently");
+        tx.execute(
+            "INSERT INTO revision_handoffs (version, from_revision, to_revision, epoch, observed_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                next_version,
+                from_revision,
+                &self.1.revision_id,
+                next_epoch,
+                now
+            ],
+        )?;
+        let next_handoff_count = current.handoff_count + 1;
+        let next_authority = AuthoritySnapshot {
+            revision: self.1.revision_id.clone(),
+            epoch: next_epoch,
+            mode: "IDLE".into(),
+            owner: None,
+        };
+        tx.commit()?;
+        Ok(json!({
+            "schemaVersion": 1,
+            "kind": "wharfie.resident.admission",
+            "action": "handoff",
+            "appId": self.1.app_id,
+            "fromRevisionId": from_revision,
+            "revisionId": self.1.revision_id,
+            "state": "OPEN",
+            "version": next_version,
+            "epoch": next_epoch,
+            "selectedRevisionId": self.1.revision_id,
+            "pausedRevisionId": Value::Null,
+            "previousRevisionId": from_revision,
+            "handoffCount": next_handoff_count,
+            "updatedAtUnixMs": now,
+            "recorded": next_authority.to_json(&self.1.revision_id),
+            "quiescence": scan.quiescence_json(&next_authority, false),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{Event, Request, Work, load_for_app};
+
+    fn workflow_request(app_id: &str, revision_id: &str, name: &str) -> Result<Request> {
+        Ok(serde_json::from_value(json!({
+            "version": 4,
+            "appId": app_id,
+            "revisionId": revision_id,
+            "workflowId": "work",
+            "planId": format!("plan-{revision_id}"),
+            "runId": format!("run-{name}"),
+            "input": {"from": revision_id},
+            "steps": [{
+                "kind": "activity",
+                "id": "only",
+                "activity": "echo",
+                "invocationId": "inv-1",
+                "attemptId": format!("att-{name}"),
+                "input": {"kind": "workflow-input"},
+            }],
+        }))?)
+    }
+
+    #[test]
+    fn open_handles_are_strictly_fenced_across_upgrade_and_rollback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let v1 = Identity {
+            app_id: "ops-fence".into(),
+            revision_id: "rev-1".into(),
+        };
+        let v2 = Identity {
+            app_id: "ops-fence".into(),
+            revision_id: "rev-2".into(),
+        };
+
+        let mut v1_old = Ledger::open_with_identity(root.path(), true, v1.clone(), true)?;
+        let mut v1_admin = Ledger::open_with_identity(root.path(), false, v1.clone(), true)?;
+        let req1 = workflow_request(&v1.app_id, &v1.revision_id, "r1-job")?;
+        v1_old.enqueue("r1-job", req1.clone())?;
+
+        // Pause while work is still open; fresh admissions fail, handoff fails.
+        let paused = v1_admin.pause_admission(0)?;
+        assert_eq!(paused["version"], 1);
+        assert!(
+            v1_old
+                .enqueue(
+                    "blocked-new",
+                    workflow_request(&v1.app_id, &v1.revision_id, "blocked-new")?
+                )
+                .is_err()
+        );
+        let mut v2_handoff = Ledger::open_with_identity(root.path(), false, v2.clone(), false)?;
+        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+
+        // Drain the queued run on v1 while paused.
+        let old_epoch = v1_old.acquire_worker(None)?;
+        let Work::Attempt(mut session, _) = v1_old.next_work(old_epoch, true)? else {
+            anyhow::bail!("expected ready run")
+        };
+        // Handoff must refuse while STARTED and while worker is RUNNING.
+        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        v1_old.commit(
+            &mut session,
+            Event::Completed {
+                result: json!({"done": "v1"}),
+                logs: vec![],
+            },
+            100,
+        )?;
+        // Still refused while worker is RUNNING with 0 pending runs.
+        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        v1_old.request_stop(old_epoch)?;
+        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        v1_old.release_worker(old_epoch)?;
+
+        // Quiescent and IDLE: handoff succeeds and bumps epoch.
+        let switched = v2_handoff.handoff_revision("rev-1", 1)?;
+        assert_eq!(switched["version"], 2);
+        assert_eq!(switched["epoch"], old_epoch + 1);
+        let user_version: i64 = v2_handoff
+            .0
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(user_version, 4);
+
+        // Pre-handoff open v1 handle is strictly fenced on every write API.
+        assert!(
+            v1_old
+                .enqueue(
+                    "late-v1",
+                    workflow_request(&v1.app_id, &v1.revision_id, "late-v1")?
+                )
+                .is_err()
+        );
+        assert!(
+            v1_old
+                .start(
+                    "late-fg",
+                    workflow_request(&v1.app_id, &v1.revision_id, "late-fg")?
+                )
+                .is_err()
+        );
+        assert!(v1_old.acquire_worker(None).is_err());
+        assert!(v1_old.acquire_worker(Some(old_epoch)).is_err());
+        assert!(v1_old.request_stop(old_epoch).is_err());
+        assert!(v1_old.next_work(old_epoch, true).is_err());
+        assert!(v1_old.pause_admission(2).is_err());
+
+        // v2 runs work and commits its own run while v1 history stays immutable.
+        let mut v2_worker = Ledger::open_with_identity(root.path(), false, v2.clone(), true)?;
+        let req2 = workflow_request(&v2.app_id, &v2.revision_id, "r2-job")?;
+        let mut s2 = v2_worker.start("r2-job", req2)?;
+        v2_worker.begin_attempt(&mut s2, 200)?;
+        v2_worker.commit(
+            &mut s2,
+            Event::Completed {
+                result: json!({"done": "v2"}),
+                logs: vec![],
+            },
+            201,
+        )?;
+
+        // Roll back rev-2 -> rev-1 and verify old v1 epoch and v2 handles are both fenced.
+        v2_worker.pause_admission(2)?;
+        let mut v1_rollback = Ledger::open_with_identity(root.path(), false, v1.clone(), false)?;
+        let rolled = v1_rollback.handoff_revision("rev-2", 3)?;
+        assert_eq!(rolled["version"], 4);
+        assert!(rolled["epoch"].as_i64().unwrap() > s2.run.epoch);
+
+        // v2 handle is now fenced.
+        assert!(v2_worker.acquire_worker(None).is_err());
+        assert!(
+            v2_worker
+                .enqueue(
+                    "late-v2",
+                    workflow_request(&v2.app_id, &v2.revision_id, "late-v2")?
+                )
+                .is_err()
+        );
+        // Stale pre-upgrade v1 epoch is still fenced even after returning to rev-1.
+        assert!(v1_old.acquire_worker(Some(old_epoch)).is_err());
+        assert!(v1_old.next_work(old_epoch, true).is_err());
+        assert!(v1_old.request_stop(old_epoch).is_err());
+
+        // Both original runs stay immutable with their original revision IDs and outputs.
+        let r1_loaded = load_for_app(&v1_rollback.0, "r1-job", &v1.app_id)?.unwrap();
+        let r2_loaded = load_for_app(&v1_rollback.0, "r2-job", &v1.app_id)?.unwrap();
+        assert_eq!(r1_loaded.request.revision_id, "rev-1");
+        assert_eq!(r1_loaded.output()?, &json!({"done": "v1"}));
+        assert_eq!(r2_loaded.request.revision_id, "rev-2");
+        assert_eq!(r2_loaded.output()?, &json!({"done": "v2"}));
+
+        // Exact replay of r1-job succeeds on v1; conflicting v1 start for r2-job fails.
+        let replayed = v1_rollback.enqueue("r1-job", req1)?;
+        assert_eq!(replayed.output()?, &json!({"done": "v1"}));
+        assert!(
+            v1_rollback
+                .enqueue(
+                    "r2-job",
+                    workflow_request(&v1.app_id, &v1.revision_id, "r2-job")?
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_refuses_uncertain_run_even_when_pending_table_is_empty() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let v1 = Identity {
+            app_id: "ops-uncertain".into(),
+            revision_id: "rev-1".into(),
+        };
+        let v2 = Identity {
+            app_id: "ops-uncertain".into(),
+            revision_id: "rev-2".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, v1.clone(), true)?;
+        let mut session = db.start(
+            "lost",
+            workflow_request(&v1.app_id, &v1.revision_id, "lost")?,
+        )?;
+        db.begin_attempt(&mut session, 10)?;
+        db.abandon(&mut session, 11)?;
+
+        let pending_count: usize =
+            db.0.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
+        assert_eq!(pending_count, 0, "UNCERTAIN runs are removed from pending");
+
+        db.pause_admission(0)?;
+        let mut candidate = Ledger::open_with_identity(root.path(), false, v2, false)?;
+        let err = candidate
+            .handoff_revision("rev-1", 1)
+            .expect_err("must refuse handoff with UNCERTAIN run");
+        assert!(err.to_string().contains("uncertain=1"), "{err}");
+        Ok(())
+    }
+}

@@ -10,6 +10,13 @@ pub struct Identity {
     pub revision_id: String,
 }
 
+/// Read-only environment checks surfaced by `doctor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostHealth {
+    pub program_intact: Option<bool>,
+    pub disk_space_ok: Option<bool>,
+}
+
 /// What an operator asked to run.
 pub enum Start {
     /// The application maps its own CLI arguments to its durable workflow.
@@ -33,6 +40,11 @@ pub trait Host {
 
     /// Read one complete transcript and check it as strictly as a live one.
     fn evidence(&self, path: &Path) -> Result<Value>;
+
+    /// Perform read-only host checks without creating files in `root`.
+    fn health(&self, _root: &Path) -> HostHealth {
+        HostHealth::default()
+    }
 }
 
 /// Launches attempts for the resident that owns a store.

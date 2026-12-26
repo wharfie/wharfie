@@ -1,13 +1,17 @@
-mod destination;
+pub(crate) mod admission;
+pub(crate) mod destination;
 mod effects;
+pub(crate) mod inspect;
 mod queue;
 mod reconcile;
 mod retire;
 mod signals;
 mod writers;
 
+pub use admission::{AdmissionSnapshot, AuthoritySnapshot};
 pub use effects::Delivery;
 pub(crate) use effects::{RequestFrame, is_dispatchable as is_dispatchable_effect};
+pub use inspect::ListQuery;
 pub use queue::Work;
 pub use reconcile::Resolution;
 
@@ -26,7 +30,7 @@ pub fn identify(identity: Identity) {
     assert_eq!(*known, identity, "one process is one application revision");
 }
 
-fn identity() -> &'static Identity {
+pub(crate) fn identity() -> &'static Identity {
     IDENTITY.get().expect("identify the application first")
 }
 
@@ -223,6 +227,7 @@ pub struct Run {
     log_count: usize,
     effects: Vec<effects::Effect>,
     reconciliations: BTreeMap<String, String>,
+    last_observed_ms: Option<u64>,
 }
 
 // A value that fits the wire parser can still exceed its recursion limit
@@ -279,14 +284,14 @@ fn normalize_numbers(value: &mut Value) -> Result<()> {
 }
 
 impl Run {
-    fn new(name: &str, mut request: Request) -> Result<Self> {
+    fn from_stored(name: &str, mut request: Request, expected_app_id: &str) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
         ensure!(
             request.version == 4
-                && request.revision_id == identity().revision_id
-                && request.app_id == app_id(),
-            "workflow version or revision mismatch"
+                && !request.revision_id.is_empty()
+                && request.app_id == expected_app_id,
+            "workflow version or app mismatch"
         );
         ensure!(
             (1..=64).contains(&request.steps.len()),
@@ -329,7 +334,16 @@ impl Run {
             log_count: 0,
             effects: vec![],
             reconciliations: BTreeMap::new(),
+            last_observed_ms: None,
         })
+    }
+
+    fn new(name: &str, request: Request, expected: &Identity) -> Result<Self> {
+        ensure!(
+            request.revision_id == expected.revision_id,
+            "workflow version or revision mismatch"
+        );
+        Self::from_stored(name, request, &expected.app_id)
     }
 
     pub fn name(&self) -> &str {
@@ -361,11 +375,23 @@ impl Run {
         self.outputs.get(id).context("missing final output")
     }
 
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         matches!(
             self.phase,
             Phase::Completed | Phase::Failed { .. } | Phase::Uncertain | Phase::Retired { .. }
         )
+    }
+
+    pub(crate) fn is_open_or_uncertain(&self) -> bool {
+        !self.stopped() || matches!(self.phase, Phase::Uncertain)
+    }
+
+    pub(crate) fn has_unsettled_effect(&self) -> bool {
+        self.effects.iter().any(|effect| effect.decision.is_none())
+    }
+
+    pub(crate) fn last_observed_ms(&self) -> Option<u64> {
+        self.last_observed_ms
     }
 
     fn finish_step(&mut self, id: String, output: Value) -> Result<Phase> {
@@ -510,11 +536,12 @@ impl Run {
             }
             _ => bail!("invalid workflow transition at step {}", self.cursor),
         };
+        self.last_observed_ms = Some(observed_ms);
         self.seq += 1;
         Ok(())
     }
 
-    fn status(&self) -> &'static str {
+    pub(crate) fn status(&self) -> &'static str {
         match self.phase {
             Phase::Ready => "READY",
             Phase::Started => "STARTED",
@@ -527,7 +554,7 @@ impl Run {
         }
     }
 
-    fn due_ms(&self) -> Option<u64> {
+    pub(crate) fn due_ms(&self) -> Option<u64> {
         match self.phase {
             Phase::Waiting { due_ms } => Some(due_ms),
             _ => None,
@@ -583,9 +610,9 @@ pub struct Session {
     pub run: Run,
 }
 
-pub struct Ledger(Connection);
+pub struct Ledger(pub(crate) Connection, pub(crate) Identity);
 
-pub fn database_path(root: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn database_path_for(root: &Path, app: &str) -> Result<std::path::PathBuf> {
     // SQLite's NOFOLLOW checks every component, including macOS's /var
     // alias. Resolve the caller's root but refuse links inside our store.
     let dir = root.canonicalize()?.join("rust-demo");
@@ -593,10 +620,18 @@ pub fn database_path(root: &Path) -> Result<std::path::PathBuf> {
         !dir.join("control.sqlite3").try_exists()?,
         "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
     );
-    Ok(dir.join(format!("app-{}.sqlite3", app_id())))
+    Ok(dir.join(format!("app-{app}.sqlite3")))
 }
 
-fn load(db: &Connection, name: &str) -> Result<Option<Run>> {
+pub fn database_path(root: &Path) -> Result<std::path::PathBuf> {
+    database_path_for(root, app_id())
+}
+
+pub(crate) fn load_for_app(
+    db: &Connection,
+    name: &str,
+    expected_app_id: &str,
+) -> Result<Option<Run>> {
     let request: Option<String> = db
         .query_row("SELECT request FROM runs WHERE name=?1", [name], |r| {
             r.get(0)
@@ -605,7 +640,7 @@ fn load(db: &Connection, name: &str) -> Result<Option<Run>> {
     let Some(request) = request else {
         return Ok(None);
     };
-    let mut run = Run::new(name, serde_json::from_str(&request)?)?;
+    let mut run = Run::from_stored(name, serde_json::from_str(&request)?, expected_app_id)?;
     let mut statement = db.prepare(
         "SELECT seq, epoch, step, observed_ms, event FROM events WHERE name=?1 ORDER BY seq",
     )?;
@@ -697,25 +732,38 @@ fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
     Ok(())
 }
 
-fn check_store(db: &Connection) -> Result<()> {
+pub(crate) fn check_schema_version(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version == 4,
         "incompatible store: use its original executable or a fresh WHARFIE_DATA_ROOT"
     );
+    Ok(())
+}
+
+fn check_store(db: &Connection, expected: &Identity, require_revision: bool) -> Result<()> {
+    check_schema_version(db)?;
     let revision: String =
         db.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
             r.get(0)
         })?;
-    ensure!(
-        revision == identity().revision_id,
-        "data root belongs to a different application revision"
-    );
+    ensure!(!revision.is_empty(), "missing authority revision");
+    if require_revision {
+        ensure!(
+            revision == expected.revision_id,
+            "data root belongs to a different application revision"
+        );
+    }
     Ok(())
 }
 
 impl Ledger {
-    pub fn open(root: &Path, create: bool) -> Result<Self> {
+    pub(crate) fn open_with_identity(
+        root: &Path,
+        create: bool,
+        expected: Identity,
+        require_revision: bool,
+    ) -> Result<Self> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         if create {
             fs::DirBuilder::new()
@@ -724,7 +772,8 @@ impl Ledger {
                 .create(root.join("rust-demo"))?;
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let mut db = Connection::open_with_flags(database_path(root)?, flags)?;
+        let mut db =
+            Connection::open_with_flags(database_path_for(root, &expected.app_id)?, flags)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         if create {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -738,13 +787,21 @@ impl Ledger {
                 tx.execute_batch(writers::SCHEMA)?;
                 tx.execute(
                     "INSERT INTO authority VALUES (1, ?1, 0, 'IDLE', NULL)",
-                    [&identity().revision_id],
+                    [&expected.revision_id],
                 )?;
             }
             tx.commit()?;
         }
-        check_store(&db)?;
-        Ok(Self(db))
+        check_store(&db, &expected, require_revision)?;
+        Ok(Self(db, expected))
+    }
+
+    pub fn open(root: &Path, create: bool) -> Result<Self> {
+        Self::open_with_identity(root, create, identity().clone(), true)
+    }
+
+    pub(crate) fn open_for_handoff(root: &Path) -> Result<Self> {
+        Self::open_with_identity(root, false, identity().clone(), false)
     }
 
     pub fn read_only(root: &Path) -> Result<Self> {
@@ -758,7 +815,13 @@ impl Ledger {
     pub fn inspect(root: &Path, name: &str) -> Result<Run> {
         let mut db = Self::read_only(root)?;
         let tx = db.0.transaction()?;
-        load(&tx, name)?.context("unknown run")
+        load_for_app(&tx, name, &db.1.app_id)?.context("unknown run")
+    }
+
+    pub fn inspect_any_revision(root: &Path, name: &str) -> Result<Run> {
+        let mut db = inspect::open_read_only_app_for(root, identity())?.context("unknown run")?;
+        let tx = db.0.transaction()?;
+        load_for_app(&tx, name, &db.1.app_id)?.context("unknown run")
     }
 
     pub fn start(&mut self, name: &str, request: Request) -> Result<Session> {
@@ -773,7 +836,15 @@ impl Ledger {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(run) = load(&tx, name)? {
+        let active: String =
+            tx.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            active == self.1.revision_id,
+            "data root belongs to a different application revision"
+        );
+        if let Some(run) = load_for_app(&tx, name, &self.1.app_id)? {
             ensure!(
                 run.request == request,
                 "run name conflicts with retained input or plan"
@@ -784,24 +855,31 @@ impl Ledger {
             );
             return Ok(Session { run });
         }
+        ensure!(
+            !admission::is_paused(&tx)?,
+            "admission is paused; resume or complete revision handoff"
+        );
         if !queued {
             writers::check_foreground(&tx, &request)?;
         }
-        let mut run = Run::new(name, request)?;
+        let mut run = Run::new(name, request, &self.1)?;
         tx.execute(
             "INSERT INTO runs VALUES (?1, ?2)",
             params![name, serde_json::to_string(&run.request)?],
         )?;
         run.epoch = if queued {
-            tx.query_row("SELECT epoch FROM authority WHERE owner IS NULL", [], |r| {
-                r.get(0)
-            })
+            tx.query_row(
+                "SELECT epoch FROM authority WHERE owner IS NULL AND revision=?1",
+                [&self.1.revision_id],
+                |r| r.get(0),
+            )
             .context("a foreground run holds this store")?
         } else {
             tx.query_row(
                 "UPDATE authority SET epoch=epoch+1, mode='FOREGROUND', owner=?1
-                 WHERE mode='IDLE' AND NOT EXISTS(SELECT 1 FROM pending) RETURNING epoch",
-                [name],
+                 WHERE mode='IDLE' AND revision=?2 AND NOT EXISTS(SELECT 1 FROM pending)
+                 RETURNING epoch",
+                params![name, &self.1.revision_id],
                 |r| r.get(0),
             )
             .context("store is busy; use start to enqueue work for a worker")?
@@ -815,11 +893,16 @@ impl Ledger {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut run = load(&tx, name)?.context("unknown run")?;
+        let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("unknown run")?;
+        ensure!(
+            run.request.revision_id == self.1.revision_id,
+            "run belongs to a different application revision"
+        );
         run.epoch = tx
             .query_row(
-                "UPDATE authority SET epoch=epoch+1 WHERE owner=?1 AND epoch=?2 RETURNING epoch",
-                params![name, expected],
+                "UPDATE authority SET epoch=epoch+1
+                 WHERE owner=?1 AND epoch=?2 AND revision=?3 RETURNING epoch",
+                params![name, expected, &self.1.revision_id],
                 |r| r.get(0),
             )
             .context("stale or inactive coordinator; inspect again")?;
@@ -829,7 +912,16 @@ impl Ledger {
 
     pub fn refresh(&mut self, session: &mut Session) -> Result<()> {
         let tx = self.0.transaction()?;
-        let latest = load(&tx, &session.run.name)?.context("unknown run")?;
+        let active: String =
+            tx.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            active == self.1.revision_id,
+            "stale coordinator; data root belongs to a different application revision"
+        );
+        let latest =
+            load_for_app(&tx, &session.run.name, &self.1.app_id)?.context("unknown run")?;
         ensure!(latest.epoch == session.run.epoch, "stale coordinator");
         session.run = latest;
         Ok(())
@@ -856,6 +948,10 @@ impl Ledger {
     ) -> Result<()> {
         // Publish the next cursor only after SQLite commits the events and queue.
         let mut run = session.run.clone();
+        ensure!(
+            run.request.revision_id == self.1.revision_id,
+            "run belongs to a different application revision"
+        );
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -864,8 +960,9 @@ impl Ledger {
         let current: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM authority, pending
              WHERE (owner=?1 OR mode IN ('RUNNING', 'DRAINING')) AND epoch=?2
+               AND authority.revision=?4
                AND pending.name=?1 AND pending.seq=?3)",
-            params![run.name, run.epoch, run.seq],
+            params![run.name, run.epoch, run.seq, &self.1.revision_id],
             |r| r.get(0),
         )?;
         ensure!(current, "stale coordinator; ledger mutation rejected");

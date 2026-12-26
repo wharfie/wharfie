@@ -22,6 +22,15 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON
 <app> wharfie inspect --name NAME
 <app> wharfie output --name NAME
+<app> wharfie status [--json]
+<app> wharfie list [--limit N] [--cursor TOKEN] [--status STATUS] [--revision REV] [--json]
+<app> wharfie doctor [--require-worker] [--json]
+<app> wharfie admission status [--json]
+<app> wharfie admission pause --if-version VERSION [--json]
+<app> wharfie admission resume --if-version VERSION [--json]
+<app> wharfie admission handoff --from-revision REV --if-version VERSION [--json]
+<app> wharfie backup --file PATH --confirm-stopped --confirm-sensitive-output [--json]
+<app> wharfie restore --file PATH --manifest-sha256 SHA256 --confirm-source-fenced [--json]
 <app> wharfie resume --name NAME --takeover EPOCH
 <app> wharfie reconcile --name NAME --reconciliation-id ID --evidence-file PATH --confirm-runner-stopped
 <app> wharfie reconcile-effect --name NAME --effect-id ID --reconciliation-id ID --confirm-runner-stopped
@@ -110,6 +119,9 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     let root = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context(USAGE)?);
     ensure!(!root.as_os_str().is_empty(), "{USAGE}");
     ledger::identify(host.identity());
+    if let Some(code) = crate::ops::try_dispatch(host, &root, args)? {
+        return Ok(code);
+    }
     match args {
         [cmd, options @ ..] if cmd == "worker" => {
             scheduler::serve(host, &root, options, false)?;
@@ -145,7 +157,7 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     let mut db;
     let runner;
     let mut session = match (command.as_str(), rest) {
-        ("inspect", []) => return report(&Ledger::inspect(&root, name)?, false),
+        ("inspect", []) => return report(&Ledger::inspect_any_revision(&root, name)?, false),
         ("output", []) => return report(&Ledger::inspect(&root, name)?, true),
         ("retire-unknown", [flag, path, stopped, helpers, missing])
             if flag == "--decision-file"

@@ -16,7 +16,7 @@ pub(super) const SCHEMA: &str = "
 // An uncertain writer has no pending row. Replaying only the queue on
 // restart could therefore turn a missing projection into permission to
 // write. Look up unresolved attempts independently from the event log.
-pub(super) fn verify_holders(db: &Connection) -> Result<()> {
+pub(super) fn verify_holders(db: &Connection, app: &str) -> Result<()> {
     let mut statement = db.prepare(
         "SELECT name FROM writers WHERE held=1
          UNION SELECT e.name FROM events e WHERE json_extract(e.event,'$.type')='uncertain'
@@ -24,23 +24,23 @@ pub(super) fn verify_holders(db: &Connection) -> Result<()> {
              AND later.seq>e.seq AND json_extract(later.event,'$.type') IN ('retired','reconciled'))",
     )?;
     for name in statement.query_map([], |row| row.get::<_, String>(0))? {
-        super::load(db, &name?)?.context("writer fence without a retained run")?;
+        super::load_for_app(db, &name?, app)?.context("writer fence without a retained run")?;
     }
     Ok(())
 }
 
 /// Skip fenced writers without blocking unrelated work. Repeat this selection
 /// under the claim transaction after launching a child.
-pub(super) fn ready(db: &Connection, epoch: i64) -> Result<Option<String>> {
+pub(super) fn ready(db: &Connection, epoch: i64, revision: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT p.name FROM pending p
          LEFT JOIN writers w ON w.name=p.name
          WHERE p.phase='READY'
-           AND EXISTS(SELECT 1 FROM authority WHERE mode='RUNNING' AND epoch=?1)
+           AND EXISTS(SELECT 1 FROM authority WHERE mode='RUNNING' AND epoch=?1 AND revision=?2)
            AND NOT EXISTS(SELECT 1 FROM writers h WHERE h.writer_group=w.writer_group AND h.held=1)
          ORDER BY p.due_ms, p.rowid LIMIT 1",
-            [epoch],
+            params![epoch, revision],
             |r| r.get(0),
         )
         .optional()?)
@@ -49,7 +49,7 @@ pub(super) fn ready(db: &Connection, epoch: i64) -> Result<Option<String>> {
 // A foreground session holds exclusive authority. Refuse before installing
 // a run that would wait forever for an offline reconciliation.
 pub(super) fn check_foreground(db: &Connection, request: &Request) -> Result<()> {
-    verify_holders(db)?;
+    verify_holders(db, &request.app_id)?;
     for step in &request.steps {
         if let Step::Activity {
             writer_group: Some(group),

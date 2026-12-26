@@ -1,6 +1,6 @@
 //! Operator retirement ends scheduling without inventing a result. It is
 //! distinct from transcript reconciliation and never grants a retry.
-use super::{Event, Ledger, Phase, Run, Step, append, check_store, load, publish};
+use super::{Event, Ledger, Phase, Run, Step, append, check_store, load_for_app, publish};
 use anyhow::{Context, Result, ensure};
 use rusqlite::TransactionBehavior::Immediate;
 use rustix::fs::{Mode, OFlags, open};
@@ -91,8 +91,9 @@ impl Ledger {
     pub(crate) fn retire_unknown(&mut self, name: &str, path: &Path) -> Result<Value> {
         let decision = Retirement::read(path)?;
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        check_store(&tx)?;
-        let mut run = load(&tx, name)?.context("unknown run")?;
+        check_store(&tx, &self.1, true)?;
+        let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("unknown run")?;
+        ensure!(run.request.revision_id == self.1.revision_id, "retirement requires the original revision");
         if let Phase::Retired {
             decision: previous, ..
         } = &run.phase

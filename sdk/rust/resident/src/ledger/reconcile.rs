@@ -1,4 +1,4 @@
-use super::{Event, Ledger, Phase, Run, append, destination, load, publish};
+use super::{Event, Ledger, Phase, Run, append, destination, load_for_app, publish};
 use anyhow::{Context, Result, ensure};
 use rusqlite::TransactionBehavior::Immediate;
 use serde_json::{Value, json};
@@ -26,7 +26,19 @@ impl Ledger {
             Resolution::Evidence(evidence) => destination::digest(evidence)?,
         };
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        let mut run = load(&tx, name)?.context("unknown run")?;
+        let active: String =
+            tx.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            active == self.1.revision_id,
+            "data root belongs to a different application revision"
+        );
+        let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("unknown run")?;
+        ensure!(
+            run.request.revision_id == self.1.revision_id,
+            "run belongs to a different application revision"
+        );
         let changed = if let Some(previous) = run.reconciliations.get(id) {
             ensure!(
                 *previous == fingerprint,
@@ -39,9 +51,11 @@ impl Ledger {
                 "run is not uncertain"
             );
             let epoch: i64 = tx
-                .query_row("SELECT epoch FROM authority WHERE mode='IDLE'", [], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT epoch FROM authority WHERE mode='IDLE' AND revision=?1",
+                    [&self.1.revision_id],
+                    |r| r.get(0),
+                )
                 .context("stop the worker before reconciliation")?;
             ensure!(epoch >= run.epoch, "authority behind history");
             run.epoch = epoch;
