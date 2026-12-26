@@ -258,11 +258,12 @@ function createStripInputSourceMapCommentsPlugin() {
               ],
             };
           }
-          const comments = (ast.comments ?? []).filter(
-            (comment) =>
-              typeof comment.start === 'number' &&
-              typeof comment.end === 'number' &&
-              /^[@#]\s*sourceMappingURL=/u.test(comment.value),
+          const comments = (ast.comments ?? []).flatMap((comment) =>
+            typeof comment.start === 'number' &&
+            typeof comment.end === 'number' &&
+            /^[@#]\s*sourceMappingURL=/u.test(comment.value)
+              ? [{ start: comment.start, end: comment.end }]
+              : [],
           );
           if (!comments.length) return null;
           let sanitized = contents;
