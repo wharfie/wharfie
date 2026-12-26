@@ -59,6 +59,7 @@ jest.setTimeout(60_000);
 
 const appId = 'catalog';
 const minute = 60_000;
+const hour = 60 * minute;
 const noon = Date.UTC(2026, 10, 25, 12);
 const target = Object.freeze({
   nodeVersion: '24.13.1',
@@ -1201,20 +1202,28 @@ describe('scheduled workload identity', () => {
 
   // The history scan follows creation order, so neither order may matter.
   test.each([
-    ['creation time', { createdAt: 1 }, { createdAt: 2 }],
-    ['finish on a creation tie', { finishedAt: 5 }, { finishedAt: 6 }],
+    ['creation time', { createdAt: noon + 1 }, { createdAt: noon + 2 }],
+    [
+      'finish on a creation tie',
+      { finishedAt: noon + hour },
+      { finishedAt: noon + hour + 1 },
+    ],
     ['the worse outcome on an exact tie', {}, { status: 'FAILED' }],
     [
       'the scheduled minute after the clock was set back',
-      { scheduledAt: noon, createdAt: 4 },
-      { scheduledAt: noon + minute, createdAt: 3 },
+      { scheduledAt: noon, createdAt: noon + 4 * minute },
+      { scheduledAt: noon + minute, createdAt: noon + 3 * minute },
     ],
   ])('selects the newest run by %s', async (_label, older, newer) => {
     const bindings = resolveManifestScheduleBindings(calendar.execution);
     const { scheduleId, workflowId, planId, definitionId } = bindings[0];
     /** @param {string} runId @param {{createdAt?: number, finishedAt?: number, scheduledAt?: number, status?: string}} run */
     const state = (runId, run) => {
-      const { createdAt = 1, finishedAt = 5, status = 'COMPLETED' } = run;
+      const {
+        createdAt = noon + 1,
+        finishedAt = noon + hour,
+        status = 'COMPLETED',
+      } = run;
       const cause = {
         scheduleId,
         definitionId,
@@ -1252,12 +1261,12 @@ describe('scheduled workload identity', () => {
       for (const run of order)
         await observeWorkloadRun(scan, run, async () => report(1)());
       expect(
-        summarizeWorkloads(scan, noon).find(
+        summarizeWorkloads(scan, noon + 2 * hour).find(
           (row) => row.scheduleId === scheduleId,
         ),
       ).toMatchObject({
         lastRunId: 'newer',
-        lastFinishedAt: 'finishedAt' in newer ? newer.finishedAt : 5,
+        lastFinishedAt: 'finishedAt' in newer ? newer.finishedAt : noon + hour,
       });
     }
   });

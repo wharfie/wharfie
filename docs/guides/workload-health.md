@@ -154,7 +154,7 @@ first match wins:
 
 "Newest" means started last: by scheduled minute for a schedule, and by
 acceptance time otherwise. An older run that finishes late doesn't replace a
-newer result.
+newer result. If two runs started together, the worse outcome counts.
 
 With `--json`, each `workloads[]` row has these fields. Times are Unix
 milliseconds, and every field is always present:
@@ -217,11 +217,11 @@ After an upgrade, allow time for one run to finish before you alert on
   doesn't prune run history. If records are removed, the state comes from what
   is left and is never filled in.
 - **A clock that moves backwards** shows `unknown` until the clock passes the
-  recorded finish. A run recorded as finishing before it started stays
-  `unknown` until a newer run finishes. Runs have no shared order besides
-  their recorded start, so if the clock was set back between two runs, the
-  earlier one can still count as newer. Schedules are safer here because they
-  compare scheduled minutes.
+  recorded finish. A run recorded as finishing before it started, or as
+  created before its scheduled minute, stays `unknown` until a newer run
+  finishes. Runs have no shared order besides their recorded start, so if the
+  clock was set back between two runs, the earlier one can still count as
+  newer. Schedules are safer here because they compare scheduled minutes.
 
 ## Privacy and cost
 
