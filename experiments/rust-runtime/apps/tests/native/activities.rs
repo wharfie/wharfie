@@ -3,7 +3,7 @@ use crate::{
     STEADY, TYPED,
     support::{Gate, Sandbox, wait},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs, os::unix::process::CommandExt, path::Path, process::Command, thread, time::Duration,
@@ -125,11 +125,23 @@ fn a_program_that_cannot_reach_its_activities_starts_nothing() -> Result<()> {
     Ok(())
 }
 
+// Only the copy process may hold the executable open for writing. Otherwise a
+// parallel test can fork with that descriptor and Linux can reject our exec
+// with ETXTBSY even after fs::copy has returned.
+fn copy_program(source: &str, destination: &Path) -> Result<()> {
+    let status = Command::new("cp").arg(source).arg(destination).status()?;
+    ensure!(
+        status.success(),
+        "copy {source} to {destination:?}: {status}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_changed_program_must_reach_an_activity_again() -> Result<()> {
     let mut app = Sandbox::new(TYPED)?;
     let installed = app.path("installed");
-    fs::copy(TYPED, &installed)?;
+    copy_program(TYPED, &installed)?;
     app.program = installed.clone();
     let worker = app.worker(&[])?;
     app.start("first", "fixed", Value::Null)?;
@@ -295,7 +307,7 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
     let mut app = Sandbox::new(TYPED)?;
     let gate = Gate::new()?;
     let installed = app.path("installed");
-    fs::copy(TYPED, &installed)?;
+    copy_program(TYPED, &installed)?;
     app.program = installed.clone();
     let first = app.start("first", "gated", gate.input("first"))?;
     let worker = app.worker(&["--concurrency", "1"])?;
@@ -303,7 +315,7 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
 
     // Install another program over a running one, as an upgrade would.
     let upgrade = app.path("upgrade");
-    fs::copy(STEADY, &upgrade)?;
+    copy_program(STEADY, &upgrade)?;
     fs::rename(&upgrade, &installed)?;
     app.program = TYPED.into();
     let second = app.start("second", "gated", gate.input("second"))?;
@@ -320,7 +332,7 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
         // It has no way to name that file, so it starts nothing.
         thread::sleep(Duration::from_secs(1));
         assert_eq!(app.inspect("second")?["status"], "READY");
-        fs::copy(TYPED, &upgrade)?;
+        copy_program(TYPED, &upgrade)?;
         fs::rename(&upgrade, &installed)?;
         app.until("second", "COMPLETED")?;
     }
