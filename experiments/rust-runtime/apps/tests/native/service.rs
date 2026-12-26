@@ -81,6 +81,68 @@ fn a_crash_during_drain_cannot_restart_dispatch() -> Result<()> {
     Ok(())
 }
 
+fn terminate(resident: &Resident) -> Result<()> {
+    let pid = resident.0.id().to_string();
+    let status = Command::new("kill").args(["-TERM", &pid]).status()?;
+    ensure!(status.success(), "{status}");
+    Ok(())
+}
+
+/// A shutdown terminates the service, but kills it before a long activity ends.
+/// Its manager must find it running after the next start, not successfully done.
+#[test]
+fn a_service_that_was_killed_while_it_shut_down_runs_again() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let gate = Gate::new()?;
+    app.start("working", "gated", gate.input("once"))?;
+    app.start("later", "fixed", Value::Null)?;
+    let run = ["service", "run", "--concurrency", "1"];
+    let mut first = Resident(app.command(&run).spawn()?);
+    gate.entered(1)?;
+    terminate(&first)?;
+    wait(|| Ok(app.call(&["worker-status"])?["status"] == "DRAINING"))?;
+    first.crash()?;
+    gate.release()?;
+
+    let mut second = Resident(app.command(&run).spawn()?);
+    app.until("later", "COMPLETED")?;
+    let status = app.call(&["worker-status"])?;
+    assert_eq!(
+        (&status["status"], &status["epoch"]),
+        (&"RUNNING".into(), &2.into())
+    );
+    assert_eq!(app.inspect("working")?["status"], "UNCERTAIN");
+    assert_eq!(gate.visits(), "once\n");
+
+    // An operator's decision outlasts a crash, whichever of the two is first.
+    for (epoch, operator_first) in [("2", true), ("4", false)] {
+        let gate = Gate::new()?;
+        app.start(epoch, "gated", gate.input("once"))?;
+        gate.entered(1)?;
+        let stop = || app.call(&["worker-stop", "--epoch", epoch]);
+        if operator_first {
+            stop()?;
+        }
+        terminate(&second)?;
+        wait(|| Ok(app.call(&["worker-status"])?["status"] == "DRAINING"))?;
+        // Give the signal time to arrive after the operator's request too.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if !operator_first {
+            stop()?;
+        }
+        second.crash()?;
+        gate.release()?;
+        second = Resident(app.command(&run).spawn()?);
+        assert!(second.exit()?.success());
+        assert_eq!(app.call(&["worker-status"])?["status"], "IDLE");
+        second = Resident(app.command(&run).spawn()?);
+        wait(|| Ok(app.call(&["worker-status"])?["status"] == "RUNNING"))?;
+    }
+    terminate(&second)?;
+    assert!(second.exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn the_unit_pins_the_executable_revision_before_opening_a_store() -> Result<()> {
     let app = Sandbox::new(TYPED)?;

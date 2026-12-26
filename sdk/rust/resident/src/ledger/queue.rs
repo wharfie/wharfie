@@ -1,7 +1,12 @@
 use super::{Event, Ledger, Session, append, load_for_app, publish, started, writers};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
+
+/// The epoch of a worker that ended itself, rather than for an operator.
+const OWN_DRAIN: &str = "CREATE TABLE IF NOT EXISTS own_drain (
+        slot INTEGER PRIMARY KEY CHECK(slot=1), epoch INTEGER NOT NULL
+    ) STRICT;";
 
 pub enum Work {
     Attempt(Box<Session>, Value),
@@ -54,12 +59,15 @@ impl Ledger {
                 slot INTEGER PRIMARY KEY CHECK(slot=1), epoch INTEGER NOT NULL
             ) STRICT;",
             )?;
+            tx.execute_batch(OWN_DRAIN)?;
             tx.query_row(
-                "SELECT a.epoch, a.mode FROM authority a JOIN managed_worker m
+                "SELECT a.epoch, a.mode='DRAINING'
+                    AND NOT EXISTS(SELECT 1 FROM own_drain o WHERE o.epoch=a.epoch)
+                FROM authority a JOIN managed_worker m
                 ON a.slot=m.slot AND a.epoch=m.epoch WHERE a.mode IN ('RUNNING','DRAINING')",
                 [],
                 |row| {
-                    draining = row.get::<_, String>(1)? == "DRAINING";
+                    draining = row.get(1)?;
                     row.get(0)
                 },
             )
@@ -114,13 +122,43 @@ impl Ledger {
         Ok(epoch)
     }
 
+    /// An operator's decision to stop this worker. It outlasts a crash, so not
+    /// even a service that restarts dispatches anything before it has drained.
     pub fn request_stop(&self, epoch: i64) -> Result<()> {
-        let changed = self.0.execute(
+        self.stop(epoch, false)
+    }
+
+    /// This worker ends itself, because its service manager asked or it can't
+    /// go on. That lasts as long as its process. If it is killed before it has
+    /// drained, as at the end of a shutdown, then the next start of the service
+    /// means to run. It must not only drain and report success.
+    pub fn drain(&self, epoch: i64) -> Result<()> {
+        self.stop(epoch, true)
+    }
+
+    fn stop(&self, epoch: i64, own: bool) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.0, Immediate)?;
+        tx.execute_batch(OWN_DRAIN)?;
+        // An operator may already have decided this. That still counts.
+        let running = tx.execute(
             "UPDATE authority SET mode='DRAINING'
-             WHERE epoch=?1 AND mode IN ('RUNNING','DRAINING') AND revision=?2",
+             WHERE epoch=?1 AND mode='RUNNING' AND revision=?2",
             params![epoch, &self.1.revision_id],
-        )?;
-        ensure!(changed == 1, "stale or inactive worker");
+        )? == 1;
+        if running && own {
+            tx.execute("INSERT OR REPLACE INTO own_drain VALUES (1,?1)", [epoch])?;
+        } else {
+            let draining: bool = tx.query_row(
+                "SELECT mode='DRAINING' AND epoch=?1 AND revision=?2 FROM authority",
+                params![epoch, &self.1.revision_id],
+                |row| row.get(0),
+            )?;
+            ensure!(draining, "stale or inactive worker");
+            if !own {
+                tx.execute("DELETE FROM own_drain", [])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -71,9 +71,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
             Err(error) => {
                 // Nothing was dispatched, so the next worker needs no takeover.
                 triggers.close();
-                let _ = db
-                    .request_stop(epoch)
-                    .and_then(|()| db.release_worker(epoch));
+                let _ = db.drain(epoch).and_then(|()| db.release_worker(epoch));
                 return Err(error);
             }
         }
@@ -127,14 +125,14 @@ fn coordinate<'scope>(
     let mut failure = None;
     loop {
         if service.is_some_and(Service::take_stop) {
-            db.request_stop(epoch)?;
+            db.drain(epoch)?;
             triggers.close();
         }
         if failure.is_none()
             && let Err(error) = triggers.turn(db, epoch)
         {
             // Activities that have started must still settle, so drain first.
-            if db.request_stop(epoch).is_err() {
+            if db.drain(epoch).is_err() {
                 return Err(error);
             }
             failure = Some(error);
