@@ -253,6 +253,18 @@ describeAsUser('macOS upgrade preflight', () => {
     expect(report.nextActions[0].argv).toContain('own');
   });
 
+  it('refuses more schedules than one local handoff can switch', async () => {
+    const names = Array.from({ length: 95 }, (_, index) => `s${index}`);
+    const all = Object.fromEntries(names.map((name) => [name, DAILY]));
+    const { s0: _dropped, ...rest } = all;
+    const d = deploy({
+      installed: { schedules: rest },
+      candidate: { schedules: all },
+    });
+    d.plan.acceptedResets = ['s0'];
+    expect(codes(await d.check('review'))).toEqual(['calendar-limit']);
+  });
+
   it('refuses a handoff when the worker and the packages disagree about calendars', async () => {
     const d = deploy();
     d.answerAccess(d.candidate, { calendar: 'granted' });
@@ -343,6 +355,14 @@ describeAsUser('macOS upgrade preflight', () => {
           const link = d.at('releases', 'link');
           symlinkSync(d.plan.candidate.executable, link);
           d.plan.candidate.executable = link;
+        },
+        ['file-unverified'],
+      ],
+      [
+        'an executable in a linked directory',
+        (d) => {
+          symlinkSync(d.at('releases'), d.at('linked'));
+          d.plan.candidate.executable = d.at('linked', 'candidate');
         },
         ['file-unverified'],
       ],
@@ -1011,6 +1031,13 @@ describeAsUser('macOS upgrade preflight', () => {
               requirement: 'edited',
             }),
           ['changed-since-review'],
+        ],
+        [
+          'the macOS build',
+          (d) => {
+            d.system.osBuild = '99Z1000';
+          },
+          ['changed-since-review', 'permission-unconfirmed'],
         ],
       ]),
     )(
