@@ -273,6 +273,9 @@ impl Effects<'_> {
                 "Activity transcript byte limit exceeded.",
             ));
         }
+        // Re-check right before writing in case a cancellation or deadline
+        // arrived during payload validation/serialization.
+        self.ctx.checkpoint()?;
         if let Some(interrupted) = self.ctx.controls.borrow_mut().finish_partial_control(
             &self.ctx.invocation.attempt_id,
             self.ctx.invocation.deadline_unix_ms,

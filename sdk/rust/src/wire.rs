@@ -173,7 +173,7 @@ impl Controls {
                 if payload.len() >= len {
                     let valid = protocol::cancel(&payload[..len], attempt);
                     self.pending.drain(..4 + len);
-                    if !valid {
+                    if !valid || !self.pending.is_empty() {
                         return Some(EffectWait::ProtocolFailed);
                     }
                     self.cancelled = true;

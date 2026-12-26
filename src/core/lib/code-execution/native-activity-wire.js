@@ -11,9 +11,10 @@ import {
 import { parseNativeJson } from './native-json.js';
 
 // The same retention as the durable attempt log: 256 entries and 8 MiB, plus
-// one terminal. This also bounds logs waiting for a slow ledger append.
+// one terminal, allowing 4 framing header bytes per frame. This also bounds
+// logs waiting for a slow ledger append.
 const MAX_FRAMES = 257;
-const MAX_OUTPUT_BYTES = 9 * MAX_FRAME_BYTES;
+const MAX_OUTPUT_BYTES = 9 * MAX_FRAME_BYTES + 4 * MAX_FRAMES;
 
 /**
  * @typedef {Readonly<Record<string, any>>} Frame

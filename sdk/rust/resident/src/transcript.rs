@@ -81,6 +81,20 @@ pub fn verify_log(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> 
     Ok(())
 }
 
+fn check_effect_input_depth(input: &Value) -> Result<()> {
+    // A `put-if-absent` input wraps the user's `value` in `{"key", "value"}`.
+    // Check `value` directly so depth-64 managed writes remain reconcilable.
+    if let Some(value) = input
+        .as_object()
+        .filter(|fields| fields.len() == 2 && fields.get("key").is_some_and(Value::is_string))
+        .and_then(|fields| fields.get("value"))
+    {
+        check_depth(value)
+    } else {
+        check_depth(input)
+    }
+}
+
 pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
     ensure!(
         start["protocol"] == "wharfie.activity"
@@ -150,7 +164,7 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
                     && raw["sequence"] == next_sequence,
                 "invalid effect request"
             );
-            check_depth(&raw["input"])?;
+            check_effect_input_depth(&raw["input"])?;
             if index + 2 == count && rejection.as_deref() == Some(effect_id) {
                 ensure!(
                     !is_dispatchable_effect(raw, completed_effects, &seen_effects),
@@ -259,7 +273,7 @@ pub fn outcome(
                     !is_dispatchable_effect(&raw, requested, &seen_effects),
                     "missing managed effect result"
                 );
-                check_depth(&raw["input"])?;
+                check_effect_input_depth(&raw["input"])?;
                 continue;
             };
             ensure!(
@@ -410,10 +424,23 @@ mod tests {
                           "message": "rejected", "details": {"effectId": id}}
             })
         };
-        assert!(verify_evidence(&start, &[req(1, "put-0", "k"), done]).is_err());
+        assert!(verify_evidence(&start, &[req(1, "put-0", "k"), done.clone()]).is_err());
         assert!(verify_evidence(&start, &[req(1, "put-0", "k"), rejected("put-0")]).is_err());
         // An ineligible request (empty key) followed by its correlated rejection is allowed.
         verify_evidence(&start, &[req(1, "put-0", ""), rejected("put-0")])?;
+
+        // A valid depth-64 managed write must remain reconcilable; depth 65 is rejected.
+        let mut depth64 = json!(true);
+        for _ in 0..64 {
+            depth64 = json!([depth64]);
+        }
+        let depth65 = json!([depth64.clone()]);
+        let mut req64 = req(1, "put-64", "k");
+        req64["input"]["value"] = depth64;
+        verify_evidence(&start, &[req64, reply("put-64"), done.clone()])?;
+        let mut req65 = req(1, "put-65", "k");
+        req65["input"]["value"] = depth65;
+        assert!(verify_evidence(&start, &[req65, reply("put-65"), done]).is_err());
         Ok(())
     }
 }

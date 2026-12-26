@@ -16,7 +16,8 @@ resolver = "3"
 rustix = { version = "1", features = ["event", "stdio"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a double from the host must not change by one bit.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# unbounded_depth: lets json::decode match the host's 128-level bound after scanning.
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
 
 [profile.release]
 strip = true

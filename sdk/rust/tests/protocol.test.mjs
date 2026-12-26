@@ -760,6 +760,42 @@ test('cancellation, deadline, disconnect and invalid effect results fail closed'
     );
   }
 
+  // Trailing bytes after a byte-split cancel still fail closed without emitting another effect-request.
+  {
+    const cancelBytes = encode(cancelFrame());
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(
+      child,
+      encode(
+        startFrame(
+          'effect-put',
+          [
+            { effectId: 'put-0', key: 'k0', value: 1 },
+            { effectId: 'put-1', key: 'k1', value: 2 },
+          ],
+          { invocationId: 'manual' },
+        ),
+      ),
+    );
+    while (!output.length) await once(child.stdout, 'data');
+    await write(
+      child,
+      Buffer.concat([
+        encode(effectResultFrame('put-0', true)),
+        cancelBytes.subarray(0, 2),
+      ]),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await write(child, Buffer.concat([cancelBytes.subarray(2), Buffer.of(0)]));
+    const { status, stdout } = await exited;
+    assert.equal(status, 0);
+    const frames = decode(stdout);
+    assert.deepEqual(
+      frames.map((frame) => frame.type),
+      ['effect-request', 'protocol-failed'],
+    );
+  }
+
   // Deadline expiring while waiting for effect-result reports deadline-exceeded.
   {
     const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
@@ -824,6 +860,12 @@ test('packaged Node host supervisor keeps non-effect handlers working and fails 
   const plain = await runOnNodeHost(startFrame('logs'));
   assert.equal(plain.logs.length, 5);
   assert.deepEqual(plain.outcome, { type: 'completed', result: 5 });
+
+  // A 127-deep input (128-deep start frame, the host boundary) crosses cleanly.
+  let deep = true;
+  for (let i = 0; i < 127; i += 1) deep = [deep];
+  const nested = await runOnNodeHost(startFrame('echo', deep));
+  assert.deepEqual(nested.outcome, { type: 'completed', result: deep });
 
   // Opted-in handlers still fail closed with zero effect-request frames on the Node host.
   const sample = { effectId: 'put-0', key: 'k', value: 'v' };

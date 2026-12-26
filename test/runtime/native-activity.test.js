@@ -886,6 +886,37 @@ describe('native activity framing', () => {
       expect(() => wire.receive(Buffer.of(0))).toThrow(/after/);
     },
   );
+
+  it('allows 8 MiB of log payloads plus a 1 MiB terminal with 4-byte framing headers', () => {
+    const wire = new NativeActivityWire(program, startFrame({}), () => {});
+    wire.launch();
+    const overhead =
+      encode({
+        type: 'log',
+        sequence: 16,
+        level: 'info',
+        message: '',
+        fields: {},
+      }).length - 4;
+    const perLog = 512 * 1024 - overhead;
+    for (let sequence = 1; sequence <= 16; sequence += 1) {
+      const padding = sequence < 10 ? 1 : 0;
+      wire.receive(
+        encode({
+          type: 'log',
+          sequence,
+          level: 'info',
+          message: 'x'.repeat(perLog + padding),
+          fields: {},
+        }),
+      );
+    }
+    const terminalOverhead =
+      encode({ type: 'completed', sequence: 17, result: '' }).length - 4;
+    const result = 'y'.repeat(1024 * 1024 - terminalOverhead);
+    wire.receive(encode({ type: 'completed', sequence: 17, result }));
+    expect(wire.settle(true, false)).toEqual({ type: 'completed', result });
+  });
 });
 
 describe('native activity admission', () => {
