@@ -8,14 +8,32 @@ pub use effects::Delivery;
 pub use queue::Work;
 pub use reconcile::Resolution;
 
+use crate::host::Identity;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path};
+use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path, sync::OnceLock};
 
-const REVISION: &str = include_str!(concat!(env!("OUT_DIR"), "/revision"));
-const APP_ID: &str = env!("WHARFIE_APP_ID");
+// Fixed by the executable, so it holds for every store this process opens.
+static IDENTITY: OnceLock<Identity> = OnceLock::new();
+
+pub fn identify(identity: Identity) {
+    let known = IDENTITY.get_or_init(|| identity.clone());
+    assert_eq!(*known, identity, "one process is one application revision");
+}
+
+fn identity() -> &'static Identity {
+    IDENTITY.get().expect("identify the application first")
+}
+
+fn app_id() -> &'static str {
+    &identity().app_id
+}
+
+/// Half of the integers that JavaScript can count, so that a deadline is one.
+pub(crate) const MAX_DELAY_MS: u64 = 1 << 52;
+
 const SCHEMA: &str = "
     PRAGMA user_version=4;
     CREATE TABLE destination (
@@ -52,14 +70,14 @@ const SCHEMA: &str = "
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    version: u32,
-    app_id: String,
+    pub(crate) version: u32,
+    pub(crate) app_id: String,
     pub revision_id: String,
-    workflow_id: Option<String>,
-    plan_id: Option<String>,
+    pub(crate) workflow_id: Option<String>,
+    pub(crate) plan_id: Option<String>,
     pub run_id: String,
-    input: Value,
-    steps: Vec<Step>,
+    pub(crate) input: Value,
+    pub(crate) steps: Vec<Step>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -91,7 +109,8 @@ pub enum Step {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Binding {
-    WorkflowInput,
+    // Without the braces, Serde would ignore any other field.
+    WorkflowInput {},
     StepOutput { step: String },
     Literal { value: Value },
 }
@@ -248,7 +267,9 @@ impl Run {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
         ensure!(
-            request.version == 4 && request.revision_id == REVISION && request.app_id == APP_ID,
+            request.version == 4
+                && request.revision_id == identity().revision_id
+                && request.app_id == app_id(),
             "workflow version or revision mismatch"
         );
         ensure!(
@@ -256,12 +277,16 @@ impl Run {
             "expected a workflow of 1–64 steps"
         );
         for step in &request.steps {
-            if let Step::Activity {
-                input: Binding::Literal { value },
-                ..
-            } = step
-            {
-                check_depth(value)?;
+            match step {
+                Step::Activity {
+                    input: Binding::Literal { value },
+                    ..
+                } => check_depth(value)?,
+                Step::Timer { id, delay_ms, .. } => ensure!(
+                    (1..=MAX_DELAY_MS).contains(delay_ms),
+                    "step {id}: delayMs must be from 1 to {MAX_DELAY_MS}"
+                ),
+                _ => {}
             }
         }
         ensure!(
@@ -271,7 +296,7 @@ impl Run {
         if request.workflow_id.is_none() {
             ensure!(
                 matches!(request.steps.as_slice(), [Step::Activity {
-                id, activity, invocation_id, input: Binding::WorkflowInput, ..
+                id, activity, invocation_id, input: Binding::WorkflowInput {}, ..
             }] if id == activity && invocation_id == "manual"),
                 "invalid manual activation"
             );
@@ -291,6 +316,10 @@ impl Run {
         })
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn manual(&self) -> bool {
         self.request.workflow_id.is_none()
     }
@@ -301,7 +330,7 @@ impl Run {
 
     pub fn resolve<'a>(&'a self, input: &'a Binding) -> Result<&'a Value> {
         match input {
-            Binding::WorkflowInput => Ok(&self.request.input),
+            Binding::WorkflowInput {} => Ok(&self.request.input),
             Binding::StepOutput { step } => self.outputs.get(step).context("missing step output"),
             Binding::Literal { value } => Ok(value),
         }
@@ -539,7 +568,7 @@ pub fn database_path(root: &Path) -> Result<std::path::PathBuf> {
         !dir.join("control.sqlite3").try_exists()?,
         "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
     );
-    Ok(dir.join(format!("app-{APP_ID}.sqlite3")))
+    Ok(dir.join(format!("app-{}.sqlite3", app_id())))
 }
 
 fn load(db: &Connection, name: &str) -> Result<Option<Run>> {
@@ -652,7 +681,7 @@ fn check_store(db: &Connection) -> Result<()> {
             r.get(0)
         })?;
     ensure!(
-        revision == REVISION,
+        revision == identity().revision_id,
         "data root belongs to a different application revision"
     );
     Ok(())
@@ -681,7 +710,7 @@ impl Ledger {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute(
                     "INSERT INTO authority VALUES (1, ?1, 0, 'IDLE', NULL)",
-                    [REVISION],
+                    [&identity().revision_id],
                 )?;
             }
             tx.commit()?;

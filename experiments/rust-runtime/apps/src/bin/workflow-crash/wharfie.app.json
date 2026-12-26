@@ -1,0 +1,42 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "workflow-crash" },
+  "activities": { "crash-step": {} },
+  "workflows": {
+    "crash-chain": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "crash-step",
+          "input": { "kind": "workflow-input" }
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "crash-step",
+          "input": { "kind": "step-output", "step": "first" }
+        }
+      ]
+    },
+    "timer-signal-chain": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "crash-step",
+          "input": { "kind": "workflow-input" }
+        },
+        { "id": "durable-delay", "kind": "timer", "delayMs": 1500 },
+        { "id": "continue", "kind": "signal" },
+        {
+          "id": "last",
+          "kind": "activity",
+          "activity": "crash-step",
+          "input": { "kind": "step-output", "step": "continue" }
+        }
+      ]
+    }
+  }
+}
