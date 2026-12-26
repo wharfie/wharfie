@@ -717,12 +717,6 @@ export function createResidentScheduleObserver(options) {
     const login = pendingLogin.has(binding.scheduleId);
     const coalesce = binding.scheduleDefinition.overlap === 'coalesce';
     const heldWindow = `${cursor.version}:${throughInclusive}`;
-    if (
-      requestId === undefined &&
-      emptyHeldWindows.get(binding.scheduleId) === heldWindow
-    ) {
-      return 'waiting';
-    }
     const active = coalesce ? await unsettledPrevious(binding, cursor) : null;
     const joinable =
       active?.run.status === RunStatus.RUNNING &&
@@ -748,6 +742,13 @@ export function createResidentScheduleObserver(options) {
     // A slot joins held run-now work only while that work can still satisfy
     // it. A login still asks for its own later refresh, as after any run.
     if (active && (!active.heldBy || !joinable || login)) return 'waiting';
+    if (
+      active &&
+      requestId === undefined &&
+      emptyHeldWindows.get(binding.scheduleId) === heldWindow
+    ) {
+      return 'waiting';
+    }
     const due = findDueScheduleOccurrences(binding.scheduleDefinition, {
       afterExclusiveMs: cursor.horizon,
       throughInclusiveMs: throughInclusive,
@@ -895,7 +896,9 @@ export function createResidentScheduleObserver(options) {
       binding,
       request,
       async admit() {
+        if (signal?.aborted) throw new Error('Resident is stopping.');
         if (!(await probeAuthority())) {
+          if (signal?.aborted) throw new Error('Resident is stopping.');
           throw new RunNowRefusedError('admission-closed');
         }
         // The first observation after a deferred activation binds cursors.
