@@ -58,9 +58,9 @@ it and prepares once more under the ordinary five-second limit. A repeated
 failure is recorded after `STARTED`, as before.
 
 Not covered: manual activities, source execution and attempts on a remote
-trusted node, which keep their combined five-second limit. The five-second
-limits on confirming worker exit and removing scratch also stay. A slow exit
-after a completed handler can still leave an uncertain attempt.
+trusted node, which keep their combined five-second limit.
+[0050](0050-finishing-attempts-on-a-busy-host.md) covers a slow finish after
+the handler returns.
 
 No ledger event, protocol frame or persisted diagnostic changes. Existing
 blocked attempts are unaffected and still need reconciliation or retirement.
