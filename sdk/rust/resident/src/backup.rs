@@ -19,14 +19,14 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf, absolute},
 };
 
@@ -364,6 +364,7 @@ pub fn backup(
 
     let staging = tempfile::Builder::new()
         .prefix(".wharfie-backup-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
     let staged_demo = staging.path().join("rust-demo");
     fs::DirBuilder::new().mode(0o700).create(&staged_demo)?;
@@ -639,6 +640,7 @@ pub fn restore(
 
     let staging = tempfile::Builder::new()
         .prefix(".wharfie-restore-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&canonical_parent)?;
     let staged_demo = staging.path().join("rust-demo");
     fs::DirBuilder::new().mode(0o700).create(&staged_demo)?;
@@ -665,20 +667,20 @@ pub fn restore(
         archive.read(&mut trailing)? == 0,
         "unexpected trailing bytes in backup archive"
     );
-    sync_dir(&staged_demo)?;
-
-    // Full semantic and SQLite verification before reserving or publishing target_root.
     verify_staged_store(&staged_demo, identity, &manifest)?;
-
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&target_root)
-        .context("target WHARFIE_DATA_ROOT appeared concurrently")?;
-    if let Err(err) = fs::rename(&staged_demo, target_root.join("rust-demo")) {
-        let _ = fs::remove_dir(&target_root);
-        return Err(err).context("publish restored store into WHARFIE_DATA_ROOT");
-    }
-    sync_dir(&target_root)?;
+    sync_dir(&staged_demo)?;
+    sync_dir(staging.path())?;
+    // Never expose an empty data root, even if the process dies here. Do
+    // not replace an empty directory another operator created meanwhile.
+    renameat_with(
+        CWD,
+        staging.path(),
+        CWD,
+        &target_root,
+        RenameFlags::NOREPLACE,
+    )
+    .context("publish restored store into absent WHARFIE_DATA_ROOT")?;
+    let _ = staging.keep();
     sync_dir(&canonical_parent)?;
 
     Ok(json!({
@@ -795,6 +797,10 @@ mod tests {
         // Valid restore publishes both control and destination DBs intact.
         let good_root = out_dir.path().join("good-restore");
         let restored = restore(&good_root, &archive, sha, &id, true)?;
+        assert_eq!(
+            fs::metadata(&good_root)?.permissions().mode() & 0o777,
+            0o700
+        );
         assert_eq!(restored["destinationRestored"], true);
         let restored_state = good_root
             .canonicalize()?
