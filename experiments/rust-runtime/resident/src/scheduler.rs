@@ -1,6 +1,8 @@
 use crate::{
+    host::{Host, Runner},
     ledger::{Delivery, Event, Ledger, Session, Work},
-    now_ms, worker,
+    now_ms,
+    operator::USAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -24,8 +26,8 @@ struct Active<'scope> {
 }
 
 // SQLite stays on one thread. Each occupied slot owns one physical attempt;
-// pending runs, timers and signals consume no threads or Node processes.
-pub fn serve(root: &Path, options: &[String]) -> Result<()> {
+// pending runs, timers and signals consume no threads or child processes.
+pub fn serve(host: &dyn Host, root: &Path, options: &[String]) -> Result<()> {
     let mut concurrency = None;
     let mut takeover = None;
     for pair in options.chunks(2) {
@@ -36,12 +38,12 @@ pub fn serve(root: &Path, options: &[String]) -> Result<()> {
             [flag, epoch] if flag == "--takeover" && takeover.is_none() => {
                 takeover = Some(epoch.parse::<i64>().context("invalid worker epoch")?);
             }
-            _ => bail!("{}", crate::USAGE),
+            _ => bail!("{USAGE}"),
         }
     }
     let limit = concurrency.unwrap_or(2);
     ensure!((1..=32).contains(&limit), "concurrency must be 1–32");
-    let runner = worker::Runner::from_env()?;
+    let runner = host.runner(root)?;
     let mut db = Ledger::open(root, takeover.is_none())?;
     let epoch = db.acquire_worker(takeover)?;
     println!(
@@ -51,18 +53,18 @@ pub fn serve(root: &Path, options: &[String]) -> Result<()> {
     // On loss of authority, drop all effect receivers first. The scope
     // then keeps the child deadlines and reaping alive without accepting
     // any more results from this epoch.
-    thread::scope(|scope| coordinate(scope, &runner, &mut db, epoch, limit))
+    thread::scope(|scope| coordinate(scope, runner.as_ref(), &mut db, epoch, limit))
 }
 
 fn coordinate<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
-    runner: &'scope worker::Runner,
+    runner: &'scope dyn Runner,
     db: &mut Ledger,
     epoch: i64,
     limit: usize,
 ) -> Result<()> {
     let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
-    // When to look again after finding that Node cannot launch.
+    // When to look again after finding that an activity cannot launch.
     let mut retry: Option<Instant> = None;
     loop {
         // At most one request per slot per turn. Draining still allows
@@ -85,7 +87,7 @@ fn coordinate<'scope>(
         }
         let capacity = active.len() < limit;
         if capacity && retry.is_none_or(|at| at <= Instant::now()) {
-            let blocked = worker::ready().err();
+            let blocked = runner.ready().err();
             if let Some(error) = blocked.as_ref().filter(|_| retry.is_none()) {
                 // Best effort: a closed stderr must not stop the resident.
                 let _ = writeln!(io::stderr(), "activities paused: {error:#}");
@@ -95,13 +97,9 @@ fn coordinate<'scope>(
         // Timers, draining and in-flight attempts continue during a pause.
         let sleep_ms = match db.next_work(epoch, capacity && retry.is_none())? {
             Work::Attempt(mut session, frame) => {
-                let manual = session.run.manual();
                 let (sender, calls) = mpsc::channel();
                 match thread::Builder::new().spawn_scoped(scope, move || {
-                    if !manual {
-                        return runner.attempt(&frame);
-                    }
-                    runner.manual(&frame, |delivery| {
+                    runner.attempt(&frame, &mut |delivery| {
                         let (reply, response) = mpsc::channel();
                         sender
                             .send(EffectCall { delivery, reply })

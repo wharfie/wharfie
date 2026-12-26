@@ -1,14 +1,29 @@
-use super::*;
-use ledger::Work;
-use std::fs;
+use crate::worker::{self, Node};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
 use tempfile::tempdir;
+use wharfie_resident::{
+    Host, Runner, Start,
+    ledger::{self, Event, Ledger, Phase, Session, Work},
+    now_ms,
+};
+
+fn open(root: &Path) -> Result<Ledger> {
+    ledger::identify(Node.identity());
+    Ledger::open(root, true)
+}
 
 fn prepare(name: &str, file: &str) -> Result<ledger::Request> {
-    worker::prepare(name, &[file.to_owned()])
+    Node.prepare(name, Start::Arguments(vec![file.to_owned()]))
+}
+
+fn attempt(frame: &Value) -> Result<Event> {
+    worker::Runner::default().attempt(frame, &mut |_| bail!("unexpected effect"))
 }
 
 fn drive(db: &mut Ledger, session: &mut Session) -> Result<()> {
-    super::drive(db, session, &worker::Runner::default())
+    wharfie_resident::drive(db, session, &worker::Runner::default())
 }
 
 #[test]
@@ -17,10 +32,10 @@ fn original_timer_and_baseline_survive_takeover_without_repeating_work() -> Resu
     let file = root.path().join("sample.txt");
     let path = file.to_str().unwrap();
     fs::write(&file, b"before")?;
-    let mut first = Ledger::open(root.path(), true)?;
+    let mut first = open(root.path())?;
     let mut old = first.start("demo", prepare("demo", path)?)?;
     let frame = first.begin_attempt(&mut old, 100)?;
-    first.commit(&mut old, worker::Runner::default().attempt(&frame)?, 200)?;
+    first.commit(&mut old, attempt(&frame)?, 200)?;
     let before = Ledger::inspect(root.path(), "demo")?.summary();
     assert_eq!(before["dueAtUnixMs"], 60_200);
     assert_eq!(before["eventCount"], 3);
@@ -54,7 +69,7 @@ fn original_timer_and_baseline_survive_takeover_without_repeating_work() -> Resu
 #[test]
 fn lost_started_attempt_blocks_even_if_the_old_worker_returns() -> Result<()> {
     let root = tempdir()?;
-    let mut first = Ledger::open(root.path(), true)?;
+    let mut first = open(root.path())?;
     let mut old = first.start("demo", prepare("demo", "absent")?)?;
     first.begin_attempt(&mut old, 100)?;
     let mut second = Ledger::open(root.path(), false)?;
@@ -78,7 +93,7 @@ fn lost_started_attempt_blocks_even_if_the_old_worker_returns() -> Result<()> {
 #[test]
 fn timer_write_failure_rolls_back_capture_and_blocks_redispatch() -> Result<()> {
     let root = tempdir()?;
-    let mut db = Ledger::open(root.path(), true)?;
+    let mut db = open(root.path())?;
     let mut session = db.start("demo", prepare("demo", "input")?)?;
     db.begin_attempt(&mut session, 100)?;
     let fault = rusqlite::Connection::open(ledger::database_path(root.path())?)?;
@@ -106,7 +121,7 @@ fn timer_write_failure_rolls_back_capture_and_blocks_redispatch() -> Result<()> 
 fn a_known_handler_failure_is_terminal_and_releases_the_resident() -> Result<()> {
     let root = tempdir()?;
     let path = root.path().join("missing");
-    let mut db = Ledger::open(root.path(), true)?;
+    let mut db = open(root.path())?;
     let mut run = db.start("demo", prepare("demo", path.to_str().unwrap())?)?;
     assert!(db.start("next", prepare("next", "other")?).is_err());
     assert!(Ledger::inspect(root.path(), "next").is_err());
@@ -120,7 +135,7 @@ fn a_known_handler_failure_is_terminal_and_releases_the_resident() -> Result<()>
 #[test]
 fn a_timer_backlog_cannot_starve_ready_work_or_require_an_activity_slot() -> Result<()> {
     let root = tempdir()?;
-    let mut db = Ledger::open(root.path(), true)?;
+    let mut db = open(root.path())?;
     for name in ["timer-1", "timer-2", "ready"] {
         db.enqueue(name, prepare(name, "sample")?)?;
     }
@@ -158,7 +173,7 @@ fn a_timer_backlog_cannot_starve_ready_work_or_require_an_activity_slot() -> Res
 #[test]
 fn worker_takeover_fences_in_flight_attempts_and_preserves_the_queue() -> Result<()> {
     let root = tempdir()?;
-    let mut old = Ledger::open(root.path(), true)?;
+    let mut old = open(root.path())?;
     for name in ["one", "two", "queued"] {
         old.enqueue(name, prepare(name, "sample")?)?;
     }

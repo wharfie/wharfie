@@ -4,20 +4,25 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[workspace]
+members = ["resident"]
+
 [features]
-bundled-node = ["dep:flate2", "dep:rustix"]
+bundled-node = ["dep:flate2", "dep:rustix", "dep:sha2"]
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 flate2 = { version = "1", optional = true }
-rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "process"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 tempfile = "3"
 wait-timeout = "0.2"
+wharfie-resident = { path = "resident" }
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 strip = true

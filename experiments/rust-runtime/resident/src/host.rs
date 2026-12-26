@@ -1,0 +1,48 @@
+use crate::ledger::{Delivery, Event, Request};
+use anyhow::Result;
+use serde_json::Value;
+use std::path::Path;
+
+/// An executable is exactly one revision of one application.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Identity {
+    pub app_id: String,
+    pub revision_id: String,
+}
+
+/// What an operator asked to run.
+pub enum Start {
+    /// The application maps its own CLI arguments to its durable workflow.
+    Arguments(Vec<String>),
+    Workflow(String, Value),
+    Activity(String, Value),
+}
+
+/// Commits one managed write and returns the reply for the handler.
+pub type Effects<'a> = &'a mut dyn FnMut(Delivery) -> Result<Value>;
+
+/// The half of an application that knows how to run its code.
+pub trait Host {
+    fn identity(&self) -> Identity;
+
+    /// Bind a run name to its input, steps and durable identities.
+    fn prepare(&self, name: &str, start: Start) -> Result<Request>;
+
+    /// Check the launch configuration before anything takes ownership.
+    fn runner(&self, root: &Path) -> Result<Box<dyn Runner>>;
+
+    /// Read one complete transcript and check it as strictly as a live one.
+    fn evidence(&self, path: &Path) -> Result<Value>;
+}
+
+/// Launches attempts for the resident that owns a store.
+pub trait Runner: Sync {
+    /// Call this before every claim. Once work is STARTED, nobody can prove
+    /// that its handler never ran, so a launch that is bound to fail must
+    /// leave it READY.
+    fn ready(&self) -> Result<()>;
+
+    /// Run one attempt until its terminal. After an error nobody knows what
+    /// the handler did.
+    fn attempt(&self, start: &Value, effects: Effects) -> Result<Event>;
+}

@@ -8,14 +8,29 @@ pub use effects::Delivery;
 pub use queue::Work;
 pub use reconcile::Resolution;
 
+use crate::host::Identity;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path};
+use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path, sync::OnceLock};
 
-const REVISION: &str = include_str!(concat!(env!("OUT_DIR"), "/revision"));
-const APP_ID: &str = env!("WHARFIE_APP_ID");
+// Fixed by the executable, so it holds for every store this process opens.
+static IDENTITY: OnceLock<Identity> = OnceLock::new();
+
+pub fn identify(identity: Identity) {
+    let known = IDENTITY.get_or_init(|| identity.clone());
+    assert_eq!(*known, identity, "one process is one application revision");
+}
+
+fn identity() -> &'static Identity {
+    IDENTITY.get().expect("identify the application first")
+}
+
+fn app_id() -> &'static str {
+    &identity().app_id
+}
+
 const SCHEMA: &str = "
     PRAGMA user_version=4;
     CREATE TABLE destination (
@@ -248,7 +263,9 @@ impl Run {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
         ensure!(
-            request.version == 4 && request.revision_id == REVISION && request.app_id == APP_ID,
+            request.version == 4
+                && request.revision_id == identity().revision_id
+                && request.app_id == app_id(),
             "workflow version or revision mismatch"
         );
         ensure!(
@@ -539,7 +556,7 @@ pub fn database_path(root: &Path) -> Result<std::path::PathBuf> {
         !dir.join("control.sqlite3").try_exists()?,
         "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
     );
-    Ok(dir.join(format!("app-{APP_ID}.sqlite3")))
+    Ok(dir.join(format!("app-{}.sqlite3", app_id())))
 }
 
 fn load(db: &Connection, name: &str) -> Result<Option<Run>> {
@@ -652,7 +669,7 @@ fn check_store(db: &Connection) -> Result<()> {
             r.get(0)
         })?;
     ensure!(
-        revision == REVISION,
+        revision == identity().revision_id,
         "data root belongs to a different application revision"
     );
     Ok(())
@@ -681,7 +698,7 @@ impl Ledger {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute(
                     "INSERT INTO authority VALUES (1, ?1, 0, 'IDLE', NULL)",
-                    [REVISION],
+                    [&identity().revision_id],
                 )?;
             }
             tx.commit()?;

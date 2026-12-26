@@ -1,5 +1,5 @@
 use super::{
-    APP_ID, Event, Ledger, Phase, Run, Session, Step,
+    Event, Ledger, Phase, Run, Session, Step, app_id,
     destination::{self, Decision},
 };
 use anyhow::{Context, Result, ensure};
@@ -59,7 +59,7 @@ pub(super) struct Effect {
 // resident's own identity, never an arbitrary destination key from the wire.
 fn destination_id(run_id: &str, effect_id: &str) -> Result<String> {
     let identity = json!({
-        "appId": APP_ID, "effectId": effect_id, "invocationId": "manual",
+        "appId": app_id(), "effectId": effect_id, "invocationId": "manual",
         "runId": run_id, "schemaVersion": 8,
     });
     let digest = Sha256::new()
@@ -130,7 +130,7 @@ impl Run {
             "missing component frames before effect"
         );
         for (index, log) in d.logs.iter().enumerate() {
-            crate::worker::verify_log(log, &f.attempt_id, previous + index + 1)?;
+            crate::transcript::verify_log(log, &f.attempt_id, previous + index + 1)?;
         }
         Ok(())
     }
@@ -203,7 +203,7 @@ impl Run {
             .iter()
             .map(|effect| Ok((effect.intent.delivery.clone(), effect.reply()?)))
             .collect::<Result<Vec<_>>>()?;
-        crate::worker::recovered(&self.start_frame()?, evidence, &exchanges)
+        crate::transcript::recovered(&self.start_frame()?, evidence, &exchanges)
     }
 
     pub(super) fn effect_summary(&self) -> Value {
@@ -270,12 +270,24 @@ impl Ledger {
     }
 }
 
-#[cfg(all(test, wharfie_app = "steady-file-demo"))]
+#[cfg(test)]
 #[test]
 fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Result<()> {
+    super::identify(crate::Identity {
+        app_id: "effects".into(),
+        revision_id: "revision".into(),
+    });
     let root = tempfile::tempdir()?;
     let mut old = Ledger::open(root.path(), true)?;
-    let request = crate::worker::prepare_activity("test", "capture", Value::Null)?;
+    let request = serde_json::from_value(json!({
+        "version": 4, "appId": "effects", "revisionId": "revision",
+        "workflowId": null, "planId": null, "runId": "run", "input": null,
+        "steps": [{
+            "kind": "activity", "id": "capture", "activity": "capture",
+            "invocationId": "manual", "attemptId": "attempt",
+            "input": {"kind": "workflow-input"},
+        }],
+    }))?;
     let mut session = old.start("test", request)?;
     let frame = old.begin_attempt(&mut session, 1)?;
     let delivery = json!({
@@ -304,12 +316,7 @@ fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Resul
                 .is_err()
         );
     }
-    assert!(
-        !root
-            .path()
-            .join(format!("rust-demo/state-{APP_ID}.sqlite3"))
-            .exists()
-    );
+    assert!(!root.path().join("rust-demo/state-effects.sqlite3").exists());
     old.record_effect(&mut session, serde_json::from_value(delivery.clone())?)?;
     let mut new = Ledger::open(root.path(), false)?;
     let mut replacement = new.takeover("test", session.run.epoch)?;

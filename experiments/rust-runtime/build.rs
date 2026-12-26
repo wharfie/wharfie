@@ -5,6 +5,7 @@ fn main() {
         "prepare.mjs",
         "worker.mjs",
         "src",
+        "resident",
         "Cargo.toml",
         "Cargo.lock",
         "../../bin/wharfie",
