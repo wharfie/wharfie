@@ -10,9 +10,9 @@ application:
 | Rust                     | The same executable                    |     3.4 MB | Nothing            |
 | JavaScript or TypeScript | Embedded Node                          |      43 MB | 119 MB Node binary |
 
-The sizes are for `steady-file` on arm64 macOS. Either way an activity is one
-short-lived process, and a waiting run needs no activity slot, child process,
-dedicated thread or open transaction.
+The sizes are for `steady-file` on arm64 macOS. An activity is one short-lived
+process. In a Rust application a small guard process runs beside it. A waiting
+run needs no activity slot, child process, dedicated thread or open transaction.
 
 ## Run a Rust application without Node
 
@@ -74,13 +74,16 @@ The commands for [queues and signals](#queue-runs-and-deliver-a-signal),
 [workers](#stop-or-replace-a-worker) and direct activities are the same for
 both kinds of application. These things are particular to Rust applications:
 
-- **An attempt runs the program again**, from the start of `main`. It has an
-  empty environment and a private directory that is removed afterwards. Whatever
-  it prints goes to the resident's stderr. It has 30 seconds, and everything in
-  its process group ends with it.
-- **Work is claimed only once its process is running.** `run`, `resume` and
-  `worker` first rehearse an activity without calling any handler. They start
-  nothing if `main` needs an environment variable or prints before `run`. A
+- **An attempt runs the program again**, from the start of `main`: once for the
+  activity and once for its guard. Both have an empty environment. The activity
+  has a private directory that is removed afterwards. Whatever it prints goes to
+  the resident's stderr. Everything in its process group ends with it, and the
+  outcome counts only once all of that is gone.
+- **An activity may take as long as it needs**, unless its step has a
+  [`timeoutMs`](#limit-or-cancel-an-activity).
+- **Work is claimed only once its processes are running.** `run`, `resume` and
+  `worker` first rehearse an activity without calling any handler, and check
+  that a guard ends one. They start nothing if `main` needs an environment variable or prints before `run`. A
   worker rehearses again if its file changes. After that, a launch that fails
   leaves its run `READY`, and so does a disk with less than 10 MiB free. A worker prints `activities paused` and tries again every
   five seconds. If the input can't be sent, for example because an earlier
@@ -94,18 +97,58 @@ both kinds of application. These things are particular to Rust applications:
   is back at that path. Put it there with `mv`, not `cp`, because macOS won't
   run a file that was overwritten in place.
 - **There are no managed writes.** The SDK has no `effects`. The manifest can't
-  declare `schedules`, `webhooks`, `uncertainty` or `timeoutMs`.
+  declare `schedules`, `webhooks` or `uncertainty`.
+
+### Limit or cancel an activity
+
+Give a workflow step a `timeoutMs`, for example `60000`, to limit each attempt.
+The time starts when the step is claimed, not while it waits for a slot.
+`inspect` shows the end of it as `deadlineUnixMs`, and the handler can read it
+from `ctx.invocation()`.
+
+Cancel a whole run at any time, with or without a worker:
+
+```sh
+"$app" wharfie cancel --name NAME --request-id stop-1
+```
+
+- A run that is `READY` or waits for a timer or signal is `CANCELLED` at once.
+- A running activity is told within about 100 ms. This works under `worker` and
+  `run`, during a drain, after a takeover, and even after the resident was
+  killed.
+- A step that finishes first keeps its result, but no further step starts. If
+  it was the last one, the run is `COMPLETED`.
+- Repeat the command with the same ID after a lost response. Only the first
+  request for a run counts. `changed` tells whether this call recorded it.
+
+After a cancellation or its deadline a handler has 5 seconds to return.
+`ctx.checkpoint()?` does that for you, so call it between bounded pieces of
+work. The Node host allows only 250 ms, so don't rely on more. The SDK then
+reports what happened. The run becomes `CANCELLED`, or `FAILED` with
+`"terminalType":"deadline-exceeded"`.
+
+A handler that ignores this is killed with everything in its process group. Its
+run is `UNCERTAIN` and not `CANCELLED`, because nobody knows what it had already
+done. The same happens if one of its processes can't be shown to have ended
+within 60 seconds. A process that starts its own session escapes all of this.
+
+A direct activity can be cancelled but has no `timeoutMs`. For JavaScript
+applications `cancel` works too, but doesn't reach an activity that is already
+running: that one finishes or meets its 30-second limit, and then the run stops.
 
 ### Settle an activity that outlived its resident
 
 Killing or interrupting the resident doesn't stop an activity that is running.
-It carries on without a time limit and writes to its own file in the data root,
-so that you can still find out how it ended.
+It writes to its own file in the data root, so that you can still find out how
+it ended. From then on its guard enforces the `timeoutMs`, passes on a
+cancellation, and ends whatever the activity leaves behind. Without a
+`timeoutMs` the activity carries on until it is done, because stopping it would
+destroy the only evidence of what it did. Use `cancel` if you don't want that.
 
 After a takeover the run is `UNCERTAIN`, and `inspect` shows its `attemptId`.
 Once the activity has ended, drain the worker and pass the transcript as
-evidence. While it is still running, this only reports
-`missing activity terminal`:
+evidence. While any of its processes is left, this only reports
+`the activity is still running`, unless the filesystem has no `flock`:
 
 ```sh
 attempt_id=ID_FROM_INSPECT
@@ -115,11 +158,12 @@ attempt_id=ID_FROM_INSPECT
 ```
 
 The run then continues with its next step or ends, as if the resident had seen
-the outcome. A transcript that is cut short, has been altered in a way that
+the outcome. If it was cancelled, even after the takeover, it doesn't continue.
+A transcript that is cut short, has been altered in a way that
 breaks the protocol or belongs to another attempt is refused. It isn't synced
 to disk, so a power failure can cut it short.
 
-An activity that crashed leaves no usable evidence. Its run stays `UNCERTAIN`
+An activity that crashed or was killed leaves no usable evidence. Its run stays `UNCERTAIN`
 and other runs carry on. The file still has the input and the logs from before,
 so check what the activity did, then start a new run under another name.
 
@@ -250,8 +294,7 @@ Inspect `worker-status`, then use `wharfie worker --takeover EPOCH` with the
 observed epoch. This fences the old coordinator even if it is still alive.
 Any uncommitted `STARTED` attempts become `UNCERTAIN` in the same transaction
 as takeover. A live worker that loses authority still supervises its children
-until they exit or reach their deadline, then exits without committing their
-results. Other ready runs, deadlines and signal waits survive. A signal can
+until they exit or are stopped, then exits without committing their results. Other ready runs, deadlines and signal waits survive. A signal can
 be delivered with the worker offline.
 
 ### Kill and resume a file check
@@ -426,6 +469,14 @@ Repurposing the ID within that run is a conflict.
   commits before an activity gets its input. Completion checks both the epoch and the run's event
   sequence. An old activity may finish after takeover but its coordinator
   cannot commit the outcome.
+- The `cancellations` table holds the first request for each run. Every change
+  that leaves a run idle checks it in the same transaction, and ends the run
+  instead of publishing its next step. An activity's supervisor reads it
+  without any authority over the store, so fencing can't hide a request.
+- `resident/src/native/watch.rs` decides when to interrupt and to kill an
+  activity, for the resident and for its guard alike. The guard,
+  `resident/src/native/guard.rs`, belongs to the activity's process group and
+  kills it from inside, so no process signals a group ID that may be stale.
 - A result, successor wait and updated queue entry commit together. Signal
   acceptance also commits its receipt in that transaction. Replay folds the
   events with the live transition checks and verifies the pending entry.
@@ -509,7 +560,9 @@ node --test apps/identity.test.mjs
 
 They kill residents during activities, timers and signal waits, take over from
 a live one, replace a running program, and offer foreign and damaged
-transcripts as evidence. The last command checks every derived ID and a real
+transcripts as evidence. They let deadlines pass and cancel runs in every state,
+with handlers that answer and handlers that don't, and check that no process is
+left, also once the resident is gone. The last command checks every derived ID and a real
 transcript against the code that Wharfie itself uses.
 
 For JavaScript applications, the selected app determines which integration
@@ -730,5 +783,5 @@ root. Its private control store is separate from Wharfie's production ledgers,
 application state and LMDB snapshots. The experimental SQLite destination
 has its own receipt format. Takeover is explicit. Workflow-managed effects,
 other effect adapters, external activity packages, supervised helpers,
-automatic retries, cancellation, recurring schedules, webhooks, service
-management and distributed failover are outside this subset.
+automatic retries, interrupting a JavaScript activity, recurring schedules,
+webhooks, service management and distributed failover are outside this subset.
