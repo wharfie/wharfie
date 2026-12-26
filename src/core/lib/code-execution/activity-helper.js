@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MAX_REQUEST_BYTES = 64 * 1024;
+const FORCE_KILL_DELAY_MS = 1_500;
 const STOP_TIMEOUT_MS = 5_000;
 
 // A detached group leader, independent of both the JS worker and its host.
@@ -18,15 +19,17 @@ const STOP_TIMEOUT_MS = 5_000;
 //
 // The host learns that a command ended only from the status pipe, which the
 // leader also holds open. So one subshell always waits and reports, even if
-// the command sends TERM to its whole group. It catches TERM instead of
-// ignoring it: a command inherits an ignored signal, but not a caught one. A
-// nested subshell sets the environment and becomes the command. A shell may
-// exit there instead of exporting a readonly name. That is a status too.
+// the command signals its whole group. Both catch group signals before forking
+// (so the command never inherits ignored signals), and the leader ignores them
+// afterwards so reading the lease is not interrupted. A nested subshell sets
+// the environment and becomes the command. A shell may exit there instead of
+// exporting a readonly name. That is a status too.
 const SUPERVISOR = String.raw`
 IFS= read -r start || exit 1
 case "$start" in start|native) ;; *) exit 1 ;; esac
+trap : HUP INT QUIT ABRT PIPE ALRM TERM USR1 USR2
 (
-  trap : TERM
+  trap : HUP INT QUIT ABRT PIPE ALRM TERM USR1 USR2
   (
     if [ "$start" = native ]; then
       exec /usr/bin/env -i WHARFIE_NATIVE_MODE=activity "$1" <&4 4<&-
@@ -47,7 +50,7 @@ case "$start" in start|native) ;; *) exit 1 ;; esac
   ) 3>&-
   printf '%d\n' "$?" >&3
 ) </dev/null &
-trap '' TERM
+trap '' HUP INT QUIT ABRT PIPE ALRM TERM USR1 USR2
 IFS= read -r stop || :
 kill -TERM 0
 /bin/sleep 0.1
@@ -201,6 +204,7 @@ export function startActivityHelper(
   const chunks = [];
   let bytes = 0;
   let exitStatus = '';
+  let groupAuthorized = false;
   let stopping = false;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let lingering;
@@ -208,6 +212,8 @@ export function startActivityHelper(
   let until = 0;
   /** @type {HelperFailure | undefined} */
   let failure;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let forceKill;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let watchdog;
   /** @type {(error: Error) => void} */
@@ -230,7 +236,23 @@ export function startActivityHelper(
     clearTimeout(budget);
     clearTimeout(lingering);
     until = performance.now() + STOP_TIMEOUT_MS;
+    // If the leader was stopped (for example by SIGSTOP) and cannot read EOF
+    // on its lease, kill the still-unreaped group directly before giving up.
+    forceKill = setTimeout(() => {
+      if (
+        !groupAuthorized ||
+        !child.pid ||
+        child.exitCode !== null ||
+        child.signalCode !== null
+      ) {
+        return;
+      }
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+    }, FORCE_KILL_DELAY_MS);
     watchdog = setTimeout(() => {
+      clearTimeout(forceKill);
       child.unref();
       for (const pipe of child.stdio) pipe?.destroy();
       rejectClosed(new Error('Activity helper group exit unconfirmed.'));
@@ -264,10 +286,12 @@ export function startActivityHelper(
     });
     child.on('error', () => stop('failed'));
     child.once('spawn', async () => {
-      if (stopping || !child.pid) return;
+      if (!child.pid) return;
       try {
         // Do not authorize group signalling until setsid has succeeded.
         process.kill(-child.pid, 0);
+        groupAuthorized = true;
+        if (stopping) return;
         if (beforeStart) {
           prepared = beforeStart(child.pid);
           await prepared;
@@ -306,6 +330,7 @@ export function startActivityHelper(
       if (exitStatus.includes('\n')) stop();
     });
     child.once('exit', () => {
+      clearTimeout(forceKill);
       if (!stopping) stop('failed');
     });
     child.once('close', async () => {
@@ -314,11 +339,13 @@ export function startActivityHelper(
       try {
         await prepared;
       } catch {
+        clearTimeout(forceKill);
         clearTimeout(watchdog);
         reject(new Error('Helper supervision could not be established.'));
         return;
       }
       clearTimeout(budget);
+      clearTimeout(forceKill);
       clearTimeout(watchdog);
       if (!child.pid) {
         resolve({ ok: false, reason: 'failed' });
