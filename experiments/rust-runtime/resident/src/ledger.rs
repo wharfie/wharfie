@@ -31,6 +31,9 @@ fn app_id() -> &'static str {
     &identity().app_id
 }
 
+/// Half of the integers that JavaScript can count, so that a deadline is one.
+pub(crate) const MAX_DELAY_MS: u64 = 1 << 52;
+
 const SCHEMA: &str = "
     PRAGMA user_version=4;
     CREATE TABLE destination (
@@ -106,7 +109,8 @@ pub enum Step {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Binding {
-    WorkflowInput,
+    // Without the braces, Serde would ignore any other field.
+    WorkflowInput {},
     StepOutput { step: String },
     Literal { value: Value },
 }
@@ -273,12 +277,16 @@ impl Run {
             "expected a workflow of 1–64 steps"
         );
         for step in &request.steps {
-            if let Step::Activity {
-                input: Binding::Literal { value },
-                ..
-            } = step
-            {
-                check_depth(value)?;
+            match step {
+                Step::Activity {
+                    input: Binding::Literal { value },
+                    ..
+                } => check_depth(value)?,
+                Step::Timer { id, delay_ms, .. } => ensure!(
+                    (1..=MAX_DELAY_MS).contains(delay_ms),
+                    "step {id}: delayMs must be from 1 to {MAX_DELAY_MS}"
+                ),
+                _ => {}
             }
         }
         ensure!(
@@ -288,7 +296,7 @@ impl Run {
         if request.workflow_id.is_none() {
             ensure!(
                 matches!(request.steps.as_slice(), [Step::Activity {
-                id, activity, invocation_id, input: Binding::WorkflowInput, ..
+                id, activity, invocation_id, input: Binding::WorkflowInput {}, ..
             }] if id == activity && invocation_id == "manual"),
                 "invalid manual activation"
             );
@@ -322,7 +330,7 @@ impl Run {
 
     pub fn resolve<'a>(&'a self, input: &'a Binding) -> Result<&'a Value> {
         match input {
-            Binding::WorkflowInput => Ok(&self.request.input),
+            Binding::WorkflowInput {} => Ok(&self.request.input),
             Binding::StepOutput { step } => self.outputs.get(step).context("missing step output"),
             Binding::Literal { value } => Ok(value),
         }

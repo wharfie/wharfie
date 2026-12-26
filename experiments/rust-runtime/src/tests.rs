@@ -1,5 +1,5 @@
 use crate::worker::{self, Node};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tempfile::tempdir;
@@ -116,6 +116,30 @@ fn timer_write_failure_rolls_back_capture_and_blocks_redispatch() -> Result<()> 
     let mut recovered = db.takeover("demo", retained.epoch)?;
     drive(&mut db, &mut recovered)?;
     assert!(matches!(recovered.run.phase, Phase::Uncertain));
+    Ok(())
+}
+
+#[test]
+fn a_timer_whose_deadline_could_not_be_counted_is_refused_at_admission() -> Result<()> {
+    let root = tempdir()?;
+    let mut db = open(root.path())?;
+    let mut request = serde_json::to_value(prepare("never", "sample")?)?;
+    request["steps"][1]["delayMs"] = json!(9_007_199_254_740_991_u64);
+    let refused = db.enqueue("never", serde_json::from_value(request)?);
+    let error = refused.err().context("accepted an endless timer")?;
+    assert!(error.to_string().contains("delayMs must be"), "{error}");
+    assert!(Ledger::inspect(root.path(), "never").is_err());
+    Ok(())
+}
+
+#[test]
+fn evidence_has_the_limit_of_a_live_transcript() -> Result<()> {
+    let root = tempdir()?;
+    let path = root.path().join("evidence.json");
+    let log = json!({"message": "x".repeat(700 * 1024)});
+    fs::write(&path, json!({"frames": [{}, log, log]}).to_string())?;
+    let error = Node.evidence(&path).err().context("accepted 1.4 MB")?;
+    assert!(error.to_string().contains("oversized"), "{error}");
     Ok(())
 }
 

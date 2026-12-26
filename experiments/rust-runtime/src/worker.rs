@@ -54,7 +54,14 @@ impl Host for Node {
             meta.is_file() && meta.len() <= MAX_EVIDENCE,
             "expected a bounded evidence file"
         );
-        let evidence = serde_json::from_reader(file.take(MAX_EVIDENCE + 1))?;
+        let evidence: Value = serde_json::from_reader(file.take(MAX_EVIDENCE + 1))?;
+        // The same limit as for the reply of a live attempt.
+        let frames = evidence["frames"].as_array().and_then(|f| f.get(1..));
+        let frames = frames.context("missing transcript")?;
+        ensure!(
+            serde_json::to_vec(frames)?.len() as u64 <= MAX_FRAME,
+            "oversized transcript"
+        );
         ensure!(
             exchange::<bool>("verify", &[], &evidence)?,
             "invalid evidence"

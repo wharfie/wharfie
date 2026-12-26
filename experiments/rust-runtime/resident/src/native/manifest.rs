@@ -1,6 +1,6 @@
 //! The `wharfie.app.json` inside the executable.
 use super::ids::{self, Activation};
-use crate::ledger::{Binding, Request, Step, normalize_payload};
+use crate::ledger::{Binding, MAX_DELAY_MS, Request, Step, normalize_payload};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -222,7 +222,7 @@ impl Manifest {
             activity: activity_id.to_owned(),
             invocation_id: "manual".into(),
             attempt_id: ids::attempt(&run_id, "manual"),
-            input: Binding::WorkflowInput,
+            input: Binding::WorkflowInput {},
         };
         self.request(revision_id, None, run_id, input, vec![step])
     }
@@ -337,8 +337,8 @@ impl Workflow {
                     }
                 }
                 Declared::Timer { delay_ms, .. } => ensure!(
-                    (1..1 << 53).contains(delay_ms),
-                    "step {id}: delayMs must be a positive safe integer"
+                    (1..=MAX_DELAY_MS).contains(delay_ms),
+                    "step {id}: delayMs must be from 1 to {MAX_DELAY_MS}"
                 ),
                 Declared::Signal { .. } => {}
             }
@@ -439,9 +439,15 @@ mod tests {
                 "two is not an earlier step",
             ),
             (
+                "/workflows/work/steps/0/input",
+                json!({"kind": "workflow-input", "step": "one"}),
+                "unknown field `step`",
+            ),
+            ("/workflows/work/steps/1/delayMs", json!(0), "delayMs must"),
+            (
                 "/workflows/work/steps/1/delayMs",
-                json!(0),
-                "positive safe integer",
+                json!(MAX_DELAY_MS + 1),
+                "delayMs must",
             ),
             (
                 "/workflows/work/steps/3/id",
