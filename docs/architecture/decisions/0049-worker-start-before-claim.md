@@ -57,8 +57,9 @@ invalid external archive, do not leave the step waiting. The resident claims
 it and prepares once more under the ordinary five-second limit. A repeated
 failure is recorded after `STARTED`, as before.
 
-Not covered: manual activities, source execution and attempts on a remote
-trusted node, which keep their combined five-second limit.
+Manual activities, prepared source attempts and remote trusted-node attempts
+keep the combined five-second startup limit when they use a worker.
+In-process source execution has no worker readiness check.
 [0050](0050-finishing-attempts-on-a-busy-host.md) covers a slow finish after
 the handler returns.
 

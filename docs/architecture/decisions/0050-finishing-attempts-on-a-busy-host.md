@@ -32,18 +32,19 @@ handler that cooperates and closes its own transcript, and the adapter's
 stops it after 45, so a forced stop has to fit in what remains.
 
 An interruption during a helper's exit brings that limit forward to at most
-five seconds, since its result can no longer be delivered. An interruption
-after the host accepted a terminal frame changes nothing. The result stands
-and is committed even after the drain expires, once the worker exits. Cutting
-that wait short would discard it.
+five seconds, since its result can no longer be delivered. Once the host
+accepts a terminal frame, a later cancellation or drain expiry does not
+shorten the runner close or worker exit wait. A local workflow can still
+commit a verified result after drain expiry. Cutting that wait short would
+discard it.
 
 A helper that exceeds its own `timeoutMs` or output limit has not been
 interrupted. Its handler still receives the failure and may continue, so its
 group gets 60 seconds to disappear.
 
 What counts as proof does not change. Evidence is withheld until the worker
-exits. A group is absent only after `ESRCH`. An exit that cannot be confirmed
-still fences the coordinator and keeps the scratch.
+exits. A group is absent only after `ESRCH`. An unconfirmed exit still
+fences the local coordinator and blocks scratch removal.
 
 ## Consequences
 
@@ -54,9 +55,13 @@ expires while an accepted result waits for its worker, the service manager
 may kill the resident first. The attempt is then recovered as uncertain, as
 it would have been before.
 
-Manual activities and prepared source attempts share these limits. So do
-attempts on a [trusted node](../../guides/trusted-node-proof.md), but their
-connection still ends after 30 seconds in total.
+Manual, prepared source and [trusted-node](../../guides/trusted-node-proof.md)
+attempts share these limits when they use a worker. In-process source
+execution shares the frame delivery limit but has no worker to stop.
+A trusted-node connection has a 30-second total limit. Drain expiry closes
+it immediately. If the coordinator loses the connection before receiving
+evidence, the started attempt remains uncertain even if the remote worker
+finishes successfully.
 
 Not covered: forced stops on a busy host, the cancellation grace, and the
 five seconds a [supervised replacement](0046-supervised-local-resident-replacement.md)
