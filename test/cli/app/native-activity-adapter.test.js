@@ -208,7 +208,7 @@ describeCompiled('native activities from source', () => {
     const result = await runCommand({ args: ['Ada'] }, 'shared-tmp');
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      'Could not extract and verify the embedded native program',
+      'Another user could replace files in the temporary directory',
     );
   });
 });

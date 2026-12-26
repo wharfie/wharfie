@@ -186,6 +186,12 @@ system's temporary directory. Set `TMPDIR` to another directory if that one
 doesn't allow programs to run, or if its path contains `=`, which activities
 can't use.
 
+Wharfie refuses to use a temporary directory if another user could replace the
+copy before it starts. That means any directory in its path that belongs to
+someone other than you or root, or that others can write to without the sticky
+bit (`/tmp` has it). A directory that your group can write to counts too. Set
+`TMPDIR` to one inside a directory that only you can write to.
+
 `SIGKILL` gives the packaged executable no chance to clean up:
 
 - **Ordinary commands and argument mapping:** your program is a separate

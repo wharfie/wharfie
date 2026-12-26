@@ -393,9 +393,9 @@ else {
     await fs.chmod(shared, 0o777);
     await fs.mkdir(nested, { mode: 0o700 });
     const refused = run('main', ['exit', '0'], { temporary: shared });
-    expect(refused.stderr).toContain('Could not extract and verify');
+    expect(refused.stderr).toContain('Another user could replace files');
     const refusedNested = run('main', ['exit', '0'], { temporary: nested });
-    expect(refusedNested.stderr).toContain('Could not extract and verify');
+    expect(refusedNested.stderr).toContain('Another user could replace files');
     await fs.chmod(shared, 0o1777);
     expect(run('main', ['exit', '0'], { temporary: shared }).status).toBe(0);
     expect(run('main', ['exit', '0'], { temporary: nested }).status).toBe(0);

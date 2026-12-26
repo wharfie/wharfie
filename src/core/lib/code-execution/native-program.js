@@ -12,6 +12,8 @@ import { inflateRawSync } from 'node:zlib';
  * @property {string} data - Base64 raw-deflate program bytes.
  */
 
+const UNSAFE_SCRATCH = 'native-scratch-unsafe';
+
 /**
  * Require every directory along a real path to resist replacement by another
  * user: owned by root or this user, and sticky if anyone else can write it.
@@ -30,7 +32,12 @@ async function assertTrustedDirectoryTree(directory) {
       (stats.uid !== 0 && stats.uid !== euid) ||
       (othersCanWrite && !sticky)
     ) {
-      throw new Error('Unsafe scratch directory.');
+      throw Object.assign(
+        new Error(
+          'Another user could replace files in the temporary directory or one above it. Set TMPDIR to a directory under one that only you can write to.',
+        ),
+        { code: UNSAFE_SCRATCH },
+      );
     }
     const next = path.dirname(current);
     if (next === current) return;
@@ -98,9 +105,12 @@ export async function withNativeProgram(program, parent, invoke) {
     try {
       directory = await createPrivateDirectory(parent);
       executable = await writeVerifiedProgram(program, directory);
-    } catch {
+    } catch (error) {
+      if (/** @type {{code?: unknown}} */ (error)?.code === UNSAFE_SCRATCH) {
+        throw error;
+      }
       throw new Error(
-        'Could not extract and verify the embedded native program. Check that the temporary directory is private, writable and has free space.',
+        'Could not extract and verify the embedded native program. Check that the temporary directory is writable and has free space.',
       );
     }
     return await invoke(executable);
