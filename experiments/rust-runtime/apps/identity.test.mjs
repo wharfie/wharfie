@@ -360,7 +360,8 @@ test('triggers start what Wharfie would start, under the same identities', async
   assert.equal(status.inspectingRevisionId, revisionId);
   assert.match(status.inspectingTimeZoneData, /^\d{4}[a-z]+$/);
   const store = path.join(root, `rust-demo/app-${appId}.sqlite3`);
-  const database = new DatabaseSync(store);
+  // The worker below commits while this reads.
+  const database = new DatabaseSync(store, { timeout: 10_000 });
   t.after(() => database.close());
   const year = 365 * 24 * 60 * 60 * 1000;
   database.exec(`UPDATE schedule_cursors SET boundary_ms = boundary_ms - ${year},
