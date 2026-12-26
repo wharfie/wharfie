@@ -227,6 +227,14 @@ On Linux the target is `linux`, with `x64` or `arm64`, and also has
 `"libc": "glibc"`. With a builder that supports native applications, run
 `wharfie app package dist/steady-file --output-dir <new-directory> --json`.
 
+## Run it without Node
+
+A packaged application contains Node, which runs its workflows. An experiment
+replaces that with a [resident written in Rust](../../experiments/rust-runtime/README.md#run-a-rust-application-without-node).
+Return `wharfie_resident::run(app, manifest)` from `main` instead of
+`app.run()`, and Cargo builds one executable that contains the CLI, the durable
+workflows and their SQLite store. It needs neither the builder nor Node.
+
 ## Add Rust to a JavaScript application
 
 An application can keep its JavaScript CLI and use Rust for one activity. The

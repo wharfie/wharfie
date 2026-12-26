@@ -76,10 +76,11 @@ run on the builder; `<app> wharfie …` runs the embedded operator.
 **Checkout experiments (not generally available):** try the
 [Rust resident experiment](../experiments/rust-runtime/README.md) and its
 [Linux comparison](../experiments/rust-runtime/README.md#paired-linux-proof),
+[run a Rust application without Node](../experiments/rust-runtime/README.md#run-a-rust-application-without-node)
 or [run the trusted-node proof](guides/trusted-node-proof.md). The latter
-uses separate processes on one host. Neither is part of the published preview;
-see the [roadmap](../ROADMAP.md) for the evidence still needed before changing
-runtimes or enabling public failover.
+uses separate processes on one host. None of them is part of the published
+preview; see the [roadmap](../ROADMAP.md) for the evidence still needed before
+changing runtimes or enabling public failover.
 
 ## Maintainers and contributors
 
