@@ -206,12 +206,12 @@ export function startActivityHelper(
   let exitStatus = '';
   let groupAuthorized = false;
   let stopping = false;
-  /** @type {ReturnType<typeof setTimeout> | undefined} */
-  let lingering;
   let prepared = Promise.resolve();
   let until = 0;
   /** @type {HelperFailure | undefined} */
   let failure;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let lingering;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let forceKill;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -234,8 +234,15 @@ export function startActivityHelper(
     if (stopping) return;
     stopping = true;
     clearTimeout(budget);
-    clearTimeout(lingering);
     until = performance.now() + STOP_TIMEOUT_MS;
+    watchdog = setTimeout(() => {
+      child.unref();
+      for (const pipe of child.stdio) pipe?.destroy();
+      rejectClosed(new Error('Activity helper group exit unconfirmed.'));
+    }, STOP_TIMEOUT_MS);
+    lease.end();
+    if (wire) input.destroy();
+    clearTimeout(lingering);
     // If the leader was stopped (for example by SIGSTOP) and cannot read EOF
     // on its lease, kill the still-unreaped group directly before giving up.
     forceKill = setTimeout(() => {
@@ -251,14 +258,6 @@ export function startActivityHelper(
         process.kill(-child.pid, 'SIGKILL');
       } catch {}
     }, FORCE_KILL_DELAY_MS);
-    watchdog = setTimeout(() => {
-      clearTimeout(forceKill);
-      child.unref();
-      for (const pipe of child.stdio) pipe?.destroy();
-      rejectClosed(new Error('Activity helper group exit unconfirmed.'));
-    }, STOP_TIMEOUT_MS);
-    lease.end();
-    if (wire) input.destroy();
   }
 
   /**
@@ -330,22 +329,21 @@ export function startActivityHelper(
       if (exitStatus.includes('\n')) stop();
     });
     child.once('exit', () => {
-      clearTimeout(forceKill);
       if (!stopping) stop('failed');
+      clearTimeout(forceKill);
     });
     child.once('close', async () => {
+      clearTimeout(forceKill);
       // A concurrent stop may close the shell while a ledger fence is still
       // committing. Keep that operation inside the same shutdown watchdog.
       try {
         await prepared;
       } catch {
-        clearTimeout(forceKill);
         clearTimeout(watchdog);
         reject(new Error('Helper supervision could not be established.'));
         return;
       }
       clearTimeout(budget);
-      clearTimeout(forceKill);
       clearTimeout(watchdog);
       if (!child.pid) {
         resolve({ ok: false, reason: 'failed' });

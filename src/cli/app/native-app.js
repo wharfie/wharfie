@@ -18,17 +18,6 @@ export const NATIVE_MANIFEST_KIND = 'wharfie.native-app';
 export const NATIVE_MANIFEST_SCHEMA_VERSION = 1;
 
 const MAX_ACTIVITIES = 64;
-const MANIFEST_KEYS = [
-  'kind',
-  'schemaVersion',
-  'app',
-  'target',
-  'cli',
-  'activities',
-  'workflows',
-  'schedules',
-  'webhooks',
-];
 
 /**
  * @param {string} file - Candidate path.
@@ -236,7 +225,13 @@ export async function loadNativeAppIfPresent(appDir) {
       `${NATIVE_MANIFEST_FILE} must declare kind '${NATIVE_MANIFEST_KIND}' and schemaVersion ${NATIVE_MANIFEST_SCHEMA_VERSION}.`,
     );
   }
-  requireObject(source, MANIFEST_KEYS, NATIVE_MANIFEST_FILE);
+  // All other top-level keys pass through to the strict v4 validator. Only
+  // `targets` would be silently overwritten when we lower the host target.
+  if (Object.hasOwn(source, 'targets')) {
+    throw new TypeError(
+      `${NATIVE_MANIFEST_FILE}.targets is not supported by a native application.`,
+    );
+  }
   const target = resolveTarget(source.target);
   const collector = createNativeInputs(root, target);
   await lowerEntrypoints(source, collector);
