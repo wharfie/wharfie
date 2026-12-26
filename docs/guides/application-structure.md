@@ -349,7 +349,9 @@ const page = JSON.parse(text);
 ```
 
 In a source worker `process.execPath` names Node, not a packaged app. Select
-the absolute executable and argument layout in trusted application code.
+the absolute executable and argument layout in trusted application code. To
+have Wharfie check a separately installed program before each run,
+[declare it as a helper](package-inputs.md#provide-helpers-on-each-host).
 Await each call. Supply an explicit string environment, with single-line
 values, and a positive integer timeout of at most 2,147,483,647 ms. The
 request allows 256 arguments and 64 KiB of program, argument and environment

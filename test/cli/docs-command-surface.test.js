@@ -715,6 +715,11 @@ describe('docs command surface', () => {
       arguments: [{ name: 'dir', required: false, variadic: false }],
       options: ['--json', '--no-pretty'],
     });
+    expectCommandShape(findCommand(sourceApp, 'prepare-inputs'), {
+      name: 'prepare-inputs',
+      arguments: [{ name: 'dir', required: false, variadic: false }],
+      options: ['--out', '--capabilities'],
+    });
     expectCommandShape(findCommand(sourceApp, 'package'), {
       name: 'package',
       arguments: [{ name: 'dir', required: false, variadic: false }],

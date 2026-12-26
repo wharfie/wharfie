@@ -773,4 +773,73 @@ export function greet(input) {
       createBehaviorAssetInputs({ 'Not Canonical': externalFile }),
     ).rejects.toThrow('canonical logical ID');
   });
+
+  it("applies an application's own tsconfig.json but refuses files it maps from outside", async () => {
+    const parentDir = await makeDirectory('wharfie-tsconfig-');
+    const appDir = path.join(parentDir, 'my-app');
+    const runtimeRoot = await makeRuntimeFixture();
+    await fsp.mkdir(path.join(appDir, 'src'), { recursive: true });
+    /** @param {string} file @param {string} contents */
+    const write = (file, contents) =>
+      fsp.writeFile(path.join(parentDir, file), contents);
+    await write('private.js', 'export const value = "PRIVATE_SENTINEL";\n');
+    await write('my-app/package.json', '{"name":"demo","type":"module"}');
+    await write('my-app/src/value.js', 'export const value = "own";\n');
+    await write('my-app/src/activity.js', 'export async function run() {}\n');
+    await write(
+      'my-app/src/cli.js',
+      "import { value } from '#lib/value';\nexport const main = () => value;\n",
+    );
+    const compile = () =>
+      compileApplicationRevision({
+        appDir,
+        manifest: makeManifest(),
+        runtimeRoot,
+      });
+
+    await write(
+      'my-app/tsconfig.json',
+      '{"compilerOptions":{"paths":{"#lib/*":["./src/*"]}}}',
+    );
+    expect((await compile()).revisionId).toMatch(/^wrv1_/);
+
+    // A parent's settings are not part of the application.
+    await fsp.rm(path.join(appDir, 'tsconfig.json'));
+    await write(
+      'tsconfig.json',
+      '{"compilerOptions":{"paths":{"*":["./private.js"]}}}',
+    );
+    await expect(compile()).rejects.toThrow(
+      'outside the immutable app snapshot',
+    );
+  });
+
+  it('refuses a loader from process.getBuiltinModule only for prepared inputs', async () => {
+    const { auditPortableJavaScriptText } =
+      await import('../../../src/cli/app/compile-application-revision.js');
+    for (const source of [
+      `export const f = () => process.getBuiltinModule('node:module').createRequire('/tmp/x');`,
+      `export const f = () => { const { createRequire } = process.getBuiltinModule('module'); return createRequire; };`,
+      `export const f = () => globalThis.process.getBuiltinModule('node:module').createRequire('/tmp/x');`,
+      `import p from 'node:process'; export const f = () => p.getBuiltinModule('node:module').createRequire('/tmp/x');`,
+      `export const f = (name) => process.getBuiltinModule(name);`,
+      `export const f = (fn) => fn(process.getBuiltinModule);`,
+      `export const f = () => { const g = process.getBuiltinModule; return g('node:module'); };`,
+    ]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/cli.js', true),
+      ).toThrow();
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/cli.js'),
+      ).not.toThrow();
+    }
+    // Literal non-module builtin checks remain allowed.
+    expect(() =>
+      auditPortableJavaScriptText(
+        `export const f = () => (typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:fs') : null);`,
+        'src/cli.js',
+        true,
+      ),
+    ).not.toThrow();
+  });
 });

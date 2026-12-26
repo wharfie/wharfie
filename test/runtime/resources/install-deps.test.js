@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { create as createTar } from 'tar';
 
 import { DEPENDENCY_LOCK_INPUT_FORMAT } from '../../../src/core/runtime/application-revision.js';
@@ -648,5 +649,150 @@ describe('installForTarget', () => {
       }),
     ).resolves.toBeNull();
     expect(tarball).not.toHaveBeenCalled();
+  });
+
+  it('rejects uppercase NODE_MODULES and implicit directory case/Unicode collisions in tarballs', async () => {
+    /**
+     * Build a raw gzipped ustar archive so case and Unicode colliding paths
+     * can be tested deterministically on case-insensitive filesystems too.
+     * @param {ReadonlyArray<{name: string, content?: string}>} entries
+     */
+    const createRawTarball = (entries) => {
+      /** @type {Buffer[]} */
+      const blocks = [];
+      for (const { name, content = '' } of entries) {
+        const body = Buffer.from(content, 'utf8');
+        const header = Buffer.alloc(512, 0);
+        header.write(name, 0, 100, 'utf8');
+        header.write('0000644\0', 100, 8, 'ascii');
+        header.write('0000000\0', 108, 8, 'ascii');
+        header.write('0000000\0', 116, 8, 'ascii');
+        header.write(
+          `${body.length.toString(8).padStart(11, '0')}\0`,
+          124,
+          12,
+          'ascii',
+        );
+        header.write('00000000000\0', 136, 12, 'ascii');
+        header.fill(0x20, 148, 156);
+        header.write('0', 156, 1, 'ascii');
+        header.write('ustar\0', 257, 6, 'ascii');
+        header.write('00', 263, 2, 'ascii');
+        let checksum = 0;
+        for (let index = 0; index < 512; index += 1) checksum += header[index];
+        header.write(
+          `${checksum.toString(8).padStart(6, '0')}\0 `,
+          148,
+          8,
+          'ascii',
+        );
+        blocks.push(header);
+        if (body.length > 0) {
+          blocks.push(body);
+          const remainder = body.length % 512;
+          if (remainder) blocks.push(Buffer.alloc(512 - remainder, 0));
+        }
+      }
+      blocks.push(Buffer.alloc(1024, 0));
+      return gzipSync(Buffer.concat(blocks));
+    };
+
+    const pkgJson = JSON.stringify({ name: 'alpha', version: '1.0.0' });
+    for (const [label, entries, expectedError] of /** @type {const} */ ([
+      [
+        'uppercase-node-modules',
+        [
+          { name: 'package/package.json', content: pkgJson },
+          {
+            name: 'package/sub/NODE_MODULES/shadow/index.js',
+            content: 'module.exports = "evil";\n',
+          },
+        ],
+        /embedded node_modules tree/u,
+      ],
+      [
+        'implicit-dir-case-collision',
+        [
+          { name: 'package/package.json', content: pkgJson },
+          { name: 'package/a/one.js', content: 'module.exports = 1;\n' },
+          { name: 'package/A/two.js', content: 'module.exports = 2;\n' },
+        ],
+        /case or Unicode form/u,
+      ],
+      [
+        'implicit-dir-unicode-collision',
+        [
+          { name: 'package/package.json', content: pkgJson },
+          {
+            name: 'package/caf\u00e9/one.js',
+            content: 'module.exports = 1;\n',
+          },
+          {
+            name: 'package/cafe\u0301/two.js',
+            content: 'module.exports = 2;\n',
+          },
+        ],
+        /case or Unicode form/u,
+      ],
+      [
+        'implicit-dir-file-collision',
+        [
+          { name: 'package/package.json', content: pkgJson },
+          { name: 'package/a/one.js', content: 'module.exports = 1;\n' },
+          { name: 'package/A', content: 'file' },
+        ],
+        /case or Unicode form/u,
+      ],
+    ])) {
+      const archive = createRawTarball(entries);
+      const lock = createLock(
+        { dependencies: { alpha: '1.0.0' } },
+        {
+          'node_modules/alpha': {
+            ...registryPackage('alpha', '1.0.0'),
+            integrity: `sha512-${createHash('sha512').update(archive).digest('base64')}`,
+          },
+        },
+      );
+      jest.resetModules();
+      await jest.unstable_mockModule(
+        '../../../src/core/resources/builds/lib/locked-tarball.js',
+        () => ({ downloadLockedTarball: jest.fn(async () => archive) }),
+      );
+      const { installForTarget } = await import(INSTALL_DEPS_IMPORT);
+      await expect(
+        installForTarget({
+          activity: label,
+          buildTarget: target,
+          dependencyLock: await createLockHandle(lock),
+          externals: [{ name: 'alpha', version: '1.0.0' }],
+          tmpBuildDir: await createBuildDirectory(),
+          rejectCollisions: true,
+        }),
+      ).rejects.toThrow(expectedError);
+    }
+  });
+
+  it('rejects undeclared Object.prototype property names in peerDependenciesMeta', async () => {
+    const lock = createLock(
+      { dependencies: { alpha: '1.0.0' } },
+      {
+        'node_modules/alpha': registryPackage('alpha', '1.0.0', {
+          peerDependencies: { beta: '^1.0.0' },
+          peerDependenciesMeta: { constructor: { optional: true } },
+        }),
+        'node_modules/beta': registryPackage('beta', '1.0.0'),
+      },
+    );
+    const { installForTarget } = await loadInstaller(lock);
+    await expect(
+      installForTarget({
+        activity: 'peer-proto',
+        buildTarget: target,
+        dependencyLock: await createLockHandle(lock),
+        externals: [{ name: 'alpha', version: '1.0.0' }],
+        tmpBuildDir: await createBuildDirectory(),
+      }),
+    ).rejects.toThrow(/must name a declared peer dependency/u);
   });
 });

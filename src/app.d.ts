@@ -88,6 +88,11 @@ export interface ActivityHelpers {
     readonly env: Readonly<Record<string, string>>;
     readonly timeoutMs: number;
   }): Promise<string>;
+  /**
+   * Whether a helper declared in wharfie.inputs.json is installed and verified.
+   * Present only in apps with declared helpers, where `executable` is a name.
+   */
+  available?(name: string): boolean;
 }
 
 /** Runtime values supplied to an Activity Protocol v1 Node handler. */

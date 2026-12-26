@@ -1368,13 +1368,25 @@ describe('SeaBuild', () => {
       '@wharfie',
       'wharfie',
     );
+    // Compiler settings where the command happens to run are not the app's.
+    const caller = path.join(tmpRoot, 'caller');
+    const originalCwd = process.cwd();
 
     try {
       await Promise.all([
         fsp.mkdir(buildDir, { recursive: true }),
         fsp.mkdir(localWharfie, { recursive: true }),
+        fsp.mkdir(caller, { recursive: true }),
       ]);
       await Promise.all([
+        fsp.writeFile(
+          path.join(caller, 'tsconfig.json'),
+          '{"compilerOptions":{"paths":{"*":["./any.ts"]}}}',
+        ),
+        fsp.writeFile(
+          path.join(caller, 'any.ts'),
+          "export const defineApp = () => ({ source: 'poisoned-caller' });\n",
+        ),
         fsp.writeFile(
           path.join(localWharfie, 'package.json'),
           JSON.stringify({
@@ -1404,10 +1416,70 @@ describe('SeaBuild', () => {
         },
       });
 
+      process.chdir(caller);
       await build.esbuild(buildDir);
       const code = await fsp.readFile(build.get('codeBundlePath'), 'utf8');
       expect(code).toContain('revision-runtime');
       expect(code).not.toContain('poisoned-app-local-runtime');
+      expect(code).not.toContain('poisoned-caller');
+    } finally {
+      process.chdir(originalCwd);
+      await fsp.rm(tmpRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('never reads an external source map named by an input module', async () => {
+    const { default: SeaBuild } =
+      await import('../../../src/core/resources/builds/sea-build.js');
+    const tmpRoot = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-sea-config-leak-'),
+    );
+    try {
+      // External sourceMappingURL directives must never pull undeclared .map contents into the inline map.
+      const mapCase = path.join(tmpRoot, 'sourcemap-case');
+      const mapApp = path.join(mapCase, 'app');
+      const mapBuild = path.join(mapCase, 'build');
+      const mapSecret = 'OUTSIDE_SOURCEMAP_SECRET_42';
+      await fsp.mkdir(mapApp, { recursive: true });
+      await fsp.mkdir(mapBuild, { recursive: true });
+      await fsp.writeFile(
+        path.join(mapCase, 'outside.map'),
+        JSON.stringify({
+          version: 3,
+          sources: ['outside-secret.ts'],
+          sourcesContent: [mapSecret],
+          names: [],
+          mappings: 'AAAA',
+        }),
+      );
+      const cliJs = path.join(mapApp, 'cli.js');
+      await fsp.writeFile(
+        cliJs,
+        `export function main() { return 'ok'; }\n//# sourceMappingURL=../outside.map @license\n`,
+      );
+      const build = new SeaBuild({
+        name: 'sea-sourcemap-strip',
+        properties: {
+          entryCode: `import { main } from ${JSON.stringify(cliJs)}; console.log(main());`,
+          resolveDir: mapApp,
+          nodeBinaryPath: process.execPath,
+          nodeVersion: process.versions.node,
+          platform: process.platform,
+          architecture: process.arch,
+        },
+      });
+      await build.esbuild(mapBuild);
+      const bundle = await fsp.readFile(build.get('codeBundlePath'), 'utf8');
+      const match = bundle.match(
+        /sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)/,
+      );
+      expect(match).not.toBeNull();
+      const decoded = Buffer.from(match ? match[1] : '', 'base64').toString(
+        'utf8',
+      );
+      expect(bundle).not.toContain(mapSecret);
+      expect(decoded).not.toContain(mapSecret);
+      expect(decoded).not.toContain('outside-secret.ts');
     } finally {
       await fsp.rm(tmpRoot, { force: true, recursive: true });
     }

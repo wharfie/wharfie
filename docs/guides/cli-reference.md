@@ -36,7 +36,8 @@ as shorthand for `node ./bin/wharfie` from the repository root.
 With the development builder in an existing ESM npm project, run
 `wharfie app init [--entry <file>] [--id <id>] [--durable <export>] [--print]`.
 It uses the sole npm bin and package name by default. `--print` previews source
-even when a manifest exists. The CLI module can't import npm packages yet. See
+even when a manifest exists. A CLI module that imports npm packages needs
+[declared package inputs](#prepare-package-inputs). See
 [Bring an existing CLI](existing-cli.md) for the supported export and startup
 shapes and the path to a one-step workflow.
 
@@ -628,6 +629,11 @@ The launcher checks the exact bytes and signature on every start, including
 a supervised replacement. Omitting `identityHash` still checks the artifact
 and signature but allows ad-hoc builds. Those do not establish a stable
 [signing identity](#package-the-app).
+
+If the app declares [helpers](package-inputs.md#provide-helpers-on-each-host),
+add `helpers` with the absolute path of each one, for example
+`helpers: { renderer: '/usr/local/bin/renderer' }`. The launcher passes no
+other `WHARFIE_HELPER_` variables to the worker.
 
 Load the reviewed plist in the user's `gui/<uid>` domain. It requests a
 90-second shutdown allowance and leaves the job stopped on exit. Run
@@ -1328,6 +1334,31 @@ Wharfie still verifies the executable bytes, canonical `.artifact.json`
 sidecar, and embedded revision association at the boundaries that consume
 them. Repeating an exact package operation may create or reuse the immutable
 destination; the receipt deliberately makes no `created` or `reused` claim.
+
+### Prepare package inputs
+
+```bash
+wharfie app prepare-inputs [dir] [--out <name>]
+wharfie app prepare-inputs --capabilities
+```
+
+Checks `wharfie.inputs.json` in `dir` (default: the current directory) and
+prints a JSON receipt of the embedded files and npm packages, and of the
+helpers that each host must install. With `--out`, it also creates that new
+directory in the project, ready for `wharfie app package`. It never replaces a
+directory. No app code, package, install script or helper runs.
+
+`--capabilities` prints the builder version, Node version and features that
+`requires` can ask for. It doesn't read a project.
+
+```bash
+<app> wharfie inputs [--no-pretty]
+```
+
+Prints the embedded inputs of a prepared app and checks this host's helpers
+without running them. It exits with status 1 if a required helper is missing or
+different, or if the app was packaged without prepared inputs. See
+[Package files, npm packages and local helpers](package-inputs.md).
 
 ### Reset-era migration summary
 
