@@ -332,7 +332,9 @@ export async function drainSystemdService(options) {
           (run) =>
             run.status === 'BLOCKED' || run.revisionId !== source.revisionId,
         );
-        if (blocked || remaining() <= 0) {
+        // A long first scan can exhaust every retry. The deadline bounds
+        // polling, not restarting A so its accepted work can make progress.
+        if (blocked || (!checkSource && remaining() <= 0)) {
           await runtime.suspendControl();
           return {
             operation,
