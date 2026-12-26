@@ -147,24 +147,62 @@ function explainCopyFailure(helper, file, error) {
 }
 
 /**
- * Copy authored helper request fields before verifying or staging the binary
- * so getters on request, args, or env cannot run between check and launch.
+ * Copy authored helper request fields into plain primitives before verifying
+ * or staging the binary so getters on request, args, env, or extra fields
+ * cannot run between check and launch (including during structured cloning
+ * across the worker transport).
  * @param {unknown} request - Authored helper request.
- * @returns {Record<string, any> | undefined} - Plain snapshot without getters.
+ * @returns {{executable: unknown, valid: true, args: string[], env: Record<string, string>, timeoutMs: number} | {executable: unknown, valid: false} | undefined} - Primitive-only snapshot.
  */
 function snapshotRequest(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) {
     return undefined;
   }
   const copy = { .../** @type {Record<string, any>} */ (request) };
-  if (Array.isArray(copy.args)) copy.args = Array.from(copy.args);
+  const executable = copy.executable;
   if (
-    copy.env &&
-    Object.prototype.toString.call(copy.env) === '[object Object]'
+    Object.keys(copy).some(
+      (key) => !['executable', 'args', 'env', 'timeoutMs'].includes(key),
+    )
   ) {
-    copy.env = { ...copy.env };
+    return { executable, valid: false };
   }
-  return copy;
+  if (
+    !Array.isArray(copy.args) ||
+    Object.keys(copy.args).length !== copy.args.length
+  ) {
+    return { executable, valid: false };
+  }
+  const args = Array.from(copy.args);
+  if (args.some((arg) => typeof arg !== 'string')) {
+    return { executable, valid: false };
+  }
+  if (
+    !copy.env ||
+    typeof copy.env !== 'object' ||
+    Array.isArray(copy.env) ||
+    Object.prototype.toString.call(copy.env) !== '[object Object]'
+  ) {
+    return { executable, valid: false };
+  }
+  /** @type {Record<string, string>} */
+  const env = {};
+  for (const [key, value] of Object.entries(copy.env)) {
+    if (typeof value !== 'string') {
+      return { executable, valid: false };
+    }
+    env[key] = value;
+  }
+  if (typeof copy.timeoutMs !== 'number') {
+    return { executable, valid: false };
+  }
+  return {
+    executable,
+    valid: true,
+    args,
+    env,
+    timeoutMs: copy.timeoutMs,
+  };
 }
 
 /**
@@ -183,6 +221,7 @@ function snapshotRequest(request) {
 export function withHelpers(runtime, helpers) {
   if (!helpers.length) return runtime;
   const supervised = runtime.helpers;
+  const scratch = process.cwd();
   /** @type {Map<string, string | undefined>} */
   const bindings = new Map();
   /** @type {Map<string, HelperStatus>} */
@@ -224,6 +263,14 @@ export function withHelpers(runtime, helpers) {
         `Helper '${helper.name}' is unavailable (${states.get(helper.name)}).`,
       );
     }
+    if (!copy?.valid) {
+      throw new Error('Activity helper: invalid.');
+    }
+    const payload = {
+      args: copy.args,
+      env: copy.env,
+      timeoutMs: copy.timeoutMs,
+    };
     const file = bindings.get(helper.name);
     if (helper.run === 'in-place') {
       const { status, identity: bound } = verify(helper, file);
@@ -231,13 +278,13 @@ export function withHelpers(runtime, helpers) {
         throw new Error(`Helper '${helper.name}' was refused (${status}).`);
       }
       assertUnchanged(helper, file, bound);
-      const result = await supervised.run({ ...copy, executable: file });
+      const result = await supervised.run({ ...payload, executable: file });
       assertUnchanged(helper, file, bound);
       return result;
     }
     // The worker host deletes scratch after the helper's process group ends,
     // even when this isolate is terminated before the finally block.
-    const directory = path.join(process.cwd(), `helper-${randomUUID()}`);
+    const directory = path.join(scratch, `helper-${randomUUID()}`);
     try {
       mkdirSync(directory, { mode: 0o700 });
     } catch {
@@ -250,7 +297,7 @@ export function withHelpers(runtime, helpers) {
         throw new Error(`Helper '${helper.name}' was refused (${status}).`);
       }
       try {
-        return await supervised.run({ ...copy, executable });
+        return await supervised.run({ ...payload, executable });
       } catch (error) {
         throw explainCopyFailure(helper, file, error);
       }
