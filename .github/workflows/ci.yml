@@ -136,10 +136,10 @@ jobs:
           cargo test --locked --manifest-path sdk/rust/Cargo.toml --release -p wharfie-resident
           cargo test --locked --manifest-path experiments/rust-runtime/Cargo.toml --release -p resident-apps -- --include-ignored
           python3 -B sdk/rust/tests/consumer.py
-      - name: recover, update and roll back an installed systemd user worker
-        if: matrix.os == 'ubuntu-26.04'
+      - name: recover, update and roll back an installed systemd or launchd worker
+        if: matrix.os == 'ubuntu-26.04' || matrix.os == 'macos-15'
         run: |
-          bash sdk/rust/tests/service-linux.sh \
+          bash sdk/rust/tests/installed-service.sh \
             "$RUNNER_TEMP/wharfie-target/release/typed-workflows" \
             "$RUNNER_TEMP/wharfie-target/release/typed-workflows-v2"
 
