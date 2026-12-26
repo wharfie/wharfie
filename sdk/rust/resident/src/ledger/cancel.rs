@@ -338,6 +338,10 @@ mod tests {
         );
         assert_eq!(Ledger::inspect(root.path(), "old")?.status(), "READY");
         assert_eq!(Ledger::read_only(root.path())?.worker_status()?["ready"], 1);
+        assert_eq!(
+            Ledger::read_only(root.path())?.trigger_status()?["schedules"],
+            json!([])
+        );
         assert!(!db.0.table_exists(Some("main"), "cancellations")?);
         let mut db = open(root.path())?;
         assert_eq!(db.cancel("old", "stop")?["run"]["status"], "CANCELLED");

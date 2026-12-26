@@ -309,10 +309,15 @@ pub(crate) fn unbound_is_unused(path: &Path, app: &str) -> Result<bool> {
 }
 
 pub(crate) fn verify_state_file(path: &Path, app: &str, expected_store_id: &str) -> Result<()> {
+    // Let SQLite roll back any hot crash journal before locking down
+    // query_only, and wait out concurrent commits up to LOCK_WAIT.
     let db = Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    db.busy_timeout(super::LOCK_WAIT)?;
+    let _: i64 = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+    db.execute_batch("PRAGMA query_only=ON;")?;
     let integrity: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
     ensure!(
         integrity == "ok",
@@ -342,4 +347,53 @@ pub(crate) fn open_state_rw(path: &Path) -> Result<Connection> {
     )?;
     db.execute_batch("PRAGMA synchronous=FULL;")?;
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn verify_state_file_recovers_a_hot_rollback_journal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let live = root.join("live.sqlite3");
+        let crashed = root.join("crashed.sqlite3");
+        let store_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        {
+            let db = Connection::open(&live)?;
+            db.execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE identity(app TEXT PRIMARY KEY, store_id TEXT NOT NULL) STRICT;
+                 CREATE TABLE entries(key TEXT PRIMARY KEY, value TEXT NOT NULL,
+                     owner TEXT NOT NULL UNIQUE, digest TEXT NOT NULL) STRICT;
+                 CREATE TABLE decisions(destination_id TEXT PRIMARY KEY, decision TEXT NOT NULL) STRICT;",
+            )?;
+            db.execute("INSERT INTO identity VALUES ('demo', ?1)", [store_id])?;
+            db.execute(
+                "INSERT INTO entries VALUES ('committed', '\"ok\"', 'o1', 'd1')",
+                [],
+            )?;
+        }
+        // Start an uncommitted transaction that spills a real rollback journal
+        // to disk, then clone both files to simulate a SIGKILL mid-write.
+        let writer = Connection::open(&live)?;
+        writer.execute_batch(
+            "PRAGMA cache_size=1;
+             BEGIN IMMEDIATE;
+             INSERT INTO entries VALUES ('uncommitted', hex(zeroblob(16384)), 'o2', 'd2');",
+        )?;
+        let live_journal = root.join("live.sqlite3-journal");
+        ensure!(live_journal.exists(), "expected hot rollback journal");
+        fs::copy(&live, &crashed)?;
+        fs::copy(&live_journal, root.join("crashed.sqlite3-journal"))?;
+        writer.execute_batch("ROLLBACK;")?;
+
+        verify_state_file(&crashed, "demo", store_id)?;
+        let checked = Connection::open(&crashed)?;
+        let count: i64 = checked.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
+        assert_eq!(count, 1, "uncommitted write must be rolled back");
+        Ok(())
+    }
 }
