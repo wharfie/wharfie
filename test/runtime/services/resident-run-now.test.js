@@ -380,6 +380,44 @@ describe('lost replies and restarts', () => {
       await runNow(next.main, binding, 'two', STARTED_AT + 3),
     ).toMatchObject({ outcome: 'joined', runId: active.runId });
   });
+
+  test('a replacement worker joins a calendar run that is still active', async () => {
+    const { harness, app, resident, binding } = await setup();
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    const next = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+    });
+    await next.main.observe({ observedAt: 4 * MINUTE });
+    expect(
+      await runNow(next.main, binding, 'one', 4 * MINUTE + 1),
+    ).toMatchObject({
+      outcome: 'joined',
+      origin: 'calendar',
+      runId: (await harness.slot(3))?.runId,
+    });
+    expect(await harness.runs()).toHaveLength(1);
+  });
+
+  test('a replacement worker joins a requested run that a minute already joined', async () => {
+    const { harness, app, resident, binding } = await setup();
+    const created = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    expect((await harness.slot(3))?.runNowId).toBe(
+      createRunNowId(APP_ID, 'one'),
+    );
+    const next = await harness.startWorker(app, {
+      predecessor: await resident.stop(),
+    });
+    await next.main.observe({ observedAt: 4 * MINUTE });
+    expect(
+      await runNow(next.main, binding, 'two', 4 * MINUTE + 1),
+    ).toMatchObject({
+      outcome: 'joined',
+      origin: 'manual',
+      runId: created.runId,
+    });
+    expect(await harness.runs()).toHaveLength(1);
+  });
 });
 
 describe('request keys', () => {
