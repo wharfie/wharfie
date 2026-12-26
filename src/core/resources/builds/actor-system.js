@@ -3,7 +3,7 @@ import NodeBinary from './node-binary.js';
 import BuildResource from './build-resource.js';
 import CoreRuntimeDependenciesResource from './core-runtime-dependencies.js';
 import FunctionResource from './function-resource.js';
-import SeaBuild from './sea-build.js';
+import SeaBuild, { PACKAGED_CLI_SPECIFIER } from './sea-build.js';
 import MacOSBinarySignature from './macos-binary-signature.js';
 import {
   getMacOSSigningCredentials,
@@ -13,6 +13,7 @@ import { assertCoreRuntimeDependencyTargetSupported } from './lib/core-runtime-d
 import operatorCli from './actor-system-cli/index.js';
 import { withResourceScope } from '../resource-scope.js';
 import { createResourceScope } from '../runtime-config.js';
+import { moduleNamespaceUrl } from '../../lib/module-namespace.js';
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -331,17 +332,19 @@ class ActorSystem extends BuildResourceGroup {
         });
       },
     );
+    const developerCliEntrypoint = () => {
+      const entrypoint = this.get('cli', {})?.entrypoint;
+      return typeof entrypoint === 'string' && entrypoint
+        ? path.resolve(entrypoint)
+        : null;
+    };
     const build = new SeaBuild({
       name: `${this.name}-build-${nodeVersion}-${platform}-${architecture}`,
       parent,
       dependsOn: [node_binary, coreRuntimeDependencies, ...targetFunctions],
       properties: {
+        developerCliEntrypoint,
         entryCode: () => {
-          const developerCliEntrypoint =
-            typeof this.get('cli', {})?.entrypoint === 'string' &&
-            this.get('cli', {}).entrypoint
-              ? path.resolve(this.get('cli', {}).entrypoint)
-              : null;
           const developerCliExportName =
             typeof this.get('cli', {})?.export === 'string' &&
             this.get('cli', {}).export
@@ -379,20 +382,10 @@ class ActorSystem extends BuildResourceGroup {
             'config',
             'local-app-storage-context.js',
           );
-          const moduleNamespacePath = path.resolve(
-            actorSystemDir,
-            '..',
-            '..',
-            'lib',
-            'module-namespace.js',
-          );
-          const developerCliLoader = developerCliEntrypoint
-            ? `import { boxModuleNamespace, normalizeRequiredModuleNamespace } from ${JSON.stringify(
-                moduleNamespacePath,
-              )};
-              const loadDeveloperCliModule = () => boxModuleNamespace(normalizeRequiredModuleNamespace(require(${JSON.stringify(
-                developerCliEntrypoint,
-              )})));`
+          const developerCliLoader = developerCliEntrypoint()
+            ? `const loadDeveloperCliModule = () => import(${JSON.stringify(
+                moduleNamespaceUrl(PACKAGED_CLI_SPECIFIER),
+              )});`
             : 'const loadDeveloperCliModule = null;';
 
           return `

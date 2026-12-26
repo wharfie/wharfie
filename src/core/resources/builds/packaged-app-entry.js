@@ -230,13 +230,12 @@ export async function runPackagedApp(options = {}) {
     return;
   }
 
-  const developerCliModule = unwrapModuleNamespace(
+  const developerCliModule =
     options.developerCliModule ??
-      options.cliModule ??
-      (typeof options.loadDeveloperCliModule === 'function'
-        ? await options.loadDeveloperCliModule()
-        : null),
-  );
+    options.cliModule ??
+    (typeof options.loadDeveloperCliModule === 'function'
+      ? await options.loadDeveloperCliModule()
+      : null);
   if (developerCliModule) {
     await runDeveloperCli(developerCliModule, {
       cliExportName: options.cliExportName,

@@ -36,6 +36,8 @@ import { compareCanonicalStrings } from '../../runtime/canonical-order.js';
 const LIEF_SECTION_NAME_WARNING =
   "Can't find string offset for section name '.note";
 const WHARFIE_PUBLIC_APP_SPECIFIER = '@wharfie/wharfie/app';
+// Keep the private snapshot path out of the wrapper's data URL and source map.
+export const PACKAGED_CLI_SPECIFIER = 'wharfie:developer-cli';
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const NODE_SEA_SENTINEL_FUSE = Buffer.from(
   'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
@@ -950,6 +952,7 @@ async function captureNodeArchiveEvidence(
  * @typedef SeaBuildProperties
  * @property {string | function(): string} entryCode - entryCode.
  * @property {string | function(): string} resolveDir - resolveDir.
+ * @property {function(): string | null} [developerCliEntrypoint] - CLI bundled through the lazy namespace wrapper.
  * @property {'provider-free'|'embed-if-available'} [awsProviderEmbeddingPolicy] - Explicit fixed-provider capability for this SEA generation.
  * @property {string} [sourceMapApplicationRoot] - Private immutable application source root canonicalized out of inline SEA maps.
  * @property {string | function(): string} nodeBinaryPath - nodeBinaryPath.
@@ -1324,6 +1327,7 @@ class SeaBuild extends BaseResource {
     if (typeof entryCode !== 'string') {
       throw new TypeError('SEA build entryCode must resolve to a string.');
     }
+    const developerCliEntrypoint = this.get('developerCliEntrypoint');
     const { outputFiles, errors, warnings } = await _build({
       stdin: {
         contents: entryCode,
@@ -1346,6 +1350,9 @@ class SeaBuild extends BaseResource {
       external: ['esbuild', 'node-gyp/bin/node-gyp.js', 'lmdb'],
       alias: {
         [WHARFIE_PUBLIC_APP_SPECIFIER]: getWharfiePublicAppEntrypoint(),
+        ...(developerCliEntrypoint
+          ? { [PACKAGED_CLI_SPECIFIER]: developerCliEntrypoint }
+          : {}),
       },
       define: {
         __WILLEM_BUILD_RECONCILE_TERMINATOR: '1', // injects this variable definition into the global scope

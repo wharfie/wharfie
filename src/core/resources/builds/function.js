@@ -604,7 +604,7 @@ class Function {
 
   /**
    * Resolve the selected source export for the protocol attempt path.
-   * @returns {Promise<(input: any, runtime: any) => any>} - Selected handler.
+   * @returns {Promise<{handler: (input: any, runtime: any) => any}>} - Selected handler.
    */
   async _loadEntrypoint() {
     const entryPath = path.isAbsolute(this.entrypoint.path)
@@ -617,8 +617,7 @@ class Function {
       typeof require === 'function'
         ? // eslint-disable-next-line import/no-dynamic-require, no-undef
           require(entryPath)
-        : (await importModuleNamespace(pathToFileURL(entryPath).href))
-            .namespace;
+        : (await importModuleNamespace(pathToFileURL(entryPath))).namespace;
 
     const candidate = this.entrypoint.export
       ? handler?.[this.entrypoint.export]
@@ -632,7 +631,8 @@ class Function {
         } is not a function`,
       );
     }
-    return candidate;
+    // A callable default export can itself have a `then` property.
+    return { handler: candidate };
   }
 
   /**
@@ -658,7 +658,7 @@ class Function {
       );
     }
     const start = validateActivityAttemptStart(this.name, startFrame);
-    const handler = await this._loadEntrypoint();
+    const { handler } = await this._loadEntrypoint();
     return await runNodeActivityAttempt({
       startFrame: start,
       handler,
