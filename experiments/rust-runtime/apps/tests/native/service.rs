@@ -96,3 +96,24 @@ fn the_unit_pins_the_executable_revision_before_opening_a_store() -> Result<()> 
     assert!(!app.path("rust-demo").exists());
     Ok(())
 }
+
+#[test]
+fn a_draining_service_still_passes_on_a_cancellation() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let gate = Gate::new()?;
+    app.start("work", "patient", gate.input("once"))?;
+    let mut service = Resident(app.command(&["service", "run"]).spawn()?);
+    gate.entered(1)?;
+    let pid = service.0.id().to_string();
+    ensure!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()?
+            .success()
+    );
+    wait(|| Ok(app.call(&["worker-status"])?["status"] == "DRAINING"))?;
+    assert_eq!(app.cancel("work")?["outcome"], "cancellation-requested");
+    assert!(service.exit()?.success());
+    assert_eq!(app.inspect("work")?["status"], "CANCELLED");
+    Ok(())
+}

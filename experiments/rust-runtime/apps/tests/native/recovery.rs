@@ -40,7 +40,7 @@ fn an_activity_that_outlives_a_killed_resident_is_settled_by_its_transcript() ->
     let transcript = app.transcript()?;
     let early = app.reconcile("work", &transcript).output()?;
     assert!(!early.status.success());
-    assert!(String::from_utf8_lossy(&early.stderr).contains("missing activity terminal"));
+    assert!(String::from_utf8_lossy(&early.stderr).contains("still running"));
 
     gate.release()?;
     wait(|| ended(&transcript))?;

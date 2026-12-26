@@ -624,6 +624,8 @@ mod tests {
         let mut v2_worker = Ledger::open_with_identity(root.path(), false, v2.clone(), true)?;
         let req2 = workflow_request(&v2.app_id, &v2.revision_id, "r2-job")?;
         let mut s2 = v2_worker.start("r2-job", req2)?;
+        assert!(v1_old.cancel("r2-job", "stale").is_err());
+        assert!(v2_worker.cancel("r1-job", "foreign").is_err());
         v2_worker.begin_attempt(&mut s2, 200)?;
         v2_worker.commit(
             &mut s2,

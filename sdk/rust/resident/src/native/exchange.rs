@@ -9,10 +9,10 @@
 //! on-disk transcript once the child exits. If the resident is killed after an
 //! `effect-result` is delivered, the child can still finish writing its
 //! terminal frame to `.frames` for operator reconciliation.
-use super::{program::supervise, read_frames, write_frame};
+use super::{program::supervise, read_frames, watch::Input, write_frame};
 use crate::{
     host::Effects,
-    ledger::{Delivery, Event, RequestFrame, check_depth, is_dispatchable_effect},
+    ledger::{Delivery, RequestFrame, check_depth, is_dispatchable_effect},
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -26,9 +26,10 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::Path,
     process::Child,
+    sync::{Mutex, mpsc::Receiver},
     thread,
     time::{Duration, Instant},
 };
@@ -60,15 +61,17 @@ fn open_reader(path: &Path, transcript: &fs::File, offset: u64) -> Result<fs::Fi
 
 /// Run one direct (`manual`) attempt that may issue synchronous
 /// `application-state` / `put-if-absent` managed writes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn manual(
     child: &mut Child,
     mut transcript: fs::File,
     transcript_path: &Path,
     start: &Value,
     start_bytes: &[u8],
+    input: &Input,
+    watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
     effects: Effects,
-    delivered: &mut bool,
-) -> Result<Event> {
+) -> Result<(Vec<Value>, Vec<(Delivery, Value)>)> {
     let run_id = start["runId"].as_str().context("missing runId")?;
     let attempt_id = start["attemptId"].as_str().context("missing attemptId")?;
     let fence = start["fencingToken"].as_str().context("missing fence")?;
@@ -78,19 +81,20 @@ pub(super) fn manual(
         "unexpected bytes before attempt start"
     );
     let mut reader = open_reader(transcript_path, &transcript, initial_pos)?;
-    let mut stdin = child.stdin.take().context("missing stdin")?;
+    let stdin = child.stdin.take().context("missing stdin")?;
+    let mut stdin = fs::File::from(OwnedFd::from(stdin));
     let pid = Pid::from_child(child);
     let mut exchanges = Vec::new();
     let mut loop_result: Result<()> = Ok(());
 
-    let status = supervise(child, Duration::from_secs(30), true, || {
-        *delivered = true;
+    let status = supervise(child, true, watch, || {
         if write_frame(&mut stdin, start_bytes).is_err() {
             return;
         }
+        let stdin = input.get_or_init(|| Mutex::new(stdin));
         loop_result = pump(
             pid,
-            &mut stdin,
+            stdin,
             &mut transcript,
             &mut reader,
             initial_pos,
@@ -100,9 +104,8 @@ pub(super) fn manual(
             effects,
             &mut exchanges,
         );
-        // Close stdin before returning so a child blocked on a failed effect
-        // sees EOF immediately instead of waiting for the 30-second watchdog.
-        drop(stdin);
+        // The guard also holds this pipe, so a child that waits for a failed
+        // effect sees no end of it. Nothing can answer it any more.
         if loop_result.is_err() {
             let started = Instant::now();
             while started.elapsed() < ERROR_EXIT_GRACE {
@@ -119,15 +122,13 @@ pub(super) fn manual(
     loop_result?;
     ensure!(status.success(), "the activity ended with {status}");
     transcript.rewind()?;
-    let mut frames = read_frames(transcript)?;
-    ensure!(frames.first() == Some(start), "the start frame changed");
-    transcript::outcome(start, frames.split_off(1), &exchanges)
+    Ok((read_frames(transcript)?, exchanges))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn pump(
     pid: Pid,
-    stdin: &mut impl std::io::Write,
+    stdin: &Mutex<fs::File>,
     transcript: &mut fs::File,
     reader: &mut fs::File,
     mut consumed_pos: u64,
@@ -189,6 +190,8 @@ fn pump(
                     pending_logs.push(frame);
                 }
                 Some("effect-request") => {
+                    // No cancellation may come between a request and its reply.
+                    let mut stdin = stdin.lock().unwrap_or_else(|error| error.into_inner());
                     ensure!(
                         buf.is_empty() && transcript.metadata()?.len() == consumed_pos,
                         "unexpected component bytes while effect is pending"
@@ -232,7 +235,7 @@ fn pump(
                     component_seq += 1;
                     seen_effects.insert(effect_id);
                     exchanges.push((delivery, reply));
-                    write_frame(stdin, &reply_bytes).context("deliver effect result")?;
+                    write_frame(&mut *stdin, &reply_bytes).context("deliver effect result")?;
                 }
                 Some(
                     "completed" | "failed" | "cancelled" | "deadline-exceeded" | "protocol-failed",

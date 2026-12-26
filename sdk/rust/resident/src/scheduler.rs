@@ -65,21 +65,35 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
         "{}",
         json!({"status":status["status"], "epoch":epoch, "concurrency":limit})
     );
-    // On loss of authority, drop all effect receivers first. The scope
-    // then keeps the child deadlines and reaping alive without accepting
-    // any more results from this epoch.
     thread::scope(|scope| {
-        coordinate(
+        let mut active = Vec::with_capacity(limit);
+        let result = coordinate(
             scope,
             runner.as_ref(),
             &mut db,
             epoch,
             limit,
             service.as_ref(),
-        )
+            &mut active,
+        );
+        // On loss of authority, drop all effect receivers first. The scope
+        // then keeps the child deadlines and reaping alive without accepting
+        // any more results from this epoch. That can take long, so say why.
+        let running = active.len();
+        drop(active);
+        if let Err(error) = &result
+            && running > 0
+        {
+            warn(format_args!(
+                "this worker can't commit anything more and only waits for {running} running \
+                 activities to end: {error:#}"
+            ));
+        }
+        result
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn coordinate<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     runner: &'scope dyn Runner,
@@ -87,8 +101,8 @@ fn coordinate<'scope>(
     epoch: i64,
     limit: usize,
     service: Option<&Service>,
+    active: &mut Vec<Active<'scope>>,
 ) -> Result<()> {
-    let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
     // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
     loop {
@@ -97,7 +111,7 @@ fn coordinate<'scope>(
         }
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
-        for job in &mut active {
+        for job in active.iter_mut() {
             if let Ok(call) = job.calls.try_recv() {
                 let _ = call.reply.send(db.effect(&mut job.session, call.delivery));
             }

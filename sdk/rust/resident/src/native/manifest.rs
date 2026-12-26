@@ -1,7 +1,7 @@
 //! The `wharfie.app.json` inside the executable.
 use super::ids::{self, Activation};
 use crate::ledger::{Binding, MAX_DELAY_MS, Request, Step, normalize_payload};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -127,7 +127,7 @@ enum Declared {
         activity: String,
         input: Binding,
         #[serde(default, deserialize_with = "present")]
-        timeout_ms: Option<IgnoredAny>,
+        timeout_ms: Option<u64>,
     },
     Timer {
         id: String,
@@ -218,7 +218,10 @@ impl Manifest {
             let id = step.id().to_owned();
             match step {
                 Declared::Activity {
-                    activity, input, ..
+                    activity,
+                    input,
+                    timeout_ms,
+                    ..
                 } => {
                     let invocation_id = activation.invocation(activity);
                     Step::Activity {
@@ -228,6 +231,7 @@ impl Manifest {
                         attempt_id: ids::attempt(&run_id, &invocation_id),
                         invocation_id,
                         input: input.clone(),
+                        timeout_ms: *timeout_ms,
                     }
                 }
                 Declared::Timer { delay_ms, .. } => Step::Timer {
@@ -265,6 +269,7 @@ impl Manifest {
             invocation_id: "manual".into(),
             attempt_id: ids::attempt(&run_id, "manual"),
             input: Binding::WorkflowInput {},
+            timeout_ms: None,
         };
         self.request(revision_id, None, run_id, input, vec![step])
     }
@@ -370,12 +375,15 @@ impl Workflow {
             ensure!(logical_id(id), "invalid step ID {id}");
             match step {
                 Declared::Activity {
-                    timeout_ms: Some(_),
+                    activity,
+                    input,
+                    timeout_ms,
                     ..
-                } => bail!("step {id}: the Rust resident does not support timeoutMs"),
-                Declared::Activity {
-                    activity, input, ..
                 } => {
+                    ensure!(
+                        timeout_ms.is_none_or(|limit| (1..=MAX_DELAY_MS).contains(&limit)),
+                        "step {id}: timeoutMs must be from 1 to {MAX_DELAY_MS}"
+                    );
                     ensure!(
                         activities.contains(activity.as_str()),
                         "step {id}: unknown activity {activity}"
@@ -411,7 +419,7 @@ mod tests {
             "cli": {"durable": {"workflow": "work"}},
             "activities": {"a": {}, "b": {}},
             "workflows": {"work": {"steps": [
-                {"id": "one", "kind": "activity", "activity": "a",
+                {"id": "one", "kind": "activity", "activity": "a", "timeoutMs": 60000.0,
                  "input": {"kind": "workflow-input"}},
                 {"id": "pause", "kind": "timer", "delayMs": 5},
                 {"id": "two", "kind": "activity", "activity": "b",
@@ -501,8 +509,23 @@ mod tests {
             ),
             (
                 "/workflows/work/steps/0/timeoutMs",
-                json!(1),
-                "workflow work: step one: the Rust resident does not support timeoutMs",
+                json!(0),
+                "workflow work: step one: timeoutMs must",
+            ),
+            (
+                "/workflows/work/steps/0/timeoutMs",
+                json!(MAX_DELAY_MS + 1),
+                "step one: timeoutMs must",
+            ),
+            (
+                "/workflows/work/steps/0/timeoutMs",
+                json!(1.5),
+                "expected u64",
+            ),
+            (
+                "/workflows/work/steps/0/timeoutMs",
+                Value::Null,
+                "expected u64",
             ),
             ("/kind", json!("other"), "expected kind"),
             ("/schemaVersion", json!(2), "expected kind"),

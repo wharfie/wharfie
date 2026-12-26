@@ -528,7 +528,7 @@ fn kill_after_effect_result_preserves_complete_transcript_for_reconciliation() -
     let transcript = app.transcript()?;
     let early = app.reconcile("work", &transcript).output()?;
     assert!(!early.status.success());
-    assert!(String::from_utf8_lossy(&early.stderr).contains("missing activity terminal"));
+    assert!(String::from_utf8_lossy(&early.stderr).contains("still running"));
 
     fs::write(gate.path().join("release"), "")?;
     wait(|| ended(&transcript))?;
@@ -692,5 +692,21 @@ fn live_takeover_after_effect_turns_old_outcome_into_reconcilable_evidence() -> 
     ensure!(decision.status.success(), "{decision:?}");
     assert_eq!(app.output("work")?, json!([true]));
     assert_eq!(fs::read_to_string(&visits)?, "save\n");
+    Ok(())
+}
+
+#[test]
+fn an_orphan_that_waits_for_its_effect_result_gives_up() -> Result<()> {
+    // `interrupted_put` kills the resident between a request and its reply.
+    let app = interrupted_put(false)?;
+    let root = app.root.path().canonicalize()?;
+    wait(|| {
+        let ps = Command::new("ps").args(["-axww", "-o", "args="]).output()?;
+        let text = String::from_utf8_lossy(&ps.stdout).into_owned();
+        Ok(!text.contains(root.to_str().context("UTF-8")?))
+    })?;
+    let bytes = fs::read(app.transcript()?)?;
+    let last = decode_frames(&bytes)?.pop().context("no frames")?;
+    assert_eq!(last["type"], "effect-request", "it invented an outcome");
     Ok(())
 }

@@ -177,3 +177,41 @@ fn uncertainty_fences_until_the_exact_operator_decision() -> Result<()> {
     assert_eq!(status["work"]["unresolvedWriters"], 0);
     Ok(())
 }
+
+#[test]
+fn a_stopped_writer_keeps_its_group_unless_it_says_how_it_ended() -> Result<()> {
+    let app = Sandbox::new(env!("CARGO_BIN_EXE_writers"))?;
+    let never = app.path("never");
+    app.start("polite", "import", json!({"wait":never, "listens":true}))?;
+    app.start("rude", "import", json!({"wait":never}))?;
+    app.start("third", "import", Value::Null)?;
+    let worker = app.worker(&["--concurrency", "2"])?;
+    app.until("polite", "STARTED")?;
+
+    // Cancelling one that only waits for the group changes nothing for others.
+    app.start("queued", "import", Value::Null)?;
+    assert_eq!(app.cancel("queued")?["run"]["status"], "CANCELLED");
+    let asked = app.cancel("polite")?;
+    assert_eq!(asked["run"]["holdsWriterGroup"], true, "it still runs");
+
+    // A verified answer releases the group to the next writer.
+    let polite = app.until("polite", "CANCELLED")?;
+    assert!(polite.get("holdsWriterGroup").is_none());
+    app.until("rude", "STARTED")?;
+    app.cancel("rude")?;
+    let rude = app.until("rude", "UNCERTAIN")?;
+    assert_eq!(rude["holdsWriterGroup"], true);
+    assert_eq!(rude["cancellationRequest"]["requestId"], "stop");
+
+    // Nothing gets past it, also not after a restart or in the foreground.
+    app.drain(worker, "1")?;
+    let worker = app.worker(&[])?;
+    let read = ["submit", "--name", "read", "--activity", "read"];
+    app.call(&[&read[..], &["--input", "null"]].concat())?;
+    app.until("read", "COMPLETED")?;
+    assert_eq!(app.inspect("third")?["eventCount"], 0);
+    app.drain(worker, "2")?;
+    let save = ["run", "--name", "now", "--activity", "save", "--input", "1"];
+    assert!(app.refused(&save)?.1.contains("is fenced"));
+    Ok(())
+}

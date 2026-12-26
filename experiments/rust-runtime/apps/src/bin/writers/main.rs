@@ -3,12 +3,15 @@ use serde_json::Value;
 use std::{fs, process::ExitCode, thread, time::Duration};
 use wharfie_app::{ActivityError, App, Context};
 
-fn write(input: Value, _: &Context) -> Result<Value, ActivityError> {
+fn write(input: Value, ctx: &Context) -> Result<Value, ActivityError> {
     if input == "lose" {
         std::process::exit(1);
     }
     if let Some(path) = input["wait"].as_str() {
         while fs::metadata(path).is_err() {
+            if input["listens"] == true {
+                ctx.checkpoint()?;
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }

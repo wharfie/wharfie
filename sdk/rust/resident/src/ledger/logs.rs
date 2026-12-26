@@ -30,7 +30,10 @@ impl Page {
                 self.matched = true;
                 return;
             }
-            Event::Completed { logs, .. } | Event::Failed { logs, .. } => logs,
+            Event::Completed { logs, .. }
+            | Event::Failed { logs, .. }
+            | Event::DeadlineExceeded { logs, .. }
+            | Event::Cancelled { logs } => logs,
             _ => return,
         };
         for (index, log) in logs.iter().enumerate() {
