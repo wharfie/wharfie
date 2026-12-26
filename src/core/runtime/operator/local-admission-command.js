@@ -155,12 +155,16 @@ export async function inspectScheduleWindow(
       last = { scheduledAt, runId, skipped };
     }
   }
-  // Active run-now work also holds a coalescing calendar.
+  // Active run-now work also holds a coalescing calendar. Always verify the
+  // hold when inspecting a matching or carried coalescing cursor.
   const hold =
-    ledger && matches && scheduleDefinition.overlap === 'coalesce'
-      ? await store?.getRunNowHold(cursor)
+    store &&
+    cursor &&
+    (matches || carry) &&
+    scheduleDefinition.overlap === 'coalesce'
+      ? await store.getRunNowHold(cursor)
       : null;
-  if (ledger && hold) {
+  if (ledger && matches && hold) {
     const run = await readRunNowRun(ledger, binding, hold.requestId);
     coalescing = run.status === RunStatus.RUNNING;
   }

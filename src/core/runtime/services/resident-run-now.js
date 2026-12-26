@@ -132,12 +132,47 @@ export async function readRunNowDecision({
   if (!retained) return null;
   if (retained.definitionId !== binding.definitionId) {
     const named = await ledger.getRun(retained.runId);
-    if (!named) throw new Error('Cannot verify the run this key names.');
+    if (
+      !named ||
+      named.runId !== retained.runId ||
+      named.appId !== appId ||
+      named.revisionId !== retained.revisionId ||
+      named.trigger?.kind !== 'workflow' ||
+      named.trigger.workflowId !== retained.workflowId ||
+      (isRunNowId(retained.originId)
+        ? named.trigger.cause !== undefined
+        : named.trigger.cause?.occurrenceId !== retained.originId ||
+          named.trigger.cause?.scheduleId !== retained.scheduleId ||
+          named.trigger.cause?.definitionId !== retained.definitionId)
+    ) {
+      throw new Error('Cannot verify the run this key names.');
+    }
     return refuseRunNow(request, 'key-conflict', named);
+  }
+  if (
+    retained.scheduleId !== binding.scheduleId ||
+    retained.revisionId !== binding.revisionId ||
+    retained.workflowId !== binding.workflowId
+  ) {
+    throw new Error(`Cannot verify run-now request: ${binding.scheduleId}`);
   }
   let run;
   let cause;
   if (isRunNowId(retained.originId)) {
+    if (retained.decision === 'joined') {
+      const origin = await readRunNowRequest(context, appId, retained.originId);
+      if (
+        !origin ||
+        origin.decision !== 'created' ||
+        origin.originId !== retained.originId ||
+        origin.scheduleId !== binding.scheduleId ||
+        origin.revisionId !== binding.revisionId ||
+        origin.definitionId !== binding.definitionId ||
+        origin.workflowId !== binding.workflowId
+      ) {
+        throw new Error(`Cannot verify joined work: ${binding.scheduleId}`);
+      }
+    }
     run = await readRunNowRun(ledger, binding, retained.originId);
   } else {
     const occurrence = await control.getOccurrence({
@@ -150,6 +185,11 @@ export async function readRunNowDecision({
       occurrence.runNowId ||
       occurrence.definitionId !== binding.definitionId ||
       occurrence.runId !== retained.runId ||
+      run.runId !== retained.runId ||
+      run.appId !== binding.appId ||
+      run.revisionId !== binding.revisionId ||
+      run.trigger?.workflowId !== binding.workflowId ||
+      run.trigger?.planId !== binding.planId ||
       !hasSameCanonicalJson(run.trigger?.cause ?? null, occurrence.cause)
     ) {
       throw new Error(`Cannot verify joined work: ${binding.scheduleId}`);

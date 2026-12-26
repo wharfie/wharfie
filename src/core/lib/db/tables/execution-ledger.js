@@ -173,7 +173,7 @@ import {
   reconcilePreparedScheduleWorkflowAdmission,
   resolvePreparedScheduleWorkflowAdmission,
 } from './schedule-control.js';
-import { prepareRunNowStart } from './schedule-run-now.js';
+import { prepareRunNowStart, readRunNowRequest } from './schedule-run-now.js';
 
 export {
   AttemptStatus,
@@ -13762,6 +13762,34 @@ export function createExecutionLedger({
       actor,
       ...(cause === undefined ? {} : { cause }),
     };
+    const verifyManualRunNowRequest = async () => {
+      if (!Object.hasOwn(value, 'runNow') || cause) return;
+      const requestId = value.runNow?.requestId;
+      const scheduleId = value.runNow?.cursor?.scheduleId;
+      const retained =
+        typeof requestId === 'string'
+          ? await readRunNowRequest(
+              { db, tableName: resolvedTableName },
+              appId,
+              requestId,
+            )
+          : null;
+      if (
+        !retained ||
+        retained.decision !== 'created' ||
+        retained.originId !== requestId ||
+        retained.runId !== runId ||
+        retained.scheduleId !== scheduleId ||
+        retained.revisionId !== revisionId ||
+        retained.definitionId !== actor.id ||
+        retained.workflowId !== workflowId
+      ) {
+        throw new ExecutionLedgerProjectionError(
+          runId,
+          'run-now workflow run exists without its request record',
+        );
+      }
+    };
 
     const existing = await readVerifiedRun(runId);
     if (existing) {
@@ -13769,6 +13797,7 @@ export function createExecutionLedger({
       if (!creation || !existing.workflowCursor) {
         throw new ExecutionLedgerRunConflictError(runId);
       }
+      await verifyManualRunNowRequest();
       if (cause) {
         const scheduleReconciliation =
           await reconcilePreparedScheduleWorkflowAdmission(
@@ -14099,6 +14128,7 @@ export function createExecutionLedger({
               scheduleReconciliation.occurrence,
             );
           }
+          await verifyManualRunNowRequest();
           const racedRequestDigest = createWorkflowRunRequestDigest({
             runId,
             activation: workflowCreationActivationDigest(racedCreation),
