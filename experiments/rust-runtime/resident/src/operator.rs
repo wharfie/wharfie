@@ -15,6 +15,8 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie submit --name NAME --activity ID --input JSON
 <app> wharfie start --name NAME (-- [ARG...] | --workflow ID --input JSON)
 <app> wharfie worker [--concurrency N] [--takeover EPOCH]
+<app> wharfie service unit
+<app> wharfie service run [--revision REVISION] [--concurrency N]
 <app> wharfie worker-status
 <app> wharfie worker-stop --epoch EPOCH
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON
@@ -106,7 +108,15 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     ledger::identify(host.identity());
     match args {
         [cmd, options @ ..] if cmd == "worker" => {
-            scheduler::serve(host, &root, options)?;
+            scheduler::serve(host, &root, options, false)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [cmd, action] if cmd == "service" && action == "unit" => {
+            crate::service::unit(host, &root)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [cmd, action, options @ ..] if cmd == "service" && action == "run" => {
+            scheduler::serve(host, &root, options, true)?;
             return Ok(ExitCode::SUCCESS);
         }
         [cmd] if cmd == "worker-status" => {

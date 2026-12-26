@@ -2,6 +2,7 @@
 //! environment and a `PATH` that holds no programs.
 mod activities;
 mod recovery;
+mod service;
 mod steady_file;
 mod support;
 mod writers;

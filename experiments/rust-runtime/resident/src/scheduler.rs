@@ -3,6 +3,7 @@ use crate::{
     ledger::{Delivery, Event, Ledger, Session, Work},
     now_ms,
     operator::USAGE,
+    service::Service,
     warning::warn,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -27,16 +28,24 @@ struct Active<'scope> {
 
 // SQLite stays on one thread. Each occupied slot owns one physical attempt;
 // pending runs, timers and signals consume no threads or child processes.
-pub fn serve(host: &dyn Host, root: &Path, options: &[String]) -> Result<()> {
+pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) -> Result<()> {
     let mut concurrency = None;
     let mut takeover = None;
+    let mut revision = None;
     for pair in options.chunks(2) {
         match pair {
             [flag, n] if flag == "--concurrency" && concurrency.is_none() => {
                 concurrency = Some(n.parse::<usize>().context("invalid concurrency")?);
             }
-            [flag, epoch] if flag == "--takeover" && takeover.is_none() => {
+            [flag, epoch] if flag == "--takeover" && takeover.is_none() && !managed => {
                 takeover = Some(epoch.parse::<i64>().context("invalid worker epoch")?);
+            }
+            [flag, id] if flag == "--revision" && managed && revision.is_none() => {
+                ensure!(
+                    *id == host.identity().revision_id,
+                    "service revision mismatch"
+                );
+                revision = Some(id);
             }
             _ => bail!("{USAGE}"),
         }
@@ -45,7 +54,8 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String]) -> Result<()> {
     ensure!((1..=32).contains(&limit), "concurrency must be 1–32");
     let runner = host.runner(root)?;
     let mut db = Ledger::open(root, takeover.is_none())?;
-    let epoch = db.acquire_worker(takeover)?;
+    let service = managed.then(|| Service::claim(root)).transpose()?;
+    let epoch = db.acquire(takeover, service.as_ref())?;
     println!(
         "{}",
         json!({"status":"RUNNING", "epoch":epoch, "concurrency":limit})
@@ -53,7 +63,16 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String]) -> Result<()> {
     // On loss of authority, drop all effect receivers first. The scope
     // then keeps the child deadlines and reaping alive without accepting
     // any more results from this epoch.
-    thread::scope(|scope| coordinate(scope, runner.as_ref(), &mut db, epoch, limit))
+    thread::scope(|scope| {
+        coordinate(
+            scope,
+            runner.as_ref(),
+            &mut db,
+            epoch,
+            limit,
+            service.as_ref(),
+        )
+    })
 }
 
 fn coordinate<'scope>(
@@ -62,11 +81,15 @@ fn coordinate<'scope>(
     db: &mut Ledger,
     epoch: i64,
     limit: usize,
+    service: Option<&Service>,
 ) -> Result<()> {
     let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
     // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
     loop {
+        if service.is_some_and(Service::take_stop) {
+            db.request_stop(epoch)?;
+        }
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
         for job in &mut active {

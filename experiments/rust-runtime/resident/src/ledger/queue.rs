@@ -34,7 +34,38 @@ impl Ledger {
     }
 
     pub fn acquire_worker(&mut self, expected: Option<i64>) -> Result<i64> {
+        self.acquire(expected, None)
+    }
+
+    pub(crate) fn acquire(
+        &mut self,
+        expected: Option<i64>,
+        service: Option<&crate::service::Service>,
+    ) -> Result<i64> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
+        super::check_store(&tx)?;
+        let mut draining = false;
+        let expected = if service.is_some() {
+            // Only an earlier service can authorize automatic recovery. A
+            // manual worker or foreground run always needs operator takeover.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS managed_worker (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), epoch INTEGER NOT NULL
+            ) STRICT;",
+            )?;
+            tx.query_row(
+                "SELECT a.epoch, a.mode FROM authority a JOIN managed_worker m
+                ON a.slot=m.slot AND a.epoch=m.epoch WHERE a.mode IN ('RUNNING','DRAINING')",
+                [],
+                |row| {
+                    draining = row.get::<_, String>(1)? == "DRAINING";
+                    row.get(0)
+                },
+            )
+            .optional()?
+        } else {
+            expected
+        };
         let epoch = tx
             .query_row(
                 "UPDATE authority SET epoch=epoch+1, mode='RUNNING'
@@ -45,6 +76,15 @@ impl Ledger {
                 |row| row.get(0),
             )
             .context("worker unavailable or stale takeover; check worker-status")?;
+        if service.is_some() {
+            tx.execute(
+                "INSERT OR REPLACE INTO managed_worker VALUES (1,?1)",
+                [epoch],
+            )?;
+            if draining {
+                tx.execute("UPDATE authority SET mode='DRAINING' WHERE slot=1", [])?;
+            }
+        }
         // A racing old completion either committed before this transaction or
         // will lose the epoch check. Never dispatch a second physical attempt.
         let abandoned = tx

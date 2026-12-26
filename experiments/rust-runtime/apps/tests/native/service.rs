@@ -1,0 +1,65 @@
+use super::{
+    TYPED,
+    support::{Gate, Resident, Sandbox, wait},
+};
+use anyhow::{Result, ensure};
+use serde_json::Value;
+use std::process::Command;
+
+#[test]
+fn a_service_recovers_only_its_own_dead_worker_and_drains_on_term() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let run = ["service", "run", "--concurrency", "1"];
+    app.start("pending", "approval", Value::Null)?;
+    let mut first = Resident(app.command(&run).spawn()?);
+    wait(|| Ok(app.call(&["worker-status"])?["epoch"] == 1))?;
+    assert!(app.refused(&run)?.1.contains("another service"));
+    first.crash()?;
+    let mut second = Resident(app.command(&run).spawn()?);
+    wait(|| Ok(app.call(&["worker-status"])?["epoch"] == 2))?;
+    assert_eq!(app.inspect("pending")?["status"], "SIGNAL_WAITING");
+    let gate = Gate::new()?;
+    app.start("working", "gated", gate.input("once"))?;
+    gate.entered(1)?;
+    app.start("later", "fixed", Value::Null)?;
+    ensure!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(second.0.id().to_string())
+            .status()?
+            .success()
+    );
+    wait(|| Ok(app.call(&["worker-status"])?["status"] == "DRAINING"))?;
+    gate.release()?;
+    assert!(second.exit()?.success());
+    assert_eq!(app.inspect("working")?["status"], "COMPLETED");
+    assert_eq!(gate.visits(), "once\n");
+    assert_eq!(app.inspect("later")?["status"], "READY");
+
+    // A normal worker now owns the same store. Even its death cannot let
+    // the service automatically take over its unreviewed epoch.
+    let mut manual = app.worker(&[])?;
+    app.until("later", "COMPLETED")?;
+    manual.crash()?;
+    assert!(app.refused(&run)?.1.contains("takeover"));
+    assert_eq!(app.call(&["worker-status"])?["epoch"], 3);
+    let replacement = app.worker(&["--takeover", "3"])?;
+    wait(|| Ok(app.call(&["worker-status"])?["epoch"] == 4))?;
+    app.drain(replacement, "4")
+}
+
+#[test]
+fn the_unit_pins_the_executable_revision_before_opening_a_store() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let unit = app.command(&["service", "unit"]).output()?;
+    ensure!(unit.status.success(), "{unit:?}");
+    let text = String::from_utf8(unit.stdout)?;
+    assert!(text.contains(" wharfie service run --revision wrv1_"));
+    assert!(
+        app.refused(&["service", "run", "--revision", "other"])?
+            .1
+            .contains("mismatch")
+    );
+    assert!(!app.path("rust-demo").exists());
+    Ok(())
+}

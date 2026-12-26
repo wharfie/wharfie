@@ -6,6 +6,7 @@ pub mod ledger;
 mod native;
 mod operator;
 mod scheduler;
+mod service;
 pub mod transcript;
 mod warning;
 
