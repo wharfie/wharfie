@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as threads from 'node:worker_threads';
 import { brotliCompressSync } from 'node:zlib';
 import { c } from 'tar';
@@ -59,6 +60,22 @@ async function readTarStream(stream) {
  */
 function makeName(prefix) {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+}
+
+/**
+ * Stand in for a slow host at the next wait the worker host starts.
+ * @param {(limitMs: number) => number} shorten - Maps its limit to real time.
+ */
+function shortenNextTimer(shorten) {
+  const start = globalThis.setTimeout;
+  jest
+    .spyOn(globalThis, 'setTimeout')
+    .mockImplementationOnce(
+      /** @type {any} */ (
+        (/** @type {() => void} */ callback, /** @type {number} */ limitMs) =>
+          start(callback, shorten(limitMs))
+      ),
+    );
 }
 
 function deferred() {
@@ -423,6 +440,118 @@ describe('sandbox worker lifecycle isolation', () => {
     expect(sandboxWorker._getOwnedSandboxRoots()).toEqual([]);
   });
 
+  it.each([
+    ['keeps a completed result', 'completed'],
+    ['keeps a completed result if the drain then expires', 'late-drain'],
+    ['stops waiting after an ignored deadline', 'hung'],
+    ['stops waiting after a cooperative drain', 'cancelled'],
+    ['stops waiting after a cooperative deadline', 'deadline-exceeded'],
+  ])(
+    '%s when the worker takes more than five seconds to exit',
+    async (_label, mode) => {
+      const name = makeName('slow-exit');
+      const asset = createFunctionAsset(name, 'done');
+      const completes = mode === 'completed' || mode === 'late-drain';
+      const deadline = mode === 'hung' || mode === 'deadline-exceeded';
+      if (!completes) {
+        asset.codeBundle = brotliCompressSync(
+          `globalThis[Symbol.for(${JSON.stringify(
+            getActivityAttemptProtocolSymbol(name),
+          )})] = async ({ startFrame, transport }) => {
+            const base = {
+              protocol: 'wharfie.activity', protocolVersion: 1,
+              attemptId: startFrame.attemptId,
+            };
+            const cancelled = ${mode === 'cancelled'};
+            if (cancelled) {
+              const stopped = new Promise((resolve) =>
+                transport.signal.addEventListener('abort', resolve));
+              await transport.onComponentFrame({
+                ...base, type: 'log', sequence: 1, level: 'info', message: 'ready', fields: {},
+              });
+              await stopped;
+            } else if (${mode === 'deadline-exceeded'}) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, startFrame.deadlineUnixMs - Date.now() + 20));
+            } else {
+              await new Promise(() => {});
+            }
+            await transport.onComponentFrame({
+              ...base,
+              type: ${JSON.stringify(mode)},
+              sequence: cancelled ? 2 : 1,
+              error: { name: 'Stop', code: 'stop', message: 'stop', details: {} },
+            });
+          };`,
+        ).toString('base64');
+      }
+      seaAssets.set(name, asset);
+      const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+      const { transportDiagnosticFields, ResidentWorkerDrainExpired } =
+        await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+      const controller = new AbortController();
+      const drain = () =>
+        controller.abort(new ResidentWorkerDrainExpired('run-1', 30_000));
+      const drainAtOnce = () => {
+        // Any limit the drain itself starts runs out before the worker stops.
+        const host = /** @type {any} */ (globalThis);
+        const start = host.setTimeout;
+        host.setTimeout = (/** @type {() => void} */ callback) =>
+          start(callback, 1);
+        try {
+          drain();
+        } finally {
+          host.setTimeout = start;
+        }
+      };
+      const terminate = threads.Worker.prototype.terminate;
+      /** @type {Promise<number> | undefined} */
+      let stopped;
+      jest.spyOn(threads.Worker.prototype, 'terminate').mockImplementationOnce(
+        /** @this {threads.Worker} */
+        function () {
+          // Only a longer limit outlasts this worker.
+          shortenNextTimer((limitMs) => {
+            if (mode === 'late-drain') setImmediate(drainAtOnce);
+            return limitMs > 5_000 ? limitMs : 1;
+          });
+          stopped = delay(250).then(() => terminate.call(this));
+          return stopped;
+        },
+      );
+      const attempt = WharfieFunction.runActivityAttempt(
+        name,
+        {
+          ...startFrame(name),
+          ...(deadline ? { deadlineUnixMs: Date.now() + 500 } : {}),
+        },
+        {
+          signal: controller.signal,
+          cancellationGraceMs: mode === 'hung' ? 0 : 5_000,
+          onComponentFrame(/** @type {{type: string}} */ frame) {
+            if (frame.type === 'log') drain();
+          },
+        },
+      ).catch((/** @type {unknown} */ cause) => cause);
+      const outcome = await attempt;
+      if (completes) {
+        expect(outcome).toMatchObject({ status: 'completed' });
+        expect(controller.signal.aborted).toBe(mode === 'late-drain');
+      } else {
+        expect(transportDiagnosticFields(outcome).diagnostic).toMatchObject(
+          mode === 'hung'
+            ? { category: 'deadline-exceeded', termination: 'timeout' }
+            : {
+                category: 'worker-termination-timeout',
+                terminalFrame: 'accepted',
+              },
+        );
+      }
+      await stopped;
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it.each(['reject', 'resolve-without-exit', 'timeout'])(
     'withholds closed evidence and scratch until the worker actually exits (%s)',
     async (mode) => {
@@ -442,7 +571,10 @@ describe('sandbox worker lifecycle isolation', () => {
         /** @this {threads.Worker} */
         async function () {
           workers.push(this);
-          if (mode === 'timeout') return new Promise(() => {});
+          if (mode === 'timeout') {
+            shortenNextTimer(() => 1);
+            return new Promise(() => {});
+          }
           if (mode === 'reject')
             throw new Error('private-termination-sentinel');
           return 1;

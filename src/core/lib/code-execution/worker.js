@@ -55,6 +55,11 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
 // and bundle loading. Other attempts keep their combined ready limit.
 const WORKFLOW_WORKER_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
+// After an uninterrupted close only the thread has to exit. A slow host must
+// not turn that result into an uncertain attempt.
+const ACTIVITY_WORKER_CLOSE_TIMEOUT_MS = 60_000;
+// Any other stop must fit, with the resident's drain, inside the service
+// manager's stop limit.
 const ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS = 5_000;
 const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
 
@@ -425,7 +430,7 @@ function discardSandbox(sandbox) {
 
 /**
  * @param {WorkerState} state - Worker state.
- * @param {{ force?: boolean }} [options] - Termination options.
+ * @param {{ force?: boolean, exitTimeoutMs?: number }} [options] - Termination options.
  * @returns {Promise<void>}
  */
 async function terminateWorkerState(state, options = {}) {
@@ -457,7 +462,7 @@ async function terminateWorkerState(state, options = {}) {
       if (!state.exited) {
         await waitForWorkerOperation(
           state.worker.terminate(),
-          ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS,
+          options.exitTimeoutMs ?? ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS,
         );
       }
       if (!state.exited) throw new WorkerTerminationUnconfirmed();
@@ -531,6 +536,19 @@ function failActivityAttempt(
 }
 
 /**
+ * A cooperative handler can close its own transcript after an interruption.
+ * That is still a forced stop. An interruption that arrives after a terminal
+ * was accepted is not: the result stands and only its worker has to exit.
+ * @param {PendingActivityAttempt} attempt - Terminal attempt.
+ * @returns {boolean} - Whether the host interrupted this attempt.
+ */
+function wasInterrupted(attempt) {
+  return (
+    attempt.cancelRequested || attempt.terminal?.type === 'deadline-exceeded'
+  );
+}
+
+/**
  * Terminate a completed attempt's dedicated worker before publishing its
  * evidence. The closing map remains live during termination so any late frame
  * is rejected instead of being silently ignored after a terminal.
@@ -554,7 +572,12 @@ function closeVerifiedActivityAttempt(state, id, attempt) {
     frames: [...attempt.frames],
     transcript: attempt.transcript.snapshot(),
   };
-  terminateWorkerState(state, { force: true }).then(
+  terminateWorkerState(state, {
+    force: true,
+    exitTimeoutMs: wasInterrupted(attempt)
+      ? ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS
+      : ACTIVITY_WORKER_CLOSE_TIMEOUT_MS,
+  }).then(
     () => {
       if (state.closingActivityAttempts.get(id) !== attempt) return;
       state.closingActivityAttempts.delete(id);
@@ -690,6 +713,9 @@ function armActivityAttemptForcedTermination(state, id, attempt, message) {
  */
 function armActivityAttemptTerminalWatchdog(state, id, attempt) {
   if (attempt.terminalTimer || !attempt.terminal) return;
+  const timeoutMs = wasInterrupted(attempt)
+    ? ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS
+    : DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS;
   attempt.terminalTimer = setTimeout(() => {
     attempt.terminalTimer = null;
     if (
@@ -707,7 +733,7 @@ function armActivityAttemptTerminalWatchdog(state, id, attempt) {
       ),
       { category: 'post-terminal-close-timeout' },
     );
-  }, DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS);
+  }, timeoutMs);
 }
 
 /**
@@ -1210,12 +1236,12 @@ function beginActivityHelper(state, id, attempt, request) {
     () => {
       // Retain the rejected barrier for worker exit and scratch disposal.
       state.guard?.abort(new WorkerTerminationUnconfirmed());
-      failActivityAttempt(
-        state,
-        id,
-        new Error('Activity helper exit unconfirmed.'),
-        { category: 'helper-termination-failed' },
-      );
+      const error = new Error('Activity helper exit unconfirmed.');
+      const category = 'helper-termination-failed';
+      // An interrupted handler can close its transcript before this barrier
+      // settles. Report the helper then too, not its worker.
+      rejectClosingActivityAttempts(state, error, category);
+      failActivityAttempt(state, id, error, { category });
     },
   );
 }

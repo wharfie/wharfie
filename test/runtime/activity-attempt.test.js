@@ -1039,6 +1039,67 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     });
   });
 
+  it('allows 60 seconds for a frame but five for forced termination', async () => {
+    jest.useFakeTimers();
+    try {
+      const slow = () => new Promise((resolve) => setTimeout(resolve, 10_000));
+      const delivered = runNodeActivityAttempt({
+        startFrame: startFrame(),
+        handler: () => 'done',
+        onComponentFrame: slow,
+      });
+      await jest.advanceTimersByTimeAsync(10_000);
+      await expect(delivered).resolves.toMatchObject({ status: 'completed' });
+
+      const controller = new AbortController();
+      const forced = runNodeActivityAttempt({
+        startFrame: startFrame(),
+        signal: controller.signal,
+        cancellationGraceMs: 0,
+        forceTerminate: slow,
+        handler: () => {
+          controller.abort(cancellationReason());
+          return new Promise(() => {});
+        },
+      });
+      await jest.advanceTimersByTimeAsync(10_000);
+      await expect(forced).resolves.toMatchObject({
+        status: 'protocol-failed',
+        terminal: { error: { code: 'termination-timed-out' } },
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps the validated force-termination limit if the caller reuses its options', async () => {
+    jest.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const options = {
+        startFrame: startFrame(),
+        signal: controller.signal,
+        cancellationGraceMs: 0,
+        hostOperationTimeoutMs: 25,
+        forceTerminate: () =>
+          new Promise((resolve) => setTimeout(resolve, 150)),
+        handler: () => {
+          controller.abort(cancellationReason());
+          return new Promise(() => {});
+        },
+      };
+      const attempt = runNodeActivityAttempt(options);
+      options.hostOperationTimeoutMs = 1_000;
+      await jest.advanceTimersByTimeAsync(150);
+      await expect(attempt).resolves.toMatchObject({
+        status: 'protocol-failed',
+        terminal: { error: { code: 'termination-timed-out' } },
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('bounds a hanging force-termination callback', async () => {
     const controller = new AbortController();
     const evidence = await runNodeActivityAttempt({
