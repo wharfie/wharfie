@@ -441,24 +441,54 @@ describe('sandbox worker lifecycle isolation', () => {
   });
 
   it.each([
-    ['keeps a completed result', false],
-    ['stops waiting after a deadline', true],
+    ['keeps a completed result', 'completed'],
+    ['keeps a completed result if the drain then expires', 'late-drain'],
+    ['stops waiting after an ignored deadline', 'hung'],
+    ['stops waiting after a cooperative drain', 'cancelled'],
+    ['stops waiting after a cooperative deadline', 'deadline-exceeded'],
   ])(
     '%s when the worker takes more than five seconds to exit',
-    async (_label, hang) => {
+    async (_label, mode) => {
       const name = makeName('slow-exit');
       const asset = createFunctionAsset(name, 'done');
-      if (hang) {
+      const completes = mode === 'completed' || mode === 'late-drain';
+      const deadline = mode === 'hung' || mode === 'deadline-exceeded';
+      if (!completes) {
         asset.codeBundle = brotliCompressSync(
           `globalThis[Symbol.for(${JSON.stringify(
             getActivityAttemptProtocolSymbol(name),
-          )})] = () => new Promise(() => {});`,
+          )})] = async ({ startFrame, transport }) => {
+            await new Promise((resolve) => {
+              if (${mode === 'cancelled'})
+                transport.signal.addEventListener('abort', resolve);
+              if (${mode === 'deadline-exceeded'})
+                setTimeout(resolve, startFrame.deadlineUnixMs - Date.now() + 20);
+            });
+            await transport.onComponentFrame({
+              protocol: 'wharfie.activity', protocolVersion: 1,
+              type: ${JSON.stringify(mode)},
+              attemptId: startFrame.attemptId, sequence: 1,
+              error: { name: 'Stop', code: 'stop', message: 'stop', details: {} },
+            });
+          };`,
         ).toString('base64');
       }
       seaAssets.set(name, asset);
       const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
-      const { transportDiagnosticFields } =
+      const { transportDiagnosticFields, ResidentWorkerDrainExpired } =
         await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+      const controller = new AbortController();
+      const drain = () =>
+        controller.abort(new ResidentWorkerDrainExpired('run-1', 30_000));
+      const drainAtOnce = () => {
+        // Any limit the drain itself starts runs out before the worker stops.
+        const host = /** @type {any} */ (globalThis);
+        const start = host.setTimeout;
+        host.setTimeout = (/** @type {() => void} */ callback) =>
+          start(callback, 1);
+        drain();
+        host.setTimeout = start;
+      };
       const terminate = threads.Worker.prototype.terminate;
       /** @type {Promise<number> | undefined} */
       let stopped;
@@ -466,22 +496,39 @@ describe('sandbox worker lifecycle isolation', () => {
         /** @this {threads.Worker} */
         function () {
           // Only a longer limit outlasts this worker.
-          shortenNextTimer((limitMs) => (limitMs > 5_000 ? limitMs : 1));
+          shortenNextTimer((limitMs) => {
+            if (mode === 'late-drain') setImmediate(drainAtOnce);
+            return limitMs > 5_000 ? limitMs : 1;
+          });
           stopped = delay(250).then(() => terminate.call(this));
           return stopped;
         },
       );
-      const outcome = await WharfieFunction.runActivityAttempt(name, {
-        ...startFrame(name),
-        ...(hang ? { deadlineUnixMs: Date.now() + 100 } : {}),
-      }).catch((/** @type {unknown} */ cause) => cause);
-      if (hang) {
-        expect(transportDiagnosticFields(outcome).diagnostic).toMatchObject({
-          category: 'deadline-exceeded',
-          termination: 'timeout',
-        });
-      } else {
+      const attempt = WharfieFunction.runActivityAttempt(
+        name,
+        {
+          ...startFrame(name),
+          ...(deadline ? { deadlineUnixMs: Date.now() + 500 } : {}),
+        },
+        {
+          signal: controller.signal,
+          cancellationGraceMs: mode === 'hung' ? 0 : 5_000,
+        },
+      ).catch((/** @type {unknown} */ cause) => cause);
+      if (mode === 'cancelled') setTimeout(drain, 100);
+      const outcome = await attempt;
+      if (completes) {
         expect(outcome).toMatchObject({ status: 'completed' });
+        expect(controller.signal.aborted).toBe(mode === 'late-drain');
+      } else {
+        expect(transportDiagnosticFields(outcome).diagnostic).toMatchObject(
+          mode === 'hung'
+            ? { category: 'deadline-exceeded', termination: 'timeout' }
+            : {
+                category: 'worker-termination-timeout',
+                terminalFrame: 'accepted',
+              },
+        );
       }
       await stopped;
     },

@@ -36,8 +36,8 @@ its own still-live group. The host only probes: it never signals a remembered
 numeric group after the leader exits. Even a zero exit must pass through this
 shutdown, so a surviving descendant cannot silently hold the attempt open.
 
-Wait for process close and group absence, for up to five seconds after an
-interruption and 60 otherwise
+Wait up to 60 seconds for process close and group absence together, and at
+most five more after an interruption
 ([0050](0050-finishing-attempts-on-a-busy-host.md)). Only `ESRCH`
 confirms absence; `EPERM` can be transient during reaping and never grants
 authority. Worker exit and helper exit are both required before scratch

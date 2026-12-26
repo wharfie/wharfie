@@ -112,13 +112,11 @@ function normalizeRequest(request) {
  * A reaped leader alone says nothing about a grandchild still holding a lock.
  * Only ESRCH proves absence. Allow the system reaper time to collect orphans.
  * @param {number} pid - Original detached leader.
- * @param {{until?: number, parentPid?: number}} options - Existing monotonic deadline or the surviving supervisor to monitor during replacement.
+ * @param {{until?: () => number, parentPid?: number}} options - Current monotonic deadline, which a stop can bring forward, or the surviving supervisor to monitor during replacement.
  * @returns {Promise<void>}
  */
-export async function confirmGroupExit(
-  pid,
-  { until = performance.now() + STOP_TIMEOUT_MS, parentPid },
-) {
+export async function confirmGroupExit(pid, { until, parentPid }) {
+  const limit = performance.now() + STOP_TIMEOUT_MS;
   for (;;) {
     if (parentPid !== undefined && process.ppid !== parentPid) break;
     try {
@@ -130,7 +128,7 @@ export async function confirmGroupExit(
       // Like a positive probe it grants no authority, even at timeout.
       if (code !== 'EPERM') break;
     }
-    if (performance.now() >= until) break;
+    if (performance.now() >= (until?.() ?? limit)) break;
     await delay(20);
   }
   throw new Error('Activity helper group exit unconfirmed.');
@@ -183,8 +181,9 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
   let bytes = 0;
   let exitStatus = '';
   let stopping = false;
+  let closing = false;
   let prepared = Promise.resolve();
-  let until = 0;
+  let until = Infinity;
   /** @type {HelperFailure | undefined} */
   let failure;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -197,22 +196,29 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
   );
 
   /**
-   * Release the lease once; never renew a deadline during shutdown.
+   * Release the lease once. During shutdown an interruption can bring the
+   * deadline forward; nothing renews it.
    * @param {HelperFailure} [reason] - First observed failure.
    */
   function stop(reason) {
     failure ??= reason;
+    const allowance =
+      reason === 'interrupted' ? STOP_TIMEOUT_MS : CLOSE_TIMEOUT_MS;
+    const deadline = performance.now() + allowance;
+    if (deadline >= until) return;
+    until = deadline;
+    clearTimeout(watchdog);
+    // Once the leader has closed, only the group probe uses the deadline.
+    if (!closing) {
+      watchdog = setTimeout(() => {
+        child.unref();
+        for (const pipe of child.stdio) pipe?.destroy();
+        rejectClosed(new Error('Activity helper group exit unconfirmed.'));
+      }, allowance);
+    }
     if (stopping) return;
     stopping = true;
     clearTimeout(budget);
-    const allowance =
-      reason === 'interrupted' ? STOP_TIMEOUT_MS : CLOSE_TIMEOUT_MS;
-    until = performance.now() + allowance;
-    watchdog = setTimeout(() => {
-      child.unref();
-      for (const pipe of child.stdio) pipe?.destroy();
-      rejectClosed(new Error('Activity helper group exit unconfirmed.'));
-    }, allowance);
     lease.end();
   }
 
@@ -230,6 +236,8 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
         process.kill(-child.pid, 0);
         if (beforeStart) {
           prepared = beforeStart(child.pid);
+          // Without a saved identity the attempt cannot continue.
+          prepared.catch(() => stop('interrupted'));
           await prepared;
           if (stopping) return;
         }
@@ -261,17 +269,19 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
       try {
         await prepared;
       } catch {
+        closing = true;
         clearTimeout(watchdog);
         reject(new Error('Helper supervision could not be established.'));
         return;
       }
+      closing = true;
       clearTimeout(budget);
       clearTimeout(watchdog);
       if (!child.pid) {
         resolve({ ok: false, reason: 'failed' });
         return;
       }
-      confirmGroupExit(child.pid, { until }).then(() => {
+      confirmGroupExit(child.pid, { until: () => until }).then(() => {
         if (exitStatus !== '0\n') failure ??= 'failed';
         resolve(
           failure

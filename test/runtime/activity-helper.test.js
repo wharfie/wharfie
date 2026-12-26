@@ -344,11 +344,13 @@ describe('activity helper status', () => {
 
 describe('activity helper containment', () => {
   it.each([
-    ['keeps the result of a command that ended', false],
-    ['gives up sooner after an interruption', true],
+    ['keeps the result of a command that ended', 'ended'],
+    ['reports a command timeout', 'timeout'],
+    ['gives up sooner after an interruption', 'running'],
+    ['gives up sooner if interrupted during that wait', 'probing'],
   ])(
     '%s when its group takes ten seconds to disappear',
-    async (_label, interrupt) => {
+    async (_label, mode) => {
       const kill = process.kill;
       const now = performance.now.bind(performance);
       let probes = 0;
@@ -357,28 +359,58 @@ describe('activity helper containment', () => {
       jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
         // The first probe authorizes the launch. The second follows the stop.
         if (pid < 0 && ++probes === 2) {
+          if (mode === 'probing') helper.stop();
           elapsed = 10_000;
           throw Object.assign(new Error('exiting'), { code: 'EPERM' });
         }
         return kill(pid, signal);
       });
       const helper = startProgram(
-        interrupt
+        mode === 'running' || mode === 'timeout'
           ? `setInterval(() => {}, 1000);
              require('node:fs').writeFileSync('running', String(process.pid));`
           : `process.stdout.write('done');`,
-        { timeoutMs: TEST_TIMEOUT_MS },
+        { timeoutMs: mode === 'timeout' ? 500 : TEST_TIMEOUT_MS },
       );
       const closed = helper.closed.catch((error) => error.message);
-      if (interrupt) {
+      if (mode === 'running') {
         await waitForFile('running');
         helper.stop();
       }
       await expect(closed).resolves.toEqual(
-        interrupt
-          ? 'Activity helper group exit unconfirmed.'
-          : { ok: true, stdout: 'done' },
+        mode === 'ended'
+          ? { ok: true, stdout: 'done' }
+          : mode === 'timeout'
+            ? { ok: false, reason: 'timeout' }
+            : 'Activity helper group exit unconfirmed.',
       );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'brings the close limit forward if interrupted before the leader exits',
+    async () => {
+      const start = globalThis.setTimeout;
+      /** @type {number[]} */
+      const limits = [];
+      jest.spyOn(globalThis, 'setTimeout').mockImplementation(
+        /** @type {any} */ (
+          (/** @type {() => void} */ callback, /** @type {number} */ ms) => {
+            limits.push(ms);
+            if (ms === 60_000) queueMicrotask(() => helper.stop());
+            return start(callback, ms);
+          }
+        ),
+      );
+      const helper = startProgram(`process.stdout.write('done');`);
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'interrupted',
+      });
+      expect(limits.filter((ms) => ms === 60_000 || ms === 5_000)).toEqual([
+        60_000, 5_000,
+      ]);
     },
     TEST_TIMEOUT_MS,
   );

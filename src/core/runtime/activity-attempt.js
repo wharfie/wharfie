@@ -12,6 +12,8 @@ export const DEFAULT_ACTIVITY_CANCELLATION_GRACE_MS = 250;
 // trip. Keep the boundary finite, but expiry leaves an uncertain attempt, so
 // allow for a host that is swapping or waiting for its disk.
 export const DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS = 60_000;
+// Forced termination follows an interruption the handler ignored.
+const DEFAULT_ACTIVITY_FORCE_TERMINATE_TIMEOUT_MS = 5_000;
 // This is an internal bundle/worker lookup key, not a public application API.
 // Keeping it here lets runtime execution derive the same symbol name without
 // importing build-only FunctionResource code into a packaged executable.
@@ -407,7 +409,7 @@ async function waitForGrace(execution, graceMs) {
  * @param {(request: unknown) => Promise<string>} [options.runHelper] - Private supervised program transport for prepared attempts.
  * @param {AbortSignal} [options.signal] - External cancellation signal.
  * @param {number} [options.cancellationGraceMs] - Cooperative cancellation grace.
- * @param {number} [options.hostOperationTimeoutMs] - Finite component-sink and force-termination wait.
+ * @param {number} [options.hostOperationTimeoutMs] - Finite component-sink and force-termination wait, by default 60 and five seconds.
  * @param {() => unknown | Promise<unknown>} [options.forceTerminate] - Terminates the adapter boundary after grace.
  * @param {() => number} [options.now] - Wall-clock source used for deadlines.
  * @returns {Promise<Readonly<ActivityAttemptEvidence>>} - Immutable physical-attempt evidence.
@@ -1069,7 +1071,8 @@ export async function runNodeActivityAttempt(options) {
             try {
               await runBoundedHostOperation(
                 options.forceTerminate,
-                hostOperationTimeoutMs,
+                options.hostOperationTimeoutMs ??
+                  DEFAULT_ACTIVITY_FORCE_TERMINATE_TIMEOUT_MS,
                 'Activity force termination',
               );
             } catch (cause) {
