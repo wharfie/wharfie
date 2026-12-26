@@ -533,7 +533,7 @@ function runNowHoldRecord(cursor, requestId, joined = false) {
  */
 function runNowHoldConditions(cursor, requestId, joined = false) {
   const record = runNowHoldRecord(cursor, requestId, joined);
-  return Object.freeze([
+  return [
     eq('schema_version', record.schema_version),
     eq('record_kind', record.record_kind),
     eq('app_id', record.app_id),
@@ -543,7 +543,7 @@ function runNowHoldConditions(cursor, requestId, joined = false) {
     eq('cursor_version', record.cursor_version),
     eq('request_id', record.request_id),
     eq('joined', record.joined),
-  ]);
+  ];
 }
 
 /**

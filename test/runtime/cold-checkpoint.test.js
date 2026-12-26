@@ -978,6 +978,7 @@ it('preserves a joined run-now hold across backup/restore and refuses tampered h
             appId: schedAppId,
             scheduleId: 'refresh',
           });
+          if (!cursor) throw new Error('Expected schedule cursor.');
           expect(cursor).toMatchObject({
             activationBoundary: 10 * MINUTE,
             horizon: 10 * MINUTE,
@@ -1020,6 +1021,7 @@ it('preserves a joined run-now hold across backup/restore and refuses tampered h
           appId: schedAppId,
           scheduleId: 'refresh',
         });
+        if (!cursor) throw new Error('Expected restored schedule cursor.');
         expect(await control.getRunNowHold(cursor)).toEqual({
           requestId: reqId,
           joined: true,

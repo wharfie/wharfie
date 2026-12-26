@@ -940,6 +940,9 @@ describe('review regressions: same-transaction join fencing and stale takeover',
     const refreshCursor = await harness.cursor(SCHEDULE_ID);
     const badRequestId = createRunNowId(APP_ID, 'cross-schedule-join');
     const authority = resident.ledger.getCoordinatorAuthority();
+    if (!authority || !foreignRun) {
+      throw new Error('Expected coordinator authority and foreign run.');
+    }
     await expect(
       joinRunNowRequest(
         {
@@ -987,6 +990,7 @@ describe('review regressions: same-transaction join fencing and stale takeover',
     });
     const created = await runNow(resident.main, binding, 'one', STARTED_AT);
     const run = await resident.ledger.getRun(String(created.runId));
+    if (!run) throw new Error('Expected active run.');
     const expectedCursor = await harness.cursor();
     const runNowId = createRunNowId(APP_ID, 'one');
     const authority = resident.ledger.getCoordinatorAuthority();
@@ -1024,6 +1028,7 @@ describe('review regressions: same-transaction join fencing and stale takeover',
     // Deleting the hold record before commit must fail the transaction even if
     // the cursor itself was untouched.
     const rawCursor = await harness.rawCursor();
+    if (!rawCursor) throw new Error('Expected raw cursor record.');
     harness.once('before', isCalendarWrite, async () => {
       await harness.context.db.remove({
         tableName: harness.context.tableName,
@@ -1058,6 +1063,7 @@ describe('review regressions: same-transaction join fencing and stale takeover',
     });
     const created = await runNow(resident.main, binding, 'one', STARTED_AT);
     const run = await resident.ledger.getRun(String(created.runId));
+    if (!run) throw new Error('Expected active run.');
     const expectedCursor = await harness.cursor();
     const runNowId = createRunNowId(APP_ID, 'one');
     const authority = resident.ledger.getCoordinatorAuthority();
@@ -1107,6 +1113,7 @@ describe('review regressions: tampered and partial run-now records', () => {
     });
     const first = await runNow(resident.main, binding, 'one', STARTED_AT);
     const rawCursor = await harness.rawCursor();
+    if (!rawCursor) throw new Error('Expected raw cursor record.');
     const holdKey = {
       tableName: harness.context.tableName,
       keyName: 'run_id',
@@ -1118,6 +1125,7 @@ describe('review regressions: tampered and partial run-now records', () => {
       ...holdKey,
       consistentRead: true,
     });
+    if (!originalHold) throw new Error('Expected run-now hold record.');
 
     // 1. Tampering cursor_version forward must not drop the active hold.
     await harness.context.db.put({
@@ -1162,6 +1170,7 @@ describe('review regressions: tampered and partial run-now records', () => {
       ...holdKey,
       consistentRead: true,
     });
+    if (!joinedHold) throw new Error('Expected joined run-now hold record.');
 
     // 3. Flipping joined true -> false must not allow minute 4 to double-join.
     await harness.context.db.put({
@@ -1268,6 +1277,7 @@ describe('review regressions: tampered and partial run-now records', () => {
       ...req1Key,
       consistentRead: true,
     });
+    if (!originalReq1) throw new Error('Expected run-now request record.');
 
     // Tampered workflow_id fails both replay and key-conflict verification.
     await harness.context.db.put({
