@@ -105,7 +105,12 @@ impl Ledger {
             append(&tx, &mut run, event, now)?;
             publish(&tx, &mut run, now)?;
         }
+        let presence = crate::service::Presence::register(&tx, epoch)?;
         tx.commit()?;
+        self.2 = Some(presence);
+        if let Some(previous) = expected {
+            crate::service::Presence::forget_previous(&self.0, previous);
+        }
         Ok(epoch)
     }
 

@@ -90,6 +90,31 @@ impl Sandbox {
 }
 
 #[test]
+fn a_new_control_store_cannot_adopt_unbound_receipts() -> Result<()> {
+    let original = Sandbox::new(TYPED)?;
+    original.warm()?;
+    let other = Sandbox::new(TYPED)?;
+    other.start("ready", "fixed", Value::Null)?;
+    let path = "rust-demo/state-typed-workflows.sqlite3";
+    fs::copy(original.path(path), other.path(path))?;
+    other
+        .save("submit", "foreign", json!([{"key":"new","value":1}]))
+        .output()?;
+    let worker = other.worker(&[])?;
+    other.until("foreign", "UNCERTAIN")?;
+    other.drain(worker, "1")?;
+    assert_eq!(
+        count(&other.store("app")?, "SELECT count(*) FROM destination")?,
+        0
+    );
+    assert_eq!(
+        count(&other.store("state")?, "SELECT count(*) FROM entries")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn foreground_and_queued_puts_race_one_key_and_replay_without_new_receipts() -> Result<()> {
     let app = Sandbox::new(TYPED)?;
     let visits = app.path("visits");

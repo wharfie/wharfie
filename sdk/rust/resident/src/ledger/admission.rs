@@ -238,8 +238,9 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
     let ready_for_handoff = admission.state == "PAUSED" && quiescent;
     let mut recorded = authority.to_json(&identity.revision_id);
     recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
-    recorded["managedWorkerActive"] =
-        json!(managed_worker_epoch.is_some_and(|e| e == authority.epoch && !authority_idle));
+    let alive = inspect::worker_alive(&tx, &authority)?;
+    recorded["workerAlive"] = json!(alive);
+    recorded["managedWorkerActive"] = json!(alive && managed_worker_epoch == Some(authority.epoch));
     Ok(json!({
         "schemaVersion": 1,
         "kind": "wharfie.resident.admission-status",
@@ -431,10 +432,15 @@ impl Ledger {
             scan.foreign_nonterminal == 0,
             "cannot hand off revision with foreign nonterminal runs"
         );
+        let state_path = destination::state_path_for(&tx, &self.1.app_id)?;
         if let Some(store_id) = destination::bound_store_id(&tx)? {
-            let state_path = destination::state_path_for(&tx, &self.1.app_id)?;
             destination::verify_state_file(&state_path, &self.1.app_id, &store_id)
                 .context("cannot hand off revision: bound destination store failed verification")?;
+        } else {
+            ensure!(
+                matches!(std::fs::symlink_metadata(state_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "cannot hand off revision with an unbound destination"
+            );
         }
         tx.execute_batch(ADMISSION_SCHEMA)?;
         let next_epoch: i64 = tx
@@ -730,15 +736,11 @@ mod tests {
             20,
         )?;
         let initial_epoch = session.run.epoch;
+        db.pause_admission(0)?;
 
-        // Auxiliary tables added by sibling branches while keeping user_version=4.
+        // A false hold on a completed run is inconsistent with history.
         db.0.execute_batch(
-            "CREATE TABLE IF NOT EXISTS writers (
-                 name TEXT PRIMARY KEY REFERENCES runs(name),
-                 writer_group TEXT NOT NULL,
-                 held INTEGER NOT NULL
-             ) STRICT;
-             CREATE TABLE IF NOT EXISTS managed_worker (
+            "CREATE TABLE IF NOT EXISTS managed_worker (
                  slot INTEGER PRIMARY KEY CHECK (slot = 1),
                  epoch INTEGER NOT NULL
              ) STRICT;",
@@ -746,40 +748,20 @@ mod tests {
         db.0.execute("INSERT INTO writers VALUES ('done', 'pages', 1)", [])?;
         db.0.execute("INSERT INTO managed_worker VALUES (1, ?1)", [initial_epoch])?;
 
-        db.pause_admission(0)?;
-        let adm = admission_status(root.path(), &v2, 30)?;
-        assert_eq!(adm["quiescence"]["quiescent"], false);
-        assert_eq!(adm["quiescence"]["readyForHandoff"], false);
-        assert_eq!(adm["quiescence"]["unresolvedWriters"], 1);
-        assert_eq!(
-            adm["quiescence"]["unresolvedWriterGroups"],
-            json!(["pages"])
-        );
-        assert_eq!(adm["recorded"]["managedWorkerEpoch"], initial_epoch);
-
-        let (doc, healthy) =
-            inspect::doctor(root.path(), &v1, crate::HostHealth::default(), 30, false)?;
-        assert!(!healthy);
-        assert!(
-            doc["issues"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("unresolved-writers")),
-            "{doc}"
-        );
+        assert!(admission_status(root.path(), &v2, 30).is_err());
 
         let mut candidate = Ledger::open_with_identity(root.path(), false, v2.clone(), false)?;
         let err = candidate
             .handoff_revision("rev-1", 1)
             .expect_err("must refuse handoff while writers.held=1");
-        assert!(err.to_string().contains("unresolvedWriters=1"), "{err}");
+        assert!(err.to_string().contains("writer fence disagrees"), "{err}");
 
         // Corrupt managed_worker epoch ahead of authority must fail closed.
         db.0.execute(
             "UPDATE managed_worker SET epoch=?1 WHERE slot=1",
             [initial_epoch + 9],
         )?;
-        db.0.execute("UPDATE writers SET held=0 WHERE name='done'", [])?;
+        db.0.execute("DELETE FROM writers WHERE name='done'", [])?;
         assert!(candidate.handoff_revision("rev-1", 1).is_err());
 
         // Restore valid managed_worker epoch; with writer hold cleared, handoff succeeds

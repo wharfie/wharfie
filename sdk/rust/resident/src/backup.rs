@@ -1,7 +1,7 @@
 //! Safe offline backup and restore of one application's SQLite store (and any
 //! bound destination store).
 //!
-//! Exports require exclusive SQLite locks, an IDLE active-revision store with
+//! Exports require both SQLite writer locks, an IDLE active-revision store with
 //! zero in-flight/uncertain runs or unsettled effects, and explicit operator
 //! confirmations. Restores verify the trusted manifest digest, application and
 //! executable revision identity, section hashes, SQLite integrity, foreign keys,
@@ -62,6 +62,7 @@ struct BackupRuns {
     total: usize,
     completed: usize,
     failed: usize,
+    retired_unknown: usize,
     ready: usize,
     timers: usize,
     signals: usize,
@@ -156,45 +157,40 @@ fn normal_target_in_existing_parent(raw: &Path, label: &str) -> Result<(PathBuf,
     Ok((canonical_parent, target))
 }
 
-fn checkpoint_if_wal(db: &Connection) -> Result<()> {
-    let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if mode.eq_ignore_ascii_case("wal") {
-        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        ensure!(
-            busy == 0,
-            "database WAL checkpoint is busy; stop all readers"
-        );
-    }
-    Ok(())
-}
-
-fn copy_file_hashed(source_path: &Path, dest_path: &Path, max_bytes: u64) -> Result<(u64, String)> {
-    let mut src = open_nofollow_readonly(source_path)?;
-    let meta = src.metadata()?;
+// The caller holds BEGIN IMMEDIATE without writes on both stores. Use a
+// separate SQLite reader for the backup API: copying the main file directly
+// can miss WAL commits, and closing a raw fd can drop process-wide locks.
+fn snapshot(source_path: &Path, dest_path: &Path) -> Result<(u64, String)> {
+    use rusqlite::backup::{Backup, StepResult};
+    let source = Connection::open_with_flags(
+        source_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let bytes: u64 = source.query_row(
+        "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+        [],
+        |row| row.get(0),
+    )?;
     ensure!(
-        meta.len() <= max_bytes,
-        "database exceeds maximum backup size ({max_bytes} bytes)"
+        bytes <= MAX_DB_BYTES,
+        "database exceeds maximum backup size ({MAX_DB_BYTES} bytes)"
     );
-    let mut dst = create_private_file(dest_path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
-    let mut total = 0u64;
-    loop {
-        let read = src.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        total = total
-            .checked_add(read as u64)
-            .context("database size overflow")?;
+    drop(create_private_file(dest_path)?);
+    {
+        let mut dst = Connection::open_with_flags(
+            dest_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let backup = Backup::new(&source, &mut dst)?;
         ensure!(
-            total <= max_bytes,
-            "database exceeds maximum backup size ({max_bytes} bytes)"
+            matches!(backup.step(-1)?, StepResult::Done),
+            "SQLite snapshot did not complete"
         );
-        hasher.update(&buf[..read]);
-        dst.write_all(&buf[..read])?;
     }
-    dst.sync_all()?;
+    let mut src = open_nofollow_readonly(dest_path)?;
+    let mut hasher = Sha256::new();
+    let total = io::copy(&mut src, &mut hasher)?;
+    ensure!(total == bytes, "unexpected SQLite snapshot length");
     Ok((total, format!("{:x}", hasher.finalize())))
 }
 
@@ -294,6 +290,7 @@ fn verify_staged_store(
         total: scan.total,
         completed: scan.completed,
         failed: scan.failed,
+        retired_unknown: scan.retired,
         ready: scan.ready,
         timers: scan.timers,
         signals: scan.signals,
@@ -364,7 +361,6 @@ pub fn backup(
     control_db.busy_timeout(std::time::Duration::from_millis(250))?;
     control_db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     check_schema_version(&control_db)?;
-    checkpoint_if_wal(&control_db)?;
 
     let staging = tempfile::Builder::new()
         .prefix(".wharfie-backup-")
@@ -376,8 +372,8 @@ pub fn backup(
 
     let manifest = {
         let control_tx = control_db
-            .transaction_with_behavior(TransactionBehavior::Exclusive)
-            .context("could not acquire exclusive store lock; stop all workers and readers")?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("could not acquire store writer lock; stop all workers")?;
         let authority = read_authority(&control_tx)?;
         ensure!(
             authority.revision == identity.revision_id,
@@ -425,7 +421,6 @@ pub fn backup(
         if let Some(store_id) = bound {
             let state_db = destination::open_state_rw(&state_path)
                 .context("bound destination database is missing or unreadable")?;
-            checkpoint_if_wal(&state_db)?;
             dest_conn = Some(state_db);
             dest_path_store = Some((state_path, store_id));
         } else {
@@ -443,8 +438,8 @@ pub fn backup(
         let mut state_tx = if let Some(state_db) = dest_conn.as_mut() {
             Some(
                 state_db
-                    .transaction_with_behavior(TransactionBehavior::Exclusive)
-                    .context("could not acquire exclusive destination lock")?,
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .context("could not acquire destination writer lock")?,
             )
         } else {
             None
@@ -475,7 +470,7 @@ pub fn backup(
                 actual_store == store_id,
                 "destination store identity mismatch"
             );
-            let (size, sha256) = copy_file_hashed(&state_path, &staged_state, MAX_DB_BYTES)?;
+            let (size, sha256) = snapshot(&state_path, &staged_state)?;
             Some(BackupDestination {
                 store_id,
                 size,
@@ -485,8 +480,7 @@ pub fn backup(
             None
         };
 
-        let (control_size, control_sha256) =
-            copy_file_hashed(&control_path, &staged_control, MAX_DB_BYTES)?;
+        let (control_size, control_sha256) = snapshot(&control_path, &staged_control)?;
         drop(state_tx.take());
         drop(control_tx);
 
@@ -512,6 +506,7 @@ pub fn backup(
                 total: scan.total,
                 completed: scan.completed,
                 failed: scan.failed,
+                retired_unknown: scan.retired,
                 ready: scan.ready,
                 timers: scan.timers,
                 signals: scan.signals,
@@ -782,6 +777,12 @@ mod tests {
             assert!(!locked_archive.exists());
         }
 
+        // Keep a reader pinned before a commit whose bytes are only in WAL.
+        let writer = Connection::open(&state_path)?;
+        writer.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let reader = Connection::open(&state_path)?;
+        reader.execute_batch("BEGIN; SELECT * FROM entries;")?;
+        writer.execute("INSERT INTO entries VALUES ('k2','2','o2','d2')", [])?;
         let archive = out_dir.path().join("with-dest.wharfie");
         let receipt = backup(src.path(), &archive, &id, true, true)?;
         assert_eq!(receipt["destinationIncluded"], true);
@@ -803,6 +804,12 @@ mod tests {
         let restored_state = good_root
             .canonicalize()?
             .join("rust-demo/state-ops-dest-backup.sqlite3");
+        let value: String = Connection::open(&restored_state)?.query_row(
+            "SELECT value FROM entries WHERE key='k2'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(value, "2");
         destination::verify_state_file(&restored_state, &id.app_id, store_id)?;
         let state_conn = Connection::open(&restored_state)?;
         let val: String =
@@ -849,12 +856,7 @@ mod tests {
             20,
         )?;
         ledger.0.execute_batch(
-            "CREATE TABLE IF NOT EXISTS writers (
-                 name TEXT PRIMARY KEY REFERENCES runs(name),
-                 writer_group TEXT NOT NULL,
-                 held INTEGER NOT NULL
-             ) STRICT;
-             CREATE TABLE IF NOT EXISTS managed_worker (
+            "CREATE TABLE IF NOT EXISTS managed_worker (
                  slot INTEGER PRIMARY KEY CHECK (slot = 1),
                  epoch INTEGER NOT NULL
              ) STRICT;
@@ -867,14 +869,13 @@ mod tests {
         let blocked = out_dir.path().join("blocked-writer.wharfie");
         let err = backup(src.path(), &blocked, &id, true, true)
             .expect_err("backup must refuse unresolved writer hold");
-        assert!(err.to_string().contains("unresolved writer"), "{err}");
+        assert!(err.to_string().contains("writer fence disagrees"), "{err}");
         assert!(!blocked.exists());
 
         // Clear writer hold, but plant an unbound state-<app>.sqlite3 -> must fail closed.
         let control_path = src.path().join("rust-demo/app-ops-aux-backup.sqlite3");
         let stray_state = src.path().join("rust-demo/state-ops-aux-backup.sqlite3");
-        Connection::open(&control_path)?
-            .execute("UPDATE writers SET held=0 WHERE name='done'", [])?;
+        Connection::open(&control_path)?.execute("DELETE FROM writers WHERE name='done'", [])?;
         fs::write(&stray_state, b"stray")?;
         let unbound = out_dir.path().join("unbound.wharfie");
         let err = backup(src.path(), &unbound, &id, true, true)
@@ -890,12 +891,9 @@ mod tests {
         restore(&restored_root, &archive, sha, &id, true)?;
         let restored_db =
             Connection::open(restored_root.join("rust-demo/app-ops-aux-backup.sqlite3"))?;
-        let (group, held): (String, i64) = restored_db.query_row(
-            "SELECT writer_group, held FROM writers WHERE name='done'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        assert_eq!((group.as_str(), held), ("pages", 0));
+        let held: usize =
+            restored_db.query_row("SELECT count(*) FROM writers", [], |r| r.get(0))?;
+        assert_eq!(held, 0);
         let mw_epoch: i64 =
             restored_db.query_row("SELECT epoch FROM managed_worker WHERE slot=1", [], |r| {
                 r.get(0)

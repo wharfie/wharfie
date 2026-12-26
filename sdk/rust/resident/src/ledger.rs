@@ -610,7 +610,11 @@ pub struct Session {
     pub run: Run,
 }
 
-pub struct Ledger(pub(crate) Connection, pub(crate) Identity);
+pub struct Ledger(
+    pub(crate) Connection,
+    pub(crate) Identity,
+    Option<crate::service::Presence>,
+);
 
 pub(crate) fn database_path_for(root: &Path, app: &str) -> Result<std::path::PathBuf> {
     // SQLite's NOFOLLOW checks every component, including macOS's /var
@@ -793,7 +797,7 @@ impl Ledger {
             tx.commit()?;
         }
         check_store(&db, &expected, require_revision)?;
-        Ok(Self(db, expected))
+        Ok(Self(db, expected, None))
     }
 
     pub fn open(root: &Path, create: bool) -> Result<Self> {

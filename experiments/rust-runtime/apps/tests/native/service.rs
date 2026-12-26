@@ -15,8 +15,18 @@ fn a_service_recovers_only_its_own_dead_worker_and_drains_on_term() -> Result<()
     wait(|| Ok(app.call(&["worker-status"])?["epoch"] == 1))?;
     assert!(app.refused(&run)?.1.contains("another service"));
     first.crash()?;
+    let dead = app.command(&["doctor", "--require-worker"]).output()?;
+    assert_eq!(dead.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&dead.stdout)?;
+    assert_eq!(report["recorded"]["mode"], "RUNNING");
+    assert_eq!(report["recorded"]["workerAlive"], false);
+    assert_eq!(report["recorded"]["managedWorkerActive"], false);
     let mut second = Resident(app.command(&run).spawn()?);
     wait(|| Ok(app.call(&["worker-status"])?["epoch"] == 2))?;
+    assert_eq!(
+        app.call(&["doctor", "--require-worker"])?["recorded"]["managedWorkerActive"],
+        true
+    );
     assert_eq!(app.inspect("pending")?["status"], "SIGNAL_WAITING");
     let gate = Gate::new()?;
     app.start("working", "gated", gate.input("once"))?;

@@ -93,7 +93,10 @@ impl Ledger {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         check_store(&tx, &self.1, true)?;
         let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("unknown run")?;
-        ensure!(run.request.revision_id == self.1.revision_id, "retirement requires the original revision");
+        ensure!(
+            run.request.revision_id == self.1.revision_id,
+            "retirement requires the original revision"
+        );
         if let Phase::Retired {
             decision: previous, ..
         } = &run.phase

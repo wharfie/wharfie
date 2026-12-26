@@ -4,7 +4,7 @@
 //! offline `backup`/`restore`.
 use crate::{
     TYPED, TYPED_V2,
-    support::{Gate, Sandbox, wait},
+    support::{Gate, Resident, Sandbox, wait},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -1489,113 +1489,36 @@ fn offline_backup_refuses_running_worker_and_uncertain_runs() -> Result<()> {
 }
 
 #[test]
-fn revision_handoff_blocks_unresolved_writers_and_backup_covers_both_stores_and_aux_tables()
--> Result<()> {
+fn revision_handoff_and_backup_preserve_service_epoch_and_managed_writes() -> Result<()> {
     let app = Sandbox::new(TYPED)?;
     let v1 = Bin::new(&app, TYPED);
     let v2 = Bin::new(&app, TYPED_V2);
 
-    let r1_done = v1.call(&[
-        "run",
+    v1.call(&[
+        "submit",
         "--name",
         "writer-run",
-        "--workflow",
-        "fixed",
+        "--activity",
+        "save",
         "--input",
-        "null",
+        r#"{"entries":[{"key":"invoice-42","value":{"paid":true}}]}"#,
     ])?;
+    let service = Resident(app.command(&["service", "run"]).spawn()?);
+    let r1_done = app.until("writer-run", "COMPLETED")?;
     let r1 = r1_done["revisionId"].as_str().unwrap().to_owned();
     let r1_epoch = r1_done["epoch"].as_i64().unwrap();
-
-    // Populate auxiliary writers/managed_worker tables AND bind a real state-<app>.sqlite3 store.
-    let control_path = app.path("rust-demo/app-typed-workflows.sqlite3");
+    app.drain(service, &r1_epoch.to_string())?;
     let state_path = app.path("rust-demo/state-typed-workflows.sqlite3");
-    let store_id = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    {
-        let state = rusqlite::Connection::open(&state_path)?;
-        state.execute_batch(
-            "CREATE TABLE identity(app TEXT PRIMARY KEY, store_id TEXT NOT NULL) STRICT;
-             CREATE TABLE entries(key TEXT PRIMARY KEY, value TEXT NOT NULL,
-                 owner TEXT NOT NULL UNIQUE, digest TEXT NOT NULL) STRICT;
-             CREATE TABLE decisions(destination_id TEXT PRIMARY KEY, decision TEXT NOT NULL) STRICT;",
-        )?;
-        state.execute(
-            "INSERT INTO identity VALUES ('typed-workflows', ?1)",
-            [store_id],
-        )?;
-        state.execute(
-            "INSERT INTO entries VALUES ('invoice-42', '{\"paid\":true}', 'wfx_1', 'digest_1')",
-            [],
-        )?;
-        state.execute(
-            "INSERT INTO decisions VALUES ('wfx_1', '{\"inserted\":true}')",
-            [],
-        )?;
-    }
-    {
-        let control = rusqlite::Connection::open(&control_path)?;
-        control.execute("INSERT INTO destination VALUES (1, ?1)", [store_id])?;
-        control.execute_batch(
-            "CREATE TABLE IF NOT EXISTS writers (
-                 name TEXT PRIMARY KEY REFERENCES runs(name),
-                 writer_group TEXT NOT NULL,
-                 held INTEGER NOT NULL
-             ) STRICT;
-             CREATE TABLE IF NOT EXISTS managed_worker (
-                 slot INTEGER PRIMARY KEY CHECK (slot = 1),
-                 epoch INTEGER NOT NULL
-             ) STRICT;",
-        )?;
-        control.execute(
-            "INSERT INTO writers VALUES ('writer-run', 'invoices', 1)",
-            [],
-        )?;
-        control.execute("INSERT INTO managed_worker VALUES (1, ?1)", [r1_epoch])?;
-    }
-
-    // Pause admission on v1; unresolved writer hold must block BOTH handoff and backup.
+    let original: (String, String) = rusqlite::Connection::open(&state_path)?.query_row(
+        "SELECT destination_id, decision FROM decisions",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     v1.call(&["admission", "pause", "--if-version", "0"])?;
     let adm = v2.call(&["admission", "status"])?;
-    assert_eq!(adm["quiescence"]["quiescent"], false);
-    assert_eq!(adm["quiescence"]["readyForHandoff"], false);
-    assert_eq!(adm["quiescence"]["unresolvedWriters"], 1);
-    assert_eq!(
-        adm["quiescence"]["unresolvedWriterGroups"],
-        json!(["invoices"])
-    );
+    assert_eq!(adm["quiescence"]["readyForHandoff"], true);
     assert_eq!(adm["recorded"]["managedWorkerEpoch"], r1_epoch);
-
-    let (code, doc) = v1.doctor(&[])?;
-    assert_eq!(code, Some(2));
-    let issues = doc["issues"].as_array().unwrap();
-    assert!(issues.contains(&json!("unresolved-writers")), "{doc}");
-    assert_eq!(doc["storage"]["destinationStatus"], "verified");
-
-    let (_, handoff_err) = v2.refused(&[
-        "admission",
-        "handoff",
-        "--from-revision",
-        &r1,
-        "--if-version",
-        "1",
-    ])?;
-    assert!(handoff_err.contains("unresolvedWriters=1"), "{handoff_err}");
-
     let out_dir = tempfile::tempdir()?;
-    let blocked_backup = out_dir.path().join("blocked.wharfie");
-    let (_, backup_err) = v1.refused(&[
-        "backup",
-        "--file",
-        blocked_backup.to_str().unwrap(),
-        "--confirm-stopped",
-        "--confirm-sensitive-output",
-    ])?;
-    assert!(backup_err.contains("unresolved writer"), "{backup_err}");
-    assert!(!blocked_backup.exists());
-
-    // Clear writer hold; handoff to v2 now succeeds and fences the old managed_worker epoch.
-    rusqlite::Connection::open(&control_path)?
-        .execute("UPDATE writers SET held=0 WHERE name='writer-run'", [])?;
     let handed_off = v2.call(&[
         "admission",
         "handoff",
@@ -1666,11 +1589,11 @@ fn revision_handoff_blocks_unresolved_writers_and_backup_covers_both_stores_and_
     )?;
     assert_eq!(entry_val, r#"{"paid":true}"#);
     let decision_val: String = restored_state.query_row(
-        "SELECT decision FROM decisions WHERE destination_id='wfx_1'",
-        [],
+        "SELECT decision FROM decisions WHERE destination_id=?1",
+        [&original.0],
         |r| r.get(0),
     )?;
-    assert_eq!(decision_val, r#"{"inserted":true}"#);
+    assert_eq!(decision_val, original.1);
 
     // Negative check: unbound stray state DB on a store without destination row refuses backup & alerts doctor.
     let stray_box = Sandbox::new(TYPED)?;

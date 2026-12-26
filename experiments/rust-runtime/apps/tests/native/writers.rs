@@ -94,6 +94,13 @@ fn uncertainty_fences_until_the_exact_operator_decision() -> Result<()> {
     let lost = app.until("lost", "UNCERTAIN")?;
     assert_eq!(lost["holdsWriterGroup"], true);
     app.drain(worker, "1")?;
+    let status = app.call(&["admission", "status"])?;
+    assert_eq!(status["quiescence"]["unresolvedWriters"], 1);
+    assert_eq!(
+        status["quiescence"]["unresolvedWriterGroups"],
+        json!(["catalog"])
+    );
+    assert_eq!(status["quiescence"]["readyForHandoff"], false);
     let (_, reason) = app.refused(&[
         "run",
         "--name",
@@ -165,5 +172,8 @@ fn uncertainty_fences_until_the_exact_operator_decision() -> Result<()> {
     app.until("queued", "COMPLETED")?;
     app.drain(worker, "4")?;
     assert_eq!(app.inspect("lost")?["completedActivities"], 0);
+    let status = app.call(&["status"])?;
+    assert_eq!(status["work"]["retiredUnknown"], 1);
+    assert_eq!(status["work"]["unresolvedWriters"], 0);
     Ok(())
 }

@@ -8,7 +8,7 @@ use super::{
 use crate::host::{HostHealth, Identity};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,9 +56,10 @@ impl ListQuery {
                         | "SIGNAL_WAITING"
                         | "COMPLETED"
                         | "FAILED"
+                        | "RETIRED_UNKNOWN"
                         | "UNCERTAIN"
                 ),
-                "unsupported --status {status}; expected READY, STARTED, WAITING, SIGNAL_WAITING, COMPLETED, FAILED, or UNCERTAIN"
+                "unsupported --status {status}; expected READY, STARTED, WAITING, SIGNAL_WAITING, COMPLETED, FAILED, UNCERTAIN or RETIRED_UNKNOWN"
             );
         }
         if let Some(revision) = &self.revision {
@@ -149,6 +150,7 @@ pub(crate) struct RunScan {
     pub total: usize,
     pub completed: usize,
     pub failed: usize,
+    pub retired: usize,
     pub uncertain: usize,
     pub ready: usize,
     pub started: usize,
@@ -185,6 +187,7 @@ impl RunScan {
             "total": self.total,
             "completed": self.completed,
             "failed": self.failed,
+            "retiredUnknown": self.retired,
             "uncertain": self.uncertain,
             "nonterminal": self.nonterminal(),
             "openOrUncertain": self.open_or_uncertain(),
@@ -260,41 +263,20 @@ pub(crate) fn read_managed_worker(
     }
 }
 
-fn is_writer_held(value: ValueRef<'_>) -> bool {
-    match value {
-        ValueRef::Null => false,
-        ValueRef::Integer(n) => n != 0,
-        ValueRef::Real(f) => f != 0.0,
-        ValueRef::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            let trimmed = text.trim();
-            !trimmed.is_empty()
-                && !matches!(
-                    trimmed.to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "none" | "released" | "cleared" | "resolved" | "settled"
-                )
-        }
-        ValueRef::Blob(bytes) => !bytes.is_empty(),
-    }
-}
-
-/// Replay and verify every run in `runs`, cross-checking `pending` and any
-/// optional `writers(name, writer_group, held)` auxiliary table.
+/// Replay one run at a time, cross-checking both queue and writer projections.
 pub(crate) fn scan_runs(
     tx: &Connection,
     app_id: &str,
     authority: &AuthoritySnapshot,
     now_ms: u64,
 ) -> Result<RunScan> {
-    let names: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT name FROM runs ORDER BY name ASC")?;
-        stmt.query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let mut stmt = tx.prepare("SELECT name FROM runs ORDER BY name ASC")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut scan = RunScan {
         total: 0,
         completed: 0,
         failed: 0,
+        retired: 0,
         uncertain: 0,
         ready: 0,
         started: 0,
@@ -310,11 +292,11 @@ pub(crate) fn scan_runs(
         blockers_truncated: false,
     };
     let mut raw_blockers: Vec<(u8, String, Value)> = Vec::new();
-    let mut blocker_index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut loaded_runs: BTreeMap<String, Run> = BTreeMap::new();
+    let mut expected_writers = 0usize;
     let mut expected_pending = 0usize;
 
     for name in names {
+        let name = name?;
         let run = load_for_app(tx, &name, app_id)?.context("run vanished during scan")?;
         scan.total += 1;
         *scan
@@ -330,6 +312,7 @@ pub(crate) fn scan_runs(
         match run.phase {
             Phase::Completed => scan.completed += 1,
             Phase::Failed { .. } => scan.failed += 1,
+            Phase::Retired { .. } => scan.retired += 1,
             Phase::Uncertain => scan.uncertain += 1,
             Phase::Ready => scan.ready += 1,
             Phase::Started => scan.started += 1,
@@ -345,15 +328,25 @@ pub(crate) fn scan_runs(
             if run.request.revision_id != authority.revision {
                 scan.foreign_nonterminal += 1;
             }
-            let idx = raw_blockers.len();
-            blocker_index.insert(run.name().to_owned(), idx);
-            raw_blockers.push((
-                blocker_priority(run.status()),
-                run.name().to_owned(),
-                redacted_blocker(&run),
-            ));
+            let mut priority = blocker_priority(run.status());
+            let mut blocker = redacted_blocker(&run);
+            if let Some((group, held)) = run.writer() {
+                expected_writers += 1;
+                blocker["writerGroup"] = json!(group);
+                blocker["writerHeld"] = json!(held);
+                if held {
+                    scan.unresolved_writers += 1;
+                    scan.unresolved_writer_groups.insert(group.to_owned());
+                    priority = 0;
+                }
+            }
+            raw_blockers.push((priority, name, blocker));
+            if raw_blockers.len() > BLOCKER_SAMPLE_LIMIT {
+                scan.blockers_truncated = true;
+                raw_blockers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                raw_blockers.pop();
+            }
         }
-        loaded_runs.insert(name, run);
     }
 
     let pending_count: usize = tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
@@ -362,48 +355,12 @@ pub(crate) fn scan_runs(
         "pending table count ({pending_count}) disagrees with verified open runs ({expected_pending})"
     );
 
-    if table_exists(tx, "writers")? {
-        let mut stmt = tx.prepare(
-            "SELECT name, writer_group, held FROM writers ORDER BY name ASC, writer_group ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
-            let writer_group: Option<String> = row.get(1)?;
-            let held = is_writer_held(row.get_ref(2)?);
-            let run = loaded_runs
-                .get(&name)
-                .with_context(|| format!("writers table references unknown run {name}"))?;
-            let unresolved = held || matches!(run.phase, Phase::Started | Phase::Uncertain);
-            if unresolved {
-                scan.unresolved_writers += 1;
-                let group = writer_group
-                    .as_deref()
-                    .filter(|g| !g.is_empty())
-                    .unwrap_or("(unnamed)")
-                    .to_owned();
-                scan.unresolved_writer_groups.insert(group.clone());
-                if let Some(&idx) = blocker_index.get(&name) {
-                    raw_blockers[idx].0 = 0;
-                    raw_blockers[idx].2["writerGroup"] = json!(group);
-                    raw_blockers[idx].2["writerHeld"] = json!(held);
-                } else {
-                    let mut blocker = redacted_blocker(run);
-                    blocker["writerGroup"] = json!(group);
-                    blocker["writerHeld"] = json!(held);
-                    let idx = raw_blockers.len();
-                    blocker_index.insert(name.clone(), idx);
-                    raw_blockers.push((0, name, blocker));
-                }
-            }
-        }
-    }
-
+    let writers: usize = tx.query_row("SELECT count(*) FROM writers", [], |r| r.get(0))?;
+    ensure!(
+        writers == expected_writers,
+        "writer table disagrees with verified runs"
+    );
     raw_blockers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if raw_blockers.len() > BLOCKER_SAMPLE_LIMIT {
-        scan.blockers_truncated = true;
-        raw_blockers.truncate(BLOCKER_SAMPLE_LIMIT);
-    }
     scan.blockers = raw_blockers.into_iter().map(|(_, _, item)| item).collect();
     Ok(scan)
 }
@@ -464,7 +421,12 @@ pub(crate) fn open_read_only_app_for(root: &Path, expected: &Identity) -> Result
     check_schema_version(&db)?;
     let _ = read_authority(&db)?;
     db.execute_batch("PRAGMA query_only=ON;")?;
-    Ok(Some(Ledger(db, expected.clone())))
+    Ok(Some(Ledger(db, expected.clone(), None)))
+}
+
+pub(super) fn worker_alive(db: &Connection, authority: &AuthoritySnapshot) -> Result<bool> {
+    Ok(matches!(authority.mode.as_str(), "RUNNING" | "DRAINING")
+        && crate::service::Presence::alive(db, authority.epoch)?)
 }
 
 pub fn list_runs(root: &Path, identity: &Identity, query: &ListQuery) -> Result<Value> {
@@ -482,16 +444,15 @@ pub fn list_runs(root: &Path, identity: &Identity, query: &ListQuery) -> Result<
     };
     let tx = ledger.0.transaction()?;
     let _ = read_authority(&tx)?;
-    let names: Vec<String> = {
-        let mut stmt =
-            tx.prepare("SELECT name FROM runs WHERE (?1 IS NULL OR name > ?1) ORDER BY name ASC")?;
-        stmt.query_map([after.as_deref()], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let mut stmt = tx.prepare("SELECT name FROM runs WHERE name > ?1 ORDER BY name ASC")?;
+    let names = stmt.query_map([after.as_deref().unwrap_or("")], |row| {
+        row.get::<_, String>(0)
+    })?;
     let mut items: Vec<Value> = Vec::new();
     let mut last_name: Option<String> = None;
     let mut has_more = false;
     for name in names {
+        let name = name?;
         let run =
             load_for_app(&tx, &name, &identity.app_id)?.context("run vanished during list")?;
         if let Some(status) = &query.status
@@ -656,6 +617,7 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
                 "total": 0,
                 "completed": 0,
                 "failed": 0,
+                "retiredUnknown": 0,
                 "uncertain": 0,
                 "nonterminal": 0,
                 "openOrUncertain": 0,
@@ -701,9 +663,10 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
         destination_status,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
+    let alive = worker_alive(&tx, &authority)?;
+    recorded["workerAlive"] = json!(alive);
     recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
-    recorded["managedWorkerActive"] =
-        json!(managed_worker_epoch.is_some_and(|e| e == authority.epoch && !authority_idle));
+    recorded["managedWorkerActive"] = json!(alive && managed_worker_epoch == Some(authority.epoch));
     recorded["destinationBound"] = json!(destination_bound);
     recorded["destinationStatus"] = json!(destination_status);
     Ok(json!({
@@ -775,6 +738,7 @@ pub fn doctor(
                     "total": 0,
                     "completed": 0,
                     "failed": 0,
+                    "retiredUnknown": 0,
                     "uncertain": 0,
                     "nonterminal": 0,
                     "openOrUncertain": 0,
@@ -861,7 +825,8 @@ pub fn doctor(
     if authority.mode == "IDLE" && scan.started > 0 {
         issues.push("unreaped-started-while-idle");
     }
-    if require_worker && authority.mode != "RUNNING" {
+    let alive = worker_alive(&tx, &authority)?;
+    if (require_worker && authority.mode != "RUNNING") || (authority.mode == "RUNNING" && !alive) {
         issues.push("worker-not-running");
     }
 
@@ -877,9 +842,9 @@ pub fn doctor(
         destination_status,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
+    recorded["workerAlive"] = json!(alive);
     recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
-    recorded["managedWorkerActive"] =
-        json!(managed_worker_epoch.is_some_and(|e| e == authority.epoch && !authority_idle));
+    recorded["managedWorkerActive"] = json!(alive && managed_worker_epoch == Some(authority.epoch));
     recorded["destinationBound"] = json!(destination_bound);
     recorded["destinationStatus"] = json!(destination_status);
 

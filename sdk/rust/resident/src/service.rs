@@ -11,14 +11,65 @@ use signal_hook::{
 };
 use std::{
     env,
-    fs::File,
+    fs::{self, File, TryLockError},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// A diagnostic witness, never a source of dispatch authority. A separate
+/// inode per epoch lets a replacement fence a live but unresponsive worker.
+pub(crate) struct Presence {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Presence {
+    fn path(control: &rusqlite::Connection, epoch: i64) -> Result<PathBuf> {
+        Ok(Path::new(control.path().context("missing ledger path")?)
+            .with_extension(format!("worker-{epoch}.lock")))
+    }
+
+    pub(crate) fn register(control: &rusqlite::Connection, epoch: i64) -> Result<Self> {
+        let path = Self::path(control, epoch)?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().context("missing data root")?)?;
+        file.as_file_mut().try_lock()?;
+        let file = file.persist(&path)?;
+        Ok(Self { _file: file, path })
+    }
+
+    pub(crate) fn alive(control: &rusqlite::Connection, epoch: i64) -> Result<bool> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file = match open(Self::path(control, epoch)?, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) => return Ok(false),
+            fd => File::from(fd?),
+        };
+        ensure!(file.metadata()?.is_file(), "invalid worker lock");
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn forget_previous(control: &rusqlite::Connection, epoch: i64) {
+        // SIGKILL releases the kernel lock but skips Drop. Only discard a
+        // previous epoch's witness once the takeover has actually committed.
+        if let Ok(path) = Self::path(control, epoch) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 pub(crate) struct Service {
     _lock: File,

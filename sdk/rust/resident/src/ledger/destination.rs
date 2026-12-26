@@ -61,6 +61,16 @@ pub(super) fn bind(control: &Connection) -> Result<String> {
             "INSERT INTO identity VALUES (?1, lower(hex(randomblob(32))))",
             [app_id()],
         )?;
+    } else {
+        // A crash between initializing the destination and committing its
+        // binding can leave an empty store. A populated store cannot be
+        // explained by that crash: its history belongs to another ledger.
+        let unused: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM entries) AND NOT EXISTS(SELECT 1 FROM decisions)",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(unused, "refusing to adopt unbound application state");
     }
     let id = identity(&tx)?;
     tx.commit()?;
