@@ -597,6 +597,7 @@ function toPackageableActorSystem(loaded) {
 
   const properties = /** @type {any} */ ({
     targets: Array.isArray(manifest.targets) ? manifest.targets : [],
+    ...(manifest.mcp ? { includeMcp: true } : {}),
     cli: {
       entrypoint: cliEntrypoint,
       export: cliExportName,

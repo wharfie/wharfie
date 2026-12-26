@@ -18,6 +18,11 @@ in `.nvmrc`/`package.json#devEngines` and npm pin in
 build and load the target-native dependencies is not authoritative for the
 Linux SEA result.
 
+Run `npm run verify:mcp` for the packaged stdio check alone. It builds the
+greetings example for the host, connects the MCP client with no Node on
+`PATH`, and checks the admitted run after disconnect. This check also runs
+at the end of `verify:package:sea`.
+
 RWX sets `WHARFIE_SERVICE_TEST_TMPDIR=/dev/shm` only for the service-manager
 suite's disposable fixtures. Its ordinary workspace can expose different
 filesystem device IDs within a service tree, which the production purge guard

@@ -35,7 +35,36 @@ const shorthandApp = defineApp({
       steps: [{ id: 'ready', kind: 'signal' }],
     },
   },
+  mcp: {
+    tools: {
+      hello: {
+        description: 'Greet now',
+        inputSchema: {
+          type: 'object',
+          properties: { name: { type: 'string' } },
+          required: ['name'],
+        },
+        activity: 'say-hello',
+      },
+      later: {
+        description: 'Queue greeting',
+        inputSchema: { type: 'object' },
+        workflow: 'greet-later',
+      },
+    },
+  },
 });
+const mcpActivity: 'say-hello' = shorthandApp.mcp.tools.hello.activity;
+void mcpActivity;
+defineApp(shorthandApp);
+const invalidMcpTarget = {
+  ...shorthandApp,
+  mcp: {
+    tools: { hello: { ...shorthandApp.mcp.tools.hello, activity: 'missing' } },
+  },
+} as const;
+// @ts-expect-error MCP tool targets must be declared by the application.
+defineApp(invalidMcpTarget);
 const shorthandSchemaVersion: 4 = shorthandApp.schemaVersion;
 const shorthandId: 'shorthand-app' = shorthandApp.app.id;
 const shorthandMainPath: './src/cli.ts' = shorthandApp.cli.entrypoint.path;
