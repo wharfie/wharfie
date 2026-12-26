@@ -165,6 +165,7 @@ fn quiescent_upgrade_and_rollback_across_two_binaries_fences_old_writers_and_pre
     assert_ne!(r1, r2, "two actual binaries must have distinct revisions");
     assert_eq!(v2_pre_status["recorded"]["revisionId"], r1);
     assert_eq!(v2_pre_status["recorded"]["revisionMatches"], false);
+    assert_eq!(v2.call(&["trigger-status"])?["inspectingRevisionId"], r2);
     for write_args in [
         &[
             "start",

@@ -946,10 +946,9 @@ impl Ledger {
     }
 
     pub fn read_only(root: &Path) -> Result<Self> {
-        // After a crash SQLite may have to roll back a hot journal before
-        // even the epoch can be read. Never create a store for inspection.
-        let reader = Self::open(root, false)?;
-        reader.0.execute_batch("PRAGMA query_only=ON;")?;
+        let reader =
+            inspect::open_read_only_app_for(root, identity())?.context("missing control store")?;
+        check_store(&reader.0, &reader.1, true)?;
         Ok(reader)
     }
 

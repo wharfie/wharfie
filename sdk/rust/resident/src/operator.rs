@@ -205,7 +205,9 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [cmd] if cmd == "trigger-status" => {
-            let mut status = Ledger::read_only(&root)?.trigger_status()?;
+            let mut status = ledger::inspect::open_read_only_app_for(&root, ledger::identity())?
+                .context("missing control store")?
+                .trigger_status()?;
             // The inspector can be a candidate binary before a handoff.
             // Its rules aren't necessarily the ones that admitted past runs.
             status["inspectingRevisionId"] = json!(host.identity().revision_id);

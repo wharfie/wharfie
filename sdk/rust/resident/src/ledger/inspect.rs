@@ -422,6 +422,7 @@ pub(crate) fn open_read_only_app_for(root: &Path, expected: &Identity) -> Result
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    db.busy_timeout(super::LOCK_WAIT)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     check_schema_version(&db)?;
     let _ = read_authority(&db)?;
