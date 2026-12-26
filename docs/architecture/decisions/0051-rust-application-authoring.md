@@ -58,6 +58,10 @@ to maintaining an SDK or compiler for every language.
   deliveries to the run they start in one fenced transaction. Use the same
   cron and daylight-saving rules as the Node host, with time zone data
   compiled into the executable. Report its version for upgrade review.
+  Carry unchanged progress through handoff and require an explicit reset
+  for every added, changed or removed schedule ([0047](0047-local-admission-and-scheduled-revision-handoff.md)).
+  Record a verified macOS GUI login with the run that satisfies it, including
+  a catch-up run ([0048](0048-calendar-and-login-observation.md)).
 - **Fence the local store.** Upgrade or roll back only at a paused, quiescent
   revision boundary. Keep the original revision on every retained run.
   Direct Rust activities can opt into managed `application-state` writes.

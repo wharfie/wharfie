@@ -88,6 +88,13 @@ The SDK sends sequenced `effect-request` frames and waits for the resident's
 matching `effect-result` before continuing. Ordinary `activity` mode does not
 grant this capability.
 
+If cancellation wins before a managed write starts, the SDK can answer the
+`cancel` with `cancelled` while its request is pending. A write already
+recorded by the host still requires its matching reply in the transcript.
+After a resident crash, the guard closes the input if a start frame or reply
+may be incomplete. It never resends the frame: the whole message might
+already have reached the activity. A complete terminal can still be recovered.
+
 ## Interruption
 
 The host sends `cancel` when an operator cancels the attempt. It does not

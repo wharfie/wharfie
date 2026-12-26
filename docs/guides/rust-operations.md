@@ -75,7 +75,8 @@ Use `wharfie trigger-status` to see each schedule's last decided minute
 with `inspect`, `cancel` or `output`. The prefixes `wso_` and `whd1_` are
 reserved for these runs.
 
-**Schedules.** A new schedule begins at the first worker start. Cron has five
+**Schedules.** The first revision starts its schedules when the first worker
+binds them. Later revisions receive their progress at handoff. Cron has five
 fields separated by single spaces. Use `*` or ascending comma-separated
 numbers; Sunday is `0`. The default is UTC. In a named zone a repeated minute
 runs at its first instant. Missing minutes count at the first real minute
@@ -92,7 +93,8 @@ permits concurrent runs. With `"coalesce"`, an unfinished or uncertain run
 holds the schedule until it settles.
 
 Pause stops new admissions without consuming missed minutes. On handoff an
-unchanged schedule keeps its progress; a changed definition starts afresh.
+unchanged schedule keeps its progress. To change, add or remove a schedule,
+review the [reset list at handoff](#upgrade-or-roll-back).
 If more than 366 days are outstanding, the worker refuses to guess. Inspect
 `trigger-status`, stop the worker and resolve any coalesced run. To deliberately
 skip all outstanding minutes, run `wharfie reset-schedule --schedule ID` and
@@ -181,6 +183,9 @@ before killing the group. Allow enough time for your longest active attempt.
 `service run` also works directly under a supervisor. Only a service with
 the exclusive local lock and the prior service epoch can automatically
 recover its worker. It cannot take over a manual worker or a foreground run.
+If the service is killed mid-drain, the next service start recovers and runs
+the queue. An explicit `worker-stop --epoch EPOCH` survives a crash: the
+restarted service finishes that drain and exits. Start it again to resume.
 
 ## Run at login on macOS
 
@@ -238,11 +243,24 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    `quiescence.readyForHandoff: true` and the expected `pausedRevisionId`.
    Use the **new** `version` from the pause, not the one you started with.
    Make a backup before switching.
-4. With the **candidate** binary for the same app ID:
+4. With the **candidate** binary for the same app ID, run
+   `"$next" wharfie admission status`. Check `scheduleError` and review
+   `resetSchedules`. Missing progress blocks handoff and resume; check the
+   selected revision and recover the original store before proceeding.
+   Compare the two binaries' `trigger-status` time zone data as well.
+
+   If `resetSchedules` is empty:
 
    ```sh
    "$next" wharfie admission handoff --from-revision PAUSED_REVISION --if-version PAUSED_VERSION
    ```
+
+   Otherwise, append `--reset-schedule` followed by **exactly** the listed
+   IDs, for example `--reset-schedule morning nightly`. This acknowledges
+   that added or changed schedules start at the handoff boundary and removed
+   schedules stop. They won't catch up on earlier missed minutes. Review
+   this list again on rollback. Unchanged schedules carry their last decided
+   minute even if no worker starts between two handoffs.
 
    A successful handoff advances the epoch, fences the old binary and reopens
    admission. If the response is lost, inspect `admission status` before
