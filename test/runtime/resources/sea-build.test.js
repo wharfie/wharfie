@@ -51,11 +51,14 @@ describe('SeaBuild', () => {
   });
 
   it('keeps activity maps out while emitting inline SEA inspector maps', async () => {
+    const marker = '//# sourceMappingURL=data:application/json;base64,';
+    const code = `const example = "${marker}AA==";\n`;
+    const source = 'a'.repeat(4 * 1024 * 1024);
     const inlineMap = Buffer.from(
       JSON.stringify({
         version: 3,
-        sources: ['index.js'],
-        sourcesContent: ['void 0;'],
+        sources: ['index.js', 'large.js'],
+        sourcesContent: ['void 0;', source],
         mappings: '',
       }),
     ).toString('base64');
@@ -66,7 +69,7 @@ describe('SeaBuild', () => {
         warnings: [],
         outputFiles: [
           {
-            text: `bundled-code\n//# sourceMappingURL=data:application/json;base64,${inlineMap}\n`,
+            text: `${code}${marker}${inlineMap}\r\n`,
           },
         ],
       }),
@@ -130,6 +133,23 @@ describe('SeaBuild', () => {
       expect(buildBundle).toHaveBeenNthCalledWith(
         2,
         expect.objectContaining({ sourcemap: 'inline', write: false }),
+      );
+      const bundle = await fsp.readFile(
+        path.join(seaBuildDir, 'esbundle.js'),
+        'utf8',
+      );
+      expect(bundle.startsWith(code + marker)).toBe(true);
+      expect(bundle.endsWith('\r\n')).toBe(true);
+      const payload = bundle.slice(code.length + marker.length, -2);
+      const map = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+      expect(map.sourcesContent).toEqual([null, source]);
+      buildBundle.mockResolvedValueOnce({
+        errors: [],
+        warnings: [],
+        outputFiles: [{ text: `${bundle}trailing code` }],
+      });
+      await expect(seaBuild.esbuild(seaBuildDir)).rejects.toThrow(
+        'terminal inline source map',
       );
     } finally {
       await fsp.rm(seaBuildDir, { recursive: true, force: true });
