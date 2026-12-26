@@ -27,6 +27,14 @@ npm run demo -- Ada
 That published-package journey remains release acceptance work until the
 preview exists.
 
+## Local MCP tools
+
+`mcp-greetings/` exposes `hello` for an immediate result and `queue-hello`
+for a durable workflow receipt. From a development checkout, run
+`npm run verify:mcp` to package the example and exercise it with an MCP client.
+See [Serve local MCP tools](../docs/guides/cli-reference.md#serve-local-mcp-tools)
+to configure your own client.
+
 ## Single-host developer preview
 
 `steady-file/` is the supported deeper single-host starter. It is a normal
