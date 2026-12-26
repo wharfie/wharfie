@@ -49,7 +49,7 @@ doesn't change commands embedded in an existing app.
   [`retire-unknown`](docs/guides/cli-reference.md#retire-an-unknown-workflow-outcome)
   ends scheduling for a blocked run without claiming how it finished.
   Inspected takeover remains the default after a crash with active authority.
-  [ADRs 0043–0048](docs/architecture/decisions/README.md) are still proposed.
+  [ADRs 0043–0049](docs/architecture/decisions/README.md) are still proposed.
 - **Diagnose a resident.** [`status`](docs/guides/operator-status.md) shows
   the serving revision, blocked work and schedule progress (#218).
   [`doctor`](docs/guides/operator-status.md#check-an-unattended-worker)

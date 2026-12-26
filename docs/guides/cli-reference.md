@@ -889,9 +889,15 @@ fence. For an abandoned attempt, `inspect --json` can include an optional
   "stage": "startup",
   "startFrame": "not-sent",
   "terminalFrame": "none",
-  "elapsedMs": 5032
+  "elapsedMs": 60012
 }
 ```
+
+A resident starts the worker for a packaged workflow activity before it
+claims the run. If the worker does not start within 60 seconds, the run stays
+runnable, stderr gets a `[workflow]` line and the resident tries again. See
+[ADR 0049](../architecture/decisions/0049-worker-start-before-claim.md).
+`ready-timeout` covers loading the bundle, which has its own 60 seconds.
 
 `startFrame` describes the host send, not handler execution. A bundle can run
 initializers before `ready`, and `sent` does not establish receipt. Likewise,

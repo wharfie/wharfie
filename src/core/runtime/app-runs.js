@@ -715,6 +715,7 @@ function validateManifestActivityAttemptWithStartOptions(options) {
     'signal',
     'handleEffect',
     'onComponentFrame',
+    'booted',
   ]);
   for (const key of Object.keys(options)) {
     if (!allowed.has(key)) {
@@ -877,6 +878,7 @@ export function resolveManifestActivityExecutionIdentity(execution) {
  * @param {string} activityName - Declared activity ID.
  * @param {Readonly<Record<string, any>>} startFrame - Exact host-owned start frame.
  * @param {{signal?: AbortSignal, onComponentFrame?: (frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>, handleEffect?: (request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>}} [options] - Trusted host-owned attempt controls.
+ * @param {import('../resources/builds/function.js').BootedActivityAttempt} [booted] - Worker started for this attempt.
  * @returns {Promise<Readonly<import('./activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
  */
 async function dispatchManifestActivityAttempt(
@@ -884,10 +886,12 @@ async function dispatchManifestActivityAttempt(
   activityName,
   startFrame,
   options = {},
+  booted,
 ) {
   if (execution.kind === 'embedded') {
     const { embedded } = execution;
     requireManifestActivityDefinition(embedded.manifest, activityName);
+    if (booted) return await booted.run(startFrame, options);
     return await WharfieFunction.runActivityAttempt(
       activityName,
       startFrame,
@@ -925,11 +929,32 @@ async function dispatchManifestActivityAttempt(
 }
 
 /**
+ * Start the isolated worker for a packaged activity before its attempt is
+ * recorded. Source activities have no such worker and return undefined.
+ * Rejects with ActivityWorkerStartError when a later try is safe. The caller
+ * must release the result, whether or not an attempt used it.
+ * @param {{activityName: string, execution: unknown, signal?: AbortSignal}} options - Bound activity and host stop.
+ * @returns {Promise<import('../resources/builds/function.js').BootedActivityAttempt | undefined>} - Worker for exactly one attempt.
+ */
+export async function bootManifestActivityAttempt(options) {
+  const execution = resolveManifestActivityAttemptExecution(options.execution);
+  if (execution.kind !== 'embedded') return undefined;
+  requireManifestActivityDefinition(
+    execution.embedded.manifest,
+    options.activityName,
+  );
+  return await WharfieFunction.bootActivityAttempt(
+    options.activityName,
+    options.signal === undefined ? {} : { signal: options.signal },
+  );
+}
+
+/**
  * Dispatch a physical Protocol v1 attempt from a durable host-owned start
  * frame. This is the narrow scheduler seam: the frame must name the selected
  * revision and activity, but its run/invocation/attempt/fence identity is not
  * regenerated or otherwise changed by the runtime.
- * @param {{ activityName: string, startFrame: Record<string, any>, signal?: AbortSignal, onComponentFrame?: (frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>, handleEffect?: (request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>, execution: { kind: 'prepared-source', prepared: import('../../cli/app/compile-application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Durable invocation options.
+ * @param {{ activityName: string, startFrame: Record<string, any>, signal?: AbortSignal, onComponentFrame?: (frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>, handleEffect?: (request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>, booted?: import('../resources/builds/function.js').BootedActivityAttempt, execution: { kind: 'prepared-source', prepared: import('../../cli/app/compile-application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Durable invocation options.
  * @returns {Promise<Readonly<import('./activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
  */
 export async function invokeManifestActivityAttemptWithStart(options) {
@@ -957,6 +982,7 @@ export async function invokeManifestActivityAttemptWithStart(options) {
         ? {}
         : { onComponentFrame: options.onComponentFrame }),
     },
+    options.booted,
   );
 }
 
@@ -1059,6 +1085,7 @@ export default {
   getManifestWorkflowNames,
   getManifestWorkflows,
   ActivityAttemptOutcomeError,
+  bootManifestActivityAttempt,
   invokeEmbeddedManifestActivityAttempt,
   invokeManifestActivity,
   invokeManifestActivityAttempt,

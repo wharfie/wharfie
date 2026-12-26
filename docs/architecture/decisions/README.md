@@ -46,11 +46,12 @@ These records capture product-level decisions that should survive implementation
 | [0040 — Provisioned replacement input and replicated execution payloads](0040-provisioned-replacement-input-and-payload-distribution.md) | Accepted; receipt v1 amended by 0041               |
 | [0041 — Sealed LMDB application-state snapshot transport](0041-sealed-lmdb-application-state-snapshot-transport.md)                      | Accepted; internal cold-checkpoint slice complete  |
 | [0042 — Successor-authority partial-hydration repair](0042-successor-authority-partial-hydration-repair.md)                              | Accepted; internal stale-receipt repair complete   |
-| [0043 — Opt-in workflow activity deadlines](0043-workflow-activity-deadlines.md)                                                          | Proposed; implemented in the candidate             |
-| [0044 — Supervised local activity helpers](0044-supervised-local-activity-helpers.md)                                                      | Proposed; implemented in the candidate             |
-| [0045 — Retiring unknown workflow attempts and fencing later writers](0045-retiring-unknown-workflow-attempts.md)                         | Proposed; implemented in the candidate             |
-| [0046 — Supervised local resident replacement](0046-supervised-local-resident-replacement.md)                                              | Proposed; implemented in the candidate             |
-| [0047 — Local admission and scheduled revision handoff](0047-local-admission-and-scheduled-revision-handoff.md)                           | Proposed; implemented in the candidate             |
-| [0048 — Calendar and login observation](0048-calendar-and-login-observation.md)                                                           | Proposed; implemented in the candidate             |
+| [0043 — Opt-in workflow activity deadlines](0043-workflow-activity-deadlines.md)                                                         | Proposed; implemented in the candidate             |
+| [0044 — Supervised local activity helpers](0044-supervised-local-activity-helpers.md)                                                    | Proposed; implemented in the candidate             |
+| [0045 — Retiring unknown workflow attempts and fencing later writers](0045-retiring-unknown-workflow-attempts.md)                        | Proposed; implemented in the candidate             |
+| [0046 — Supervised local resident replacement](0046-supervised-local-resident-replacement.md)                                            | Proposed; implemented in the candidate             |
+| [0047 — Local admission and scheduled revision handoff](0047-local-admission-and-scheduled-revision-handoff.md)                          | Proposed; implemented in the candidate             |
+| [0048 — Calendar and login observation](0048-calendar-and-login-observation.md)                                                          | Proposed; implemented in the candidate             |
+| [0049 — Start a workflow activity worker before claiming its run](0049-worker-start-before-claim.md)                                     | Proposed; implemented in the candidate             |
 
 The canonical product scope is [PROJECT.md](../../../PROJECT.md). The delivery order is [ROADMAP.md](../../../ROADMAP.md).
