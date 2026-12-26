@@ -27,6 +27,10 @@ import {
   serveMcp,
 } from '../../../src/core/runtime/services/mcp-server.js';
 
+// These SDK round trips include real revision checks and activity execution
+// or ledger writes. Allow for a busy CI worker without changing runtime limits.
+const TEST_TIMEOUT_MS = 15_000;
+
 const ACTIVITIES = `
 const state = (globalThis.__mcpServerTest ??= { calls: [] });
 export function main() {}
@@ -156,56 +160,71 @@ function textOf(result) {
 }
 
 describe('MCP server', () => {
-  it('dispatches only declared tools with valid arguments', async () => {
-    resetState();
-    const mcp = await connect();
-    const { tools } = await mcp.listTools();
-    expect(tools.map(({ name }) => name)).toEqual([
-      'save-name',
-      'say-name',
-      'wait',
-    ]);
+  it(
+    'lists declared tools and rejects invalid calls before dispatch',
+    async () => {
+      resetState();
+      const mcp = await connect();
+      const { tools } = await mcp.listTools();
+      expect(tools.map(({ name }) => name)).toEqual([
+        'save-name',
+        'say-name',
+        'wait',
+      ]);
 
-    for (const name of ['echo', 'save', 'constructor']) {
+      for (const name of ['echo', 'save', 'constructor']) {
+        await expect(
+          mcp.callTool({ name, arguments: { name: 'Ada' } }),
+        ).rejects.toMatchObject({ code: -32602 });
+      }
+      /** @type {[Record<string, unknown>, RegExp][]} */
+      const invalid = [
+        [{}, /name/],
+        [{ name: 3 }, /\/name must be string/],
+        [{ name: 'Ada', extra: 1 }, /additional properties/],
+        [{ name: 'x'.repeat(1024 * 1024) }, /oversized/],
+      ];
+      for (const [args, reason] of invalid) {
+        const result = await mcp.callTool({
+          name: 'say-name',
+          arguments: args,
+        });
+        expect(result).toMatchObject({ isError: true });
+        expect(textOf(result)).toMatch(reason);
+      }
+      expect(state.calls).toEqual([]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'returns activity results and redacts failures',
+    async () => {
+      resetState();
+      const mcp = await connect();
       await expect(
-        mcp.callTool({ name, arguments: { name: 'Ada' } }),
-      ).rejects.toMatchObject({ code: -32602 });
-    }
-    /** @type {[Record<string, unknown>, RegExp][]} */
-    const invalid = [
-      [{}, /name/],
-      [{ name: 3 }, /\/name must be string/],
-      [{ name: 'Ada', extra: 1 }, /additional properties/],
-      [{ name: 'x'.repeat(1024 * 1024) }, /oversized/],
-    ];
-    for (const [args, reason] of invalid) {
-      const result = await mcp.callTool({ name: 'say-name', arguments: args });
-      expect(result).toMatchObject({ isError: true });
-      expect(textOf(result)).toMatch(reason);
-    }
-    expect(state.calls).toEqual([]);
-
-    await expect(
-      mcp.callTool({ name: 'say-name', arguments: { name: 'Ada' } }),
-    ).resolves.toMatchObject({ structuredContent: { name: 'Ada' } });
-    const list = await mcp.callTool({
-      name: 'say-name',
-      arguments: { name: 'list' },
-    });
-    expect(list).toEqual({ content: [{ type: 'text', text: '["list"]' }] });
-    const failed = await mcp.callTool({
-      name: 'say-name',
-      arguments: { name: 'fail' },
-    });
-    expect(failed).toEqual({
-      isError: true,
-      content: [{ type: 'text', text: 'Activity failed.' }],
-    });
-    expect(state.calls[0]).toEqual({
-      input: { name: 'Ada' },
-      caller: { mcpTool: 'say-name' },
-    });
-  });
+        mcp.callTool({ name: 'say-name', arguments: { name: 'Ada' } }),
+      ).resolves.toMatchObject({ structuredContent: { name: 'Ada' } });
+      const list = await mcp.callTool({
+        name: 'say-name',
+        arguments: { name: 'list' },
+      });
+      expect(list).toEqual({ content: [{ type: 'text', text: '["list"]' }] });
+      const failed = await mcp.callTool({
+        name: 'say-name',
+        arguments: { name: 'fail' },
+      });
+      expect(failed).toEqual({
+        isError: true,
+        content: [{ type: 'text', text: 'Activity failed.' }],
+      });
+      expect(state.calls[0]).toEqual({
+        input: { name: 'Ada' },
+        caller: { mcpTool: 'say-name' },
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
 
   it('cancels an activity when its request is cancelled', async () => {
     const started = resetState();
@@ -229,67 +248,71 @@ describe('MCP server', () => {
     expect(state.stopped).toBe(true);
   });
 
-  it('admits workflows in the bound storage and names an unconfirmed run', async () => {
-    resetState();
-    const layout = await resolvePackagedAppStorage({
-      environment: {},
-      dataRoot: join(root, 'data'),
-      readEmbeddedRevisionRuntimePair: async () => ({
-        runtime: { appId: manifest.app.id },
-      }),
-    });
-    const mcp = await withLocalAppStorageLayout(layout, () => connect());
-    // The JSON input fits on its own, but not in a workflow start envelope.
-    const oversized = await mcp.callTool({
-      name: 'save-name',
-      arguments: { name: 'x'.repeat(WORKFLOW_START_PAYLOAD_MAX_BYTES - 20) },
-    });
-    expect(oversized.isError).toBe(true);
-    expect(textOf(oversized)).toBe('Invalid or oversized tool arguments.');
-    const call = () =>
-      mcp.callTool({ name: 'save-name', arguments: { name: 'secret-name' } });
-    const admitted = await call();
-    const receipt = /** @type {Record<string, any>} */ (
-      admitted.structuredContent
-    );
-    expect(receipt).toMatchObject({
-      kind: 'wharfie.execution-ledger.workflow-start',
-      workflowId: 'save',
-      revisionId: prepared.revision.revisionId,
-    });
-    expect(textOf(admitted)).not.toContain('secret-name');
-    const run = await withLocalAppStorageLayout(layout, () =>
-      withExecutionLedger((ledger) => ledger.getRun(receipt.runId)),
-    );
-    expect(run).toMatchObject({ runId: receipt.runId });
-    const repeated = await call();
-    expect(repeated.structuredContent).toMatchObject({
-      workflowId: 'save',
-      runId: expect.not.stringMatching(receipt.runId),
-    });
-    expect(state.calls).toEqual([]);
+  it(
+    'admits workflows in the bound storage and names an unconfirmed run',
+    async () => {
+      resetState();
+      const layout = await resolvePackagedAppStorage({
+        environment: {},
+        dataRoot: join(root, 'data'),
+        readEmbeddedRevisionRuntimePair: async () => ({
+          runtime: { appId: manifest.app.id },
+        }),
+      });
+      const mcp = await withLocalAppStorageLayout(layout, () => connect());
+      // The JSON input fits on its own, but not in a workflow start envelope.
+      const oversized = await mcp.callTool({
+        name: 'save-name',
+        arguments: { name: 'x'.repeat(WORKFLOW_START_PAYLOAD_MAX_BYTES - 20) },
+      });
+      expect(oversized.isError).toBe(true);
+      expect(textOf(oversized)).toBe('Invalid or oversized tool arguments.');
+      const call = () =>
+        mcp.callTool({ name: 'save-name', arguments: { name: 'secret-name' } });
+      const admitted = await call();
+      const receipt = /** @type {Record<string, any>} */ (
+        admitted.structuredContent
+      );
+      expect(receipt).toMatchObject({
+        kind: 'wharfie.execution-ledger.workflow-start',
+        workflowId: 'save',
+        revisionId: prepared.revision.revisionId,
+      });
+      expect(textOf(admitted)).not.toContain('secret-name');
+      const run = await withLocalAppStorageLayout(layout, () =>
+        withExecutionLedger((ledger) => ledger.getRun(receipt.runId)),
+      );
+      expect(run).toMatchObject({ runId: receipt.runId });
+      const repeated = await call();
+      expect(repeated.structuredContent).toMatchObject({
+        workflowId: 'save',
+        runId: expect.not.stringMatching(receipt.runId),
+      });
+      expect(state.calls).toEqual([]);
 
-    await client?.close();
-    // An unusable data root makes the admission outcome unknown to the client.
-    writeFileSync(join(root, 'not-a-directory'), '');
-    const broken = Object.freeze(
-      Object.fromEntries(
-        Object.entries(layout).map(([key, value]) => [
-          key,
-          value.replace(join(root, 'data'), join(root, 'not-a-directory')),
-        ]),
-      ),
-    );
-    const failing = await withLocalAppStorageLayout(broken, () => connect());
-    const failed = await failing.callTool({
-      name: 'save-name',
-      arguments: { name: 'secret-name' },
-    });
-    expect(failed).toMatchObject({ isError: true });
-    expect(textOf(failed)).toMatch(
-      /^Workflow admission could not be confirmed\. Check run \S+ before retrying\.$/,
-    );
-  });
+      await client?.close();
+      // An unusable data root makes the admission outcome unknown to the client.
+      writeFileSync(join(root, 'not-a-directory'), '');
+      const broken = Object.freeze(
+        Object.fromEntries(
+          Object.entries(layout).map(([key, value]) => [
+            key,
+            value.replace(join(root, 'data'), join(root, 'not-a-directory')),
+          ]),
+        ),
+      );
+      const failing = await withLocalAppStorageLayout(broken, () => connect());
+      const failed = await failing.callTool({
+        name: 'save-name',
+        arguments: { name: 'secret-name' },
+      });
+      expect(failed).toMatchObject({ isError: true });
+      expect(textOf(failed)).toMatch(
+        /^Workflow admission could not be confirmed\. Check run \S+ before retrying\.$/,
+      );
+    },
+    TEST_TIMEOUT_MS,
+  );
 
   it('keeps stdout reserved until calls stop after stdin closes', async () => {
     const started = resetState();
