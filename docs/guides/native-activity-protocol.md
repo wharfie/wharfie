@@ -1,7 +1,7 @@
 # Native activity protocol
 
-This describes how a program written in any language runs as one Wharfie
-activity attempt on macOS or Linux. Use it to write an SDK or a program that
+This describes how the Node package host runs a program written in any language
+as one Wharfie activity attempt on macOS or Linux. Use it to write an SDK or a program that
 speaks the protocol itself. To declare and package that program, see
 [native applications](native-applications.md). The frames are
 [Activity Protocol v1](../architecture/decisions/0010-versioned-activity-attempt-protocol.md);
@@ -80,8 +80,12 @@ error. An input that breaks these rules fails with
 A reply that breaks any rule here is a transport failure, even if the work
 succeeded. Check values that your program doesn't control before starting work.
 
-An attempt can send 256 logs and 9 MiB in total. Managed effects are not
-available: the host ends a program that sends `effect-request`.
+An attempt can send 256 logs and 9 MiB in total. The Node package host ends a
+program that sends `effect-request`. The Node-free Rust resident also supports
+the `activity-effects` role for [opted-in direct activities](rust-applications.md#write-application-state).
+The SDK sends sequenced `effect-request` frames and waits for the resident's
+matching `effect-result` before continuing. Ordinary `activity` mode does not
+grant this capability.
 
 ## Interruption
 

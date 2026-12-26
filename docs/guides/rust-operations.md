@@ -42,6 +42,28 @@ Run a manual worker with `"$app" wharfie worker --concurrency 2` or install a
 service. One worker owns the queue. Concurrency is 1–32, default 2. Waiting
 for timers or signals doesn't occupy an activity slot.
 
+## Check health and find a run
+
+```sh
+"$app" wharfie status
+"$app" wharfie doctor --require-worker
+"$app" wharfie list --status UNCERTAIN --limit 20
+```
+
+`status` checks retained history against the queue and writer fences. Look at
+`recorded` for the selected revision and epoch, `work` for counts and a
+sample of blockers, and `nextSteps` for commands. `list` sorts by name. Pass
+the returned `nextCursor` as `--cursor TOKEN` with the same filters to keep
+going. `--revision REV` selects the original revision of the run. Names, IDs
+and writer groups are visible; keep secrets out of them.
+
+`doctor` checks SQLite integrity, the bound application-state store, disk
+space and the running executable. Exit 0 means healthy, 2 means inspect
+`issues`, and 1 means the check itself failed. `--require-worker` also
+requires a live `RUNNING` worker. `recorded.workerAlive` checks for a local
+process holding this epoch's lock; it cannot tell whether work is making
+progress. These commands neither start workers nor create a missing ledger.
+
 ## Install a Linux service
 
 With a systemd user manager, place the executable at its permanent absolute
@@ -68,6 +90,78 @@ before killing the group. Allow enough time for your longest active attempt.
 `service run` also works directly under a supervisor. Only a service with
 the exclusive local lock and the prior service epoch can automatically
 recover its worker. It cannot take over a manual worker or a foreground run.
+
+## Upgrade or roll back
+
+Keep both binaries at distinct permanent paths. New runs use the selected
+revision. Completed runs keep their original plan, revision and result.
+Upgrading and rolling back use the same operation, with the roles reversed.
+
+1. With the **current** binary, run `wharfie admission status`. Record
+   `recorded.revisionId` and `version`. Pause with that version:
+
+   ```sh
+   "$app" wharfie admission pause --if-version VERSION
+   ```
+
+2. Leave the worker running until `admission status` shows
+   `quiescence.runsQuiescent: true`. Pause blocks new submissions, not
+   existing work. Deliver pending signals, let timers fire and resolve
+   uncertainty before switching. If you abandon the update, use the current
+   binary's `admission resume --if-version PAUSED_VERSION`.
+3. Stop the service. Check `admission status` again. Require `PAUSED`,
+   `quiescence.readyForHandoff: true` and the expected `pausedRevisionId`.
+   Use the **new** `version` from the pause, not the one you started with.
+   Make a backup before switching.
+4. With the **candidate** binary for the same app ID:
+
+   ```sh
+   "$next" wharfie admission handoff --from-revision PAUSED_REVISION --if-version PAUSED_VERSION
+   ```
+
+   A successful handoff advances the epoch, fences the old binary and reopens
+   admission. If the response is lost, inspect `admission status` before
+   proceeding. Never reuse an old run name for a different revision.
+
+5. Regenerate the unit with `"$next" wharfie service unit`, replace the
+   previous unit, run `systemctl --user daemon-reload` and start the service.
+   Check `"$next" wharfie doctor --require-worker`. For rollback, pause the
+   new revision and hand off to the saved executable. Restoring a pre-upgrade
+   snapshot would lose work done since the backup.
+
+## Back up and restore one application
+
+Stop all producers and the worker. The authority must be `IDLE`. Queued
+work, timers and signal waits can be backed up. Started attempts, uncertain
+runs and unresolved writes must be settled first.
+
+```sh
+"$app" wharfie backup --file /private/backups/check-1.wharfie \
+  --confirm-stopped --confirm-sensitive-output
+```
+
+Choose a new file outside the data root. Save `manifestSha256` from the
+receipt separately with the exact executable. The unencrypted archive holds
+the control store and its bound application-state store (up to 512 MiB each).
+It does not include external files, the executable, units or loose transcripts.
+
+Before restoring, fence the source so it cannot restart. Check for effects
+performed since the backup: an old snapshot cannot know about later work.
+Use a **nonexistent** data root under an existing private directory and
+the original binary:
+
+```sh
+export WHARFIE_DATA_ROOT="$HOME/.local/share/steady-file-restored"
+"$app" wharfie restore --file /private/backups/check-1.wharfie \
+  --manifest-sha256 SAVED_DIGEST --confirm-source-fenced
+"$app" wharfie status
+"$app" wharfie admission status
+```
+
+Restore verifies the manifest, both stores and retained history before
+publishing. A paused snapshot stays paused. Point the regenerated unit at the
+new root, start the service and resume admission when ready. Never let two
+copies of a store run against the same destinations.
 
 ## Recover a stopped coordinator
 
@@ -108,6 +202,21 @@ The resident checks the original fence, attempt, ordered frames and terminal
 outcome. A valid success can queue the next step without rerunning the
 activity. A partial or foreign transcript cannot settle the attempt.
 Keep the same reconciliation ID and evidence when retrying a lost response.
+
+For [managed writes](rust-applications.md#write-application-state), inspect
+`effects` first. Recovery can verify a destination receipt even if the
+activity's terminal is missing. For an `UNCERTAIN` effect, with the worker
+and original activity stopped:
+
+```sh
+"$app" wharfie reconcile-effect --name NAME --effect-id EFFECT_ID \
+  --reconciliation-id effect-review-1 --confirm-runner-stopped
+```
+
+This verifies a late receipt or permanently closes the write as `NOT_APPLIED`
+in the original destination. It never performs the requested write. A
+missing or damaged destination must be investigated, not replaced with an
+empty database. Settling the effect does not settle the activity.
 
 If no usable transcript exists, the run stays `UNCERTAIN`. To **permanently
 retire** it, first resolve outstanding managed effects, then inspect again.

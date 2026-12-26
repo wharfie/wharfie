@@ -1,8 +1,10 @@
 //! Write a Wharfie application in Rust: an ordinary command-line program whose
 //! named activities can also run in a durable workflow.
 //!
-//! Build an [`App`] and return [`App::run`] from `main`. The same executable is
-//! the CLI, the argument mapper and every activity you register.
+//! Build an [`App`]. The same executable is the CLI, the argument mapper
+//! and every activity you register. To run without Node, return
+//! `wharfie_resident::run(app, include_str!("app.json"))` from `main`.
+//! For a native program in a Node-hosted package, use [`App::run`] as below.
 //!
 //! ```no_run
 //! use std::process::ExitCode;

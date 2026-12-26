@@ -76,6 +76,11 @@ echo changed > "$file"
 for that same deadline and prints `"stable":false`: the baseline describes
 `before`, although the second process never saw it.
 
+See the [operator guide](../../docs/guides/rust-operations.md) for service
+installation, health checks, upgrades, backups and writer recovery, and
+the [SDK guide](../../docs/guides/rust-applications.md#write-application-state)
+for managed writes from direct Rust activities.
+
 The commands for [queues and signals](#queue-runs-and-deliver-a-signal),
 [workers](#stop-or-replace-a-worker) and direct activities are the same for
 both kinds of application. These things are particular to Rust applications:

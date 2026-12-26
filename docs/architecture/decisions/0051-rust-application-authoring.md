@@ -39,7 +39,7 @@ to maintaining an SDK or compiler for every language.
 ## Consequences
 
 - **Source support and releases are distinct.** The Rust SDK is a checkout
-  dependency. Native packaging does not support `--self-deployable` or managed
+  dependency. Node-hosted packaging does not support `--self-deployable` or managed
   effects for native activities. Document these limits with the authoring
   instructions. Before advertising Rust in a preview, verify the SDK and
   builder together from a clean consumer project, run the relocated package
@@ -52,7 +52,13 @@ to maintaining an SDK or compiler for every language.
 - **Test the Node-free contract independently.** Block Node and npm on Linux
   x64, Linux arm64 and macOS arm64. Build an external Cargo consumer from the
   guide, relocate its executable and exercise its CLI, mapper, worker and replay.
-  Exercise crash recovery under a real systemd user manager on Linux.
+  Exercise crash recovery, update and rollback under a real systemd user
+  manager on Linux.
+- **Fence the local store.** Upgrade or roll back only at a paused, quiescent
+  revision boundary. Keep the original revision on every retained run.
+  Direct Rust activities can opt into managed `application-state` writes.
+  Bind the destination to its control store and back them up together. A
+  verified write receipt alone cannot establish an activity's outcome.
 - **Keep storage host-specific.** A shared protocol doesn't make SQLite and
   the Node host's stores interchangeable. Never switch hosts under a live or
   retained run. The [JS/TS bridge and Linux comparison](../../../experiments/rust-runtime/README.md)

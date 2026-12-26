@@ -129,6 +129,34 @@ For the Node builder, use `app.run()` as the final expression instead, omit
 Register only what a program needs. A program that only runs activities has no
 `cli` or `mapper`. `cargo doc --open` in `sdk/rust` shows the whole API.
 
+## Write application state
+
+The Node-free resident can commit a value once per key in the application's
+local store. For example, register this handler with
+`.activity_with_effects("reserve", reserve)` and declare `reserve` in the
+manifest:
+
+```rust
+fn reserve(key: String, ctx: &Context) -> Result<bool, ActivityError> {
+    let decision = ctx.effects()
+        .application_state_put_if_absent("reserve-key", &key, true)?;
+    Ok(decision.inserted)
+}
+```
+
+Invoke it directly with `wharfie run --name first --activity reserve --input
+'"order-42"'`. The first insertion returns `true`. Replaying `first` returns
+the same decision. A different run trying the same key gets `false`. This is
+a managed write; a later handler failure does not undo it.
+
+Choose a distinct effect ID per call. Each direct attempt allows 16 writes.
+Keys and effect IDs are 1–512 UTF-8 bytes; `{key, value}` must fit in 256 KiB
+of JSON. Workflow steps, ordinary `.activity` handlers and the Node package
+host return `effect-handler-unavailable` on a managed-write request.
+`ctx.effects().is_available()` reports support for the current attempt.
+For recovery see [settle unknown outcomes](rust-operations.md#protect-writers-and-settle-unknown-outcomes).
+Writes through your own database or HTTP client are outside this guarantee.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.
