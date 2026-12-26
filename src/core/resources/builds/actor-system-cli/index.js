@@ -5,6 +5,7 @@ import { createExecutionLedgerHistoryCommand } from '../../../runtime/operator/e
 import { createExecutionLedgerOperatorCommands } from '../../../runtime/operator/execution-ledger-operator.js';
 import { createExecutionLedgerRunOutputCommand } from '../../../runtime/operator/execution-ledger-run-output-command.js';
 import { createLocalAdmissionCommand } from '../../../runtime/operator/local-admission-command.js';
+import { createRunNowCommand } from '../../../runtime/operator/run-now-command.js';
 import { createOperatorStatusCommand } from '../../../runtime/operator/operator-status-command.js';
 import { loadEmbeddedDurableExecution } from './lib/durable-execution.js';
 import { readEmbeddedRevisionRuntimePair } from '../lib/revision-runtime-assets.js';
@@ -226,6 +227,7 @@ export function createProgram(options = {}) {
     .addCommand(createOperatorStatusCommand(observation))
     .addCommand(createOperatorStatusCommand(observation, 'doctor'))
     .addCommand(runCommand)
+    .addCommand(createRunNowCommand(observation))
     .addCommand(activityCommand)
     .addCommand(startCommand)
     .addCommand(submitCommand)

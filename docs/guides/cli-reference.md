@@ -10,6 +10,7 @@ belong to your application. `<app> wharfie …` selects its operator commands.
 
 - [Create an app](#create-an-app) or [package it](#package-the-app).
 - [Start a workflow](#start-a-durable-workflow), [trigger one from a webhook](workflow-webhooks.md), or [run a local resident](#run-a-local-resident).
+- [Run a schedule now or join its active run](run-now.md).
 - [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
 - [Back up a stopped packaged app and restore it after machine loss](backup-restore.md).
@@ -288,6 +289,23 @@ revision conflicts. Output contains only safe run, revision, workflow, cursor,
 activation kind, and activation lifecycle fields. It does not echo inputs or
 internal payload references. Run-level cancellation is available after the
 workflow has been created.
+
+### Run a schedule now
+
+`run-now` starts a coalescing schedule's sealed work or joins its active run,
+so a manual request and a due minute share one durable run:
+
+```bash
+wharfie ops run-now --schedule <schedule-id> --dir ./path/to/app \
+  --idempotency-key <stable-key> --json
+<app> wharfie run-now --schedule <schedule-id> \
+  --idempotency-key <stable-key> --json
+```
+
+It needs the running application worker and never starts work without it.
+Repeating a key returns its original run. Exit `2` means nothing was recorded;
+exit `1` means unconfirmed, so repeat the same key. See
+[Run a schedule now](run-now.md) for every outcome and reason.
 
 ### Limit one workflow activity
 

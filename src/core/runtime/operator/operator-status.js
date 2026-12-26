@@ -109,7 +109,7 @@ function isValidId(validator, value) {
  * @param {string} controlPath - Resolved LMDB control root.
  * @returns {Promise<boolean>} - Whether the volume is cleanly absent.
  */
-async function isControlVolumeAbsent(controlPath) {
+export async function isControlVolumeAbsent(controlPath) {
   let root;
   try {
     root = await lstat(controlPath);

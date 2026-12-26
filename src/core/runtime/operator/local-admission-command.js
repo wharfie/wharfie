@@ -29,6 +29,7 @@ import {
 } from '../schedule-definition.js';
 import { LOCAL_ADMISSION_COMMAND } from '../services/local-admission.js';
 import { inspectLocalApplicationQuiescence } from '../services/local-application-quiescence.js';
+import { readRunNowRun } from '../services/resident-run-now.js';
 import { verifyCoalescedRunStatus } from '../services/resident-schedule-observer.js';
 import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import {
@@ -140,6 +141,32 @@ export async function inspectScheduleWindow(
         ? { loginMode: occurrence.cause.loginMode }
         : {}),
     };
+  } else if (store && cursor && (matches || carry)) {
+    // Only a slot that joined run-now work is recorded at its own boundary.
+    const joined = await store.getOccurrence({
+      occurrenceId: createScheduleOccurrenceId({
+        appId,
+        scheduleId,
+        scheduledAt: cursor.activationBoundary,
+      }),
+    });
+    if (joined?.runNowId && joined.definitionId === cursor.definitionId) {
+      const { scheduledAt, runId, skipped } = joined;
+      last = { scheduledAt, runId, skipped };
+    }
+  }
+  // Active run-now work also holds a coalescing calendar. Always verify the
+  // hold when inspecting a matching or carried coalescing cursor.
+  const hold =
+    store &&
+    cursor &&
+    (matches || carry) &&
+    scheduleDefinition.overlap === 'coalesce'
+      ? await store.getRunNowHold(cursor)
+      : null;
+  if (ledger && matches && hold) {
+    const run = await readRunNowRun(ledger, binding, hold.requestId);
+    coalescing = run.status === RunStatus.RUNNING;
   }
   const overLimit =
     minute - horizon >

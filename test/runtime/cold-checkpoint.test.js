@@ -34,8 +34,10 @@ import {
 import { createCoordinatorAuthority } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
 import {
+  LedgerServiceOwnerKind,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
+  createLedgerServiceOwnership,
   createLedgerServiceSessionId,
 } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import {
@@ -55,6 +57,16 @@ import {
   restoreColdCheckpoint,
 } from '../../src/core/runtime/cold-checkpoint.js';
 import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
+import {
+  createScheduleControl,
+  scheduleCursorFence,
+} from '../../src/core/lib/db/tables/schedule-control.js';
+import { createRunNowId } from '../../src/core/lib/ledger/run-now.js';
+import { admissionRequestId } from '../../src/core/lib/ledger/local-admission.js';
+import { changeLocalAdmission } from '../../src/core/runtime/services/local-admission.js';
+import { createRunNowRequest } from '../../src/core/runtime/services/resident-run-now.js';
+import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
+import { createRunNowApp, MINUTE } from '../helpers/run-now-harness.js';
 import {
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
@@ -875,3 +887,203 @@ it.each(['before', 'after'])(
     );
   },
 );
+
+it('preserves a joined run-now hold across backup/restore and refuses tampered hold or request records', async () => {
+  const runNowApp = createRunNowApp({
+    schedules: { refresh: { cron: '10 * * * *' } },
+    waitMs: 24 * 60 * MINUTE,
+  });
+  const schedAppId = runNowApp.execution.manifest.app.id;
+  const schedRevId = runNowApp.revisionId;
+  const schedIdentity = {
+    appId: schedAppId,
+    revisionId: schedRevId,
+    artifactId: `waf1_${'A'.repeat(43)}`,
+  };
+  const schedBinding = runNowApp.bindings.refresh;
+  const origLayout = createLocalAppStorageLayout({
+    appId: schedAppId,
+    dataRoot: join(root, 'sched-orig'),
+  });
+  const restoredLayout = createLocalAppStorageLayout({
+    appId: schedAppId,
+    dataRoot: join(root, 'sched-restored'),
+  });
+  const schedFile = join(root, 'sched.wharfie');
+  const reqId = createRunNowId(schedAppId, 'backup-key');
+  const sessionId = createLedgerServiceSessionId();
+  /** @type {string} */
+  let holdPartition = '';
+
+  await withLocalAppStorageLayout(origLayout, () =>
+    withExecutionLedger((ledger, context) =>
+      withExecutionLedgerCoordinatorAuthority({
+        appId: schedAppId,
+        coordinatorId: sessionId,
+        ledger,
+        context,
+        async handler(bound) {
+          const serviceId = createLedgerServiceId({ appId: schedAppId });
+          const lifecycle = createLedgerServiceLifecycle(context);
+          const ownershipStore = createLedgerServiceOwnership(context);
+          const { ownership } = await ownershipStore.claimOwnership({
+            serviceId,
+            appId: schedAppId,
+            scopeId: 'local',
+            principalId: 'operator',
+            sessionId,
+            ownerKind: LedgerServiceOwnerKind.RESIDENT,
+            expected: null,
+            claimedAt: 10,
+          });
+          const started = await lifecycle.start({
+            ...schedIdentity,
+            serviceId,
+            sessionId,
+          });
+          const fence = {
+            serviceId,
+            sessionId,
+            generation: started.lifecycle.generation,
+          };
+          await lifecycle.markReady(fence);
+          const observer = createResidentScheduleObserver({
+            ledger: bound,
+            ownership,
+            execution: runNowApp.execution,
+            controlContext: context,
+          });
+          await observer.observe({ observedAt: 2 * MINUTE });
+          await observer.runNow({
+            request: createRunNowRequest(schedBinding, reqId),
+            observedAt: 3 * MINUTE,
+          });
+          await observer.observe({ observedAt: 10 * MINUTE });
+          const pauseReq = {
+            appId: schedAppId,
+            revisionId: schedRevId,
+            action: /** @type {const} */ ('pause'),
+            expectedVersion: 0,
+          };
+          await changeLocalAdmission({
+            ledger: bound,
+            controlContext: context,
+            execution: runNowApp.execution,
+            ownership,
+            request: pauseReq,
+            requestId: admissionRequestId(pauseReq),
+            now: () => 11 * MINUTE,
+          });
+          const cursor = await createScheduleControl(context).getCursor({
+            appId: schedAppId,
+            scheduleId: 'refresh',
+          });
+          if (!cursor) throw new Error('Expected schedule cursor.');
+          expect(cursor).toMatchObject({
+            activationBoundary: 10 * MINUTE,
+            horizon: 10 * MINUTE,
+          });
+          holdPartition = scheduleCursorFence(cursor).keyValue;
+          const hold =
+            await createScheduleControl(context).getRunNowHold(cursor);
+          expect(hold).toEqual({ requestId: reqId, joined: true });
+          await ownershipStore.releaseOwnership({
+            serviceId: ownership.serviceId,
+            scopeId: ownership.scopeId,
+            principalId: ownership.principalId,
+            sessionId: ownership.sessionId,
+            generation: ownership.generation,
+          });
+          await lifecycle.markStopping(fence);
+          await lifecycle.markStopped(fence);
+        },
+      }),
+    ),
+  );
+
+  // Clean backup and restore succeeds and retains the joined hold and request.
+  const backed = await backupColdCheckpoint({
+    layout: origLayout,
+    identity: schedIdentity,
+    file: schedFile,
+  });
+  await restoreColdCheckpoint({
+    layout: restoredLayout,
+    identity: schedIdentity,
+    file: schedFile,
+    manifestSha256: backed.manifestSha256,
+  });
+  await withLocalAppStorageLayout(restoredLayout, () =>
+    withExecutionLedger(
+      async (_ledger, context) => {
+        const control = createScheduleControl(context);
+        const cursor = await control.getCursor({
+          appId: schedAppId,
+          scheduleId: 'refresh',
+        });
+        if (!cursor) throw new Error('Expected restored schedule cursor.');
+        expect(await control.getRunNowHold(cursor)).toEqual({
+          requestId: reqId,
+          joined: true,
+        });
+      },
+      { readOnly: true },
+    ),
+  );
+
+  // Deleting the run-now-request referenced by the paused hold must refuse backup.
+  /** @type {any} */
+  let savedReq;
+  await withLocalAppStorageLayout(origLayout, () =>
+    withExecutionLedger(async (_ledger, context) => {
+      savedReq = await context.db.get({
+        tableName: context.tableName,
+        keyName: 'run_id',
+        keyValue: reqId,
+        sortKeyName: 'sort_key',
+        sortKeyValue: 'schedule-control/v1/run-now-request',
+        consistentRead: true,
+      });
+      await context.db.remove({
+        tableName: context.tableName,
+        keyName: 'run_id',
+        keyValue: reqId,
+        sortKeyName: 'sort_key',
+        sortKeyValue: 'schedule-control/v1/run-now-request',
+      });
+    }),
+  );
+  await expect(
+    backupColdCheckpoint({
+      layout: origLayout,
+      identity: schedIdentity,
+      file: join(root, 'bad-req.wharfie'),
+    }),
+  ).rejects.toThrow(/paused schedule|request record/i);
+
+  // Restoring the request and deleting the hold row must also refuse backup.
+  await withLocalAppStorageLayout(origLayout, () =>
+    withExecutionLedger(async (_ledger, context) => {
+      await context.db.put({
+        tableName: context.tableName,
+        keyName: 'run_id',
+        sortKeyName: 'sort_key',
+        record: savedReq,
+      });
+      await context.db.remove({
+        tableName: context.tableName,
+        keyName: 'run_id',
+        keyValue: holdPartition,
+        sortKeyName: 'sort_key',
+        sortKeyValue: 'schedule-control/v1/run-now-hold',
+      });
+    }),
+  );
+  await expect(
+    backupColdCheckpoint({
+      layout: origLayout,
+      identity: schedIdentity,
+      file: join(root, 'bad-hold.wharfie'),
+    }),
+  ).rejects.toThrow(/paused schedule|hold record/i);
+});
