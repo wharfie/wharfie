@@ -278,21 +278,27 @@ export async function drainSystemdService(options) {
   let reason = null;
   const beforeStop =
     current.phase === 'QUIESCING' && same(current.desired, drain.target);
+  // A refusal can be interrupted after A is retained but before it reopens.
+  // The paused schedules and sealed target have not changed, so review them
+  // again: callers need the reason to tell a refusal from an unknown outcome.
+  const retained =
+    current.phase === 'ACTIVE' &&
+    current.lastTransition?.outcome === 'source-retained';
+  if (forward && (beforeStop || retained)) {
+    const bindings = resolveManifestScheduleBindings({
+      kind: 'embedded',
+      manifest: pair.revision.contract,
+      embeddedRevision: pair,
+    });
+    const review = await inspectScheduleHandoff(
+      control,
+      appId,
+      pause,
+      bindings,
+    );
+    if (review.resetSchedules.length) reason = 'schedule-reset-required';
+  }
   if (beforeStop) {
-    if (forward) {
-      const bindings = resolveManifestScheduleBindings({
-        kind: 'embedded',
-        manifest: pair.revision.contract,
-        embeddedRevision: pair,
-      });
-      const review = await inspectScheduleHandoff(
-        control,
-        appId,
-        pause,
-        bindings,
-      );
-      if (review.resetSchedules.length) reason = 'schedule-reset-required';
-    }
     if (!forward || reason) {
       // Source recovery is explicit and possible only while selection still
       // belongs to A. Prove it healthy before releasing either fence.
@@ -304,7 +310,7 @@ export async function drainSystemdService(options) {
         })
       ).activation;
     } else {
-      const deadline = options.now() + options.timeoutMs;
+      let deadline = options.now() + options.timeoutMs;
       const remaining = () => deadline - options.now();
       let checkSource = resuming;
       for (;;) {
@@ -339,8 +345,11 @@ export async function drainSystemdService(options) {
         }
         // A previous updater may have gone away while A was stopped. Start
         // only its proven projection when there is still work to dispatch.
+        // The wait is for accepted work, so starting A does not use it up.
         if (checkSource) {
+          const startedAt = options.now();
           await ensureHealthy(source);
+          deadline += options.now() - startedAt;
           checkSource = false;
           continue;
         }
