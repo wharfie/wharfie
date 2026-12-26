@@ -1,6 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { fstatSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  openSync,
+} from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { isatty } from 'node:tty';
 
@@ -93,6 +98,24 @@ function startProgram(executable, args, env, streams) {
 }
 
 /**
+ * Check whether this process is attached to a controlling terminal that
+ * delivers keyboard signals to the whole foreground process group.
+ * A detached process can still inherit a TTY on stderr without having one.
+ * @returns {boolean} - Whether keyboard signals reach the child directly.
+ */
+function hasControllingTerminal() {
+  if (![0, 1, 2].some((descriptor) => isatty(descriptor))) return false;
+  try {
+    closeSync(
+      openSync('/dev/tty', fsConstants.O_RDONLY | fsConstants.O_NOCTTY),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Run a private copy of the program while passing on signals sent to this
  * process alone. Listen before writing the copy: a signal that ended this
  * process early would leave the copy behind, or a program without its host.
@@ -105,7 +128,7 @@ function startProgram(executable, args, env, streams) {
  * @returns {Promise<{status: number | null, signal: NodeJS.Signals | null, received: NodeJS.Signals | undefined}>} - Exit and first signal seen here.
  */
 async function runProgram(program, start) {
-  const interactive = [0, 1, 2].some((descriptor) => isatty(descriptor));
+  const interactive = hasControllingTerminal();
   /** @type {import('node:child_process').ChildProcess | undefined} */
   let child;
   /** @type {NodeJS.Signals | undefined} */

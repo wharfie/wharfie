@@ -208,6 +208,51 @@ static int run_terminal(char **command) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 76;
 }
 
+/*
+ * Run a command in a detached session (no controlling terminal) while stderr
+ * still points at a terminal, then send SIGINT directly once it is ready.
+ */
+static int run_detached_tty(char **command) {
+  int control = posix_openpt(O_RDWR | O_NOCTTY);
+  if (control < 0 || grantpt(control) || unlockpt(control)) return 73;
+  int pipefd[2];
+  if (pipe(pipefd) < 0) return 73;
+  pid_t child = fork();
+  if (!child) {
+    setsid();
+    int terminal = open(ptsname(control), O_RDWR | O_NOCTTY);
+    if (terminal < 0) _exit(74);
+    dup2(pipefd[1], 1);
+    dup2(terminal, 2);
+    close(terminal);
+    close(control);
+    close(pipefd[0]);
+    close(pipefd[1]);
+    execv(command[0], command);
+    _exit(75);
+  }
+  close(pipefd[1]);
+  char output[4096] = "";
+  size_t size = 0;
+  int sent = 0;
+  while (size < sizeof output - 1) {
+    ssize_t count = read(pipefd[0], output + size, sizeof output - 1 - size);
+    if (count <= 0) break;
+    fwrite(output + size, 1, (size_t)count, stdout);
+    size += (size_t)count;
+    output[size] = 0;
+    if (!sent && strstr(output, "ready")) {
+      kill(child, SIGINT);
+      sent = 1;
+    }
+  }
+  close(pipefd[0]);
+  close(control);
+  int status = 0;
+  waitpid(child, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 76;
+}
+
 static int run_command(int argc, char **argv) {
   const char *kind = argc > 1 ? argv[1] : "";
   if (!strcmp(kind, "exit") && argc == 3) return atoi(argv[2]);
@@ -217,6 +262,9 @@ static int run_command(int argc, char **argv) {
     return 1;
   }
   if (!strcmp(kind, "terminal") && argc > 2) return run_terminal(argv + 2);
+  if (!strcmp(kind, "detached-tty") && argc > 2) {
+    return run_detached_tty(argv + 2);
+  }
   if (!strcmp(kind, "cat")) {
     int status = copy_input(argc >= 3 ? argv[2] : NULL);
     if (!status) fputs("done\n", stderr);

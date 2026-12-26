@@ -221,6 +221,26 @@ else {
     expect(status).toBe(7);
   });
 
+  it('forwards SIGINT when detached from a controlling terminal with a TTY stderr', async () => {
+    const program = path.join(root, 'detached-tty');
+    compileNativeProgram(program);
+    const { status, stdout } = spawnSync(
+      program,
+      [
+        ...['detached-tty', process.execPath, runner],
+        ...[pathToFileURL(adapter).href, 'main', 'wait'],
+      ],
+      {
+        env: { PATH: '', TMPDIR: temporary },
+        encoding: 'utf8',
+        timeout: 30_000,
+      },
+    );
+    expect(stdout).toBe('ready\nsignals 1\n');
+    expect(status).toBe(7);
+    await expect(fs.readdir(temporary)).resolves.toEqual([]);
+  });
+
   it.each(
     /** @type {['main'|'map', string][]} */ ([
       ['main', 'sleep'],
