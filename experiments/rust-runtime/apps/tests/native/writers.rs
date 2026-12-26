@@ -4,6 +4,56 @@ use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 #[test]
+fn missing_fence_cannot_grant_permission_to_write_after_restart() -> Result<()> {
+    let app = Sandbox::new(env!("CARGO_BIN_EXE_writers"))?;
+    app.start("lost", "import", json!("lose"))?;
+    let worker = app.worker(&[])?;
+    app.until("lost", "UNCERTAIN")?;
+    app.drain(worker, "1")?;
+    let db = rusqlite::Connection::open(app.path("rust-demo/app-writers.sqlite3"))?;
+    assert_eq!(db.execute("DELETE FROM writers WHERE held=1", [])?, 1);
+    let (_, reason) = app.refused(&[
+        "run",
+        "--name",
+        "later",
+        "--activity",
+        "save",
+        "--input",
+        "null",
+    ])?;
+    assert!(reason.contains("writer fence disagrees"), "{reason}");
+    app.start("queued", "import", Value::Null)?;
+    let (_, reason) = app.refused(&["worker"])?;
+    assert!(reason.contains("writer fence disagrees"), "{reason}");
+    assert_eq!(app.inspect("queued")?["eventCount"], 0);
+    assert_eq!(app.call(&["worker-status"])?["epoch"], 1);
+    Ok(())
+}
+
+#[test]
+fn takeover_preserves_exclusion_until_the_original_transcript_settles() -> Result<()> {
+    let app = Sandbox::new(env!("CARGO_BIN_EXE_writers"))?;
+    let release = app.path("release");
+    app.start("first", "import", json!({"wait":release}))?;
+    let mut old = app.worker(&[])?;
+    app.until("first", "STARTED")?;
+    app.start("second", "import", Value::Null)?;
+    let new = app.worker(&["--takeover", "1"])?;
+    assert_eq!(app.until("first", "UNCERTAIN")?["holdsWriterGroup"], true);
+    fs::write(release, "")?;
+    assert!(!old.exit()?.success());
+    app.drain(new, "2")?;
+    assert_eq!(app.inspect("second")?["eventCount"], 0);
+    let receipt = app.reconcile("first", &app.transcript()?).output()?;
+    assert!(receipt.status.success(), "{receipt:?}");
+    assert_eq!(app.inspect("first")?["completedActivities"], 1);
+    let worker = app.worker(&[])?;
+    app.until("first", "COMPLETED")?;
+    app.until("second", "COMPLETED")?;
+    app.drain(worker, "3")
+}
+
+#[test]
 fn a_busy_group_leaves_another_slot_for_readers() -> Result<()> {
     let app = Sandbox::new(env!("CARGO_BIN_EXE_writers"))?;
     let release = app.path("release");

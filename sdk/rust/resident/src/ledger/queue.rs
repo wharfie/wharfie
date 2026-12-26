@@ -44,6 +44,7 @@ impl Ledger {
     ) -> Result<i64> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         super::check_store(&tx)?;
+        writers::verify_holders(&tx)?;
         let mut draining = false;
         let expected = if service.is_some() {
             // Only an earlier service can authorize automatic recovery. A

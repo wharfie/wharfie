@@ -1,7 +1,7 @@
 //! Project each writer's current step in the same transaction as its queue
 //! entry. Uncertain runs have no queue entry but still own their group.
 use super::{Phase, Request, Run, Step};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const SCHEMA: &str = "
@@ -9,7 +9,25 @@ pub(super) const SCHEMA: &str = "
         name TEXT PRIMARY KEY REFERENCES runs(name),
         writer_group TEXT NOT NULL, held INTEGER NOT NULL CHECK(held IN (0,1))
     ) STRICT;
-    CREATE UNIQUE INDEX IF NOT EXISTS held_writer ON writers(writer_group) WHERE held=1;";
+    CREATE UNIQUE INDEX IF NOT EXISTS held_writer ON writers(writer_group) WHERE held=1;
+    CREATE INDEX IF NOT EXISTS uncertain_attempts ON events(name, seq)
+        WHERE json_extract(event,'$.type')='uncertain';";
+
+// An uncertain writer has no pending row. Replaying only the queue on
+// restart could therefore turn a missing projection into permission to
+// write. Look up unresolved attempts independently from the event log.
+pub(super) fn verify_holders(db: &Connection) -> Result<()> {
+    let mut statement = db.prepare(
+        "SELECT name FROM writers WHERE held=1
+         UNION SELECT e.name FROM events e WHERE json_extract(e.event,'$.type')='uncertain'
+         AND NOT EXISTS (SELECT 1 FROM events later WHERE later.name=e.name
+             AND later.seq>e.seq AND json_extract(later.event,'$.type') IN ('retired','reconciled'))",
+    )?;
+    for name in statement.query_map([], |row| row.get::<_, String>(0))? {
+        super::load(db, &name?)?.context("writer fence without a retained run")?;
+    }
+    Ok(())
+}
 
 /// Skip fenced writers without blocking unrelated work. Repeat this selection
 /// under the claim transaction after launching a child.
@@ -31,6 +49,7 @@ pub(super) fn ready(db: &Connection, epoch: i64) -> Result<Option<String>> {
 // A foreground session holds exclusive authority. Refuse before installing
 // a run that would wait forever for an offline reconciliation.
 pub(super) fn check_foreground(db: &Connection, request: &Request) -> Result<()> {
+    verify_holders(db)?;
     for step in &request.steps {
         if let Step::Activity {
             writer_group: Some(group),

@@ -734,6 +734,7 @@ impl Ledger {
             )?;
             if empty {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(writers::SCHEMA)?;
                 tx.execute(
                     "INSERT INTO authority VALUES (1, ?1, 0, 'IDLE', NULL)",
                     [&identity().revision_id],
@@ -742,7 +743,6 @@ impl Ledger {
             tx.commit()?;
         }
         check_store(&db)?;
-        db.execute_batch(writers::SCHEMA)?;
         Ok(Self(db))
     }
 
