@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) const USAGE: &str = "\
@@ -99,17 +99,23 @@ fn or_cancelled(db: &mut Ledger, session: &mut Session, error: Error) -> Result<
 }
 
 /// The operator confirms that an uncertain attempt is over, but may be wrong.
-/// It can't start again, so one look is enough. Of any other run, only a
-/// repeated decision is of interest, and the next step may be running by now.
+/// It can't start again. Of any other run, only a repeated decision is of
+/// interest, and the next step may be running by now.
 fn ensure_stopped(host: &dyn Host, root: &Path, name: &str) -> Result<()> {
     let run = Ledger::inspect(root, name)?;
     if matches!(run.phase, Phase::Uncertain)
         && let Some(fence) = &run.attempt_fence
     {
-        ensure!(
-            !host.running(root, fence)?,
-            "the activity is still running; wait for it, or stop it with `wharfie cancel`"
-        );
+        // Right after its reply an activity still has to exit, and its guard to
+        // notice that.
+        let asked = Instant::now();
+        while host.running(root, fence)? {
+            ensure!(
+                asked.elapsed() < Duration::from_secs(2),
+                "the activity is still running; wait for it, or stop it with `wharfie cancel`"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(())
 }

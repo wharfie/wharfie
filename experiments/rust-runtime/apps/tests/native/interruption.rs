@@ -36,7 +36,7 @@ impl Sandbox {
         Ok(text.lines().filter(|line| line.contains(root)).count())
     }
 
-    fn settle(&self, name: &str) -> Result<Value> {
+    fn settled_by_transcript(&self, name: &str) -> Result<Value> {
         let decision = self.reconcile(name, &self.transcript()?).output()?;
         ensure!(decision.status.success(), "{decision:?}");
         Ok(serde_json::from_slice::<Value>(&decision.stdout)?["run"].take())
@@ -245,7 +245,7 @@ fn a_deadline_and_a_cancellation_also_reach_an_activity_without_a_resident() -> 
     let second = app.worker(&["--takeover", "1"])?;
     app.until("limited", "UNCERTAIN")?;
     app.drain(second, "2")?;
-    let run = app.settle("limited")?;
+    let run = app.settled_by_transcript("limited")?;
     assert_eq!(run["status"], "FAILED");
     assert_eq!(run["terminalType"], "deadline-exceeded");
     fs::remove_file(transcript)?;
@@ -264,7 +264,7 @@ fn a_deadline_and_a_cancellation_also_reach_an_activity_without_a_resident() -> 
     let fourth = app.worker(&["--takeover", "3"])?;
     app.until("asked", "UNCERTAIN")?;
     app.drain(fourth, "4")?;
-    assert_eq!(app.settle("asked")?["status"], "CANCELLED");
+    assert_eq!(app.settled_by_transcript("asked")?["status"], "CANCELLED");
     assert_eq!(gate.visits(), "limited\nasked\n");
     Ok(())
 }
@@ -285,7 +285,7 @@ fn a_resident_killed_after_it_passed_on_a_cancellation_does_not_send_two() -> Re
     let second = app.worker(&["--takeover", "1"])?;
     app.until("slow", "UNCERTAIN")?;
     app.drain(second, "2")?;
-    assert_eq!(app.settle("slow")?["status"], "CANCELLED");
+    assert_eq!(app.settled_by_transcript("slow")?["status"], "CANCELLED");
     Ok(())
 }
 
@@ -347,7 +347,7 @@ fn a_repeated_decision_is_not_confused_by_the_next_step() -> Result<()> {
     let second = app.worker(&["--takeover", "1"])?;
     app.until("work", "UNCERTAIN")?;
     app.drain(second, "2")?;
-    assert_eq!(app.settle("work")?["status"], "READY");
+    assert_eq!(app.settled_by_transcript("work")?["status"], "READY");
 
     // The reply was lost, and by now a worker runs the second step.
     let third = app.worker(&[])?;
@@ -382,7 +382,7 @@ fn a_fenced_resident_still_passes_on_a_cancellation() -> Result<()> {
     // Only evidence can settle it, and the cancelled run has no next step.
     assert_eq!(app.inspect("work")?["status"], "UNCERTAIN");
     app.drain(new, "2")?;
-    assert_eq!(app.settle("work")?["status"], "CANCELLED");
+    assert_eq!(app.settled_by_transcript("work")?["status"], "CANCELLED");
     Ok(())
 }
 
