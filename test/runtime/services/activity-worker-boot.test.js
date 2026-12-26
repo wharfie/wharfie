@@ -166,6 +166,60 @@ describe('activity worker startup before dispatch', () => {
     }
   });
 
+  it('sends no code to a booted worker after its coordinator closes', async () => {
+    const { default: worker } = await import(WORKER_IMPORT);
+    const { localActivityWorkerGuard } = await import(GUARD_IMPORT);
+    const { mark, codeString, entrypointSymbol } = markedBundle();
+    const guard = new AbortController();
+    await localActivityWorkerGuard.run(guard, async () => {
+      const booted = await worker.bootActivityWorker(ACTIVITY_ID, codeString);
+      guard.abort(new Error('coordinator closed'));
+      await expect(
+        worker.runActivityAttemptInSandbox(ACTIVITY_ID, codeString, START, {
+          entrypointSymbol,
+          booted,
+        }),
+      ).rejects.toThrow('Activity worker startup failed.');
+      await booted.release();
+    });
+    expect(worker._getOwnedSandboxRoots()).toEqual([]);
+    expect(existsSync(mark)).toBe(false);
+  });
+
+  it('stops waiting for a silent runner when the host stops', async () => {
+    const stop = new AbortController();
+    class SilentWorker extends EventEmitter {
+      stdout = { resume() {} };
+      stderr = { resume() {} };
+      constructor() {
+        super();
+        // Stop only after the caller has begun to wait.
+        setTimeout(() => stop.abort(new Error('shutdown')), 20);
+      }
+
+      async terminate() {
+        this.emit('exit', 0);
+      }
+    }
+    jest.resetModules();
+    jest.unstable_mockModule('node:worker_threads', () => ({
+      ...threads,
+      Worker: SilentWorker,
+    }));
+    try {
+      const { default: worker } = await import(WORKER_IMPORT);
+      const { ActivityWorkerStartError } = await import(GUARD_IMPORT);
+      await expect(
+        worker.bootActivityWorker(ACTIVITY_ID, markedBundle().codeString, {
+          signal: stop.signal,
+        }),
+      ).rejects.toBeInstanceOf(ActivityWorkerStartError);
+      expect(worker._getOwnedSandboxRoots()).toEqual([]);
+    } finally {
+      jest.unstable_unmockModule('node:worker_threads');
+    }
+  }, 10_000);
+
   it('stops waiting when the host stops', async () => {
     const { default: worker } = await import(WORKER_IMPORT);
     const { ActivityWorkerStartError } = await import(GUARD_IMPORT);

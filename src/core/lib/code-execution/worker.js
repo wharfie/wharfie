@@ -1988,7 +1988,7 @@ function validateActivityAttemptStartupTimeout(name, value, fallback) {
  * @param {AbortSignal} [signal] - Host stop before any dispatch.
  */
 async function waitForActivityRunner(state, timeoutMs, signal) {
-  signal?.throwIfAborted();
+  if (signal?.aborted) throw signal.reason;
   /** @type {(() => void) | undefined} */
   let stop;
   try {
@@ -2146,11 +2146,16 @@ async function bootActivityWorker(name, codeString, options = {}) {
       if (taken || getActivityKey(takenName, takenCode) !== activityKey) {
         throw new Error('A booted activity worker belongs to one attempt.');
       }
-      taken = true;
       const { state } = opened;
       // Error detaches a worker immediately, even if exit is still pending.
-      // Exit and explicit termination also remove it from the registry.
-      return workers.get(state.key) === state ? opened : null;
+      // Exit and explicit termination also remove it from the registry. A
+      // closed coordinator must not send code to this worker either; opening
+      // a replacement repeats that check. Leave an unused one to release().
+      if (workers.get(state.key) !== state || state.guard?.signal.aborted) {
+        return null;
+      }
+      taken = true;
+      return opened;
     },
     release: async () => {
       if (taken) return;
