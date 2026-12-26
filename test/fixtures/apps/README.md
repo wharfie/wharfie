@@ -73,6 +73,22 @@ identity. The verifier requires that leaf certificate, the stable app
 identifier and the same designated requirement. It does not test access
 to protected user data.
 
+### macOS upgrade preflight proof
+
+On a Mac, run the [upgrade preflight](../../../docs/guides/macos-upgrade.md)
+against two real packages:
+
+```bash
+npm run verify:checkpoint-worker -- --macos-upgrade
+```
+
+It upgrades, rolls back and upgrades again through the reference launcher and
+supervisor with a real calendar. The preflight must refuse a live worker, a
+missing access answer and a denied one, then print the handoff command that the
+worker accepts. The launcher runs in the verifier's own process tree with a
+simulated job name. It doesn't load a LaunchAgent, sign in again or test macOS
+privacy decisions.
+
 ### Other fixture checks
 
 All fixture JavaScript is included in the normal repository lint run and in

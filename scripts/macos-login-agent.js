@@ -20,14 +20,18 @@ function quote(value) {
 }
 
 /**
- * Prepare an offline reference profile in an existing private directory.
- * Nothing is installed or loaded. The operator and agent share one launcher;
- * replacing the executable never changes the selected storage or user. As with the
- * reference parent, the enclosing private deployment is trusted.
- * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
- * @returns {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string}} - Files to review before activation.
+ * @typedef {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, accessCheck?: string[]}} LoginProfile
+ * @typedef {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string, accessPlist?: string}} LoginFiles
  */
-export function prepareMacOSLoginAgent(options) {
+
+/**
+ * Compute the exact contents of a reference profile, including the physical
+ * identity of each bound directory. Never writes, loads or runs any of it.
+ * @param {LoginProfile} options - Reviewed bindings.
+ * @param {(temporary: string) => void} [createTemporary] - Creates the private scratch directory once the options are valid.
+ * @returns {{files: LoginFiles, supervisor: string, supervisorBytes: Buffer, script: string, jobs: Map<string, Record<string, any>>}} - Expected files and launchd jobs by path.
+ */
+export function renderMacOSLoginAgent(options, createTemporary) {
   const {
     directory,
     appId,
@@ -39,6 +43,7 @@ export function prepareMacOSLoginAgent(options) {
     artifactIds,
     identityHash,
     executableName = 'app',
+    accessCheck,
   } = options;
   assertLogicalId(appId);
   const uid = process.geteuid?.();
@@ -57,7 +62,16 @@ export function prepareMacOSLoginAgent(options) {
     executableName.toLowerCase() === 'tmp' ||
     !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
     appRootVariable.startsWith('WHARFIE_') ||
-    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash))
+    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
+    // One read-only command of the application, never an operator command.
+    (accessCheck !== undefined &&
+      (!Array.isArray(accessCheck) ||
+        accessCheck.length === 0 ||
+        !/^[a-z][a-z0-9-]*$/.test(accessCheck[0]) ||
+        accessCheck[0] === 'wharfie' ||
+        accessCheck.some(
+          (word) => typeof word !== 'string' || /\p{Cc}/u.test(word),
+        )))
   ) {
     throw new Error('Invalid macOS login agent configuration.');
   }
@@ -106,7 +120,7 @@ export function prepareMacOSLoginAgent(options) {
   const plist = join(directory, `${label}.plist`);
   const monitorPlist = join(directory, `${label}.doctor.plist`);
   const health = join(directory, 'health.json');
-  mkdirSync(temporary, { mode: 0o700 });
+  createTemporary?.(temporary);
   checks.push(pinDirectory(temporary));
   const environment = {
     ...roots,
@@ -120,6 +134,31 @@ export function prepareMacOSLoginAgent(options) {
   const run = `/usr/bin/env -i ${Object.entries(environment)
     .map(([name, value]) => quote(`${name}=${value}`))
     .join(' ')}`;
+  // A terminal has its own privacy context, so only the login job may answer.
+  // Record which bytes and system build were observed, never a lasting grant.
+  const access =
+    accessCheck === undefined
+      ? ''
+      : `  access)
+    [ "$#" -eq 1 ] && [ "\${XPC_SERVICE_NAME-}" = ${quote(`${label}.access`)} ] || refuse
+    target="./access.\${digest%% *}.json"
+    [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
+    /bin/rm -f "$target"
+    system=$(/usr/bin/sw_vers -buildVersion) || refuse
+    answer=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
+    report=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
+    trap '/bin/rm -f "$answer" "$report"' EXIT
+    result=0
+    ${run} "$binary" ${accessCheck.map(quote).join(' ')} >"$answer" || result=$?
+    printf '{"schemaVersion":1,"kind":"wharfie.macos-access-check","job":"%s","artifactDigest":"%s","osBuild":"%s","observedAt":%s000,"exitCode":%s,"permissions":' \\
+      "$XPC_SERVICE_NAME" "\${digest%% *}" "$system" "$(/bin/date +%s)" "$result" >"$report"
+    if [ "$result" -eq 0 ] && [ -s "$answer" ]; then /bin/cat "$answer" >>"$report"; else echo null >>"$report"; fi
+    echo '}' >>"$report"
+    [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
+    /bin/mv -f "$report" "$target"
+    exit "$result"
+    ;;
+`;
   const script = `#!/bin/sh
 set -eu
 umask 077
@@ -154,7 +193,7 @@ case "\${1-}" in
     /bin/mv -f "$report" ./health.json
     exit "$result"
     ;;
-  worker)
+${access}  worker)
     [ "$#" -eq 1 ] || refuse
     session=$(/usr/bin/mktemp -d ${quote(join(directory, 'session.XXXXXXXX'))}) || refuse
     set -- /bin/sh ${quote(parent)} ${quote(launcher)} --enroll-supervisor "$session/worker.json"
@@ -200,6 +239,48 @@ exec ${run} "$@"
     StandardOutPath: '/dev/null',
     StandardErrorPath: '/dev/null',
   };
+  /** @type {LoginFiles} */
+  const files = { launcher, plist, binary, monitorPlist, health };
+  /** @type {Map<string, Record<string, any>>} */
+  const jobs = new Map();
+  jobs.set(plist, definition);
+  jobs.set(monitorPlist, monitor);
+  if (accessCheck) {
+    // Started on request, so macOS attributes the check to the login session.
+    files.accessPlist = join(directory, `${label}.access.plist`);
+    jobs.set(files.accessPlist, {
+      ...definition,
+      Label: `${label}.access`,
+      ProgramArguments: ['/bin/sh', launcher, 'access'],
+      RunAtLoad: false,
+      StandardOutPath: '/dev/null',
+      StandardErrorPath: '/dev/null',
+    });
+  }
+  return {
+    files,
+    supervisor: parent,
+    supervisorBytes: readFileSync(
+      new URL('./supervise-local-worker.sh', import.meta.url),
+    ),
+    script,
+    jobs,
+  };
+}
+
+/**
+ * Prepare an offline reference profile in an existing private directory.
+ * Nothing is installed or loaded. The operator and agent share one launcher;
+ * replacing the executable never changes the selected storage or user. As with the
+ * reference parent, the enclosing private deployment is trusted.
+ * @param {LoginProfile} options - Reviewed absolute local bindings and exact eligible package receipts.
+ * @returns {LoginFiles} - Files to review before activation.
+ */
+export function prepareMacOSLoginAgent(options) {
+  const { files, supervisor, supervisorBytes, script, jobs } =
+    renderMacOSLoginAgent(options, (temporary) => {
+      mkdirSync(temporary, { mode: 0o700 });
+    });
   /**
    * @param {Record<string, unknown>} job - Reviewed launchd job.
    * @returns {Buffer} - XML plist.
@@ -209,13 +290,9 @@ exec ${run} "$@"
       input: JSON.stringify(job),
       timeout: 5000,
     });
-  writeFileSync(
-    parent,
-    readFileSync(new URL('./supervise-local-worker.sh', import.meta.url)),
-    { flag: 'wx', mode: 0o600 },
-  );
-  writeFileSync(launcher, script, { flag: 'wx', mode: 0o700 });
-  writeFileSync(plist, xml(definition), { flag: 'wx', mode: 0o600 });
-  writeFileSync(monitorPlist, xml(monitor), { flag: 'wx', mode: 0o600 });
-  return { launcher, plist, binary, monitorPlist, health };
+  writeFileSync(supervisor, supervisorBytes, { flag: 'wx', mode: 0o600 });
+  writeFileSync(files.launcher, script, { flag: 'wx', mode: 0o700 });
+  for (const [path, job] of jobs)
+    writeFileSync(path, xml(job), { flag: 'wx', mode: 0o600 });
+  return files;
 }

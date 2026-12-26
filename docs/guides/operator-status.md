@@ -142,7 +142,8 @@ This check does not attest to systemd or any other external service manager.
   `overLimit`. This checks admission, not whether a provider returned fresh
   data.
 
-On macOS, `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
+On macOS, use the [upgrade preflight](macos-upgrade.md) before replacing a login
+worker. `prepareMacOSLoginAgent` also returns `monitorPlist` and `health`.
 Optionally bootstrap that **second** plist in the same Aqua domain. It runs
 the pinned `doctor --require-supervisor --json` every five minutes
 independently of the worker and terminal. Loading it does not run a check, so
