@@ -8,10 +8,10 @@ use super::{
 use crate::host::{HostHealth, Identity};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -156,6 +156,8 @@ pub(crate) struct RunScan {
     pub timers_due: usize,
     pub signals: usize,
     pub unsettled_effects: usize,
+    pub unresolved_writers: usize,
+    pub unresolved_writer_groups: BTreeSet<String>,
     pub foreign_nonterminal: usize,
     pub by_revision: BTreeMap<String, usize>,
     pub blockers: Vec<Value>,
@@ -174,6 +176,7 @@ impl RunScan {
     pub fn runs_quiescent(&self) -> bool {
         self.open_or_uncertain() == 0
             && self.unsettled_effects == 0
+            && self.unresolved_writers == 0
             && self.foreign_nonterminal == 0
     }
 
@@ -191,6 +194,8 @@ impl RunScan {
             "timersDue": self.timers_due,
             "signals": self.signals,
             "unsettledEffects": self.unsettled_effects,
+            "unresolvedWriters": self.unresolved_writers,
+            "unresolvedWriterGroups": self.unresolved_writer_groups,
             "foreignNonterminal": self.foreign_nonterminal,
             "byRevision": self.by_revision,
             "blockers": self.blockers,
@@ -211,13 +216,70 @@ impl RunScan {
             "nonterminal": self.nonterminal(),
             "uncertain": self.uncertain,
             "unsettledEffects": self.unsettled_effects,
+            "unresolvedWriters": self.unresolved_writers,
+            "unresolvedWriterGroups": self.unresolved_writer_groups,
             "blockers": self.blockers,
             "blockersTruncated": self.blockers_truncated,
         })
     }
 }
 
-/// Replay and verify every run in `runs`, cross-checking `pending`.
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Read the optional `managed_worker(slot, epoch)` auxiliary table if present.
+/// Fails closed if the row violates single-slot or authority-epoch invariants.
+pub(crate) fn read_managed_worker(
+    tx: &Connection,
+    authority: &AuthoritySnapshot,
+) -> Result<Option<i64>> {
+    if !table_exists(tx, "managed_worker")? {
+        return Ok(None);
+    }
+    let mut stmt = tx.prepare("SELECT slot, epoch FROM managed_worker ORDER BY slot ASC")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [(slot, epoch)] => {
+            ensure!(*slot == 1, "invalid managed_worker slot {slot}");
+            ensure!(
+                *epoch >= 0 && *epoch <= authority.epoch,
+                "managed_worker epoch ({epoch}) is out of range for authority epoch ({})",
+                authority.epoch
+            );
+            Ok(Some(*epoch))
+        }
+        _ => bail!("managed_worker table has multiple rows"),
+    }
+}
+
+fn is_writer_held(value: ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::Null => false,
+        ValueRef::Integer(n) => n != 0,
+        ValueRef::Real(f) => f != 0.0,
+        ValueRef::Text(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            let trimmed = text.trim();
+            !trimmed.is_empty()
+                && !matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "none" | "released" | "cleared" | "resolved" | "settled"
+                )
+        }
+        ValueRef::Blob(bytes) => !bytes.is_empty(),
+    }
+}
+
+/// Replay and verify every run in `runs`, cross-checking `pending` and any
+/// optional `writers(name, writer_group, held)` auxiliary table.
 pub(crate) fn scan_runs(
     tx: &Connection,
     app_id: &str,
@@ -240,12 +302,16 @@ pub(crate) fn scan_runs(
         timers_due: 0,
         signals: 0,
         unsettled_effects: 0,
+        unresolved_writers: 0,
+        unresolved_writer_groups: BTreeSet::new(),
         foreign_nonterminal: 0,
         by_revision: BTreeMap::new(),
         blockers: Vec::new(),
         blockers_truncated: false,
     };
     let mut raw_blockers: Vec<(u8, String, Value)> = Vec::new();
+    let mut blocker_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut loaded_runs: BTreeMap<String, Run> = BTreeMap::new();
     let mut expected_pending = 0usize;
 
     for name in names {
@@ -279,12 +345,15 @@ pub(crate) fn scan_runs(
             if run.request.revision_id != authority.revision {
                 scan.foreign_nonterminal += 1;
             }
+            let idx = raw_blockers.len();
+            blocker_index.insert(run.name().to_owned(), idx);
             raw_blockers.push((
                 blocker_priority(run.status()),
                 run.name().to_owned(),
                 redacted_blocker(&run),
             ));
         }
+        loaded_runs.insert(name, run);
     }
 
     let pending_count: usize = tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
@@ -292,6 +361,43 @@ pub(crate) fn scan_runs(
         pending_count == expected_pending,
         "pending table count ({pending_count}) disagrees with verified open runs ({expected_pending})"
     );
+
+    if table_exists(tx, "writers")? {
+        let mut stmt = tx.prepare(
+            "SELECT name, writer_group, held FROM writers ORDER BY name ASC, writer_group ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let writer_group: Option<String> = row.get(1)?;
+            let held = is_writer_held(row.get_ref(2)?);
+            let run = loaded_runs
+                .get(&name)
+                .with_context(|| format!("writers table references unknown run {name}"))?;
+            let unresolved = held || matches!(run.phase, Phase::Started | Phase::Uncertain);
+            if unresolved {
+                scan.unresolved_writers += 1;
+                let group = writer_group
+                    .as_deref()
+                    .filter(|g| !g.is_empty())
+                    .unwrap_or("(unnamed)")
+                    .to_owned();
+                scan.unresolved_writer_groups.insert(group.clone());
+                if let Some(&idx) = blocker_index.get(&name) {
+                    raw_blockers[idx].0 = 0;
+                    raw_blockers[idx].2["writerGroup"] = json!(group);
+                    raw_blockers[idx].2["writerHeld"] = json!(held);
+                } else {
+                    let mut blocker = redacted_blocker(run);
+                    blocker["writerGroup"] = json!(group);
+                    blocker["writerHeld"] = json!(held);
+                    let idx = raw_blockers.len();
+                    blocker_index.insert(name.clone(), idx);
+                    raw_blockers.push((0, name, blocker));
+                }
+            }
+        }
+    }
 
     raw_blockers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     if raw_blockers.len() > BLOCKER_SAMPLE_LIMIT {
@@ -422,10 +528,14 @@ pub fn list_runs(root: &Path, identity: &Identity, query: &ListQuery) -> Result<
 }
 
 fn check_destination_status(tx: &Connection, app_id: &str) -> Result<(&'static str, bool)> {
-    let Some(store_id) = destination::bound_store_id(tx)? else {
-        return Ok(("none", false));
-    };
     let state_path = destination::state_path_for(tx, app_id)?;
+    let Some(store_id) = destination::bound_store_id(tx)? else {
+        return match fs::symlink_metadata(&state_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(("none", false)),
+            Ok(_) => Ok(("unbound", false)),
+            Err(err) => Err(err.into()),
+        };
+    };
     let status = match destination::verify_state_file(&state_path, app_id, &store_id) {
         Ok(()) => "verified",
         Err(_) => "error",
@@ -513,6 +623,19 @@ fn build_next_steps(
             "message": "Bound destination database is missing or failed integrity verification; check storage before resuming.",
             "argv": Value::Null,
         }));
+    } else if destination_status == "unbound" {
+        steps.push(json!({
+            "code": "check-destination",
+            "message": "An unbound state database exists alongside the control store; inspect before backup or reuse.",
+            "argv": Value::Null,
+        }));
+    }
+    if scan.unresolved_writers > 0 {
+        steps.push(json!({
+            "code": "check-writers",
+            "message": "Unresolved writer holds remain; resolve uncertain writers before revision handoff or backup.",
+            "argv": Value::Null,
+        }));
     }
     steps
 }
@@ -542,6 +665,8 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
                 "timersDue": 0,
                 "signals": 0,
                 "unsettledEffects": 0,
+                "unresolvedWriters": 0,
+                "unresolvedWriterGroups": [],
                 "foreignNonterminal": 0,
                 "byRevision": {},
                 "blockers": [],
@@ -561,6 +686,7 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
     };
     let tx = ledger.0.transaction()?;
     let authority = read_authority(&tx)?;
+    let managed_worker_epoch = read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
     let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
@@ -575,6 +701,9 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
         destination_status,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
+    recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
+    recorded["managedWorkerActive"] =
+        json!(managed_worker_epoch.is_some_and(|e| e == authority.epoch && !authority_idle));
     recorded["destinationBound"] = json!(destination_bound);
     recorded["destinationStatus"] = json!(destination_status);
     Ok(json!({
@@ -655,6 +784,8 @@ pub fn doctor(
                     "timersDue": 0,
                     "signals": 0,
                     "unsettledEffects": 0,
+                    "unresolvedWriters": 0,
+                    "unresolvedWriterGroups": [],
                     "foreignNonterminal": 0,
                     "byRevision": {},
                     "blockers": [],
@@ -685,6 +816,7 @@ pub fn doctor(
     verify_sqlite_integrity(&ledger.0)?;
     let tx = ledger.0.transaction()?;
     let authority = read_authority(&tx)?;
+    let managed_worker_epoch = read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
     let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
@@ -699,6 +831,8 @@ pub fn doctor(
     }
     if destination_status == "error" {
         issues.push("destination-error");
+    } else if destination_status == "unbound" {
+        issues.push("unbound-destination");
     }
     if authority.revision != identity.revision_id {
         issues.push("revision-mismatch");
@@ -708,6 +842,9 @@ pub fn doctor(
     }
     if scan.uncertain > 0 {
         issues.push("blocked-work");
+    }
+    if scan.unresolved_writers > 0 {
+        issues.push("unresolved-writers");
     }
     if scan.foreign_nonterminal > 0 {
         issues.push("foreign-open-work");
@@ -740,6 +877,9 @@ pub fn doctor(
         destination_status,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
+    recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
+    recorded["managedWorkerActive"] =
+        json!(managed_worker_epoch.is_some_and(|e| e == authority.epoch && !authority_idle));
     recorded["destinationBound"] = json!(destination_bound);
     recorded["destinationStatus"] = json!(destination_status);
 

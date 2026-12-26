@@ -220,6 +220,8 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
                 "nonterminal": 0,
                 "uncertain": 0,
                 "unsettledEffects": 0,
+                "unresolvedWriters": 0,
+                "unresolvedWriterGroups": [],
                 "blockers": [],
                 "blockersTruncated": false,
             },
@@ -227,12 +229,17 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
     };
     let tx = ledger.0.transaction()?;
     let authority = read_authority(&tx)?;
+    let managed_worker_epoch = inspect::read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
     let scan = inspect::scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
     let runs_quiescent = scan.runs_quiescent();
     let authority_idle = authority.is_idle();
     let quiescent = runs_quiescent && authority_idle;
     let ready_for_handoff = admission.state == "PAUSED" && quiescent;
+    let mut recorded = authority.to_json(&identity.revision_id);
+    recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
+    recorded["managedWorkerActive"] =
+        json!(managed_worker_epoch.is_some_and(|e| e == authority.epoch && !authority_idle));
     Ok(json!({
         "schemaVersion": 1,
         "kind": "wharfie.resident.admission-status",
@@ -248,7 +255,7 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
         "previousRevisionId": admission.previous_revision,
         "handoffCount": admission.handoff_count,
         "updatedAtUnixMs": admission.updated_ms,
-        "recorded": authority.to_json(&identity.revision_id),
+        "recorded": recorded,
         "quiescence": scan.quiescence_json(&authority, ready_for_handoff),
     }))
 }
@@ -401,20 +408,24 @@ impl Ledger {
             "stop the worker or foreground run before revision handoff (current mode: {})",
             authority.mode
         );
+        let _ = inspect::read_managed_worker(&tx, &authority)?;
         let now = crate::now_ms()?;
         let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
         let pending_count: usize =
             tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
         ensure!(
-            pending_count == 0 && scan.open_or_uncertain() == 0 && scan.unsettled_effects == 0,
-            "cannot hand off revision while {} open or uncertain run(s) remain (ready={}, started={}, timers={}, signals={}, uncertain={}, unsettledEffects={}); drain and reconcile first",
-            scan.open_or_uncertain(),
+            pending_count == 0
+                && scan.open_or_uncertain() == 0
+                && scan.unsettled_effects == 0
+                && scan.unresolved_writers == 0,
+            "cannot hand off revision while open runs or unresolved writers remain (ready={}, started={}, timers={}, signals={}, uncertain={}, unsettledEffects={}, unresolvedWriters={}); drain and reconcile first",
             scan.ready,
             scan.started,
             scan.timers,
             scan.signals,
             scan.uncertain,
-            scan.unsettled_effects
+            scan.unsettled_effects,
+            scan.unresolved_writers
         );
         ensure!(
             scan.foreign_nonterminal == 0,
@@ -690,6 +701,96 @@ mod tests {
             .handoff_revision("rev-1", 1)
             .expect_err("must refuse handoff with UNCERTAIN run");
         assert!(err.to_string().contains("uncertain=1"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_cannot_bypass_unresolved_writers_and_fences_managed_worker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let v1 = Identity {
+            app_id: "ops-writers".into(),
+            revision_id: "rev-1".into(),
+        };
+        let v2 = Identity {
+            app_id: "ops-writers".into(),
+            revision_id: "rev-2".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, v1.clone(), true)?;
+        let mut session = db.start(
+            "done",
+            workflow_request(&v1.app_id, &v1.revision_id, "done")?,
+        )?;
+        db.begin_attempt(&mut session, 10)?;
+        db.commit(
+            &mut session,
+            Event::Completed {
+                result: json!("ok"),
+                logs: vec![],
+            },
+            20,
+        )?;
+        let initial_epoch = session.run.epoch;
+
+        // Auxiliary tables added by sibling branches while keeping user_version=4.
+        db.0.execute_batch(
+            "CREATE TABLE IF NOT EXISTS writers (
+                 name TEXT PRIMARY KEY REFERENCES runs(name),
+                 writer_group TEXT NOT NULL,
+                 held INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS managed_worker (
+                 slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                 epoch INTEGER NOT NULL
+             ) STRICT;",
+        )?;
+        db.0.execute("INSERT INTO writers VALUES ('done', 'pages', 1)", [])?;
+        db.0.execute("INSERT INTO managed_worker VALUES (1, ?1)", [initial_epoch])?;
+
+        db.pause_admission(0)?;
+        let adm = admission_status(root.path(), &v2, 30)?;
+        assert_eq!(adm["quiescence"]["quiescent"], false);
+        assert_eq!(adm["quiescence"]["readyForHandoff"], false);
+        assert_eq!(adm["quiescence"]["unresolvedWriters"], 1);
+        assert_eq!(
+            adm["quiescence"]["unresolvedWriterGroups"],
+            json!(["pages"])
+        );
+        assert_eq!(adm["recorded"]["managedWorkerEpoch"], initial_epoch);
+
+        let (doc, healthy) =
+            inspect::doctor(root.path(), &v1, crate::HostHealth::default(), 30, false)?;
+        assert!(!healthy);
+        assert!(
+            doc["issues"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("unresolved-writers")),
+            "{doc}"
+        );
+
+        let mut candidate = Ledger::open_with_identity(root.path(), false, v2.clone(), false)?;
+        let err = candidate
+            .handoff_revision("rev-1", 1)
+            .expect_err("must refuse handoff while writers.held=1");
+        assert!(err.to_string().contains("unresolvedWriters=1"), "{err}");
+
+        // Corrupt managed_worker epoch ahead of authority must fail closed.
+        db.0.execute(
+            "UPDATE managed_worker SET epoch=?1 WHERE slot=1",
+            [initial_epoch + 9],
+        )?;
+        db.0.execute("UPDATE writers SET held=0 WHERE name='done'", [])?;
+        assert!(candidate.handoff_revision("rev-1", 1).is_err());
+
+        // Restore valid managed_worker epoch; with writer hold cleared, handoff succeeds
+        // and bumps authority.epoch strictly past managed_worker.epoch.
+        db.0.execute(
+            "UPDATE managed_worker SET epoch=?1 WHERE slot=1",
+            [initial_epoch],
+        )?;
+        let switched = candidate.handoff_revision("rev-1", 1)?;
+        assert_eq!(switched["state"], "OPEN");
+        assert!(switched["epoch"].as_i64().unwrap() > initial_epoch);
         Ok(())
     }
 }

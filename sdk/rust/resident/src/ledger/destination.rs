@@ -278,6 +278,12 @@ pub(crate) fn verify_state_file(path: &Path, app: &str, expected_store_id: &str)
         integrity == "ok",
         "destination database integrity check failed: {integrity}"
     );
+    let mut fk = db.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = fk.query([])?;
+    ensure!(
+        rows.next()?.is_none(),
+        "destination database foreign key check failed"
+    );
     let actual: String =
         db.query_row("SELECT store_id FROM identity WHERE app=?1", [app], |r| {
             r.get(0)

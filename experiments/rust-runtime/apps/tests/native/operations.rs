@@ -1487,3 +1487,224 @@ fn offline_backup_refuses_running_worker_and_uncertain_runs() -> Result<()> {
     gate.release()?;
     Ok(())
 }
+
+#[test]
+fn revision_handoff_blocks_unresolved_writers_and_backup_covers_both_stores_and_aux_tables()
+-> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let v1 = Bin::new(&app, TYPED);
+    let v2 = Bin::new(&app, TYPED_V2);
+
+    let r1_done = v1.call(&[
+        "run",
+        "--name",
+        "writer-run",
+        "--workflow",
+        "fixed",
+        "--input",
+        "null",
+    ])?;
+    let r1 = r1_done["revisionId"].as_str().unwrap().to_owned();
+    let r1_epoch = r1_done["epoch"].as_i64().unwrap();
+
+    // Populate auxiliary writers/managed_worker tables AND bind a real state-<app>.sqlite3 store.
+    let control_path = app.path("rust-demo/app-typed-workflows.sqlite3");
+    let state_path = app.path("rust-demo/state-typed-workflows.sqlite3");
+    let store_id = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    {
+        let state = rusqlite::Connection::open(&state_path)?;
+        state.execute_batch(
+            "CREATE TABLE identity(app TEXT PRIMARY KEY, store_id TEXT NOT NULL) STRICT;
+             CREATE TABLE entries(key TEXT PRIMARY KEY, value TEXT NOT NULL,
+                 owner TEXT NOT NULL UNIQUE, digest TEXT NOT NULL) STRICT;
+             CREATE TABLE decisions(destination_id TEXT PRIMARY KEY, decision TEXT NOT NULL) STRICT;",
+        )?;
+        state.execute(
+            "INSERT INTO identity VALUES ('typed-workflows', ?1)",
+            [store_id],
+        )?;
+        state.execute(
+            "INSERT INTO entries VALUES ('invoice-42', '{\"paid\":true}', 'wfx_1', 'digest_1')",
+            [],
+        )?;
+        state.execute(
+            "INSERT INTO decisions VALUES ('wfx_1', '{\"inserted\":true}')",
+            [],
+        )?;
+    }
+    {
+        let control = rusqlite::Connection::open(&control_path)?;
+        control.execute("INSERT INTO destination VALUES (1, ?1)", [store_id])?;
+        control.execute_batch(
+            "CREATE TABLE IF NOT EXISTS writers (
+                 name TEXT PRIMARY KEY REFERENCES runs(name),
+                 writer_group TEXT NOT NULL,
+                 held INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS managed_worker (
+                 slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                 epoch INTEGER NOT NULL
+             ) STRICT;",
+        )?;
+        control.execute(
+            "INSERT INTO writers VALUES ('writer-run', 'invoices', 1)",
+            [],
+        )?;
+        control.execute("INSERT INTO managed_worker VALUES (1, ?1)", [r1_epoch])?;
+    }
+
+    // Pause admission on v1; unresolved writer hold must block BOTH handoff and backup.
+    v1.call(&["admission", "pause", "--if-version", "0"])?;
+    let adm = v2.call(&["admission", "status"])?;
+    assert_eq!(adm["quiescence"]["quiescent"], false);
+    assert_eq!(adm["quiescence"]["readyForHandoff"], false);
+    assert_eq!(adm["quiescence"]["unresolvedWriters"], 1);
+    assert_eq!(
+        adm["quiescence"]["unresolvedWriterGroups"],
+        json!(["invoices"])
+    );
+    assert_eq!(adm["recorded"]["managedWorkerEpoch"], r1_epoch);
+
+    let (code, doc) = v1.doctor(&[])?;
+    assert_eq!(code, Some(2));
+    let issues = doc["issues"].as_array().unwrap();
+    assert!(issues.contains(&json!("unresolved-writers")), "{doc}");
+    assert_eq!(doc["storage"]["destinationStatus"], "verified");
+
+    let (_, handoff_err) = v2.refused(&[
+        "admission",
+        "handoff",
+        "--from-revision",
+        &r1,
+        "--if-version",
+        "1",
+    ])?;
+    assert!(handoff_err.contains("unresolvedWriters=1"), "{handoff_err}");
+
+    let out_dir = tempfile::tempdir()?;
+    let blocked_backup = out_dir.path().join("blocked.wharfie");
+    let (_, backup_err) = v1.refused(&[
+        "backup",
+        "--file",
+        blocked_backup.to_str().unwrap(),
+        "--confirm-stopped",
+        "--confirm-sensitive-output",
+    ])?;
+    assert!(backup_err.contains("unresolved writer"), "{backup_err}");
+    assert!(!blocked_backup.exists());
+
+    // Clear writer hold; handoff to v2 now succeeds and fences the old managed_worker epoch.
+    rusqlite::Connection::open(&control_path)?
+        .execute("UPDATE writers SET held=0 WHERE name='writer-run'", [])?;
+    let handed_off = v2.call(&[
+        "admission",
+        "handoff",
+        "--from-revision",
+        &r1,
+        "--if-version",
+        "1",
+    ])?;
+    let new_epoch = handed_off["epoch"].as_i64().unwrap();
+    assert!(new_epoch > r1_epoch);
+
+    // Run a v2 workflow and back up BOTH control and state stores via v2 CLI.
+    v2.call(&[
+        "run",
+        "--name",
+        "v2-run",
+        "--workflow",
+        "v2-only",
+        "--input",
+        r#""after-handoff""#,
+    ])?;
+    let archive = out_dir.path().join("two-stores.wharfie");
+    let backup_receipt = v2.call(&[
+        "backup",
+        "--file",
+        archive.to_str().unwrap(),
+        "--confirm-stopped",
+        "--confirm-sensitive-output",
+    ])?;
+    assert_eq!(backup_receipt["destinationIncluded"], true);
+    let sha = backup_receipt["manifestSha256"].as_str().unwrap();
+
+    // Restore into a fresh absent WHARFIE_DATA_ROOT and verify BOTH stores + auxiliary tables.
+    let restore_parent = tempfile::tempdir()?;
+    let restored_root = restore_parent.path().join("restored-two-stores");
+    let v2_restored = Bin::on_root(&restored_root, app.root.path(), TYPED_V2);
+    let restore_receipt = v2_restored.call(&[
+        "restore",
+        "--file",
+        archive.to_str().unwrap(),
+        "--manifest-sha256",
+        sha,
+        "--confirm-source-fenced",
+    ])?;
+    assert_eq!(restore_receipt["destinationRestored"], true);
+
+    let (code, restored_doc) = v2_restored.doctor(&[])?;
+    assert_eq!(code, Some(0), "{restored_doc}");
+    assert_eq!(restored_doc["storage"]["destinationStatus"], "verified");
+    assert_eq!(restored_doc["recorded"]["managedWorkerEpoch"], r1_epoch);
+    assert_eq!(restored_doc["recorded"]["managedWorkerActive"], false);
+    assert_eq!(
+        v2_restored.call(&["output", "--name", "writer-run"])?["revisionId"],
+        r1
+    );
+    assert_eq!(
+        v2_restored.call(&["output", "--name", "v2-run"])?["output"],
+        json!({"release": "v2", "echo": "after-handoff"})
+    );
+
+    // Confirm restored state-typed-workflows.sqlite3 contains exact entries and decisions.
+    let restored_state =
+        rusqlite::Connection::open(restored_root.join("rust-demo/state-typed-workflows.sqlite3"))?;
+    let entry_val: String = restored_state.query_row(
+        "SELECT value FROM entries WHERE key='invoice-42'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(entry_val, r#"{"paid":true}"#);
+    let decision_val: String = restored_state.query_row(
+        "SELECT decision FROM decisions WHERE destination_id='wfx_1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(decision_val, r#"{"inserted":true}"#);
+
+    // Negative check: unbound stray state DB on a store without destination row refuses backup & alerts doctor.
+    let stray_box = Sandbox::new(TYPED)?;
+    let stray_v1 = Bin::new(&stray_box, TYPED);
+    stray_v1.call(&[
+        "run",
+        "--name",
+        "only",
+        "--workflow",
+        "fixed",
+        "--input",
+        "null",
+    ])?;
+    fs::write(
+        stray_box.path("rust-demo/state-typed-workflows.sqlite3"),
+        b"orphan",
+    )?;
+    let (code, stray_doc) = stray_v1.doctor(&[])?;
+    assert_eq!(code, Some(2));
+    assert!(
+        stray_doc["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unbound-destination")),
+        "{stray_doc}"
+    );
+    let stray_archive = out_dir.path().join("stray.wharfie");
+    let (_, stray_err) = stray_v1.refused(&[
+        "backup",
+        "--file",
+        stray_archive.to_str().unwrap(),
+        "--confirm-stopped",
+        "--confirm-sensitive-output",
+    ])?;
+    assert!(stray_err.contains("unbound destination"), "{stray_err}");
+    Ok(())
+}

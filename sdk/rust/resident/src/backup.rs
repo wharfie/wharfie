@@ -12,7 +12,9 @@ use crate::{
     ledger::{
         admission::{read_admission, read_authority},
         check_schema_version, destination,
-        inspect::{existing_database_path, scan_runs, verify_sqlite_integrity},
+        inspect::{
+            existing_database_path, read_managed_worker, scan_runs, verify_sqlite_integrity,
+        },
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -244,6 +246,7 @@ fn verify_staged_store(
     verify_sqlite_integrity(&db)?;
     let tx = db.transaction()?;
     let authority = read_authority(&tx)?;
+    let _ = read_managed_worker(&tx, &authority)?;
     ensure!(
         authority.revision == identity.revision_id,
         "staged backup belongs to a different application revision"
@@ -277,8 +280,11 @@ fn verify_staged_store(
         manifest.created_at_unix_ms,
     )?;
     ensure!(
-        scan.started == 0 && scan.uncertain == 0 && scan.unsettled_effects == 0,
-        "staged backup contains in-flight or uncertain work"
+        scan.started == 0
+            && scan.uncertain == 0
+            && scan.unsettled_effects == 0
+            && scan.unresolved_writers == 0,
+        "staged backup contains in-flight, uncertain, or unresolved writer work"
     );
     ensure!(
         scan.foreign_nonterminal == 0,
@@ -307,7 +313,14 @@ fn verify_staged_store(
             let state_path = demo_dir.join(format!("state-{}.sqlite3", identity.app_id));
             destination::verify_state_file(&state_path, &identity.app_id, &store_id)?;
         }
-        (None, None) => {}
+        (None, None) => {
+            let state_path = demo_dir.join(format!("state-{}.sqlite3", identity.app_id));
+            match fs::symlink_metadata(&state_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => anyhow::bail!("staged backup has unexpected unbound destination database"),
+                Err(err) => return Err(err.into()),
+            }
+        }
         (Some(_), None) => anyhow::bail!("backup is missing required bound destination database"),
         (None, Some(_)) => anyhow::bail!("backup includes unexpected unbound destination database"),
     }
@@ -376,6 +389,7 @@ pub fn backup(
             authority.mode
         );
         verify_sqlite_integrity(&control_tx)?;
+        let _ = read_managed_worker(&control_tx, &authority)?;
         let admission = read_admission(&control_tx, &authority)?;
         let now = crate::now_ms()?;
         let scan = scan_runs(&control_tx, &identity.app_id, &authority, now)?;
@@ -395,20 +409,35 @@ pub fn backup(
             scan.unsettled_effects
         );
         ensure!(
+            scan.unresolved_writers == 0,
+            "cannot back up while {} unresolved writer hold(s) remain; resolve uncertain writers first",
+            scan.unresolved_writers
+        );
+        ensure!(
             scan.foreign_nonterminal == 0,
             "cannot back up with foreign-revision nonterminal runs"
         );
 
+        let state_path = destination::state_path_for(&control_tx, &identity.app_id)?;
         let bound = destination::bound_store_id(&control_tx)?;
         let mut dest_conn = None;
         let mut dest_path_store = None;
         if let Some(store_id) = bound {
-            let state_path = destination::state_path_for(&control_tx, &identity.app_id)?;
             let state_db = destination::open_state_rw(&state_path)
                 .context("bound destination database is missing or unreadable")?;
             checkpoint_if_wal(&state_db)?;
             dest_conn = Some(state_db);
             dest_path_store = Some((state_path, store_id));
+        } else {
+            match fs::symlink_metadata(&state_path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    anyhow::bail!(
+                        "unbound destination database exists on disk; inspect before backup"
+                    )
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         let mut state_tx = if let Some(state_db) = dest_conn.as_mut() {
@@ -429,6 +458,14 @@ pub fn backup(
                 integrity == "ok",
                 "destination database integrity check failed: {integrity}"
             );
+            {
+                let mut fk = tx.prepare("PRAGMA foreign_key_check")?;
+                let mut rows = fk.query([])?;
+                ensure!(
+                    rows.next()?.is_none(),
+                    "destination database foreign key check failed"
+                );
+            }
             let actual_store: String = tx.query_row(
                 "SELECT store_id FROM identity WHERE app=?1",
                 [&identity.app_id],
@@ -771,6 +808,99 @@ mod tests {
         let val: String =
             state_conn.query_row("SELECT value FROM entries WHERE key='k1'", [], |r| r.get(0))?;
         assert_eq!(val, "\"v1\"");
+        Ok(())
+    }
+
+    #[test]
+    fn backup_refuses_unresolved_writers_and_unbound_state_store_and_preserves_aux_tables()
+    -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let out_dir = tempfile::tempdir()?;
+        let id = Identity {
+            app_id: "ops-aux-backup".into(),
+            revision_id: "rev-aux-1".into(),
+        };
+        let mut ledger = Ledger::open_with_identity(src.path(), true, id.clone(), true)?;
+        let req: Request = serde_json::from_value(json!({
+            "version": 4,
+            "appId": id.app_id,
+            "revisionId": id.revision_id,
+            "workflowId": "w",
+            "planId": "p",
+            "runId": "r",
+            "input": "hello",
+            "steps": [{
+                "kind": "activity",
+                "id": "s",
+                "activity": "a",
+                "invocationId": "i",
+                "attemptId": "at",
+                "input": {"kind": "workflow-input"},
+            }],
+        }))?;
+        let mut session = ledger.start("done", req)?;
+        ledger.begin_attempt(&mut session, 10)?;
+        ledger.commit(
+            &mut session,
+            Event::Completed {
+                result: json!("ok"),
+                logs: vec![],
+            },
+            20,
+        )?;
+        ledger.0.execute_batch(
+            "CREATE TABLE IF NOT EXISTS writers (
+                 name TEXT PRIMARY KEY REFERENCES runs(name),
+                 writer_group TEXT NOT NULL,
+                 held INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS managed_worker (
+                 slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                 epoch INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO writers VALUES ('done', 'pages', 1);
+             INSERT INTO managed_worker VALUES (1, 1);",
+        )?;
+        drop(ledger);
+
+        // Unresolved writer hold refuses backup.
+        let blocked = out_dir.path().join("blocked-writer.wharfie");
+        let err = backup(src.path(), &blocked, &id, true, true)
+            .expect_err("backup must refuse unresolved writer hold");
+        assert!(err.to_string().contains("unresolved writer"), "{err}");
+        assert!(!blocked.exists());
+
+        // Clear writer hold, but plant an unbound state-<app>.sqlite3 -> must fail closed.
+        let control_path = src.path().join("rust-demo/app-ops-aux-backup.sqlite3");
+        let stray_state = src.path().join("rust-demo/state-ops-aux-backup.sqlite3");
+        Connection::open(&control_path)?
+            .execute("UPDATE writers SET held=0 WHERE name='done'", [])?;
+        fs::write(&stray_state, b"stray")?;
+        let unbound = out_dir.path().join("unbound.wharfie");
+        let err = backup(src.path(), &unbound, &id, true, true)
+            .expect_err("backup must refuse unbound state database on disk");
+        assert!(err.to_string().contains("unbound destination"), "{err}");
+        fs::remove_file(&stray_state)?;
+
+        // Clean backup + restore preserves both writers and managed_worker tables.
+        let archive = out_dir.path().join("clean-aux.wharfie");
+        let receipt = backup(src.path(), &archive, &id, true, true)?;
+        let sha = receipt["manifestSha256"].as_str().unwrap();
+        let restored_root = out_dir.path().join("restored-aux");
+        restore(&restored_root, &archive, sha, &id, true)?;
+        let restored_db =
+            Connection::open(restored_root.join("rust-demo/app-ops-aux-backup.sqlite3"))?;
+        let (group, held): (String, i64) = restored_db.query_row(
+            "SELECT writer_group, held FROM writers WHERE name='done'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((group.as_str(), held), ("pages", 0));
+        let mw_epoch: i64 =
+            restored_db.query_row("SELECT epoch FROM managed_worker WHERE slot=1", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(mw_epoch, 1);
         Ok(())
     }
 }
