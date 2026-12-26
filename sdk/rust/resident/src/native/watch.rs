@@ -1,6 +1,7 @@
 //! Decides when an activity has to stop: some time after its deadline or a
 //! cancellation, so that it can answer. The resident and, once that is gone,
 //! the guard follow the same rules.
+use super::guard::Lease;
 use crate::{ledger::Requests, now_ms};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::json;
@@ -44,7 +45,7 @@ pub struct Watch<'a> {
     interrupted: Option<(Instant, &'static str)>,
     unsent: Option<Vec<u8>>,
     /// The guard, which must not send the same cancellation again.
-    guard: Option<File>,
+    lease: Option<&'a Lease>,
     /// Set inside the stdin lock right when a `cancel` frame is written.
     cancelled: Arc<AtomicBool>,
 }
@@ -67,7 +68,7 @@ impl<'a> Watch<'a> {
             replied: None,
             interrupted: None,
             unsent: None,
-            guard: None,
+            lease: None,
             cancelled: Arc::default(),
         }
     }
@@ -78,8 +79,8 @@ impl<'a> Watch<'a> {
     }
 
     /// Announce a cancellation here before it is sent.
-    pub fn telling(mut self, guard: Option<File>) -> Self {
-        self.guard = guard;
+    pub fn telling(mut self, lease: &'a Lease) -> Self {
+        self.lease = Some(lease);
         self
     }
 
@@ -123,11 +124,12 @@ impl<'a> Watch<'a> {
         {
             // The activity takes a second cancellation for a broken protocol.
             // If this process dies in between, it gets none and is stopped.
-            self.cancelled.store(true, Ordering::Release);
-            if let Some(mut guard) = self.guard.take() {
-                let _ = guard.write_all(b"cancelled\n");
+            if let Some(lease) = self.lease {
+                lease.cancelling();
             }
-            let _ = input.write_all(&frame);
+            if input.write_all(&frame).is_ok() {
+                self.cancelled.store(true, Ordering::Release);
+            }
         }
         let (since, reason) = self.interrupted?;
         (now - since >= GRACE).then_some(reason)
@@ -218,6 +220,10 @@ mod tests {
         assert_eq!(state(&input), PollFlags::OUT);
         drop(reader);
         assert!(state(&input).intersects(CLOSED));
+        // A guard puts this in place of a pipe that it had to close, which must
+        // not look as if the activity had replied.
+        let nowhere = File::options().write(true).open("/dev/null")?;
+        assert!(!state(&nowhere).intersects(CLOSED));
         Ok(())
     }
 }

@@ -130,8 +130,10 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
         })
         .and_then(|terminal| terminal["error"]["details"]["effectId"].as_str())
         .map(str::to_owned);
-    let cancelled_terminal =
-        manual && frames.last().is_some_and(|terminal| terminal["type"] == "cancelled");
+    let cancelled_terminal = manual
+        && frames
+            .last()
+            .is_some_and(|terminal| terminal["type"] == "cancelled");
     let mut next_sequence = 1usize;
     let mut pending: Option<String> = None;
     let mut pending_cancelled = false;

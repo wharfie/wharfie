@@ -5,7 +5,7 @@ use rustix::{
     io::{Errno, retry_on_intr},
     process::{
         Pid, Signal, WaitId, WaitIdOptions, WaitOptions, getpid, kill_process, kill_process_group,
-        test_kill_process_group, waitid, waitpgid,
+        test_kill_process, test_kill_process_group, waitid, waitpgid,
     },
 };
 use sha2::{Digest, Sha256};
@@ -187,23 +187,35 @@ fn only_zombies(group: Pid) -> bool {
     let group = group.to_string();
     let mut found = false;
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        // `ID (NAME) STATE PARENT GROUP …`, with anything in the name.
-        let stat = fs::read(entry.path().join("stat")).unwrap_or_default();
-        let stat = String::from_utf8_lossy(&stat);
-        let Some((_, stat)) = stat.rsplit_once(") ") else {
-            continue;
-        };
-        let stat: Vec<_> = stat.split(' ').collect();
-        if stat.get(2) == Some(&group.as_str()) {
-            // A process whose first thread has ended looks the same, except
-            // that it has other threads.
-            if stat[0] != "Z" || stat.get(17) != Some(&"1") {
+        if let Some((member, zombie)) = stat(&entry.path())
+            && member == group
+        {
+            if !zombie {
                 return false;
             }
             found = true;
         }
     }
     found
+}
+
+/// The group of a process on Linux, and whether it is only a zombie.
+fn stat(process: &Path) -> Option<(String, bool)> {
+    // `ID (NAME) STATE PARENT GROUP …`, with anything in the name.
+    let stat = fs::read(process.join("stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    let stat: Vec<_> = stat.rsplit_once(") ")?.1.split(' ').collect();
+    // A process whose first thread has ended looks the same, except that it
+    // has other threads.
+    let zombie = stat[0] == "Z" && stat.get(17) == Some(&"1");
+    Some((stat.get(2)?.to_string(), zombie))
+}
+
+/// Whether a process whose ID can't have been reused still does anything.
+pub fn running(process: Pid) -> bool {
+    let entry = Path::new("/proc").join(process.to_string());
+    test_kill_process(process) != Err(Errno::SRCH)
+        && !stat(&entry).is_some_and(|(_, zombie)| zombie)
 }
 
 #[cfg(test)]

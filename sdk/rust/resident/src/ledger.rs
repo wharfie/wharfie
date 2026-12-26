@@ -14,7 +14,9 @@ mod writers;
 pub use admission::{AdmissionSnapshot, AuthoritySnapshot};
 pub use cancel::Requests;
 pub use effects::Delivery;
-pub(crate) use effects::{EffectCancelled, RequestFrame, is_dispatchable as is_dispatchable_effect};
+pub(crate) use effects::{
+    EffectCancelled, RequestFrame, is_dispatchable as is_dispatchable_effect,
+};
 pub use inspect::ListQuery;
 pub use queue::Work;
 pub use reconcile::Resolution;

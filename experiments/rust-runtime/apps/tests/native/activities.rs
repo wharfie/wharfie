@@ -128,7 +128,7 @@ fn a_program_that_cannot_reach_its_activities_starts_nothing() -> Result<()> {
 // Only the copy process may hold the executable open for writing. Otherwise a
 // parallel test can fork with that descriptor and Linux can reject our exec
 // with ETXTBSY even after fs::copy has returned.
-fn copy_program(source: &str, destination: &Path) -> Result<()> {
+pub fn copy_program(source: &str, destination: &Path) -> Result<()> {
     let status = Command::new("cp").arg(source).arg(destination).status()?;
     ensure!(
         status.success(),

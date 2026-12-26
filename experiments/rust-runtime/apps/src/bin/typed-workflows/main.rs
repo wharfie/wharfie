@@ -243,9 +243,15 @@ fn prelude() {
     let broken = PathBuf::from(&name).with_extension("broken");
     assert!(!broken.exists(), "{} exists", broken.display());
     // Fail only in the role of a guard.
-    let unguarded = PathBuf::from(name).with_extension("unguarded");
-    if env::var("WHARFIE_NATIVE_MODE").is_ok_and(|role| role == "guard") {
+    let unguarded = PathBuf::from(&name).with_extension("unguarded");
+    let role = env::var("WHARFIE_NATIVE_MODE").unwrap_or_default();
+    if role == "guard" {
         assert!(!unguarded.exists(), "{} exists", unguarded.display());
+    }
+    // An activity can also be slow to read its input.
+    let stalled = PathBuf::from(name).with_extension("stalled");
+    while role.starts_with("activity") && stalled.exists() {
+        thread::sleep(Duration::from_millis(20));
     }
 }
 

@@ -9,7 +9,7 @@
 //! itself, from inside. While it is a member, the group's ID can't come to
 //! mean anything else, and no other process has to remember it.
 use super::{
-    program::{FileId, Program},
+    program::{FileId, Program, running},
     watch::{GRACE, Input, TICK, Watch},
 };
 use crate::{ledger::Requests, transcript::MAX_FRAME};
@@ -25,7 +25,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
 use std::{
     env,
     fs::File,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     mem::ManuallyDrop,
     os::{
         fd::AsFd,
@@ -41,6 +41,44 @@ use wharfie_app::host::MODE;
 
 /// This role is the resident's own, and the SDK doesn't know it.
 pub const ROLE: &str = "guard";
+
+const SENDING: &str = "sending";
+const SENT: &str = "sent";
+const CANCELLED: &str = "cancelled";
+
+/// What the resident tells its guard about the activity's input, for the case
+/// that it dies before the next word. Each word is written at once.
+#[derive(Default)]
+pub struct Lease(Option<File>);
+
+impl Lease {
+    #[cfg(test)]
+    pub fn to(guard: impl Into<std::os::fd::OwnedFd>) -> Self {
+        Self(Some(File::from(guard.into())))
+    }
+
+    fn tell(&self, word: &str) {
+        // Without a guard nobody has to know.
+        if let Some(mut lease) = self.0.as_ref() {
+            let _ = lease.write_all(format!("{word}\n").as_bytes());
+        }
+    }
+
+    /// Say this before anything shows that there is a frame to send.
+    pub fn sending(&self) {
+        self.tell(SENDING);
+    }
+
+    /// The activity can read the whole start frame, or everything after it.
+    pub fn sent(&self) {
+        self.tell(SENT);
+    }
+
+    /// Say this before a cancellation, which must not be sent twice.
+    pub fn cancelling(&self) {
+        self.tell(CANCELLED);
+    }
+}
 
 /// The resident's side. Its end of the guard's stdin closes with it, however
 /// the resident ends.
@@ -69,8 +107,8 @@ impl Guard {
     }
 
     /// The activity is about to get this start frame. Until now it would have
-    /// ended with the resident. Write to the returned file before cancelling it.
-    pub fn arm(&mut self, start: &Value, transcript: &str) -> Result<File> {
+    /// ended with the resident.
+    pub fn arm(&mut self, start: &Value, transcript: &str) -> Result<Lease> {
         let attempt = json!({
             "transcript": transcript,
             "runId": start["runId"],
@@ -79,7 +117,7 @@ impl Guard {
         });
         let lease = self.0.stdin.as_mut().context("missing lease")?;
         lease.write_all(format!("{attempt}\n").as_bytes())?;
-        Ok(File::from(lease.as_fd().try_clone_to_owned()?))
+        Ok(Lease(Some(lease.as_fd().try_clone_to_owned()?.into())))
     }
 
     /// Do to the guard what the death of the resident would.
@@ -142,12 +180,22 @@ fn hold(activity: Pid) -> Result<()> {
         // Keep the lock until this process has killed itself with the group.
         ManuallyDrop::new(Frames::new(transcript))
     });
-    let cancelled = io::copy(&mut lease, &mut io::sink()).is_ok_and(|bytes| bytes > 0);
+    let mut told = String::new();
+    let _ = lease.read_to_string(&mut told);
+    let cancelled = told.lines().any(|word| word == CANCELLED);
+    let frames_sent = told.lines().rfind(|word| *word != CANCELLED) == Some(SENT);
 
-    // Hold the only copy, so that dropping it ends the activity's input.
+    // Hold the only copy, so that replacing it ends the activity's input.
     let input = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    dup2_stdout(File::open("/dev/null")?)?;
+    let nowhere = File::options().write(true).open("/dev/null")?;
+    dup2_stdout(&nowhere)?;
     let input = Input::from(Mutex::new(input));
+    let mut nowhere = Some(nowhere);
+    let mut end_input = || {
+        if let (Some(nowhere), Some(input)) = (nowhere.take(), input.get()) {
+            *input.lock().unwrap_or_else(|error| error.into_inner()) = nowhere;
+        }
+    };
     let run_id = attempt["runId"].as_str().context("missing run ID")?;
     let mut watch = Watch::new(
         &input,
@@ -158,20 +206,25 @@ fn hold(activity: Pid) -> Result<()> {
     if cancelled {
         watch.already_cancelled();
     }
+    // The start frame or a reply may be missing or cut off, and an activity that
+    // waits for the rest would never end. Nobody may send it again, because all
+    // of it may have arrived. Then the end of the input changes nothing, except
+    // that this activity can only be stopped by force. So give it all its time.
+    if !frames_sent {
+        end_input();
+    }
+    let mut unanswered = None;
     while running(activity) {
         // Only the resident could commit a managed write and answer it. The
-        // end of its input tells the activity that nobody will. It reports no
-        // outcome then, so it can't be asked to stop any more either.
-        if frames.as_mut().is_some_and(|frames| frames.unanswered()) {
-            drop(watch);
-            drop(input);
-            let since = Instant::now();
-            while running(activity) && since.elapsed() < GRACE {
-                thread::sleep(TICK);
-            }
-            break;
-        }
-        if watch.look().is_some() {
+        // end of its input tells the activity that nobody will, and after that
+        // it never reports an outcome.
+        let stop = if frames.as_mut().is_some_and(|frames| frames.unanswered()) {
+            end_input();
+            unanswered.get_or_insert_with(Instant::now).elapsed() >= GRACE
+        } else {
+            watch.look().is_some()
+        };
+        if stop {
             break;
         }
         thread::sleep(TICK);
@@ -216,10 +269,4 @@ impl Frames {
         self.transcript.read_exact_at(&mut frame, self.next + 4)?;
         Ok(frame)
     }
-}
-
-/// The activity leads the group, so its ID can't be reused either. A system
-/// that never reaps it is why the watch also notices a closed input.
-fn running(activity: Pid) -> bool {
-    rustix::process::test_kill_process(activity) != Err(Errno::SRCH)
 }

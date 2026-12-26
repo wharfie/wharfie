@@ -9,7 +9,7 @@
 //! on-disk transcript once the child exits. If the resident is killed after an
 //! `effect-result` is delivered, the child can still finish writing its
 //! terminal frame to `.frames` for operator reconciliation.
-use super::{program::supervise, read_frames, watch::Input, write_frame};
+use super::{guard::Lease, program::supervise, read_frames, watch::Input, write_frame};
 use crate::{
     host::Effects,
     ledger::{Delivery, EffectCancelled, RequestFrame, check_depth, is_dispatchable_effect},
@@ -30,7 +30,7 @@ use std::{
     path::Path,
     process::Child,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     },
@@ -76,7 +76,8 @@ pub(super) fn manual(
     start: &Value,
     start_bytes: &[u8],
     input: &Input,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &AtomicBool,
+    lease: &Lease,
     watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
     effects: Effects,
 ) -> Result<RecordedExchange> {
@@ -100,10 +101,12 @@ pub(super) fn manual(
             return;
         }
         let stdin = input.get_or_init(|| Mutex::new(stdin));
+        lease.sent();
         loop_result = pump(
             pid,
             stdin,
             cancelled,
+            lease,
             &mut transcript,
             &mut reader,
             initial_pos,
@@ -138,7 +141,8 @@ pub(super) fn manual(
 fn pump(
     pid: Pid,
     stdin: &Mutex<fs::File>,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &AtomicBool,
+    lease: &Lease,
     transcript: &mut fs::File,
     reader: &mut fs::File,
     mut consumed_pos: u64,
@@ -261,7 +265,9 @@ fn pump(
                     );
                     // Append the verified effect-result to .frames before
                     // unblocking the child, so a crash afterwards still leaves
-                    // a complete, reconcilable transcript on disk.
+                    // a complete, reconcilable transcript on disk. From then on
+                    // only the guard knows that the child may still wait.
+                    lease.sending();
                     write_frame(transcript, &reply_bytes)?;
                     consumed_pos += (4 + reply_bytes.len()) as u64;
                     ensure!(
@@ -274,6 +280,7 @@ fn pump(
                     seen_effects.insert(effect_id);
                     exchanges.push((delivery, reply));
                     write_frame(&mut *stdin, &reply_bytes).context("deliver effect result")?;
+                    lease.sent();
                 }
                 Some(
                     "completed" | "failed" | "cancelled" | "deadline-exceeded" | "protocol-failed",
@@ -294,11 +301,12 @@ fn pump(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::program::limit, *};
     use crate::native::watch::Watch;
     use crate::{Identity, ledger::Requests};
     use serde_json::json;
     use std::{
+        io,
         os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
@@ -417,6 +425,7 @@ mod tests {
             &start_bytes,
             &input,
             &cancelled,
+            &Lease::default(),
             |exited| watch.wait(exited),
             &mut |_| {
                 calls += 1;
@@ -438,7 +447,10 @@ mod tests {
         let script2 = dir.path().join("child2.sh");
         fs::write(
             &script2,
-            format!("#!/bin/sh\ncat '{}'\n", both_path.display()),
+            format!(
+                "#!/bin/sh\nhead -c {start_frame_len} >/dev/null\ncat '{}'\n",
+                both_path.display()
+            ),
         )?;
         let transcript_path2 = dir.path().join("attempt2.frames");
         let mut transcript2 = fs::OpenOptions::new()
@@ -455,7 +467,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()?;
         let input2 = Input::new();
-        let cancelled2 = Arc::new(AtomicBool::new(true));
+        let cancelled2 = AtomicBool::new(true);
         let (frames2, exchanges2) = manual(
             &mut child2,
             transcript2,
@@ -464,6 +476,7 @@ mod tests {
             &start_bytes,
             &input2,
             &cancelled2,
+            &Lease::default(),
             |_| None,
             &mut |_| bail!("must not dispatch effect after cancel"),
         )?;
@@ -488,7 +501,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()?;
         let input3 = Input::new();
-        let cancelled3 = Arc::new(AtomicBool::new(false));
+        let cancelled3 = AtomicBool::new(false);
         let Err(err) = manual(
             &mut child3,
             transcript3,
@@ -497,6 +510,7 @@ mod tests {
             &start_bytes,
             &input3,
             &cancelled3,
+            &Lease::default(),
             |_| None,
             &mut |_| bail!("must not dispatch effect"),
         ) else {
@@ -507,7 +521,82 @@ mod tests {
                 .contains("unexpected component bytes while effect is pending"),
             "{err:#}"
         );
-        let _ = transcript_path3.metadata();
+        Ok(())
+    }
+
+    /// Let a shell request one effect, and return what the guard was told and
+    /// the types of all frames.
+    fn told(script: &str, writable: bool) -> Result<(bool, String, Vec<String>)> {
+        crate::ledger::identify(crate::Identity {
+            app_id: "effects".into(),
+            revision_id: "revision".into(),
+        });
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("attempt.frames");
+        let start = json!({"runId": "run", "attemptId": "a", "fencingToken": "1:a:n"});
+        let start_bytes = encode(&start).context("start")?;
+        let mut transcript = fs::File::options()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&path)?;
+        write_frame(&mut transcript, &start_bytes)?;
+        let mut request = Vec::new();
+        let frame = json!({
+            "protocol": "wharfie.activity", "protocolVersion": 1, "type": "effect-request",
+            "attemptId": "a", "sequence": 1, "effectId": "put-0",
+            "capability": "application-state", "operation": "put-if-absent",
+            "input": {"key": "k", "value": "v"},
+            "requestedReplayProperties": ["idempotent", "transactional"],
+        });
+        write_frame(&mut request, &encode(&frame).context("request")?)?;
+        fs::write(root.path().join("request"), request)?;
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("head -c {} >/dev/null; {script}", start_bytes.len() + 4),
+            ])
+            .current_dir(root.path())
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(transcript.try_clone()?)
+            .spawn()?;
+        if !writable {
+            transcript = fs::File::open(&path)?;
+        }
+        let (mut guard, lease) = io::pipe()?;
+        let result = manual(
+            &mut child,
+            transcript,
+            &path,
+            &start,
+            &start_bytes,
+            &Input::new(),
+            &AtomicBool::new(false),
+            &Lease::to(lease),
+            limit(Duration::from_secs(20)),
+            &mut |_| Ok(json!({"type": "effect-result"})),
+        );
+        let mut words = String::new();
+        guard.read_to_string(&mut words)?;
+        let frames = read_frames(fs::File::open(&path)?)?;
+        let kinds = frames[1..].iter().map(|frame| frame["type"].to_string());
+        Ok((result.is_ok(), words, kinds.collect()))
+    }
+
+    #[test]
+    fn a_guard_knows_of_a_reply_before_the_transcript_does_and_until_all_is_sent() -> Result<()> {
+        let request = "\"effect-request\"".to_owned();
+        let both = vec![request.clone(), "\"effect-result\"".to_owned()];
+        // It exits once the reply begins to arrive.
+        let polite = "cat request; head -c 1 >/dev/null";
+        let sent = "sent\nsending\nsent\n".to_owned();
+        assert_eq!(told(polite, true)?, (true, sent, both.clone()));
+        // The result can't be recorded, or nobody reads the reply.
+        let unsent = "sent\nsending\n".to_owned();
+        assert_eq!(told(polite, false)?, (false, unsent.clone(), vec![request]));
+        let deaf = "exec 0<&-; cat request; sleep 5";
+        assert_eq!(told(deaf, true)?, (false, unsent, both));
         Ok(())
     }
 }

@@ -18,7 +18,7 @@ use crate::{
     warning,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use guard::Guard;
+use guard::{Guard, Lease};
 use manifest::Manifest;
 use program::{FileId, Program, confirm_exit, limit, supervise};
 use rustix::{fs::statvfs, process::Pid};
@@ -143,6 +143,7 @@ fn exchange(
     mut transcript: fs::File,
     frame: &[u8],
     input: &Input,
+    lease: &Lease,
     watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
 ) -> Result<Vec<Value>> {
     let stdin = child.stdin.take().context("missing stdin")?;
@@ -151,6 +152,7 @@ fn exchange(
         // If the program has gone, its status and transcript say so.
         if write_frame(&mut stdin, frame).is_ok() {
             let _ = input.set(Mutex::new(stdin));
+            lease.sent();
         }
     })?;
     ensure!(status.success(), "the activity ended with {status}");
@@ -320,6 +322,7 @@ impl Attempts {
             transcript.try_clone()?,
             &frame,
             &Input::new(),
+            &Lease::default(),
             allowed(),
         )?;
         ensure!(
@@ -462,7 +465,8 @@ impl Waiting<'_> {
         // Only a guard that somebody killed can refuse this. It matters once
         // this resident is killed too, and not to the outcome.
         let guard = self.guard.as_mut();
-        let guard = guard.and_then(|guard| guard.arm(start, &name).ok());
+        let lease = guard.and_then(|guard| guard.arm(start, &name).ok());
+        let lease = lease.unwrap_or_default();
         let deadline = start["deadlineUnixMs"].as_u64();
         let run_id = start["runId"].as_str().context("missing run ID")?;
         let watch = Watch::new(
@@ -471,7 +475,7 @@ impl Waiting<'_> {
             deadline,
             Requests::new(self.ledger.clone(), run_id.to_owned()),
         )
-        .telling(guard);
+        .telling(&lease);
         let cancelled = watch.cancelled_flag();
         let watch = |exited: &Receiver<()>| watch.wait(exited);
         let (mut frames, exchanges) =
@@ -484,11 +488,19 @@ impl Waiting<'_> {
                     &frame,
                     &self.input,
                     &cancelled,
+                    &lease,
                     watch,
                     effects,
                 )?
             } else {
-                let frames = exchange(&mut self.child, transcript, &frame, &self.input, watch)?;
+                let frames = exchange(
+                    &mut self.child,
+                    transcript,
+                    &frame,
+                    &self.input,
+                    &lease,
+                    watch,
+                )?;
                 (frames, vec![])
             };
         // The guard is in the same group, so wait for it first.
@@ -496,18 +508,21 @@ impl Waiting<'_> {
         confirm_exit(Pid::from_child(&self.child), PATIENCE)?;
         ensure!(frames.first() == Some(start), "the start frame changed");
         let event = transcript::outcome(start, frames.split_off(1), &exchanges)?;
-        if let Event::DeadlineExceeded { .. } = event {
+        verify_interruption(&event, deadline, cancelled.load(Ordering::Acquire))?;
+        Ok(event)
+    }
+}
+
+fn verify_interruption(event: &Event, deadline: Option<u64>, cancelled: bool) -> Result<()> {
+    match event {
+        Event::DeadlineExceeded { .. } => {
             let now = now_ms()?;
             ensure!(deadline.is_some_and(|at| now >= at), "it stopped too early");
         }
-        if let Event::Cancelled { .. } = event {
-            ensure!(
-                cancelled.load(Ordering::Acquire),
-                "it claimed cancellation without a request"
-            );
-        }
-        Ok(event)
+        Event::Cancelled { .. } => ensure!(cancelled, "it claimed cancellation without a request"),
+        _ => {}
     }
+    Ok(())
 }
 
 fn write_frame(out: &mut impl Write, frame: &[u8]) -> io::Result<()> {
@@ -574,7 +589,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nexec /bin/cat '{}'\n",
+                "#!/bin/sh\nhead -c 1 >/dev/null\nexec /bin/cat '{}'\n",
                 reply_file.display()
             ),
         )?;
@@ -617,12 +632,13 @@ mod tests {
             transcript,
             &start_bytes,
             &input,
+            &Lease::default(),
             |exited| watch.wait(exited),
         )?;
         confirm_exit(Pid::from_child(&child), PATIENCE)?;
         let event = transcript::outcome(&start, frames[1..].to_vec(), &[])?;
         assert!(matches!(event, Event::Cancelled { .. }));
-        assert!(!cancelled.load(Ordering::Acquire));
+        assert!(verify_interruption(&event, None, cancelled.load(Ordering::Acquire)).is_err());
 
         // Prove that committing this directly would fail the ledger, while
         // rejecting it in native.rs turns it into a clean per-run abandonment.
