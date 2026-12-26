@@ -1,4 +1,4 @@
-"""Disposable SEA vs bundled Rust proof. See README.md for the measurement boundary."""
+"""Disposable comparison of three runtimes. See README.md for the measurement boundary."""
 
 import argparse
 import errno
@@ -15,7 +15,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from paired import HERE, REPO, App, build, elapsed, managed_write, signals, timer
+from paired import HERE, REPO, RUNTIMES, App, build, elapsed, managed_write, signals, timer
 
 
 def emit(**data):
@@ -39,7 +39,7 @@ def delegated_parent():
 
 @contextmanager
 def measure(app, parent):
-    """Include packaged submitters, observers, resident, Node children and shutdown."""
+    """Include packaged submitters, observers, resident, its children and shutdown."""
     metrics = {}
     if parent:
         app.group = Path(tempfile.mkdtemp(dir=parent, prefix="trial-"))
@@ -122,8 +122,9 @@ def installed(apps):
 
 
 FIXED = ["fixed", False, None]
-# Context for one sample. A ratio would be meaningless and SEA's can be zero.
-UNPAIRED = {"retainedRejections", "chargedFileBytesAtEnd"}
+# Context for one sample. A ratio would be meaningless, and the other side may
+# have zero or no such value.
+UNPAIRED = {"retainedRejections", "chargedFileBytesAtEnd", "imageBytesReused"}
 
 
 def wait_batch_drained(typed, names, waits, deadline):
@@ -159,7 +160,7 @@ def workload(runtime, binaries, parent, count, waits):
                 typed.wait("cold")
                 cold["completionMs"] = elapsed(started)
         assert typed.output("cold") == FIXED
-        if typed.rust:
+        if runtime == "rust":
             image, = typed.cache.glob("rust-demo/node-*")
             identity = image.stat()
 
@@ -207,7 +208,10 @@ def workload(runtime, binaries, parent, count, waits):
         gate = App(root, runtime, binaries["gate"])
         with measure(gate, parent) as recovery:
             recovery.update(signals(gate))
-        if typed.rust:
+        if runtime == "native":
+            extracted = [path for path in root.rglob("*") if path.is_file() and os.access(path, os.X_OK)]
+            assert not extracted, extracted
+        if runtime == "rust":
             retained, = typed.cache.glob("rust-demo/node-*")
             assert identity.st_ino == retained.stat().st_ino
             assert identity.st_mtime_ns == retained.stat().st_mtime_ns
@@ -218,21 +222,28 @@ def workload(runtime, binaries, parent, count, waits):
                 "oneApp": one, "twoApps": installed([typed, gate])}
 
 
-def ratios(pairs):
+def ratios(trials, runtime, baseline):
+    """Compare within each trial, so that a slow host affects both sides."""
     summary = {}
     for phase in ("cold", "warm", "batch", "recovery", "oneApp", "twoApps"):
-        for key, value in pairs[0]["sea"][phase].items():
+        for key, value in trials[0][baseline][phase].items():
             if not isinstance(value, (int, float)) or key in UNPAIRED:
                 continue
-            values = [pair["rust"][phase][key] / pair["sea"][phase][key] for pair in pairs]
+            values = [trial[runtime][phase][key] / trial[baseline][phase][key] for trial in trials]
             summary[f"{phase}.{key}"] = [min(values), statistics.median(values), max(values)]
     return summary
+
+
+def running_order(index):
+    """Let each runtime go first, second and third equally often."""
+    first = index % len(RUNTIMES)
+    return RUNTIMES[first:] + RUNTIMES[:first]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cgroup", action="store_true", help="require delegated cgroup v2")
-    parser.add_argument("--full", action="store_true", help="five Linux pairs of 100 with --cgroup")
+    parser.add_argument("--full", action="store_true", help="five Linux trials of 100 with --cgroup")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Python assertions are required")
@@ -247,8 +258,8 @@ def main():
     assert (platform.system(), platform.machine()) in [("Linux", "x86_64"), ("Darwin", "arm64")]
     emit(commit=tool("git", "rev-parse", "HEAD"), dirty=bool(tool("git", "status", "--porcelain")),
          command=["python3", "-B", "compare.py", *sys.argv[1:]], tools=tools, kernel=platform.release(),
-         host=platform.machine(), cgroup=bool(parent), pairs=trials, workflows=count, waits=waits)
-    pairs = []
+         host=platform.machine(), cgroup=bool(parent), trials=trials, workflows=count, waits=waits)
+    samples = []
     target = HERE / "target"
     target.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target) as directory:
@@ -257,16 +268,21 @@ def main():
             emit(runtime=runtime, binaryBytes={key: path.stat().st_size for key, path in apps.items()})
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
-                emit(runtime=runtime, managed=managed_write(App(root, runtime, apps["typed"])))
+                # The Rust SDK has no managed effects.
+                if runtime != "native":
+                    emit(runtime=runtime, managed=managed_write(App(root, runtime, apps["typed"])))
                 for name in ("hello", "steady"):
-                    emit(runtime=runtime, app=name, timer=timer(App(root, runtime, apps[name]), name == "hello"))
+                    if name in apps:
+                        emit(runtime=runtime, app=name, timer=timer(App(root, runtime, apps[name]), name == "hello"))
         for index in range(trials):
-            pair = {}
-            for runtime in (("sea", "rust") if index % 2 == 0 else ("rust", "sea")):
-                pair[runtime] = workload(runtime, binaries[runtime], parent, count, waits)
-                emit(pair=index + 1, runtime=runtime, sample=pair[runtime])
-            pairs.append(pair)
-    emit(rustOverSeaMinMedianMax=ratios(pairs))
+            sample = {}
+            for runtime in running_order(index):
+                sample[runtime] = workload(runtime, binaries[runtime], parent, count, waits)
+                emit(trial=index + 1, runtime=runtime, sample=sample[runtime])
+            samples.append(sample)
+    emit(rustOverSeaMinMedianMax=ratios(samples, "rust", "sea"),
+         nativeOverSeaMinMedianMax=ratios(samples, "native", "sea"),
+         nativeOverRustMinMedianMax=ratios(samples, "native", "rust"))
 
 
 if __name__ == "__main__":

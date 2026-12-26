@@ -49,6 +49,8 @@ import {
 const RESIDENT_SERVICE_TIMEOUT_MS = 20_000;
 const RESIDENT_SERVICE_POLL_INTERVAL_MS = 50;
 const CRASH_RECOVERY_TIMEOUT_MS = 60_000;
+// Allow the bundle's full 60-second loading limit before the run settles.
+const BUNDLE_LOAD_FAILURE_TIMEOUT_MS = 120_000;
 const CRASH_RECOVERY_POLL_INTERVAL_MS = 100;
 const SEA_SCHEDULE_PROOF_TIMEOUT_MS = 180_000;
 const SEA_SCHEDULE_PROOF_MINIMUM_START_LEAD_MS = 45_000;
@@ -3037,10 +3039,17 @@ async function waitForDurableLifecycle(observer, predicate, label) {
  * @param {(snapshot: Record<string, any> | null) => boolean} predicate - Required durable state.
  * @param {{getExit: () => ResidentServiceExit | null, getOutput: () => {stdout: string, stderr: string}}} service - Relocated SEA child.
  * @param {string} label - State being awaited.
+ * @param {number} [timeoutMs] - Settlement allowance.
  * @returns {Promise<Record<string, any>>} - Matching durable run.
  */
-async function waitForDurableRun(observer, predicate, service, label) {
-  const deadline = Date.now() + CRASH_RECOVERY_TIMEOUT_MS;
+async function waitForDurableRun(
+  observer,
+  predicate,
+  service,
+  label,
+  timeoutMs = CRASH_RECOVERY_TIMEOUT_MS,
+) {
+  const deadline = Date.now() + timeoutMs;
   /** @type {unknown} */
   let lastError;
   /** @type {Record<string, any> | null} */
@@ -9037,7 +9046,7 @@ function inspectSeaWorkflow(artifactPath, context) {
  * Exercise real worker startup, handler failure and transport loss without a
  * test seam in the runtime. Only the generated fixture consumes the fault flag.
  * @param {Parameters<typeof createRelocatedSeaWorkflowCase>[0]} options - Matrix inputs.
- * @param {'ready-timeout'|'worker-error'|'handler-failure'} fault - Fixture behavior.
+ * @param {'ready-timeout'|'slow-load'|'worker-error'|'handler-failure'} fault - Fixture behavior.
  */
 async function verifySeaWorkflowDiagnostic(options, fault) {
   const context = await createRelocatedSeaWorkflowCase(options, fault);
@@ -9056,6 +9065,7 @@ async function verifySeaWorkflowDiagnostic(options, fault) {
       (snapshot) => snapshot && snapshot.run.status !== 'RUNNING',
       service,
       fault,
+      BUNDLE_LOAD_FAILURE_TIMEOUT_MS,
     );
     assert.deepEqual(await signalResidentService(service, 'SIGTERM'), {
       code: 0,
@@ -9070,6 +9080,16 @@ async function verifySeaWorkflowDiagnostic(options, fault) {
       assert.equal((output.stdout + output.stderr).includes(secret), false);
     }
     const view = inspectSeaWorkflow(options.artifactPath, context);
+    if (fault === 'slow-load') {
+      // One attempt per step: waiting for the bundle is not a retry.
+      assert.equal(view.run.status, 'COMPLETED');
+      assert.equal(view.attempts.length, 2);
+      for (const attempt of view.attempts) {
+        assert.equal(attempt.status, 'COMPLETED');
+        assert.ok(attempt.updatedAt - attempt.startedAt >= 5_900);
+      }
+      return;
+    }
     const beforeStart = fault === 'ready-timeout';
     assert.equal(
       existsSync(path.join(context.markerDirectory, 'entered')),
@@ -9085,7 +9105,7 @@ async function verifySeaWorkflowDiagnostic(options, fault) {
       assert.equal(view.run.status, 'BLOCKED');
       assert.equal(attempt.status, 'ABANDONED');
       assert.ok(Number.isSafeInteger(attempt.diagnostic.elapsedMs));
-      if (beforeStart) assert.ok(attempt.diagnostic.elapsedMs >= 4_900);
+      if (beforeStart) assert.ok(attempt.diagnostic.elapsedMs >= 59_900);
       assert.deepEqual(attempt.diagnostic, {
         schemaVersion: 1,
         category: fault,
@@ -9116,6 +9136,7 @@ async function verifyRelocatedSeaWorkflowCrashMatrix(options) {
   mkdirSync(options.root, { recursive: true, mode: 0o700 });
   try {
     await verifySeaWorkflowDiagnostic(options, 'ready-timeout');
+    await verifySeaWorkflowDiagnostic(options, 'slow-load');
     await verifySeaWorkflowDiagnostic(options, 'worker-error');
     await verifySeaWorkflowDiagnostic(options, 'handler-failure');
 
@@ -10124,9 +10145,12 @@ export async function greet(
 }
 
 const fault = process.env.WHARFIE_SEA_VERIFIER_ATTEMPT_FAULT;
-if (fault === 'ready-timeout') {
+if (fault === 'ready-timeout' || fault === 'slow-load') {
   console.error(process.env.WHARFIE_SEA_VERIFIER_PRIVATE);
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+  // A hang must outlast the 60-second limit. A slow load must merely exceed
+  // the five seconds that once blocked a run on a busy host.
+  const stallMs = fault === 'ready-timeout' ? 90000 : 6000;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stallMs);
 }
 
 export async function workflowStep(input: WorkflowStepInput = {}) {
@@ -10134,7 +10158,7 @@ export async function workflowStep(input: WorkflowStepInput = {}) {
   if (ordinal < 1 || !input.markerDirectory) {
     throw new Error('workflowStep requires a positive ordinal and markerDirectory');
   }
-  if (fault) {
+  if (fault && fault !== 'slow-load') {
     writeDurableMarker(join(input.markerDirectory, 'entered'), { ordinal });
     console.log(input.secret);
     console.error(input.markerDirectory);

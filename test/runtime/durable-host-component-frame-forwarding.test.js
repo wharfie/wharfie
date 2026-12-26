@@ -204,6 +204,8 @@ jest.unstable_mockModule(COORDINATOR_AUTHORITY_IMPORT, () => ({
 }));
 
 jest.unstable_mockModule(APP_RUNS_IMPORT, () => ({
+  // This test forwards frames through a fake executor, which has no worker.
+  bootManifestActivityAttempt: async () => undefined,
   getManifestActivityNames: () => [ACTIVITY_ID],
   getManifestWorkflowDefinition: (
     /** @type {{manifest: Record<string, any>, workflowName: string}} */ options,

@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 import {
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
@@ -5,7 +7,9 @@ import {
   createWorkflowRunId,
   normalizeWorkflowPlanPayload,
 } from '../lib/ledger/workflow-execution-contract.js';
+import { ActivityWorkerStartError } from './activity-worker-guard.js';
 import {
+  bootManifestActivityAttempt,
   getManifestActivityNames,
   getManifestWorkflowDefinition,
   invokeManifestActivityAttemptWithStart,
@@ -15,6 +19,8 @@ import { cloneJsonObject, cloneJsonValue } from './json-value.js';
 import { runWorkflowLedgerActivity } from './workflow-ledger-run.js';
 
 const WORKFLOW_START_TRANSITION_ID = 'workflow-start';
+// Pace a host that cannot start workers. Nothing is claimed in the meantime.
+const WORKER_START_RETRY_MS = 5_000;
 
 /**
  * Bind one named workflow to the exact immutable application revision. Public
@@ -252,7 +258,37 @@ export async function runPersistedDurableManifestWorkflowActivity(options) {
     await binding.execution.prepared.verifyRuntime();
   }
 
-  const outcome = await runWorkflowLedgerActivity({
+  // Start the worker before claiming. Once an attempt is recorded as started,
+  // losing its worker leaves an unknown outcome that fences later writers. A
+  // worker that has not received the bundle cannot have run application code.
+  /** @type {import('../resources/builds/function.js').BootedActivityAttempt | undefined} */
+  let booted;
+  let startFailed = false;
+  if (!admissionSignal?.aborted) {
+    try {
+      booted = await bootManifestActivityAttempt({
+        activityName: activityId,
+        execution: binding.execution,
+        ...(admissionSignal === undefined ? {} : { signal: admissionSignal }),
+      });
+    } catch (error) {
+      // Anything else, such as an unreadable asset, fails again below where
+      // the attempt records it. Retrying it here would hide it forever.
+      startFailed = error instanceof ActivityWorkerStartError;
+    }
+  }
+  if (startFailed && !admissionSignal?.aborted) {
+    console.error(
+      `[workflow] The worker for activity '${activityId}' did not start. Nothing was claimed; trying again shortly.`,
+    );
+    await delay(WORKER_START_RETRY_MS, undefined, {
+      ...(admissionSignal === undefined ? {} : { signal: admissionSignal }),
+    }).catch((error) => {
+      if (!admissionSignal?.aborted) throw error;
+    });
+  }
+
+  const activation = {
     ledger,
     runId,
     appId: binding.identity.appId,
@@ -271,15 +307,26 @@ export async function runPersistedDurableManifestWorkflowActivity(options) {
       ? {}
       : { registerActiveWorkflowCancellationPort }),
     ...(createFencingToken === undefined ? {} : { createFencingToken }),
-    executeAttempt: async (startFrame, { signal, onComponentFrame }) =>
-      await invokeManifestActivityAttemptWithStart({
-        activityName: activityId,
-        startFrame,
-        signal,
-        onComponentFrame,
-        execution: binding.execution,
-      }),
-  });
+  };
+  let outcome;
+  try {
+    outcome = await runWorkflowLedgerActivity({
+      ...activation,
+      // Report the unchanged activation through the runner's closed gate.
+      ...(startFailed ? { admissionSignal: AbortSignal.abort() } : {}),
+      executeAttempt: async (startFrame, { signal, onComponentFrame }) =>
+        await invokeManifestActivityAttemptWithStart({
+          activityName: activityId,
+          startFrame,
+          signal,
+          onComponentFrame,
+          execution: binding.execution,
+          ...(booted === undefined ? {} : { booted }),
+        }),
+    });
+  } finally {
+    await booted?.release();
+  }
   return Object.freeze({
     appId: binding.identity.appId,
     revisionId: binding.identity.revisionId,

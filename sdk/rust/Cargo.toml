@@ -1,0 +1,22 @@
+[package]
+name = "wharfie-app"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Write Wharfie command-line apps and durable activities in Rust"
+repository = "https://github.com/wharfie/wharfie"
+publish = false
+
+[workspace]
+members = ["examples/steady-file", "tests/guest"]
+resolver = "3"
+
+[dependencies]
+# poll(2) and dup2(2) on the reserved pipes, without unsafe code here.
+rustix = { version = "1", features = ["event", "stdio"] }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: a double from the host must not change by one bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[profile.release]
+strip = true

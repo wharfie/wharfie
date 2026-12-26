@@ -1,0 +1,98 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "typed-workflows" },
+  "activities": { "echo": {}, "hold": {}, "probe": {}, "repeat": {} },
+  "workflows": {
+    "fixed": {
+      "steps": [
+        {
+          "id": "literal",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "literal", "value": ["fixed", false, null] }
+        }
+      ]
+    },
+    "elapsed": {
+      "steps": [
+        { "id": "delay", "kind": "timer", "delayMs": 10 },
+        {
+          "id": "observation",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "step-output", "step": "delay" }
+        }
+      ]
+    },
+    "gated": {
+      "steps": [
+        {
+          "id": "gate",
+          "kind": "activity",
+          "activity": "hold",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    },
+    "approval": { "steps": [{ "id": "approve", "kind": "signal" }] },
+    "relay": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "hold",
+          "input": { "kind": "workflow-input" }
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "step-output", "step": "first" }
+        }
+      ]
+    },
+    "growing": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "repeat",
+          "input": { "kind": "workflow-input" }
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "step-output", "step": "first" }
+        }
+      ]
+    },
+    "unusual-keys": {
+      "steps": [
+        {
+          "id": "literal",
+          "kind": "activity",
+          "activity": "echo",
+          "input": {
+            "kind": "literal",
+            "value": {
+              "b": [1.0, 0.1, 1e-7, 123456789.125, -3],
+              "10": "\u2028\u007f\u0001\"\\/",
+              "9": {
+                "4294967295": 1,
+                "4294967294": 2,
+                "01": 3,
+                "-1": 4,
+                "": 5
+              },
+              "😀": "astral",
+              "ﬀ": "above the surrogates",
+              "é": null
+            }
+          }
+        }
+      ]
+    }
+  }
+}

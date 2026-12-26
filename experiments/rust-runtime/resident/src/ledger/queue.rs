@@ -83,6 +83,16 @@ impl Ledger {
         Ok(())
     }
 
+    /// Whether this worker may claim an activity now.
+    pub fn has_ready_work(&self, epoch: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authority, pending
+             WHERE mode='RUNNING' AND epoch=?1 AND phase='READY')",
+            [epoch],
+            |row| row.get(0),
+        )?)
+    }
+
     // Advance at most one due timer and claim at most one activity per turn.
     // Neither backlog can starve the other, even with a single slot.
     pub fn next_work(&mut self, epoch: i64, capacity: bool) -> Result<Work> {

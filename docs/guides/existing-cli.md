@@ -136,7 +136,8 @@ a function doesn't make its external writes safe to repeat.
 Merge the printed `durable`, `activities` and `workflows` fields into your
 manifest. If starting with these exports and no manifest, omit `--print` to
 create it directly. This declares a single activity and default workflow named
-`task`, with no automatic schedule.
+`task`, with no automatic schedule. Quote a function name that contains `$`,
+as in `--durable '$work'`, so your shell doesn't expand it.
 
 ```sh
 "$wharfie" app package .

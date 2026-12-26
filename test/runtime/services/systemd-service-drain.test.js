@@ -176,12 +176,14 @@ async function fixture(changed = false, initialTick = true) {
   /** @type {ReturnType<typeof createResidentScheduleObserver>} */
   let observer;
   let selected = a;
-  /** @type {{failTarget: boolean, loseReply: string, replyCode?: string, refusePause: string, beforeOpen: boolean}} */
+  /** @type {{failSource: boolean, failTarget: boolean, loseReply: string, replyCode?: string, refusePause: string, beforeOpen: boolean, startMs: number}} */
   const faults = {
+    failSource: false,
     failTarget: false,
     loseReply: '',
     refusePause: '',
     beforeOpen: false,
+    startMs: 0,
   };
   const reads = {
     listRuns: jest.fn(ledger.listRuns),
@@ -254,7 +256,9 @@ async function fixture(changed = false, initialTick = true) {
       { current } = /** @type {Record<string, any>} */ ({}),
     ) => expect(selected.release).toEqual(current),
     activateRelease: async () => {
-      if (selected === b && faults.failTarget) return { status: 'failed' };
+      clock += faults.startMs;
+      if (selected === b ? faults.failTarget : faults.failSource)
+        return { status: 'failed' };
       if (!owner) await start();
       return { status: 'healthy' };
     },
@@ -400,6 +404,9 @@ async function fixture(changed = false, initialTick = true) {
     tick,
     stopService,
     faults,
+    advance: (/** @type {number} */ ms) => {
+      clock += ms;
+    },
     reads,
     ledger,
     coordinator,
@@ -559,6 +566,72 @@ it('retains a signal wait behind the durable close and resumes after delivery', 
   });
 });
 
+it('gives accepted work its whole wait when a retry has to start A slowly', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  await expect(h.run()).resolves.toMatchObject({ reason: 'drain-timeout' });
+  // Starting a stopped A takes longer than the whole wait.
+  await h.stopService();
+  h.faults.startMs = 5;
+  const onSlowStart = jest.fn(async () => {});
+  await expect(h.run(h.b, false, onSlowStart)).resolves.toMatchObject({
+    requestStatus: 'pending',
+    reason: 'drain-timeout',
+    quiescence: { blockerCount: 1 },
+  });
+  expect(onSlowStart).toHaveBeenCalledTimes(3);
+  // A fast retry when A is already running still gets only its own wait.
+  h.faults.startMs = 0;
+  const onFastRetry = jest.fn(async () => {});
+  await expect(h.run(h.b, false, onFastRetry)).resolves.toMatchObject({
+    requestStatus: 'pending',
+    reason: 'drain-timeout',
+    quiescence: { blockerCount: 1 },
+  });
+  expect(onFastRetry).toHaveBeenCalledTimes(3);
+});
+
+it('restarts A even when the first scan uses the entire wait, without renewing the wait', async () => {
+  const h = await fixture();
+  await h.tick();
+  await expect(h.run()).resolves.toMatchObject({ reason: 'drain-timeout' });
+  await h.stopService();
+  h.reads.listRuns.mockImplementationOnce(async (input) => {
+    h.advance(3);
+    return await h.ledger.listRuns(input);
+  });
+  const onWait = jest.fn(async () => {});
+  await expect(h.run(h.b, true, onWait)).resolves.toMatchObject({
+    requestStatus: 'pending',
+    reason: 'drain-timeout',
+  });
+  expect(onWait).not.toHaveBeenCalled();
+  await expect(h.tick(4)).resolves.toMatchObject({ admitted: 0 });
+  await expect(h.activity()).resolves.toMatchObject({
+    run: { status: 'COMPLETED', revisionId: h.a.release.revisionId },
+  });
+});
+
+it('finishes a settled drain without starting a stopped A', async () => {
+  const h = await fixture();
+  const { run } = await h.signalWait('accepted');
+  await expect(h.run()).resolves.toMatchObject({ reason: 'drain-timeout' });
+  await deliverWorkflowLedgerSignal({
+    ledger: h.writer(),
+    appId,
+    runId: run.runId,
+    signalId: 'resume',
+    deliveryId: 'yes',
+    payload: {},
+  });
+  await h.stopService();
+  h.faults.failSource = true;
+  await expect(h.run()).resolves.toMatchObject({
+    requestStatus: 'fulfilled',
+    settledOutcome: 'target-active',
+  });
+});
+
 it('reports a source that rejects managed drains without changing it', async () => {
   const h = await fixture();
   const before = await h.activation.get({ appId });
@@ -704,6 +777,53 @@ it('refuses a changed calendar before stopping A or resetting progress', async (
   expect(h.stopService).not.toHaveBeenCalled();
   expect(await h.schedules.getCursor(schedule)).toEqual(before);
   expect(await h.tick()).toMatchObject({ admitted: 1 });
+});
+
+it('repeats the calendar refusal when the first one stopped before reopening A', async () => {
+  const h = await fixture(true);
+  const before = await h.schedules.getCursor(schedule);
+  h.faults.beforeOpen = true;
+  await expect(h.run()).rejects.toThrow(/crash before reopen/);
+  expect(await h.barrier.get({ appId })).toMatchObject({ state: 'CLOSED' });
+  expect(await h.activation.get({ appId })).toMatchObject({
+    phase: 'ACTIVE',
+    selected: h.a.release,
+  });
+  h.faults.beforeOpen = false;
+  await expect(h.run()).resolves.toMatchObject({
+    requestStatus: 'refused',
+    settledOutcome: 'source-retained',
+    reason: 'schedule-reset-required',
+  });
+  expect(h.stopService).not.toHaveBeenCalled();
+  expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+    h.a.release.revisionId,
+  );
+  expect(await h.schedules.getCursor(schedule)).toEqual(before);
+  expect(await h.tick()).toMatchObject({ admitted: 1 });
+});
+
+it('does not invent a calendar refusal when an unchanged-schedule retention stopped before reopening A', async () => {
+  const h = await fixture();
+  await h.signalWait('accepted');
+  await expect(h.run()).resolves.toMatchObject({ reason: 'drain-timeout' });
+  h.faults.beforeOpen = true;
+  await expect(h.run(h.a, true)).rejects.toThrow(/crash before reopen/);
+  expect(await h.barrier.get({ appId })).toMatchObject({ state: 'CLOSED' });
+  expect(await h.activation.get({ appId })).toMatchObject({
+    phase: 'ACTIVE',
+    selected: h.a.release,
+    lastTransition: { outcome: 'source-retained' },
+  });
+  h.faults.beforeOpen = false;
+  await expect(h.run()).resolves.toMatchObject({
+    requestStatus: 'refused',
+    settledOutcome: 'source-retained',
+    reason: null,
+  });
+  expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+    h.a.release.revisionId,
+  );
 });
 
 it('switches a changed calendar through an independent pause and an explicit reset', async () => {

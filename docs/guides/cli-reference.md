@@ -305,8 +305,8 @@ attempt a budget. For example:
 ```
 
 The budget is a positive safe integer in milliseconds. It starts at the
-durable `STARTED` event, includes worker startup and excludes time spent in
-the queue. The sealed plan fixes the budget. Handlers can check
+durable `STARTED` event and includes loading the activity. It excludes time
+spent in the queue or starting a packaged worker before the claim. The sealed plan fixes the budget. Handlers can check
 `runtime.invocation.deadlineUnixMs` and pass `runtime.signal` to cooperative
 operations. Grace, worker termination and cleanup can extend past the deadline.
 Omitting `timeoutMs` keeps the existing behavior.
@@ -889,9 +889,16 @@ fence. For an abandoned attempt, `inspect --json` can include an optional
   "stage": "startup",
   "startFrame": "not-sent",
   "terminalFrame": "none",
-  "elapsedMs": 5032
+  "elapsedMs": 60012
 }
 ```
+
+A resident starts the worker for a packaged workflow activity before it
+claims the step. If the worker does not start within 60 seconds, the step stays
+runnable, stderr gets a `[workflow]` line and the resident tries again. See
+[ADR 0049](../architecture/decisions/0049-worker-start-before-claim.md).
+`ready-timeout` then covers loading the bundle, which has its own 60 seconds.
+Manual activities have five seconds for both.
 
 `startFrame` describes the host send, not handler execution. A bundle can run
 initializers before `ready`, and `sent` does not establish receipt. Likewise,

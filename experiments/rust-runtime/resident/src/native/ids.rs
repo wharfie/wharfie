@@ -1,0 +1,156 @@
+//! Durable identities. They are derived as `content-id.js` and
+//! `workflow-execution-contract.js` derive them, and `apps/identity.test.mjs`
+//! compares the two.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use wharfie_app::host::encode;
+
+/// JavaScript lists keys that are array indices first, in numeric order. It
+/// sorts the others by UTF-16 code unit, unlike Rust above U+FFFF.
+fn javascript_order(a: &str, b: &str) -> Ordering {
+    let index = |key: &str| {
+        let index = key.parse::<u32>().ok()?;
+        (index < u32::MAX && index.to_string() == key).then_some(index)
+    };
+    match (index(a), index(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.encode_utf16().cmp(b.encode_utf16()),
+    }
+}
+
+fn canonical(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                canonical(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by(|(a, _), (b, _)| javascript_order(a, b));
+            out.push(b'{');
+            for (index, (key, item)) in fields.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                canonical(&json!(key), out);
+                out.push(b':');
+                canonical(item, out);
+            }
+            out.push(b'}');
+        }
+        // Part of a manifest or a run name, which are already bounded.
+        scalar => out.extend(encode(scalar).expect("a bounded JSON scalar")),
+    }
+}
+
+/// `domain` contains no NUL, so it can't run into the value.
+fn id(prefix: &str, domain: &str, value: Value) -> String {
+    let mut bytes = format!("{domain}\0").into_bytes();
+    canonical(&value, &mut bytes);
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(bytes));
+    format!("{prefix}_{digest}")
+}
+
+/// The executable holds the handlers, their dependencies, this resident and
+/// usually the manifest, so its bytes are the whole locked input.
+pub fn revision(manifest: &Value, executable: &str) -> String {
+    id(
+        "wrv1",
+        "wharfie:native-executable-revision:v1",
+        json!({
+            "schemaVersion": 1,
+            "kind": "nativeExecutableRevision",
+            "manifest": manifest,
+            "executable": {"algorithm": "sha256", "value": executable},
+        }),
+    )
+}
+
+pub fn direct_run(app_id: &str, name: &str) -> String {
+    let value = json!({"appId": app_id, "idempotencyKey": name});
+    id("wlm", "wharfie:manual-ledger-run:v10", value)
+}
+
+pub fn workflow_run(app_id: &str, name: &str) -> String {
+    let value = json!({"appId": app_id, "idempotencyKey": name});
+    id("wfr", "wharfie:workflow-run:v1", value)
+}
+
+pub fn plan(app_id: &str, revision_id: &str, workflow_id: &str, definition: &Value) -> String {
+    id(
+        "wfp",
+        "wharfie:workflow-plan:v1",
+        json!({
+            "schemaVersion": 1,
+            "kind": "workflowPlan",
+            "appId": app_id,
+            "revisionId": revision_id,
+            "workflowId": workflow_id,
+            "definition": definition,
+        }),
+    )
+}
+
+/// This prototype never retries a started invocation, so generation is one.
+pub fn attempt(run_id: &str, invocation_id: &str) -> String {
+    id(
+        "wla",
+        "wharfie:execution-ledger-attempt:v10",
+        json!({"runId": run_id, "invocationId": invocation_id, "generation": 1}),
+    )
+}
+
+/// One step of one planned run.
+pub struct Activation<'a> {
+    pub run_id: &'a str,
+    pub plan_id: &'a str,
+    pub step_id: &'a str,
+    pub step_index: usize,
+}
+
+impl Activation<'_> {
+    fn id(&self, prefix: &str, domain: &str) -> String {
+        id(
+            prefix,
+            domain,
+            json!({
+                "runId": self.run_id,
+                "planId": self.plan_id,
+                "stepId": self.step_id,
+                "stepIndex": self.step_index,
+            }),
+        )
+    }
+
+    pub fn timer(&self) -> String {
+        self.id("wft", "wharfie:workflow-timer:v1")
+    }
+
+    pub fn signal_wait(&self) -> String {
+        self.id("wfs", "wharfie:workflow-signal-wait:v1")
+    }
+
+    pub fn invocation(&self, activity_id: &str) -> String {
+        id(
+            "wfi",
+            "wharfie:workflow-invocation:v1",
+            json!({
+                "runId": self.run_id,
+                "continuationId": self.id("wfc", "wharfie:workflow-continuation:v1"),
+                "stepId": self.step_id,
+                "stepIndex": self.step_index,
+                "activityId": activity_id,
+            }),
+        )
+    }
+}

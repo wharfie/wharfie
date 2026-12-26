@@ -444,10 +444,10 @@ export async function initApp(options, dir = process.cwd()) {
 
   const main = `./${file}`;
   const task = options.durable;
+  // A parsed function name is already a safe JavaScript identifier.
   if (
     task !== undefined &&
-    (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(task) ||
-      task === 'main' ||
+    (task === 'main' ||
       task === 'toDurableInput' ||
       !names.has(task) ||
       !names.has('toDurableInput'))

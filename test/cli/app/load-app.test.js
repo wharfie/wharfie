@@ -623,4 +623,23 @@ describe('Wharfie app loader', () => {
     expect(thrown.message).toMatch(/app\.resources is not supported/i);
     expect(thrown.message).not.toContain(secret);
   });
+
+  it('loads wharfie.app.js cleanly even when it exports a function named then', async () => {
+    await writeModule(
+      'export function then() { throw new Error("then called"); }\nexport default ' +
+        JSON.stringify(makeValidSource(), null, 2) +
+        ';\n',
+    );
+    const loaded = await loadApp({ dir: appDir });
+    expect(loaded.manifest.app.id).toBe('portable-app');
+  }, 30_000);
+
+  it('rejects wharfie.app.js without a default export even when it exports then', async () => {
+    await writeModule(
+      'export function then() { throw new Error("then called"); }\n',
+    );
+    await expect(loadApp({ dir: appDir })).rejects.toThrow(
+      /must default-export one schemaVersion 4 app definition/,
+    );
+  }, 30_000);
 });
