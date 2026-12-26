@@ -935,6 +935,7 @@ impl Ledger {
             tx.commit()?;
         }
         check_store(&db, &expected, require_revision)?;
+        writers::ensure_schema(&mut db)?;
         db.execute_batch(cancel::SCHEMA)?;
         Ok(Self(db, expected, None))
     }

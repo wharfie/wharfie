@@ -375,7 +375,12 @@ pub(crate) fn scan_runs(
         "pending table count ({pending_count}) disagrees with verified open runs ({expected_pending})"
     );
 
-    let writers: usize = tx.query_row("SELECT count(*) FROM writers", [], |r| r.get(0))?;
+    let writers: usize = if table_exists(tx, "writers")? {
+        tx.query_row("SELECT count(*) FROM writers", [], |r| r.get(0))?
+    } else {
+        // Replay above has checked that no retained plan declares a writer.
+        0
+    };
     ensure!(
         writers == expected_writers,
         "writer table disagrees with verified runs"

@@ -331,7 +331,9 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut db = open(root.path())?;
         db.enqueue("old", request("old")?)?;
-        db.0.execute_batch("DROP TABLE cancellations")?;
+        db.0.execute_batch(
+            "DROP TABLE cancellations; DROP TABLE writers; DROP INDEX uncertain_attempts;",
+        )?;
         assert_eq!(
             Ledger::inspect_any_revision(root.path(), "old")?.status(),
             "READY"
@@ -343,7 +345,9 @@ mod tests {
             json!([])
         );
         assert!(!db.0.table_exists(Some("main"), "cancellations")?);
+        assert!(!db.0.table_exists(Some("main"), "writers")?);
         let mut db = open(root.path())?;
+        assert!(db.0.table_exists(Some("main"), "writers")?);
         assert_eq!(db.cancel("old", "stop")?["run"]["status"], "CANCELLED");
 
         let untimed = &request("old")?.steps[1];

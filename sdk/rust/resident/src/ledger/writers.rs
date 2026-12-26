@@ -2,7 +2,7 @@
 //! entry. Uncertain runs have no queue entry but still own their group.
 use super::{Phase, Request, Run, Step};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 
 pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS writers (
@@ -12,6 +12,39 @@ pub(super) const SCHEMA: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS held_writer ON writers(writer_group) WHERE held=1;
     CREATE INDEX IF NOT EXISTS uncertain_attempts ON events(name, seq)
         WHERE json_extract(event,'$.type')='uncertain';";
+
+// The original v4 format had no writer policies. Only such a store can
+// acquire an empty projection. Check the plans, not just the queue: a lost
+// hold on an uncertain attempt would otherwise look like a free group.
+fn require_unmanaged(request: &Request) -> Result<()> {
+    ensure!(
+        !request.steps.iter().any(|step| matches!(
+            step,
+            Step::Activity {
+                writer_group: Some(_),
+                ..
+            }
+        )),
+        "writer fence table is missing for a retained writer"
+    );
+    Ok(())
+}
+
+pub(super) fn ensure_schema(db: &mut Connection) -> Result<()> {
+    if db.table_exists(Some("main"), "writers")? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(Immediate)?;
+    if !tx.table_exists(Some("main"), "writers")? {
+        let mut plans = tx.prepare("SELECT request FROM runs")?;
+        for plan in plans.query_map([], |row| row.get::<_, String>(0))? {
+            require_unmanaged(&serde_json::from_str(&plan?)?)?;
+        }
+        tx.execute_batch(SCHEMA)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 // An uncertain writer has no pending row. Replaying only the queue on
 // restart could therefore turn a missing projection into permission to
@@ -99,6 +132,10 @@ impl Run {
     }
 
     pub(super) fn verify_writer(&self, db: &Connection) -> Result<()> {
+        // Inspection and backup never migrate the store.
+        if !db.table_exists(Some("main"), "writers")? {
+            return require_unmanaged(&self.request);
+        }
         let row = db
             .query_row(
                 "SELECT writer_group, held FROM writers WHERE name=?1",

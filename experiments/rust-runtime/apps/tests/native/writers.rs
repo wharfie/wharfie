@@ -27,6 +27,14 @@ fn missing_fence_cannot_grant_permission_to_write_after_restart() -> Result<()> 
     assert!(reason.contains("writer fence disagrees"), "{reason}");
     assert_eq!(app.inspect("queued")?["eventCount"], 0);
     assert_eq!(app.call(&["worker-status"])?["epoch"], 1);
+    // Losing the entire table must not look like a store from before
+    // writer groups existed. Even the first writable open must refuse.
+    db.execute_batch("DROP TABLE writers")?;
+    for args in [&["status"][..], &["worker"]] {
+        let (_, reason) = app.refused(args)?;
+        assert!(reason.contains("writer fence table is missing"), "{reason}");
+        assert!(!db.table_exists(Some("main"), "writers")?);
+    }
     Ok(())
 }
 
