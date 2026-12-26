@@ -1072,6 +1072,34 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     }
   });
 
+  it('keeps the validated force-termination limit if the caller reuses its options', async () => {
+    jest.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const options = {
+        startFrame: startFrame(),
+        signal: controller.signal,
+        cancellationGraceMs: 0,
+        hostOperationTimeoutMs: 25,
+        forceTerminate: () =>
+          new Promise((resolve) => setTimeout(resolve, 150)),
+        handler: () => {
+          controller.abort(cancellationReason());
+          return new Promise(() => {});
+        },
+      };
+      const attempt = runNodeActivityAttempt(options);
+      options.hostOperationTimeoutMs = 1_000;
+      await jest.advanceTimersByTimeAsync(150);
+      await expect(attempt).resolves.toMatchObject({
+        status: 'protocol-failed',
+        terminal: { error: { code: 'termination-timed-out' } },
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('bounds a hanging force-termination callback', async () => {
     const controller = new AbortController();
     const evidence = await runNodeActivityAttempt({

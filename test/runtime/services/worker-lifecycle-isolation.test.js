@@ -458,16 +458,28 @@ describe('sandbox worker lifecycle isolation', () => {
           `globalThis[Symbol.for(${JSON.stringify(
             getActivityAttemptProtocolSymbol(name),
           )})] = async ({ startFrame, transport }) => {
-            await new Promise((resolve) => {
-              if (${mode === 'cancelled'})
-                transport.signal.addEventListener('abort', resolve);
-              if (${mode === 'deadline-exceeded'})
-                setTimeout(resolve, startFrame.deadlineUnixMs - Date.now() + 20);
-            });
-            await transport.onComponentFrame({
+            const base = {
               protocol: 'wharfie.activity', protocolVersion: 1,
+              attemptId: startFrame.attemptId,
+            };
+            const cancelled = ${mode === 'cancelled'};
+            if (cancelled) {
+              const stopped = new Promise((resolve) =>
+                transport.signal.addEventListener('abort', resolve));
+              await transport.onComponentFrame({
+                ...base, type: 'log', sequence: 1, level: 'info', message: 'ready', fields: {},
+              });
+              await stopped;
+            } else if (${mode === 'deadline-exceeded'}) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, startFrame.deadlineUnixMs - Date.now() + 20));
+            } else {
+              await new Promise(() => {});
+            }
+            await transport.onComponentFrame({
+              ...base,
               type: ${JSON.stringify(mode)},
-              attemptId: startFrame.attemptId, sequence: 1,
+              sequence: cancelled ? 2 : 1,
               error: { name: 'Stop', code: 'stop', message: 'stop', details: {} },
             });
           };`,
@@ -486,8 +498,11 @@ describe('sandbox worker lifecycle isolation', () => {
         const start = host.setTimeout;
         host.setTimeout = (/** @type {() => void} */ callback) =>
           start(callback, 1);
-        drain();
-        host.setTimeout = start;
+        try {
+          drain();
+        } finally {
+          host.setTimeout = start;
+        }
       };
       const terminate = threads.Worker.prototype.terminate;
       /** @type {Promise<number> | undefined} */
@@ -513,9 +528,11 @@ describe('sandbox worker lifecycle isolation', () => {
         {
           signal: controller.signal,
           cancellationGraceMs: mode === 'hung' ? 0 : 5_000,
+          onComponentFrame(/** @type {{type: string}} */ frame) {
+            if (frame.type === 'log') drain();
+          },
         },
       ).catch((/** @type {unknown} */ cause) => cause);
-      if (mode === 'cancelled') setTimeout(drain, 100);
       const outcome = await attempt;
       if (completes) {
         expect(outcome).toMatchObject({ status: 'completed' });

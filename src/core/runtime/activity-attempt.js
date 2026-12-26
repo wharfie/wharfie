@@ -464,9 +464,9 @@ export async function runNodeActivityAttempt(options) {
     'cancellationGraceMs',
     true,
   );
+  const timeoutOverride = options.hostOperationTimeoutMs;
   const hostOperationTimeoutMs = assertDuration(
-    options.hostOperationTimeoutMs ??
-      DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS,
+    timeoutOverride ?? DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS,
     'hostOperationTimeoutMs',
     false,
   );
@@ -1071,8 +1071,7 @@ export async function runNodeActivityAttempt(options) {
             try {
               await runBoundedHostOperation(
                 options.forceTerminate,
-                options.hostOperationTimeoutMs ??
-                  DEFAULT_ACTIVITY_FORCE_TERMINATE_TIMEOUT_MS,
+                timeoutOverride ?? DEFAULT_ACTIVITY_FORCE_TERMINATE_TIMEOUT_MS,
                 'Activity force termination',
               );
             } catch (cause) {

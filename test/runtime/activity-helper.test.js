@@ -384,6 +384,7 @@ describe('activity helper containment', () => {
             ? { ok: false, reason: 'timeout' }
             : 'Activity helper group exit unconfirmed.',
       );
+      expect(probes).toBeGreaterThanOrEqual(2);
     },
     TEST_TIMEOUT_MS,
   );
@@ -410,6 +411,42 @@ describe('activity helper containment', () => {
       });
       expect(limits.filter((ms) => ms === 60_000 || ms === 5_000)).toEqual([
         60_000, 5_000,
+      ]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'uses the five-second shutdown limit when beforeStart fails',
+    async () => {
+      const start = globalThis.setTimeout;
+      /** @type {number[]} */
+      const limits = [];
+      jest.spyOn(globalThis, 'setTimeout').mockImplementation(
+        /** @type {any} */ (
+          (/** @type {() => void} */ callback, /** @type {number} */ ms) => {
+            limits.push(ms);
+            return start(callback, ms);
+          }
+        ),
+      );
+      const helper = startActivityHelper(
+        {
+          executable: process.execPath,
+          args: ['-e', `process.stdout.write('done');`],
+          env: {},
+          timeoutMs: TEST_TIMEOUT_MS,
+        },
+        root,
+        async () => {
+          throw new Error('pin failed');
+        },
+      );
+      await expect(helper.closed).rejects.toThrow(
+        'Helper supervision could not be established.',
+      );
+      expect(limits.filter((ms) => ms === 60_000 || ms === 5_000)).toEqual([
+        5_000,
       ]);
     },
     TEST_TIMEOUT_MS,

@@ -1604,16 +1604,22 @@ describe('Function Activity Protocol v1 attempt execution', () => {
       globalThis[Symbol.for(${JSON.stringify(privateSymbol)})] =
         async ({ startFrame, transport }) => {
           const cancelled = ${type === 'cancelled'};
+          const base = {
+            protocol: 'wharfie.activity', protocolVersion: 1,
+            attemptId: startFrame.attemptId,
+          };
           if (cancelled) {
-            await new Promise((resolve) =>
+            const stopped = new Promise((resolve) =>
               transport.signal.addEventListener('abort', resolve));
+            await transport.onComponentFrame({
+              ...base, type: 'log', sequence: 1, level: 'info', message: 'ready', fields: {},
+            });
+            await stopped;
           }
           await transport.onComponentFrame({
-            protocol: 'wharfie.activity',
-            protocolVersion: 1,
+            ...base,
             type: ${JSON.stringify(type)},
-            attemptId: startFrame.attemptId,
-            sequence: 1,
+            sequence: cancelled ? 2 : 1,
             ...(cancelled
               ? { error: { name: 'Stop', code: 'stop', message: 'stop', details: {} } }
               : { result: { prematurelyReported: true } }),
@@ -1637,8 +1643,6 @@ describe('Function Activity Protocol v1 attempt execution', () => {
           }
         ),
       );
-      if (type === 'cancelled') start(() => controller.abort(), 100);
-
       await expectDiagnostic(
         WharfieFunction.runPreparedActivityAttempt(
           activityId,
@@ -1648,6 +1652,9 @@ describe('Function Activity Protocol v1 attempt execution', () => {
             signal: controller.signal,
             readyTimeoutMs: 14_000,
             cancellationGraceMs: 14_000,
+            onComponentFrame(frame) {
+              if (frame.type === 'log') controller.abort();
+            },
           },
         ),
         {
@@ -1657,6 +1664,7 @@ describe('Function Activity Protocol v1 attempt execution', () => {
           terminalFrame: 'accepted',
         },
       );
+      expect(limits).toContain(closeMs);
     },
     15_000,
   );
