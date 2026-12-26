@@ -678,6 +678,29 @@ fn a_failed_schedule_stops_the_worker_but_loses_no_activity() -> Result<()> {
     // It must not begin again without the minutes that it lost.
     let error = refusal(app.command(&["worker"]))?;
     assert!(error.contains("progress is missing"), "{error}");
+    let doctor = app.command(&["doctor"]).output()?;
+    assert_eq!(doctor.status.code(), Some(2), "{doctor:?}");
+    let report: Value = serde_json::from_slice(&doctor.stdout)?;
+    assert_eq!(report["healthy"], false);
+    assert!(
+        report["issues"]
+            .as_array()
+            .context("issues")?
+            .contains(&json!("schedule-progress-error")),
+        "{report}"
+    );
+    let (_, trigger_err) = app.refused(&["trigger-status"])?;
+    assert!(trigger_err.contains("progress is missing"), "{trigger_err}");
+    let archive_dir = tempfile::tempdir()?;
+    let archive = archive_dir.path().join("broken.wharfie");
+    let (_, backup_err) = app.refused(&[
+        "backup",
+        "--file",
+        archive.to_str().context("archive path")?,
+        "--confirm-stopped",
+        "--confirm-sensitive-output",
+    ])?;
+    assert!(backup_err.contains("progress is missing"), "{backup_err}");
     Ok(())
 }
 

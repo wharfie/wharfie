@@ -8,7 +8,7 @@ mod queue;
 mod reconcile;
 mod retire;
 mod signals;
-mod triggers;
+pub(crate) mod triggers;
 mod writers;
 
 pub use admission::{AdmissionSnapshot, AuthoritySnapshot};
@@ -20,7 +20,7 @@ pub(crate) use effects::{
 pub use inspect::ListQuery;
 pub use queue::Work;
 pub use reconcile::Resolution;
-pub use triggers::{Delivered, Observation};
+pub use triggers::{Bind, Delivered, Observation};
 
 use crate::host::Identity;
 use anyhow::{Context, Result, bail, ensure};

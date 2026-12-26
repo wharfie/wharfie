@@ -15,6 +15,7 @@ use crate::{
         inspect::{
             existing_database_path, read_managed_worker, scan_runs, verify_sqlite_integrity,
         },
+        triggers::handoff,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -278,6 +279,7 @@ fn verify_staged_store(
         actual_admission == manifest.admission,
         "staged backup admission state disagrees with manifest"
     );
+    handoff::progress(&tx, &identity.app_id, &authority.revision)?;
     let scan = scan_runs(
         &tx,
         &identity.app_id,
@@ -398,6 +400,7 @@ pub fn backup(
         verify_sqlite_integrity(&control_tx)?;
         let _ = read_managed_worker(&control_tx, &authority)?;
         let admission = read_admission(&control_tx, &authority)?;
+        handoff::progress(&control_tx, &identity.app_id, &authority.revision)?;
         let now = crate::now_ms()?;
         let scan = scan_runs(&control_tx, &identity.app_id, &authority, now)?;
         ensure!(
@@ -936,6 +939,67 @@ mod tests {
                 r.get(0)
             })?;
         assert_eq!(mw_epoch, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_and_restore_reject_missing_or_corrupt_schedule_progress() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let out_dir = tempfile::tempdir()?;
+        let id = Identity {
+            app_id: "ops-sched-backup".into(),
+            revision_id: "rev-sched-1".into(),
+        };
+        let mut ledger = Ledger::open_with_identity(src.path(), true, id.clone(), true)?;
+        let epoch = ledger.acquire_worker(None)?;
+        let schedule = crate::Schedule {
+            id: "hourly".into(),
+            definition_id: "wsd_def".into(),
+            policy_id: "wap1_pol".into(),
+            workflow: "w".into(),
+            input: Value::Null,
+            coalesce: true,
+            run_at_login: false,
+            calendar: crate::calendar::Calendar::new("0 * * * *", None)?,
+        };
+        ledger.bind_schedules(epoch, &[schedule], 1_777_638_600_000)?;
+        ledger.request_stop(epoch)?;
+        ledger.release_worker(epoch)?;
+        drop(ledger);
+
+        // Clean backup + restore succeeds when schedule progress is intact.
+        let good_archive = out_dir.path().join("good-sched.wharfie");
+        let receipt = backup(src.path(), &good_archive, &id, true, true)?;
+        let sha = receipt["manifestSha256"].as_str().unwrap();
+        let restored = out_dir.path().join("restored-sched");
+        restore(&restored, &good_archive, sha, &id, true)?;
+
+        // Missing cursor row refuses backup.
+        let control_path = src.path().join("rust-demo/app-ops-sched-backup.sqlite3");
+        Connection::open(&control_path)?.execute("DELETE FROM schedule_cursors", [])?;
+        let broken_archive = out_dir.path().join("broken-sched.wharfie");
+        let err = backup(src.path(), &broken_archive, &id, true, true)
+            .expect_err("backup must refuse missing schedule progress");
+        assert!(err.to_string().contains("schedule hourly"), "{err}");
+        assert!(!broken_archive.exists());
+
+        // Restore verification also rejects staged stores with missing schedule progress.
+        let restored_demo = restored.canonicalize()?.join("rust-demo");
+        Connection::open(restored_demo.join("app-ops-sched-backup.sqlite3"))?
+            .execute("DELETE FROM schedule_cursors", [])?;
+        let manifest: BackupManifest = {
+            let mut archive = open_nofollow_readonly(&good_archive)?;
+            let mut header = [0u8; 28];
+            archive.read_exact(&mut header)?;
+            let mut len_buf = [0u8; 4];
+            archive.read_exact(&mut len_buf)?;
+            let mut bytes = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            archive.read_exact(&mut bytes)?;
+            serde_json::from_slice(&bytes)?
+        };
+        let err = verify_staged_store(&restored_demo, &id, &manifest)
+            .expect_err("restore verification must refuse missing schedule progress");
+        assert!(err.to_string().contains("schedule hourly"), "{err}");
         Ok(())
     }
 }

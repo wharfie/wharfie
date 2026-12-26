@@ -130,6 +130,10 @@ pub(crate) fn read_admission(
 ) -> Result<AdmissionSnapshot> {
     let handoff_count = handoff_count(db)?;
     if !table_exists(db, "admission")? {
+        ensure!(
+            handoff_count == 0,
+            "admission table is missing after revision handoff"
+        );
         return Ok(AdmissionSnapshot {
             state: "OPEN".into(),
             version: 0,
@@ -159,6 +163,10 @@ pub(crate) fn read_admission(
         )
         .optional()?;
     let Some(snapshot) = row else {
+        ensure!(
+            handoff_count == 0,
+            "admission row is missing after revision handoff"
+        );
         return Ok(AdmissionSnapshot {
             state: "OPEN".into(),
             version: 0,
@@ -244,6 +252,8 @@ pub fn admission_status(
     let managed_worker_epoch = inspect::read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
     let scan = inspect::scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
+    let (destination_status, destination_bound) =
+        inspect::check_destination_status(&tx, &identity.app_id)?;
     let runs_quiescent = scan.runs_quiescent();
     let authority_idle = authority.is_idle();
     let quiescent = runs_quiescent && authority_idle;
@@ -257,12 +267,17 @@ pub fn admission_status(
         Ok(reset) => (reset, None),
         Err(error) => (Default::default(), Some(format!("{error:#}"))),
     };
-    let ready_for_handoff = admission.state == "PAUSED" && quiescent && schedule_error.is_none();
+    let ready_for_handoff = admission.state == "PAUSED"
+        && quiescent
+        && schedule_error.is_none()
+        && inspect::destination_ready(destination_status);
     let mut recorded = authority.to_json(&identity.revision_id);
     recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
     let alive = inspect::worker_alive(&tx, &authority)?;
     recorded["workerAlive"] = json!(alive);
     recorded["managedWorkerActive"] = json!(alive && managed_worker_epoch == Some(authority.epoch));
+    recorded["destinationBound"] = json!(destination_bound);
+    recorded["destinationStatus"] = json!(destination_status);
     Ok(json!({
         "schemaVersion": 1,
         "kind": "wharfie.resident.admission-status",
@@ -325,9 +340,11 @@ impl Ledger {
             ],
         )?;
         let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
+        let (destination_status, _) = inspect::check_destination_status(&tx, &self.1.app_id)?;
         let ready_for_handoff = scan.runs_quiescent()
             && authority.is_idle()
-            && handoff::progress(&tx, &self.1.app_id, &authority.revision).is_ok();
+            && handoff::progress(&tx, &self.1.app_id, &authority.revision).is_ok()
+            && inspect::destination_ready(destination_status);
         tx.commit()?;
         Ok(json!({
             "schemaVersion": 1,
@@ -818,6 +835,75 @@ mod tests {
         let switched = candidate.handoff_revision("rev-1", 1, &[], &[])?;
         assert_eq!(switched["state"], "OPEN");
         assert!(switched["epoch"].as_i64().unwrap() > initial_epoch);
+        Ok(())
+    }
+
+    #[test]
+    fn operator_status_doctor_and_admission_agree_on_destination_and_schedule_blockers()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let v1 = Identity {
+            app_id: "ops-ready".into(),
+            revision_id: "rev-1".into(),
+        };
+        let v2 = Identity {
+            app_id: "ops-ready".into(),
+            revision_id: "rev-2".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, v1.clone(), true)?;
+        let epoch = db.acquire_worker(None)?;
+        let schedule = crate::Schedule {
+            id: "hourly".into(),
+            definition_id: "wsd_def".into(),
+            policy_id: "wap1_pol".into(),
+            workflow: "w".into(),
+            input: Value::Null,
+            coalesce: true,
+            run_at_login: false,
+            calendar: crate::calendar::Calendar::new("0 * * * *", None)?,
+        };
+        db.bind_schedules(epoch, &[schedule], 1_777_638_600_000)?;
+        db.request_stop(epoch)?;
+        db.release_worker(epoch)?;
+
+        // Stray unbound destination makes handoff fail -> every readiness surface must report false.
+        let stray = root.path().join("rust-demo/state-ops-ready.sqlite3");
+        std::fs::write(&stray, b"stray")?;
+        let paused = db.pause_admission(0)?;
+        assert_eq!(paused["quiescence"]["readyForHandoff"], false);
+        let adm = admission_status(root.path(), &v2, &[], 30)?;
+        assert_eq!(adm["recorded"]["destinationStatus"], "unbound");
+        assert_eq!(adm["quiescence"]["readyForHandoff"], false);
+        let status = inspect::operator_status(root.path(), &v1, 30)?;
+        assert_eq!(status["handoff"]["readyForHandoff"], false);
+        let (doc, healthy) =
+            inspect::doctor(root.path(), &v1, crate::HostHealth::default(), 30, false)?;
+        assert!(!healthy);
+        assert_eq!(doc["handoff"]["readyForHandoff"], false);
+        std::fs::remove_file(&stray)?;
+
+        // Removing schedule_cursors while OPEN must make doctor unhealthy (never exit 0)
+        // and fail closed on trigger_status.
+        db.resume_admission(1)?;
+        db.0.execute("DELETE FROM schedule_cursors", [])?;
+        let (doc, healthy) =
+            inspect::doctor(root.path(), &v1, crate::HostHealth::default(), 30, false)?;
+        assert!(!healthy);
+        assert!(
+            doc["issues"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("schedule-progress-error")),
+            "{doc}"
+        );
+        assert!(db.trigger_status().is_err());
+
+        // Dropping admission table after a recorded handoff must fail closed.
+        db.0.execute_batch(
+            "INSERT INTO revision_handoffs VALUES (2, 'rev-0', 'rev-1', 1, 10);
+             DROP TABLE admission;",
+        )?;
+        assert!(admission_status(root.path(), &v1, &[], 30).is_err());
         Ok(())
     }
 }

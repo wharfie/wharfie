@@ -295,8 +295,15 @@ pub(crate) fn unbound_is_unused(path: &Path, app: &str) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         found => found?,
     };
-    // As in `bind`, let SQLite roll back a hot journal first.
-    let db = open_state_rw(path)?;
+    // As in `bind`, let SQLite roll back a hot journal first and wait out
+    // concurrent commits, then lock down to read-only.
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(super::LOCK_WAIT)?;
+    let _: i64 = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+    db.execute_batch("PRAGMA query_only=ON;")?;
     if is_empty(&db)? {
         return Ok(true);
     }

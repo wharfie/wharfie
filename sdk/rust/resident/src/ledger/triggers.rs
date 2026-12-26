@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 
-pub(super) mod handoff;
+pub(crate) mod handoff;
 
 // Tables that a v4 store gets when the first worker with triggers starts, or
 // when it is handed to another revision. The binding lists each schedule of
@@ -98,7 +98,11 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
 fn has_tables(db: &Connection) -> Result<bool> {
     let bound = has_table(db, "schedule_binding")?;
     ensure!(
-        bound || (!has_table(db, "schedule_cursors")? && admission::handoff_count(db)? == 0),
+        bound
+            || (!has_table(db, "schedule_cursors")?
+                && !has_table(db, "schedule_logins")?
+                && !has_table(db, "schedule_login_receipts")?
+                && admission::handoff_count(db)? == 0),
         "the progress of the schedules is missing"
     );
     Ok(bound)
@@ -231,12 +235,29 @@ fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Resul
     Ok(())
 }
 
-/// Check the last login of a schedule. The schedule also remembers it apart
-/// from the logins, so that one which is missing is noticed.
+/// Check the login proof of one schedule. The receipt table is independent of
+/// `schedule_logins`, so any dropped or altered login row is noticed.
 fn verify_last_login(db: &Connection, id: &str, app_id: &str) -> Result<()> {
-    if !has_table(db, "schedule_login_receipts")? && !has_table(db, "schedule_logins")? {
+    let has_logins = has_table(db, "schedule_logins")?;
+    let has_receipts = has_table(db, "schedule_login_receipts")?;
+    if !has_logins && !has_receipts {
         return Ok(());
     }
+    ensure!(
+        has_logins && has_receipts,
+        "schedule {id}: its login is missing"
+    );
+    let logins: usize = db.query_row(
+        "SELECT count(*) FROM schedule_logins WHERE schedule_id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let receipts: usize = db.query_row(
+        "SELECT count(*) FROM schedule_login_receipts WHERE schedule_id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    ensure!(logins == receipts, "schedule {id}: its login is missing");
     let remembered: Option<String> = db
         .query_row(
             "SELECT name FROM schedule_login_receipts WHERE schedule_id=?1 ORDER BY rowid DESC LIMIT 1",
@@ -250,6 +271,32 @@ fn verify_last_login(db: &Connection, id: &str, app_id: &str) -> Result<()> {
         "schedule {id}: its last login is missing"
     );
     last.map_or(Ok(()), |login| verify_login(db, id, &login, app_id))
+}
+
+/// Check login proofs for every schedule that ever recorded a login, including
+/// schedules that were removed in an earlier revision and may later return.
+fn verify_all_logins(db: &Connection, app_id: &str) -> Result<()> {
+    let has_logins = has_table(db, "schedule_logins")?;
+    let has_receipts = has_table(db, "schedule_login_receipts")?;
+    if !has_logins && !has_receipts {
+        return Ok(());
+    }
+    ensure!(
+        has_logins && has_receipts,
+        "the login records of the schedules are missing"
+    );
+    let mut stmt = db.prepare(
+        "SELECT schedule_id FROM schedule_logins
+         UNION
+         SELECT schedule_id FROM schedule_login_receipts",
+    )?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        verify_last_login(db, &id, app_id)?;
+    }
+    Ok(())
 }
 
 /// Whether the latest run of a coalesced schedule still needs its worker or its
@@ -284,6 +331,17 @@ pub struct Observation<'a> {
     pub start: Option<(String, Request)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bind {
+    /// Schedules are bound and verified for this revision.
+    Bound,
+    /// Admission is paused before any worker ever bound schedules; wait to
+    /// activate them until admission reopens.
+    Paused,
+    /// This worker is draining and must not admit anything.
+    Draining,
+}
+
 pub enum Delivered {
     Started(String),
     /// This delivery already started a run from something else.
@@ -301,19 +359,23 @@ impl Run {
 }
 
 impl Ledger {
-    /// Find the progress of each declared schedule. Return false, without a
-    /// change, if this worker is draining.
+    /// Find the progress of each declared schedule. Return `Bind::Draining`
+    /// without a change if this worker is draining, or `Bind::Paused` without
+    /// a change if admission is paused before schedules have ever been bound.
     ///
     /// Only the first revision of a store begins its schedules here, because a
     /// handoff has already given each later one its progress. If any is missing
     /// that is an error: beginning again would silently skip every minute since.
-    pub fn bind_schedules(&mut self, epoch: i64, schedules: &[Schedule], now: u64) -> Result<bool> {
+    pub fn bind_schedules(&mut self, epoch: i64, schedules: &[Schedule], now: u64) -> Result<Bind> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let revision = &self.1.revision_id;
         if !running(&tx, epoch, revision)? {
-            return Ok(false);
+            return Ok(Bind::Draining);
         }
         let known = has_tables(&tx)?;
+        if !known && admission::is_paused(&tx)? {
+            return Ok(Bind::Paused);
+        }
         tx.execute_batch(SCHEMA)?;
         if known {
             ensure!(
@@ -330,7 +392,7 @@ impl Ledger {
             handoff::bind(&tx, revision, schedules)?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Bind::Bound)
     }
 
     /// Whether a worker of any revision has bound schedules in this store.
@@ -497,6 +559,7 @@ impl Ledger {
             has_tables(&tx)?,
             "no worker has observed this schedule, so it has no progress"
         );
+        handoff::progress(&tx, &self.1.app_id, &self.1.revision_id)?;
         let from = cursor(&tx, schedule, &self.1.revision_id)?;
         ensure_finished(&tx, schedule, &self.1.app_id)?;
         let horizon = minute(now).max(from.horizon);
@@ -561,6 +624,8 @@ impl Ledger {
         if !has_tables(&tx)? {
             return Ok(json!({"schedules": [], "webhooks": []}));
         }
+        let authority = admission::read_authority(&tx)?;
+        handoff::progress(&tx, &self.1.app_id, &authority.revision)?;
         let mut schedules = tx.prepare(
             "SELECT c.schedule_id, c.definition_id, c.boundary_ms, c.horizon_ms, c.observed_ms,
                  o.name, o.scheduled_ms, o.skipped, o.first_skipped_ms, o.last_skipped_ms
@@ -1423,6 +1488,94 @@ mod tests {
         assert_eq!(db.trigger_status()?["schedules"][0]["latest"], Value::Null);
         let worker = Worker::login(root.path(), &app, now, "wls1_a")?;
         assert_eq!(logins(&worker.db)?, [only(minute(now))]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_worker_does_not_activate_unbound_schedules_until_resumed() -> Result<()> {
+        let mut login = schedule("0 * * * *", "approval", "coalesce");
+        login["runAtLogin"] = json!(true);
+        let app = application(json!({
+            "hourly": schedule("0 * * * *", "work", "allow"),
+            "refresh": login,
+        }))?;
+        let root = tempfile::tempdir()?;
+        let mut operator = Ledger::open(root.path(), true)?;
+        operator.pause_admission(0)?;
+
+        let mut worker = Worker::login(root.path(), &app, START, "wls1_a")?;
+        worker.at(ONE)?;
+        assert!(
+            !worker.db.has_schedules()?,
+            "a paused worker must not bind schedules before admission reopens"
+        );
+        let next = Identity {
+            app_id: "effects".into(),
+            revision_id: "v2".into(),
+        };
+        let next_schedules = app.0.triggers("v2")?.schedules;
+        let status = admission::admission_status(root.path(), &next, &next_schedules, ONE)?;
+        assert_eq!(status["resetSchedules"], json!(["hourly", "refresh"]));
+
+        operator.resume_admission(1)?;
+        let reopened = ONE + HOUR + 5;
+        worker.at(reopened)?;
+        assert!(worker.db.has_schedules()?);
+        assert!(
+            worker.started("hourly")?.is_empty(),
+            "minutes during an unbound pause must not catch up on resume"
+        );
+        assert_eq!(logins(&worker.db)?, [only(ONE + HOUR)]);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_login_proofs_block_returning_handoff_reset_and_trigger_status() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        for (now, session) in [(START, "wls1_a"), (ONE, "wls1_b"), (ONE + HOUR, "wls1_c")] {
+            let mut worker = Worker::login(root.path(), &app, now, session)?;
+            approve(&mut worker.db)?;
+            worker.stop()?;
+        }
+
+        // Remove `refresh` in v2, then corrupt its retained login rows while absent.
+        let mut db = Ledger::open(root.path(), false)?;
+        db.pause_admission(0)?;
+        let v2 = Identity {
+            app_id: "effects".into(),
+            revision_id: "v2".into(),
+        };
+        let mut mid = Ledger::open_with_identity(root.path(), false, v2.clone(), false)?;
+        mid.handoff_revision("revision", 1, &[], &["refresh".into()])?;
+        mid.pause_admission(2)?;
+        mid.0.execute_batch("PRAGMA foreign_keys=OFF")?;
+        assert_eq!(
+            mid.0.execute(
+                "DELETE FROM schedule_logins WHERE session_id='wls1_b' AND mode='catch-up'",
+                []
+            )?,
+            1
+        );
+
+        let schedules = app.triggers()?.schedules;
+        let status = admission::admission_status(root.path(), &app.identity(), &schedules, ONE)?;
+        assert!(status["scheduleError"].as_str().is_some());
+        assert_eq!(status["quiescence"]["readyForHandoff"], false);
+        assert!(mid.trigger_status().is_err());
+        let err = db
+            .handoff_revision("v2", 3, &schedules, &["refresh".into()])
+            .expect_err("must refuse handoff with missing retained login proof");
+        assert!(err.to_string().contains("login is missing"), "{err}");
+
+        // Restore v1 directly to check `reset_schedule` also fails closed on missing login proof.
+        mid.0
+            .execute("UPDATE authority SET revision='revision' WHERE slot=1", [])?;
+        mid.0.execute(
+            "UPDATE schedule_binding SET revision='revision' WHERE slot=1",
+            [],
+        )?;
+        assert!(db.reset_schedule(&schedules[0], ONE + 2 * HOUR).is_err());
         Ok(())
     }
 }

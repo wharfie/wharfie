@@ -4,7 +4,7 @@
 use crate::{
     calendar::{Calendar, Due, MINUTE_MS, minute},
     host::{Host, Start},
-    ledger::{Delivered, Ledger, Observation},
+    ledger::{Bind, Delivered, Ledger, Observation},
     login,
     native::ids,
     now_ms,
@@ -71,6 +71,7 @@ pub(crate) struct Service<'a> {
     next: Option<Delivery>,
     /// Every schedule has decided every minute up to this one.
     decided: Option<u64>,
+    bound: bool,
     look: Instant,
     paused: bool,
 }
@@ -124,6 +125,7 @@ impl<'a> Service<'a> {
             listener: None,
             next: None,
             decided: None,
+            bound: false,
             look: Instant::now(),
             paused: false,
         })
@@ -160,11 +162,18 @@ impl<'a> Service<'a> {
     /// Find the progress of each schedule, and whether this login is part of it.
     pub fn bind(&mut self, db: &mut Ledger, epoch: i64, now: u64) -> Result<()> {
         let used = !self.schedules.is_empty() || !self.webhooks.is_empty() || db.has_schedules()?;
-        if used && !db.bind_schedules(epoch, &self.schedules, now)? {
-            // Somebody has already asked this worker to stop.
-            self.close();
-            return Ok(());
+        if used {
+            match db.bind_schedules(epoch, &self.schedules, now)? {
+                Bind::Bound => {}
+                Bind::Paused => return Ok(()),
+                Bind::Draining => {
+                    // Somebody has already asked this worker to stop.
+                    self.close();
+                    return Ok(());
+                }
+            }
         }
+        self.bound = true;
         if let Some(session) = &self.login {
             for schedule in self.schedules.iter().filter(|s| s.run_at_login) {
                 if !db.has_login(schedule, session)? {
@@ -220,24 +229,32 @@ impl<'a> Service<'a> {
         self.endpoint = None;
         self.schedules.clear();
         self.waiting.clear();
+        self.bound = true;
         if let Some(listener) = &mut self.listener {
             listener.close();
         }
     }
 
-    fn deliver(&self, db: &mut Ledger, epoch: i64, delivery: Delivery) {
+    fn deliver(&mut self, db: &mut Ledger, epoch: i64, delivery: Delivery) {
         let Delivery {
             webhook,
             id,
             input,
             reply,
         } = delivery;
-        let webhook = &self.webhooks[webhook];
-        let name = ids::webhook_delivery(&webhook.id, &id);
-        let start = Start::Workflow(webhook.workflow.clone(), input);
-        let request = self.host.prepare(&name, start);
-        let outcome =
-            request.and_then(|request| db.deliver(epoch, &webhook.id, &name, request, now_ms()?));
+        let webhook_id = self.webhooks[webhook].id.clone();
+        let workflow = self.webhooks[webhook].workflow.clone();
+        let name = ids::webhook_delivery(&webhook_id, &id);
+        let outcome = now_ms().and_then(|now| {
+            if !self.bound {
+                self.bind(db, epoch, now)?;
+                if !self.bound {
+                    return Ok(Delivered::Draining);
+                }
+            }
+            let request = self.host.prepare(&name, Start::Workflow(workflow, input))?;
+            db.deliver(epoch, &webhook_id, &name, request, now)
+        });
         // If the sender has gone, it can repeat this delivery.
         let _ = match outcome {
             Ok(Delivered::Started(run_id)) => reply.send(Answer::Started { name, run_id }),
@@ -247,7 +264,7 @@ impl<'a> Service<'a> {
             Err(error) => {
                 warn(format_args!(
                     "webhook {}: not admitted: {error:#}",
-                    webhook.id
+                    webhook_id
                 ));
                 Ok(())
             }
@@ -256,6 +273,12 @@ impl<'a> Service<'a> {
 
     /// Decide every minute until `now` for each schedule.
     pub fn observe(&mut self, db: &mut Ledger, epoch: i64, now: u64) -> Result<()> {
+        if !self.bound {
+            self.bind(db, epoch, now)?;
+            if !self.bound {
+                return Ok(());
+            }
+        }
         let through = minute(now);
         let decided = self.decided.is_some_and(|minute| minute >= through);
         if self.schedules.is_empty() || (decided && self.waiting.is_empty()) {
@@ -359,4 +382,104 @@ pub(crate) fn is_full(error: &anyhow::Error) -> bool {
         .chain()
         .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
         .any(|cause| cause.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Identity, Runner,
+        ledger::{Request, identify},
+        native::manifest::Manifest,
+    };
+    use serde_json::json;
+    use std::{path::Path, sync::mpsc};
+
+    struct HookApp(Manifest);
+
+    impl Host for HookApp {
+        fn identity(&self) -> Identity {
+            Identity {
+                app_id: "effects".into(),
+                revision_id: "revision".into(),
+            }
+        }
+
+        fn prepare(&self, name: &str, start: Start) -> Result<Request> {
+            let Start::Workflow(id, input) = start else {
+                anyhow::bail!("expected a workflow");
+            };
+            self.0.start_workflow("revision", name, &id, input)
+        }
+
+        fn triggers(&self) -> Result<Triggers> {
+            self.0.triggers("revision")
+        }
+
+        fn runner(&self, _: &Path) -> Result<Box<dyn Runner>> {
+            unreachable!()
+        }
+
+        fn evidence(&self, _: &Path) -> Result<Value> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_webhook_delivery_binds_only_after_an_unbound_pause_resumes() -> Result<()> {
+        let manifest = json!({
+            "kind": "wharfie.native-app",
+            "schemaVersion": 1,
+            "app": {"id": "effects"},
+            "activities": {"a": {}},
+            "workflows": {"work": {"steps": [{"id": "approve", "kind": "signal"}]}},
+            "webhooks": {"alerts": {"workflow": "work"}},
+        });
+        let app = HookApp(Manifest::parse(&manifest.to_string(), ["a"].into_iter())?);
+        identify(app.identity());
+        let root = tempfile::tempdir()?;
+        let mut operator = Ledger::open(root.path(), true)?;
+        operator.pause_admission(0)?;
+
+        let mut db = Ledger::open(root.path(), false)?;
+        let epoch = db.acquire_worker(None)?;
+        let mut service = Service::open(&app, false)?;
+        service.bind(&mut db, epoch, now_ms()?)?;
+        assert!(!db.has_schedules()?);
+
+        // While paused and unbound, a delivery gets 503 (dropped reply) and creates no trigger tables.
+        let send = |service: &mut Service<'_>, db: &mut Ledger, id: &str, input: Value| {
+            let (reply, rx) = mpsc::channel();
+            service.deliver(
+                db,
+                epoch,
+                Delivery {
+                    webhook: 0,
+                    id: id.into(),
+                    input,
+                    reply,
+                },
+            );
+            rx.recv().ok()
+        };
+        assert!(send(&mut service, &mut db, "d1", json!(1)).is_none());
+        assert!(!db.has_schedules()?);
+
+        // Immediately on resume (before any observe tick), a delivery binds and commits.
+        operator.resume_admission(1)?;
+        let Some(Answer::Started { name, .. }) = send(&mut service, &mut db, "d1", json!(1)) else {
+            anyhow::bail!("expected accepted delivery after resume");
+        };
+        assert!(db.has_schedules()?);
+        assert!(matches!(
+            send(&mut service, &mut db, "d1", json!(1)),
+            Some(Answer::Started { name: same, .. }) if same == name
+        ));
+        assert!(matches!(
+            send(&mut service, &mut db, "d1", json!(2)),
+            Some(Answer::Conflict)
+        ));
+        assert_eq!(db.trigger_status()?["webhooks"][0]["started"], 1);
+        Ok(())
+    }
 }

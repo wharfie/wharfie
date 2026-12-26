@@ -4,7 +4,7 @@
 //! For any other, the operator has to say that it begins again, or that it is
 //! gone. The handoff publishes all of that with the new revision or changes
 //! nothing, so there is no revision whose progress is only found out later.
-use super::{Cursor, SCHEMA, has_tables, latest, verify_last_login};
+use super::{Cursor, SCHEMA, has_tables, latest, verify_all_logins};
 use crate::{calendar::minute, triggers::Schedule};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,11 +16,7 @@ type Progress = BTreeMap<String, (String, Cursor)>;
 /// Find the progress of every schedule that `revision` declares. The binding
 /// lists them, so that a missing one is noticed by a revision that never
 /// declared it. A store in which no worker observed a schedule has none.
-pub(in crate::ledger) fn progress(
-    db: &Connection,
-    app_id: &str,
-    revision: &str,
-) -> Result<Progress> {
+pub(crate) fn progress(db: &Connection, app_id: &str, revision: &str) -> Result<Progress> {
     if !has_tables(db)? {
         return Ok(Progress::new());
     }
@@ -40,7 +36,6 @@ pub(in crate::ledger) fn progress(
     let progress = declared
         .into_iter()
         .map(|(id, policy)| {
-            verify_last_login(db, &id, app_id)?;
             let cursor = db
                 .query_row(
                     "SELECT boundary_ms, horizon_ms, observed_ms FROM schedule_cursors
@@ -70,6 +65,7 @@ pub(in crate::ledger) fn progress(
         count == progress.len(),
         "a schedule is missing from its binding"
     );
+    verify_all_logins(db, app_id)?;
     Ok(progress)
 }
 

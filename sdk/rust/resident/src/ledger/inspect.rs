@@ -234,15 +234,16 @@ impl RunScan {
 /// Whether nothing in this store holds up another revision. That one may still
 /// have to name schedules.
 fn ready_for_handoff(
-    db: &Connection,
-    app_id: &str,
-    authority: &AuthoritySnapshot,
     admission: &AdmissionSnapshot,
     quiescent: bool,
+    schedule_ok: bool,
+    destination_status: &str,
 ) -> bool {
-    admission.state == "PAUSED"
-        && quiescent
-        && handoff::progress(db, app_id, &authority.revision).is_ok()
+    admission.state == "PAUSED" && quiescent && schedule_ok && destination_ready(destination_status)
+}
+
+pub(crate) fn destination_ready(status: &str) -> bool {
+    matches!(status, "none" | "verified")
 }
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
@@ -514,7 +515,10 @@ pub fn list_runs(root: &Path, identity: &Identity, query: &ListQuery) -> Result<
     }))
 }
 
-fn check_destination_status(tx: &Connection, app_id: &str) -> Result<(&'static str, bool)> {
+pub(crate) fn check_destination_status(
+    tx: &Connection,
+    app_id: &str,
+) -> Result<(&'static str, bool)> {
     let state_path = destination::state_path_for(tx, app_id)?;
     let Some(store_id) = destination::bound_store_id(tx)? else {
         // A live worker may be creating it right now.
@@ -555,6 +559,7 @@ fn build_next_steps(
     admission: &AdmissionSnapshot,
     scan: &RunScan,
     destination_status: &str,
+    schedule_ok: bool,
 ) -> Vec<Value> {
     let mut steps = Vec::new();
     if let Some(first) = scan.blockers.first()
@@ -622,6 +627,13 @@ fn build_next_steps(
             "argv": Value::Null,
         }));
     }
+    if !schedule_ok {
+        steps.push(json!({
+            "code": "check-schedules",
+            "message": "Schedule progress failed verification; inspect admission status before resuming or handoff.",
+            "argv": ["admission", "status"],
+        }));
+    }
     steps
 }
 
@@ -677,17 +689,19 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
     let admission = read_admission(&tx, &authority)?;
     let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
+    let schedule_ok = handoff::progress(&tx, &identity.app_id, &authority.revision).is_ok();
     let runs_quiescent = scan.runs_quiescent();
     let authority_idle = authority.is_idle();
     let quiescent = runs_quiescent && authority_idle;
     let ready_for_handoff =
-        ready_for_handoff(&tx, &identity.app_id, &authority, &admission, quiescent);
+        ready_for_handoff(&admission, quiescent, schedule_ok, destination_status);
     let next_steps = build_next_steps(
         &identity.revision_id,
         &authority,
         &admission,
         &scan,
         destination_status,
+        schedule_ok,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
     let alive = worker_alive(&tx, &authority)?;
@@ -812,6 +826,7 @@ pub fn doctor(
     let admission = read_admission(&tx, &authority)?;
     let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
+    let schedule_ok = handoff::progress(&tx, &identity.app_id, &authority.revision).is_ok();
     let (attempt_transcripts, attempt_other) = count_attempt_entries(root);
 
     let mut issues: Vec<&'static str> = Vec::new();
@@ -825,6 +840,9 @@ pub fn doctor(
         issues.push("destination-error");
     } else if destination_status == "unbound" {
         issues.push("unbound-destination");
+    }
+    if !schedule_ok {
+        issues.push("schedule-progress-error");
     }
     if authority.revision != identity.revision_id {
         issues.push("revision-mismatch");
@@ -863,13 +881,14 @@ pub fn doctor(
     let authority_idle = authority.is_idle();
     let quiescent = runs_quiescent && authority_idle;
     let ready_for_handoff =
-        ready_for_handoff(&tx, &identity.app_id, &authority, &admission, quiescent);
+        ready_for_handoff(&admission, quiescent, schedule_ok, destination_status);
     let next_steps = build_next_steps(
         &identity.revision_id,
         &authority,
         &admission,
         &scan,
         destination_status,
+        schedule_ok,
     );
     let mut recorded = authority.to_json(&identity.revision_id);
     recorded["workerAlive"] = json!(alive);
