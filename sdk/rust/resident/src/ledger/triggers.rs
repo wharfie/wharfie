@@ -12,10 +12,15 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 
-// Tables that a v4 store gets when the first worker with triggers starts.
+pub(super) mod handoff;
+
+// Tables that a v4 store gets when the first worker with triggers starts, or
+// when it is handed to another revision. The binding lists each schedule of
+// the selected revision with its policy.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS schedule_binding (
-        slot INTEGER PRIMARY KEY CHECK (slot=1), revision TEXT NOT NULL
+        slot INTEGER PRIMARY KEY CHECK (slot=1), revision TEXT NOT NULL,
+        schedules TEXT NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS schedule_cursors (
         schedule_id TEXT PRIMARY KEY, revision TEXT NOT NULL,
@@ -91,7 +96,12 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
 }
 
 fn has_tables(db: &Connection) -> Result<bool> {
-    has_table(db, "schedule_binding")
+    let bound = has_table(db, "schedule_binding")?;
+    ensure!(
+        bound || (!has_table(db, "schedule_cursors")? && admission::handoff_count(db)? == 0),
+        "the progress of the schedules is missing"
+    );
+    Ok(bound)
 }
 
 /// How far one schedule has come.
@@ -224,6 +234,9 @@ fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Resul
 /// Check the last login of a schedule. The schedule also remembers it apart
 /// from the logins, so that one which is missing is noticed.
 fn verify_last_login(db: &Connection, id: &str, app_id: &str) -> Result<()> {
+    if !has_table(db, "schedule_login_receipts")? && !has_table(db, "schedule_logins")? {
+        return Ok(());
+    }
     let remembered: Option<String> = db
         .query_row(
             "SELECT name FROM schedule_login_receipts WHERE schedule_id=?1 ORDER BY rowid DESC LIMIT 1",
@@ -288,91 +301,36 @@ impl Run {
 }
 
 impl Ledger {
-    /// Give each declared schedule its progress, and return the IDs of those
-    /// that start afresh because their definition changed. Return nothing, and
-    /// change nothing, if this worker is draining.
+    /// Find the progress of each declared schedule. Return false, without a
+    /// change, if this worker is draining.
     ///
-    /// A new schedule begins now. The first worker of another revision keeps
-    /// the progress of each definition that is the same as before. After that,
-    /// progress that is missing is an error: beginning again would silently
-    /// skip every minute since.
-    pub fn bind_schedules(
-        &mut self,
-        epoch: i64,
-        schedules: &[Schedule],
-        now: u64,
-    ) -> Result<Option<Vec<String>>> {
+    /// Only the first revision of a store begins its schedules here, because a
+    /// handoff has already given each later one its progress. If any is missing
+    /// that is an error: beginning again would silently skip every minute since.
+    pub fn bind_schedules(&mut self, epoch: i64, schedules: &[Schedule], now: u64) -> Result<bool> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let revision = &self.1.revision_id;
         if !running(&tx, epoch, revision)? {
-            return Ok(None);
+            return Ok(false);
         }
+        let known = has_tables(&tx)?;
         tx.execute_batch(SCHEMA)?;
-        for schedule in schedules {
-            verify_last_login(&tx, &schedule.id, &self.1.app_id)?;
-        }
-        let bound: Option<String> = tx
-            .query_row("SELECT revision FROM schedule_binding", [], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if bound.as_ref() == Some(revision) {
+        if known {
+            ensure!(
+                handoff::review(&tx, &self.1.app_id, revision, schedules)?.is_empty(),
+                "the progress of the schedules does not match this revision"
+            );
             for schedule in schedules {
                 cursor(&tx, schedule, revision)?;
             }
-            return Ok(Some(vec![]));
+        } else {
+            for schedule in schedules {
+                handoff::begin(&tx, schedule, (revision, epoch), now)?;
+            }
+            handoff::bind(&tx, revision, schedules)?;
         }
-        let mut changed = Vec::new();
-        for schedule in schedules {
-            let previous: Option<(String, u64, u64)> = tx
-                .query_row(
-                    "SELECT policy_id, horizon_ms, observed_ms
-                     FROM schedule_cursors WHERE schedule_id=?1",
-                    [&schedule.id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            ensure_finished(&tx, schedule, &self.1.app_id)?;
-            let (horizon, observed) = match previous {
-                Some((policy, horizon, observed)) if policy == schedule.policy_id => {
-                    (horizon, observed)
-                }
-                previous => {
-                    if previous.is_some() {
-                        changed.push(schedule.id.clone());
-                    }
-                    // Even a clock that went back can't repeat an occurrence.
-                    let (_, horizon, observed) = previous.unwrap_or_default();
-                    let last = latest(&tx, &schedule.id)?.map_or(0, |(_, minute)| minute);
-                    (minute(now).max(horizon).max(last), now.max(observed))
-                }
-            };
-            tx.execute(
-                "INSERT OR REPLACE INTO schedule_cursors(schedule_id, revision, definition_id,
-                     policy_id, boundary_ms, horizon_ms, observed_ms, epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
-                params![
-                    schedule.id,
-                    revision,
-                    schedule.definition_id,
-                    schedule.policy_id,
-                    horizon,
-                    observed,
-                    epoch
-                ],
-            )?;
-        }
-        // If a later revision declares one of these again, it is a new one.
-        tx.execute(
-            "DELETE FROM schedule_cursors WHERE revision!=?1",
-            [revision],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schedule_binding VALUES (1, ?1)",
-            [revision],
-        )?;
         tx.commit()?;
-        Ok(Some(changed))
+        Ok(true)
     }
 
     /// Whether a worker of any revision has bound schedules in this store.
@@ -606,7 +564,8 @@ impl Ledger {
         let mut schedules = tx.prepare(
             "SELECT c.schedule_id, c.definition_id, c.boundary_ms, c.horizon_ms, c.observed_ms,
                  o.name, o.scheduled_ms, o.skipped, o.first_skipped_ms, o.last_skipped_ms
-             FROM schedule_cursors c LEFT JOIN schedule_occurrences o
+             FROM schedule_cursors c JOIN schedule_binding b ON b.revision=c.revision
+             LEFT JOIN schedule_occurrences o
                  ON o.schedule_id=c.schedule_id AND o.scheduled_ms=(
                      SELECT max(scheduled_ms) FROM schedule_occurrences
                      WHERE schedule_id=c.schedule_id)
@@ -777,7 +736,9 @@ mod tests {
             let expected = status["epoch"].as_i64();
             let epoch = db.acquire_worker(expected.filter(|_| status["status"] != "IDLE"))?;
             // Also without triggers, because some tests only deliver.
-            db.bind_schedules(epoch, &service.schedules, now)?;
+            if service.schedules.is_empty() {
+                db.bind_schedules(epoch, &[], now)?;
+            }
             service.bind(&mut db, epoch, now)?;
             service.observe(&mut db, epoch, now)?;
             Ok(Self { db, epoch, service })
@@ -942,17 +903,17 @@ mod tests {
             revision_id: "v2".into(),
         };
         let mut new = Ledger::open_with_identity(root.path(), false, candidate, false)?;
-        new.handoff_revision("revision", 1)?;
+        let next = app.0.triggers("v2")?.schedules;
+        new.handoff_revision("revision", 1, &next, &[])?;
         // A stale reset must fail even before the new worker rebinds.
         assert!(original.reset_schedule(&schedules[0], ONE).is_err());
         let epoch = new.acquire_worker(None)?;
-        let next = app.0.triggers("v2")?.schedules;
         new.bind_schedules(epoch, &next, ONE)?;
         assert_eq!(new.cursor(&next[0])?.horizon, START);
         new.pause_admission(2)?;
         new.request_stop(epoch)?;
         new.release_worker(epoch)?;
-        original.handoff_revision("v2", 3)?;
+        original.handoff_revision("v2", 3, &schedules, &[])?;
 
         let mut worker = Worker::start(root.path(), &app, ONE + HOUR)?;
         assert_eq!(worker.started("hourly")?, [(ONE + HOUR, 1)]);
@@ -1092,79 +1053,6 @@ mod tests {
     }
 
     #[test]
-    fn another_revision_keeps_only_the_progress_of_the_same_definition() -> Result<()> {
-        let app = application(json!({
-            "changed": schedule("0 * * * *", "work", "allow"),
-            "new": schedule("0 * * * *", "work", "allow"),
-            "same": schedule("0 * * * *", "approval", "coalesce"),
-        }))?;
-        let root = tempfile::tempdir()?;
-        let mut worker = Worker::start(root.path(), &app, START)?;
-        worker.at(ONE)?;
-        let mut db = worker.stop()?;
-        // Leave what an older revision would have left. It had one more.
-        db.0.execute_batch(
-            "UPDATE schedule_binding SET revision='older';
-             DELETE FROM schedule_cursors WHERE schedule_id='new';
-             UPDATE schedule_cursors SET revision='older', definition_id='older';
-             UPDATE schedule_cursors SET policy_id='other' WHERE schedule_id='changed';
-             INSERT INTO schedule_cursors SELECT 'removed', revision, definition_id, policy_id,
-                 boundary_ms, horizon_ms, observed_ms, epoch
-                 FROM schedule_cursors WHERE schedule_id='same';",
-        )?;
-        let schedules = app.triggers()?.schedules;
-        let now = ONE + 2 * HOUR + MINUTE;
-        let epoch = db.acquire_worker(None)?;
-        let error = db.bind_schedules(epoch, &schedules, now).unwrap_err();
-        assert!(error.to_string().contains("must finish"), "{error}");
-        // Neither schedule was bound, since all of them are or none is.
-        assert!(db.cursor(&schedules[0]).is_err());
-
-        let name = ids::occurrence("effects", "same", ONE);
-        db.signal(&name, "approve", "go", Value::Null)?;
-        // Handoff retains the original revision on the completed run.
-        let older = "UPDATE runs SET request=json_set(request, '$.revisionId', 'older')";
-        db.0.execute(older, [])?;
-        assert_eq!(
-            Ledger::inspect(root.path(), &name)?.request.revision_id,
-            "older"
-        );
-        let changed = db.bind_schedules(epoch, &schedules, now)?;
-        assert_eq!(changed.context("running")?, ["changed"]);
-        for schedule in &schedules {
-            let expected = if schedule.id == "same" {
-                ONE
-            } else {
-                minute(now)
-            };
-            assert_eq!(db.cursor(schedule)?.horizon, expected, "{}", schedule.id);
-        }
-        let mut service = Service::open(&app, false)?;
-        service.observe(&mut db, epoch, now)?;
-        let caught_up = [(ONE, 0), (ONE + 2 * HOUR, 1)];
-        assert_eq!(started(&db, "same")?, caught_up);
-        assert_eq!(started(&db, "changed")?, [(ONE, 0)]);
-        let status = db.trigger_status()?;
-        assert_eq!(status["schedules"].as_array().map(Vec::len), Some(3));
-
-        // From now on this revision has progress that it must not lose.
-        assert_eq!(db.bind_schedules(epoch, &schedules, now)?, Some(vec![]));
-        db.0.execute("DELETE FROM schedule_cursors WHERE schedule_id='new'", [])?;
-        let error = db.bind_schedules(epoch, &schedules, now).unwrap_err();
-        assert!(error.to_string().contains("schedule new"), "{error}");
-
-        // An operator can still reset a schedule whose last run is older.
-        let name = ids::occurrence("effects", "same", ONE + 2 * HOUR);
-        db.signal(&name, "approve", "go-2", Value::Null)?;
-        db.0.execute(older, [])?;
-        db.request_stop(epoch)?;
-        db.release_worker(epoch)?;
-        db.reset_schedule(&schedules[2], now + HOUR)?;
-        assert_eq!(db.cursor(&schedules[2])?.horizon, minute(now + HOUR));
-        Ok(())
-    }
-
-    #[test]
     fn too_long_an_absence_is_refused_until_the_operator_resets_it() -> Result<()> {
         let app = application(json!({"leap": schedule("0 0 29 2 *", "work", "allow")}))?;
         let root = tempfile::tempdir()?;
@@ -1289,13 +1177,16 @@ mod tests {
 
         // Neither an upgrade nor a reset makes it another login.
         approve(&mut worker.db)?;
-        let db = worker.stop()?;
-        db.0.execute_batch(
-            "UPDATE schedule_binding SET revision='older';
-             UPDATE schedule_cursors SET revision='older', definition_id='older';
-             UPDATE schedule_logins SET revision='older';
-             UPDATE runs SET request=json_set(request, '$.revisionId', 'older');",
-        )?;
+        let mut db = worker.stop()?;
+        db.pause_admission(0)?;
+        let next = Identity {
+            app_id: "effects".into(),
+            revision_id: "v2".into(),
+        };
+        let mut candidate = Ledger::open_with_identity(root.path(), false, next, false)?;
+        candidate.handoff_revision("revision", 1, &app.0.triggers("v2")?.schedules, &[])?;
+        candidate.pause_admission(2)?;
+        db.handoff_revision("v2", 3, &app.triggers()?.schedules, &[])?;
         let worker = Worker::login(root.path(), &app, ONE + HOUR + 2, session)?;
         assert_eq!(runs(&worker.db)?, 2);
         let mut db = worker.stop()?;
@@ -1512,19 +1403,26 @@ mod tests {
     fn a_store_without_logins_gets_them_with_its_next_revision() -> Result<()> {
         let app = application(refresh("0 * * * *"))?;
         let root = tempfile::tempdir()?;
-        let mut worker = Worker::login(root.path(), &app, START, "wls1_a")?;
-        approve(&mut worker.db)?;
-        let mut db = worker.stop()?;
-        // What the revision before runAtLogin left behind.
-        db.0.execute_batch(
-            "PRAGMA foreign_keys=OFF; DROP TABLE schedule_login_receipts; DROP TABLE schedule_logins;
-             DELETE FROM pending; DELETE FROM deliveries; DELETE FROM events; DELETE FROM runs;
-             UPDATE schedule_binding SET revision='older';
-             UPDATE schedule_cursors SET revision='older', policy_id='older';",
-        )?;
+        let old = Identity {
+            app_id: "effects".into(),
+            revision_id: "older".into(),
+        };
+        let mut previous = Ledger::open_with_identity(root.path(), true, old, false)?;
+        let epoch = previous.acquire_worker(None)?;
+        previous.bind_schedules(epoch, &[], START)?;
+        previous.request_stop(epoch)?;
+        previous.release_worker(epoch)?;
+        previous
+            .0
+            .execute_batch("DROP TABLE schedule_login_receipts; DROP TABLE schedule_logins;")?;
+        previous.pause_admission(0)?;
+        let mut db = Ledger::open_with_identity(root.path(), false, app.identity(), false)?;
+        let schedules = app.triggers()?.schedules;
+        db.handoff_revision("older", 1, &schedules, &["refresh".into()])?;
+        let now = db.cursor(&schedules[0])?.observed;
         assert_eq!(db.trigger_status()?["schedules"][0]["latest"], Value::Null);
-        let worker = Worker::login(root.path(), &app, ONE + 1, "wls1_a")?;
-        assert_eq!(logins(&worker.db)?, [only(ONE)]);
+        let worker = Worker::login(root.path(), &app, now, "wls1_a")?;
+        assert_eq!(logins(&worker.db)?, [only(minute(now))]);
         Ok(())
     }
 }

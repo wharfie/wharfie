@@ -39,7 +39,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie admission status [--json]
 <app> wharfie admission pause --if-version VERSION [--json]
 <app> wharfie admission resume --if-version VERSION [--json]
-<app> wharfie admission handoff --from-revision REV --if-version VERSION [--json]
+<app> wharfie admission handoff --from-revision REV --if-version VERSION [--reset-schedule ID...] [--json]
 <app> wharfie backup --file PATH --confirm-stopped --confirm-sensitive-output [--json]
 <app> wharfie restore --file PATH --manifest-sha256 SHA256 --confirm-source-fenced [--json]
 <app> wharfie resume --name NAME --takeover EPOCH

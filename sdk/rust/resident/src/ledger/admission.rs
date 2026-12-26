@@ -1,8 +1,8 @@
 //! Quiescent revision admission control and handoff for upgrades and rollback.
 //! Auxiliary tables are created via `CREATE TABLE IF NOT EXISTS`, preserving
 //! `PRAGMA user_version = 4` and keeping all prior run history immutable.
-use super::{Ledger, destination, inspect};
-use crate::host::Identity;
+use super::{Ledger, destination, inspect, triggers::handoff};
+use crate::{host::Identity, triggers::Schedule};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
@@ -117,15 +117,18 @@ pub(crate) fn read_authority(db: &Connection) -> Result<AuthoritySnapshot> {
     Ok(authority)
 }
 
+pub(super) fn handoff_count(db: &Connection) -> Result<usize> {
+    if !table_exists(db, "revision_handoffs")? {
+        return Ok(0);
+    }
+    Ok(db.query_row("SELECT count(*) FROM revision_handoffs", [], |r| r.get(0))?)
+}
+
 pub(crate) fn read_admission(
     db: &Connection,
     authority: &AuthoritySnapshot,
 ) -> Result<AdmissionSnapshot> {
-    let handoff_count = if table_exists(db, "revision_handoffs")? {
-        db.query_row("SELECT count(*) FROM revision_handoffs", [], |r| r.get(0))?
-    } else {
-        0
-    };
+    let handoff_count = handoff_count(db)?;
     if !table_exists(db, "admission")? {
         return Ok(AdmissionSnapshot {
             state: "OPEN".into(),
@@ -192,7 +195,14 @@ pub(crate) fn is_paused(db: &Connection) -> Result<bool> {
     Ok(admission.state == "PAUSED")
 }
 
-pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<Value> {
+/// Inspect a store for this revision, which has these schedules. For another
+/// revision than the selected one, that includes what its handoff has to name.
+pub fn admission_status(
+    root: &Path,
+    identity: &Identity,
+    schedules: &[Schedule],
+    now_ms: u64,
+) -> Result<Value> {
     let Some(mut ledger) = inspect::open_read_only_app_for(root, identity)? else {
         return Ok(json!({
             "schemaVersion": 1,
@@ -209,6 +219,8 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
             "previousRevisionId": Value::Null,
             "handoffCount": 0,
             "updatedAtUnixMs": 0,
+            "resetSchedules": [],
+            "scheduleError": Value::Null,
             "recorded": Value::Null,
             "quiescence": {
                 "quiescent": true,
@@ -235,7 +247,17 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
     let runs_quiescent = scan.runs_quiescent();
     let authority_idle = authority.is_idle();
     let quiescent = runs_quiescent && authority_idle;
-    let ready_for_handoff = admission.state == "PAUSED" && quiescent;
+    // A diagnosis must not fail because of what it finds.
+    let review = if authority.revision == identity.revision_id {
+        handoff::progress(&tx, &identity.app_id, &authority.revision).map(|_| Default::default())
+    } else {
+        handoff::review(&tx, &identity.app_id, &authority.revision, schedules)
+    };
+    let (reset, schedule_error) = match review {
+        Ok(reset) => (reset, None),
+        Err(error) => (Default::default(), Some(format!("{error:#}"))),
+    };
+    let ready_for_handoff = admission.state == "PAUSED" && quiescent && schedule_error.is_none();
     let mut recorded = authority.to_json(&identity.revision_id);
     recorded["managedWorkerEpoch"] = json!(managed_worker_epoch);
     let alive = inspect::worker_alive(&tx, &authority)?;
@@ -256,6 +278,8 @@ pub fn admission_status(root: &Path, identity: &Identity, now_ms: u64) -> Result
         "previousRevisionId": admission.previous_revision,
         "handoffCount": admission.handoff_count,
         "updatedAtUnixMs": admission.updated_ms,
+        "resetSchedules": reset,
+        "scheduleError": schedule_error,
         "recorded": recorded,
         "quiescence": scan.quiescence_json(&authority, ready_for_handoff),
     }))
@@ -301,7 +325,9 @@ impl Ledger {
             ],
         )?;
         let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
-        let ready_for_handoff = scan.runs_quiescent() && authority.is_idle();
+        let ready_for_handoff = scan.runs_quiescent()
+            && authority.is_idle()
+            && handoff::progress(&tx, &self.1.app_id, &authority.revision).is_ok();
         tx.commit()?;
         Ok(json!({
             "schemaVersion": 1,
@@ -340,6 +366,7 @@ impl Ledger {
             current.paused_revision.as_deref() == Some(self.1.revision_id.as_str()),
             "paused revision does not match this executable"
         );
+        handoff::progress(&tx, &self.1.app_id, &authority.revision)?;
         let next_version = current
             .version
             .checked_add(1)
@@ -376,10 +403,16 @@ impl Ledger {
     /// Bumps `authority.epoch` in addition to replacing `authority.revision` so
     /// every stale writer from earlier epochs (including on a later rollback)
     /// remains permanently fenced, while all historical runs stay immutable.
+    ///
+    /// Each of `schedules` that `from_revision` had with the same definition
+    /// carries on from its last minute. `reset` must name every other one, and
+    /// each that is gone.
     pub fn handoff_revision(
         &mut self,
         from_revision: &str,
         expected_version: u64,
+        schedules: &[Schedule],
+        reset: &[String],
     ) -> Result<Value> {
         ensure!(!from_revision.is_empty(), "expected --from-revision");
         ensure!(
@@ -453,6 +486,15 @@ impl Ledger {
                 |r| r.get(0),
             )
             .context("authority changed concurrently during revision handoff")?;
+        let reset = handoff::hand_off(
+            &tx,
+            &self.1.app_id,
+            from_revision,
+            (&self.1.revision_id, next_epoch),
+            schedules,
+            reset,
+            now,
+        )?;
         let next_version = current
             .version
             .checked_add(1)
@@ -504,6 +546,7 @@ impl Ledger {
             "pausedRevisionId": Value::Null,
             "previousRevisionId": from_revision,
             "handoffCount": next_handoff_count,
+            "resetSchedules": reset,
             "updatedAtUnixMs": now,
             "recorded": next_authority.to_json(&self.1.revision_id),
             "quiescence": scan.quiescence_json(&next_authority, false),
@@ -565,7 +608,7 @@ mod tests {
                 .is_err()
         );
         let mut v2_handoff = Ledger::open_with_identity(root.path(), false, v2.clone(), false)?;
-        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        assert!(v2_handoff.handoff_revision("rev-1", 1, &[], &[]).is_err());
 
         // Drain the queued run on v1 while paused.
         let old_epoch = v1_old.acquire_worker(None)?;
@@ -573,7 +616,7 @@ mod tests {
             anyhow::bail!("expected ready run")
         };
         // Handoff must refuse while STARTED and while worker is RUNNING.
-        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        assert!(v2_handoff.handoff_revision("rev-1", 1, &[], &[]).is_err());
         v1_old.commit(
             &mut session,
             Event::Completed {
@@ -583,13 +626,13 @@ mod tests {
             100,
         )?;
         // Still refused while worker is RUNNING with 0 pending runs.
-        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        assert!(v2_handoff.handoff_revision("rev-1", 1, &[], &[]).is_err());
         v1_old.request_stop(old_epoch)?;
-        assert!(v2_handoff.handoff_revision("rev-1", 1).is_err());
+        assert!(v2_handoff.handoff_revision("rev-1", 1, &[], &[]).is_err());
         v1_old.release_worker(old_epoch)?;
 
         // Quiescent and IDLE: handoff succeeds and bumps epoch.
-        let switched = v2_handoff.handoff_revision("rev-1", 1)?;
+        let switched = v2_handoff.handoff_revision("rev-1", 1, &[], &[])?;
         assert_eq!(switched["version"], 2);
         assert_eq!(switched["epoch"], old_epoch + 1);
         let user_version: i64 = v2_handoff
@@ -639,7 +682,7 @@ mod tests {
         // Roll back rev-2 -> rev-1 and verify old v1 epoch and v2 handles are both fenced.
         v2_worker.pause_admission(2)?;
         let mut v1_rollback = Ledger::open_with_identity(root.path(), false, v1.clone(), false)?;
-        let rolled = v1_rollback.handoff_revision("rev-2", 3)?;
+        let rolled = v1_rollback.handoff_revision("rev-2", 3, &[], &[])?;
         assert_eq!(rolled["version"], 4);
         assert!(rolled["epoch"].as_i64().unwrap() > s2.run.epoch);
 
@@ -706,7 +749,7 @@ mod tests {
         db.pause_admission(0)?;
         let mut candidate = Ledger::open_with_identity(root.path(), false, v2, false)?;
         let err = candidate
-            .handoff_revision("rev-1", 1)
+            .handoff_revision("rev-1", 1, &[], &[])
             .expect_err("must refuse handoff with UNCERTAIN run");
         assert!(err.to_string().contains("uncertain=1"), "{err}");
         Ok(())
@@ -750,11 +793,11 @@ mod tests {
         db.0.execute("INSERT INTO writers VALUES ('done', 'pages', 1)", [])?;
         db.0.execute("INSERT INTO managed_worker VALUES (1, ?1)", [initial_epoch])?;
 
-        assert!(admission_status(root.path(), &v2, 30).is_err());
+        assert!(admission_status(root.path(), &v2, &[], 30).is_err());
 
         let mut candidate = Ledger::open_with_identity(root.path(), false, v2.clone(), false)?;
         let err = candidate
-            .handoff_revision("rev-1", 1)
+            .handoff_revision("rev-1", 1, &[], &[])
             .expect_err("must refuse handoff while writers.held=1");
         assert!(err.to_string().contains("writer fence disagrees"), "{err}");
 
@@ -764,7 +807,7 @@ mod tests {
             [initial_epoch + 9],
         )?;
         db.0.execute("DELETE FROM writers WHERE name='done'", [])?;
-        assert!(candidate.handoff_revision("rev-1", 1).is_err());
+        assert!(candidate.handoff_revision("rev-1", 1, &[], &[]).is_err());
 
         // Restore valid managed_worker epoch; with writer hold cleared, handoff succeeds
         // and bumps authority.epoch strictly past managed_worker.epoch.
@@ -772,7 +815,7 @@ mod tests {
             "UPDATE managed_worker SET epoch=?1 WHERE slot=1",
             [initial_epoch],
         )?;
-        let switched = candidate.handoff_revision("rev-1", 1)?;
+        let switched = candidate.handoff_revision("rev-1", 1, &[], &[])?;
         assert_eq!(switched["state"], "OPEN");
         assert!(switched["epoch"].as_i64().unwrap() > initial_epoch);
         Ok(())

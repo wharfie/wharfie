@@ -159,18 +159,11 @@ impl<'a> Service<'a> {
 
     /// Find the progress of each schedule, and whether this login is part of it.
     pub fn bind(&mut self, db: &mut Ledger, epoch: i64, now: u64) -> Result<()> {
-        // A revision without schedules must still drop those of the last one.
-        if !self.schedules.is_empty() || !self.webhooks.is_empty() || db.has_schedules()? {
-            let Some(changed) = db.bind_schedules(epoch, &self.schedules, now)? else {
-                // Somebody has already asked this worker to stop.
-                self.close();
-                return Ok(());
-            };
-            for id in changed {
-                warn(format_args!(
-                    "schedule {id}: its definition changed, so it starts now without catching up"
-                ));
-            }
+        let used = !self.schedules.is_empty() || !self.webhooks.is_empty() || db.has_schedules()?;
+        if used && !db.bind_schedules(epoch, &self.schedules, now)? {
+            // Somebody has already asked this worker to stop.
+            self.close();
+            return Ok(());
         }
         if let Some(session) = &self.login {
             for schedule in self.schedules.iter().filter(|s| s.run_at_login) {

@@ -58,6 +58,9 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
     let mut db = Ledger::open(root, takeover.is_none())?;
     let service = managed.then(|| Service::claim(root)).transpose()?;
     let epoch = db.acquire(takeover, service.as_ref())?;
+    if service.as_ref().is_some_and(Service::take_stop) {
+        db.drain(epoch)?;
+    }
     let status = db.worker_status()?;
     ensure!(
         status["epoch"] == epoch,

@@ -54,7 +54,7 @@ pub(crate) fn try_dispatch(
             }))
         }
         "admission" => {
-            let receipt = dispatch_admission(root, &identity, rest)?;
+            let receipt = dispatch_admission(host, root, &identity, rest)?;
             println!("{receipt}");
             Ok(Some(ExitCode::SUCCESS))
         }
@@ -165,9 +165,10 @@ fn parse_version_only(args: &[String]) -> Result<u64> {
     version.context("missing --if-version")
 }
 
-fn parse_handoff(args: &[String]) -> Result<(String, u64)> {
+fn parse_handoff(args: &[String]) -> Result<(String, u64, Vec<String>)> {
     let mut from_revision = None;
     let mut version = None;
+    let mut reset = Vec::new();
     let mut saw_json = false;
     let mut index = 0;
     while index < args.len() {
@@ -188,16 +189,28 @@ fn parse_handoff(args: &[String]) -> Result<(String, u64)> {
                 );
                 index += 2;
             }
+            // It takes every name up to the next option.
+            "--reset-schedule" if reset.is_empty() => {
+                let names = args[index + 1..].iter();
+                reset = names
+                    .take_while(|name| !name.starts_with("--"))
+                    .cloned()
+                    .collect();
+                ensure!(!reset.is_empty(), "--reset-schedule names no schedule");
+                index += 1 + reset.len();
+            }
             _ => bail!("{USAGE}"),
         }
     }
     Ok((
         from_revision.context("missing --from-revision")?,
         version.context("missing --if-version")?,
+        reset,
     ))
 }
 
 fn dispatch_admission(
+    host: &dyn Host,
     root: &Path,
     identity: &crate::host::Identity,
     args: &[String],
@@ -208,7 +221,8 @@ fn dispatch_admission(
     match action.as_str() {
         "status" => {
             parse_only_json_flag(rest)?;
-            ledger::admission::admission_status(root, identity, now_ms()?)
+            let schedules = host.triggers()?.schedules;
+            ledger::admission::admission_status(root, identity, &schedules, now_ms()?)
         }
         "pause" => {
             let version = parse_version_only(rest)?;
@@ -219,8 +233,10 @@ fn dispatch_admission(
             Ledger::open(root, false)?.resume_admission(version)
         }
         "handoff" => {
-            let (from_revision, version) = parse_handoff(rest)?;
-            Ledger::open_for_handoff(root)?.handoff_revision(&from_revision, version)
+            let (from_revision, version, reset) = parse_handoff(rest)?;
+            let schedules = host.triggers()?.schedules;
+            let mut ledger = Ledger::open_for_handoff(root)?;
+            ledger.handoff_revision(&from_revision, version, &schedules, &reset)
         }
         _ => bail!("{USAGE}"),
     }

@@ -1,7 +1,7 @@
 //! Schedules and webhooks of the real program. What a schedule decides at a
 //! given time has tests in the library, where they can set the clock.
 use crate::{
-    TRIGGERED,
+    TRIGGERED, TRIGGERED_V2,
     support::{Resident, Sandbox, wait},
 };
 use anyhow::{Context, Result, ensure};
@@ -596,6 +596,58 @@ fn a_restarted_worker_starts_only_the_latest_missed_minute() -> Result<()> {
     }
     let (worker, _) = running(app.command(&["worker"]))?;
     app.drain(worker, "5")
+}
+
+#[test]
+fn a_handoff_names_each_schedule_that_does_not_carry_on() -> Result<()> {
+    let mut app = Sandbox::new(TRIGGERED)?;
+    let (worker, _) = running(app.command(&["worker"]))?;
+    app.call(&["admission", "pause", "--if-version", "0"])?;
+    // A minute may have passed before the pause.
+    wait(|| {
+        let status = app.call(&["admission", "status"])?;
+        Ok(status["quiescence"]["runsQuiescent"] == true)
+    })?;
+    let kept = schedule(&app, "one-approval")?;
+    app.drain(worker, "1")?;
+
+    app.program = TRIGGERED_V2.into();
+    let status = app.call(&["admission", "status"])?;
+    let revision = status["pausedRevisionId"].as_str().context("revision")?;
+    let names = [
+        "added",
+        "either-day",
+        "every-minute",
+        "half-hour-change",
+        "missing-hour",
+        "missing-midnight",
+        "quarter-hour-offset",
+        "repeated-hour",
+    ];
+    assert_eq!(status["resetSchedules"], json!(names));
+    let handoff = ["admission", "handoff", "--from-revision", revision];
+    let handoff = [&handoff[..], &["--if-version", "1"]].concat();
+    let (_, error) = app.refused(&handoff)?;
+    let option = format!("--reset-schedule {}", names.join(" "));
+    assert!(error.contains(&option), "{error}");
+    let (_, error) = app.refused(&[&handoff[..], &["--reset-schedule", "added"]].concat())?;
+    assert!(error.contains(&option), "{error}");
+    let (_, error) = app.refused(&[&handoff[..], &["--reset-schedule", "--json"]].concat())?;
+    assert!(error.contains("names no schedule"), "{error}");
+    let receipt = app.call(&[&handoff[..], &["--reset-schedule"], &names, &["--json"]].concat())?;
+    assert_eq!(receipt["resetSchedules"], json!(names));
+    assert_eq!(receipt["epoch"], 2);
+
+    // No worker of this revision has started yet.
+    let carried = schedule(&app, "one-approval")?;
+    assert_eq!(carried["activationBoundary"], kept["horizon"]);
+    assert_eq!(carried["horizon"], kept["horizon"]);
+    assert_ne!(carried["definitionId"], kept["definitionId"]);
+    turn_back(&app, 2)?;
+    let (worker, _) = running(app.command(&["worker"]))?;
+    let latest = schedule(&app, "one-approval")?["latest"].clone();
+    assert!(latest["skipped"].as_u64() >= Some(1), "{latest}");
+    app.drain(worker, "3")
 }
 
 #[test]

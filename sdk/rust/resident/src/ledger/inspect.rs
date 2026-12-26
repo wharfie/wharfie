@@ -4,6 +4,7 @@ use super::{
     Ledger, Phase, Run, Step,
     admission::{AdmissionSnapshot, AuthoritySnapshot, read_admission, read_authority},
     check_schema_version, destination, load_for_app,
+    triggers::handoff,
 };
 use crate::host::{HostHealth, Identity};
 use anyhow::{Context, Result, bail, ensure};
@@ -228,6 +229,20 @@ impl RunScan {
             "blockersTruncated": self.blockers_truncated,
         })
     }
+}
+
+/// Whether nothing in this store holds up another revision. That one may still
+/// have to name schedules.
+fn ready_for_handoff(
+    db: &Connection,
+    app_id: &str,
+    authority: &AuthoritySnapshot,
+    admission: &AdmissionSnapshot,
+    quiescent: bool,
+) -> bool {
+    admission.state == "PAUSED"
+        && quiescent
+        && handoff::progress(db, app_id, &authority.revision).is_ok()
 }
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
@@ -659,7 +674,9 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
     let runs_quiescent = scan.runs_quiescent();
     let authority_idle = authority.is_idle();
-    let ready_for_handoff = admission.state == "PAUSED" && runs_quiescent && authority_idle;
+    let quiescent = runs_quiescent && authority_idle;
+    let ready_for_handoff =
+        ready_for_handoff(&tx, &identity.app_id, &authority, &admission, quiescent);
     let next_steps = build_next_steps(
         &identity.revision_id,
         &authority,
@@ -839,7 +856,9 @@ pub fn doctor(
     let healthy = issues.is_empty();
     let runs_quiescent = scan.runs_quiescent();
     let authority_idle = authority.is_idle();
-    let ready_for_handoff = admission.state == "PAUSED" && runs_quiescent && authority_idle;
+    let quiescent = runs_quiescent && authority_idle;
+    let ready_for_handoff =
+        ready_for_handoff(&tx, &identity.app_id, &authority, &admission, quiescent);
     let next_steps = build_next_steps(
         &identity.revision_id,
         &authority,
