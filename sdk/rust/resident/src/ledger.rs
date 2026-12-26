@@ -8,6 +8,7 @@ mod queue;
 mod reconcile;
 mod retire;
 mod signals;
+mod triggers;
 mod writers;
 
 pub use admission::{AdmissionSnapshot, AuthoritySnapshot};
@@ -17,6 +18,7 @@ pub(crate) use effects::{RequestFrame, is_dispatchable as is_dispatchable_effect
 pub use inspect::ListQuery;
 pub use queue::Work;
 pub use reconcile::Resolution;
+pub use triggers::{Delivered, Observation};
 
 use crate::host::Identity;
 use anyhow::{Context, Result, bail, ensure};
@@ -830,6 +832,17 @@ fn append(db: &Connection, run: &mut Run, event: Event, now: u64) -> Result<()> 
     run.apply(event, now)
 }
 
+/// Retain a new run. The caller gives it an epoch and publishes its first
+/// step in the same transaction.
+fn create(db: &Connection, name: &str, request: Request, expected: &Identity) -> Result<Run> {
+    let run = Run::new(name, request, expected)?;
+    db.execute(
+        "INSERT INTO runs VALUES (?1, ?2)",
+        params![name, serde_json::to_string(&run.request)?],
+    )?;
+    Ok(run)
+}
+
 // The cursor, activation of a successor wait, and the indexed queue entry
 // are always published together, including at admission and signal delivery.
 fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
@@ -961,6 +974,7 @@ impl Ledger {
     }
 
     fn admit(&mut self, name: &str, request: Request, queued: bool) -> Result<Session> {
+        triggers::check_name(name)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -990,11 +1004,7 @@ impl Ledger {
         if !queued {
             writers::check_foreground(&tx, &request)?;
         }
-        let mut run = Run::new(name, request, &self.1)?;
-        tx.execute(
-            "INSERT INTO runs VALUES (?1, ?2)",
-            params![name, serde_json::to_string(&run.request)?],
-        )?;
+        let mut run = create(&tx, name, request, &self.1)?;
         run.epoch = if queued {
             tx.query_row(
                 "SELECT epoch FROM authority WHERE owner IS NULL AND revision=?1",

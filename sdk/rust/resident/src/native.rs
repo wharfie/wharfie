@@ -2,9 +2,10 @@
 //! and every activity are roles of one program, with no other runtime.
 mod exchange;
 mod guard;
-mod ids;
-mod manifest;
+pub(crate) mod ids;
+pub(crate) mod manifest;
 mod program;
+mod triggers;
 mod watch;
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
     now_ms,
     operator::operate,
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
+    triggers::Triggers,
     warning,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -202,6 +204,10 @@ impl Host for Native {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error).context("open the transcript of this attempt"),
         }
+    }
+
+    fn triggers(&self) -> Result<Triggers> {
+        self.manifest.triggers(&self.revision_id)
     }
 
     fn evidence(&self, path: &Path) -> Result<Value> {

@@ -26,6 +26,8 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie service run [--revision REVISION] [--concurrency N]
 <app> wharfie worker-status
 <app> wharfie worker-stop --epoch EPOCH
+<app> wharfie trigger-status
+<app> wharfie reset-schedule --schedule ID
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON
 <app> wharfie cancel --name NAME --request-id ID
 <app> wharfie inspect --name NAME
@@ -200,6 +202,20 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
             let epoch = epoch.parse().context("expected worker epoch")?;
             Ledger::open(&root, false)?.request_stop(epoch)?;
             println!("{}", json!({"status":"DRAINING", "epoch":epoch}));
+            return Ok(ExitCode::SUCCESS);
+        }
+        [cmd] if cmd == "trigger-status" => {
+            println!("{}", Ledger::read_only(&root)?.trigger_status()?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        [cmd, flag, id] if cmd == "reset-schedule" && flag == "--schedule" => {
+            let schedules = host.triggers()?.schedules;
+            let schedule = schedules.iter().find(|schedule| schedule.id == *id);
+            let schedule = schedule.with_context(|| format!("unknown schedule {id}"))?;
+            println!(
+                "{}",
+                Ledger::open(&root, false)?.reset_schedule(schedule, now_ms()?)?
+            );
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}

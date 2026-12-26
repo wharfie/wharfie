@@ -1,4 +1,7 @@
-use crate::ledger::{Delivery, Event, Request};
+use crate::{
+    ledger::{Delivery, Event, Request},
+    triggers::Triggers,
+};
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
@@ -43,6 +46,11 @@ pub trait Host {
     /// operator, who has to confirm it anyway.
     fn running(&self, _root: &Path, _fence: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// What starts workflows while a worker owns the store.
+    fn triggers(&self) -> Result<Triggers> {
+        Ok(Triggers::default())
     }
 
     /// Read one complete transcript and check it as strictly as a live one.

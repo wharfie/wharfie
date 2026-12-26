@@ -1,7 +1,7 @@
 //! Embed Wharfie's Node-free runtime in a Rust application. Return [`run`]
 //! from `main` with your [`wharfie_app::App`] and its embedded manifest.
 //! Ordinary arguments select your CLI. The `wharfie` subcommand runs the
-//! operator, including the SQLite queue, worker and service.
+//! operator, including the SQLite queue, schedules, webhooks, worker and service.
 //!
 //! ```no_run
 //! use std::process::ExitCode;
@@ -28,6 +28,7 @@
 //! `wharfie run --name first --activity reserve --input '"order-42"'` to
 //! reserve the key, or `wharfie --help` for all operator commands.
 mod backup;
+pub mod calendar;
 mod host;
 pub mod ledger;
 mod native;
@@ -36,11 +37,14 @@ mod ops;
 mod scheduler;
 mod service;
 pub mod transcript;
+mod triggers;
 mod warning;
+mod webhook;
 
 pub use host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start};
 pub use native::run;
 pub use operator::{drive, operate};
+pub use triggers::{Schedule, Triggers, Webhook};
 
 use anyhow::Result;
 use std::time::{SystemTime, UNIX_EPOCH};

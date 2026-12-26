@@ -101,6 +101,47 @@ pub fn plan(app_id: &str, revision_id: &str, workflow_id: &str, definition: &Val
     )
 }
 
+/// One schedule of one revision, with the plan that it starts.
+pub fn schedule_definition(
+    app_id: &str,
+    revision_id: &str,
+    schedule_id: &str,
+    plan_id: &str,
+    definition: &Value,
+) -> String {
+    id(
+        "wsd",
+        "wharfie:schedule-definition:v1",
+        json!({
+            "schemaVersion": 1,
+            "appId": app_id,
+            "revisionId": revision_id,
+            "scheduleId": schedule_id,
+            "planId": plan_id,
+            "definition": definition,
+        }),
+    )
+}
+
+/// A schedule's definition alone, whatever revision and plan it belongs to.
+pub fn schedule_policy(definition: &Value) -> String {
+    let domain = "wharfie:local-schedule-policy:v1";
+    id("wap1", domain, definition.clone())
+}
+
+/// One due minute, which is also the name of its run. It leaves the revision
+/// out, so that another one can't start the same minute again.
+pub fn occurrence(app_id: &str, schedule_id: &str, scheduled_ms: u64) -> String {
+    let value = json!({"appId": app_id, "scheduleId": schedule_id, "scheduledAt": scheduled_ms});
+    id("wso", "wharfie:schedule-occurrence:v1", value)
+}
+
+/// One delivery to one webhook, which is also the name of its run.
+pub fn webhook_delivery(webhook_id: &str, delivery_id: &str) -> String {
+    let value = json!([webhook_id, delivery_id]);
+    id("whd1", "wharfie:webhook-delivery:v1", value)
+}
+
 /// A started invocation is never automatically retried, so generation is one.
 pub fn attempt(run_id: &str, invocation_id: &str) -> String {
     id(

@@ -1,8 +1,14 @@
 //! The `wharfie.app.json` inside the executable.
-use super::ids::{self, Activation};
-use crate::ledger::{Binding, MAX_DELAY_MS, Request, Step, normalize_payload};
+use super::{
+    ids::{self, Activation},
+    triggers::{self, DeclaredSchedule, DeclaredWebhook, Section, present},
+};
+use crate::{
+    Triggers,
+    ledger::{Binding, MAX_DELAY_MS, Request, Step, normalize_payload},
+};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use wharfie_app::host::{MAX_BYTES, decode, encode, logical_id};
@@ -10,14 +16,6 @@ use wharfie_app::host::{MAX_BYTES, decode, encode, logical_id};
 /// As in Wharfie's workflow contract, this leaves room in a start frame for
 /// the identities around an input.
 const MAX_INPUT: usize = MAX_BYTES - 64 * 1024;
-
-// Optional declarations can be omitted. An explicit null must go through
-// the field's validator instead of silently disabling a policy.
-fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
-}
 
 // Fields that other hosts support are listed, so that the error can say so.
 #[derive(Deserialize)]
@@ -35,9 +33,9 @@ struct Document {
     #[serde(default)]
     workflows: BTreeMap<String, Workflow>,
     #[serde(default, deserialize_with = "present")]
-    schedules: Option<IgnoredAny>,
+    schedules: Section<DeclaredSchedule>,
     #[serde(default, deserialize_with = "present")]
-    webhooks: Option<IgnoredAny>,
+    webhooks: Section<DeclaredWebhook>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +187,15 @@ impl Manifest {
         &self.document.app.id
     }
 
+    pub fn triggers(&self, revision_id: &str) -> Result<Triggers> {
+        let schedules = &self.document.schedules;
+        let app_id = self.app_id();
+        Ok(Triggers {
+            schedules: triggers::bind_schedules(&self.value, app_id, revision_id, schedules)?,
+            webhooks: triggers::bind_webhooks(&self.document.webhooks),
+        })
+    }
+
     pub fn durable_workflow(&self) -> Result<&str> {
         let durable = self.document.cli.durable.as_ref();
         let durable = durable.context("this app requires --workflow and --input")?;
@@ -309,12 +316,6 @@ impl Document {
             self.kind == "wharfie.native-app" && self.schema_version == 1,
             "expected kind wharfie.native-app and schemaVersion 1"
         );
-        for (key, declared) in [("schedules", &self.schedules), ("webhooks", &self.webhooks)] {
-            ensure!(
-                declared.is_none(),
-                "the Rust resident does not support {key}"
-            );
-        }
         ensure!(logical_id(&self.app.id), "invalid app ID {}", self.app.id);
         ensure!(
             self.target.as_ref().is_none_or(is_this_platform),
@@ -359,7 +360,9 @@ impl Document {
                 "cli.durable names the unknown workflow {workflow}"
             );
         }
-        Ok(())
+        triggers::check(&self.schedules, &self.webhooks, &|id| {
+            self.workflows.contains_key(id)
+        })
     }
 }
 
@@ -426,6 +429,11 @@ mod tests {
                  "input": {"kind": "step-output", "step": "one"}},
                 {"id": "go", "kind": "signal"},
             ]}},
+            "schedules": {"daily": {
+                "cron": "30 8 * * 1", "timeZone": "Europe/Berlin", "workflow": "work",
+                "input": {"a": [1.0]}, "missed": "latest", "overlap": "coalesce",
+            }},
+            "webhooks": {"on-call": {"workflow": "work", "deliveryIdField": "event_id"}},
         })
     }
 
@@ -499,9 +507,83 @@ mod tests {
 
     #[test]
     fn anything_this_resident_would_ignore_is_refused_by_name() {
+        let daily = valid()["schedules"]["daily"].clone();
+        let hook = valid()["webhooks"]["on-call"].clone();
         for (pointer, value, reason) in [
-            ("/schedules", json!({}), "does not support schedules"),
-            ("/webhooks", json!({}), "does not support webhooks"),
+            ("/schedules", json!({}), "expected 1 to 128 schedules"),
+            ("/schedules", Value::Null, "invalid type: null"),
+            (
+                "/schedules/Daily",
+                daily.clone(),
+                "invalid schedule ID Daily",
+            ),
+            (
+                "/schedules/daily/cron",
+                json!("30 8 * * 7"),
+                "schedule daily: cron \"30 8 * * 7\": day of week must",
+            ),
+            (
+                "/schedules/daily/timeZone",
+                json!("Europe/berlin"),
+                "schedule daily: timeZone \"Europe/berlin\" is not",
+            ),
+            (
+                "/schedules/daily/timeZone",
+                Value::Null,
+                "invalid type: null",
+            ),
+            (
+                "/schedules/daily/workflow",
+                json!("missing"),
+                "schedule daily: unknown workflow missing",
+            ),
+            (
+                "/schedules/daily/missed",
+                json!("all"),
+                "schedule daily: missed must be latest",
+            ),
+            (
+                "/schedules/daily/overlap",
+                json!("skip"),
+                "expected `allow` or `coalesce`",
+            ),
+            (
+                "/schedules/daily/input",
+                json!("x".repeat(256 * 1024)),
+                "schedule daily: the input exceeds",
+            ),
+            (
+                "/schedules/daily/runAtLogin",
+                json!(true),
+                "schedule daily: the Rust resident does not support runAtLogin",
+            ),
+            (
+                "/schedules/daily/jitter",
+                json!(1),
+                "unknown field `jitter`",
+            ),
+            ("/webhooks", json!({}), "expected 1 to 64 webhooks"),
+            ("/webhooks/a_b", hook.clone(), "invalid webhook ID a_b"),
+            (
+                "/webhooks/on-call/workflow",
+                json!("missing"),
+                "webhook on-call: unknown workflow missing",
+            ),
+            (
+                "/webhooks/on-call/deliveryIdField",
+                json!("event.id"),
+                "webhook on-call: deliveryIdField must",
+            ),
+            (
+                "/webhooks/on-call/deliveryIdField",
+                json!(""),
+                "webhook on-call: deliveryIdField must",
+            ),
+            (
+                "/webhooks/on-call/token",
+                json!("secret"),
+                "unknown field `token`",
+            ),
             (
                 "/activities/a/uncertainty",
                 json!("read-only"),
@@ -589,6 +671,15 @@ mod tests {
             }
             let refused = refusal(&manifest.to_string());
             assert!(refused.contains(reason), "{pointer}: {refused}");
+        }
+
+        // Nothing may be left out either.
+        for field in ["cron", "workflow", "input", "missed", "overlap"] {
+            let mut manifest = valid();
+            let daily = manifest["schedules"]["daily"].as_object_mut();
+            daily.expect("a schedule").remove(field);
+            let refused = refusal(&manifest.to_string());
+            assert!(refused.contains(&format!("missing field `{field}`")));
         }
 
         // Two programs cannot both be this one.

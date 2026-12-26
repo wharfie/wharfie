@@ -13,12 +13,17 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 
+import {
+  createScheduleDefinitionId,
+  createScheduleOccurrenceId,
+} from '../../../src/core/lib/ledger/schedule-occurrence.js';
 import {
   createWorkflowContinuationId,
   createWorkflowInvocationId,
@@ -34,6 +39,10 @@ import {
   createManualLedgerRunId,
   MANUAL_LEDGER_INVOCATION_ID,
 } from '../../../src/core/runtime/manual-ledger-run.js';
+import {
+  SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
+  findDueScheduleOccurrences,
+} from '../../../src/core/runtime/schedule-definition.js';
 
 const TARGET =
   process.env.CARGO_TARGET_DIR ?? path.join(import.meta.dirname, '../target');
@@ -87,25 +96,34 @@ function attemptId(runId, invocationId) {
   });
 }
 
+/**
+ * @param {any} manifest - Manifest inside the program.
+ * @param {string} program - Path of the program.
+ * @returns {string} - The only revision that the program can be.
+ */
+function revision(manifest, program) {
+  return createCanonicalJsonSha256Id({
+    prefix: 'wrv1',
+    domain: 'wharfie:native-executable-revision:v1',
+    value: {
+      schemaVersion: 1,
+      kind: 'nativeExecutableRevision',
+      manifest,
+      executable: {
+        algorithm: 'sha256',
+        value: createHash('sha256')
+          .update(readFileSync(program))
+          .digest('base64url'),
+      },
+    },
+  });
+}
+
 for (const app of ['typed-workflows', 'workflow-crash', 'writers']) {
   test(`every identity of ${app} is the one that Wharfie derives`, (t) => {
     const { root, program, manifest, call } = sandbox(t, app);
     const appId = manifest.app.id;
-    const revisionId = createCanonicalJsonSha256Id({
-      prefix: 'wrv1',
-      domain: 'wharfie:native-executable-revision:v1',
-      value: {
-        schemaVersion: 1,
-        kind: 'nativeExecutableRevision',
-        manifest,
-        executable: {
-          algorithm: 'sha256',
-          value: createHash('sha256')
-            .update(readFileSync(program))
-            .digest('base64url'),
-        },
-      },
-    });
+    const revisionId = revision(manifest, program);
     const name = 'nightly é 😀';
     for (const workflowId of Object.keys(manifest.workflows)) {
       const run = `${name} ${workflowId}`;
@@ -290,4 +308,133 @@ test('a retained managed-effect transcript is valid Activity Protocol v1 with ma
     }),
   );
   assert.deepEqual(frames.at(-1).result, [true]);
+});
+
+test('the resident knows the time zones that Wharfie accepts', () => {
+  const zones = path.join(
+    import.meta.dirname,
+    '../../../sdk/rust/resident/src/zones.txt',
+  );
+  const names = readFileSync(zones, 'utf8').trim().split('\n');
+  assert.deepEqual(names, Intl.supportedValuesOf('timeZone'));
+});
+
+test('triggers start what Wharfie would start, under the same identities', async (t) => {
+  const { root, program, options, manifest } = sandbox(t, 'triggered');
+  const appId = manifest.app.id;
+  const revisionId = revision(manifest, program);
+  const reservation = createServer().listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const { port } = /** @type {import('node:net').AddressInfo} */ (
+    reservation.address()
+  );
+  await new Promise((resolve) => reservation.close(resolve));
+  const token = 'x'.repeat(32);
+  const env = {
+    ...options.env,
+    WHARFIE_WEBHOOK_PORT: String(port),
+    WHARFIE_WEBHOOK_TOKEN_ALERTS: token,
+    WHARFIE_WEBHOOK_TOKEN_APPROVALS: token,
+  };
+  /**
+   * @param {string[]} args - Options of the worker.
+   * @returns {Promise<import("node:child_process").ChildProcess>} - Running.
+   */
+  const work = async (...args) => {
+    const worker = spawn(program, ['wharfie', 'worker', ...args], {
+      ...options,
+      env,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    t.after(() => worker.kill('SIGKILL'));
+    const [line] = await once(worker.stdout, 'data');
+    assert.equal(JSON.parse(line).status, 'RUNNING');
+    return worker;
+  };
+
+  // Pretend that no worker has run for a year.
+  const first = await work();
+  first.kill('SIGKILL');
+  await once(first, 'exit');
+  const store = path.join(root, `rust-demo/app-${appId}.sqlite3`);
+  const database = new DatabaseSync(store);
+  t.after(() => database.close());
+  const year = 365 * 24 * 60 * 60 * 1000;
+  database.exec(`UPDATE schedule_cursors SET boundary_ms = boundary_ms - ${year},
+    horizon_ms = horizon_ms - ${year}, observed_ms = observed_ms - ${year}`);
+  await work('--takeover', '1');
+
+  const occurrence = database.prepare(`SELECT o.*, r.request
+    FROM schedule_occurrences o JOIN runs r USING (name)
+    WHERE schedule_id = ? ORDER BY scheduled_ms`);
+  for (const [scheduleId, definition] of Object.entries(manifest.schedules)) {
+    const row = /** @type {any} */ (occurrence.get(scheduleId));
+    const due = findDueScheduleOccurrences(definition, {
+      afterExclusiveMs: row.after_ms,
+      throughInclusiveMs: row.through_ms,
+      minuteScanLimit: SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
+    });
+    // The clock may have reached another minute in between.
+    assert.ok(row.through_ms - row.after_ms >= year, scheduleId);
+    const [scheduledAt] = due.occurrences;
+    assert.equal(row.scheduled_ms, scheduledAt, scheduleId);
+    assert.deepEqual(
+      [row.skipped, row.first_skipped_ms, row.last_skipped_ms],
+      [
+        due.skipped?.count ?? 0,
+        due.skipped?.firstScheduledAtMs ?? null,
+        due.skipped?.lastScheduledAtMs ?? null,
+      ],
+      scheduleId,
+    );
+    assert.equal(
+      row.name,
+      createScheduleOccurrenceId({ appId, scheduleId, scheduledAt }),
+    );
+    const { workflow } = definition;
+    const planId = createWorkflowPlanId({
+      schemaVersion: 1,
+      kind: 'workflowPlan',
+      appId,
+      revisionId,
+      workflowId: workflow,
+      definition: manifest.workflows[workflow],
+    });
+    assert.equal(
+      row.definition_id,
+      createScheduleDefinitionId({
+        appId,
+        revisionId,
+        scheduleId,
+        planId,
+        definition,
+      }),
+    );
+    const request = JSON.parse(row.request);
+    assert.deepEqual(request.input, definition.input);
+    assert.deepEqual(
+      [request.runId, request.planId],
+      [createWorkflowRunId({ appId, idempotencyKey: row.name }), planId],
+    );
+  }
+
+  const response = await fetch(`http://127.0.0.1:${port}/hooks/approvals`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'evt-1',
+    },
+    body: '{"service":"checkout"}',
+  });
+  assert.equal(response.status, 202);
+  const name = createCanonicalJsonSha256Id({
+    domain: 'wharfie:webhook-delivery:v1',
+    prefix: 'whd1',
+    value: ['approvals', 'evt-1'],
+  });
+  assert.deepEqual(await response.json(), {
+    name,
+    runId: createWorkflowRunId({ appId, idempotencyKey: name }),
+  });
 });

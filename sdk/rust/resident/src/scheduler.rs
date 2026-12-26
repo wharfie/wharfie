@@ -4,6 +4,7 @@ use crate::{
     now_ms,
     operator::USAGE,
     service::Service,
+    triggers,
     warning::warn,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -53,6 +54,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
     let limit = concurrency.unwrap_or(2);
     ensure!((1..=32).contains(&limit), "concurrency must be 1–32");
     let runner = host.runner(root)?;
+    let mut triggers = triggers::Service::open(host, takeover.is_some())?;
     let mut db = Ledger::open(root, takeover.is_none())?;
     let service = managed.then(|| Service::claim(root)).transpose()?;
     let epoch = db.acquire(takeover, service.as_ref())?;
@@ -61,10 +63,25 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
         status["epoch"] == epoch,
         "worker lost coordinator authority"
     );
-    println!(
-        "{}",
-        json!({"status":status["status"], "epoch":epoch, "concurrency":limit})
-    );
+    let mut receipt = json!({"status":status["status"], "epoch":epoch, "concurrency":limit});
+    if status["status"] == "RUNNING" {
+        match triggers.start(&mut db, epoch) {
+            Ok(None) => {}
+            Ok(Some(address)) => receipt["webhooks"] = json!(address),
+            Err(error) => {
+                // Nothing was dispatched, so the next worker needs no takeover.
+                triggers.close();
+                let _ = db
+                    .request_stop(epoch)
+                    .and_then(|()| db.release_worker(epoch));
+                return Err(error);
+            }
+        }
+    } else {
+        // A restarted service must complete its previous drain first.
+        triggers.close();
+    }
+    println!("{receipt}");
     thread::scope(|scope| {
         let mut active = Vec::with_capacity(limit);
         let result = coordinate(
@@ -74,6 +91,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
             epoch,
             limit,
             service.as_ref(),
+            triggers,
             &mut active,
         );
         // On loss of authority, drop all effect receivers first. The scope
@@ -101,13 +119,25 @@ fn coordinate<'scope>(
     epoch: i64,
     limit: usize,
     service: Option<&Service>,
+    mut triggers: triggers::Service<'_>,
     active: &mut Vec<Active<'scope>>,
 ) -> Result<()> {
     // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
+    let mut failure = None;
     loop {
         if service.is_some_and(Service::take_stop) {
             db.request_stop(epoch)?;
+            triggers.close();
+        }
+        if failure.is_none()
+            && let Err(error) = triggers.turn(db, epoch)
+        {
+            // Activities that have started must still settle, so drain first.
+            if db.request_stop(epoch).is_err() {
+                return Err(error);
+            }
+            failure = Some(error);
         }
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
@@ -181,17 +211,22 @@ fn coordinate<'scope>(
             }
             Work::TimerFired => continue,
             Work::Draining if active.is_empty() => {
+                // The next worker may want the same port at once.
+                triggers.close();
                 db.release_worker(epoch)?;
                 println!("{}", json!({"status":"IDLE", "epoch":epoch}));
-                return Ok(());
+                return failure.map_or(Ok(()), Err);
             }
-            Work::Draining => 50,
+            Work::Draining => {
+                triggers.close();
+                50
+            }
             Work::Idle { next_due } => {
                 let now = now_ms()?;
                 let poll = if active.is_empty() { 200 } else { 50 };
                 next_due.map_or(poll, |due| due.saturating_sub(now).min(poll))
             }
         };
-        thread::sleep(Duration::from_millis(sleep_ms));
+        triggers.wait(Duration::from_millis(sleep_ms));
     }
 }
