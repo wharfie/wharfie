@@ -379,10 +379,20 @@ class ActorSystem extends BuildResourceGroup {
             'config',
             'local-app-storage-context.js',
           );
+          const moduleNamespacePath = path.resolve(
+            actorSystemDir,
+            '..',
+            '..',
+            'lib',
+            'module-namespace.js',
+          );
           const developerCliLoader = developerCliEntrypoint
-            ? `const loadDeveloperCliModule = () => import(${JSON.stringify(
+            ? `import { boxModuleNamespace, normalizeRequiredModuleNamespace } from ${JSON.stringify(
+                moduleNamespacePath,
+              )};
+              const loadDeveloperCliModule = () => boxModuleNamespace(normalizeRequiredModuleNamespace(require(${JSON.stringify(
                 developerCliEntrypoint,
-              )});`
+              )})));`
             : 'const loadDeveloperCliModule = null;';
 
           return `

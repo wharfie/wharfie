@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 
 import { Command } from 'commander';
 
+import { unwrapModuleNamespace } from '../../lib/module-namespace.js';
+
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import { resolveManifestWorkflowStartBinding } from '../durable-workflow-host.js';
 import {
@@ -149,7 +151,8 @@ export async function withOperatorStdoutReserved(operation) {
  * @returns {Promise<any>} - Bounded JSON workflow input.
  */
 async function projectDurableCliInput(options) {
-  const mapper = options.moduleLike?.[options.exportName];
+  const moduleLike = unwrapModuleNamespace(options.moduleLike);
+  const mapper = moduleLike?.[options.exportName];
   if (typeof mapper !== 'function') {
     throw new TypeError(
       `cli.durable.export '${options.exportName}' is not a callable export of cli.entrypoint.path.`,
