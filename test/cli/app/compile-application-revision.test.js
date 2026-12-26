@@ -201,6 +201,48 @@ describe('compileApplicationRevision', () => {
     ).rejects.toThrow(/outside the immutable app snapshot/i);
   });
 
+  it.each([
+    ['cli.js', 'export async function then() {}'],
+    ['cli.js', "async function next() {}\nexport { next as 'then' };"],
+    ['cli.js', "export * from './shared.js';"],
+    ['activity.js', "export * from './shared.js';"],
+  ])(
+    'refuses an entry module that import() would treat as a promise (%s: %s)',
+    async (file, source) => {
+      const appDir = await makeAppFixture();
+      const runtimeRoot = await makeRuntimeFixture();
+      const compile = () =>
+        compileApplicationRevision({
+          appDir,
+          manifest: makeManifest(),
+          runtimeRoot,
+        });
+      await fsp.writeFile(
+        path.join(appDir, 'src', 'shared.js'),
+        'export function then() {}\nexport const other = 1;\n',
+      );
+      const entryPath = path.join(appDir, 'src', file);
+      const original = await fsp.readFile(entryPath, 'utf8');
+
+      // A local module may use the name while no entry module exports it.
+      await fsp.writeFile(
+        entryPath,
+        `${original}import { then } from './shared.js';\nexport const kept = then;\n`,
+      );
+      await expect(compile()).resolves.toMatchObject({
+        revisionId: expect.any(String),
+      });
+
+      await fsp.writeFile(entryPath, `${original}${source}\n`);
+      await expect(compile()).rejects.toThrow(
+        new RegExp(
+          `entrypoint module 'src/${file}' exports 'then'.*Rename`,
+          'u',
+        ),
+      );
+    },
+  );
+
   it('keeps installed-runtime graph authority narrow and explicit', async () => {
     const appDir = await makeAppFixture();
     const runtimeRoot = await makeRuntimeFixture();

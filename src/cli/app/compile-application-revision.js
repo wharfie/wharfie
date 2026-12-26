@@ -1237,6 +1237,18 @@ async function auditBehaviorModuleGraph(snapshotAppDir, manifest) {
         `${entrypoint.valuePath} module graph did not produce esbuild metadata.`,
       );
     }
+    // Entry modules are loaded with import(). It calls an exported `then` as if
+    // the module were a promise, so loading can wait forever or end the process
+    // with a successful exit code before any application code runs.
+    if (
+      Object.values(result.metafile.outputs).some((output) =>
+        output.exports.includes('then'),
+      )
+    ) {
+      throw new TypeError(
+        `${entrypoint.valuePath} module '${entrypoint.logicalPath}' exports 'then', so JavaScript's import() treats the module as a promise and may never finish loading it. Rename that export.`,
+      );
+    }
     const inputPaths = Object.keys(result.metafile.inputs).sort((left, right) =>
       compareCanonicalStrings(left, right),
     );

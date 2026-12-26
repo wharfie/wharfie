@@ -95,8 +95,8 @@ app='/absolute/path/printed/by/package'
   top-level script, expose a named function in an import-safe module first.
 - Init refuses an entry that calls `main` on import without an `import.meta`
   guard, uses top-level `await`, converts `import.meta.url` to a file location
-  on import, or imports a declared npm package. Each would repeat your CLI or
-  fail once packaged. A packaged executable has no module file, so load JSON
+  on import, imports a declared npm package, or exports the name `then`. Each
+  would repeat your CLI, fail once packaged or stop it from starting. A packaged executable has no module file, so load JSON
   with `import data from './data.json' with { type: 'json' }`.
 - Init doesn't run code or check the modules your entry imports. The same
   limits apply to them. Review code before running later commands;

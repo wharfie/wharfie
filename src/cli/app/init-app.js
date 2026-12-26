@@ -228,6 +228,30 @@ function functionExports(program) {
 }
 
 /**
+ * Wharfie loads the entry with import(), which calls an exported `then` as if
+ * the module were a promise. Packaging also checks `export *`.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ */
+function assertNotThenable(program) {
+  const names = program.body.flatMap((/** @type {AstNode} */ node) => {
+    if (node.type !== 'ExportNamedDeclaration') return [];
+    const { declaration, specifiers } = node;
+    return [
+      ...specifiers.map((/** @type {AstNode} */ item) => item.exported),
+      ...(declaration?.declarations ?? []).map(
+        (/** @type {AstNode} */ item) => item.id,
+      ),
+      declaration?.id,
+    ];
+  });
+  if (names.some((id) => (id?.name ?? id?.value) === 'then')) {
+    throw new Error(
+      "--entry exports then, so JavaScript's import() treats the module as a promise and your CLI may never start. Rename that export.",
+    );
+  }
+}
+
+/**
  * @param {AstNode} node - AST root.
  * @param {(node: AstNode) => boolean} matches - Node predicate.
  * @returns {boolean} - Whether the root or any descendant matches.
@@ -439,6 +463,7 @@ export async function initApp(options, dir = process.cwd()) {
       'Point --entry at an import-safe module with export function main(argv = process.argv) or a main arrow function exported as a const. Keep startup calls in a separate launcher.',
     );
   }
+  assertNotThenable(program);
   assertStartup(program);
   assertNoPackageImports(program, metadata);
 

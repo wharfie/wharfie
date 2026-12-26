@@ -441,6 +441,26 @@ test.each(['$work', 'étiquette'])(
   60_000,
 );
 
+test.each([
+  'export async function then(input) { return input; }',
+  'export const then = async (input) => input;',
+  'async function next(input) { return input; }\nexport { next as then };',
+])(
+  'refuses an entry that import() would treat as a promise: %s',
+  async (text) => {
+    write(
+      'cli.js',
+      `${source}\nexport function toDurableInput() {}\n${text}\n`,
+    );
+    for (const options of [{}, { durable: 'then' }, { print: true }]) {
+      await expect(initApp(options, cwd)).rejects.toThrow(
+        /exports then.*Rename/,
+      );
+    }
+    expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+  },
+);
+
 test('refuses incomplete or ambiguous workflow handoffs', async () => {
   write('cli.js', `${source}\nexport function work() {}`);
   await expect(initApp({ durable: 'work' }, cwd)).rejects.toThrow(
