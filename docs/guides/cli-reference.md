@@ -8,7 +8,7 @@ since the [published v0.0.17 preview](recipient-preview.md).
 operates durable work from source. In a packaged executable, ordinary arguments
 belong to your application. `<app> wharfie …` selects its operator commands.
 
-- [Create an app](#create-an-app) or [package it](#package-the-app).
+- [Create an app](#create-an-app), [package it](#package-the-app) or [package a native program](native-applications.md).
 - [Start a workflow](#start-a-durable-workflow), [trigger one from a webhook](workflow-webhooks.md), or [run a local resident](#run-a-local-resident).
 - [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
@@ -933,6 +933,11 @@ status of a program. After host death verify group exit and reacquire the
 application's own write lock before an inspected handoff. A killed parent
 alone does not exclude a writing descendant.
 
+`native-program-failed` means a
+[native activity](native-activity-protocol.md) crashed, exited with a nonzero
+status or did not finish after its terminal. `protocol-invalid` covers a
+malformed reply. Neither shows whether the program did its work.
+
 Pass the exact app/run/attempt IDs to source `logs`, or the run/attempt
 IDs to the packaged command. Source log inspection does not load current app
 source; the packaged command uses its embedded app identity. Both require
@@ -1242,6 +1247,11 @@ rejected. On a matching supported host, that step is a copy-pasteable command:
 ```bash
 wharfie app package ./path/to/app
 ```
+
+The directory holds either `wharfie.app.js` or, for a compiled program, the
+data-only [`wharfie.app.json`](native-applications.md). `app manifest`, `app run`
+and `ops --dir` accept both. A native application builds only for its host, so
+the multi-target and `--self-deployable` options below don't apply to it.
 
 Declare targets when producing artifacts for other machines. Targets use a
 complete Node version and one supported platform/architecture pair:

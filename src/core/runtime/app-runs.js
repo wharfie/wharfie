@@ -24,6 +24,7 @@ import {
 import { cloneJsonObject, cloneJsonValue } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import { getHostBuildTarget } from './host-build-target.js';
+import { isNativeActivityEntrypoint } from './native-entrypoint.js';
 import { validateEmbeddedRevisionRuntimePair } from '../resources/builds/lib/revision-runtime-assets.js';
 
 /**
@@ -649,6 +650,43 @@ async function invokePreparedSourceExternalActivity(options) {
 }
 
 /**
+ * Run a native activity from sealed source in the same prepared worker as a
+ * packaged one. Only that worker's host can start and supervise its program.
+ * @param {{appDir: string, dependencyLock: { path: string, input: import('./application-revision.js').LockedInputDescriptor }, revision: import('./application-revision.js').ApplicationRevision}} source - Sealed source.
+ * @param {string} activityName - Declared activity ID.
+ * @param {{path: string, export: string}} entrypoint - Generated entrypoint.
+ * @param {Readonly<Record<string, any>>} startFrame - Exact host-owned start frame.
+ * @param {Parameters<typeof WharfieFunction.runPreparedActivityAttempt>[3]} options - Host-owned attempt controls.
+ * @returns {Promise<Readonly<import('./activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
+ */
+async function invokePreparedSourceNativeActivity(
+  source,
+  activityName,
+  entrypoint,
+  startFrame,
+  options,
+) {
+  const resource = new FunctionResource({
+    name: `source-${source.revision.revisionId}-${activityName}`,
+    properties: {
+      functionName: activityName,
+      entrypoint: {
+        path: path.resolve(source.appDir, entrypoint.path),
+        export: entrypoint.export,
+      },
+      buildTarget: getHostSourceBuildTarget(),
+    },
+    dependencyLock: source.dependencyLock,
+  });
+  return await WharfieFunction.runPreparedActivityAttempt(
+    activityName,
+    { codeString: await resource.esbuild() },
+    startFrame,
+    options,
+  );
+}
+
+/**
  * @param {Record<string, any>} manifest - Valid manifest.
  * @param {string} activityName - Declared activity ID.
  * @returns {Record<string, any>} - Valid selected activity definition.
@@ -914,6 +952,15 @@ async function dispatchManifestActivityAttempt(
         startFrame,
         ...options,
       });
+    }
+    if (isNativeActivityEntrypoint(definition.entrypoint)) {
+      return await invokePreparedSourceNativeActivity(
+        source,
+        activityName,
+        definition.entrypoint,
+        startFrame,
+        options,
+      );
     }
     const fn = createManifestActivityFunction({
       manifest: source.manifest,

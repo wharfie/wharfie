@@ -401,4 +401,47 @@ describe('activity helper containment', () => {
     },
     TEST_TIMEOUT_MS,
   );
+
+  it.each(['USR1', 'HUP', 'ALRM'])(
+    'survives a command signalling its own group with %s and reaps it on timeout',
+    async (signal) => {
+      const helper = startProgram('', {
+        executable: '/bin/sh',
+        args: [
+          '-c',
+          `trap "" ${signal}; printf '%d' "$$" > running; kill -${signal} 0; /bin/sleep 30`,
+        ],
+        timeoutMs: 500,
+      });
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'timeout',
+      });
+      await expectGone('running');
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'reaps a command whose process group is suspended with SIGSTOP',
+    async () => {
+      const helper = startProgram('', {
+        executable: '/bin/sh',
+        args: [
+          '-c',
+          'printf "%d" "$$" > stopped; kill -STOP 0; printf resumed > resumed',
+        ],
+        timeoutMs: 500,
+      });
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'timeout',
+      });
+      await expectGone('stopped');
+      await expect(fsp.stat(path.join(root, 'resumed'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
 });

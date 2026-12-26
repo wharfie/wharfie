@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MAX_REQUEST_BYTES = 64 * 1024;
+const FORCE_KILL_DELAY_MS = 1_500;
 const STOP_TIMEOUT_MS = 5_000;
 
 // A detached group leader, independent of both the JS worker and its host.
@@ -13,18 +14,26 @@ const STOP_TIMEOUT_MS = 5_000;
 // private status pipe (fd 3) or environment input (fd 4). Never interpolate
 // authored values into this program.
 //
+// A native activity reads its host frames from fd 4 as stdin. Its mode is the
+// whole environment: env -i also drops the variables a shell adds.
+//
 // The host learns that a command ended only from the status pipe, which the
 // leader also holds open. So one subshell always waits and reports, even if
-// the command sends TERM to its whole group. It catches TERM instead of
-// ignoring it: a command inherits an ignored signal, but not a caught one. A
-// nested subshell sets the environment and becomes the command. A shell may
-// exit there instead of exporting a readonly name. That is a status too.
+// the command signals its whole group. Both catch group signals before forking
+// (so the command never inherits ignored signals), and the leader ignores them
+// afterwards so reading the lease is not interrupted. A nested subshell sets
+// the environment and becomes the command. A shell may exit there instead of
+// exporting a readonly name. That is a status too.
 const SUPERVISOR = String.raw`
 IFS= read -r start || exit 1
-[ "$start" = start ] || exit 1
+case "$start" in start|native) ;; *) exit 1 ;; esac
+trap : HUP INT QUIT ABRT PIPE ALRM TERM USR1 USR2
 (
-  trap : TERM
+  trap : HUP INT QUIT ABRT PIPE ALRM TERM USR1 USR2
   (
+    if [ "$start" = native ]; then
+      exec /usr/bin/env -i WHARFIE_NATIVE_MODE=activity "$1" <&4 4<&-
+    fi
     while IFS= read -r item <&4; do
       if [ -z "$item" ]; then
         # The executable is absolute. Only a deferred assignment can precede
@@ -41,7 +50,7 @@ IFS= read -r start || exit 1
   ) 3>&-
   printf '%d\n' "$?" >&3
 ) </dev/null &
-trap '' TERM
+trap '' HUP INT QUIT ABRT PIPE ALRM TERM USR1 USR2
 IFS= read -r stop || :
 kill -TERM 0
 /bin/sleep 0.1
@@ -49,9 +58,9 @@ kill -KILL 0
 `;
 
 /**
- * @typedef {'invalid'|'failed'|'timeout'|'output-limit'|'interrupted'} HelperFailure
+ * @typedef {'invalid'|'failed'|'timeout'|'output-limit'|'interrupted'|'protocol'} HelperFailure
  * @typedef {{ok: true, stdout: string} | {ok: false, reason: HelperFailure}} HelperResult
- * @typedef {{stop: () => void, closed: Promise<HelperResult>}} ActivityHelper
+ * @typedef {{stop: () => void, cancel?: () => void, closed: Promise<HelperResult>}} ActivityHelper
  */
 
 /**
@@ -141,12 +150,28 @@ export async function confirmGroupExit(
  * @param {string} cwd - Host-owned working directory.
  * @param {(group: number) => Promise<void>} [beforeStart] - Persist group identity before granting the launch lease.
  * @param {() => boolean} [interrupted] - Recheck the attempt after an asynchronous pin or a suspended host.
+ * @param {import('./native-activity-wire.js').NativeActivityWire} [wire] - Host transcript of a native activity, which replaces the request and its output.
  * @returns {ActivityHelper} - Stop control and exit barrier.
  */
-export function startActivityHelper(request, cwd, beforeStart, interrupted) {
+export function startActivityHelper(
+  request,
+  cwd,
+  beforeStart,
+  interrupted,
+  wire,
+) {
   let command;
   try {
-    command = normalizeRequest(request);
+    // A native program is the activity. Like a Node handler it has no budget
+    // of its own: the attempt's cancellation and deadline bound it.
+    command = wire
+      ? {
+          executable: wire.executable,
+          args: [],
+          environment: '',
+          timeoutMs: Infinity,
+        }
+      : normalizeRequest(request);
   } catch {
     return {
       stop() {},
@@ -171,7 +196,7 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
     child.once('error', () => {});
     throw new Error('Activity helper launch failed.');
   }
-  const [lease, stdout, , status, environment] =
+  const [lease, stdout, , status, input] =
     /** @type {[import('node:stream').Writable, import('node:stream').Readable, null, import('node:stream').Readable, import('node:stream').Writable]} */ (
       child.stdio
     );
@@ -179,19 +204,26 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
   const chunks = [];
   let bytes = 0;
   let exitStatus = '';
+  let groupAuthorized = false;
   let stopping = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let lingering;
   let prepared = Promise.resolve();
   let until = 0;
   /** @type {HelperFailure | undefined} */
   let failure;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let forceKill;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
   let watchdog;
   /** @type {(error: Error) => void} */
   let rejectClosed;
-  const budget = setTimeout(
-    () => stop('timeout'),
-    Math.max(1, expires - performance.now()),
-  );
+  const budget = wire
+    ? undefined
+    : setTimeout(
+        () => stop('timeout'),
+        Math.max(1, expires - performance.now()),
+      );
 
   /**
    * Release the lease once; never renew a deadline during shutdown.
@@ -202,27 +234,64 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
     if (stopping) return;
     stopping = true;
     clearTimeout(budget);
+    clearTimeout(lingering);
     until = performance.now() + STOP_TIMEOUT_MS;
+    // If the leader was stopped (for example by SIGSTOP) and cannot read EOF
+    // on its lease, kill the still-unreaped group directly before giving up.
+    forceKill = setTimeout(() => {
+      if (
+        !groupAuthorized ||
+        !child.pid ||
+        child.exitCode !== null ||
+        child.signalCode !== null
+      ) {
+        return;
+      }
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+    }, FORCE_KILL_DELAY_MS);
     watchdog = setTimeout(() => {
+      clearTimeout(forceKill);
       child.unref();
       for (const pipe of child.stdio) pipe?.destroy();
       rejectClosed(new Error('Activity helper group exit unconfirmed.'));
     }, STOP_TIMEOUT_MS);
     lease.end();
+    if (wire) input.destroy();
+  }
+
+  /**
+   * Tell a running program to finish. The worker's grace, not this request,
+   * bounds the answer. A program without a launch lease never starts.
+   * @returns {void}
+   */
+  function cancel() {
+    if (stopping) return;
+    if (!wire?.launched) return stop('interrupted');
+    const frame = wire.cancel();
+    if (frame) input.write(frame);
   }
 
   /** @type {Promise<HelperResult>} */
   const closed = new Promise((resolve, reject) => {
     rejectClosed = reject;
-    for (const stream of [lease, stdout, status, environment]) {
+    for (const stream of [lease, stdout, status]) {
       stream.on('error', () => stop('failed'));
     }
+    // A program may exit without reading a cancellation that crossed its
+    // terminal. Only its transcript and status describe the outcome.
+    input.on('error', () => {
+      if (!wire) stop('failed');
+    });
     child.on('error', () => stop('failed'));
     child.once('spawn', async () => {
-      if (stopping || !child.pid) return;
+      if (!child.pid) return;
       try {
         // Do not authorize group signalling until setsid has succeeded.
         process.kill(-child.pid, 0);
+        groupAuthorized = true;
+        if (stopping) return;
         if (beforeStart) {
           prepared = beforeStart(child.pid);
           await prepared;
@@ -232,13 +301,26 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
         // Never release a launch lease on the strength of an earlier check.
         if (interrupted?.()) return stop('interrupted');
         if (performance.now() >= expires) return stop('timeout');
-        environment.end(command.environment);
-        lease.write('start\n');
+        if (wire) input.write(wire.launch());
+        else input.end(command.environment);
+        lease.write(wire ? 'native\n' : 'start\n');
       } catch {
         stop('failed');
       }
     });
     stdout.on('data', (chunk) => {
+      if (wire) {
+        if (failure) return;
+        try {
+          wire.receive(chunk);
+        } catch {
+          return stop('protocol');
+        }
+        if (wire.terminal && !stopping) {
+          lingering = setTimeout(() => stop('timeout'), STOP_TIMEOUT_MS);
+        }
+        return;
+      }
       bytes += chunk.length;
       if (bytes > MAX_OUTPUT_BYTES) stop('output-limit');
       else if (!failure) chunks.push(chunk);
@@ -248,6 +330,7 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
       if (exitStatus.includes('\n')) stop();
     });
     child.once('exit', () => {
+      clearTimeout(forceKill);
       if (!stopping) stop('failed');
     });
     child.once('close', async () => {
@@ -256,11 +339,13 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
       try {
         await prepared;
       } catch {
+        clearTimeout(forceKill);
         clearTimeout(watchdog);
         reject(new Error('Helper supervision could not be established.'));
         return;
       }
       clearTimeout(budget);
+      clearTimeout(forceKill);
       clearTimeout(watchdog);
       if (!child.pid) {
         resolve({ ok: false, reason: 'failed' });
@@ -268,6 +353,8 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
       }
       confirmGroupExit(child.pid, { until }).then(() => {
         if (exitStatus !== '0\n') failure ??= 'failed';
+        // Every holder of the pipe is gone, so no later frame can exist.
+        if (wire && !stdout.readableEnded) failure ??= 'failed';
         resolve(
           failure
             ? { ok: false, reason: failure }
@@ -276,5 +363,9 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
       }, reject);
     });
   });
-  return { stop: () => stop('interrupted'), closed };
+  return {
+    stop: () => stop('interrupted'),
+    closed,
+    ...(wire ? { cancel } : {}),
+  };
 }

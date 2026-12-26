@@ -42,6 +42,7 @@ import {
 // eslint-disable-next-line import/default
 import workerSource from './runner.worker.js';
 import { startActivityHelper } from './activity-helper.js';
+import { NativeActivityWire } from './native-activity-wire.js';
 
 import paths from '../paths.js';
 const VM_PATH = join(paths.temp, 'vms');
@@ -92,6 +93,7 @@ const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
  * @property {string} transportAuth - Opaque per-attempt authenticator required on runner lifecycle messages.
  * @property {number} nextHostControlSequence - Next authenticated host-to-runner control sequence.
  * @property {{sequence: number, timer: ReturnType<typeof setTimeout>} | null} helperDelivery - Private result awaiting the matching runner acknowledgement.
+ * @property {NativeActivityWire | null} native - Host transcript of the one native program that is this activity.
  * @property {((frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>) | null} onComponentFrame - Ordered host-owned component-frame sink.
  * @property {{frame: Readonly<Record<string, any>>, sequence: number} | null} pendingComponentDelivery - The one accepted frame awaiting sink settlement and acknowledgement.
  * @property {((request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>) | null} handleEffect - Host-owned managed-effect handler.
@@ -626,7 +628,9 @@ function armActivityAttemptDeadlineWatchdog(state, id, attempt) {
       armActivityAttemptDeadlineWatchdog(state, id, attempt);
       return;
     }
-    state.helper?.stop();
+    // A native program has the deadline from its start frame, and the same
+    // grace as a Node handler to stop.
+    if (!attempt.native) state.helper?.stop();
     if (!attempt.effectController.signal.aborted) {
       try {
         attempt.effectController.abort(
@@ -659,6 +663,9 @@ function armActivityAttemptForcedTermination(state, id, attempt, message) {
   attempt.cancellationTimer = setTimeout(() => {
     attempt.cancellationTimer = null;
     if (state.activityAttempts.get(id) !== attempt || attempt.terminal) return;
+    // The program answered in time. Its exit and group shutdown have their own
+    // bounds, and delivery of the outcome starts a new grace for the adapter.
+    if (attempt.native?.terminal && state.helper) return;
     failActivityAttempt(state, id, new Error(message), {
       category: attempt.cancelRequested
         ? 'cancellation-grace-timeout'
@@ -727,7 +734,8 @@ function requestActivityAttemptCancellation(state, id, reason) {
     });
     attempt.frames.push(cancel);
     attempt.cancelRequested = true;
-    state.helper?.stop();
+    if (state.helper?.cancel) state.helper.cancel();
+    else state.helper?.stop();
     if (!attempt.effectController.signal.aborted) {
       try {
         attempt.effectController.abort(reason);
@@ -1115,15 +1123,19 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
  * @param {WorkerState} state - One-shot worker.
  * @param {number} id - Private session.
  * @param {PendingActivityAttempt} attempt - Exact running attempt.
- * @param {Record<string, any>} request - Private program request.
+ * @param {any} request - Private helper request or absolute native program path.
+ * @param {boolean} native - Whether the program itself speaks Activity Protocol.
  */
-function beginActivityHelper(state, id, attempt, request) {
+function beginActivityHelper(state, id, attempt, request, native) {
   if (
     !attempt.startSent ||
     attempt.finished ||
     attempt.terminal ||
     attempt.pendingTerminal ||
     attempt.helperDelivery ||
+    attempt.native ||
+    // The program's sequence numbers must also be the adapter's.
+    (native && attempt.transcript.snapshot().nextComponentSequence !== 1) ||
     state.helper ||
     state.terminating ||
     state.exited
@@ -1142,14 +1154,40 @@ function beginActivityHelper(state, id, attempt, request) {
     attempt.effectController.signal.aborted ||
     (attempt.start.deadlineUnixMs !== undefined &&
       Date.now() >= attempt.start.deadlineUnixMs);
-  if (interrupted()) return;
+  if (interrupted()) {
+    if (native) {
+      deliverNativeOutcome(
+        state,
+        id,
+        attempt,
+        { type: 'interrupted' },
+        interrupted,
+      );
+    }
+    return;
+  }
   let helper;
   try {
+    if (native) {
+      attempt.native = new NativeActivityWire(
+        request,
+        attempt.start,
+        (frame) => {
+          if (state.activityAttempts.get(id) !== attempt) return;
+          sendAuthenticatedActivityAttemptControl(attempt, {
+            kind: 'activity-attempt-native-log',
+            id,
+            frame,
+          });
+        },
+      );
+    }
     helper = startActivityHelper(
       request,
       state.sandbox.root,
       state.guard?.beforeHelperStart,
       interrupted,
+      attempt.native ?? undefined,
     );
   } catch {
     failActivityAttempt(
@@ -1166,34 +1204,16 @@ function beginActivityHelper(state, id, attempt, request) {
   helper.closed.then(
     (result) => {
       state.helper = null;
-      if (state.activityAttempts.get(id) !== attempt || interrupted()) return;
-      try {
-        const sequence = attempt.nextHostControlSequence;
-        sendAuthenticatedActivityAttemptControl(attempt, {
-          kind: 'activity-attempt-helper-result',
-          id,
-          result,
-        });
-        // postMessage can succeed on a closed port. Even an untimed activity
-        // must not hang indefinitely after its bounded helper has exited.
-        attempt.helperDelivery = {
-          sequence,
-          timer: setTimeout(() => {
-            if (attempt.helperDelivery?.sequence !== sequence || interrupted())
-              return;
-            failActivityAttempt(
-              state,
-              id,
-              new Error('Helper delivery was not acknowledged.'),
-              { category: 'helper-delivery-failed' },
-            );
-          }, DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS),
-        };
-      } catch {
-        failActivityAttempt(state, id, new Error('Helper delivery failed.'), {
-          category: 'helper-delivery-failed',
-        });
+      if (state.activityAttempts.get(id) !== attempt) return;
+      if (attempt.native) {
+        const outcome = attempt.native.settle(result.ok, interrupted());
+        if (outcome) {
+          deliverNativeOutcome(state, id, attempt, outcome, interrupted);
+        } else failNativeActivity(state, id, attempt.native, result);
+        return;
       }
+      if (interrupted()) return;
+      deliverActivityHelperResult(state, id, attempt, result, interrupted);
     },
     () => {
       // Retain the rejected barrier for worker exit and scratch disposal.
@@ -1204,6 +1224,102 @@ function beginActivityHelper(state, id, attempt, request) {
         new Error('Activity helper exit unconfirmed.'),
         { category: 'helper-termination-failed' },
       );
+    },
+  );
+}
+
+/**
+ * @param {WorkerState} state - One-shot worker.
+ * @param {number} id - Private session.
+ * @param {PendingActivityAttempt} attempt - Exact running attempt.
+ * @param {import('./activity-helper.js').HelperResult} result - Private result after group exit.
+ * @param {() => boolean} interrupted - Whether an interruption already bounds the attempt.
+ * @returns {void}
+ */
+function deliverActivityHelperResult(state, id, attempt, result, interrupted) {
+  try {
+    const sequence = attempt.nextHostControlSequence;
+    sendAuthenticatedActivityAttemptControl(attempt, {
+      kind: 'activity-attempt-helper-result',
+      id,
+      result,
+    });
+    // postMessage can succeed on a closed port. Even an untimed activity
+    // must not hang indefinitely after its bounded helper has exited.
+    attempt.helperDelivery = {
+      sequence,
+      timer: setTimeout(() => {
+        if (attempt.helperDelivery?.sequence !== sequence || interrupted())
+          return;
+        failActivityAttempt(
+          state,
+          id,
+          new Error('Helper delivery was not acknowledged.'),
+          { category: 'helper-delivery-failed' },
+        );
+      }, DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS),
+    };
+  } catch {
+    failActivityAttempt(state, id, new Error('Helper delivery failed.'), {
+      category: 'helper-delivery-failed',
+    });
+  }
+}
+
+/**
+ * Pass a settled outcome to the adapter, which emits the attempt's terminal.
+ * @param {WorkerState} state - One-shot worker.
+ * @param {number} id - Private session.
+ * @param {PendingActivityAttempt} attempt - Exact running attempt.
+ * @param {import('./native-activity-wire.js').NativeOutcome} outcome - Host-verified outcome.
+ * @param {() => boolean} interrupted - Whether the attempt is within a grace period.
+ * @returns {void}
+ */
+function deliverNativeOutcome(state, id, attempt, outcome, interrupted) {
+  const result = {
+    ok: /** @type {const} */ (true),
+    stdout: JSON.stringify(outcome),
+  };
+  deliverActivityHelperResult(state, id, attempt, result, interrupted);
+  if (!interrupted() || state.activityAttempts.get(id) !== attempt) return;
+  if (attempt.cancellationTimer) clearTimeout(attempt.cancellationTimer);
+  attempt.cancellationTimer = null;
+  armActivityAttemptForcedTermination(
+    state,
+    id,
+    attempt,
+    'The activity wrapper did not finish after its interrupted program.',
+  );
+}
+
+/**
+ * The program may have done its work. No exit status, partial transcript or
+ * malformed reply shows that it did not, so report only a transport failure.
+ * @param {WorkerState} state - One-shot worker.
+ * @param {number} id - Private session.
+ * @param {NativeActivityWire} native - Transcript without an outcome.
+ * @param {import('./activity-helper.js').HelperResult} result - How the process ended.
+ * @returns {void}
+ */
+function failNativeActivity(state, id, native, result) {
+  if (!result.ok && result.reason === 'protocol') {
+    failActivityAttempt(
+      state,
+      id,
+      createActivityAttemptEvidenceError(
+        'The native activity broke the Activity Protocol.',
+      ),
+    );
+    return;
+  }
+  failActivityAttempt(
+    state,
+    id,
+    new Error('The native activity ended without a verified outcome.'),
+    {
+      category: native.launched
+        ? 'native-program-failed'
+        : 'helper-launch-failed',
     },
   );
 }
@@ -1257,6 +1373,7 @@ function handleActivityAttemptMessage(state, msg) {
   const recognizedKinds = new Set([
     'activity-attempt-ready',
     'activity-attempt-helper',
+    'activity-attempt-native',
     'activity-attempt-helper-ack',
     'activity-attempt-component-frame',
     'activity-attempt-finished',
@@ -1286,8 +1403,12 @@ function handleActivityAttemptMessage(state, msg) {
   const attempt = state.activityAttempts.get(id);
   if (!attempt) return true;
 
-  if (msg.kind === 'activity-attempt-helper') {
-    beginActivityHelper(state, id, attempt, msg.request);
+  if (
+    msg.kind === 'activity-attempt-helper' ||
+    msg.kind === 'activity-attempt-native'
+  ) {
+    const native = msg.kind === 'activity-attempt-native';
+    beginActivityHelper(state, id, attempt, msg.request, native);
     return true;
   }
 
@@ -1368,6 +1489,9 @@ function handleActivityAttemptMessage(state, msg) {
         msg.frame,
         'worker activity component frame',
       );
+      if (attempt.native && !attempt.native.matches(candidate)) {
+        throw new Error('The activity wrapper contradicted its program.');
+      }
       const componentType = candidate.type;
       if (componentType === 'deadline-exceeded' && !deadlinePassed) {
         throw new Error(
@@ -1391,11 +1515,13 @@ function handleActivityAttemptMessage(state, msg) {
       } else if (
         deadlinePassed &&
         componentType !== 'log' &&
-        componentType !== 'deadline-exceeded'
+        componentType !== 'deadline-exceeded' &&
+        componentType !== 'protocol-failed'
       ) {
         // Cooperative cleanup may log until the existing grace expires.
         // A log neither extends the watchdog nor authorizes effects or an
-        // alternative terminal after expiry.
+        // alternative terminal after expiry. A protocol failure may still be
+        // reported instead of an ordinary outcome.
         throw new Error(
           'The activity runner emitted an incompatible frame after the host deadline.',
         );
@@ -2117,6 +2243,7 @@ async function runActivityAttemptInSandbox(
         transportAuth,
         nextHostControlSequence: 1,
         helperDelivery: null,
+        native: null,
         onComponentFrame: onComponentFrame || null,
         pendingComponentDelivery: null,
         handleEffect: handleEffect || null,

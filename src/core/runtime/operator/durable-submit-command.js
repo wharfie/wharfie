@@ -110,7 +110,7 @@ export function createDurableSubmitCommand(options) {
       typeof processRef.cwd === 'function' ? processRef.cwd() : process.cwd();
     command.option(
       '--dir <dir>',
-      'Directory containing wharfie.app.js',
+      'Directory containing wharfie.app.js or wharfie.app.json',
       defaultDir,
     );
   }
@@ -118,7 +118,7 @@ export function createDurableSubmitCommand(options) {
     .requiredOption(
       '--activity <activityName>',
       includeDirOption
-        ? 'Activity name declared in wharfie.app.js'
+        ? 'Activity name declared by the application'
         : 'Activity name declared by the packaged application',
     )
     .requiredOption(

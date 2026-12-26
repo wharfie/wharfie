@@ -6,6 +6,7 @@ rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
 
 A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
 `wharfie.app.js` manifest. Wharfie does not impose a generated project tree.
+For a compiled Rust, C or Go program, see [native applications](native-applications.md).
 Inside an ESM npm project where `@wharfie/wharfie` is installed, the smallest
 application-specific surface is two files:
 
@@ -369,6 +370,9 @@ the [workflow step budget](cli-reference.md#limit-one-workflow-activity).
 An interrupted helper can already have made external writes. Check the
 destination under exclusion before deciding what may run next. A helper does
 not supply a managed-effect receipt or retry permission.
+
+A program can also be the whole activity, with its own logs, result and
+cancellation. See the [native activity protocol](native-activity-protocol.md).
 
 ### Build and run
 
