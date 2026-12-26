@@ -61,6 +61,7 @@ const SORT_KEY_NAME = 'sort_key';
 const CURSOR_SORT_KEY = 'schedule-control/v1/cursor';
 const OCCURRENCE_SORT_KEY = 'schedule-control/v1/occurrence';
 const RUN_NOW_HOLD_SORT_KEY = 'schedule-control/v1/run-now-hold';
+const RUN_NOW_REQUEST_SORT_KEY = 'schedule-control/v1/run-now-request';
 const CURSOR_PARTITION_DOMAIN = 'wharfie:schedule-control-cursor:v1';
 const CURSOR_PARTITION_PREFIX = 'wscp';
 const OCCURRENCE_PARTITION_DOMAIN = 'wharfie:schedule-control-occurrence:v1';
@@ -112,6 +113,33 @@ const OCCURRENCE_STORAGE_KEYS_V2 = Object.freeze([
 const OCCURRENCE_STORAGE_KEYS_V3 = Object.freeze([
   ...OCCURRENCE_STORAGE_KEYS_V2,
   'run_now_id',
+]);
+const RUN_NOW_HOLD_STORAGE_KEYS = Object.freeze([
+  KEY_NAME,
+  SORT_KEY_NAME,
+  'schema_version',
+  'record_kind',
+  'app_id',
+  'schedule_id',
+  'revision_id',
+  'definition_id',
+  'cursor_version',
+  'request_id',
+  'joined',
+]);
+const RUN_NOW_REQUEST_STORAGE_KEYS = Object.freeze([
+  KEY_NAME,
+  SORT_KEY_NAME,
+  'schema_version',
+  'record_kind',
+  'app_id',
+  'schedule_id',
+  'revision_id',
+  'definition_id',
+  'workflow_id',
+  'origin_id',
+  'decision',
+  'created_at',
 ]);
 const OWNER_KEYS = Object.freeze([
   'schemaVersion',
@@ -580,6 +608,54 @@ export function scheduleOccurrenceFence(cursor, occurrenceId, runId) {
       notExists('run_now_id'),
     ],
   });
+}
+
+/**
+ * Validate any retained hold record, including superseded ones from earlier
+ * versions or revisions.
+ * @param {Record<string, any>} record
+ * @param {Readonly<Record<string, any>>} cursor
+ */
+function parseRunNowHoldRecord(record, cursor) {
+  const raw = cloneBoundedJsonObject(
+    record,
+    RECORD_MAX_BYTES,
+    'schedule run-now hold record',
+  );
+  assertExactKeys(
+    raw,
+    RUN_NOW_HOLD_STORAGE_KEYS,
+    'schedule run-now hold record',
+  );
+  if (
+    raw[KEY_NAME] !== cursorPartition(cursor.appId, cursor.scheduleId) ||
+    raw[SORT_KEY_NAME] !== RUN_NOW_HOLD_SORT_KEY ||
+    raw.schema_version !== 1 ||
+    raw.record_kind !== 'schedule-run-now-hold' ||
+    raw.app_id !== cursor.appId ||
+    raw.schedule_id !== cursor.scheduleId ||
+    typeof raw.joined !== 'boolean'
+  ) {
+    throw new Error('Schedule run-now hold record is invalid.');
+  }
+  assertApplicationRevisionId(
+    raw.revision_id,
+    'schedule run-now hold.revisionId',
+  );
+  assertScheduleDefinitionId(
+    raw.definition_id,
+    'schedule run-now hold.definitionId',
+  );
+  const cursorVersion = assertPositiveSafeInteger(
+    raw.cursor_version,
+    'schedule run-now hold.cursorVersion',
+  );
+  assertRunNowId(raw.request_id, 'schedule run-now hold.requestId');
+  return {
+    cursorVersion,
+    requestId: raw.request_id,
+    joined: raw.joined,
+  };
 }
 
 /**
@@ -1332,6 +1408,62 @@ export function createScheduleControl({
     return row.occurrence_id;
   }
 
+  /**
+   * Verify the immutable creating run-now request referenced by a hold or
+   * joined occurrence.
+   * @param {{requestId: string, appId: string, scheduleId: string, revisionId: string, definitionId: string, workflowId?: string}} expected
+   */
+  async function verifyRunNowOriginRequest(expected) {
+    assertRunNowId(expected.requestId, 'run-now requestId');
+    const stored = await db.get({
+      tableName: resolvedTableName,
+      keyName: KEY_NAME,
+      keyValue: expected.requestId,
+      sortKeyName: SORT_KEY_NAME,
+      sortKeyValue: RUN_NOW_REQUEST_SORT_KEY,
+      consistentRead: true,
+    });
+    if (!stored) {
+      throw new Error('Schedule run-now request record is missing.');
+    }
+    const row = cloneBoundedJsonObject(
+      stored,
+      RECORD_MAX_BYTES,
+      'run-now request record',
+    );
+    assertExactKeys(
+      row,
+      RUN_NOW_REQUEST_STORAGE_KEYS,
+      'run-now request record',
+    );
+    assertLogicalId(row.workflow_id, 'run-now request.workflowId');
+    const createdAt = normalizeTimestamp(
+      row.created_at,
+      'run-now request.createdAt',
+    );
+    if (
+      (expected.workflowId !== undefined &&
+        row.workflow_id !== expected.workflowId) ||
+      !hasSameCanonicalJson(row, {
+        [KEY_NAME]: expected.requestId,
+        [SORT_KEY_NAME]: RUN_NOW_REQUEST_SORT_KEY,
+        schema_version: 1,
+        record_kind: 'schedule-run-now-request',
+        app_id: expected.appId,
+        schedule_id: expected.scheduleId,
+        revision_id: expected.revisionId,
+        definition_id: expected.definitionId,
+        workflow_id: row.workflow_id,
+        origin_id: expected.requestId,
+        decision: 'created',
+        created_at: createdAt,
+      })
+    ) {
+      throw new Error('Schedule run-now request record is invalid.');
+    }
+    return row;
+  }
+
   /** @param {string} occurrenceId */
   async function readOccurrence(occurrenceId) {
     assertScheduleOccurrenceId(occurrenceId);
@@ -1352,6 +1484,16 @@ export function createScheduleControl({
         (await loginIndex({ ...occurrence, sessionId })) !== occurrenceId)
     ) {
       throw new Error('Schedule occurrence does not match its index.');
+    }
+    if (occurrence.runNowId) {
+      await verifyRunNowOriginRequest({
+        requestId: occurrence.runNowId,
+        appId: occurrence.appId,
+        scheduleId: occurrence.scheduleId,
+        revisionId: occurrence.revisionId,
+        definitionId: occurrence.definitionId,
+        workflowId: occurrence.workflowId,
+      });
     }
     return occurrence;
   }
@@ -1887,17 +2029,116 @@ export function createScheduleControl({
       sortKeyValue: RUN_NOW_HOLD_SORT_KEY,
       consistentRead: true,
     });
-    if (!row || row.cursor_version !== cursor.version) return null;
-    const { request_id: requestId, joined } = row;
-    if (
-      !hasSameCanonicalJson(
-        row,
-        runNowHoldRecord(cursor, requestId, joined === true),
-      )
-    ) {
-      throw new Error('Schedule run-now hold record is invalid.');
+    if (row) {
+      const parsed = parseRunNowHoldRecord(row, cursor);
+      if (parsed.cursorVersion > cursor.version) {
+        const current = await readCursor(cursor.appId, cursor.scheduleId);
+        if (!current || parsed.cursorVersion > current.version) {
+          throw new Error('Schedule run-now hold record is invalid.');
+        }
+        return null;
+      }
+      if (parsed.cursorVersion === cursor.version) {
+        const { requestId, joined } = parsed;
+        if (
+          !hasSameCanonicalJson(
+            row,
+            runNowHoldRecord(cursor, requestId, joined),
+          )
+        ) {
+          throw new Error('Schedule run-now hold record is invalid.');
+        }
+        const request = await verifyRunNowOriginRequest({
+          requestId,
+          appId: cursor.appId,
+          scheduleId: cursor.scheduleId,
+          revisionId: cursor.revisionId,
+          definitionId: cursor.definitionId,
+        });
+        if (joined) {
+          if (
+            cursor.horizon !== cursor.activationBoundary ||
+            cursor.loginOccurrenceId !== undefined
+          ) {
+            throw new Error('Schedule run-now hold record is invalid.');
+          }
+          const occurrenceId = createScheduleOccurrenceId({
+            appId: cursor.appId,
+            scheduleId: cursor.scheduleId,
+            scheduledAt: cursor.activationBoundary,
+          });
+          const occurrence = await readOccurrence(occurrenceId);
+          if (
+            !occurrence ||
+            occurrence.runNowId !== requestId ||
+            occurrence.appId !== cursor.appId ||
+            occurrence.scheduleId !== cursor.scheduleId ||
+            occurrence.revisionId !== cursor.revisionId ||
+            occurrence.definitionId !== cursor.definitionId ||
+            occurrence.workflowId !== request.workflow_id ||
+            occurrence.scheduledAt !== cursor.activationBoundary ||
+            occurrence.throughInclusive !== cursor.activationBoundary ||
+            occurrence.createdAt !== cursor.updatedAt
+          ) {
+            throw new Error('Cannot verify joined schedule occurrence.');
+          }
+        } else if (
+          cursor.horizon === cursor.activationBoundary &&
+          cursor.loginOccurrenceId === undefined
+        ) {
+          const occurrenceId = createScheduleOccurrenceId({
+            appId: cursor.appId,
+            scheduleId: cursor.scheduleId,
+            scheduledAt: cursor.activationBoundary,
+          });
+          const atBoundary = await readOccurrence(occurrenceId);
+          if (atBoundary?.runNowId === requestId) {
+            throw new Error('Schedule run-now hold record is invalid.');
+          }
+        }
+        return Object.freeze({ requestId, joined });
+      }
+      if (
+        !parsed.joined &&
+        cursor.horizon === cursor.activationBoundary &&
+        cursor.loginOccurrenceId === undefined
+      ) {
+        const occurrenceId = createScheduleOccurrenceId({
+          appId: cursor.appId,
+          scheduleId: cursor.scheduleId,
+          scheduledAt: cursor.activationBoundary,
+        });
+        const atBoundary = await readOccurrence(occurrenceId);
+        if (
+          atBoundary?.runNowId === parsed.requestId &&
+          atBoundary.definitionId === cursor.definitionId
+        ) {
+          throw new Error('Schedule run-now hold record is invalid.');
+        }
+      }
+      return null;
     }
-    return Object.freeze({ requestId, joined });
+    if (
+      cursor.horizon === cursor.activationBoundary &&
+      cursor.loginOccurrenceId === undefined
+    ) {
+      const occurrenceId = createScheduleOccurrenceId({
+        appId: cursor.appId,
+        scheduleId: cursor.scheduleId,
+        scheduledAt: cursor.activationBoundary,
+      });
+      const atBoundary = await readOccurrence(occurrenceId);
+      if (
+        atBoundary?.runNowId &&
+        atBoundary.definitionId === cursor.definitionId
+      ) {
+        const current = await readCursor(cursor.appId, cursor.scheduleId);
+        if (current && current.version === cursor.version) {
+          throw new Error('Schedule run-now hold record is missing.');
+        }
+      }
+    }
+    return null;
   }
 
   /**

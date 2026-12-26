@@ -112,6 +112,7 @@ export async function prepareLocalSchedulePause(selection, version) {
     ) {
       throw new Error(`Cannot pause an unverified schedule: ${scheduleId}`);
     }
+    await store.getRunNowHold(cursor);
     changes.conditionChecks.push(scheduleCursorFence(cursor));
     schedules.push({ scheduleId, policyId: policyId(binding), cursor });
   }
@@ -170,9 +171,12 @@ export async function inspectScheduleHandoff(context, appId, pause, bindings) {
     watermark.schedules.map((item) => [item.scheduleId, item.cursor]),
   );
   // Check even a removed or reset calendar before adopting the pause. A
-  // missing session index is not evidence that a login is still pending.
+  // missing session index or tampered hold is not evidence of a clean pause.
   const store = createScheduleControl(context);
-  for (const cursor of previous.values()) await store.getCursorLogin(cursor);
+  for (const cursor of previous.values()) {
+    await store.getCursorLogin(cursor);
+    await store.getRunNowHold(cursor);
+  }
   const policies = new Map(
     watermark.schedules.map((item) => [item.scheduleId, item.policyId]),
   );

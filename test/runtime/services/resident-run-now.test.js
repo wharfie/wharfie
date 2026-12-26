@@ -1099,3 +1099,233 @@ describe('review regressions: same-transaction join fencing and stale takeover',
     expect(result.createdAt).toBe(earlier);
   });
 });
+
+describe('review regressions: tampered and partial run-now records', () => {
+  test('tampered or deleted run-now hold records are rejected instead of allowing a second run or double-join', async () => {
+    const { harness, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '* * * * *' } },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const rawCursor = await harness.rawCursor();
+    const holdKey = {
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      keyValue: rawCursor.run_id,
+      sortKeyName: 'sort_key',
+      sortKeyValue: 'schedule-control/v1/run-now-hold',
+    };
+    const originalHold = await harness.context.db.get({
+      ...holdKey,
+      consistentRead: true,
+    });
+
+    // 1. Tampering cursor_version forward must not drop the active hold.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: { ...originalHold, cursor_version: 999 },
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).rejects.toThrow(/hold record is invalid/i);
+    await expect(
+      inspectScheduleWindow(harness.control, binding, 3 * MINUTE),
+    ).rejects.toThrow(/hold record is invalid/i);
+    await expect(resident.change('pause', 0, 3)).rejects.toThrow(
+      /hold record is invalid/i,
+    );
+    expect(await harness.runs()).toHaveLength(1);
+
+    // 2. Flipping joined false -> true without a joined occurrence must fail.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: { ...originalHold, joined: true },
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).rejects.toThrow(/hold record is invalid|joined schedule occurrence/i);
+
+    // Restore valid hold and let minute 3 join the active manual run.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: originalHold,
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, replayed: 1 });
+    const joinedHold = await harness.context.db.get({
+      ...holdKey,
+      consistentRead: true,
+    });
+
+    // 3. Flipping joined true -> false must not allow minute 4 to double-join.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: { ...joinedHold, joined: false },
+    });
+    await expect(
+      resident.main.observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toThrow(/hold record is invalid/i);
+    expect(await harness.slot(4)).toBeNull();
+
+    // 4. Deleting the hold on a joined cursor must fail instead of starting a 2nd run.
+    await harness.context.db.remove(holdKey);
+    await expect(
+      resident.main.observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toThrow(/hold record is missing/i);
+    await expect(
+      inspectScheduleWindow(harness.control, binding, 4 * MINUTE),
+    ).rejects.toThrow(/hold record is missing/i);
+    expect(await harness.runs()).toHaveLength(1);
+
+    // 5. Restoring the hold, pausing, then deleting the hold fails handoff/resume.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: joinedHold,
+    });
+    await resident.change('pause', 0, 4);
+    await harness.context.db.remove(holdKey);
+    await expect(resident.change('resume', 1, 5)).rejects.toThrow(
+      /hold record is missing/i,
+    );
+    expect(first.runId).toBeTruthy();
+  });
+
+  test('rolling back to the original revision within the same minute after a joined run succeeds', async () => {
+    const { harness, app, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await resident.main.observe({ observedAt: 10 * MINUTE });
+    await harness.settle(resident.ledger, String(first.runId), 'completed');
+
+    // Pause and hand off to Rev B, then pause and roll back to Rev A — all in minute 10.
+    const pausedA = await resident.change('pause', 0, 10);
+    const revB = createRunNowApp({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+      source: 'rev-b',
+    });
+    const workerB = await harness.startWorker(revB, {
+      predecessor: await resident.stop(),
+    });
+    const handedB = await workerB.change('handoff', pausedA.version, 10, {
+      fromRevisionId: app.revisionId,
+    });
+    const pausedB = await workerB.change('pause', handedB.version, 10);
+
+    const workerA2 = await harness.startWorker(app, {
+      predecessor: await workerB.stop(),
+    });
+    await workerA2.change('handoff', pausedB.version, 10, {
+      fromRevisionId: revB.revisionId,
+    });
+    await expect(
+      workerA2.main.observe({ observedAt: 10 * MINUTE + 30_000 }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 0 });
+    await expect(
+      inspectScheduleWindow(
+        harness.control,
+        binding,
+        11 * MINUTE,
+        false,
+        harness.ledger,
+      ),
+    ).resolves.toMatchObject({
+      binding: 'current',
+      coalescing: false,
+      last: { scheduledAt: 10 * MINUTE, runId: first.runId },
+    });
+    await expect(
+      workerA2.main.observe({ observedAt: 11 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 1 });
+  });
+
+  test('missing or tampered run-now-request records fail projection, replay, conflict and occurrence reads', async () => {
+    const { harness, app, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: {}, other: {} },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    await runNow(resident.main, binding, 'two', STARTED_AT + 1);
+    await resident.main.observe({ observedAt: 3 * MINUTE });
+    const req1 = createRunNowId(APP_ID, 'one');
+    const req1Key = {
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      keyValue: req1,
+      sortKeyName: 'sort_key',
+      sortKeyValue: 'schedule-control/v1/run-now-request',
+    };
+    const originalReq1 = await harness.context.db.get({
+      ...req1Key,
+      consistentRead: true,
+    });
+
+    // Tampered workflow_id fails both replay and key-conflict verification.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: { ...originalReq1, workflow_id: 'other-workflow' },
+    });
+    await expect(
+      readRunNowDecision({
+        context: harness.context,
+        ledger: harness.ledger,
+        control: harness.control,
+        binding,
+        request: createRunNowRequest(binding, req1),
+      }),
+    ).rejects.toThrow(/Cannot verify run-now request/i);
+    await expect(
+      readRunNowDecision({
+        context: harness.context,
+        ledger: harness.ledger,
+        control: harness.control,
+        binding: app.bindings.other,
+        request: createRunNowRequest(app.bindings.other, req1),
+      }),
+    ).rejects.toThrow(/Cannot verify the run this key names/i);
+
+    // Deleting origin request fails joined alias replay, joined occurrence read,
+    // and direct manual run replay (must not report busy).
+    await harness.context.db.remove(req1Key);
+    await expect(
+      readRunNowDecision({
+        context: harness.context,
+        ledger: harness.ledger,
+        control: harness.control,
+        binding,
+        request: createRunNowRequest(binding, createRunNowId(APP_ID, 'two')),
+      }),
+    ).rejects.toThrow(/Cannot verify joined work/i);
+    await expect(harness.slot(3)).rejects.toThrow(/request record is missing/i);
+
+    // Settle and advance cursor so run-now retries direct creation with req1.
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: originalReq1,
+    });
+    await harness.settle(resident.ledger, String(first.runId), 'completed');
+    await resident.main.observe({ observedAt: 4 * MINUTE });
+    await harness.settle(
+      resident.ledger,
+      String((await harness.slot(4))?.runId),
+      'completed',
+    );
+    await harness.context.db.remove(req1Key);
+    await expect(
+      runNow(resident.main, binding, 'one', 4 * MINUTE + 100),
+    ).rejects.toThrow(/without its request record/i);
+  });
+});
