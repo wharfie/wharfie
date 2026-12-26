@@ -491,11 +491,9 @@ pub fn list_runs(root: &Path, identity: &Identity, query: &ListQuery) -> Result<
 fn check_destination_status(tx: &Connection, app_id: &str) -> Result<(&'static str, bool)> {
     let state_path = destination::state_path_for(tx, app_id)?;
     let Some(store_id) = destination::bound_store_id(tx)? else {
-        return match fs::symlink_metadata(&state_path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(("none", false)),
-            Ok(_) => Ok(("unbound", false)),
-            Err(err) => Err(err.into()),
-        };
+        // A live worker may be creating it right now.
+        let unused = destination::unbound_is_unused(&state_path, app_id).unwrap_or(false);
+        return Ok((if unused { "none" } else { "unbound" }, false));
     };
     let status = match destination::verify_state_file(&state_path, app_id, &store_id) {
         Ok(()) => "verified",

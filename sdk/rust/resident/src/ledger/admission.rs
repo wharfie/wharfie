@@ -438,7 +438,7 @@ impl Ledger {
                 .context("cannot hand off revision: bound destination store failed verification")?;
         } else {
             ensure!(
-                matches!(std::fs::symlink_metadata(state_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                destination::unbound_is_unused(&state_path, &self.1.app_id).unwrap_or(false),
                 "cannot hand off revision with an unbound destination"
             );
         }

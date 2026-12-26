@@ -424,15 +424,10 @@ pub fn backup(
             dest_conn = Some(state_db);
             dest_path_store = Some((state_path, store_id));
         } else {
-            match fs::symlink_metadata(&state_path) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    anyhow::bail!(
-                        "unbound destination database exists on disk; inspect before backup"
-                    )
-                }
-                Err(err) => return Err(err.into()),
-            }
+            ensure!(
+                destination::unbound_is_unused(&state_path, &identity.app_id).unwrap_or(false),
+                "unbound destination database exists on disk; inspect before backup"
+            );
         }
 
         let mut state_tx = if let Some(state_db) = dest_conn.as_mut() {

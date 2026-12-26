@@ -1654,3 +1654,97 @@ fn a_long_inspection_delays_a_live_worker_without_losing_its_attempt() -> Result
     assert_eq!(gate.visits(), "once\n");
     app.drain(worker, "1")
 }
+
+/// A crash between creating the application state and committing its binding
+/// leaves an unused store, which the next managed write adopts. It must not
+/// block an upgrade or a backup until then.
+#[test]
+fn an_interrupted_binding_blocks_neither_handoff_nor_backup() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let v1 = Bin::new(&app, TYPED);
+    let v2 = Bin::new(&app, TYPED_V2);
+    v1.call(&[
+        "start",
+        "--name",
+        "seed",
+        "--workflow",
+        "fixed",
+        "--input",
+        "null",
+    ])?;
+    let control = rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?;
+    control.execute_batch(
+        "CREATE TRIGGER lose_binding BEFORE INSERT ON destination
+         BEGIN SELECT RAISE(ABORT, 'lost binding'); END;",
+    )?;
+    let save = |name| ["submit", "--name", name, "--activity", "save", "--input"];
+    let input = r#"[{"key":"k","value":1}]"#;
+    v1.call(&[&save("lost")[..], &[input]].concat())?;
+    let worker = app.worker(&[])?;
+    let lost = app.until("lost", "UNCERTAIN")?;
+    app.until("seed", "COMPLETED")?;
+    app.drain(worker, "1")?;
+    control.execute_batch("DROP TRIGGER lose_binding")?;
+    let state = app.path("rust-demo/state-typed-workflows.sqlite3");
+    assert!(state.exists(), "the interruption left no store behind");
+
+    let file = app.path("decision.json");
+    let decision = json!({
+        "runId": lost["runId"], "expectedVersion": lost["eventCount"],
+        "attemptId": lost["attemptId"], "uncertaintyEventId": lost["uncertaintyEventId"],
+        "requestId": "review", "effectCheckRef": "none", "reason": "interrupted",
+    });
+    fs::write(&file, decision.to_string())?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    v1.call(&[
+        "retire-unknown",
+        "--name",
+        "lost",
+        "--decision-file",
+        file.to_str().unwrap(),
+        "--confirm-runner-stopped",
+        "--confirm-helpers-stopped",
+        "--confirm-no-transcript",
+    ])?;
+
+    let (code, report) = v1.doctor(&[])?;
+    assert_eq!(code, Some(0), "{report}");
+    let archives = tempfile::tempdir()?;
+    let archive = archives.path().join("unused.wharfie");
+    let backup = [
+        "backup",
+        "--file",
+        archive.to_str().unwrap(),
+        "--confirm-stopped",
+        "--confirm-sensitive-output",
+    ];
+    assert_eq!(v1.call(&backup)?["destinationIncluded"], false);
+    v1.call(&["admission", "pause", "--if-version", "0"])?;
+    let from = lost["revisionId"].as_str().context("missing revision")?;
+    let handoff = |version| {
+        [
+            "admission",
+            "handoff",
+            "--from-revision",
+            from,
+            "--if-version",
+            version,
+        ]
+    };
+
+    // One retained value makes it another ledger's state again.
+    let db = rusqlite::Connection::open(&state)?;
+    db.execute(
+        "INSERT INTO entries VALUES ('k', '2', 'other', 'digest')",
+        [],
+    )?;
+    let (_, refusal) = v2.refused(&handoff("1"))?;
+    assert!(refusal.contains("unbound destination"), "{refusal}");
+    db.execute("DELETE FROM entries", [])?;
+    drop(db);
+
+    v2.call(&handoff("1"))?;
+    let (code, report) = v2.doctor(&[])?;
+    assert_eq!(code, Some(0), "{report}");
+    Ok(())
+}

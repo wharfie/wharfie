@@ -23,6 +23,24 @@ fn open(control: &Connection, flags: OpenFlags) -> Result<Connection> {
     Ok(db)
 }
 
+// A populated store cannot be explained by an interrupted `bind`: its history
+// belongs to another ledger.
+fn unused(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM entries) AND NOT EXISTS(SELECT 1 FROM decisions)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn is_empty(db: &Connection) -> Result<bool> {
+    Ok(
+        db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
 fn identity(db: &Connection) -> Result<String> {
     Ok(db.query_row(
         "SELECT store_id FROM identity WHERE app=?1",
@@ -48,10 +66,7 @@ pub(super) fn bind(control: &Connection) -> Result<String> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     )?;
     let tx = state.transaction_with_behavior(Immediate)?;
-    let empty: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
-        r.get(0)
-    })?;
-    if empty {
+    if is_empty(&tx)? {
         tx.execute_batch(
             "CREATE TABLE identity(app TEXT PRIMARY KEY, store_id TEXT NOT NULL) STRICT;
              CREATE TABLE entries(key TEXT PRIMARY KEY, value TEXT NOT NULL,
@@ -64,14 +79,8 @@ pub(super) fn bind(control: &Connection) -> Result<String> {
         )?;
     } else {
         // A crash between initializing the destination and committing its
-        // binding can leave an empty store. A populated store cannot be
-        // explained by that crash: its history belongs to another ledger.
-        let unused: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM entries) AND NOT EXISTS(SELECT 1 FROM decisions)",
-            [],
-            |row| row.get(0),
-        )?;
-        ensure!(unused, "refusing to adopt unbound application state");
+        // binding can leave an unused store.
+        ensure!(unused(&tx)?, "refusing to adopt unbound application state");
     }
     let id = identity(&tx)?;
     tx.commit()?;
@@ -277,6 +286,26 @@ pub(crate) fn bound_store_id(control: &Connection) -> Result<Option<String>> {
             r.get(0)
         })
         .optional()?)
+}
+
+/// Whether an unbound control store has no application state: either no file,
+/// or the unused one that an interrupted `bind` leaves for the next to adopt.
+pub(crate) fn unbound_is_unused(path: &Path, app: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        found => found?,
+    };
+    // As in `bind`, let SQLite roll back a hot journal first.
+    let db = open_state_rw(path)?;
+    if is_empty(&db)? {
+        return Ok(true);
+    }
+    let owned: bool = db.query_row(
+        "SELECT count(*)=1 AND max(app)=?1 FROM identity",
+        [app],
+        |row| row.get(0),
+    )?;
+    Ok(owned && unused(&db)?)
 }
 
 pub(crate) fn verify_state_file(path: &Path, app: &str, expected_store_id: &str) -> Result<()> {
