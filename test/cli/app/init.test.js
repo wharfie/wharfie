@@ -419,6 +419,28 @@ test('accepts TypeScript satisfies/as function exports and compiler-supported de
   expect(revision.contract.activities.task.entrypoint.export).toBe('makeLabel');
 }, 60_000);
 
+test.each(['$work', 'étiquette'])(
+  'wires a durable activity exported as %s',
+  async (durable) => {
+    write(
+      'cli.js',
+      `
+    export function main(argv = process.argv) { console.log(argv.slice(2)); }
+    export const toDurableInput = (args) => ({ name: args[0] });
+    export async function ${durable}(input) { return input.name; }
+  `,
+    );
+    await initApp({ durable }, cwd);
+    const loaded = await loadApp({ dir: cwd });
+    const revision = await compileApplicationRevision({
+      appDir: loaded.appDir,
+      manifest: loaded.manifest,
+    });
+    expect(revision.contract.activities.task.entrypoint.export).toBe(durable);
+  },
+  60_000,
+);
+
 test('refuses incomplete or ambiguous workflow handoffs', async () => {
   write('cli.js', `${source}\nexport function work() {}`);
   await expect(initApp({ durable: 'work' }, cwd)).rejects.toThrow(
