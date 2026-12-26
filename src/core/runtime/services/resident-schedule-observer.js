@@ -645,7 +645,7 @@ export function createResidentScheduleObserver(options) {
    * a slot has joined it.
    * @param {Readonly<Record<string, any>>} binding
    * @param {Readonly<Record<string, any>>} cursor
-   * @returns {Promise<{run: Record<string, any>, originId: string, heldBy: string | null} | null>} The unsettled run and what created it.
+   * @returns {Promise<{run: Record<string, any>, originId: string, heldBy: string | null, joined: boolean} | null>} The unsettled run and what created it.
    */
   async function unsettledPrevious(binding, cursor) {
     const hold = await scheduleControl.getRunNowHold(cursor);
@@ -654,7 +654,12 @@ export function createResidentScheduleObserver(options) {
       const run = await readRunNowRun(options.ledger, binding, requestId);
       return isSettledRun(run.status)
         ? null
-        : { run, originId: requestId, heldBy: joined ? null : requestId };
+        : {
+            run,
+            originId: requestId,
+            heldBy: joined ? null : requestId,
+            joined,
+          };
     }
     const { horizon } = cursor;
     const loginAtHorizon = cursor.loginScheduledAt === horizon;
@@ -684,7 +689,7 @@ export function createResidentScheduleObserver(options) {
     });
     return isSettledRun(run.status)
       ? null
-      : { run, originId: occurrenceId, heldBy: null };
+      : { run, originId: occurrenceId, heldBy: null, joined: false };
   }
 
   /** @param {Readonly<Record<string, any>>} binding */
