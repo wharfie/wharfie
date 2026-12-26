@@ -477,7 +477,7 @@ describe('application modules', () => {
     project.declaration.sources = ['src/cli.ts', 'src/helper.ts'];
     project.save();
     await expect(prepare('prepared')).rejects.toThrow(
-      /case must match|Could not resolve/u,
+      'Cannot bundle src/cli.ts:1 Module path case must match',
     );
     expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
   });

@@ -55,11 +55,15 @@ function createConfinementPlugin(work) {
    * @returns {{ errors: [{ text: string }] } | null} - Error if outside or case-mismatched.
    */
   function checkPath(target, roots, outsideMessage) {
+    const wrongCase = 'Module path case must match the declared file on disk.';
     let canonical;
     try {
       canonical = realpathSync.native(target);
     } catch {
-      return { errors: [{ text: outsideMessage }] };
+      // esbuild ignores case when it looks for a module. A case-sensitive
+      // filesystem then has no file by the name that was imported.
+      const inside = roots.some((root) => isWithin(root, target));
+      return { errors: [{ text: inside ? wrongCase : outsideMessage }] };
     }
     if (
       canonical === appPackageJson ||
@@ -68,13 +72,7 @@ function createConfinementPlugin(work) {
       return { errors: [{ text: outsideMessage }] };
     }
     if (canonical !== target) {
-      return {
-        errors: [
-          {
-            text: 'Module path case must match the declared file on disk.',
-          },
-        ],
-      };
+      return { errors: [{ text: wrongCase }] };
     }
     return null;
   }
