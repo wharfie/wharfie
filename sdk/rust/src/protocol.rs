@@ -12,7 +12,8 @@ use crate::{ActivityError, Context, Handler, Invocation, json, report};
 const PROTOCOL: &str = "wharfie.activity";
 type Object = Map<String, Value>;
 
-pub(crate) fn logical_id(id: &str) -> bool {
+/// Whether this can name an application, activity, workflow or step.
+pub fn logical_id(id: &str) -> bool {
     (1..=63).contains(&id.len())
         && id.as_bytes()[0].is_ascii_lowercase()
         && !id.ends_with('-')

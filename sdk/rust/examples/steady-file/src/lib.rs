@@ -1,6 +1,8 @@
 //! Fingerprint a file and compare it with an earlier observation. The JSON is
 //! the same as in the JavaScript `examples/steady-file`, so either can read a
 //! fingerprint captured by the other.
+mod app;
+
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use wharfie_app::{ActivityError, Context, LogLevel};
+
+pub use app::{app, manifest};
 
 /// The largest integer that JSON carries exactly.
 const MAX_BYTES: u64 = (1 << 53) - 1;

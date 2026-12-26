@@ -59,6 +59,16 @@ use serde_json::Value;
 pub use context::{ActivityError, Context, Interruption, Invocation, LogLevel};
 use protocol::Outcome;
 
+/// What a host written in Rust shares with this crate. Not a stable API.
+#[doc(hidden)]
+pub mod host {
+    pub use crate::json::{MAX_BYTES, decode, encode};
+    pub use crate::protocol::logical_id;
+
+    /// Selects a role other than the CLI.
+    pub const MODE: &str = "WHARFIE_NATIVE_MODE";
+}
+
 type Handler = Box<dyn FnOnce(Value, &Context) -> Outcome>;
 type Cli = Box<dyn FnOnce(Vec<OsString>) -> ExitCode>;
 type Mapper = Box<dyn FnOnce(Vec<OsString>) -> Result<Value, ActivityError>>;
@@ -164,6 +174,11 @@ impl App {
         self
     }
 
+    /// The registered activity IDs, in no particular order.
+    pub fn activities(&self) -> impl Iterator<Item = &str> {
+        self.activities.keys().map(String::as_str)
+    }
+
     /// Take the role that the host selected, or run the CLI. Return the result
     /// from `main` without printing anything first.
     ///
@@ -173,7 +188,7 @@ impl App {
     /// application data.
     pub fn run(self) -> ExitCode {
         let args = env::args_os().skip(1).collect::<Vec<_>>();
-        let Some(mode) = env::var_os("WHARFIE_NATIVE_MODE") else {
+        let Some(mode) = env::var_os(host::MODE) else {
             return match self.cli {
                 Some(cli) => cli(args),
                 None => {
@@ -192,7 +207,7 @@ impl App {
                 .map(|()| ExitCode::SUCCESS)
                 .map_err(|error| error.to_string()),
             Some("activity") => Err("an activity takes no arguments".into()),
-            _ => Err("unknown WHARFIE_NATIVE_MODE".into()),
+            _ => Err(format!("unknown {}", host::MODE)),
         };
         result.unwrap_or_else(|message| {
             report(message);

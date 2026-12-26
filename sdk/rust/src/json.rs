@@ -10,7 +10,7 @@ use serde_json::{Number, Value};
 use crate::finite::Finite;
 
 /// Protocol v1's limit for an encoded frame.
-pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_BYTES: usize = 1024 * 1024;
 const MAX_INTEGER: f64 = ((1_u64 << 53) - 1) as f64;
 
 /// Every double this large is an integer that JavaScript can't count by one.
@@ -50,7 +50,8 @@ fn members_written(text: &[u8]) -> usize {
     count
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Option<Value> {
+/// Read one value of at most 1 MiB that JavaScript would not change.
+pub fn decode(bytes: &[u8]) -> Option<Value> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -148,7 +149,8 @@ impl Formatter for HostNumbers {
     }
 }
 
-pub(crate) fn encode(value: &Value) -> Option<Vec<u8>> {
+/// Write a value of at most 1 MiB with the numbers as JavaScript writes them.
+pub fn encode(value: &Value) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     value
         .serialize(&mut Serializer::with_formatter(&mut bytes, HostNumbers))
