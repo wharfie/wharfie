@@ -130,6 +130,42 @@ describe('activity worker startup before dispatch', () => {
     expect(readFileSync(mark, 'utf8')).toBe('x');
   });
 
+  it('replaces an idle worker between its error and exit events', async () => {
+    /** @type {threads.Worker[]} */
+    const started = [];
+    jest.unstable_mockModule('node:worker_threads', () => ({
+      ...threads,
+      Worker: class extends threads.Worker {
+        constructor(
+          /** @type {URL} */ url,
+          /** @type {threads.WorkerOptions} */ options,
+        ) {
+          super(url, options);
+          started.push(this);
+        }
+      },
+    }));
+    try {
+      const { default: worker } = await import(WORKER_IMPORT);
+      const { mark, codeString, entrypointSymbol } = markedBundle();
+      const booted = await worker.bootActivityWorker(ACTIVITY_ID, codeString);
+      // Deliver the uncaught error now, with exit still pending.
+      const exit = started[0].terminate();
+      started[0].emit('error', new Error('idle worker failed'));
+      await expect(
+        worker.runActivityAttemptInSandbox(ACTIVITY_ID, codeString, START, {
+          entrypointSymbol,
+          booted,
+        }),
+      ).resolves.toMatchObject({ status: 'completed' });
+      await exit;
+      expect(started).toHaveLength(2);
+      expect(readFileSync(mark, 'utf8')).toBe('x');
+    } finally {
+      jest.unstable_unmockModule('node:worker_threads');
+    }
+  });
+
   it('stops waiting when the host stops', async () => {
     const { default: worker } = await import(WORKER_IMPORT);
     const { ActivityWorkerStartError } = await import(GUARD_IMPORT);
@@ -180,6 +216,9 @@ describe('activity worker startup before dispatch', () => {
       expect(sent).toEqual([]);
       // An unconfirmed exit closes the owner only if app code might survive it.
       expect(guard.signal.aborted).toBe(false);
+      // The runner never learned the scratch path. Unlimited retries must
+      // not accumulate an extracted archive per unconfirmed exit.
+      expect(worker._getOwnedSandboxRoots()).toEqual([]);
     } finally {
       jest.unstable_unmockModule('node:worker_threads');
     }

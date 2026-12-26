@@ -463,17 +463,19 @@ async function terminateWorkerState(state, options = {}) {
       if (!state.exited) throw new WorkerTerminationUnconfirmed();
     } catch (error) {
       if (!state.exited) {
-        // A runner that never received a bundle holds no application code to
-        // outlive this owner. Its late exit still removes the scratch root.
+        state.worker.unref();
         if (state.bundleSent) {
           state.guard?.abort(new WorkerTerminationUnconfirmed());
+        } else {
+          // The runner never received application code or the scratch path.
+          // Don't retain one extracted archive per retry waiting for exit.
+          await discardSandbox(state.sandbox);
         }
-        state.worker.unref();
         throw error;
       }
     }
-    // Only the exit listener disposes of the worker's scratch. A filesystem
-    // error cannot invalidate a closed transcript or mask a transport failure.
+    // A filesystem error cannot invalidate a closed transcript or mask a
+    // transport failure.
     await state.disposalPromise;
   })();
   await state.terminationPromise;
@@ -2090,8 +2092,7 @@ async function openActivityWorker(
 }
 
 /**
- * Stop a worker that never received a bundle. Its exit listener owns scratch
- * removal, including after a termination that could not be confirmed in time.
+ * Stop a worker that never received a bundle or scratch path.
  * @param {WorkerState} state - Unused worker.
  */
 async function releaseActivityWorker(state) {
@@ -2101,7 +2102,7 @@ async function releaseActivityWorker(state) {
 
 /**
  * @typedef BootedActivityWorker
- * @property {(name: string, codeString: string) => {state: WorkerState, sandbox: Sandbox} | null} take - Transfer the worker to one attempt, or null if it has already exited.
+ * @property {(name: string, codeString: string) => {state: WorkerState, sandbox: Sandbox} | null} take - Transfer the worker to one attempt, or null if no longer usable.
  * @property {() => Promise<void>} release - Stop the worker unless an attempt took it.
  */
 
@@ -2147,7 +2148,9 @@ async function bootActivityWorker(name, codeString, options = {}) {
       }
       taken = true;
       const { state } = opened;
-      return state.exited || state.terminating ? null : opened;
+      // Error detaches a worker immediately, even if exit is still pending.
+      // Exit and explicit termination also remove it from the registry.
+      return workers.get(state.key) === state ? opened : null;
     },
     release: async () => {
       if (taken) return;
@@ -2428,7 +2431,7 @@ async function destroyWorker(name, codeString, externalBundleDigest) {
 
 /**
  * Invalidate cached/preparing sandboxes, terminate their workers, and wait
- * for bounded disposal. A worker detached for shutdown owns its root until exit.
+ * for bounded disposal. A worker sent a bundle owns its root until exit.
  * @returns {Promise<void>}
  */
 async function clearSandboxCache() {
