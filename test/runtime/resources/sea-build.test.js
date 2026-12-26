@@ -1554,7 +1554,9 @@ describe('SeaBuild', () => {
         /sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)/,
       );
       expect(match).not.toBeNull();
-      const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+      const decoded = Buffer.from(match ? match[1] : '', 'base64').toString(
+        'utf8',
+      );
       expect(bundle).not.toContain(mapSecret);
       expect(decoded).not.toContain(mapSecret);
       expect(decoded).not.toContain('outside-secret.ts');
