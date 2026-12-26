@@ -21,7 +21,10 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path, sync::OnceLock};
+use std::{
+    collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::Path, sync::OnceLock,
+    time::Duration,
+};
 
 // Fixed by the executable, so it holds for every store this process opens.
 static IDENTITY: OnceLock<Identity> = OnceLock::new();
@@ -38,6 +41,11 @@ pub(crate) fn identity() -> &'static Identity {
 fn app_id() -> &'static str {
     &identity().app_id
 }
+
+/// How long to wait for another process to release a store. `status`, `doctor`
+/// and `admission pause` replay all of the retained history under one SQLite
+/// lock. A worker that gave up sooner would exit and lose its live attempts.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// Half of the integers that JavaScript can count, so that a deadline is one.
 pub(crate) const MAX_DELAY_MS: u64 = 1 << 52;
@@ -801,6 +809,7 @@ impl Ledger {
         }
         let mut db =
             Connection::open_with_flags(database_path_for(root, &expected.app_id)?, flags)?;
+        db.busy_timeout(LOCK_WAIT)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         if create {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

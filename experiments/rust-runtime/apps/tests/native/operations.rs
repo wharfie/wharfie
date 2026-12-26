@@ -13,6 +13,8 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    thread,
+    time::Duration,
 };
 
 struct Bin<'a> {
@@ -1630,4 +1632,25 @@ fn revision_handoff_and_backup_preserve_service_epoch_and_managed_writes() -> Re
     ])?;
     assert!(stray_err.contains("unbound destination"), "{stray_err}");
     Ok(())
+}
+
+/// `status`, `doctor` and `admission pause` replay the whole retained history
+/// under one SQLite lock, for longer than SQLite's usual five seconds if it is
+/// long enough. That may delay a live worker, but never cost it an attempt.
+#[test]
+fn a_long_inspection_delays_a_live_worker_without_losing_its_attempt() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let gate = Gate::new()?;
+    app.start("work", "gated", gate.input("once"))?;
+    let mut worker = app.worker(&[])?;
+    gate.entered(1)?;
+    let reader = rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?;
+    reader.execute_batch("BEGIN; SELECT * FROM authority;")?;
+    gate.release()?;
+    thread::sleep(Duration::from_secs(7));
+    assert!(worker.0.try_wait()?.is_none(), "the worker gave up");
+    reader.execute_batch("COMMIT")?;
+    assert_eq!(app.until("work", "COMPLETED")?["epoch"], 1);
+    assert_eq!(gate.visits(), "once\n");
+    app.drain(worker, "1")
 }

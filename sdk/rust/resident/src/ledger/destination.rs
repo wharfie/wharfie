@@ -16,6 +16,7 @@ fn open(control: &Connection, flags: OpenFlags) -> Result<Connection> {
     let path = Path::new(control.path().context("missing control path")?)
         .with_file_name(format!("state-{}.sqlite3", app_id()));
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.busy_timeout(super::LOCK_WAIT)?;
     if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
         db.execute_batch("PRAGMA synchronous=FULL;")?;
     }
