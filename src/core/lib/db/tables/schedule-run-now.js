@@ -25,7 +25,9 @@ import { getLocalApplicationRunCreationFence } from './local-application-activat
 import {
   prepareRunNowHold,
   scheduleCursorFence,
+  scheduleOccurrenceFence,
   scheduleOwnerFence,
+  scheduleRunNowHoldFence,
 } from './schedule-control.js';
 
 /**
@@ -237,7 +239,7 @@ export function joinableRunFence(run) {
  * Bind one request to work that is already active. Nothing but the request is
  * written: the cursor, its due window and the run stay exactly as they were.
  * @param {{db: import('../base.js').DBClient, tableName: string, coordinatorAuthority: import('./coordinator-authority.js').CoordinatorAuthorityToken}} context - Authority-bound control store.
- * @param {{requestId: string, binding: Snapshot, cursor: Snapshot, owner: Snapshot, run: Snapshot, originId: string, observedAt: number}} join - Verified evidence for the active run.
+ * @param {{requestId: string, binding: Snapshot, cursor: Snapshot, owner: Snapshot, run: Snapshot, originId: string, joined?: boolean, observedAt: number}} join - Verified evidence for the active run.
  * @returns {Promise<void>} - Resolves after the decision is durable.
  */
 export async function joinRunNowRequest(context, join) {
@@ -259,6 +261,9 @@ export async function joinRunNowRequest(context, join) {
   ) {
     throw new TypeError('Run-now join does not match its schedule binding.');
   }
+  const activeFence = isRunNowId(originId)
+    ? scheduleRunNowHoldFence(cursor, originId, join.joined === true)
+    : scheduleOccurrenceFence(cursor, originId, run.runId);
   const admission = await createCoordinatorQuiescenceBarrier({
     db,
     tableName,
@@ -277,6 +282,7 @@ export async function joinRunNowRequest(context, join) {
       admission.conditionCheck,
       scheduleOwnerFence(owner, appId),
       scheduleCursorFence(cursor),
+      activeFence,
       joinableRunFence(run),
     ],
     putRequests: [

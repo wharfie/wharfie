@@ -21,6 +21,7 @@ import {
   assertScheduleDefinitionId,
   assertScheduleMinute,
   assertScheduleOccurrenceId,
+  createScheduleOccurrenceId,
   normalizeScheduleRunCause,
 } from '../../ledger/schedule-occurrence.js';
 import { assertRunNowId, createRunNowRunId } from '../../ledger/run-now.js';
@@ -498,6 +499,90 @@ function runNowHoldRecord(cursor, requestId, joined = false) {
 }
 
 /**
+ * @param {Readonly<Record<string, any>>} cursor
+ * @param {string} requestId
+ * @param {boolean} [joined]
+ */
+function runNowHoldConditions(cursor, requestId, joined = false) {
+  const record = runNowHoldRecord(cursor, requestId, joined);
+  return Object.freeze([
+    eq('schema_version', record.schema_version),
+    eq('record_kind', record.record_kind),
+    eq('app_id', record.app_id),
+    eq('schedule_id', record.schedule_id),
+    eq('revision_id', record.revision_id),
+    eq('definition_id', record.definition_id),
+    eq('cursor_version', record.cursor_version),
+    eq('request_id', record.request_id),
+    eq('joined', record.joined),
+  ]);
+}
+
+/**
+ * Fence the exact run-now hold bound to a cursor in the same transaction.
+ * @param {Readonly<Record<string, any>>} cursor
+ * @param {string} requestId
+ * @param {boolean} [joined]
+ */
+export function scheduleRunNowHoldFence(cursor, requestId, joined = false) {
+  const normalized = normalizeCursor(cursor);
+  return deepFreeze({
+    keyName: KEY_NAME,
+    keyValue: cursorPartition(normalized.appId, normalized.scheduleId),
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: RUN_NOW_HOLD_SORT_KEY,
+    conditions: runNowHoldConditions(normalized, requestId, joined),
+  });
+}
+
+/**
+ * Fence the exact calendar or login occurrence holding a coalescing cursor.
+ * @param {Readonly<Record<string, any>>} cursor
+ * @param {string} occurrenceId
+ * @param {string} runId
+ */
+export function scheduleOccurrenceFence(cursor, occurrenceId, runId) {
+  const normalized = normalizeCursor(cursor);
+  assertScheduleOccurrenceId(occurrenceId, 'schedule occurrence fence id');
+  assertWorkflowRunId(runId, 'schedule occurrence fence runId');
+  const loginAtHorizon = normalized.loginScheduledAt === normalized.horizon;
+  const expectedOccurrenceId = loginAtHorizon
+    ? normalized.loginOccurrenceId
+    : createScheduleOccurrenceId({
+        appId: normalized.appId,
+        scheduleId: normalized.scheduleId,
+        scheduledAt: normalized.horizon,
+      });
+  if (
+    (!loginAtHorizon && normalized.horizon === normalized.activationBoundary) ||
+    occurrenceId !== expectedOccurrenceId
+  ) {
+    throw new TypeError(
+      'Schedule occurrence fence does not match the cursor horizon.',
+    );
+  }
+  return deepFreeze({
+    keyName: KEY_NAME,
+    keyValue: occurrencePartition(occurrenceId),
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: OCCURRENCE_SORT_KEY,
+    conditions: [
+      eq('record_kind', 'schedule-occurrence'),
+      eq('occurrence_id', occurrenceId),
+      eq('app_id', normalized.appId),
+      eq('schedule_id', normalized.scheduleId),
+      eq('revision_id', normalized.revisionId),
+      eq('definition_id', normalized.definitionId),
+      eq('run_id_value', runId),
+      eq('scheduled_at', normalized.horizon),
+      eq('through_inclusive', normalized.horizon),
+      eq('created_at', normalized.updatedAt),
+      notExists('run_now_id'),
+    ],
+  });
+}
+
+/**
  * Name the run-now request whose new run holds this schedule. Only the cursor
  * version changes, so no calendar minute is consumed and an observation that
  * prepared an admission first must lose. The hold applies to exactly that
@@ -808,6 +893,7 @@ function occurrenceFromRecord(record) {
     (expected.cause.loginMode &&
       (schemaVersion !== 2 ||
         expected.cause.scheduledAt !== throughInclusive)) ||
+    (joined && expected.cause.scheduledAt !== throughInclusive) ||
     scannedMinuteCount > SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES ||
     scannedMinuteCount !==
       (throughInclusive - windowAfterExclusive) / SCHEDULE_MINUTE_MS
@@ -1838,6 +1924,8 @@ export function createScheduleControl({
     if (
       metadata.mode !== 'create' ||
       cause.loginMode ||
+      metadata.occurrence.throughInclusive !==
+        metadata.occurrence.scheduledAt ||
       hold?.requestId !== runNowId ||
       hold.joined
     ) {
@@ -1850,15 +1938,16 @@ export function createScheduleControl({
       runId: createRunNowRunId(appId, runNowId),
       runNowId,
     });
+    const expectedCursor = normalizeCursor(admission.expectedCursor);
     // An earlier login now precedes the boundary, as after a rebinding.
     const {
       loginOccurrenceId: _login,
       loginScheduledAt: _loginAt,
       ...cursor
-    } = normalizeCursor(admission.expectedCursor);
+    } = expectedCursor;
     const nextCursor = normalizeCursor({
       ...cursor,
-      ...priorLogin(admission.expectedCursor),
+      ...priorLogin(expectedCursor),
       activationBoundary: occurrence.scheduledAt,
       horizon: occurrence.throughInclusive,
       version: cursor.version + 1,
@@ -1870,6 +1959,7 @@ export function createScheduleControl({
       appId,
       revisionId,
     });
+    let committed = occurrence;
     try {
       await transactionWrite(
         {
@@ -1893,6 +1983,7 @@ export function createScheduleControl({
               keyName: KEY_NAME,
               sortKeyName: SORT_KEY_NAME,
               record: runNowHoldRecord(nextCursor, runNowId, true),
+              conditions: runNowHoldConditions(expectedCursor, runNowId, false),
             },
           ],
         },
@@ -1904,8 +1995,12 @@ export function createScheduleControl({
         await assertCurrentCoordinatorAuthorityAfterFailure(error);
         throw error;
       }
+      if (!hasSameCanonicalJson(retained, occurrence)) {
+        await assertCurrentCoordinatorAuthorityAfterFailure(error);
+      }
+      committed = retained;
     }
-    return occurrence;
+    return committed;
   }
 
   /** @param {{occurrenceId: string}} input */

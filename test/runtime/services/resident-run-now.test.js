@@ -4,9 +4,16 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 
 import { createScheduleControl } from '../../../src/core/lib/db/tables/schedule-control.js';
 import {
+  joinRunNowRequest,
+  joinableRunFence,
+  readRunNowRequest,
+} from '../../../src/core/lib/db/tables/schedule-run-now.js';
+import {
   createRunNowId,
   createRunNowRunId,
 } from '../../../src/core/lib/ledger/run-now.js';
+import { createScheduleRunCause } from '../../../src/core/lib/ledger/schedule-occurrence.js';
+import { createWorkflowRunId } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
 import { inspectScheduleWindow } from '../../../src/core/runtime/operator/local-admission-command.js';
 import {
   createRunNowRequest,
@@ -915,5 +922,180 @@ describe('review regressions: observer abort and empty-window cache', () => {
       horizon: 3 * MINUTE,
       version: heldVersion + 1,
     });
+  });
+});
+
+describe('review regressions: same-transaction join fencing and stale takeover', () => {
+  test('joinRunNowRequest fences the schedule hold in the same transaction', async () => {
+    const { harness, app, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: {}, other: {} },
+    });
+    const otherRun = await runNow(
+      resident.main,
+      app.bindings.other,
+      'other-manual',
+      STARTED_AT,
+    );
+    const foreignRun = await resident.ledger.getRun(String(otherRun.runId));
+    const refreshCursor = await harness.cursor(SCHEDULE_ID);
+    const badRequestId = createRunNowId(APP_ID, 'cross-schedule-join');
+    const authority = resident.ledger.getCoordinatorAuthority();
+    await expect(
+      joinRunNowRequest(
+        {
+          db: harness.context.db,
+          tableName: harness.context.tableName,
+          coordinatorAuthority: authority,
+        },
+        {
+          requestId: badRequestId,
+          binding,
+          cursor: refreshCursor,
+          owner: resident.owner,
+          run: foreignRun,
+          originId: createRunNowId(APP_ID, 'other-manual'),
+          observedAt: STARTED_AT + 1,
+        },
+      ),
+    ).rejects.toThrow(/Conditional|condition/i);
+    expect(
+      await readRunNowRequest(harness.context, APP_ID, badRequestId),
+    ).toBeNull();
+  });
+
+  test('joinOccurrence fails on stale coordinator takeover instead of swallowing it', async () => {
+    const { harness, app, resident, binding } = await setup();
+    const created = await runNow(resident.main, binding, 'one', STARTED_AT);
+    /** @type {any} */
+    let replacement;
+    const fired = harness.once('before', isCalendarWrite, async () => {
+      replacement = await harness.startWorker(app, {
+        predecessor: await resident.stop(),
+      });
+      await replacement.main.observe({ observedAt: 3 * MINUTE + 20 });
+    });
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE + 50 }),
+    ).rejects.toThrow(/stale|authority|superseded|replaced/i);
+    expect(fired()).toBe(true);
+    expect(await harness.slot(3)).toMatchObject({ runId: created.runId });
+  });
+
+  test('joinOccurrence rejects throughInclusive > scheduledAt and fences prior hold', async () => {
+    const { harness, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+    });
+    const created = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const run = await resident.ledger.getRun(String(created.runId));
+    const expectedCursor = await harness.cursor();
+    const runNowId = createRunNowId(APP_ID, 'one');
+    const authority = resident.ledger.getCoordinatorAuthority();
+    const boundControl = createScheduleControl({
+      ...harness.context,
+      coordinatorAuthority: authority,
+    });
+    const cause = createScheduleRunCause({
+      appId: APP_ID,
+      scheduleId: SCHEDULE_ID,
+      definitionId: binding.definitionId,
+      scheduledAt: 10 * MINUTE,
+    });
+    const runId = createWorkflowRunId({
+      appId: APP_ID,
+      idempotencyKey: cause.occurrenceId,
+    });
+    await expect(
+      boundControl.joinOccurrence({
+        expectedCursor,
+        scheduledAt: 10 * MINUTE,
+        throughInclusive: 15 * MINUTE,
+        skipped: null,
+        workflowId: binding.workflowId,
+        planId: binding.planId,
+        runId,
+        cause,
+        owner: resident.owner,
+        observedAt: 15 * MINUTE,
+        runNowId,
+        runHead: joinableRunFence(run),
+      }),
+    ).rejects.toThrow(/cannot join/i);
+
+    // Deleting the hold record before commit must fail the transaction even if
+    // the cursor itself was untouched.
+    const rawCursor = await harness.rawCursor();
+    harness.once('before', isCalendarWrite, async () => {
+      await harness.context.db.remove({
+        tableName: harness.context.tableName,
+        keyName: 'run_id',
+        keyValue: rawCursor.run_id,
+        sortKeyName: 'sort_key',
+        sortKeyValue: 'schedule-control/v1/run-now-hold',
+      });
+    });
+    await expect(
+      boundControl.joinOccurrence({
+        expectedCursor,
+        scheduledAt: 10 * MINUTE,
+        throughInclusive: 10 * MINUTE,
+        skipped: null,
+        workflowId: binding.workflowId,
+        planId: binding.planId,
+        runId,
+        cause,
+        owner: resident.owner,
+        observedAt: 10 * MINUTE,
+        runNowId,
+        runHead: joinableRunFence(run),
+      }),
+    ).rejects.toThrow(/Conditional|condition/i);
+    expect(await harness.slot(10)).toBeNull();
+  });
+
+  test('joinOccurrence returns the durable retained occurrence on lost reply/replay', async () => {
+    const { harness, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+    });
+    const created = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const run = await resident.ledger.getRun(String(created.runId));
+    const expectedCursor = await harness.cursor();
+    const runNowId = createRunNowId(APP_ID, 'one');
+    const authority = resident.ledger.getCoordinatorAuthority();
+    const boundControl = createScheduleControl({
+      ...harness.context,
+      coordinatorAuthority: authority,
+    });
+    const cause = createScheduleRunCause({
+      appId: APP_ID,
+      scheduleId: SCHEDULE_ID,
+      definitionId: binding.definitionId,
+      scheduledAt: 10 * MINUTE,
+    });
+    const slot = {
+      expectedCursor,
+      scheduledAt: 10 * MINUTE,
+      throughInclusive: 10 * MINUTE,
+      skipped: null,
+      workflowId: binding.workflowId,
+      planId: binding.planId,
+      runId: createWorkflowRunId({
+        appId: APP_ID,
+        idempotencyKey: cause.occurrenceId,
+      }),
+      cause,
+      owner: resident.owner,
+      runNowId,
+      runHead: joinableRunFence(run),
+    };
+    const earlier = 10 * MINUTE + 11;
+    const later = 10 * MINUTE + 555;
+    harness.once('before', isCalendarWrite, async () => {
+      await boundControl.joinOccurrence({ ...slot, observedAt: earlier });
+    });
+    const result = await boundControl.joinOccurrence({
+      ...slot,
+      observedAt: later,
+    });
+    expect(result.createdAt).toBe(earlier);
   });
 });
