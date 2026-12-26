@@ -75,4 +75,6 @@ tasks:
 
   - key: typecheck
     use: npm-install
-    run: npm run typecheck
+    # The test program, including the MCP SDK types, exceeds Node's 2 GiB
+    # default heap on this runner. The four typechecks run sequentially.
+    run: NODE_OPTIONS=--max-old-space-size=3072 npm run typecheck
