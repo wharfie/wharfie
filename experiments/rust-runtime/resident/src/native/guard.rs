@@ -10,7 +10,7 @@
 //! mean anything else, and no other process has to remember it.
 use super::{
     program::{FileId, Program},
-    watch::{TICK, Watch},
+    watch::{Input, TICK, Watch},
 };
 use crate::ledger::Requests;
 use anyhow::{Context, Result, ensure};
@@ -29,7 +29,7 @@ use std::{
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
     process::{Child, ExitCode, Stdio},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     thread,
 };
 use wharfie_app::host::MODE;
@@ -139,7 +139,8 @@ fn hold(activity: Pid) -> Result<()> {
     }
     let cancelled = io::copy(&mut lease, &mut io::sink()).is_ok_and(|bytes| bytes > 0);
 
-    let input = OnceLock::from(File::from(io::stdout().as_fd().try_clone_to_owned()?));
+    let input = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let input = Input::from(Mutex::new(input));
     let run_id = attempt["runId"].as_str().context("missing run ID")?;
     let mut watch = Watch::new(
         &input,

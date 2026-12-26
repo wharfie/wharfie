@@ -32,11 +32,11 @@ use std::{
     },
     path::{Path, PathBuf, absolute},
     process::{Child, ExitCode, Stdio},
-    sync::{Arc, Mutex, OnceLock, mpsc::Receiver},
+    sync::{Arc, Mutex, mpsc::Receiver},
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
-use watch::{PATIENCE, Watch};
+use watch::{Input, PATIENCE, Watch};
 use wharfie_app::{
     App,
     host::{MODE, decode, encode},
@@ -136,7 +136,7 @@ fn exchange(
     child: &mut Child,
     mut transcript: fs::File,
     frame: &[u8],
-    input: &OnceLock<fs::File>,
+    input: &Input,
     watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
 ) -> Result<Vec<Value>> {
     let stdin = child.stdin.take().context("missing stdin")?;
@@ -144,7 +144,7 @@ fn exchange(
     let status = supervise(child, true, watch, || {
         // If the program has gone, its status and transcript say so.
         if write_frame(&mut stdin, frame).is_ok() {
-            let _ = input.set(stdin);
+            let _ = input.set(Mutex::new(stdin));
         }
     })?;
     ensure!(status.success(), "the activity ended with {status}");
@@ -279,7 +279,7 @@ impl Attempts {
             &mut child,
             transcript.try_clone()?,
             &frame,
-            &OnceLock::new(),
+            &Input::new(),
             allowed(),
         )?;
         ensure!(
@@ -342,7 +342,7 @@ impl Runner for Attempts {
             attempts: self,
             child,
             guard: None,
-            input: OnceLock::new(),
+            input: Input::new(),
             ledger,
             transcript: Some(transcript),
             _scratch: scratch,
@@ -370,7 +370,7 @@ struct Waiting<'a> {
     attempts: &'a Attempts,
     child: Child,
     guard: Option<Guard>,
-    input: OnceLock<fs::File>,
+    input: Input,
     ledger: PathBuf,
     transcript: Option<NamedTempFile>,
     _scratch: TempDir,

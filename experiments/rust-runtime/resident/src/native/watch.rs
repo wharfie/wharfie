@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::Write,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -27,9 +27,14 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 
 const CLOSED: PollFlags = PollFlags::ERR.union(PollFlags::HUP);
 
+/// The activity's stdin, once it has the whole start frame. Whoever writes to
+/// it holds the lock, so that frames can't mix. To answer a request from the
+/// activity, hold it from the request to the end of the reply, so that no
+/// cancellation comes in between.
+pub type Input = OnceLock<Mutex<File>>;
+
 pub struct Watch<'a> {
-    /// The activity's stdin, once it has the whole start frame.
-    input: &'a OnceLock<File>,
+    input: &'a Input,
     attempt_id: String,
     deadline_ms: Option<u64>,
     requests: Requests,
@@ -45,7 +50,7 @@ const IGNORED: &str = "it ignored a cancellation for 5 seconds";
 
 impl<'a> Watch<'a> {
     pub fn new(
-        input: &'a OnceLock<File>,
+        input: &'a Input,
         attempt_id: &str,
         deadline_ms: Option<u64>,
         requests: Requests,
@@ -81,7 +86,9 @@ impl<'a> Watch<'a> {
             let late = now - self.started >= PATIENCE;
             return late.then_some("it did not read its input for 60 seconds");
         };
-        let pipe = state(input);
+        // If somebody is writing to it, look again later.
+        let mut input = input.try_lock().ok();
+        let pipe = input.as_deref().map_or(PollFlags::empty(), state);
         // The SDK closes its input after its reply, which nothing can change.
         if pipe.intersects(CLOSED) {
             let replied = *self.replied.get_or_insert(now);
@@ -102,6 +109,7 @@ impl<'a> Watch<'a> {
         // A writable pipe takes PIPE_BUF bytes at once, and this frame is
         // shorter. So a program that doesn't read can't hold up its own end.
         if pipe.contains(PollFlags::OUT)
+            && let Some(input) = &mut input
             && let Some(frame) = self.unsent.take()
         {
             // The activity takes a second cancellation for a broken protocol.
@@ -109,7 +117,6 @@ impl<'a> Watch<'a> {
             if let Some(mut guard) = self.guard.take() {
                 let _ = guard.write_all(b"cancelled\n");
             }
-            let mut input = input;
             let _ = input.write_all(&frame);
         }
         let (since, reason) = self.interrupted?;
@@ -157,7 +164,40 @@ fn cancel(attempt_id: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io, os::fd::OwnedFd};
+    use std::{
+        io::{self, Read},
+        os::fd::OwnedFd,
+        path::Path,
+    };
+
+    #[test]
+    fn a_cancellation_waits_for_a_frame_that_somebody_else_is_writing() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?.join("ledger");
+        rusqlite::Connection::open(&path)?.execute_batch(
+            "CREATE TABLE cancellations(run_id, request_id, observed_ms);
+             INSERT INTO cancellations VALUES ('run', 'stop', 1);",
+        )?;
+        let (mut reader, writer) = io::pipe()?;
+        let input = Input::from(Mutex::new(File::from(OwnedFd::from(writer))));
+        let requests = |path: &Path| Requests::new(path.into(), "run".into());
+        let mut watch = Watch::new(&input, "attempt", None, requests(&path));
+        let reply = input.get().unwrap().lock().unwrap();
+        assert_eq!(watch.look(), None);
+        (&*reply).write_all(b"reply")?;
+        drop(reply);
+        assert_eq!(watch.look(), None);
+        assert_eq!(watch.look(), None);
+        drop(watch);
+        drop(input);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received)?;
+        assert_eq!(
+            received,
+            [&b"reply"[..], &cancel("attempt").unwrap()].concat()
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_cancellation_fits_in_one_write_and_a_closed_input_is_noticed() -> io::Result<()> {
