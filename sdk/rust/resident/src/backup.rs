@@ -19,13 +19,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use rustix::fs::{CWD, Mode, OFlags, RenameFlags, renameat_with};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, renameat_with, statvfs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf, absolute},
 };
@@ -35,7 +35,6 @@ const FORMAT_VERSION: u32 = 1;
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_KIND: &str = "wharfie.resident.backup-manifest";
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_DB_BYTES: u64 = 512 * 1024 * 1024;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +61,8 @@ struct BackupRuns {
     total: usize,
     completed: usize,
     failed: usize,
+    #[serde(default)]
+    cancelled: usize,
     retired_unknown: usize,
     ready: usize,
     timers: usize,
@@ -112,7 +113,7 @@ fn is_sha256_hex(value: &str) -> bool {
 fn open_nofollow_readonly(path: &Path) -> Result<File> {
     let fd = rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .with_context(|| format!("open {} without following symlinks", path.display()))?;
@@ -157,6 +158,26 @@ fn normal_target_in_existing_parent(raw: &Path, label: &str) -> Result<(PathBuf,
     Ok((canonical_parent, target))
 }
 
+fn database_size(db: &Connection) -> Result<u64> {
+    Ok(db.query_row(
+        "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+// Both stores are streamed. Bound staging by actual available storage, not
+// the age or size of a ledger. Concurrent allocations can still fail a write.
+fn require_space(directory: &Path, bytes: u64) -> Result<()> {
+    let disk = statvfs(directory)?;
+    ensure!(
+        disk.f_bavail.saturating_mul(disk.f_frsize) >= bytes,
+        "insufficient space for {bytes} bytes in {}",
+        directory.display()
+    );
+    Ok(())
+}
+
 // The caller holds BEGIN IMMEDIATE without writes on both stores. Use a
 // separate SQLite reader for the backup API: copying the main file directly
 // can miss WAL commits, and closing a raw fd can drop process-wide locks.
@@ -166,15 +187,7 @@ fn snapshot(source_path: &Path, dest_path: &Path) -> Result<(u64, String)> {
         source_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    let bytes: u64 = source.query_row(
-        "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
-        [],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        bytes <= MAX_DB_BYTES,
-        "database exceeds maximum backup size ({MAX_DB_BYTES} bytes)"
-    );
+    let bytes = database_size(&source)?;
     drop(create_private_file(dest_path)?);
     {
         let mut dst = Connection::open_with_flags(
@@ -201,10 +214,6 @@ fn copy_exact_stream_hashed(
     expected_sha256: &str,
     label: &str,
 ) -> Result<()> {
-    ensure!(
-        expected_size <= MAX_DB_BYTES,
-        "{label} exceeds maximum size ({MAX_DB_BYTES} bytes)"
-    );
     ensure!(
         is_sha256_hex(expected_sha256),
         "{label} manifest hash is malformed"
@@ -290,6 +299,7 @@ fn verify_staged_store(
         total: scan.total,
         completed: scan.completed,
         failed: scan.failed,
+        cancelled: scan.cancelled,
         retired_unknown: scan.retired,
         ready: scan.ready,
         timers: scan.timers,
@@ -441,6 +451,21 @@ pub fn backup(
             None
         };
 
+        let state_bytes = match &state_tx {
+            Some(tx) => database_size(tx)?,
+            None => 0,
+        };
+        let bytes = database_size(&control_tx)?
+            .checked_add(state_bytes)
+            .context("store size overflow")?;
+        // Private snapshots and the finished archive coexist until publication.
+        require_space(
+            &parent,
+            bytes
+                .saturating_mul(2)
+                .saturating_add(MAX_MANIFEST_BYTES as u64 + 32),
+        )?;
+
         let destination_section = if let (Some(tx), Some((state_path, store_id))) =
             (state_tx.as_ref(), dest_path_store)
         {
@@ -502,6 +527,7 @@ pub fn backup(
                 total: scan.total,
                 completed: scan.completed,
                 failed: scan.failed,
+                cancelled: scan.cancelled,
                 retired_unknown: scan.retired,
                 ready: scan.ready,
                 timers: scan.timers,
@@ -637,6 +663,16 @@ pub fn restore(
         manifest.authority.mode == "IDLE",
         "backup authority is not IDLE"
     );
+    let bytes = manifest
+        .control
+        .size
+        .checked_add(manifest.destination.as_ref().map_or(0, |state| state.size))
+        .context("backup size overflow")?;
+    ensure!(
+        archive.stream_position()?.checked_add(bytes) == Some(archive.metadata()?.len()),
+        "backup archive length disagrees with manifest"
+    );
+    require_space(&canonical_parent, bytes)?;
 
     let staging = tempfile::Builder::new()
         .prefix(".wharfie-restore-")

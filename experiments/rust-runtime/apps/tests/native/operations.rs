@@ -1112,6 +1112,16 @@ fn offline_backup_and_restore_preserve_multi_revision_history_timers_signals_and
         "null",
     ])?;
     assert_eq!(signal_before["status"], "SIGNAL_WAITING");
+    v2.call(&[
+        "start",
+        "--name",
+        "cancelled",
+        "--workflow",
+        "approval",
+        "--input",
+        "null",
+    ])?;
+    v2.call(&["cancel", "--name", "cancelled", "--request-id", "stop-1"])?;
 
     let out_dir = tempfile::tempdir()?;
     let archive = out_dir.path().join("checkpoint.wharfie");
@@ -1173,7 +1183,8 @@ fn offline_backup_and_restore_preserve_multi_revision_history_timers_signals_and
     assert_eq!(backup_receipt["revisionId"], r2);
     assert_eq!(backup_receipt["admission"]["previousRevisionId"], r1);
     assert_eq!(backup_receipt["admission"]["handoffCount"], 1);
-    assert_eq!(backup_receipt["runs"]["total"], 5);
+    assert_eq!(backup_receipt["runs"]["total"], 6);
+    assert_eq!(backup_receipt["runs"]["cancelled"], 1);
     assert_eq!(backup_receipt["runs"]["completed"], 2);
     assert_eq!(backup_receipt["runs"]["ready"], 1);
     assert_eq!(backup_receipt["runs"]["timers"], 1);
@@ -1312,7 +1323,11 @@ fn offline_backup_and_restore_preserve_multi_revision_history_timers_signals_and
     ])?;
     assert_eq!(restore_receipt["kind"], "wharfie.resident.restore");
     assert_eq!(restore_receipt["manifestSha256"], sha);
-    assert_eq!(restore_receipt["runs"]["total"], 5);
+    assert_eq!(restore_receipt["runs"]["total"], 6);
+    assert_eq!(restore_receipt["runs"]["cancelled"], 1);
+    let cancelled = v2_restored.call(&["inspect", "--name", "cancelled"])?;
+    assert_eq!(cancelled["status"], "CANCELLED");
+    assert_eq!(cancelled["cancellationRequest"]["requestId"], "stop-1");
 
     // Verify restored store state before starting any worker.
     let restored_status = v2_restored.call(&["status"])?;

@@ -246,7 +246,8 @@ runs and unresolved writes must be settled first.
 
 Choose a new file outside the data root. Save `manifestSha256` from the
 receipt separately with the exact executable. The unencrypted archive holds
-the control store and its bound application-state store (up to 512 MiB each).
+the control store and its bound application-state store. Allow space for both
+the SQLite snapshots and the archive, about twice the combined database size.
 It does not include external files, the executable, units or loose transcripts.
 
 Before restoring, fence the source so it cannot restart. Check for effects
