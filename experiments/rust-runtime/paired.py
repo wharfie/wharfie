@@ -1,4 +1,4 @@
-"""Build and exercise the same four apps through both packaged operator CLIs."""
+"""Build and exercise the same apps through each packaged operator CLI."""
 
 import hashlib
 import json
@@ -14,19 +14,24 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+# What coordinates and what runs the activities: Node for both, Rust and Node,
+# or Rust for both.
+RUNTIMES = ("sea", "rust", "native")
 APPS = {
     "typed": HERE / "tests/typed-app",
     "gate": REPO / "test/fixtures/apps/workflow-crash",
     "hello": REPO / "examples/hello-world/showcase/resumable-hello/app",
     "steady": REPO / "examples/steady-file",
 }
+# The same workflows with activities in Rust. See apps/src/bin.
+NATIVE = {"typed": "typed-workflows", "gate": "workflow-crash", "steady": "steady-file"}
 
 
 def build(directory):
     """Use one local-only host target, one locked release profile and fresh outputs."""
     host = {"Linux": "linux-x64-glibc", "Darwin": "darwin-arm64"}[platform.system()]
     target = "node" + (REPO / ".nvmrc").read_text().strip() + "-" + host
-    binaries = {"sea": {}, "rust": {}}
+    binaries = {runtime: {} for runtime in RUNTIMES}
     for name, source in APPS.items():
         # The hello example lives in another npm workspace. Put identical
         # sources under this package's self-reference for both builders.
@@ -49,6 +54,21 @@ def build(directory):
         binaries["rust"][name] = Path(shutil.copy(
             cargo_target / "release/steady-file-rs", directory / (name + "-rust")
         ))
+    # Only Rust and a C compiler: any attempt to run Node would end this build.
+    shims = directory / "no-node"
+    shims.mkdir()
+    for tool in ("node", "npm", "npx"):
+        (shims / tool).write_text("#!/bin/sh\necho 'a Node-free build ran Node' >&2\nexit 1\n")
+        (shims / tool).chmod(0o755)
+    subprocess.run(
+        ["cargo", "build", "--locked", "--release", "--package", "resident-apps",
+         "--target-dir", cargo_target],
+        cwd=HERE, env=dict(os.environ, PATH=f"{shims}{os.pathsep}{os.environ['PATH']}"), check=True,
+    )
+    for name, program in NATIVE.items():
+        binaries["native"][name] = Path(shutil.copy(
+            cargo_target / "release" / program, directory / (name + "-native")
+        ))
     return binaries
 
 
@@ -60,7 +80,8 @@ class App:
     """All state, caches and command arguments belong to a disposable trial."""
 
     def __init__(self, root, runtime, binary):
-        self.rust = runtime == "rust"
+        # Both Rust coordinators have the same operator CLI.
+        self.rust = runtime != "sea"
         self.binary = binary
         self.home = root / binary.name.split("-sha256-")[0]
         self.data = self.home / "data"
@@ -71,7 +92,7 @@ class App:
             path.chmod(0o700)
         self.env = dict(HOME=self.home, TMPDIR=self.tmp, PATH=root / "empty",
                         WHARFIE_DATA_ROOT=self.data)
-        if self.rust:
+        if runtime == "rust":
             self.env["WHARFIE_RUST_NODE_CACHE"] = self.cache
         self.runs = {}
         self.worker = None

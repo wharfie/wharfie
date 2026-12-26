@@ -1,4 +1,4 @@
-"""Unit tests for the paired SEA/Rust comparison harness."""
+"""Unit tests for the runtime comparison harness."""
 
 import errno
 import stat
@@ -57,6 +57,15 @@ class PairedHarnessTests(unittest.TestCase):
             _, app = make_app(directory, "rust", "typed-rust")
             for path in (app.home, app.data, app.tmp, app.cache, root / "empty"):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+
+    def test_only_the_node_host_gets_a_node_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            apps = {runtime: make_app(directory, runtime, "typed-" + runtime)[1]
+                    for runtime in paired.RUNTIMES}
+            cached = {runtime for runtime, app in apps.items() if "WHARFIE_RUST_NODE_CACHE" in app.env}
+            self.assertEqual(cached, {"rust"})
+            # The operator CLI depends on the coordinator, not on the activities.
+            self.assertEqual({runtime for runtime, app in apps.items() if app.rust}, {"rust", "native"})
 
     def test_sea_resident_waits_for_lifecycle_ready_after_active_and_handles_none_authority(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -150,6 +159,22 @@ class PairedHarnessTests(unittest.TestCase):
 
 
 class CompareHarnessTests(unittest.TestCase):
+    def test_every_runtime_takes_every_position(self):
+        orders = [compare.running_order(index) for index in range(3)]
+        for position in range(3):
+            self.assertEqual({order[position] for order in orders}, set(paired.RUNTIMES))
+
+    def test_ratios_compare_runtimes_within_each_trial(self):
+        def sample(value):
+            phases = {phase: {} for phase in ("cold", "warm", "batch", "oneApp", "twoApps")}
+            return {**phases, "recovery": {"ms": value, "entries": [0, 7], "retainedRejections": 3}}
+
+        trials = [{"rust": sample(100), "native": sample(10)}, {"rust": sample(400), "native": sample(20)},
+                  {"rust": sample(50), "native": sample(20)}]
+        # Only the Node host extracts an image.
+        trials[0]["rust"]["recovery"]["imageBytesReused"] = 1
+        self.assertEqual(compare.ratios(trials, "native", "rust"), {"recovery.ms": [0.05, 0.1, 0.4]})
+
     def test_measure_preserves_original_error_kills_cgroup_and_resets_group(self):
         class FakeApp:
             group = None

@@ -128,8 +128,8 @@ jobs:
       - run: npm ci
       - name: check the Node bridge and TypeScript fixture
         run: |
-          node_modules/.bin/eslint --max-warnings=0 experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/wharfie.app.js
-          node_modules/.bin/prettier --check experiments/rust-runtime/*.mjs experiments/rust-runtime/tests/typed-app/*.{ts,js} experiments/rust-runtime/README.md
+          node_modules/.bin/eslint --max-warnings=0 experiments/rust-runtime/{,apps/}*.mjs experiments/rust-runtime/tests/typed-app/wharfie.app.js
+          node_modules/.bin/prettier --check experiments/rust-runtime/{,apps/}*.mjs experiments/rust-runtime/apps/src/bin/*/*.json experiments/rust-runtime/tests/typed-app/*.{ts,js} experiments/rust-runtime/README.md
           node_modules/.bin/tsc --strict --noEmit --module nodenext --target es2023 --types node experiments/rust-runtime/tests/typed-app/handlers.ts
           node --test experiments/rust-runtime/bridge.test.mjs
           python3 -B -m unittest discover -s experiments/rust-runtime -p '*_test.py'
@@ -151,10 +151,26 @@ jobs:
         run: |
           cargo build --locked --workspace
           node --test --test-timeout=60000 tests/*.test.mjs
-      - name: check formatting, lint and recover the bundled steady-file app
+      - name: build and recover applications that contain no Node
         working-directory: experiments/rust-runtime
         run: |
-          cargo fmt --check
+          cargo fmt --all --check
+          cargo clippy --locked --package resident-apps --package wharfie-resident --all-targets -- -D warnings
+          # Rust and a C compiler are enough, so fail if anything runs Node.
+          shims="$(mktemp -d)"
+          for tool in node npm npx; do
+            printf '#!/bin/sh\nexit 1\n' > "$shims/$tool"
+            chmod +x "$shims/$tool"
+          done
+          PATH="$shims:$PATH" cargo test --locked --release --package resident-apps --package wharfie-resident -- --include-ignored
+      - name: check their identities and transcripts against Wharfie's own
+        working-directory: experiments/rust-runtime
+        run: |
+          cargo build --locked --package resident-apps
+          node --test --test-timeout=60000 apps/identity.test.mjs
+      - name: lint and recover the bundled steady-file app
+        working-directory: experiments/rust-runtime
+        run: |
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --release --features bundled-node -- --include-ignored
       - name: test TypeScript dispatch, managed writes and reconciliation
@@ -184,13 +200,13 @@ jobs:
             --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
             --setenv="RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" \
             -p Delegate=yes -p DelegateSubgroup=wharfie-controller \
-            /usr/bin/python3 -B compare.py --cgroup > "$RUNNER_TEMP/resident-pair.jsonl"
-          cat "$RUNNER_TEMP/resident-pair.jsonl"
-      - name: retain paired samples
+            /usr/bin/python3 -B compare.py --cgroup > "$RUNNER_TEMP/runtimes.jsonl"
+          cat "$RUNNER_TEMP/runtimes.jsonl"
+      - name: retain compared samples
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: rust-runtime-pair
-          path: ${{ runner.temp }}/resident-pair.jsonl
+          name: rust-runtime-comparison
+          path: ${{ runner.temp }}/runtimes.jsonl
           if-no-files-found: error
           retention-days: 7
 
