@@ -1,0 +1,495 @@
+//! The `wharfie.app.json` inside the executable.
+use super::ids::{self, Activation};
+use crate::ledger::{Binding, Request, Step, normalize_payload};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use wharfie_app::host::{MAX_BYTES, decode, encode, logical_id};
+
+/// As in Wharfie's workflow contract, this leaves room in a start frame for
+/// the identities around an input.
+const MAX_INPUT: usize = MAX_BYTES - 64 * 1024;
+
+// Fields that other hosts support are listed, so that the error can say so.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Document {
+    kind: String,
+    schema_version: u32,
+    app: Application,
+    target: Option<Target>,
+    #[serde(default)]
+    cli: Cli,
+    #[serde(default)]
+    activities: BTreeMap<String, Activity>,
+    #[serde(default)]
+    workflows: BTreeMap<String, Workflow>,
+    schedules: Option<IgnoredAny>,
+    webhooks: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Application {
+    id: String,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    platform: String,
+    architecture: String,
+    libc: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cli {
+    entrypoint: Option<Entrypoint>,
+    durable: Option<Durable>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Durable {
+    workflow: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum Entrypoint {
+    Native { path: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activity {
+    entrypoint: Option<Entrypoint>,
+    uncertainty: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workflow {
+    steps: Vec<Declared>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Declared {
+    Activity {
+        id: String,
+        activity: String,
+        input: Binding,
+        timeout_ms: Option<IgnoredAny>,
+    },
+    Timer {
+        id: String,
+        delay_ms: u64,
+    },
+    Signal {
+        id: String,
+    },
+}
+
+impl Declared {
+    fn id(&self) -> &str {
+        match self {
+            Self::Activity { id, .. } | Self::Timer { id, .. } | Self::Signal { id } => id,
+        }
+    }
+}
+
+fn is_this_platform(target: &Target) -> bool {
+    let libc = match (cfg!(target_os = "linux"), cfg!(target_env = "gnu")) {
+        (true, true) => Some("glibc"),
+        (false, _) => None,
+        _ => return false,
+    };
+    let platform = if libc.is_some() { "linux" } else { "darwin" };
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    (platform, architecture, libc)
+        == (
+            &target.platform,
+            &target.architecture,
+            target.libc.as_deref(),
+        )
+}
+
+pub struct Manifest {
+    pub value: Value,
+    document: Document,
+}
+
+impl Manifest {
+    /// Accept a manifest for packaging this program. Its target and its
+    /// entrypoints may be left out, because this program is both.
+    pub fn parse<'a>(text: &str, registered: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut value = decode(text.as_bytes()).context(
+            "expected JSON of at most 1 MiB, with no repeated key and no number that JavaScript would change",
+        )?;
+        // Give a literal the form it has after crossing the activity protocol.
+        normalize_payload(&mut value)?;
+        let document: Document = serde_json::from_value(value.clone())?;
+        document.check(registered.collect())?;
+        Ok(Self { value, document })
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.document.app.id
+    }
+
+    pub fn durable_workflow(&self) -> Result<&str> {
+        let durable = self.document.cli.durable.as_ref();
+        let durable = durable.context("this app requires --workflow and --input")?;
+        Ok(&durable.workflow)
+    }
+
+    pub fn start_workflow(
+        &self,
+        revision_id: &str,
+        name: &str,
+        workflow_id: &str,
+        input: Value,
+    ) -> Result<Request> {
+        let workflow = self.document.workflows.get(workflow_id);
+        let workflow = workflow.with_context(|| format!("unknown workflow {workflow_id}"))?;
+        let definition = &self.value["workflows"][workflow_id];
+        let run_id = ids::workflow_run(self.app_id(), name);
+        let plan_id = ids::plan(self.app_id(), revision_id, workflow_id, definition);
+        let steps = workflow.steps.iter().enumerate();
+        let steps = steps.map(|(step_index, step)| {
+            let activation = Activation {
+                run_id: &run_id,
+                plan_id: &plan_id,
+                step_id: step.id(),
+                step_index,
+            };
+            let id = step.id().to_owned();
+            match step {
+                Declared::Activity {
+                    activity, input, ..
+                } => {
+                    let invocation_id = activation.invocation(activity);
+                    Step::Activity {
+                        id,
+                        activity: activity.clone(),
+                        attempt_id: ids::attempt(&run_id, &invocation_id),
+                        invocation_id,
+                        input: input.clone(),
+                    }
+                }
+                Declared::Timer { delay_ms, .. } => Step::Timer {
+                    id,
+                    timer_id: activation.timer(),
+                    delay_ms: *delay_ms,
+                },
+                Declared::Signal { .. } => Step::Signal {
+                    id,
+                    signal_wait_id: activation.signal_wait(),
+                },
+            }
+        });
+        let steps = steps.collect();
+        let workflow = Some((workflow_id.to_owned(), plan_id));
+        self.request(revision_id, workflow, run_id, input, steps)
+    }
+
+    pub fn start_activity(
+        &self,
+        revision_id: &str,
+        name: &str,
+        activity_id: &str,
+        input: Value,
+    ) -> Result<Request> {
+        ensure!(
+            self.document.activities.contains_key(activity_id),
+            "unknown activity {activity_id}"
+        );
+        let run_id = ids::direct_run(self.app_id(), name);
+        let step = Step::Activity {
+            id: activity_id.to_owned(),
+            activity: activity_id.to_owned(),
+            invocation_id: "manual".into(),
+            attempt_id: ids::attempt(&run_id, "manual"),
+            input: Binding::WorkflowInput,
+        };
+        self.request(revision_id, None, run_id, input, vec![step])
+    }
+
+    fn request(
+        &self,
+        revision_id: &str,
+        workflow: Option<(String, String)>,
+        run_id: String,
+        input: Value,
+        steps: Vec<Step>,
+    ) -> Result<Request> {
+        let start = json!({
+            "schemaVersion": 1, "kind": "workflowStart", "input": input, "callerMetadata": {},
+        });
+        ensure!(
+            encode(&start).is_some_and(|bytes| bytes.len() <= MAX_INPUT),
+            "the input exceeds {MAX_INPUT} bytes"
+        );
+        let (workflow_id, plan_id) = workflow.unzip();
+        Ok(Request {
+            version: 4,
+            app_id: self.app_id().to_owned(),
+            revision_id: revision_id.to_owned(),
+            workflow_id,
+            plan_id,
+            run_id,
+            input,
+            steps,
+        })
+    }
+}
+
+impl Document {
+    fn check(&self, registered: BTreeSet<&str>) -> Result<()> {
+        ensure!(
+            self.kind == "wharfie.native-app" && self.schema_version == 1,
+            "expected kind wharfie.native-app and schemaVersion 1"
+        );
+        for (key, declared) in [("schedules", &self.schedules), ("webhooks", &self.webhooks)] {
+            ensure!(
+                declared.is_none(),
+                "the Rust resident does not support {key}"
+            );
+        }
+        ensure!(logical_id(&self.app.id), "invalid app ID {}", self.app.id);
+        ensure!(
+            self.target.as_ref().is_none_or(is_this_platform),
+            "the target is not the platform that this program was built for"
+        );
+        let entrypoints = self.activities.values().map(|a| &a.entrypoint);
+        let mut paths = entrypoints.chain([&self.cli.entrypoint]).flatten();
+        let first = paths.next().map(|Entrypoint::Native { path }| path);
+        ensure!(
+            paths.all(|Entrypoint::Native { path }| Some(path) == first),
+            "every entrypoint must be this program, but the paths differ"
+        );
+        for (id, activity) in &self.activities {
+            ensure!(
+                activity.uncertainty.is_none(),
+                "activity {id}: the Rust resident does not support uncertainty policies"
+            );
+        }
+        let declared: BTreeSet<_> = self.activities.keys().map(String::as_str).collect();
+        ensure!(
+            declared == registered,
+            "the manifest declares activities {declared:?}, but the program registers {registered:?}"
+        );
+        for (id, workflow) in &self.workflows {
+            ensure!(logical_id(id), "invalid workflow ID {id}");
+            workflow
+                .check(&declared)
+                .with_context(|| format!("workflow {id}"))?;
+        }
+        if let Some(Durable { workflow }) = &self.cli.durable {
+            ensure!(
+                self.workflows.contains_key(workflow),
+                "cli.durable names the unknown workflow {workflow}"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Workflow {
+    fn check(&self, activities: &BTreeSet<&str>) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&self.steps.len()),
+            "expected 1 to 64 steps"
+        );
+        let mut earlier = BTreeSet::new();
+        for step in &self.steps {
+            let id = step.id();
+            ensure!(logical_id(id), "invalid step ID {id}");
+            match step {
+                Declared::Activity {
+                    timeout_ms: Some(_),
+                    ..
+                } => bail!("step {id}: the Rust resident does not support timeoutMs"),
+                Declared::Activity {
+                    activity, input, ..
+                } => {
+                    ensure!(
+                        activities.contains(activity.as_str()),
+                        "step {id}: unknown activity {activity}"
+                    );
+                    if let Binding::StepOutput { step } = input {
+                        ensure!(
+                            earlier.contains(step.as_str()),
+                            "step {id}: {step} is not an earlier step"
+                        );
+                    }
+                }
+                Declared::Timer { delay_ms, .. } => ensure!(
+                    (1..1 << 53).contains(delay_ms),
+                    "step {id}: delayMs must be a positive safe integer"
+                ),
+                Declared::Signal { .. } => {}
+            }
+            ensure!(earlier.insert(id), "step {id} is declared twice");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> Value {
+        json!({
+            "kind": "wharfie.native-app",
+            "schemaVersion": 1,
+            "app": {"id": "app"},
+            "cli": {"durable": {"workflow": "work"}},
+            "activities": {"a": {}, "b": {}},
+            "workflows": {"work": {"steps": [
+                {"id": "one", "kind": "activity", "activity": "a",
+                 "input": {"kind": "workflow-input"}},
+                {"id": "pause", "kind": "timer", "delayMs": 5},
+                {"id": "two", "kind": "activity", "activity": "b",
+                 "input": {"kind": "step-output", "step": "one"}},
+                {"id": "go", "kind": "signal"},
+            ]}},
+        })
+    }
+
+    fn refusal(text: &str) -> String {
+        let parsed = Manifest::parse(text, ["b", "a"].into_iter());
+        let error = parsed.err().unwrap_or_else(|| panic!("accepted {text}"));
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn a_manifest_for_packaging_this_program_is_accepted_whole() -> Result<()> {
+        let mut manifest = valid();
+        Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        let program = json!({"kind": "native", "path": "./program"});
+        manifest["cli"]["entrypoint"] = program.clone();
+        manifest["activities"] = json!({"a": {"entrypoint": program}, "b": {}});
+        manifest["target"] = match (cfg!(target_os = "linux"), cfg!(target_arch = "aarch64")) {
+            (true, true) => json!({"platform": "linux", "architecture": "arm64", "libc": "glibc"}),
+            (true, false) => json!({"platform": "linux", "architecture": "x64", "libc": "glibc"}),
+            (false, _) => json!({"platform": "darwin", "architecture": "arm64"}),
+        };
+        Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        Ok(())
+    }
+
+    #[test]
+    fn anything_this_resident_would_ignore_is_refused_by_name() {
+        for (pointer, value, reason) in [
+            ("/schedules", json!({}), "does not support schedules"),
+            ("/webhooks", json!({}), "does not support webhooks"),
+            (
+                "/activities/a/uncertainty",
+                json!("read-only"),
+                "activity a: the Rust resident does not support uncertainty",
+            ),
+            (
+                "/workflows/work/steps/0/timeoutMs",
+                json!(1),
+                "workflow work: step one: the Rust resident does not support timeoutMs",
+            ),
+            ("/kind", json!("other"), "expected kind"),
+            ("/schemaVersion", json!(2), "expected kind"),
+            ("/surprise", json!(1), "unknown field `surprise`"),
+            ("/app/id", json!("App"), "invalid app ID App"),
+            (
+                "/target",
+                json!({"platform": "win32", "architecture": "x64"}),
+                "not the platform",
+            ),
+            (
+                "/activities/a/entrypoint",
+                json!({"kind": "node", "path": "./a.js", "export": "a"}),
+                "expected `native`",
+            ),
+            ("/activities/c", json!({}), "but the program registers"),
+            (
+                "/cli/durable/workflow",
+                json!("missing"),
+                "unknown workflow missing",
+            ),
+            ("/workflows/work/steps", json!([]), "1 to 64 steps"),
+            (
+                "/workflows/work/steps/0/activity",
+                json!("c"),
+                "step one: unknown activity c",
+            ),
+            (
+                "/workflows/work/steps/0/input",
+                json!({"kind": "step-output", "step": "two"}),
+                "two is not an earlier step",
+            ),
+            (
+                "/workflows/work/steps/1/delayMs",
+                json!(0),
+                "positive safe integer",
+            ),
+            (
+                "/workflows/work/steps/3/id",
+                json!("one"),
+                "step one is declared twice",
+            ),
+            (
+                "/workflows/work/steps/3/id",
+                json!("Go"),
+                "invalid step ID Go",
+            ),
+        ] {
+            let mut manifest = valid();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            match manifest.pointer_mut(parent).unwrap() {
+                Value::Object(fields) => _ = fields.insert(key.into(), value),
+                Value::Array(items) => items[key.parse::<usize>().unwrap()] = value,
+                other => panic!("{pointer} is inside {other}"),
+            }
+            let refused = refusal(&manifest.to_string());
+            assert!(refused.contains(reason), "{pointer}: {refused}");
+        }
+
+        // Two programs cannot both be this one.
+        let mut manifest = valid();
+        for (id, path) in [("a", "./one"), ("b", "./two")] {
+            manifest["activities"][id] = json!({"entrypoint": {"kind": "native", "path": path}});
+        }
+        assert!(refusal(&manifest.to_string()).contains("the paths differ"));
+        let twice = valid().to_string().replacen('{', r#"{"kind":"other","#, 1);
+        for text in ["", "[]", &twice] {
+            refusal(text);
+        }
+    }
+
+    #[test]
+    fn an_input_leaves_room_for_the_identities_in_a_start_frame() -> Result<()> {
+        let text = valid().to_string();
+        let manifest = Manifest::parse(&text, ["a", "b"].into_iter())?;
+        let start = |length: usize| {
+            manifest.start_workflow("wrv1_", &"n".repeat(512), "work", json!("x".repeat(length)))
+        };
+        let around = json!({
+            "schemaVersion": 1, "kind": "workflowStart", "input": "", "callerMetadata": {},
+        });
+        let largest = MAX_INPUT - around.to_string().len();
+        assert!(start(largest).is_ok());
+        assert!(start(largest + 1).is_err());
+        Ok(())
+    }
+}

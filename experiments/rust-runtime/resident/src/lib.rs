@@ -3,11 +3,13 @@
 //! [`Host`] is the other half, which runs the application's own code.
 mod host;
 pub mod ledger;
+mod native;
 mod operator;
 mod scheduler;
 pub mod transcript;
 
-pub use host::{Effects, Host, Identity, Runner, Start};
+pub use host::{Effects, Host, Identity, Launch, Runner, Start};
+pub use native::run;
 pub use operator::{drive, operate};
 
 use anyhow::Result;

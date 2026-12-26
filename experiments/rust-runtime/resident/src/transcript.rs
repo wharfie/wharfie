@@ -4,8 +4,12 @@ use crate::ledger::{ActivityLog, Delivery, Event, check_depth};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use wharfie_app::host::logical_id;
 
 pub const MAX_FRAME: u64 = 1024 * 1024;
+/// The Rust SDK lets an attempt send 8 MiB of logs and one terminal. Here they
+/// are items of one array. A host may allow less.
+pub const MAX_TRANSCRIPT: u64 = 9 * MAX_FRAME + 512;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +60,12 @@ fn component(raw: Value, attempt_id: &str, sequence: usize) -> Result<Payload> {
             && frame.attempt_id == attempt_id,
         "mismatched activity frame"
     );
+    if let Payload::Failed { error } = &frame.payload {
+        ensure!(
+            logical_id(&error.code) && (1..=512).contains(&error.name.len()),
+            "invalid activity error"
+        );
+    }
     Ok(frame.payload)
 }
 
@@ -98,7 +108,7 @@ pub fn outcome(
     let attempt_id = start["attemptId"].as_str().context("missing attempt ID")?;
     let count = frames.len();
     ensure!(
-        count < 512 && serde_json::to_vec(&frames)?.len() as u64 <= MAX_FRAME,
+        count < 512 && serde_json::to_vec(&frames)?.len() as u64 <= MAX_TRANSCRIPT,
         "oversized transcript"
     );
     // The JS adapter checks the catalog and cap on both live and archived
@@ -206,6 +216,18 @@ mod tests {
         assert!(parse(json!([log])).is_err());
         assert!(parse(json!([done])).is_err());
         assert!(parse(json!([log, done, done])).is_err());
+        let failed = |code: &str, name: &str| {
+            let mut frame = done.clone();
+            let fields = frame.as_object_mut().unwrap();
+            fields.remove("result");
+            fields.insert("type".into(), json!("failed"));
+            let error = json!({"code": code, "name": name, "message": "", "details": {}});
+            fields.insert("error".into(), error);
+            parse(json!([log, frame]))
+        };
+        assert!(matches!(failed("no-quota", "E")?, Event::Failed { .. }));
+        assert!(failed("No quota", "E").is_err());
+        assert!(failed("no-quota", "").is_err());
         for (key, value) in [
             ("attemptId", json!("b")),
             ("protocolVersion", json!(2)),

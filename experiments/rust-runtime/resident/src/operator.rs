@@ -36,11 +36,11 @@ pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Res
     loop {
         match session.run.phase {
             Phase::Ready => {
-                runner
-                    .ready()
+                let launch = runner
+                    .launch()
                     .context("activity not started; repair, then resume")?;
                 let frame = db.begin_attempt(session, now_ms()?)?;
-                let result = runner.attempt(&frame, &mut |delivery| db.effect(session, delivery));
+                let result = launch.attempt(&frame, &mut |delivery| db.effect(session, delivery));
                 let terminal = match result {
                     Ok(terminal) => terminal,
                     Err(error) => {
@@ -49,6 +49,9 @@ pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Res
                     }
                 };
                 db.commit(session, terminal, now_ms()?)?;
+                if let Some(fence) = &session.run.attempt_fence {
+                    runner.committed(fence);
+                }
             }
             Phase::Waiting { due_ms } => {
                 // No child process, SQLite transaction or mutable clock offset

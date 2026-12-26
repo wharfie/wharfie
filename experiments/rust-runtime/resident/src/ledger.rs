@@ -67,14 +67,14 @@ const SCHEMA: &str = "
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    version: u32,
-    app_id: String,
+    pub(crate) version: u32,
+    pub(crate) app_id: String,
     pub revision_id: String,
-    workflow_id: Option<String>,
-    plan_id: Option<String>,
+    pub(crate) workflow_id: Option<String>,
+    pub(crate) plan_id: Option<String>,
     pub run_id: String,
-    input: Value,
-    steps: Vec<Step>,
+    pub(crate) input: Value,
+    pub(crate) steps: Vec<Step>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -306,6 +306,10 @@ impl Run {
             effects: vec![],
             reconciliations: BTreeMap::new(),
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn manual(&self) -> bool {

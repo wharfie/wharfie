@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["resident"]
+members = ["apps", "resident"]
 
 [features]
 bundled-node = ["dep:flate2", "dep:rustix", "dep:sha2"]
@@ -26,3 +26,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 strip = true
+
+# Otherwise a debug build takes half a second to hash itself.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    fmt,
     io::{self, Write},
     path::Path,
     sync::mpsc,
@@ -23,6 +24,11 @@ struct Active<'scope> {
     session: Box<Session>,
     attempt: thread::ScopedJoinHandle<'scope, Result<Event>>,
     calls: mpsc::Receiver<EffectCall>,
+}
+
+// Best effort: a closed stderr must not stop the resident.
+fn warn(message: fmt::Arguments) {
+    let _ = writeln!(io::stderr(), "{message}");
 }
 
 // SQLite stays on one thread. Each occupied slot owns one physical attempt;
@@ -64,7 +70,7 @@ fn coordinate<'scope>(
     limit: usize,
 ) -> Result<()> {
     let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
-    // When to look again after finding that an activity cannot launch.
+    // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
     loop {
         // At most one request per slot per turn. Draining still allows
@@ -81,25 +87,46 @@ fn coordinate<'scope>(
                 ..
             } = active.swap_remove(index);
             match attempt.join() {
-                Ok(Ok(event)) => db.commit(&mut session, event, now_ms()?)?,
-                _ => db.abandon(&mut session, now_ms()?)?,
+                Ok(Ok(event)) => {
+                    db.commit(&mut session, event, now_ms()?)?;
+                    if let Some(fence) = &session.run.attempt_fence {
+                        runner.committed(fence);
+                    }
+                }
+                lost => {
+                    db.abandon(&mut session, now_ms()?)?;
+                    if let Ok(Err(error)) = lost {
+                        warn(format_args!(
+                            "{}: outcome unknown: {error:#}",
+                            session.run.name()
+                        ));
+                    }
+                }
             }
         }
-        let capacity = active.len() < limit;
-        if capacity && retry.is_none_or(|at| at <= Instant::now()) {
-            let blocked = runner.ready().err();
-            if let Some(error) = blocked.as_ref().filter(|_| retry.is_none()) {
-                // Best effort: a closed stderr must not stop the resident.
-                let _ = writeln!(io::stderr(), "activities paused: {error:#}");
+        let due = retry.is_none_or(|at| at <= Instant::now());
+        let mut launch = None;
+        if due && active.len() < limit && db.has_ready_work(epoch)? {
+            match runner.launch() {
+                Ok(ready) => {
+                    launch = Some(ready);
+                    retry = None;
+                }
+                Err(error) => {
+                    if retry.is_none() {
+                        warn(format_args!("activities paused: {error:#}"));
+                    }
+                    retry = Some(Instant::now() + Duration::from_secs(5));
+                }
             }
-            retry = blocked.map(|_| Instant::now() + Duration::from_secs(5));
         }
         // Timers, draining and in-flight attempts continue during a pause.
-        let sleep_ms = match db.next_work(epoch, capacity && retry.is_none())? {
+        let sleep_ms = match db.next_work(epoch, launch.is_some())? {
             Work::Attempt(mut session, frame) => {
+                let launch = launch.context("claimed an attempt without a launch")?;
                 let (sender, calls) = mpsc::channel();
                 match thread::Builder::new().spawn_scoped(scope, move || {
-                    runner.attempt(&frame, &mut |delivery| {
+                    launch.attempt(&frame, &mut |delivery| {
                         let (reply, response) = mpsc::channel();
                         sender
                             .send(EffectCall { delivery, reply })

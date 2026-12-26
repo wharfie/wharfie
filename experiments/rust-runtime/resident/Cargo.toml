@@ -10,9 +10,14 @@ publish = false
 anyhow = "1"
 base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
-
-[dev-dependencies]
 tempfile = "3"
+wharfie-app = { path = "../../../sdk/rust" }
+
+# A program hashes itself for every operator command. Without this, sha2 uses
+# the CPU's SHA-256 instructions on x86 only.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }

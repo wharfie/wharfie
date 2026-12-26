@@ -16,7 +16,7 @@ use std::{
 };
 use wait_timeout::ChildExt;
 use wharfie_resident::{
-    Effects, Host, Identity, Start,
+    Effects, Host, Identity, Launch, Start,
     ledger::{Delivery, Event, Request},
     transcript::{MAX_FRAME, outcome},
 };
@@ -69,11 +69,15 @@ pub struct Runner {
 }
 
 impl wharfie_resident::Runner for Runner {
-    fn ready(&self) -> Result<()> {
-        ready()
+    fn launch(&self) -> Result<Box<dyn Launch + '_>> {
+        ready()?;
+        Ok(Box::new(self))
     }
+}
 
-    fn attempt(&self, frame: &Value, effects: Effects) -> Result<Event> {
+// Node itself starts only once the run is claimed.
+impl Launch for &Runner {
+    fn attempt(self: Box<Self>, frame: &Value, effects: Effects) -> Result<Event> {
         // Only a direct activity has a managed effect host.
         if frame["invocationId"] == "manual" {
             return self.manual(frame, effects);

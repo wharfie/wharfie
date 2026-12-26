@@ -37,12 +37,18 @@ pub trait Host {
 
 /// Launches attempts for the resident that owns a store.
 pub trait Runner: Sync {
-    /// Call this before every claim. Once work is STARTED, nobody can prove
-    /// that its handler never ran, so a launch that is bound to fail must
-    /// leave it READY.
-    fn ready(&self) -> Result<()>;
+    /// Get one attempt ready before its run is claimed. Once work is STARTED,
+    /// nobody can prove that its handler never ran, so a launch that fails
+    /// must leave it READY.
+    fn launch(&self) -> Result<Box<dyn Launch + '_>>;
 
-    /// Run one attempt until its terminal. After an error nobody knows what
-    /// the handler did.
-    fn attempt(&self, start: &Value, effects: Effects) -> Result<Event>;
+    /// The outcome of the attempt with this fence is in the ledger.
+    fn committed(&self, _fence: &str) {}
+}
+
+/// A launch that has no run yet. Dropping it runs no handler.
+pub trait Launch: Send {
+    /// Run the claimed attempt until its terminal. After an error nobody
+    /// knows what the handler did.
+    fn attempt(self: Box<Self>, start: &Value, effects: Effects) -> Result<Event>;
 }

@@ -19,7 +19,9 @@ fn prepare(name: &str, file: &str) -> Result<ledger::Request> {
 }
 
 fn attempt(frame: &Value) -> Result<Event> {
-    worker::Runner::default().attempt(frame, &mut |_| bail!("unexpected effect"))
+    let runner = worker::Runner::default();
+    let launch = runner.launch()?;
+    launch.attempt(frame, &mut |_| bail!("unexpected effect"))
 }
 
 fn drive(db: &mut Ledger, session: &mut Session) -> Result<()> {
