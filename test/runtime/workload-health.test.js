@@ -41,6 +41,7 @@ import {
   runManualLedgerActivity,
 } from '../../src/core/runtime/manual-ledger-run.js';
 import { withExecutionLedger } from '../../src/core/runtime/operator/execution-ledger-store.js';
+import { summarizeOperatorWork } from '../../src/core/runtime/operator/operator-status-work.js';
 import { createResidentScheduleObserver } from '../../src/core/runtime/services/resident-schedule-observer.js';
 import { readWorkloadProgress } from '../../src/core/runtime/workload-progress.js';
 import {
@@ -632,6 +633,246 @@ describe('workload health in operator status', () => {
       lastFinishedAt: noon,
       lastFullSuccessAt: noon + 2 * minute,
     });
+  });
+
+  /** @param {string} id */
+  const directoryKey = (id) => Buffer.from(id, 'utf8').toString('base64url');
+  const [firstTieId, secondTieId] = [
+    createManualLedgerRunId({ appId, idempotencyKey: 'private-tie-1' }),
+    createManualLedgerRunId({ appId, idempotencyKey: 'private-tie-2' }),
+  ].sort((a, b) => (directoryKey(a) < directoryKey(b) ? -1 : 1));
+
+  test('breaks equal-timestamp full ties in favor of stale coverage, independent of runId order', async () => {
+    for (const [currentId, staleId] of [
+      [firstTieId, secondTieId],
+      [secondTieId, firstTieId],
+    ]) {
+      const { store, status, clock } = fixture(app);
+      await store(async (ledger) => {
+        for (const [runId, checkedThrough] of /** @type {const} */ ([
+          [currentId, noon],
+          [staleId, noon - 20 * minute],
+        ])) {
+          clock.mockReturnValue(noon);
+          await runManualLedgerActivity({
+            ledger,
+            runId,
+            appId,
+            revisionId: app.revisionId,
+            activityId: 'refresh',
+            input: {},
+            executeAttempt: attempt(clock, report(checkedThrough), noon),
+          });
+        }
+      });
+      clock.mockReturnValue(noon);
+      expect((await status()).workloads[0]).toMatchObject({
+        state: 'stale',
+        stale: true,
+        lastRunId: staleId,
+        checkedThrough: noon - 20 * minute,
+        lastFullCheckedThrough: noon - 20 * minute,
+      });
+    }
+  });
+
+  test('breaks equal-start ties in favor of a faster failure over a slower full run', async () => {
+    for (const [fullId, failedId] of [
+      [firstTieId, secondTieId],
+      [secondTieId, firstTieId],
+    ]) {
+      const { store, status, clock } = fixture(app);
+      await store(async (ledger) => {
+        clock.mockReturnValue(noon);
+        await runManualLedgerActivity({
+          ledger,
+          runId: fullId,
+          appId,
+          revisionId: app.revisionId,
+          activityId: 'refresh',
+          input: {},
+          executeAttempt: attempt(clock, report(noon), noon + 5_000),
+        });
+        clock.mockReturnValue(noon);
+        await runManualLedgerActivity({
+          ledger,
+          runId: failedId,
+          appId,
+          revisionId: app.revisionId,
+          activityId: 'refresh',
+          input: {},
+          executeAttempt: attempt(clock, fail, noon + 10),
+        });
+      });
+      clock.mockReturnValue(noon + 6_000);
+      expect((await status()).workloads[0]).toMatchObject({
+        state: 'failed',
+        lastRunId: failedId,
+        lastFinishedAt: noon + 10,
+        lastFullSuccessAt: noon + 5_000,
+      });
+    }
+  });
+
+  test('breaks equal-timestamp partial ties in favor of unknown checkedThrough', async () => {
+    for (const [knownId, unknownId] of [
+      [firstTieId, secondTieId],
+      [secondTieId, firstTieId],
+    ]) {
+      const { store, status, clock } = fixture(app);
+      await store(async (ledger) => {
+        clock.mockReturnValue(noon);
+        await runManualLedgerActivity({
+          ledger,
+          runId: knownId,
+          appId,
+          revisionId: app.revisionId,
+          activityId: 'refresh',
+          input: {},
+          executeAttempt: attempt(clock, report(noon, { remaining: 1 }), noon),
+        });
+        clock.mockReturnValue(noon);
+        await runManualLedgerActivity({
+          ledger,
+          runId: unknownId,
+          appId,
+          revisionId: app.revisionId,
+          activityId: 'refresh',
+          input: {},
+          executeAttempt: attempt(
+            clock,
+            () =>
+              workloadProgress({
+                checkedThrough: null,
+                counts: { completed: 0, remaining: 5 },
+                reasonCodes: ['unavailable'],
+              }),
+            noon,
+          ),
+        });
+      });
+      clock.mockReturnValue(noon);
+      expect((await status()).workloads[0]).toMatchObject({
+        state: 'partial',
+        lastRunId: unknownId,
+        checkedThrough: null,
+      });
+    }
+  });
+
+  test('observes a run that commits between listRuns and rebuildRun with no extra payload reads', async () => {
+    for (const [label, handler, expected] of /** @type {const} */ ([
+      ['failed', fail, { state: 'failed', reasonCodes: ['run-failed'] }],
+      [
+        'partial',
+        report(noon + 1_000, { remaining: 2 }, ['batch-limit']),
+        {
+          state: 'partial',
+          reasonCodes: ['batch-limit'],
+          checkedThrough: noon + 1_000,
+        },
+      ],
+    ])) {
+      const { store, finish, clock } = fixture(app);
+      const pending = createWorkflowRunId({
+        appId,
+        idempotencyKey: `private-mid-scan-${label}`,
+      });
+      await store(async (ledger) => {
+        await finish(ledger, report(noon - minute), {
+          finishedAt: noon - minute,
+          workflow: true,
+        });
+        clock.mockReturnValue(noon);
+        await ledger.createWorkflowRun({
+          appId,
+          revisionId: app.revisionId,
+          workflowId: 'sync',
+          definition: contract.workflows.sync,
+          runId: pending,
+          transitionId: 'create',
+          input: {},
+          callerMetadata: {},
+        });
+      });
+
+      const observed = await store(
+        async (writerLedger, { db, tableName, payloadStore }) => {
+          const readBytes = jest.fn(payloadStore.readBytes);
+          const scanLedger = createExecutionLedger({
+            db,
+            tableName,
+            payloadStore: { ...payloadStore, readBytes },
+          });
+          const scan = createWorkloadScan(
+            {
+              appId,
+              revisionId: app.revisionId,
+              manifest: { ...contract, workloads },
+            },
+            [],
+          );
+          let committed = false;
+          const racingLedger = {
+            /** @type {Ledger['listRuns']} */
+            listRuns: async (options, collector) => {
+              const page = await scanLedger.listRuns(options, collector);
+              if (!committed) {
+                committed = true;
+                await runWorkflow(
+                  writerLedger,
+                  pending,
+                  attempt(clock, handler, noon + 1_000),
+                );
+              }
+              return page;
+            },
+            /** @type {Ledger['rebuildRun']} */
+            rebuildRun: (runId, collector) =>
+              scanLedger.rebuildRun(runId, collector),
+          };
+          const work = await summarizeOperatorWork(
+            racingLedger,
+            appId,
+            undefined,
+            scan,
+          );
+          // Compare rebuildRun payload reads with vs without a scan collector.
+          readBytes.mockClear();
+          const plain = await scanLedger.rebuildRun(pending);
+          const plainReads = readBytes.mock.calls.length;
+          readBytes.mockClear();
+          const checkScan = createWorkloadScan(
+            {
+              appId,
+              revisionId: app.revisionId,
+              manifest: { ...contract, workloads },
+            },
+            [],
+          );
+          expect(await scanLedger.rebuildRun(pending, checkScan)).toEqual(
+            plain,
+          );
+          expect(readBytes).toHaveBeenCalledTimes(plainReads);
+          return {
+            work,
+            started: summarizeWorkloads(
+              /** @type {NonNullable<typeof scan>} */ (scan),
+              noon + 2_000,
+            )[1],
+          };
+        },
+      );
+
+      expect(observed.work.nonterminal).toBe(0);
+      expect(observed.started).toMatchObject({
+        ...expected,
+        lastRunId: pending,
+        lastFinishedAt: noon + 1_000,
+        lastFullSuccessAt: noon - minute,
+        lastFullCheckedThrough: noon - minute,
+      });
+    }
   });
 
   test('reports unknown, not healthy, for a finish later than now or before its start', async () => {

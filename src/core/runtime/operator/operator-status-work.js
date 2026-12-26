@@ -125,7 +125,9 @@ export async function summarizeOperatorWork(
         item.status !== RunStatus.BLOCKED
       )
         continue;
-      const view = await ledger.rebuildRun(item.runId);
+      const view = workloads
+        ? await ledger.rebuildRun(item.runId, workloads)
+        : await ledger.rebuildRun(item.runId);
       if (
         !view ||
         view.run.runId !== item.runId ||

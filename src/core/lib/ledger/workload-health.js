@@ -77,8 +77,9 @@ export function createWorkloadScan({ appId, revisionId, manifest }, bindings) {
 
 /**
  * Order runs by when they started, not when they settled. A slow or later
- * reconciled run must not hide what a newer one found. Exact ties keep the
- * worse outcome.
+ * reconciled run must not hide what a newer one found. Ties on start time keep
+ * the worse outcome, then older verified coverage, so scan order never flips a
+ * workload to current.
  * @param {Sample} sample - Candidate.
  * @param {Sample | undefined} prior - Current selection.
  * @returns {boolean} - Whether the candidate replaces it.
@@ -88,9 +89,12 @@ function supersedes(sample, prior) {
   return (
     (sample.startedAt - prior.startedAt ||
       sample.createdAt - prior.createdAt ||
-      sample.finishedAt - prior.finishedAt ||
       MILDEST_FIRST.indexOf(sample.outcome) -
-        MILDEST_FIRST.indexOf(prior.outcome)) > 0
+        MILDEST_FIRST.indexOf(prior.outcome) ||
+      (prior.progress?.checkedThrough ?? -1) -
+        (sample.progress?.checkedThrough ?? -1) ||
+      sample.finishedAt - prior.finishedAt ||
+      compareCanonicalStrings(sample.runId, prior.runId)) > 0
   );
 }
 
