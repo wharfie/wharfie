@@ -71,13 +71,15 @@ both kinds of application. These things are particular to Rust applications:
   directory that is removed afterwards. Whatever it prints goes to the
   resident's stderr. It has 30 seconds, and everything in its process group
   ends with it.
-- **A launch that fails claims nothing.** The process starts first and waits.
-  If it can't, the run stays `READY`, and a worker prints `activities paused`
-  and tries again every five seconds.
+- **A launch that fails claims nothing.** The process starts first and waits
+  for its input. If it can't start, the run stays `READY`, and a worker prints
+  `activities paused` and tries again every five seconds. If the input can't be
+  sent, for example because an earlier result makes it larger than 1 MiB, the
+  run fails with `activity-not-started`.
 - **The program is the revision.** The revision ID is a hash of the executable
-  and its manifest. A copy under any name is the same revision. Rebuilding,
-  stripping or signing it makes a new one, which refuses the old store. Keep an
-  executable until its runs have finished.
+  and its manifest. A copy under any name is the same revision. Any other bytes
+  are a new one, even after stripping or signing, and it refuses the old store.
+  Keep an executable until its runs have finished.
 - **You can replace the file of a running worker.** On Linux the worker keeps
   using its own file. On macOS it pauses activities until the original program
   is back at that path.
@@ -104,8 +106,12 @@ attempt_id=ID_FROM_INSPECT
 
 The run then continues with its next step or ends, as if the resident had seen
 the outcome. A transcript that is cut short, has been altered in a way that
-breaks the protocol or belongs to another attempt is refused. An activity that
-crashed leaves no usable evidence, but its file has the logs from before.
+breaks the protocol or belongs to another attempt is refused. It isn't synced
+to disk, so a power failure can cut it short.
+
+An activity that crashed leaves no usable evidence. Its run stays `UNCERTAIN`
+and other runs carry on. The file still has the input and the logs from before,
+so check what the activity did, then start a new run under another name.
 
 Transcripts contain inputs, logs and results. The resident deletes each one
 when its outcome is committed. It leaves the others for you to delete, as well
@@ -406,7 +412,7 @@ Repurposing the ID within that run is a conflict.
 - `resident/src/ledger.rs` stores bound requests, events, authority, an indexed pending
   queue and delivery receipts in `$WHARFIE_DATA_ROOT/rust-demo/app-<id>.sqlite3`.
   A `BEGIN IMMEDIATE` transaction guards each claim or mutation. `STARTED`
-  commits before launch. Completion checks both the epoch and the run's event
+  commits before an activity gets its input. Completion checks both the epoch and the run's event
   sequence. An old activity may finish after takeover but its coordinator
   cannot commit the outcome.
 - A result, successor wait and updated queue entry commit together. Signal
