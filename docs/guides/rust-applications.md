@@ -13,7 +13,8 @@ Rust 1.100.1.
 
 - **[Build and run without Node](#run-it-without-node).** For an all-Rust app,
   link `wharfie-resident`. Cargo builds one executable containing your program,
-  the workflow engine and SQLite. You need Rust and a C compiler for the build.
+  the workflow engine, SQLite, time zone data and TLS. You need Rust and a
+  C toolchain for the build.
   Neither the build nor the resulting executable uses Node or npm.
 - **Package with Node.** This is the default for `wharfie app package`. The
   [native application builder](native-applications.md) bundles it with Node
@@ -157,6 +158,32 @@ host return `effect-handler-unavailable` on a managed-write request.
 For recovery see [settle unknown outcomes](rust-operations.md#protect-writers-and-settle-unknown-outcomes).
 Writes through your own database or HTTP client are outside this guarantee.
 
+## Start a workflow on a schedule or webhook
+
+Add these top-level fields to the `count-words` manifest before building:
+
+```json
+{
+  "schedules": {
+    "morning": {
+      "cron": "30 8 * * 1,2,3,4,5",
+      "timeZone": "Europe/Berlin",
+      "workflow": "words",
+      "input": { "words": ["daily", "check"] },
+      "missed": "latest",
+      "overlap": "coalesce"
+    }
+  },
+  "webhooks": { "count": { "workflow": "words" } }
+}
+```
+
+The schedule passes its `input` directly to `words`. The webhook passes the
+JSON request body. Neither calls the CLI mapper. A worker or service must
+be running to observe schedules or receive requests. See
+[operate triggers](rust-operations.md#operate-schedules-and-webhooks) for
+credentials, delivery IDs and recovery.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.
@@ -164,9 +191,15 @@ Handlers are synchronous and nothing stops them from inside, so call
 `ctx.checkpoint()?` before work and between bounded pieces of it. It never
 waits. Use `ctx.interruption()` to see the reason.
 
-After an interruption the SDK reports it as the outcome, whatever the handler
-returns. If it was already interrupted at the start, the handler doesn't run.
-A handler that doesn't return within the host's grace period is killed.
+Set `timeoutMs` on an activity step to limit the attempt from the moment it
+is claimed. Without it, a Node-free activity has no execution deadline.
+Direct activities can be cancelled but have no step timeout.
+
+Once the SDK observes an interruption it reports it instead of the handler's
+return value. If it was already interrupted at the start, the handler doesn't
+run. Aim to return within 250 ms for either host. The Node-free resident allows
+five seconds before forcing the group to stop. Without a verified outcome,
+the attempt stays [uncertain](rust-operations.md#cancel-a-run).
 
 `Context` stays on the handler's thread. If you start other threads or an async
 runtime, check from that thread and pass the news on yourself.

@@ -80,7 +80,8 @@ error. An input that breaks these rules fails with
 A reply that breaks any rule here is a transport failure, even if the work
 succeeded. Check values that your program doesn't control before starting work.
 
-An attempt can send 256 logs and 9 MiB in total. The Node package host ends a
+An attempt can send 256 logs and 9 MiB of payloads in total on the Node host.
+The four-byte length prefixes are counted separately. The Node package host ends a
 program that sends `effect-request`. The Node-free Rust resident also supports
 the `activity-effects` role for [opted-in direct activities](rust-applications.md#write-application-state).
 The SDK sends sequenced `effect-request` frames and waits for the resident's
@@ -91,12 +92,16 @@ grant this capability.
 
 The host sends `cancel` when an operator cancels the attempt. It does not
 announce the deadline: compare the clock with `deadlineUnixMs` from `start`.
-Answer either with the matching terminal within 250 ms, or the host ends the
-process group. Logs are still accepted during that time. A `deadline-exceeded`
+Answer either with the matching terminal within 250 ms for the Node package
+host. The Node-free Rust resident allows five seconds. Logs are still
+accepted during that time. A `deadline-exceeded`
 sent before the deadline is an error, so check the clock again after a timer.
 
-An interruption owns the outcome. If `completed` or `failed` crosses it, the
-attempt is still reported as `cancelled` or `deadline-exceeded`.
+On the Node host an interruption owns the outcome. If `completed` or `failed`
+crosses it, the attempt is still reported as `cancelled` or `deadline-exceeded`.
+The Node-free resident preserves a verified terminal that crossed a cancellation
+request and stops before any successor. Killing a process alone cannot establish
+a terminal. See [cancel a run](rust-operations.md#cancel-a-run).
 
 ## Outcomes
 
@@ -105,7 +110,7 @@ and confirmed exit of the process group. The `code`, `name`, `message` and
 `details` of a `failed` error are shown to operators and retained like those
 of an exception from a Node activity, so keep secrets out of them.
 
-After the program exits, the host allows up to 60 seconds to confirm that
+After the program exits, the Node host allows up to 60 seconds to confirm that
 the group is gone. A cancellation or expired deadline shortens that wait to
 at most five seconds, even if the program already sent a terminal. An
 unconfirmed exit leaves the attempt uncertain.

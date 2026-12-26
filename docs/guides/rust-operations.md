@@ -42,6 +42,83 @@ Run a manual worker with `"$app" wharfie worker --concurrency 2` or install a
 service. One worker owns the queue. Concurrency is 1–32, default 2. Waiting
 for timers or signals doesn't occupy an activity slot.
 
+## Cancel a run
+
+```sh
+"$app" wharfie cancel --name check --request-id stop-1
+"$app" wharfie inspect --name check
+```
+
+The first request is durable. Repeat it after a lost response; `changed`
+reports whether this call recorded it. A ready run or one waiting for a
+timer or signal becomes `CANCELLED` immediately. A running attempt gets a
+request to stop. Its verified result still counts if it finishes first, but
+the resident won't start another step. A completed final step stays completed.
+
+`inspect` shows `cancellationRequest` and, for a timed step, `deadlineUnixMs`.
+A cooperative stop yields `CANCELLED` or `FAILED` with
+`terminalType: "deadline-exceeded"`. After five seconds the resident can kill
+the process group. A forced stop without a verified reply leaves `UNCERTAIN`
+and retains any writer hold. Cancellation does not undo committed writes.
+
+If the coordinator dies, a guard can still pass on a cancellation and enforce
+the deadline. An untimed activity can continue until it finishes or you cancel
+it. A service manager may kill the entire group first. After takeover,
+[settle the attempt](#protect-writers-and-settle-unknown-outcomes) using its
+transcript. Confirm any helpers that left the process group have stopped.
+
+## Operate schedules and webhooks
+
+Declare [triggers in the manifest](rust-applications.md#start-a-workflow-on-a-schedule-or-webhook).
+Use `wharfie trigger-status` to see each schedule's last decided minute
+(`horizon`), skipped occurrences and the latest run names. Use those names
+with `inspect`, `cancel` or `output`. The prefixes `wso_` and `whd1_` are
+reserved for these runs.
+
+**Schedules.** A new schedule begins at the first worker start. Cron has five
+fields separated by single spaces. Use `*` or ascending comma-separated
+numbers; Sunday is `0`. The default is UTC. Named zones use the rules compiled
+into the executable, which can differ from another runtime's time zone data.
+`missed: "latest"` starts only the newest missed occurrence. `overlap: "allow"`
+permits concurrent runs. With `"coalesce"`, an unfinished or uncertain run
+holds the schedule until it settles.
+
+Pause stops new admissions without consuming missed minutes. On handoff an
+unchanged schedule keeps its progress; a changed definition starts afresh.
+If more than 366 days are outstanding, the worker refuses to guess. Inspect
+`trigger-status`, stop the worker and resolve any coalesced run. To deliberately
+skip all outstanding minutes, run `wharfie reset-schedule --schedule ID` and
+restart the worker.
+
+**Webhooks.** For the `count-words` example, set `app` to the built executable
+and supply a private random bearer token in `WHARFIE_WEBHOOK_TOKEN_COUNT`.
+Start the worker with `WHARFIE_WEBHOOK_PORT=8080 "$app" wharfie worker`.
+Without a port there is no listener. Provide the variables to the actual
+worker process, for example via a private systemd `EnvironmentFile` in a
+service override. The generated unit and plist do not copy credentials.
+
+From another terminal with the same token:
+
+```sh
+curl --fail-with-body http://127.0.0.1:8080/hooks/count \
+  -H "Authorization: Bearer $WHARFIE_WEBHOOK_TOKEN_COUNT" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: delivery-1' \
+  --data '{"words":["one","two"]}'
+```
+
+- Use `WHARFIE_WEBHOOK_TOKEN_<ID>` for each route, uppercasing the ID and
+  replacing `-` with `_`. Use 32–256 random URL-safe characters. The default
+  host is `127.0.0.1`. Set `WHARFIE_WEBHOOK_HOST` to an IP address. Except on
+  `127.0.0.1` or `::1`, HTTPS is required: set `WHARFIE_WEBHOOK_TLS_CERT_FILE`
+  and `WHARFIE_WEBHOOK_TLS_KEY_FILE` to the PEM chain and matching key.
+- POST up to 64 KiB of JSON. Use a stable delivery ID of 1–256 visible ASCII
+  characters without spaces. To take it from a top-level string in the body
+  instead of the header, set `deliveryIdField` on that webhook.
+- `202` returns `name` and `runId` after admission. Retry an uncertain response
+  or `503` with the same ID and input. The same delivery returns the original
+  run, including during a pause. A changed request or revision gets `409`.
+  New deliveries during a pause get `503`.
+
 ## Check health and find a run
 
 ```sh

@@ -13,10 +13,11 @@ application:
 
 | Application              | Runs its CLI, mapper and activities in | Executable | Extracts           |
 | ------------------------ | -------------------------------------- | ---------: | ------------------ |
-| Rust                     | The same executable                    |     3.4 MB | Nothing            |
+| Rust                     | The same executable                    |     7.1 MB | Nothing            |
 | JavaScript or TypeScript | Embedded Node                          |      43 MB | 119 MB Node binary |
 
-The sizes are for `steady-file` on arm64 macOS. An activity is one short-lived
+The sizes are approximate for `steady-file` on arm64 macOS. Earlier benchmark
+samples below predate the embedded calendar and TLS support. An activity is one short-lived
 process. In a Rust application a small guard process runs beside it. A waiting
 run needs no activity slot, child process, dedicated thread or open transaction.
 
@@ -43,6 +44,8 @@ The `App` stays the same. The manifest is the `wharfie.app.json` described in
 that guide, except that you may leave out `target` and every `entrypoint`,
 because this program is both. It must declare exactly the activities that the
 program registers. [`apps/src/bin`](apps/src/bin) has integration fixtures.
+See [operate schedules and webhooks](../../docs/guides/rust-operations.md#operate-schedules-and-webhooks)
+for trigger configuration and recovery.
 
 Build on the platform that will run the program, with Rust and a C compiler for
 SQLite. Node and npm aren't needed. From `experiments/rust-runtime`:
