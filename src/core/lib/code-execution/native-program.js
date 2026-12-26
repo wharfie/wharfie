@@ -13,21 +13,39 @@ import { inflateRawSync } from 'node:zlib';
  */
 
 /**
+ * Require every directory along a real path to resist replacement by another
+ * user: owned by root or this user, and sticky if anyone else can write it.
+ * @param {string} directory - Canonical absolute directory path.
+ * @returns {Promise<void>}
+ */
+async function assertTrustedDirectoryTree(directory) {
+  const euid = process.geteuid?.() ?? process.getuid?.();
+  let current = directory;
+  for (;;) {
+    const stats = await fs.lstat(current);
+    const othersCanWrite = (stats.mode & 0o022) !== 0;
+    const sticky = (stats.mode & 0o1000) !== 0;
+    if (
+      !stats.isDirectory() ||
+      (stats.uid !== 0 && stats.uid !== euid) ||
+      (othersCanWrite && !sticky)
+    ) {
+      throw new Error('Unsafe scratch directory.');
+    }
+    const next = path.dirname(current);
+    if (next === current) return;
+    current = next;
+  }
+}
+
+/**
  * Create a private directory that no other account can replace or read.
  * @param {string} parent - Existing scratch directory.
  * @returns {Promise<string>} - Fresh directory with mode 0700.
  */
 async function createPrivateDirectory(parent) {
   const root = await fs.realpath(parent);
-  const { mode, uid } = await fs.stat(root);
-  const othersCanWrite = (mode & 0o022) !== 0;
-  const sticky = (mode & 0o1000) !== 0;
-  if (
-    (uid !== 0 && uid !== process.geteuid?.()) ||
-    (othersCanWrite && !sticky)
-  ) {
-    throw new Error('Unsafe scratch directory.');
-  }
+  await assertTrustedDirectoryTree(root);
   const directory = await fs.mkdtemp(path.join(root, 'wharfie-native-'));
   await fs.chmod(directory, 0o700);
   return directory;

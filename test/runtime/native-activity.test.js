@@ -904,6 +904,31 @@ describe('native activity admission', () => {
       },
     ],
     [
+      'a world-writable non-sticky ancestor directory',
+      async () => {
+        const ancestor = path.join(dir, 'world');
+        const parent = path.join(ancestor, 'private');
+        await fsp.mkdir(ancestor);
+        await fsp.chmod(ancestor, 0o777);
+        await fsp.mkdir(parent, { mode: 0o700 });
+        await fsp.copyFile(program, path.join(parent, 'program'));
+        return path.join(parent, 'program');
+      },
+    ],
+    [
+      'a symbolic link in an ancestor directory',
+      async () => {
+        const real = path.join(dir, 'real-ancestor');
+        const link = path.join(dir, 'link-ancestor');
+        const parent = path.join(real, 'private');
+        await fsp.mkdir(real, { mode: 0o700 });
+        await fsp.mkdir(parent, { mode: 0o700 });
+        await fsp.copyFile(program, path.join(parent, 'program'));
+        await fsp.symlink(real, link);
+        return path.join(link, 'private', 'program');
+      },
+    ],
+    [
       'a file without execute permission',
       async () => {
         await fsp.writeFile(path.join(dir, 'program'), '', { mode: 0o600 });

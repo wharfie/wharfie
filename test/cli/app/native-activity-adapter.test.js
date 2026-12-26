@@ -200,4 +200,15 @@ describeCompiled('native activities from source', () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("whose path contains '='");
   });
+
+  it('refuses a world-writable non-sticky temporary directory', async () => {
+    const shared = path.join(root, 'shared-tmp');
+    await fs.mkdir(shared);
+    await fs.chmod(shared, 0o777);
+    const result = await runCommand({ args: ['Ada'] }, 'shared-tmp');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      'Could not extract and verify the embedded native program',
+    );
+  });
 });

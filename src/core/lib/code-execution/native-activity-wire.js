@@ -1,4 +1,4 @@
-import { lstatSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { serializeActivityAttemptError } from '../../runtime/activity-attempt.js';
@@ -35,12 +35,15 @@ function programIdentity(executable) {
   ) {
     throw new Error('Invalid native activity program.');
   }
-  const parent = lstatSync(dirname(executable));
+  const euid = process.geteuid?.() ?? process.getuid?.();
+  const parentPath = dirname(executable);
+  const parent = lstatSync(parentPath);
   const file = lstatSync(executable, { bigint: true });
   if (
+    realpathSync(executable) !== executable ||
     !parent.isDirectory() ||
     (parent.mode & 0o077) !== 0 ||
-    parent.uid !== process.getuid?.() ||
+    parent.uid !== euid ||
     !file.isFile() ||
     file.nlink !== 1n ||
     Number(file.uid) !== parent.uid ||
@@ -48,6 +51,22 @@ function programIdentity(executable) {
     (Number(file.mode) & 0o6122) !== 0o100
   ) {
     throw new Error('Invalid native activity program.');
+  }
+  for (
+    let current = dirname(parentPath), previous = parentPath;
+    current !== previous;
+    previous = current, current = dirname(current)
+  ) {
+    const ancestor = lstatSync(current);
+    const othersCanWrite = (ancestor.mode & 0o022) !== 0;
+    const sticky = (ancestor.mode & 0o1000) !== 0;
+    if (
+      !ancestor.isDirectory() ||
+      (ancestor.uid !== 0 && ancestor.uid !== euid) ||
+      (othersCanWrite && !sticky)
+    ) {
+      throw new Error('Invalid native activity program.');
+    }
   }
   return `${file.dev}:${file.ino}:${file.ctimeNs}:${file.size}`;
 }

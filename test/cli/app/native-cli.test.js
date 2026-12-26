@@ -368,11 +368,16 @@ else {
 
   it('refuses a temporary directory that others can change', async () => {
     const shared = path.join(root, 'shared');
+    const nested = path.join(shared, 'private');
     await fs.mkdir(shared);
     await fs.chmod(shared, 0o777);
+    await fs.mkdir(nested, { mode: 0o700 });
     const refused = run('main', ['exit', '0'], { temporary: shared });
     expect(refused.stderr).toContain('Could not extract and verify');
+    const refusedNested = run('main', ['exit', '0'], { temporary: nested });
+    expect(refusedNested.stderr).toContain('Could not extract and verify');
     await fs.chmod(shared, 0o1777);
     expect(run('main', ['exit', '0'], { temporary: shared }).status).toBe(0);
+    expect(run('main', ['exit', '0'], { temporary: nested }).status).toBe(0);
   });
 });
