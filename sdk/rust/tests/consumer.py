@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -35,7 +36,7 @@ wharfie-resident = {{ path = {json.dumps(str(SDK / 'resident'))} }}
         ["cargo", "build", "--offline", "--release"], cwd=project, check=True,
         env={**os.environ, "CARGO_TARGET_DIR": str(project / "target")},
     )
-    binary = root / "relocated application"
+    binary = root / "relocated & runnable"
     (project / "target/release/word-count").rename(binary)
     shutil.rmtree(project)
     return binary
@@ -52,7 +53,15 @@ def verify(binary, root):
     assert run("one", "two").strip() == "2"
     start = ("wharfie", "start", "--name", "example", "--", "one", "two")
     accepted = json.loads(run(*start))
-    worker = subprocess.Popen([binary, "wharfie", "service", "run"], env=env, cwd=root)
+    # Exercise the generated job's real argument vector in the relocated
+    # installation without registering a login item on the test machine.
+    job = plistlib.loads(run("wharfie", "service", "launch-agent").encode())
+    assert job["Label"] == "io.wharfie.count-words"
+    assert job["EnvironmentVariables"] == {"WHARFIE_DATA_ROOT": env["WHARFIE_DATA_ROOT"]}
+    assert job["ProgramArguments"] == [
+        str(binary), "wharfie", "service", "run", "--revision", accepted["revisionId"],
+    ]
+    worker = subprocess.Popen(job["ProgramArguments"], env=env, cwd=root)
     try:
         end = time.monotonic() + 30
         while True:

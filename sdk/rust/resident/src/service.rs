@@ -131,7 +131,18 @@ fn unit_path(path: &Path) -> Result<String> {
     Ok(text.into())
 }
 
-pub(crate) fn unit(host: &dyn Host, root: &Path) -> Result<()> {
+pub(crate) enum Manager {
+    Systemd,
+    Launchd,
+}
+
+fn xml_path(path: &str) -> String {
+    path.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub(crate) fn unit(host: &dyn Host, root: &Path, manager: Manager) -> Result<()> {
     let app = host.identity();
     ensure!(
         wharfie_app::host::logical_id(&app.app_id)
@@ -148,8 +159,37 @@ pub(crate) fn unit(host: &dyn Host, root: &Path) -> Result<()> {
     );
     let program = unit_path(&env::current_exe()?)?;
     let data = unit_path(root)?;
-    println!(
-        r#"[Unit]
+    match manager {
+        Manager::Launchd => println!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>io.wharfie.{}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>wharfie</string>
+        <string>service</string>
+        <string>run</string>
+        <string>--revision</string>
+        <string>{}</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict><key>WHARFIE_DATA_ROOT</key><string>{}</string></dict>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>ExitTimeOut</key><integer>120</integer>
+    <key>Umask</key><integer>63</integer>
+</dict>
+</plist>"#,
+            app.app_id,
+            xml_path(&program),
+            app.revision_id,
+            xml_path(&data)
+        ),
+        Manager::Systemd => println!(
+            r#"[Unit]
 Description=Wharfie worker for {}
 
 [Service]
@@ -164,7 +204,8 @@ RestartSec=5
 
 [Install]
 WantedBy=default.target"#,
-        app.app_id, app.revision_id
-    );
+            app.app_id, app.revision_id
+        ),
+    }
     Ok(())
 }

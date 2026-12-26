@@ -91,6 +91,27 @@ before killing the group. Allow enough time for your longest active attempt.
 the exclusive local lock and the prior service epoch can automatically
 recover its worker. It cannot take over a manual worker or a foreground run.
 
+## Run at login on macOS
+
+Put the final signed executable at its permanent path. As the logged-in user,
+create a LaunchAgent for the app ID (here `steady-file-rs`). Use one job per
+app ID in this login session.
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+job="$HOME/Library/LaunchAgents/io.wharfie.steady-file-rs.plist"
+"$app" wharfie service launch-agent > "$job"
+plutil -lint "$job"
+launchctl bootstrap "gui/$(id -u)" "$job"
+"$app" wharfie doctor --require-worker
+```
+
+The job pins the data root and executable revision. It starts at login and
+restarts after a failed exit. To stop it for an update, run
+`launchctl bootout "gui/$(id -u)" "$job"` and check for `IDLE`. After
+handoff, regenerate the plist with the selected binary and bootstrap it
+again. Check file permissions from the actual login job.
+
 ## Upgrade or roll back
 
 Keep both binaries at distinct permanent paths. New runs use the selected

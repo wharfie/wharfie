@@ -16,6 +16,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie start --name NAME (-- [ARG...] | --workflow ID --input JSON)
 <app> wharfie worker [--concurrency N] [--takeover EPOCH]
 <app> wharfie service unit
+<app> wharfie service launch-agent
 <app> wharfie service run [--revision REVISION] [--concurrency N]
 <app> wharfie worker-status
 <app> wharfie worker-stop --epoch EPOCH
@@ -127,12 +128,18 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
             scheduler::serve(host, &root, options, false)?;
             return Ok(ExitCode::SUCCESS);
         }
-        [cmd, action] if cmd == "service" && action == "unit" => {
-            crate::service::unit(host, &root)?;
-            return Ok(ExitCode::SUCCESS);
-        }
         [cmd, action, options @ ..] if cmd == "service" && action == "run" => {
             scheduler::serve(host, &root, options, true)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [cmd, action] if cmd == "service" => {
+            use crate::service::Manager;
+            let manager = match action.as_str() {
+                "unit" => Manager::Systemd,
+                "launch-agent" => Manager::Launchd,
+                _ => bail!("{USAGE}"),
+            };
+            crate::service::unit(host, &root, manager)?;
             return Ok(ExitCode::SUCCESS);
         }
         [cmd] if cmd == "worker-status" => {
