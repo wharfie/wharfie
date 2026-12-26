@@ -12,6 +12,7 @@ import {
   createRunNowRequest,
   readRunNowDecision,
 } from '../../../src/core/runtime/services/resident-run-now.js';
+import { createResidentScheduleObserver } from '../../../src/core/runtime/services/resident-schedule-observer.js';
 import { requestWorkflowLedgerRunCancellation } from '../../../src/core/runtime/workflow-ledger-run.js';
 import {
   APP_ID,
@@ -870,5 +871,49 @@ describe('isolation and stored formats', () => {
     await expect(
       readWith({ run_now_id: createRunNowId(APP_ID, 'another') }),
     ).rejects.toThrow(/invalid/);
+  });
+});
+
+describe('review regressions: observer abort and empty-window cache', () => {
+  test('a stopping observer rejects run-now instead of reporting admission-closed', async () => {
+    const { harness, app, resident, binding } = await setup();
+    const controller = new AbortController();
+    const stopping = createResidentScheduleObserver({
+      ledger: resident.ledger,
+      ownership: resident.owner,
+      execution: app.execution,
+      controlContext: harness.context,
+      signal: controller.signal,
+    });
+    await stopping.observe({ observedAt: STARTED_AT });
+    controller.abort();
+    await expect(
+      runNow(stopping, binding, 'stopping-key', STARTED_AT + 1),
+    ).rejects.toThrow(/Resident is stopping/);
+    expect(await harness.runs()).toHaveLength(0);
+  });
+
+  test('an empty held window advances in the same minute once the manual run settles', async () => {
+    const { harness, resident, binding } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+    });
+    const first = await runNow(resident.main, binding, 'one', STARTED_AT);
+    const heldVersion = (await harness.cursor()).version;
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 0 });
+    expect(await harness.cursor()).toMatchObject({
+      horizon: 2 * MINUTE,
+      version: heldVersion,
+    });
+
+    await harness.settle(resident.ledger, String(first.runId), 'completed');
+    await expect(
+      resident.main.observe({ observedAt: 3 * MINUTE + 15_000 }),
+    ).resolves.toMatchObject({ admitted: 0, advanced: 1 });
+    expect(await harness.cursor()).toMatchObject({
+      horizon: 3 * MINUTE,
+      version: heldVersion + 1,
+    });
   });
 });
