@@ -231,7 +231,12 @@ test('a retained managed-effect transcript is valid Activity Protocol v1 with ma
   const gate = mkdtempSync(path.join(tmpdir(), 'wharfie-effect-gate-'));
   t.after(() => rmSync(gate, { recursive: true, force: true }));
   const input = JSON.stringify({
-    entries: [{ key: 'order-1', value: { amount: 1 } }],
+    entries: [
+      {
+        key: 'order-1',
+        value: { amount: 1, tiny: 1e-6, ratio: 0.1, exact: 981.1497492526701 },
+      },
+    ],
     gateDirectory: gate,
   });
   const submitted = call(

@@ -122,6 +122,85 @@ impl Controls {
         Ok(self.cancelled)
     }
 
+    fn poll_timeout(&self, deadline_unix_ms: Option<u64>) -> Result<Option<Timespec>, EffectWait> {
+        let Some(deadline) = deadline_unix_ms else {
+            return Ok(None);
+        };
+        let remaining_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|now| u128::from(deadline).checked_sub(now.as_millis()));
+        match remaining_ms {
+            None | Some(0) => {
+                // Poll once without blocking so a cancellation or reply that
+                // already arrived takes precedence over the clock.
+                match self.ready() {
+                    Ok(true) => Ok(Some(Timespec::default())),
+                    Ok(false) if self.partial() => Err(EffectWait::ProtocolFailed),
+                    Ok(false) => Err(EffectWait::DeadlineExceeded),
+                    Err(_) => Err(EffectWait::Disconnected),
+                }
+            }
+            Some(ms) => {
+                let capped = ms.min(1_000) as u64;
+                Ok(Some(Timespec {
+                    tv_sec: (capped / 1_000) as _,
+                    tv_nsec: ((capped % 1_000) * 1_000_000) as _,
+                }))
+            }
+        }
+    }
+
+    /// Finish reading an already-started control frame before emitting an
+    /// `effect-request`, so a byte-split `cancel` cannot cross it.
+    pub(crate) fn finish_partial_control(
+        &mut self,
+        attempt: &str,
+        deadline_unix_ms: Option<u64>,
+    ) -> Option<EffectWait> {
+        if !self.partial() {
+            return None;
+        }
+        let mut buf = [0; 8192];
+        loop {
+            if let Some((header, payload)) = self.pending.split_first_chunk() {
+                if self.cancelled {
+                    return Some(EffectWait::ProtocolFailed);
+                }
+                let Ok(len) = length(*header) else {
+                    return Some(EffectWait::ProtocolFailed);
+                };
+                if payload.len() >= len {
+                    let valid = protocol::cancel(&payload[..len], attempt);
+                    self.pending.drain(..4 + len);
+                    if !valid {
+                        return Some(EffectWait::ProtocolFailed);
+                    }
+                    self.cancelled = true;
+                    return Some(EffectWait::Cancelled);
+                }
+            }
+            let timeout = match self.poll_timeout(deadline_unix_ms) {
+                Ok(timeout) => timeout,
+                Err(_) => return Some(EffectWait::ProtocolFailed),
+            };
+            let mut input = [PollFd::new(&self.input, PollFlags::IN)];
+            let ready = match retry_on_intr(|| poll(&mut input, timeout.as_ref())) {
+                Ok(ready) => ready,
+                Err(_) => return Some(EffectWait::ProtocolFailed),
+            };
+            if ready == 0 {
+                continue;
+            }
+            let n = match self.input.read(&mut buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) | Ok(0) => return Some(EffectWait::ProtocolFailed),
+                Ok(n) => n,
+            };
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+
     /// Wait for the matching `effect-result` (or an interruption).
     pub(crate) fn wait_effect_result(
         &mut self,
@@ -158,33 +237,9 @@ impl Controls {
                     };
                 }
             }
-            let timeout = match deadline_unix_ms {
-                None => None,
-                Some(deadline) => {
-                    let remaining_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .and_then(|now| u128::from(deadline).checked_sub(now.as_millis()));
-                    match remaining_ms {
-                        None | Some(0) => {
-                            // Poll once without blocking so a cancellation or reply
-                            // that already arrived takes precedence over the clock.
-                            match self.ready() {
-                                Ok(true) => Some(Timespec::default()),
-                                Ok(false) if self.partial() => return EffectWait::ProtocolFailed,
-                                Ok(false) => return EffectWait::DeadlineExceeded,
-                                Err(_) => return EffectWait::Disconnected,
-                            }
-                        }
-                        Some(ms) => {
-                            let capped = ms.min(1_000) as u64;
-                            Some(Timespec {
-                                tv_sec: (capped / 1_000) as _,
-                                tv_nsec: ((capped % 1_000) * 1_000_000) as _,
-                            })
-                        }
-                    }
-                }
+            let timeout = match self.poll_timeout(deadline_unix_ms) {
+                Ok(timeout) => timeout,
+                Err(outcome) => return outcome,
             };
             let mut input = [PollFd::new(&self.input, PollFlags::IN)];
             let ready = match retry_on_intr(|| poll(&mut input, timeout.as_ref())) {

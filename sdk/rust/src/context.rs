@@ -273,6 +273,24 @@ impl Effects<'_> {
                 "Activity transcript byte limit exceeded.",
             ));
         }
+        if let Some(interrupted) = self.ctx.controls.borrow_mut().finish_partial_control(
+            &self.ctx.invocation.attempt_id,
+            self.ctx.invocation.deadline_unix_ms,
+        ) {
+            return match interrupted {
+                EffectWait::Cancelled => {
+                    self.ctx.stop.set(Some(Interruption::Cancelled));
+                    Err(ActivityError::new("interrupted", "Attempt interrupted."))
+                }
+                _ => {
+                    self.ctx.stop.set(Some(Interruption::ProtocolFailed));
+                    Err(ActivityError::new(
+                        "protocol-failed",
+                        "Host sent an invalid control frame.",
+                    ))
+                }
+            };
+        }
         wire::send(&self.ctx.output, &bytes).map_err(|_| {
             self.ctx.broken_output.set(true);
             self.ctx.stop.set(Some(Interruption::ProtocolFailed));

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
+import { startActivityHelper } from '../../../src/core/lib/code-execution/activity-helper.js';
+import { NativeActivityWire } from '../../../src/core/lib/code-execution/native-activity-wire.js';
 import {
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES as MAX_LOG_BYTES,
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES as MAX_LOGS,
@@ -17,6 +19,7 @@ import {
   encode,
   launch,
   parseStrict,
+  program,
   scratch,
   startFrame,
   write,
@@ -721,6 +724,42 @@ test('cancellation, deadline, disconnect and invalid effect results fail closed'
     assert.equal(decode(stdout).at(-1)?.type, 'cancelled');
   }
 
+  // A byte-split cancel already in flight prevents emitting a subsequent effect-request.
+  {
+    const cancelBytes = encode(cancelFrame());
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(
+      child,
+      encode(
+        startFrame(
+          'effect-put',
+          [
+            { effectId: 'put-0', key: 'k0', value: 1 },
+            { effectId: 'put-1', key: 'k1', value: 2 },
+          ],
+          { invocationId: 'manual' },
+        ),
+      ),
+    );
+    while (!output.length) await once(child.stdout, 'data');
+    await write(
+      child,
+      Buffer.concat([
+        encode(effectResultFrame('put-0', true)),
+        cancelBytes.subarray(0, 2),
+      ]),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await write(child, cancelBytes.subarray(2));
+    const { status, stdout } = await exited;
+    assert.equal(status, 0);
+    const frames = decode(stdout);
+    assert.deepEqual(
+      frames.map((frame) => frame.type),
+      ['effect-request', 'cancelled'],
+    );
+  }
+
   // Deadline expiring while waiting for effect-result reports deadline-exceeded.
   {
     const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
@@ -761,4 +800,53 @@ test('cancellation, deadline, disconnect and invalid effect results fail closed'
     assert.equal(status, 0, label);
     assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed', label);
   }
+});
+
+test('packaged Node host supervisor keeps non-effect handlers working and fails closed on effects', async (t) => {
+  const dir = scratch(t);
+  chmodSync(dir, 0o700);
+  const executable = path.join(dir, 'program');
+  copyFileSync(program(GUEST), executable);
+  chmodSync(executable, 0o500);
+
+  const runOnNodeHost = async (/** @type {Record<string, any>} */ start) => {
+    const logs = [];
+    const wire = new NativeActivityWire(executable, start, (frame) =>
+      logs.push(frame),
+    );
+    const helper = startActivityHelper({}, dir, undefined, undefined, wire);
+    const result = await helper.closed;
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return { logs, outcome: wire.settle(result.ok, false) };
+  };
+
+  // Ordinary handlers not using managed effects work unchanged on the Node host.
+  const plain = await runOnNodeHost(startFrame('logs'));
+  assert.equal(plain.logs.length, 5);
+  assert.deepEqual(plain.outcome, { type: 'completed', result: 5 });
+
+  // Opted-in handlers still fail closed with zero effect-request frames on the Node host.
+  const sample = { effectId: 'put-0', key: 'k', value: 'v' };
+  const caught = await runOnNodeHost(
+    startFrame('effect-catch', sample, { invocationId: 'manual' }),
+  );
+  assert.deepEqual(caught.logs, []);
+  assert.deepEqual(caught.outcome, {
+    type: 'completed',
+    result: {
+      available: false,
+      ok: false,
+      code: 'effect-handler-unavailable',
+      name: 'ActivityEffectUnavailableError',
+      message: 'Managed effects are not available in this attempt.',
+      details: {},
+    },
+  });
+
+  const uncaught = await runOnNodeHost(
+    startFrame('effect-put', [sample], { invocationId: 'manual' }),
+  );
+  assert.deepEqual(uncaught.logs, []);
+  assert.equal(uncaught.outcome?.type, 'failed');
+  assert.equal(uncaught.outcome?.error?.code, 'effect-handler-unavailable');
 });

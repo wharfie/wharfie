@@ -95,7 +95,7 @@ fn foreground_and_queued_puts_race_one_key_and_replay_without_new_receipts() -> 
     let visits = app.path("visits");
     let first_input = json!({
         "entries": [
-            {"key": "order-7", "value": {"amount": 1.0, "ratio": 0.1}},
+            {"key": "order-7", "value": {"amount": 1.0, "ratio": 0.1, "tiny": 1e-6, "min": 5e-324, "exact": 981.1497492526701}},
             {"key": "order-7", "value": {"amount": 2}},
         ],
         "visitsPath": visits,
@@ -275,6 +275,9 @@ fn sdk_validation_limits_fail_cleanly_and_keep_earlier_writes_intact() -> Result
 
     assert!(!nested("depth65-result", "result", 65)?.status.success());
     assert_eq!(app.inspect("depth65-result")?["status"], "UNCERTAIN");
+
+    assert!(!nested("depth65-log", "log", 65)?.status.success());
+    assert_eq!(app.inspect("depth65-log")?["status"], "UNCERTAIN");
     Ok(())
 }
 
