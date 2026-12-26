@@ -11,6 +11,14 @@ use wharfie_app::host::{MAX_BYTES, decode, encode, logical_id};
 /// the identities around an input.
 const MAX_INPUT: usize = MAX_BYTES - 64 * 1024;
 
+// Optional declarations can be omitted. An explicit null must go through
+// the field's validator instead of silently disabling a policy.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 // Fields that other hosts support are listed, so that the error can say so.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -18,6 +26,7 @@ struct Document {
     kind: String,
     schema_version: u32,
     app: Application,
+    #[serde(default, deserialize_with = "present")]
     target: Option<Target>,
     #[serde(default)]
     cli: Cli,
@@ -25,7 +34,9 @@ struct Document {
     activities: BTreeMap<String, Activity>,
     #[serde(default)]
     workflows: BTreeMap<String, Workflow>,
+    #[serde(default, deserialize_with = "present")]
     schedules: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "present")]
     webhooks: Option<IgnoredAny>,
 }
 
@@ -40,13 +51,16 @@ struct Application {
 struct Target {
     platform: String,
     architecture: String,
+    #[serde(default, deserialize_with = "present")]
     libc: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cli {
+    #[serde(default, deserialize_with = "present")]
     entrypoint: Option<Entrypoint>,
+    #[serde(default, deserialize_with = "present")]
     durable: Option<Durable>,
 }
 
@@ -65,6 +79,7 @@ enum Entrypoint {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Activity {
+    #[serde(default, deserialize_with = "present")]
     entrypoint: Option<Entrypoint>,
     #[serde(default)]
     uncertainty: Policy,
@@ -111,6 +126,7 @@ enum Declared {
         id: String,
         activity: String,
         input: Binding,
+        #[serde(default, deserialize_with = "present")]
         timeout_ms: Option<IgnoredAny>,
     },
     Timer {
@@ -423,6 +439,29 @@ mod tests {
             (true, false) => json!({"platform": "linux", "architecture": "x64", "libc": "glibc"}),
             (false, _) => json!({"platform": "darwin", "architecture": "arm64"}),
         };
+        Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        Ok(())
+    }
+
+    #[test]
+    fn omission_is_distinct_from_null_in_declarations_but_not_literal_data() -> Result<()> {
+        for path in [
+            "/target",
+            "/schedules",
+            "/webhooks",
+            "/cli/durable",
+            "/cli/entrypoint",
+            "/activities/a/entrypoint",
+            "/workflows/work/steps/0/timeoutMs",
+        ] {
+            let mut manifest = valid();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            manifest.pointer_mut(parent).unwrap()[key] = Value::Null;
+            refusal(&manifest.to_string());
+        }
+        let mut manifest = valid();
+        manifest["workflows"]["work"]["steps"][0]["input"] =
+            json!({"kind": "literal", "value": null});
         Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
         Ok(())
     }
