@@ -31,6 +31,7 @@ mod backup;
 pub mod calendar;
 mod host;
 pub mod ledger;
+mod login;
 mod native;
 mod operator;
 mod ops;

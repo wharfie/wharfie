@@ -6,7 +6,7 @@ use crate::{
     triggers::{Schedule, Webhook},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use wharfie_app::host::{encode, logical_id};
@@ -32,7 +32,7 @@ pub struct DeclaredSchedule {
     #[serde(default, deserialize_with = "present")]
     time_zone: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    run_at_login: Option<IgnoredAny>,
+    run_at_login: Option<bool>,
     workflow: String,
     input: Value,
     missed: String,
@@ -61,8 +61,9 @@ impl DeclaredSchedule {
 
     fn check(&self) -> Result<()> {
         ensure!(
-            self.run_at_login.is_none(),
-            "the Rust resident does not support runAtLogin"
+            self.run_at_login
+                .is_none_or(|enabled| enabled && self.overlap == Overlap::Coalesce),
+            "runAtLogin must be true, and needs overlap coalesce"
         );
         ensure!(self.missed == "latest", "missed must be latest");
         ensure!(
@@ -166,6 +167,7 @@ pub fn bind_schedules(
             workflow: workflow.clone(),
             input: schedule.input.clone(),
             coalesce: schedule.overlap == Overlap::Coalesce,
+            run_at_login: schedule.run_at_login.is_some(),
             calendar: schedule.calendar()?,
         })
     });

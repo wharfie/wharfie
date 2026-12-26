@@ -136,6 +136,20 @@ pub fn occurrence(app_id: &str, schedule_id: &str, scheduled_ms: u64) -> String 
     id("wso", "wharfie:schedule-occurrence:v1", value)
 }
 
+/// One GUI login of one user since one start of a Mac. Nobody but the store of
+/// that user's application needs to know it.
+pub fn login_session(uid: u32, boot: &str, asid: u32) -> String {
+    let value = json!({"uid": uid, "boot": boot, "asid": asid});
+    id("wls1", "wharfie:macos-login:v1", value)
+}
+
+/// A login without a due minute, which is also the name of its run. One with a
+/// due minute is the [`occurrence`] at that minute.
+pub fn login_occurrence(app_id: &str, schedule_id: &str, session_id: &str) -> String {
+    let value = json!({"appId": app_id, "scheduleId": schedule_id, "loginSessionId": session_id});
+    id("wso", "wharfie:schedule-login-occurrence:v1", value)
+}
+
 /// One delivery to one webhook, which is also the name of its run.
 pub fn webhook_delivery(webhook_id: &str, delivery_id: &str) -> String {
     let value = json!([webhook_id, delivery_id]);

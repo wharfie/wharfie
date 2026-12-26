@@ -5,6 +5,7 @@ use crate::{
     calendar::{Calendar, Due, MINUTE_MS, minute},
     host::{Host, Start},
     ledger::{Delivered, Ledger, Observation},
+    login,
     native::ids,
     now_ms,
     warning::warn,
@@ -13,6 +14,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env::{self, VarError},
     io::ErrorKind,
     net::{SocketAddr, TcpListener},
@@ -38,6 +40,8 @@ pub struct Schedule {
     pub input: Value,
     /// Keep one unfinished run at a time, and one due minute behind it.
     pub coalesce: bool,
+    /// Also start once for each macOS GUI login, unless a due minute does.
+    pub run_at_login: bool,
     pub calendar: Calendar,
 }
 
@@ -56,6 +60,10 @@ const HANDOVER: Duration = Duration::from_secs(10);
 pub(crate) struct Service<'a> {
     host: &'a dyn Host,
     pub schedules: Vec<Schedule>,
+    /// The login of this process, if a schedule needs it.
+    login: Option<String>,
+    /// The schedules that have not started anything for this login.
+    waiting: BTreeSet<String>,
     webhooks: Vec<Webhook>,
     endpoint: Option<(Endpoint, Option<TcpListener>)>,
     listener: Option<Listener>,
@@ -80,10 +88,20 @@ impl<'a> Service<'a> {
     /// Check the whole configuration before the worker owns anything. Only a
     /// takeover may find the port in use, by the resident that it replaces.
     pub fn open(host: &'a dyn Host, takeover: bool) -> Result<Self> {
+        Self::open_in(host, takeover, login::session)
+    }
+
+    pub fn open_in(
+        host: &'a dyn Host,
+        takeover: bool,
+        login: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
         let Triggers {
             schedules,
             webhooks,
         } = host.triggers()?;
+        let mut logins = schedules.iter().filter(|schedule| schedule.run_at_login);
+        let login = logins.next().map(|_| login()).transpose()?;
         let endpoint = Endpoint::configure(&webhooks, variable)?;
         let endpoint = endpoint.map(|endpoint| {
             let listener = match endpoint.bind() {
@@ -99,6 +117,8 @@ impl<'a> Service<'a> {
         Ok(Self {
             host,
             schedules,
+            login,
+            waiting: BTreeSet::new(),
             webhooks,
             endpoint: endpoint.transpose()?,
             listener: None,
@@ -112,14 +132,7 @@ impl<'a> Service<'a> {
     /// Catch up, then listen. The worker is only RUNNING after this. Return
     /// the address for webhooks, if there is one.
     pub fn start(&mut self, db: &mut Ledger, epoch: i64) -> Result<Option<SocketAddr>> {
-        // A revision without schedules must still drop those of the last one.
-        if !self.schedules.is_empty() || !self.webhooks.is_empty() || db.has_schedules()? {
-            for id in db.bind_schedules(epoch, &self.schedules, now_ms()?)? {
-                warn(format_args!(
-                    "schedule {id}: its definition changed, so it starts now without catching up"
-                ));
-            }
-        }
+        self.bind(db, epoch, now_ms()?)?;
         self.observe(db, epoch, now_ms()?)?;
         let Some((endpoint, bound)) = self.endpoint.take() else {
             return Ok(None);
@@ -142,6 +155,31 @@ impl<'a> Service<'a> {
         let listener = listener.with_context(|| format!("listen on {address} for webhooks"))?;
         self.listener = Some(endpoint.serve(listener)?);
         Ok(Some(address))
+    }
+
+    /// Find the progress of each schedule, and whether this login is part of it.
+    pub fn bind(&mut self, db: &mut Ledger, epoch: i64, now: u64) -> Result<()> {
+        // A revision without schedules must still drop those of the last one.
+        if !self.schedules.is_empty() || !self.webhooks.is_empty() || db.has_schedules()? {
+            let Some(changed) = db.bind_schedules(epoch, &self.schedules, now)? else {
+                // Somebody has already asked this worker to stop.
+                self.close();
+                return Ok(());
+            };
+            for id in changed {
+                warn(format_args!(
+                    "schedule {id}: its definition changed, so it starts now without catching up"
+                ));
+            }
+        }
+        if let Some(session) = &self.login {
+            for schedule in self.schedules.iter().filter(|s| s.run_at_login) {
+                if !db.has_login(schedule, session)? {
+                    self.waiting.insert(schedule.id.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Admit waiting deliveries, and look at the clock once a second.
@@ -188,6 +226,7 @@ impl<'a> Service<'a> {
         self.next = None;
         self.endpoint = None;
         self.schedules.clear();
+        self.waiting.clear();
         if let Some(listener) = &mut self.listener {
             listener.close();
         }
@@ -225,7 +264,8 @@ impl<'a> Service<'a> {
     /// Decide every minute until `now` for each schedule.
     pub fn observe(&mut self, db: &mut Ledger, epoch: i64, now: u64) -> Result<()> {
         let through = minute(now);
-        if self.schedules.is_empty() || self.decided.is_some_and(|minute| minute >= through) {
+        let decided = self.decided.is_some_and(|minute| minute >= through);
+        if self.schedules.is_empty() || (decided && self.waiting.is_empty()) {
             return Ok(());
         }
         let mut decided = true;
@@ -243,21 +283,41 @@ impl<'a> Service<'a> {
             decided &= horizon >= through;
             observations.extend(observation);
         }
-        if (observations.is_empty() || db.observe(epoch, now, observations)?) && decided {
-            self.decided = Some(through);
+        let started: Vec<_> = observations
+            .iter()
+            .filter(|observation| observation.login.is_some())
+            .map(|observation| observation.schedule.id.clone())
+            .collect();
+        // A drain or a pause leaves the login waiting as well.
+        if observations.is_empty() || db.observe(epoch, now, observations)? {
+            for id in &started {
+                self.waiting.remove(id);
+            }
+            if decided {
+                self.decided = Some(through);
+            }
         }
         Ok(())
     }
 
     fn decide<'s>(
-        &self,
+        &'s self,
         db: &mut Ledger,
         schedule: &'s Schedule,
         now: u64,
     ) -> Result<Option<Observation<'s>>> {
         let from = db.cursor(schedule)?;
         let through = minute(now);
-        if through <= from.horizon || now < from.observed {
+        let login = self.login.as_deref();
+        let login = login.filter(|_| self.waiting.contains(&schedule.id));
+        // A login needs no new minute, but it can't be before the last one.
+        let nothing_new = through == from.horizon && login.is_none();
+        if through < from.horizon || nothing_new || now < from.observed {
+            return Ok(None);
+        }
+        // More than one login, and a due minute too, can share a horizon.
+        let logins = db.login_runs(schedule, from.horizon)?;
+        if logins.iter().any(|run| !run.settled()) {
             return Ok(None);
         }
         if schedule.coalesce && from.horizon > from.boundary {
@@ -277,8 +337,14 @@ impl<'a> Service<'a> {
             .calendar
             .due(from.horizon, through)
             .context("reset-schedule would skip every minute until now")?;
-        let start = due.latest.map(|scheduled| {
-            let name = ids::occurrence(&self.host.identity().app_id, &schedule.id, scheduled);
+        let app_id = self.host.identity().app_id;
+        // A due minute is the run of this login as well.
+        let name = match (due.latest, login) {
+            (Some(scheduled), _) => Some(ids::occurrence(&app_id, &schedule.id, scheduled)),
+            (None, Some(login)) => Some(ids::login_occurrence(&app_id, &schedule.id, login)),
+            (None, None) => None,
+        };
+        let start = name.map(|name| {
             let start = Start::Workflow(schedule.workflow.clone(), schedule.input.clone());
             let request = self.host.prepare(&name, start)?;
             Ok::<_, anyhow::Error>((name, request))
@@ -289,6 +355,7 @@ impl<'a> Service<'a> {
             horizon: due.latest.filter(|_| schedule.coalesce).unwrap_or(through),
             through,
             due,
+            login,
             start: start.transpose()?,
         }))
     }

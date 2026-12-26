@@ -456,6 +456,12 @@ mod tests {
             (false, _) => json!({"platform": "darwin", "architecture": "arm64"}),
         };
         Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        // Any platform accepts this, but only a GUI session on macOS runs it.
+        manifest["schedules"]["daily"]["runAtLogin"] = json!(true);
+        let login = Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        assert!(login.triggers("wrv1_")?.schedules[0].run_at_login);
+        manifest["schedules"]["daily"]["overlap"] = json!("allow");
+        assert!(refusal(&manifest.to_string()).contains("needs overlap coalesce"));
         Ok(())
     }
 
@@ -554,8 +560,18 @@ mod tests {
             ),
             (
                 "/schedules/daily/runAtLogin",
-                json!(true),
-                "schedule daily: the Rust resident does not support runAtLogin",
+                json!(false),
+                "schedule daily: runAtLogin must be true",
+            ),
+            (
+                "/schedules/daily/runAtLogin",
+                json!("true"),
+                "expected a boolean",
+            ),
+            (
+                "/schedules/daily/runAtLogin",
+                Value::Null,
+                "expected a boolean",
             ),
             (
                 "/schedules/daily/jitter",

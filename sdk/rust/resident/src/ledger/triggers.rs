@@ -5,6 +5,7 @@
 use super::{Ledger, Phase, Request, Run, admission, check_store, create, load_for_app, publish};
 use crate::{
     calendar::{Due, minute},
+    native::ids,
     triggers::Schedule,
 };
 use anyhow::{Context, Result, ensure};
@@ -40,7 +41,19 @@ const SCHEMA: &str = "
         name TEXT PRIMARY KEY REFERENCES runs(name),
         webhook_id TEXT NOT NULL, epoch INTEGER NOT NULL, created_ms INTEGER NOT NULL
     ) STRICT;
-    CREATE INDEX IF NOT EXISTS webhook_starts_by_id ON webhook_starts(webhook_id, created_ms);";
+    CREATE INDEX IF NOT EXISTS webhook_starts_by_id ON webhook_starts(webhook_id, created_ms);
+    CREATE TABLE IF NOT EXISTS schedule_logins (
+        name TEXT PRIMARY KEY REFERENCES runs(name),
+        schedule_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        revision TEXT NOT NULL, definition_id TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('only', 'catch-up')),
+        scheduled_ms INTEGER NOT NULL CHECK (scheduled_ms % 60000 = 0),
+        epoch INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+        UNIQUE (schedule_id, session_id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS schedule_last_logins (
+        schedule_id TEXT PRIMARY KEY, name TEXT NOT NULL REFERENCES schedule_logins(name)
+    ) STRICT;";
 
 /// Occurrences and deliveries derive their run's name. If an operator could
 /// use one first, that work would never start.
@@ -67,12 +80,16 @@ fn running(db: &Connection, epoch: i64, revision: &str) -> Result<bool> {
     Ok(mode == "RUNNING")
 }
 
-fn has_tables(db: &Connection) -> Result<bool> {
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='schedule_binding')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+        [name],
         |row| row.get(0),
     )?)
+}
+
+fn has_tables(db: &Connection) -> Result<bool> {
+    has_table(db, "schedule_binding")
 }
 
 /// How far one schedule has come.
@@ -108,16 +125,98 @@ fn cursor(db: &Connection, schedule: &Schedule, revision: &str) -> Result<Cursor
     })
 }
 
-/// The latest occurrence of a schedule, whatever revision admitted it.
+/// The latest run of a schedule, whatever revision admitted it. A login can
+/// come after the due minute that it shares, but never before.
 fn latest(db: &Connection, id: &str) -> Result<Option<(String, u64)>> {
-    Ok(db
+    let minute = db
         .query_row(
             "SELECT name, scheduled_ms FROM schedule_occurrences
              WHERE schedule_id=?1 ORDER BY scheduled_ms DESC LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    let login = last_login(db, id)?.map(|login| (login.name, login.scheduled));
+    Ok(match (minute, login) {
+        (Some((_, minute)), Some(login)) if login.1 >= minute => Some(login),
+        (minute, login) => minute.or(login),
+    })
+}
+
+/// The run that one GUI login started.
+struct Login {
+    name: String,
+    session: String,
+    revision: String,
+    mode: String,
+    scheduled: u64,
+}
+
+fn login(db: &Connection, filter: &str, values: impl rusqlite::Params) -> Result<Option<Login>> {
+    let sql = format!(
+        "SELECT name, session_id, revision, mode, scheduled_ms FROM schedule_logins
+         WHERE {filter} ORDER BY rowid DESC LIMIT 1"
+    );
+    let login = db.query_row(&sql, values, |row| {
+        Ok(Login {
+            name: row.get(0)?,
+            session: row.get(1)?,
+            revision: row.get(2)?,
+            mode: row.get(3)?,
+            scheduled: row.get(4)?,
+        })
+    });
+    Ok(login.optional()?)
+}
+
+fn last_login(db: &Connection, id: &str) -> Result<Option<Login>> {
+    // Another revision may only look at a store that has no logins yet.
+    if !has_table(db, "schedule_logins")? {
+        return Ok(None);
+    }
+    login(db, "schedule_id=?1", [id])
+}
+
+/// Check that a login is still what was committed with its run. Without that
+/// proof, the same login could start another one.
+fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Result<()> {
+    let name = if login.mode == "only" {
+        ids::login_occurrence(app_id, id, &login.session)
+    } else {
+        ids::occurrence(app_id, id, login.scheduled)
+    };
+    let due: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schedule_occurrences
+                       WHERE name=?1 AND schedule_id=?2 AND scheduled_ms=?3)",
+        params![login.name, id, login.scheduled],
+        |row| row.get(0),
+    )?;
+    let run = load_for_app(db, &login.name, app_id)?;
+    ensure!(
+        name == login.name
+            && due == (login.mode == "catch-up")
+            && run.is_some_and(|run| run.request.revision_id == login.revision),
+        "schedule {id}: a login does not match its run"
+    );
+    Ok(())
+}
+
+/// Check the last login of a schedule. The schedule also remembers it apart
+/// from the logins, so that one which is missing is noticed.
+fn verify_last_login(db: &Connection, id: &str, app_id: &str) -> Result<()> {
+    let remembered: Option<String> = db
+        .query_row(
+            "SELECT name FROM schedule_last_logins WHERE schedule_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let last = last_login(db, id)?;
+    ensure!(
+        last.as_ref().map(|login| &login.name) == remembered.as_ref(),
+        "schedule {id}: its last login is missing"
+    );
+    last.map_or(Ok(()), |login| verify_login(db, id, &login, app_id))
 }
 
 /// Whether the latest run of a coalesced schedule still needs its worker or its
@@ -145,7 +244,10 @@ pub struct Observation<'a> {
     /// The last minute that was looked at.
     pub through: u64,
     pub due: Due,
-    /// The run of the newest due minute, under its occurrence ID.
+    /// The GUI login that this decision satisfies, with a due minute or without.
+    pub login: Option<&'a str>,
+    /// The run of the newest due minute or else of the login, under its
+    /// occurrence ID.
     pub start: Option<(String, Request)>,
 }
 
@@ -167,7 +269,8 @@ impl Run {
 
 impl Ledger {
     /// Give each declared schedule its progress, and return the IDs of those
-    /// that start afresh because their definition changed.
+    /// that start afresh because their definition changed. Return nothing, and
+    /// change nothing, if this worker is draining.
     ///
     /// A new schedule begins now. The first worker of another revision keeps
     /// the progress of each definition that is the same as before. After that,
@@ -178,13 +281,16 @@ impl Ledger {
         epoch: i64,
         schedules: &[Schedule],
         now: u64,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Option<Vec<String>>> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let revision = &self.1.revision_id;
         if !running(&tx, epoch, revision)? {
-            return Ok(vec![]);
+            return Ok(None);
         }
         tx.execute_batch(SCHEMA)?;
+        for schedule in schedules {
+            verify_last_login(&tx, &schedule.id, &self.1.app_id)?;
+        }
         let bound: Option<String> = tx
             .query_row("SELECT revision FROM schedule_binding", [], |row| {
                 row.get(0)
@@ -194,7 +300,7 @@ impl Ledger {
             for schedule in schedules {
                 cursor(&tx, schedule, revision)?;
             }
-            return Ok(vec![]);
+            return Ok(Some(vec![]));
         }
         let mut changed = Vec::new();
         for schedule in schedules {
@@ -246,7 +352,7 @@ impl Ledger {
             [revision],
         )?;
         tx.commit()?;
-        Ok(changed)
+        Ok(Some(changed))
     }
 
     /// Whether a worker of any revision has bound schedules in this store.
@@ -272,6 +378,32 @@ impl Ledger {
             .transpose()
     }
 
+    /// The runs that logins without a due minute started at one minute.
+    pub fn login_runs(&mut self, schedule: &Schedule, scheduled: u64) -> Result<Vec<Run>> {
+        let tx = self.0.transaction()?;
+        let mut names = tx.prepare(
+            "SELECT name FROM schedule_logins
+             WHERE schedule_id=?1 AND scheduled_ms=?2 AND mode='only'",
+        )?;
+        let names = names.query_map(params![schedule.id, scheduled], |row| row.get(0))?;
+        names
+            .map(|name: rusqlite::Result<String>| {
+                load_for_app(&tx, &name?, &self.1.app_id)?.context("missing login run")
+            })
+            .collect()
+    }
+
+    /// Whether this login has already started its run, in any revision.
+    pub fn has_login(&mut self, schedule: &Schedule, session: &str) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let filter = "schedule_id=?1 AND session_id=?2";
+        let Some(login) = login(&tx, filter, [&schedule.id, session])? else {
+            return Ok(false);
+        };
+        verify_login(&tx, &schedule.id, &login, &self.1.app_id)?;
+        Ok(true)
+    }
+
     /// Commit every decision of one look at the clock, or none of them. Return
     /// false, without a change, if this worker is draining.
     pub fn observe(
@@ -291,12 +423,15 @@ impl Ledger {
                 horizon,
                 through,
                 due,
+                login,
                 start,
             } = observation;
+            // Only a login without a due minute can leave the horizon there.
+            let login_only = login.is_some() && due.latest.is_none();
             let moved = tx.execute(
                 "UPDATE schedule_cursors SET horizon_ms=?1, observed_ms=?2, epoch=?3
                  WHERE schedule_id=?4 AND definition_id=?5 AND revision=?6
-                   AND horizon_ms=?7 AND observed_ms=?8 AND horizon_ms<?1 AND observed_ms<=?2",
+                   AND horizon_ms=?7 AND observed_ms=?8 AND horizon_ms<?1+?9 AND observed_ms<=?2",
                 params![
                     horizon,
                     now,
@@ -305,7 +440,8 @@ impl Ledger {
                     schedule.definition_id,
                     self.1.revision_id,
                     from.horizon,
-                    from.observed
+                    from.observed,
+                    login_only
                 ],
             )?;
             ensure!(moved == 1, "schedule {}: its progress changed", schedule.id);
@@ -316,24 +452,50 @@ impl Ledger {
             let mut run = create(&tx, &name, request, &self.1)?;
             run.epoch = epoch;
             publish(&tx, &mut run, now)?;
+            if let Some(scheduled) = due.latest {
+                tx.execute(
+                    "INSERT INTO schedule_occurrences(name, schedule_id, definition_id,
+                         scheduled_ms, after_ms, through_ms, skipped, first_skipped_ms,
+                         last_skipped_ms, epoch, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        name,
+                        schedule.id,
+                        schedule.definition_id,
+                        scheduled,
+                        from.horizon,
+                        through,
+                        due.skipped,
+                        due.between.map(|(first, _)| first),
+                        due.between.map(|(_, last)| last),
+                        epoch,
+                        now
+                    ],
+                )?;
+            }
+            let Some(session) = login else {
+                continue;
+            };
+            // A login that has started a run already fails here.
             tx.execute(
-                "INSERT INTO schedule_occurrences(name, schedule_id, definition_id, scheduled_ms,
-                     after_ms, through_ms, skipped, first_skipped_ms, last_skipped_ms,
-                     epoch, created_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO schedule_logins(name, schedule_id, session_id, revision,
+                     definition_id, mode, scheduled_ms, epoch, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     name,
                     schedule.id,
+                    session,
+                    self.1.revision_id,
                     schedule.definition_id,
-                    due.latest,
-                    from.horizon,
-                    through,
-                    due.skipped,
-                    due.between.map(|(first, _)| first),
-                    due.between.map(|(_, last)| last),
+                    if login_only { "only" } else { "catch-up" },
+                    due.latest.unwrap_or(through),
                     epoch,
                     now
                 ],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO schedule_last_logins VALUES (?1, ?2)",
+                params![schedule.id, name],
             )?;
         }
         tx.commit()?;
@@ -424,6 +586,7 @@ impl Ledger {
              ORDER BY c.schedule_id",
         )?;
         let schedules = schedules.query_map([], |row| {
+            let id: String = row.get(0)?;
             let latest = row.get::<_, Option<String>>(5)?.map(|name| {
                 Ok::<_, rusqlite::Error>(json!({
                     "name": name,
@@ -434,7 +597,7 @@ impl Ledger {
                 }))
             });
             Ok(json!({
-                "scheduleId": row.get::<_, String>(0)?,
+                "scheduleId": id,
                 "definitionId": row.get::<_, String>(1)?,
                 "activationBoundary": row.get::<_, u64>(2)?,
                 "horizon": row.get::<_, u64>(3)?,
@@ -457,8 +620,26 @@ impl Ledger {
                 },
             }))
         })?;
+        let mut schedules = schedules.collect::<rusqlite::Result<Vec<_>>>()?;
+        for schedule in &mut schedules {
+            let id = schedule["scheduleId"].as_str().unwrap_or_default();
+            let Some(login) = last_login(&tx, id)? else {
+                continue;
+            };
+            let latest = &mut schedule["latest"];
+            if login.mode == "only" && latest["scheduledAt"].as_u64() <= Some(login.scheduled) {
+                *latest = json!({
+                    "name": login.name, "scheduledAt": login.scheduled,
+                    "skipped": 0, "firstSkippedAt": null, "lastSkippedAt": null,
+                });
+            }
+            // Never the session itself, which identifies a person's login.
+            if latest["name"] == login.name {
+                latest["loginMode"] = json!(login.mode);
+            }
+        }
         Ok(json!({
-            "schedules": schedules.collect::<rusqlite::Result<Vec<_>>>()?,
+            "schedules": schedules,
             "webhooks": webhooks.collect::<rusqlite::Result<Vec<_>>>()?,
         }))
     }
@@ -549,12 +730,28 @@ mod tests {
     impl<'a> Worker<'a> {
         /// Start a worker, as a takeover if the last one was not released.
         fn start(root: &Path, app: &'a Application, now: u64) -> Result<Self> {
+            Self::start_in(root, app, now, || unreachable!("nothing asks for a login"))
+        }
+
+        /// Start a worker that belongs to this GUI login.
+        fn login(root: &Path, app: &'a Application, now: u64, session: &str) -> Result<Self> {
+            Self::start_in(root, app, now, || Ok(session.into()))
+        }
+
+        fn start_in(
+            root: &Path,
+            app: &'a Application,
+            now: u64,
+            login: impl FnOnce() -> Result<String>,
+        ) -> Result<Self> {
+            let mut service = Service::open_in(app, false, login)?;
             let mut db = Ledger::open(root, true)?;
             let status = db.worker_status()?;
             let expected = status["epoch"].as_i64();
             let epoch = db.acquire_worker(expected.filter(|_| status["status"] != "IDLE"))?;
-            let mut service = Service::open(app, false)?;
+            // Also without triggers, because some tests only deliver.
             db.bind_schedules(epoch, &service.schedules, now)?;
+            service.bind(&mut db, epoch, now)?;
             service.observe(&mut db, epoch, now)?;
             Ok(Self { db, epoch, service })
         }
@@ -795,6 +992,7 @@ mod tests {
             horizon: late,
             through: late,
             due: schedule.calendar.due(ONE, late)?,
+            login: None,
             start: Some((name.clone(), app.prepare(&name, start)?)),
         };
         assert!(worker.db.observe(worker.epoch, late, vec![stale]).is_err());
@@ -904,7 +1102,8 @@ mod tests {
             Ledger::inspect(root.path(), &name)?.request.revision_id,
             "older"
         );
-        assert_eq!(db.bind_schedules(epoch, &schedules, now)?, ["changed"]);
+        let changed = db.bind_schedules(epoch, &schedules, now)?;
+        assert_eq!(changed.context("running")?, ["changed"]);
         for schedule in &schedules {
             let expected = if schedule.id == "same" {
                 ONE
@@ -922,7 +1121,7 @@ mod tests {
         assert_eq!(status["schedules"].as_array().map(Vec::len), Some(3));
 
         // From now on this revision has progress that it must not lose.
-        assert!(db.bind_schedules(epoch, &schedules, now)?.is_empty());
+        assert_eq!(db.bind_schedules(epoch, &schedules, now)?, Some(vec![]));
         db.0.execute("DELETE FROM schedule_cursors WHERE schedule_id='new'", [])?;
         let error = db.bind_schedules(epoch, &schedules, now).unwrap_err();
         assert!(error.to_string().contains("schedule new"), "{error}");
@@ -986,6 +1185,292 @@ mod tests {
         worker.at(ONE + HOUR)?;
         assert_eq!(worker.started("a-small")?, [(ONE + HOUR, 1)]);
         assert_eq!(worker.started("large")?, [(ONE + HOUR, 1)]);
+        Ok(())
+    }
+
+    fn refresh(cron: &str) -> Value {
+        let mut refresh = schedule(cron, "approval", "coalesce");
+        refresh["runAtLogin"] = json!(true);
+        json!({"refresh": refresh})
+    }
+
+    /// Every login that started a run: its minute and what satisfied it.
+    fn logins(db: &Ledger) -> Result<Vec<(u64, String)>> {
+        let mut rows = db.0.prepare(
+            "SELECT scheduled_ms, mode FROM schedule_logins JOIN runs USING (name)
+             ORDER BY schedule_logins.rowid",
+        )?;
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn runs(db: &Ledger) -> Result<u64> {
+        Ok(db
+            .0
+            .query_row("SELECT count(*) FROM runs", [], |row| row.get(0))?)
+    }
+
+    /// Finish the latest run of the schedule.
+    fn approve(db: &mut Ledger) -> Result<()> {
+        let (name, _) = latest(&db.0, "refresh")?.context("no run")?;
+        db.signal(&name, "approve", &format!("go-{name}"), Value::Null)?;
+        Ok(())
+    }
+
+    fn only(minute: u64) -> (u64, String) {
+        (minute, "only".into())
+    }
+
+    fn catch_up(minute: u64) -> (u64, String) {
+        (minute, "catch-up".into())
+    }
+
+    #[test]
+    fn a_login_starts_one_run_whatever_restarts_or_replaces_the_worker() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        let session = "wls1_pIlxjCMLqtnMwV2pcb34LdQjXSeITBOoWV2JRcbKz-8";
+        let mut worker = Worker::login(root.path(), &app, START + 5, session)?;
+        assert_eq!(logins(&worker.db)?, [only(START)]);
+        // The name that Wharfie derives for the same login.
+        let name = "wso_0lfuARCjqou9HqsjTQn3aUfUcD2fk15P8HDZ27DR8b4";
+        let run = Ledger::inspect(root.path(), name)?;
+        assert_eq!(run.summary()["status"], "SIGNAL_WAITING");
+        assert_eq!(run.request.input, json!({"from": "schedule"}));
+        let status = worker.db.trigger_status()?;
+        let latest = &status["schedules"][0]["latest"];
+        assert_eq!(
+            (&latest["name"], &latest["loginMode"]),
+            (&json!(name), &json!("only"))
+        );
+        assert!(!status.to_string().contains("wls1_"), "{status}");
+        assert!(!run.summary().to_string().contains("wls1_"));
+
+        // It coalesces: later minutes wait for it, also after a crash.
+        worker.at(ONE + HOUR)?;
+        drop(worker);
+        let worker = Worker::login(root.path(), &app, ONE + HOUR, session)?;
+        assert_eq!((worker.epoch, runs(&worker.db)?), (2, 1));
+        let mut db = worker.stop()?;
+        approve(&mut db)?;
+        let mut worker = Worker::login(root.path(), &app, ONE + HOUR + 1, session)?;
+        assert_eq!(worker.started("refresh")?, [(ONE + HOUR, 1)]);
+        // That was an ordinary minute, because this login had its run before.
+        assert_eq!(logins(&worker.db)?, [only(START)]);
+        let status = worker.db.trigger_status()?;
+        assert_eq!(status["schedules"][0]["latest"]["loginMode"], Value::Null);
+
+        // Neither an upgrade nor a reset makes it another login.
+        approve(&mut worker.db)?;
+        let db = worker.stop()?;
+        db.0.execute_batch(
+            "UPDATE schedule_binding SET revision='older';
+             UPDATE schedule_cursors SET revision='older', definition_id='older';
+             UPDATE schedule_logins SET revision='older';
+             UPDATE runs SET request=json_set(request, '$.revisionId', 'older');",
+        )?;
+        let worker = Worker::login(root.path(), &app, ONE + HOUR + 2, session)?;
+        assert_eq!(runs(&worker.db)?, 2);
+        let mut db = worker.stop()?;
+        db.reset_schedule(&app.triggers()?.schedules[0], ONE + HOUR + 3)?;
+        let worker = Worker::login(root.path(), &app, ONE + HOUR + 4, session)?;
+        assert_eq!(runs(&worker.db)?, 2);
+        drop(worker);
+        let worker = Worker::login(root.path(), &app, ONE + HOUR + 5, "wls1_b")?;
+        assert_eq!(logins(&worker.db)?, [only(START), only(ONE + HOUR)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missed_minute_is_the_run_of_the_login_too() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        let mut worker = Worker::login(root.path(), &app, START, "wls1_a")?;
+        approve(&mut worker.db)?;
+        drop(worker);
+        let late = ONE + 2 * HOUR + MINUTE;
+        let mut worker = Worker::login(root.path(), &app, late, "wls1_b")?;
+        assert_eq!(worker.started("refresh")?, [(ONE + 2 * HOUR, 2)]);
+        let expected = [only(START), catch_up(ONE + 2 * HOUR)];
+        assert_eq!(logins(&worker.db)?, expected);
+        let status = worker.db.trigger_status()?;
+        let latest = &status["schedules"][0]["latest"];
+        assert_eq!(
+            (&latest["loginMode"], &latest["skipped"]),
+            (&json!("catch-up"), &json!(2))
+        );
+
+        // Its end doesn't start a run for the login after all.
+        approve(&mut worker.db)?;
+        worker.at(late + 1)?;
+        drop(worker);
+        let mut worker = Worker::login(root.path(), &app, late + MINUTE, "wls1_b")?;
+        assert_eq!(runs(&worker.db)?, 2);
+        // The next minute is an ordinary one.
+        worker.at(ONE + 3 * HOUR)?;
+        assert_eq!(worker.started("refresh")?.len(), 2);
+        assert_eq!(logins(&worker.db)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_or_blocked_login_waits_and_two_can_share_a_minute() -> Result<()> {
+        // This is due at START itself, which is never a missed minute here.
+        let app = application(refresh("30 12 * * *"))?;
+        let root = tempfile::tempdir()?;
+        let mut first = Worker::login(root.path(), &app, START, "wls1_a")?;
+        let mut operator = Ledger::open(root.path(), false)?;
+        operator.pause_admission(0)?;
+        // The first run has not ended, and nothing is admitted either.
+        first.at(START + 5)?;
+        let mut second = Worker::login(root.path(), &app, START + 10, "wls1_b")?;
+        assert_eq!(logins(&second.db)?, [only(START)]);
+        operator.resume_admission(1)?;
+        second.at(START + 20)?;
+        assert_eq!(runs(&second.db)?, 1, "two runs of a coalesced schedule");
+        operator.pause_admission(2)?;
+        approve(&mut operator)?;
+        second.at(START + 30)?;
+        assert_eq!(runs(&second.db)?, 1, "a paused store admitted a login");
+        operator.resume_admission(3)?;
+        second.at(START + 40)?;
+        assert_eq!(logins(&second.db)?, [only(START), only(START)]);
+
+        // Both logins are over. The second run still holds the schedule back.
+        second.at(START + 24 * HOUR)?;
+        assert_eq!(runs(&second.db)?, 2);
+        approve(&mut operator)?;
+        second.at(START + 24 * HOUR)?;
+        assert_eq!(second.started("refresh")?, [(START + 24 * HOUR, 0)]);
+        for session in ["wls1_a", "wls1_b"] {
+            Worker::login(root.path(), &app, START + 24 * HOUR, session)?;
+        }
+        assert_eq!(runs(&operator)?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_owner_of_a_running_store_admits_a_login() -> Result<()> {
+        let app = application(refresh("0 0 1 1 *"))?;
+        let root = tempfile::tempdir()?;
+        // The run, its login and the schedule's progress commit together.
+        let mut db = Ledger::open(root.path(), true)?;
+        let epoch = db.acquire_worker(None)?;
+        db.bind_schedules(epoch, &app.triggers()?.schedules, START)?;
+        let cursor = db.cursor(&app.triggers()?.schedules[0])?;
+        db.0.execute_batch(
+            "CREATE TRIGGER lose_login BEFORE INSERT ON schedule_last_logins
+             BEGIN SELECT RAISE(ABORT, 'lost login'); END;",
+        )?;
+        assert!(Worker::login(root.path(), &app, START + MINUTE, "wls1_a").is_err());
+        assert_eq!((runs(&db)?, logins(&db)?.len()), (0, 0));
+        assert_eq!(db.cursor(&app.triggers()?.schedules[0])?, cursor);
+
+        db.0.execute_batch("DROP TRIGGER lose_login")?;
+        let mut old = Service::open_in(&app, false, || Ok("wls1_a".into()))?;
+        let epoch = db.worker_status()?["epoch"].as_i64().context("epoch")?;
+        let epoch = db.acquire_worker(Some(epoch))?;
+        old.bind(&mut db, epoch, START)?;
+        db.request_stop(epoch)?;
+        old.observe(&mut db, epoch, START)?;
+        assert_eq!(runs(&db)?, 0, "a draining worker admitted a login");
+        // A worker that is asked to stop before it begins does nothing at all.
+        let mut stopped = Service::open_in(&app, false, || Ok("wls1_a".into()))?;
+        stopped.bind(&mut db, epoch, START)?;
+        assert!(stopped.schedules.is_empty());
+
+        let new = Worker::login(root.path(), &app, START, "wls1_a")?;
+        assert_eq!(logins(&new.db)?, [only(START)]);
+        // The replaced worker still believes that its login is waiting.
+        approve(&mut db)?;
+        let stale = old.observe(&mut db, epoch, START).unwrap_err();
+        assert!(stale.to_string().contains("lost coordinator"), "{stale}");
+        assert_eq!(runs(&new.db)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_that_lost_its_proof_starts_nothing() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        for change in [
+            // The next missed minute would have another name than this one.
+            "DELETE FROM schedule_logins WHERE mode='catch-up'",
+            "DELETE FROM schedule_last_logins",
+            "DELETE FROM schedule_logins",
+            "UPDATE schedule_logins SET mode='only' WHERE mode='catch-up'",
+            "UPDATE schedule_logins SET scheduled_ms=scheduled_ms+60000",
+            "UPDATE schedule_logins SET revision='older'",
+            "DELETE FROM schedule_occurrences",
+        ] {
+            let root = tempfile::tempdir()?;
+            let mut worker = Worker::login(root.path(), &app, START, "wls1_a")?;
+            approve(&mut worker.db)?;
+            let db = worker.stop()?;
+            let mut worker = Worker::login(root.path(), &app, ONE, "wls1_b")?;
+            assert_eq!(logins(&db)?, [only(START), catch_up(ONE)]);
+            approve(&mut worker.db)?;
+            worker.stop()?;
+            db.0.execute_batch("PRAGMA foreign_keys=OFF")?;
+            db.0.execute_batch(change)?;
+            for session in ["wls1_a", "wls1_b"] {
+                let started = Worker::login(root.path(), &app, ONE + HOUR, session);
+                let error = started
+                    .err()
+                    .with_context(|| format!("accepted {change}"))?;
+                assert!(error.to_string().contains("login"), "{change}: {error}");
+                assert_eq!(runs(&db)?, 2, "{change}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_of_another_session_proves_nothing() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        let mut worker = Worker::login(root.path(), &app, START, "wls1_a")?;
+        approve(&mut worker.db)?;
+        let db = worker.stop()?;
+        db.0.execute("UPDATE schedule_logins SET session_id='wls1_b'", [])?;
+        for session in ["wls1_a", "wls1_b"] {
+            let error = Worker::login(root.path(), &app, START + 1, session).err();
+            let error = error.context("accepted a login that was moved")?;
+            assert!(
+                error.to_string().contains("does not match its run"),
+                "{error}"
+            );
+        }
+        assert_eq!(runs(&db)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_schedule_without_a_verified_login_owns_nothing() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        let refused = || Err(anyhow::anyhow!("no GUI login"));
+        assert!(Worker::start_in(root.path(), &app, START, refused).is_err());
+        assert!(!root.path().join("rust-demo").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_without_logins_gets_them_with_its_next_revision() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        let mut worker = Worker::login(root.path(), &app, START, "wls1_a")?;
+        approve(&mut worker.db)?;
+        let mut db = worker.stop()?;
+        // What the revision before runAtLogin left behind.
+        db.0.execute_batch(
+            "PRAGMA foreign_keys=OFF; DROP TABLE schedule_last_logins; DROP TABLE schedule_logins;
+             DELETE FROM pending; DELETE FROM deliveries; DELETE FROM events; DELETE FROM runs;
+             UPDATE schedule_binding SET revision='older';
+             UPDATE schedule_cursors SET revision='older', policy_id='older';",
+        )?;
+        assert_eq!(db.trigger_status()?["schedules"][0]["latest"], Value::Null);
+        let worker = Worker::login(root.path(), &app, ONE + 1, "wls1_a")?;
+        assert_eq!(logins(&worker.db)?, [only(ONE)]);
         Ok(())
     }
 }
