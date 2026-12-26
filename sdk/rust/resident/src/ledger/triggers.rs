@@ -51,9 +51,11 @@ const SCHEMA: &str = "
         epoch INTEGER NOT NULL, created_ms INTEGER NOT NULL,
         UNIQUE (schedule_id, session_id)
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS schedule_last_logins (
-        schedule_id TEXT PRIMARY KEY, name TEXT NOT NULL REFERENCES schedule_logins(name)
-    ) STRICT;";
+    CREATE TABLE IF NOT EXISTS schedule_login_receipts (
+        schedule_id TEXT NOT NULL, login_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE REFERENCES schedule_logins(name)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS login_receipts_by_schedule ON schedule_login_receipts(schedule_id);";
 
 /// Occurrences and deliveries derive their run's name. If an operator could
 /// use one first, that work would never start.
@@ -150,11 +152,12 @@ struct Login {
     revision: String,
     mode: String,
     scheduled: u64,
+    created: u64,
 }
 
 fn login(db: &Connection, filter: &str, values: impl rusqlite::Params) -> Result<Option<Login>> {
     let sql = format!(
-        "SELECT name, session_id, revision, mode, scheduled_ms FROM schedule_logins
+        "SELECT name, session_id, revision, mode, scheduled_ms, created_ms FROM schedule_logins
          WHERE {filter} ORDER BY rowid DESC LIMIT 1"
     );
     let login = db.query_row(&sql, values, |row| {
@@ -164,6 +167,7 @@ fn login(db: &Connection, filter: &str, values: impl rusqlite::Params) -> Result
             revision: row.get(2)?,
             mode: row.get(3)?,
             scheduled: row.get(4)?,
+            created: row.get(5)?,
         })
     });
     Ok(login.optional()?)
@@ -177,11 +181,25 @@ fn last_login(db: &Connection, id: &str) -> Result<Option<Login>> {
     login(db, "schedule_id=?1", [id])
 }
 
+// A catch-up run's name binds the calendar minute, not the login. Keep the
+// session-derived key separately, including after a later login takes over.
+fn login_receipt(db: &Connection, key: &str, id: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT name FROM schedule_login_receipts WHERE login_id=?1 AND schedule_id=?2",
+            [key, id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Check that a login is still what was committed with its run. Without that
 /// proof, the same login could start another one.
 fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Result<()> {
+    let key = ids::login_occurrence(app_id, id, &login.session);
+    let receipt = login_receipt(db, &key, id)?;
     let name = if login.mode == "only" {
-        ids::login_occurrence(app_id, id, &login.session)
+        key
     } else {
         ids::occurrence(app_id, id, login.scheduled)
     };
@@ -194,6 +212,8 @@ fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Resul
     let run = load_for_app(db, &login.name, app_id)?;
     ensure!(
         name == login.name
+            && receipt.as_ref() == Some(&login.name)
+            && (login.mode != "only" || minute(login.created) == login.scheduled)
             && due == (login.mode == "catch-up")
             && run.is_some_and(|run| run.request.revision_id == login.revision),
         "schedule {id}: a login does not match its run"
@@ -206,7 +226,7 @@ fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Resul
 fn verify_last_login(db: &Connection, id: &str, app_id: &str) -> Result<()> {
     let remembered: Option<String> = db
         .query_row(
-            "SELECT name FROM schedule_last_logins WHERE schedule_id=?1",
+            "SELECT name FROM schedule_login_receipts WHERE schedule_id=?1 ORDER BY rowid DESC LIMIT 1",
             [id],
             |row| row.get(0),
         )
@@ -398,6 +418,12 @@ impl Ledger {
         let tx = self.0.transaction()?;
         let filter = "schedule_id=?1 AND session_id=?2";
         let Some(login) = login(&tx, filter, [&schedule.id, session])? else {
+            let key = ids::login_occurrence(&self.1.app_id, &schedule.id, session);
+            ensure!(
+                login_receipt(&tx, &key, &schedule.id)?.is_none(),
+                "schedule {}: its login is missing",
+                schedule.id
+            );
             return Ok(false);
         };
         verify_login(&tx, &schedule.id, &login, &self.1.app_id)?;
@@ -493,9 +519,10 @@ impl Ledger {
                     now
                 ],
             )?;
+            let key = ids::login_occurrence(&self.1.app_id, &schedule.id, session);
             tx.execute(
-                "INSERT OR REPLACE INTO schedule_last_logins VALUES (?1, ?2)",
-                params![schedule.id, name],
+                "INSERT INTO schedule_login_receipts(schedule_id, login_id, name) VALUES (?1, ?2, ?3)",
+                params![schedule.id, key, name],
             )?;
         }
         tx.commit()?;
@@ -1359,7 +1386,7 @@ mod tests {
         db.bind_schedules(epoch, &app.triggers()?.schedules, START)?;
         let cursor = db.cursor(&app.triggers()?.schedules[0])?;
         db.0.execute_batch(
-            "CREATE TRIGGER lose_login BEFORE INSERT ON schedule_last_logins
+            "CREATE TRIGGER lose_login BEFORE INSERT ON schedule_login_receipts
              BEGIN SELECT RAISE(ABORT, 'lost login'); END;",
         )?;
         assert!(Worker::login(root.path(), &app, START + MINUTE, "wls1_a").is_err());
@@ -1395,7 +1422,8 @@ mod tests {
         for change in [
             // The next missed minute would have another name than this one.
             "DELETE FROM schedule_logins WHERE mode='catch-up'",
-            "DELETE FROM schedule_last_logins",
+            "DELETE FROM schedule_login_receipts",
+            "UPDATE schedule_logins SET session_id='wls1_other' WHERE mode='catch-up'",
             "DELETE FROM schedule_logins",
             "UPDATE schedule_logins SET mode='only' WHERE mode='catch-up'",
             "UPDATE schedule_logins SET scheduled_ms=scheduled_ms+60000",
@@ -1421,6 +1449,32 @@ mod tests {
                 assert_eq!(runs(&db)?, 2, "{change}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_earlier_catch_up_cannot_reopen_a_consumed_login() -> Result<()> {
+        let app = application(refresh("0 * * * *"))?;
+        let root = tempfile::tempdir()?;
+        for (now, session) in [(START, "wls1_a"), (ONE, "wls1_b"), (ONE + HOUR, "wls1_c")] {
+            let mut worker = Worker::login(root.path(), &app, now, session)?;
+            approve(&mut worker.db)?;
+            worker.stop()?;
+        }
+        let db = Ledger::open(root.path(), false)?;
+        db.0.execute_batch("PRAGMA foreign_keys=OFF")?;
+        assert_eq!(
+            db.0.execute(
+                "DELETE FROM schedule_logins WHERE session_id='wls1_b' AND mode='catch-up'",
+                []
+            )?,
+            1
+        );
+        let error = Worker::login(root.path(), &app, ONE + 2 * HOUR, "wls1_b")
+            .err()
+            .context("repeated a consumed login")?;
+        assert!(error.to_string().contains("login is missing"), "{error}");
+        assert_eq!(runs(&db)?, 3);
         Ok(())
     }
 
@@ -1463,7 +1517,7 @@ mod tests {
         let mut db = worker.stop()?;
         // What the revision before runAtLogin left behind.
         db.0.execute_batch(
-            "PRAGMA foreign_keys=OFF; DROP TABLE schedule_last_logins; DROP TABLE schedule_logins;
+            "PRAGMA foreign_keys=OFF; DROP TABLE schedule_login_receipts; DROP TABLE schedule_logins;
              DELETE FROM pending; DELETE FROM deliveries; DELETE FROM events; DELETE FROM runs;
              UPDATE schedule_binding SET revision='older';
              UPDATE schedule_cursors SET revision='older', policy_id='older';",
