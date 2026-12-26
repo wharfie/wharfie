@@ -80,9 +80,9 @@ both kinds of application. These things are particular to Rust applications:
   its process group ends with it.
 - **Work is claimed only once its process is running.** `run`, `resume` and
   `worker` first rehearse an activity without calling any handler. They start
-  nothing if `main` needs an environment variable or prints before `run`. After
-  that, a launch that fails leaves its run `READY`, and so does a disk with less
-  than 10 MiB free. A worker prints `activities paused` and tries again every
+  nothing if `main` needs an environment variable or prints before `run`. A
+  worker rehearses again if its file changes. After that, a launch that fails
+  leaves its run `READY`, and so does a disk with less than 10 MiB free. A worker prints `activities paused` and tries again every
   five seconds. If the input can't be sent, for example because an earlier
   result makes it larger than 1 MiB, the run fails with `activity-not-started`.
 - **The program is the revision.** The revision ID is a hash of the executable
@@ -91,7 +91,8 @@ both kinds of application. These things are particular to Rust applications:
   Keep an executable until its runs have finished.
 - **You can replace the file of a running worker.** On Linux the worker keeps
   using its own file. On macOS it pauses activities until the original program
-  is back at that path.
+  is back at that path. Put it there with `mv`, not `cp`, because macOS won't
+  run a file that was overwritten in place.
 - **There are no managed writes.** The SDK has no `effects`. The manifest can't
   declare `schedules`, `webhooks`, `uncertainty` or `timeoutMs`.
 
@@ -124,7 +125,8 @@ so check what the activity did, then start a new run under another name.
 
 Transcripts contain inputs, logs and results. The resident deletes each one
 when its outcome is committed, and leaves the others for you to delete. If it is
-killed, it can also leave `scratch-*` and `unclaimed-*` entries beside them.
+killed, it can also leave `scratch-*` and `unclaimed-*` entries beside them, and
+a `.wharfie-rehearsal-*` directory in the data root.
 `WHARFIE_EVIDENCE_DIR` is only for JavaScript applications.
 
 ## Build and run a JavaScript application
@@ -650,6 +652,39 @@ was written at all. These figures exclude build products, fixture
 markers, directory metadata and filesystem deduplication. Compare both
 installed cost and idle usage before drawing conclusions. This experiment
 does not select a new default runtime.
+
+### Linux results
+
+Five full trials ran on 2026-12-26 on one GitHub-hosted `ubuntu-26.04` x64
+runner with 4 vCPUs, at commit `43f0b944`. These are the medians. Every trial
+was within 10% of them:
+
+|                                       |    `sea` |   `rust` | `native` |
+| ------------------------------------- | -------: | -------: | -------: |
+| Idle PSS with 32 waiting runs         |  188 MiB |  3.7 MiB |  3.7 MiB |
+| Anonymous part of that                |  103 MiB |  0.4 MiB |  0.4 MiB |
+| First run in an empty data root       | 1,519 ms |   825 ms |   138 ms |
+| One run at a time, p95                |   711 ms |   558 ms |   340 ms |
+| Admit 100 runs                        |   38.4 s |   12.4 s |    0.5 s |
+| Drain those 100 runs                  |   14.9 s |   15.4 s |    5.2 s |
+| Kill a resident, recover and complete | 3,337 ms |   454 ms |   359 ms |
+| CPU time of the warm phase            |  104.9 s |   24.5 s |    2.1 s |
+| Peak memory of the warm phase         |  289 MiB | 13.1 MiB |  2.2 MiB |
+| Installed size with one app           | 154.6 MB | 171.2 MB |   4.0 MB |
+| Installed size with two apps          | 297.4 MB | 219.8 MB |   7.8 MB |
+
+Against `sea`, both Rust residents meet the memory and latency limits that the
+[roadmap](../../ROADMAP.md#in-parallel-measure-the-rust-resident) proposes. It
+also names what has to be proven before the default could change.
+
+**The `native` latencies mostly measure waiting.** The resident looks for
+finished activities every 50 ms and for new runs every 200 ms, and the harness
+inspects every 100 ms. Draining takes 52 ms for each run, although a run costs
+only about 9 ms of CPU time from admission to inspection. `rust` still starts
+Node for every activity and drains no faster than `sea`.
+
+The runner is a shared virtual machine. Repeat this on your own hardware before
+you rely on small differences.
 
 ### Local results
 
