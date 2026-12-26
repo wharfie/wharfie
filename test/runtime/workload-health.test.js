@@ -14,7 +14,10 @@ import {
   createLedgerServiceSessionId,
 } from '../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createScheduleControl } from '../../src/core/lib/db/tables/schedule-control.js';
-import { createScheduleOccurrenceId } from '../../src/core/lib/ledger/schedule-occurrence.js';
+import {
+  createScheduleOccurrenceId,
+  createScheduleRunCause,
+} from '../../src/core/lib/ledger/schedule-occurrence.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import {
   createWorkloadScan,
@@ -1372,5 +1375,168 @@ describe('scheduled workload identity', () => {
       }),
     ]);
     expect(resolveManifestScheduleBindings(edited.execution)).toHaveLength(1);
+  });
+
+  test('reports unknown, not current, when a scheduled run is created before its scheduled minute', async () => {
+    const { store, status, clock } = fixture(calendar);
+    const binding = resolveManifestScheduleBindings(calendar.execution).find(
+      (row) => row.scheduleId === 'often',
+    );
+    if (!binding) throw new Error('Missing often binding.');
+    const futureRunId = await store(async (ledger, context) => {
+      const start = noon - 2 * minute;
+      clock.mockReturnValue(start);
+      const sessionId = createLedgerServiceSessionId();
+      const { ownership } = await createLedgerServiceOwnership(
+        context,
+      ).claimOwnership({
+        serviceId: createLedgerServiceId({ appId }),
+        appId,
+        scopeId: 'schedule-scope',
+        principalId: 'schedule-principal',
+        sessionId,
+        ownerKind: 'resident',
+        expected: null,
+        claimedAt: start,
+      });
+      const { authority } = await createCoordinatorAuthority(context).acquire({
+        appId,
+        coordinatorId: sessionId,
+        requestId: 'acquire-clock-step',
+        observedAt: start,
+      });
+      const bound = ledger.bindCoordinatorAuthority(authority);
+      const scheduleControl = createScheduleControl({
+        ...context,
+        coordinatorAuthority: authority,
+      });
+      const activated = await scheduleControl.activate({
+        appId,
+        scheduleId: 'often',
+        revisionId: calendar.revisionId,
+        definitionId: binding.definitionId,
+        owner: ownership,
+        observedAt: start,
+      });
+      // First, a normal scheduled run fails at 11:59.
+      const earlierCause = createScheduleRunCause({
+        appId,
+        scheduleId: 'often',
+        definitionId: binding.definitionId,
+        scheduledAt: noon - minute,
+      });
+      const earlierRunId = createWorkflowRunId({
+        appId,
+        idempotencyKey: earlierCause.occurrenceId,
+      });
+      const earlierAdmission = await scheduleControl.prepareWorkflowAdmission({
+        expectedCursor: activated.cursor,
+        scheduledAt: noon - minute,
+        throughInclusive: noon - minute,
+        skipped: null,
+        workflowId: 'sync',
+        planId: binding.planId,
+        runId: earlierRunId,
+        cause: earlierCause,
+        owner: ownership,
+        observedAt: noon - minute + 1_000,
+      });
+      clock.mockReturnValue(noon - minute + 1_000);
+      await bound.createWorkflowRun({
+        runId: earlierRunId,
+        appId,
+        revisionId: calendar.revisionId,
+        workflowId: 'sync',
+        definition: contract.workflows.sync,
+        input: {},
+        callerMetadata: {},
+        cause: earlierCause,
+        scheduleAdmission: earlierAdmission,
+        transitionId: 'workflow-start',
+        actor: { kind: 'resident-schedule', id: appId },
+        observedAt: noon - minute + 1_000,
+      });
+      await runWorkflow(
+        bound,
+        earlierRunId,
+        attempt(clock, fail, noon - minute + 2_000),
+      );
+      // A future slot (12:05) is prepared before the clock steps back to 11:59:30.
+      const cursor = await scheduleControl.getCursor({
+        appId,
+        scheduleId: 'often',
+      });
+      if (!cursor) throw new Error('Missing often cursor.');
+      const futureSlot = noon + 5 * minute;
+      const futureCause = createScheduleRunCause({
+        appId,
+        scheduleId: 'often',
+        definitionId: binding.definitionId,
+        scheduledAt: futureSlot,
+      });
+      const runId = createWorkflowRunId({
+        appId,
+        idempotencyKey: futureCause.occurrenceId,
+      });
+      const futureAdmission = await scheduleControl.prepareWorkflowAdmission({
+        expectedCursor: cursor,
+        scheduledAt: futureSlot,
+        throughInclusive: futureSlot,
+        skipped: {
+          count: 5,
+          firstScheduledAtMs: noon,
+          lastScheduledAtMs: noon + 4 * minute,
+        },
+        workflowId: 'sync',
+        planId: binding.planId,
+        runId,
+        cause: futureCause,
+        owner: ownership,
+        observedAt: futureSlot + 1_000,
+      });
+      clock.mockReturnValue(noon - 30_000);
+      await bound.createWorkflowRun({
+        runId,
+        appId,
+        revisionId: calendar.revisionId,
+        workflowId: 'sync',
+        definition: contract.workflows.sync,
+        input: {},
+        callerMetadata: {},
+        cause: futureCause,
+        scheduleAdmission: futureAdmission,
+        transitionId: 'workflow-start',
+        actor: { kind: 'resident-schedule', id: appId },
+        observedAt: noon - 30_000,
+      });
+      await runWorkflow(
+        bound,
+        runId,
+        attempt(clock, report(noon - 30_000), noon - 25_000),
+      );
+      return runId;
+    });
+    clock.mockReturnValue(noon - 20_000);
+    expect((await status()).workloads[1]).toMatchObject({
+      workloadId: 'often',
+      state: 'unknown',
+      stale: null,
+      reasonCodes: ['clock-moved-back'],
+      counts: null,
+      checkedThrough: null,
+      lastRunId: futureRunId,
+      lastFinishedAt: null,
+      lastFullSuccessAt: null,
+      lastFullCheckedThrough: null,
+    });
+    // Even after wall clock passes 12:05, a run created before its scheduled
+    // minute remains implausible and cannot report current.
+    clock.mockReturnValue(noon + 6 * minute);
+    expect((await status()).workloads[1]).toMatchObject({
+      workloadId: 'often',
+      state: 'unknown',
+      reasonCodes: ['clock-moved-back'],
+      lastRunId: futureRunId,
+    });
   });
 });
