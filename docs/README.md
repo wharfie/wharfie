@@ -62,6 +62,7 @@ Use the [contributor toolchain](../contributing/contributing.md) and rebuild
 the application to get new packaged commands. `wharfie app` and `wharfie ops`
 run on the builder; `<app> wharfie …` runs the embedded operator.
 
+- [Write an application in Rust](guides/rust-applications.md) — build a CLI and typed activities with the Rust SDK. Packaging them needs a builder with native application support.
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
 - [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.
 - [Set deadlines, writer groups and calendars](guides/application-structure.md) — limit an activity's run time, hold conflicting writers and schedule work in a time zone.
@@ -75,10 +76,11 @@ run on the builder; `<app> wharfie …` runs the embedded operator.
 **Checkout experiments (not generally available):** try the
 [Rust resident experiment](../experiments/rust-runtime/README.md) and its
 [Linux comparison](../experiments/rust-runtime/README.md#paired-linux-proof),
+[run a Rust application without Node](../experiments/rust-runtime/README.md#run-a-rust-application-without-node)
 or [run the trusted-node proof](guides/trusted-node-proof.md). The latter
-uses separate processes on one host. Neither is part of the published preview;
-see the [roadmap](../ROADMAP.md) for the evidence still needed before changing
-runtimes or enabling public failover.
+uses separate processes on one host. None of them is part of the published
+preview; see the [roadmap](../ROADMAP.md) for the evidence still needed before
+changing runtimes or enabling public failover.
 
 ## Maintainers and contributors
 

@@ -1,0 +1,20 @@
+[package]
+name = "resident-apps"
+version = "0.1.0"
+edition = "2024"
+description = "Wharfie applications with no Node, at build time or run time"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+steady-file-example = { path = "../../../sdk/rust/examples/steady-file" }
+wharfie-app = { path = "../../../sdk/rust" }
+wharfie-resident = { path = "../resident" }
+
+[dev-dependencies]
+anyhow = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["event"] }
+tempfile = "3"
+wait-timeout = "0.2"

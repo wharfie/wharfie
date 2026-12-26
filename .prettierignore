@@ -4,4 +4,5 @@ dist/
 tmp/
 build/
 experiments/rust-runtime/target/
+sdk/rust/target/
 .llm_context_verify/

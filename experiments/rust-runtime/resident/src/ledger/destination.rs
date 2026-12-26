@@ -1,6 +1,6 @@
 //! Private experiment destination, independent of the control transaction and
 //! of production application-state/LMDB storage. No authored code runs here.
-use super::{APP_ID, effects::Intent};
+use super::{app_id, effects::Intent};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
 
 fn open(control: &Connection, flags: OpenFlags) -> Result<Connection> {
     let path = Path::new(control.path().context("missing control path")?)
-        .with_file_name(format!("state-{APP_ID}.sqlite3"));
+        .with_file_name(format!("state-{}.sqlite3", app_id()));
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
         db.execute_batch("PRAGMA synchronous=FULL;")?;
@@ -25,7 +25,7 @@ fn open(control: &Connection, flags: OpenFlags) -> Result<Connection> {
 fn identity(db: &Connection) -> Result<String> {
     Ok(db.query_row(
         "SELECT store_id FROM identity WHERE app=?1",
-        [APP_ID],
+        [app_id()],
         |r| r.get(0),
     )?)
 }
@@ -59,7 +59,7 @@ pub(super) fn bind(control: &Connection) -> Result<String> {
         )?;
         tx.execute(
             "INSERT INTO identity VALUES (?1, lower(hex(randomblob(32))))",
-            [APP_ID],
+            [app_id()],
         )?;
     }
     let id = identity(&tx)?;
@@ -86,7 +86,7 @@ impl Decision {
     ) -> Result<Self> {
         let digest = digest(&(
             "rust-demo-receipt-v1",
-            APP_ID,
+            app_id(),
             &intent.store_id,
             &intent.run_id,
             &intent.delivery.destination_effect_id,
@@ -127,7 +127,7 @@ impl Decision {
 fn entry_digest(intent: &Intent, value: &Value, owner: &str) -> Result<String> {
     digest(&(
         "rust-demo-entry-v1",
-        APP_ID,
+        app_id(),
         &intent.store_id,
         &intent.delivery.request.input.key,
         value,

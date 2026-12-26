@@ -1,12 +1,138 @@
 # Wharfie Rust resident experiment
 
-Build one executable per authored app. Run a workflow or a single activity in
-the foreground or use a persistent Rust worker to process a local SQLite queue.
-Rust owns scheduling, timers, signals, managed writes and recovery. Node runs the
-application's CLI, input mapper and individual JS/TS activities. A waiting run
-needs no activity slot, Node child, dedicated thread or open transaction.
+Build one executable per application. Run a workflow or a single activity in
+the foreground, or use a persistent worker to process a local SQLite queue.
+Rust owns scheduling, timers, signals and recovery for two kinds of
+application:
 
-## Build and run
+| Application              | Runs its CLI, mapper and activities in | Executable | Extracts           |
+| ------------------------ | -------------------------------------- | ---------: | ------------------ |
+| Rust                     | The same executable                    |     3.4 MB | Nothing            |
+| JavaScript or TypeScript | Embedded Node                          |      43 MB | 119 MB Node binary |
+
+The sizes are for `steady-file` on arm64 macOS. Either way an activity is one
+short-lived process, and a waiting run needs no activity slot, child process,
+dedicated thread or open transaction.
+
+## Run a Rust application without Node
+
+Write the application with the
+[Rust SDK](../../docs/guides/rust-applications.md), and depend on the resident
+in this checkout too:
+
+```toml
+[dependencies]
+wharfie-resident = { path = "/path/to/wharfie/experiments/rust-runtime/resident" }
+```
+
+Then end `main` with `wharfie_resident::run` instead of `App::run`:
+
+```rust
+fn main() -> ExitCode {
+    wharfie_resident::run(app(), include_str!("wharfie.app.json"))
+}
+```
+
+The `App` stays the same. The manifest is the `wharfie.app.json` described in
+that guide, except that you may leave out `target` and every `entrypoint`,
+because this program is both. It must declare exactly the activities that the
+program registers. [`apps/src/bin`](apps/src/bin) has three applications.
+
+Build on the platform that will run the program, with Rust and a C compiler for
+SQLite. Node and npm aren't needed. From `experiments/rust-runtime`:
+
+```sh
+cargo build --locked --release --package resident-apps --bin steady-file
+app="$PWD/target/release/steady-file"
+"$app" README.md
+```
+
+That runs the ordinary CLI, which checks for 250 ms whether a file stays the
+same. Now start the durable 60-second check, kill it and finish it in another
+process:
+
+```sh
+export WHARFIE_DATA_ROOT="$(mktemp -d)"
+file="$WHARFIE_DATA_ROOT/sample"
+echo before > "$file"
+"$app" wharfie run --name demo -- "$file" &
+pid=$!
+sleep 2
+"$app" wharfie inspect --name demo
+
+kill -KILL "$pid"
+wait "$pid" || true
+echo changed > "$file"
+"$app" wharfie resume --name demo --takeover 1
+```
+
+`inspect` reports `WAITING` and the deadline as `dueAtUnixMs`. `resume` waits
+for that same deadline and prints `"stable":false`: the baseline describes
+`before`, although the second process never saw it.
+
+The commands for [queues and signals](#queue-runs-and-deliver-a-signal),
+[workers](#stop-or-replace-a-worker) and direct activities are the same for
+both kinds of application. These things are particular to Rust applications:
+
+- **An attempt runs the program again**, from the start of `main`. It has an
+  empty environment and a private directory that is removed afterwards. Whatever
+  it prints goes to the resident's stderr. It has 30 seconds, and everything in
+  its process group ends with it.
+- **Work is claimed only once its process is running.** `run`, `resume` and
+  `worker` first rehearse an activity without calling any handler. They start
+  nothing if `main` needs an environment variable or prints before `run`. A
+  worker rehearses again if its file changes. After that, a launch that fails
+  leaves its run `READY`, and so does a disk with less than 10 MiB free. A worker prints `activities paused` and tries again every
+  five seconds. If the input can't be sent, for example because an earlier
+  result makes it larger than 1 MiB, the run fails with `activity-not-started`.
+- **The program is the revision.** The revision ID is a hash of the executable
+  and its manifest. A copy under any name is the same revision. Any other bytes
+  are a new one, even after stripping or signing, and it refuses the old store.
+  Keep an executable until its runs have finished.
+- **You can replace the file of a running worker.** On Linux the worker keeps
+  using its own file. On macOS it pauses activities until the original program
+  is back at that path. Put it there with `mv`, not `cp`, because macOS won't
+  run a file that was overwritten in place.
+- **There are no managed writes.** The SDK has no `effects`. The manifest can't
+  declare `schedules`, `webhooks`, `uncertainty` or `timeoutMs`.
+
+### Settle an activity that outlived its resident
+
+Killing or interrupting the resident doesn't stop an activity that is running.
+It carries on without a time limit and writes to its own file in the data root,
+so that you can still find out how it ended.
+
+After a takeover the run is `UNCERTAIN`, and `inspect` shows its `attemptId`.
+Once the activity has ended, drain the worker and pass the transcript as
+evidence. While it is still running, this only reports
+`missing activity terminal`:
+
+```sh
+attempt_id=ID_FROM_INSPECT
+"$app" wharfie reconcile --name NAME --reconciliation-id report-1 \
+  --evidence-file "$WHARFIE_DATA_ROOT"/rust-demo/attempts/"$attempt_id"-*.frames \
+  --confirm-runner-stopped
+```
+
+The run then continues with its next step or ends, as if the resident had seen
+the outcome. A transcript that is cut short, has been altered in a way that
+breaks the protocol or belongs to another attempt is refused. It isn't synced
+to disk, so a power failure can cut it short.
+
+An activity that crashed leaves no usable evidence. Its run stays `UNCERTAIN`
+and other runs carry on. The file still has the input and the logs from before,
+so check what the activity did, then start a new run under another name.
+
+Transcripts contain inputs, logs and results. The resident deletes each one
+when its outcome is committed, and leaves the others for you to delete. If it is
+killed, it can also leave `scratch-*` and `unclaimed-*` entries beside them, and
+a `.wharfie-rehearsal-*` directory in the data root.
+`WHARFIE_EVIDENCE_DIR` is only for JavaScript applications.
+
+## Build and run a JavaScript application
+
+The rest of this page describes applications whose code runs in Node, except
+where it says otherwise.
 
 Build on the target Unix host with the repository's pinned Node and npm, the
 root `npm ci` dependencies, Rust 1.89+ and a C compiler for SQLite. Run these
@@ -289,15 +415,15 @@ Repurposing the ID within that run is a conflict.
   and replies. The protocol reserves stdout. The start and subsequent transcript
   are each limited to 1 MiB, with at most 512 frames including the start,
   a 5 MiB evidence file limit and a 30-second child deadline.
-- `src/scheduler.rs` runs one coordinator with 1–32 activity slots (default 2).
+- `resident/src/scheduler.rs` runs one coordinator with 1–32 activity slots (default 2).
   Each turn can fire one due timer and claim one ready activity. Timers
   still fire at capacity, and ready successors go to the back of the queue.
   It polls SQLite at most 200 ms apart while idle. Only physical attempts
   use worker threads.
-- `src/ledger.rs` stores bound requests, events, authority, an indexed pending
+- `resident/src/ledger.rs` stores bound requests, events, authority, an indexed pending
   queue and delivery receipts in `$WHARFIE_DATA_ROOT/rust-demo/app-<id>.sqlite3`.
   A `BEGIN IMMEDIATE` transaction guards each claim or mutation. `STARTED`
-  commits before launch. Completion checks both the epoch and the run's event
+  commits before an activity gets its input. Completion checks both the epoch and the run's event
   sequence. An old activity may finish after takeover but its coordinator
   cannot commit the outcome.
 - A result, successor wait and updated queue entry commit together. Signal
@@ -308,6 +434,11 @@ Repurposing the ID within that run is a conflict.
   interrupted transaction before querying an existing store. Live writes
   likewise allow rollback in the bound destination. Neither path recreates
   a missing bound database.
+
+`resident` is a library, and both kinds of application use the same ledger,
+scheduler and operator commands. A `Host` supplies the rest: `src/worker.rs`
+starts Node, and `resident/src/native.rs` starts the program itself. The latter
+derives the same run, plan, step and attempt IDs as Wharfie's JavaScript.
 
 Keep the original binary for recovery. Schema v4 binds each app database to
 one revision and refuses older app stores and the original
@@ -325,7 +456,7 @@ are rejected. Starts that find an intact image take no lock.
 
 To keep one extracted image across **independent data roots**, give trusted
 apps running as the same Unix user a dedicated cache. For example, with the
-two binaries from [Build and run](#build-and-run):
+two binaries from [Build and run](#build-and-run-a-javascript-application):
 
 ```sh
 host="$(mktemp -d)"
@@ -367,9 +498,22 @@ uses the builder's absolute Node path.
 
 ## Verify
 
-The [Linux CI job](../../.github/workflows/ci.yml) uses Rust 1.100.1, checks
-formatting, Clippy and the JS/TS bridge, and tests all four apps below.
-The selected app determines which integration tests Cargo compiles.
+The [Linux CI job](../../.github/workflows/ci.yml) uses Rust 1.100.1 and runs
+everything below. For Rust applications, only the last command needs Node:
+
+```sh
+cargo test --locked --release --package resident-apps --package wharfie-resident -- --include-ignored
+cargo build --locked --package resident-apps
+node --test apps/identity.test.mjs
+```
+
+They kill residents during activities, timers and signal waits, take over from
+a live one, replace a running program, and offer foreign and damaged
+transcripts as evidence. The last command checks every derived ID and a real
+transcript against the code that Wharfie itself uses.
+
+For JavaScript applications, the selected app determines which integration
+tests Cargo compiles:
 
 ```sh
 node --test bridge.test.mjs
@@ -403,7 +547,17 @@ and there are no children while waiting. `steady-file` compares the retained
 baseline to changed bytes, then replays after deletion. `resumable-hello`
 retains both log entries and the final greeting.
 
-### Paired Linux proof
+<a id="paired-linux-proof"></a>
+
+### Compare the runtimes on Linux
+
+`compare.py` runs the same workflows on three runtimes:
+
+| Name     | Coordinator | Activities |
+| -------- | ----------- | ---------- |
+| `sea`    | Node        | Node       |
+| `rust`   | Rust        | Node       |
+| `native` | Rust        | Rust       |
 
 Run from this directory after the root `npm ci`. Use Linux x64 glibc, the
 repo's exact Node/npm pins, Rust 1.100.1, Python 3.10+, and a local filesystem
@@ -411,54 +565,58 @@ that permits execution. The short run is also useful on arm64 macOS:
 
 ```sh
 mkdir -p target
-python3 -B compare.py > target/pair.jsonl
+python3 -B compare.py > target/runtimes.jsonl
 ```
 
 For peak memory use a unified cgroup v2 host with `memory.peak`, readable
 `/proc/<pid>/smaps_rollup` and a systemd 254+ user manager with memory
-delegation. Use a quiet host for the five-pair run. For the shorter CI-sized
-sample omit `--full`:
+delegation. Use a quiet host for the full run of five trials. For the shorter
+CI-sized sample omit `--full`:
 
 ```sh
 systemd-run --user --quiet --pipe --wait --collect \
   --working-directory="$PWD" --setenv="PATH=$PATH" \
   --setenv=RUSTUP_TOOLCHAIN=1.100.1 \
   -p Delegate=yes -p DelegateSubgroup=wharfie-controller \
-  python3 -B compare.py --cgroup --full > target/resident-pairs.jsonl
+  python3 -B compare.py --cgroup --full > target/runtimes.jsonl
 ```
 
 The `rust-runtime` Linux CI job delegates a transient unit to the runner
-user and retains **one** pair as `rust-runtime-pair`. A complete file ends
-with `rustOverSeaMinMedianMax`. The short sample uses three serial and three
+user and retains **one** short trial as `rust-runtime-comparison`. A complete
+file ends with `rustOverSeaMinMedianMax`, `nativeOverSeaMinMedianMax` and
+`nativeOverRustMinMedianMax`. The short sample uses three serial and three
 queued workflows; it checks the harness, not a performance threshold.
 
-`paired.py` copies each source once under the checkout's package scope and
-builds it with `wharfie app package` for the host and `cargo build --locked
---release --features bundled-node` in an isolated target directory. Runs
-use fresh private roots, an empty command path, synthetic inputs and absolute
+`paired.py` copies each JavaScript source once under the checkout's package
+scope and builds it with `wharfie app package` for the host and `cargo build
+--locked --release --features bundled-node` in an isolated target directory.
+It builds the `native` counterparts from [`apps/src/bin`](apps/src/bin) with the
+same release profile, and that build fails if anything runs Node. Runs use
+fresh private roots, an empty command path, synthetic inputs and absolute
 markers. The harness uses each binary's public CLI, including explicit SEA
 output confirmation. It kills only the resident it started and reaps it before
 using the inspected authority (SEA takeover-and-release; Rust epoch takeover).
 
-- `resumable-hello` and `steady-file`: kill in the real timer wait, verify
-  the retained deadline and first completion, then check the greeting and
-  the hashes of both the old and changed bytes.
+- `resumable-hello` (not `native`) and `steady-file`: kill in the real timer
+  wait, verify the retained deadline and first completion, then check the
+  greeting and the hashes of both the old and changed bytes.
 - `workflow-crash`: kill in `continue`, verify the same wait, discard the
   accepted response, replay, refuse a changed payload and replay early,
   unexpected and late rejections. Check the final result and both physical
   entry markers. The SEA conflict diagnostic is generic.
-- `typed-app`: run direct `save` with two puts for the same key. Replay the
-  response and submit fresh work; check `[true,false]`, `[true,false]`,
-  `[false,false]` and exactly two handler entries. The **crash** boundaries
+- `typed-app` (not `native`): run direct `save` with two puts for the same key.
+  Replay the response and submit fresh work; check `[true,false]`,
+  `[true,false]`, `[false,false]` and exactly two handler entries. The **crash** boundaries
   around destination commit are separate proofs, not a paired typed SEA test:
   run the bundled `typed-app` daemon suite above and, from the checkout root,
   `npm test -- --runInBand test/runtime/managed-effect-crash-subprocess.test.js`.
   The Node suite uses its own fixture. See also `npm run verify:package:sea`.
 
-`compare.py --cgroup --full` alternates which runtime goes first across
-five pairs. It reports revisions, binary sizes, raw samples and the min,
-median and max paired Rust/SEA ratios. Each resident executes one activity at
-a time. Both use the same typed `fixed` workflow and `{}` input.
+`compare.py --cgroup --full` rotates which runtime goes first across five
+trials. It reports revisions, binary sizes, raw samples and the min, median and
+max ratios of each pair of runtimes within a trial. Each resident executes one
+activity at a time. All use the same `fixed` workflow, which returns a literal,
+and `{}` input.
 
 | Phase    | Measurement                                                                                                                                                                       |
 | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -477,22 +635,56 @@ children and peak is omitted. macOS reports sampled RSS instead of PSS.
 
 **`peakBytes` is not a total footprint.** Linux charges a cached page to the
 cgroup that touched it first. Executables already cached by the build or by
-an earlier phase cost a trial nothing. Rust's `cold` phase is charged for the
-Node image it extracts; its later phases, which map and hash that image, are
-not. SEA's executable is normally cached before `cold`. So `cold` overstates
-Rust relative to SEA, and the later peaks mostly compare anonymous memory,
-kernel memory and new files. `chargedFileBytesAtEnd` reports the file cache
+an earlier phase cost a trial nothing. The `cold` phase of `rust` is charged for
+the Node image it extracts; its later phases, which map and hash that image, are
+not. The other two extract nothing, and their executables are normally cached
+before `cold`. So `cold` overstates `rust` relative to both, and the later peaks
+mostly compare anonymous memory, kernel memory and new files. `chargedFileBytesAtEnd` reports the file cache
 still charged to each phase. Idle `pssKiB` does include mapped executables,
-but only for the resident, with no Node child running.
+but only for the resident, with no activity running.
 
 `oneApp` counts the typed executable, store and temporary/cache files after
 the batch; `twoApps` adds the signal app and its state. Totals are logical
-bytes; stores and cache also report allocated blocks in bytes. The Rust run
+bytes; stores and cache also report allocated blocks in bytes. The `rust` run
 checks that the second binary reuses the original inode without rewriting
-or extracting a private copy. These figures exclude build products, fixture
+or extracting a private copy. The `native` run checks that nothing executable
+was written at all. These figures exclude build products, fixture
 markers, directory metadata and filesystem deduplication. Compare both
 installed cost and idle usage before drawing conclusions. This experiment
 does not select a new default runtime.
+
+### Linux results
+
+Five full trials ran on 2026-12-26 on one GitHub-hosted `ubuntu-26.04` x64
+runner with 4 vCPUs, at commit `43f0b944`. These are the medians. Every trial
+was within 10% of them:
+
+|                                       |    `sea` |   `rust` | `native` |
+| ------------------------------------- | -------: | -------: | -------: |
+| Idle PSS with 32 waiting runs         |  188 MiB |  3.7 MiB |  3.7 MiB |
+| Anonymous part of that                |  103 MiB |  0.4 MiB |  0.4 MiB |
+| First run in an empty data root       | 1,519 ms |   825 ms |   138 ms |
+| One run at a time, p95                |   711 ms |   558 ms |   340 ms |
+| Admit 100 runs                        |   38.4 s |   12.4 s |    0.5 s |
+| Drain those 100 runs                  |   14.9 s |   15.4 s |    5.2 s |
+| Kill a resident, recover and complete | 3,337 ms |   454 ms |   359 ms |
+| CPU time of the warm phase            |  104.9 s |   24.5 s |    2.1 s |
+| Peak memory of the warm phase         |  289 MiB | 13.1 MiB |  2.2 MiB |
+| Installed size with one app           | 154.6 MB | 171.2 MB |   4.0 MB |
+| Installed size with two apps          | 297.4 MB | 219.8 MB |   7.8 MB |
+
+Against `sea`, both Rust residents meet the memory and latency limits that the
+[roadmap](../../ROADMAP.md#in-parallel-measure-the-rust-resident) proposes. It
+also names what has to be proven before the default could change.
+
+**The `native` latencies mostly measure waiting.** The resident looks for
+finished activities every 50 ms and for new runs every 200 ms, and the harness
+inspects every 100 ms. Draining takes 52 ms for each run, although a run costs
+only about 9 ms of CPU time from admission to inspection. `rust` still starts
+Node for every activity and drains no faster than `sea`.
+
+The runner is a shared virtual machine. Repeat this on your own hardware before
+you rely on small differences.
 
 ### Local results
 
@@ -503,18 +695,18 @@ Node image. The inode and modification time matched across starts. Including
 both executables the logical total was 205,160,464 bytes. This is a disk
 check at admission, not a Linux memory measurement.
 
-Running the short workload separately on each packaged runtime on the same
-arm64 Mac gave these samples. The first Rust installation was **larger**;
-the second app reused the image. This host was under heavy concurrent build
-load, so these are smoke checks only. No Linux peak or latency conclusion
-follows from them.
+Running the short workload on each runtime on the same arm64 Mac gave these
+samples. The first `rust` installation was **larger** than `sea`; its second app
+reused the Node image. The host was also busy with other builds, so these are
+smoke checks only. No Linux peak or latency conclusion follows from them.
 
-| Runtime | One app (bytes) | Two apps (bytes) | 32 waits (RSS KiB) |
-| ------- | --------------: | ---------------: | -----------------: |
-| SEA     |     134,470,866 |      267,935,445 |             75,824 |
-| Rust    |     162,164,528 |      205,180,944 |              3,248 |
+| Runtime  | One app (bytes) | Two apps (bytes) | 32 waits (RSS KiB) |
+| -------- | --------------: | ---------------: | -----------------: |
+| `sea`    |     134,979,762 |      268,952,719 |             98,752 |
+| `rust`   |     162,340,896 |      205,533,680 |              4,048 |
+| `native` |       3,403,472 |        6,736,496 |              4,208 |
 
-Earlier foreground and worker measurements:
+Earlier foreground and worker measurements of `rust`:
 
 Bundled arm64 macOS release builds, Rust 1.100.1 and Node 24.13.1.
 Each v4 example executable measured 40.98 MiB. RSS is a `ps` sample while idle,
