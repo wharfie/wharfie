@@ -222,10 +222,23 @@ class BaseResourceGroup extends BaseResource {
     );
   }
 
+  _retriesReconcile() {
+    return false;
+  }
+
   async _reconcile() {
+    /** @type {{ error: unknown } | undefined} */
+    let first;
+    // Let every member finish or give up before reporting the first failure.
+    // Work left behind would race with cleanup and keep the process alive.
     await Promise.all(
-      this.getResources().map((resource) => resource.reconcile()),
+      this.getResources().map((resource) =>
+        resource.reconcile().catch((/** @type {unknown} */ error) => {
+          first ??= { error };
+        }),
+      ),
     );
+    if (first) throw first.error;
   }
 }
 
