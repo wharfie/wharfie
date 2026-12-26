@@ -78,7 +78,7 @@ const CATALOG = {
   ],
   'job-unverified': [
     'A listed launchd job could not be read.',
-    'Check the listed path. An unreadable job is not proof that nothing else runs.',
+    'Check the listed path. plutil must be able to convert the file to JSON, which excludes dates and binary data. An unreadable job is not proof that nothing else runs.',
   ],
   'job-still-active': [
     'A separate job can still start this work.',
@@ -149,7 +149,7 @@ const CATALOG = {
     'Let it drain. Inspect and resolve blocked runs before switching.',
   ],
   'calendar-not-current': [
-    'The installed release does not own every one of its calendars.',
+    'The installed release does not own every one of its calendars, or one is more than 366 days behind.',
     'Inspect admission status and the cursor revisions before stopping it.',
   ],
   'calendar-reset-mismatch': [
@@ -181,7 +181,7 @@ const CATALOG = {
     'Use the JSON report from the cleared replace step. If it is gone, stop the candidate, restore the installed executable and repeat that step.',
   ],
   'changed-since-review': [
-    'A package, profile, job, helper or plan entry changed after replacement was cleared.',
+    'A package, profile, job, helper, plan entry or macOS itself changed after replacement was cleared.',
     'Stop the candidate, restore the installed executable and repeat the replace step.',
   ],
 };

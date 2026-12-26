@@ -288,9 +288,10 @@ export function createDeployment(options = {}) {
     acceptedResets: [],
     ...options.plan,
   };
-  /** @type {{now: number, signatures: Map<string, Partial<import('../../scripts/macos-upgrade/tools.js').Signature> | null>, refuse: Set<string>, onRead?: () => void}} */
+  /** @type {{now: number, osBuild: string, signatures: Map<string, Partial<import('../../scripts/macos-upgrade/tools.js').Signature> | null>, refuse: Set<string>, onRead?: () => void}} */
   const system = {
     now: 1_800_000_000_000,
+    osBuild: OS_BUILD,
     signatures: new Map(),
     refuse: new Set(),
   };
@@ -313,7 +314,7 @@ export function createDeployment(options = {}) {
     readPropertyList: (bytes) => JSON.parse(bytes.toString()),
     osBuild: () => {
       system.onRead?.();
-      return OS_BUILD;
+      return system.osBuild;
     },
   };
 
