@@ -140,7 +140,7 @@ let sqlite;
  * would otherwise appear on every Wharfie command's stderr.
  * @returns {any} - The node:sqlite module.
  */
-function loadSqlite() {
+export function loadSqlite() {
   if (sqlite) return sqlite;
   const emitWarning = process.emitWarning;
   process.emitWarning = /** @type {typeof process.emitWarning} */ (

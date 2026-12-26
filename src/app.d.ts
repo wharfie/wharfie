@@ -1,3 +1,24 @@
+import type {
+  BatchProgress,
+  BatchStore,
+  ResumableBatchOptions,
+} from './core/lib/batch/types.js';
+
+export type {
+  BatchCheckpoint,
+  BatchCheckpointState,
+  BatchCounts,
+  BatchError,
+  BatchItem,
+  BatchItemContext,
+  BatchLease,
+  BatchProgress,
+  BatchStore,
+  BatchVerification,
+  BatchVerificationContext,
+  ResumableBatchOptions,
+} from './core/lib/batch/types.js';
+
 export type JsonPrimitive = null | boolean | number | string;
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | JsonObject;
 export interface JsonObject {
@@ -137,7 +158,9 @@ export interface ExternalPackage {
 }
 
 /** Opt in for every activity together. A read-only activity must never write external state. */
-export type ActivityUncertaintyPolicy = 'read-only' | { writerGroup: LogicalId };
+export type ActivityUncertaintyPolicy =
+  | 'read-only'
+  | { writerGroup: LogicalId };
 
 export interface ActivityDefinition {
   entrypoint: NodeEntrypoint;
@@ -526,9 +549,26 @@ export declare function invokeActivity<
   options?: InvokeActivityOptions<Input, CallerMetadata>,
 ): Promise<Result>;
 
+/**
+ * Run one bounded, serial pass over an application-owned queue and return
+ * redacted counts. Cancellation is cooperative. Rejects with a BatchError when
+ * selection or the store fails.
+ */
+export declare function runResumableBatch(
+  options: ResumableBatchOptions,
+): Promise<BatchProgress>;
+
+/**
+ * Keep batch checkpoints in private SQLite files inside an existing directory
+ * that only its owner can access, on a local macOS or Linux filesystem.
+ */
+export declare function createFileBatchStore(directory: string): BatchStore;
+
 declare const appApi: {
   defineApp: typeof defineApp;
   invokeActivity: typeof invokeActivity;
+  runResumableBatch: typeof runResumableBatch;
+  createFileBatchStore: typeof createFileBatchStore;
 };
 
 export default appApi;
