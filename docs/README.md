@@ -63,8 +63,8 @@ the application to get new packaged commands. `wharfie app` and `wharfie ops`
 run on the builder; `<app> wharfie …` runs the embedded operator.
 
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
-- [Package SQL, templates and npm packages](guides/package-inputs.md) — list what an app embeds with `wharfie app prepare-inputs`, and check the local programs it needs with `<app> wharfie inputs`.
 - [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.
+- [Package SQL, templates and npm packages](guides/package-inputs.md) — list what an app embeds with `wharfie app prepare-inputs`, and check the local programs it needs with `<app> wharfie inputs`.
 - [Set deadlines, writer groups and calendars](guides/application-structure.md) — limit an activity's run time, hold conflicting writers and schedule work in a time zone.
 - [Supervise a local packaged worker](guides/cli-reference.md#supervise-one-packaged-worker) or [hand off schedules](guides/cli-reference.md#pause-drain-and-switch-revisions) between revisions.
 - [Inspect worker status](guides/operator-status.md) — see which revision is serving, what blocks a switch and when schedules are due (`wharfie ops status` or `<app> wharfie status`).
