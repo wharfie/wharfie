@@ -8,7 +8,7 @@ repository = "https://github.com/wharfie/wharfie"
 publish = false
 
 [workspace]
-members = ["examples/steady-file", "tests/guest"]
+members = ["examples/steady-file", "resident", "tests/guest"]
 resolver = "3"
 
 [dependencies]
@@ -20,3 +20,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [profile.release]
 strip = true
+
+[profile.dev.package.sha2]
+opt-level = 3
