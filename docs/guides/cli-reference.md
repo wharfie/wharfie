@@ -924,7 +924,10 @@ Removal has a five-second wait limit of its own and may finish later.
 `worker-termination-failed` and `worker-termination-timeout` mean the host
 could not confirm worker exit. If a different failure came first, the diagnostic
 keeps its original category and adds `termination: "failed"` or `"timeout"`.
-After an unsuccessful stop or five seconds without confirmation, the local
+The host waits up to 60 seconds after a completed handler and five seconds
+after a forced stop; see
+[ADR 0050](../architecture/decisions/0050-finishing-attempts-on-a-busy-host.md).
+After an unsuccessful stop or an expired wait, the local
 resident stops accepting work and reports a failure to its supervisor. The
 local coordinator stays `ACTIVE` even if the thread later exits. A native call
 may keep the process alive. Stop the old process and its helpers, then use

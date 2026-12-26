@@ -343,6 +343,46 @@ describe('activity helper status', () => {
 });
 
 describe('activity helper containment', () => {
+  it.each([
+    ['keeps the result of a command that ended', false],
+    ['gives up sooner after an interruption', true],
+  ])(
+    '%s when its group takes ten seconds to disappear',
+    async (_label, interrupt) => {
+      const kill = process.kill;
+      const now = performance.now.bind(performance);
+      let probes = 0;
+      let elapsed = 0;
+      jest.spyOn(performance, 'now').mockImplementation(() => now() + elapsed);
+      jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        // The first probe authorizes the launch. The second follows the stop.
+        if (pid < 0 && ++probes === 2) {
+          elapsed = 10_000;
+          throw Object.assign(new Error('exiting'), { code: 'EPERM' });
+        }
+        return kill(pid, signal);
+      });
+      const helper = startProgram(
+        interrupt
+          ? `setInterval(() => {}, 1000);
+             require('node:fs').writeFileSync('running', String(process.pid));`
+          : `process.stdout.write('done');`,
+        { timeoutMs: TEST_TIMEOUT_MS },
+      );
+      const closed = helper.closed.catch((error) => error.message);
+      if (interrupt) {
+        await waitForFile('running');
+        helper.stop();
+      }
+      await expect(closed).resolves.toEqual(
+        interrupt
+          ? 'Activity helper group exit unconfirmed.'
+          : { ok: true, stdout: 'done' },
+      );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it(
     'reaps a TERM-resistant descendant after the command signals its group',
     async () => {

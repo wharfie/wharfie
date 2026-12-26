@@ -19,7 +19,7 @@ commands. It rejects overlapping calls, closes admission on interruption and
 rejects ordinary terminals racing an unfinished helper. Program requests and
 responses are not Activity Protocol frames, ledger payloads or log records.
 The runner acknowledges the exact result control sequence before resuming
-the handler. An undelivered result fails the transport after five seconds
+the handler. An undelivered result fails the transport after 60 seconds
 even when the activity itself has no deadline.
 
 On macOS and Linux start a detached `/bin/sh` group leader with a fixed
@@ -36,7 +36,9 @@ its own still-live group. The host only probes: it never signals a remembered
 numeric group after the leader exits. Even a zero exit must pass through this
 shutdown, so a surviving descendant cannot silently hold the attempt open.
 
-Wait up to five seconds for process close and group absence. Only `ESRCH`
+Wait for process close and group absence, for up to five seconds after an
+interruption and 60 otherwise
+([0050](0050-finishing-attempts-on-a-busy-host.md)). Only `ESRCH`
 confirms absence; `EPERM` can be transient during reaping and never grants
 authority. Worker exit and helper exit are both required before scratch
 removal or release of terminal evidence. Missing confirmation preserves

@@ -116,7 +116,7 @@ async function expectDiagnostic(
 
 /**
  * @param {(message: any) => boolean} matches - One host control to reject.
- * @param {boolean} [drop] - Simulate a successful post with no delivery.
+ * @param {boolean} [drop] - Simulate a successful post with no delivery, and expire the wait for its reply.
  */
 function rejectControl(matches, drop = false) {
   const post = MessagePort.prototype.postMessage;
@@ -124,7 +124,17 @@ function rejectControl(matches, drop = false) {
     /** @this {MessagePort} */
     function (/** @type {any} */ message, ...args) {
       if (matches(message)) {
-        if (drop) return;
+        if (drop) {
+          const start = globalThis.setTimeout;
+          jest
+            .spyOn(globalThis, 'setTimeout')
+            .mockImplementationOnce(
+              /** @type {any} */ (
+                (/** @type {() => void} */ callback) => start(callback, 1)
+              ),
+            );
+          return;
+        }
         throw new Error('private-delivery-sentinel');
       }
       return Reflect.apply(post, this, [message, ...args]);
@@ -1532,6 +1542,15 @@ describe('Function Activity Protocol v1 attempt execution', () => {
           await new Promise(() => {});
         };
     `;
+    const start = globalThis.setTimeout;
+    jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation(
+        /** @type {any} */ (
+          (/** @type {() => void} */ callback, /** @type {number} */ limitMs) =>
+            start(callback, limitMs === 60_000 ? 1 : limitMs)
+        ),
+      );
 
     await expectDiagnostic(
       WharfieFunction.runPreparedActivityAttempt(

@@ -53,5 +53,6 @@ These records capture product-level decisions that should survive implementation
 | [0047 — Local admission and scheduled revision handoff](0047-local-admission-and-scheduled-revision-handoff.md)                          | Proposed; implemented in the candidate             |
 | [0048 — Calendar and login observation](0048-calendar-and-login-observation.md)                                                          | Proposed; implemented in the candidate             |
 | [0049 — Start a workflow activity worker before claiming its run](0049-worker-start-before-claim.md)                                     | Proposed; implemented in the candidate             |
+| [0050 — Let a finished attempt close on a busy host](0050-finishing-attempts-on-a-busy-host.md)                                          | Proposed; implemented in the candidate             |
 
 The canonical product scope is [PROJECT.md](../../../PROJECT.md). The delivery order is [ROADMAP.md](../../../ROADMAP.md).
