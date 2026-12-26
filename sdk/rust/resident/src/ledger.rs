@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+mod cancel;
 pub(crate) mod destination;
 mod effects;
 pub(crate) mod inspect;
@@ -9,6 +10,7 @@ mod signals;
 mod writers;
 
 pub use admission::{AdmissionSnapshot, AuthoritySnapshot};
+pub use cancel::Requests;
 pub use effects::Delivery;
 pub(crate) use effects::{RequestFrame, is_dispatchable as is_dispatchable_effect};
 pub use inspect::ListQuery;
@@ -103,6 +105,9 @@ pub enum Step {
         invocation_id: String,
         attempt_id: String,
         input: Binding,
+        /// How long one attempt may take, from its `Started` event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Timer {
         id: String,
@@ -179,6 +184,15 @@ pub enum Event {
         error: Value,
         logs: Vec<ActivityLog>,
     },
+    /// The activity itself reported that its deadline had passed.
+    DeadlineExceeded {
+        error: Value,
+        logs: Vec<ActivityLog>,
+    },
+    /// Either the activity reported this, or none was running.
+    Cancelled {
+        logs: Vec<ActivityLog>,
+    },
     Uncertain {
         recovered: Option<destination::Decision>,
     },
@@ -207,6 +221,7 @@ pub enum Phase {
     Failed {
         error: Value,
     },
+    Cancelled,
     Uncertain,
     Retired {
         decision: Box<retire::Retirement>,
@@ -220,6 +235,10 @@ pub struct Run {
     pub request: Request,
     pub epoch: i64,
     pub attempt_fence: Option<String>,
+    /// When the current attempt has to end, if its step has a limit.
+    deadline_ms: Option<u64>,
+    deadline_exceeded: bool,
+    cancellation: Option<cancel::Cancellation>,
     seq: usize,
     cursor: usize,
     pub phase: Phase,
@@ -309,6 +328,12 @@ impl Run {
                 ),
                 _ => {}
             }
+            if let Step::Activity { id, timeout_ms, .. } = step {
+                ensure!(
+                    timeout_ms.is_none_or(|limit| (1..=MAX_DELAY_MS).contains(&limit)),
+                    "step {id}: timeoutMs must be from 1 to {MAX_DELAY_MS}"
+                );
+            }
         }
         ensure!(
             request.workflow_id.is_some() == request.plan_id.is_some(),
@@ -317,7 +342,7 @@ impl Run {
         if request.workflow_id.is_none() {
             ensure!(
                 matches!(request.steps.as_slice(), [Step::Activity {
-                id, activity, invocation_id, input: Binding::WorkflowInput {}, ..
+                id, activity, invocation_id, input: Binding::WorkflowInput {}, timeout_ms: None, ..
             }] if id == activity && invocation_id == "manual"),
                 "invalid manual activation"
             );
@@ -327,6 +352,9 @@ impl Run {
             request,
             epoch: 0,
             attempt_fence: None,
+            deadline_ms: None,
+            deadline_exceeded: false,
+            cancellation: None,
             seq: 0,
             cursor: 0,
             phase: Phase::Ready,
@@ -378,7 +406,11 @@ impl Run {
     pub(crate) fn stopped(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain | Phase::Retired { .. }
+            Phase::Completed
+                | Phase::Failed { .. }
+                | Phase::Cancelled
+                | Phase::Uncertain
+                | Phase::Retired { .. }
         )
     }
 
@@ -400,6 +432,7 @@ impl Run {
             "duplicate output"
         );
         self.cursor += 1;
+        self.deadline_ms = None;
         Ok(if self.step().is_none() {
             Phase::Completed
         } else {
@@ -410,12 +443,26 @@ impl Run {
     // The same transition checks apply to fresh commands and retained history.
     fn apply(&mut self, event: Event, observed_ms: u64) -> Result<()> {
         self.phase = match (&self.phase, self.step(), event) {
-            (Phase::Ready, Some(Step::Activity { attempt_id, .. }), Event::Started { nonce }) => {
+            (
+                Phase::Ready,
+                Some(Step::Activity {
+                    attempt_id,
+                    timeout_ms,
+                    ..
+                }),
+                Event::Started { nonce },
+            ) => {
                 ensure!(
                     nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()),
                     "invalid attempt nonce"
                 );
+                let deadline = timeout_ms.map(|limit| observed_ms.saturating_add(limit));
+                ensure!(
+                    deadline.is_none_or(|at| at <= 9_007_199_254_740_991),
+                    "deadline overflow"
+                );
                 self.attempt_fence = Some(format!("{}:{attempt_id}:{nonce}", self.epoch));
+                self.deadline_ms = deadline;
                 Phase::Started
             }
             (Phase::Started, _, Event::EffectStarted { intent }) => {
@@ -516,6 +563,30 @@ impl Run {
                 self.log_count += logs.len();
                 Phase::Failed { error }
             }
+            (Phase::Started, _, Event::DeadlineExceeded { error, logs }) => {
+                ensure!(
+                    self.deadline_ms.is_some_and(|at| observed_ms >= at),
+                    "the deadline has not passed"
+                );
+                self.ensure_settled()?;
+                self.log_count += logs.len();
+                self.deadline_exceeded = true;
+                Phase::Failed { error }
+            }
+            (
+                Phase::Started | Phase::Ready | Phase::Waiting { .. } | Phase::SignalWaiting,
+                _,
+                Event::Cancelled { logs },
+            ) => {
+                ensure!(self.cancellation.is_some(), "nobody cancelled this run");
+                ensure!(
+                    logs.is_empty() || matches!(self.phase, Phase::Started),
+                    "logs without an activity"
+                );
+                self.ensure_settled()?;
+                self.log_count += logs.len();
+                Phase::Cancelled
+            }
             (Phase::Started, _, Event::Uncertain { recovered }) => {
                 if let Some(decision) = recovered {
                     let id = self
@@ -549,9 +620,14 @@ impl Run {
             Phase::SignalWaiting => "SIGNAL_WAITING",
             Phase::Completed => "COMPLETED",
             Phase::Failed { .. } => "FAILED",
+            Phase::Cancelled => "CANCELLED",
             Phase::Uncertain => "UNCERTAIN",
             Phase::Retired { .. } => "RETIRED_UNKNOWN",
         }
+    }
+
+    pub(crate) fn deadline_ms(&self) -> Option<u64> {
+        self.deadline_ms
     }
 
     pub(crate) fn due_ms(&self) -> Option<u64> {
@@ -570,6 +646,15 @@ impl Run {
             "completedActivities": self.request.steps[..self.cursor].iter()
                 .filter(|step| matches!(step, Step::Activity { .. })).count(),
         });
+        if let Some(deadline) = self.deadline_ms {
+            summary["deadlineUnixMs"] = json!(deadline);
+        }
+        if self.deadline_exceeded {
+            summary["terminalType"] = json!("deadline-exceeded");
+        }
+        if let Some(cancellation) = &self.cancellation {
+            summary["cancellationRequest"] = cancellation.summary();
+        }
         if self.manual() {
             let Step::Activity { activity, .. } = &self.request.steps[0] else {
                 unreachable!()
@@ -645,6 +730,7 @@ pub(crate) fn load_for_app(
         return Ok(None);
     };
     let mut run = Run::from_stored(name, serde_json::from_str(&request)?, expected_app_id)?;
+    run.cancellation = cancel::Cancellation::find(db, &run.request.run_id)?;
     let mut statement = db.prepare(
         "SELECT seq, epoch, step, observed_ms, event FROM events WHERE name=?1 ORDER BY seq",
     )?;
@@ -690,6 +776,10 @@ pub(crate) fn load_for_app(
     let expected = (!run.stopped()).then(|| (run.seq, run.status().to_owned(), run.due_ms()));
     ensure!(pending == expected, "queue disagrees with retained events");
     run.verify_writer(db)?;
+    ensure!(
+        run.cancellation.is_none() || !run.idle(),
+        "a cancelled run is still waiting"
+    );
     Ok(Some(run))
 }
 
@@ -712,6 +802,7 @@ fn append(db: &Connection, run: &mut Run, event: Event, now: u64) -> Result<()> 
 // The cursor, activation of a successor wait, and the indexed queue entry
 // are always published together, including at admission and signal delivery.
 fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
+    cancel::settle(db, run, now)?;
     match (&run.phase, run.step()) {
         (Phase::Ready, Some(Step::Timer { delay_ms, .. })) => {
             let due_ms = now.checked_add(*delay_ms).context("timer overflow")?;
@@ -797,6 +888,7 @@ impl Ledger {
             tx.commit()?;
         }
         check_store(&db, &expected, require_revision)?;
+        db.execute_batch(cancel::SCHEMA)?;
         Ok(Self(db, expected, None))
     }
 
@@ -970,6 +1062,8 @@ impl Ledger {
             |r| r.get(0),
         )?;
         ensure!(current, "stale coordinator; ledger mutation rejected");
+        // Unlike an event, a request may arrive while an activity runs.
+        run.cancellation = cancel::Cancellation::find(&tx, &run.request.run_id)?;
         let event = create_event(&tx, &run)?;
         append(&tx, &mut run, event, now)?;
         publish(&tx, &mut run, now)?;

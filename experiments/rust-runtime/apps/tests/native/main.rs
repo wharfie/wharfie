@@ -2,6 +2,7 @@
 //! environment and a `PATH` that holds no programs.
 mod activities;
 mod effects;
+mod interruption;
 mod operations;
 mod recovery;
 mod service;

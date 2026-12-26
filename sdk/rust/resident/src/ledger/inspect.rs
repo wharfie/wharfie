@@ -56,10 +56,11 @@ impl ListQuery {
                         | "SIGNAL_WAITING"
                         | "COMPLETED"
                         | "FAILED"
+                        | "CANCELLED"
                         | "RETIRED_UNKNOWN"
                         | "UNCERTAIN"
                 ),
-                "unsupported --status {status}; expected READY, STARTED, WAITING, SIGNAL_WAITING, COMPLETED, FAILED, UNCERTAIN or RETIRED_UNKNOWN"
+                "unsupported --status {status}; expected READY, STARTED, WAITING, SIGNAL_WAITING, COMPLETED, FAILED, CANCELLED, UNCERTAIN or RETIRED_UNKNOWN"
             );
         }
         if let Some(revision) = &self.revision {
@@ -150,6 +151,7 @@ pub(crate) struct RunScan {
     pub total: usize,
     pub completed: usize,
     pub failed: usize,
+    pub cancelled: usize,
     pub retired: usize,
     pub uncertain: usize,
     pub ready: usize,
@@ -187,6 +189,7 @@ impl RunScan {
             "total": self.total,
             "completed": self.completed,
             "failed": self.failed,
+            "cancelled": self.cancelled,
             "retiredUnknown": self.retired,
             "uncertain": self.uncertain,
             "nonterminal": self.nonterminal(),
@@ -276,6 +279,7 @@ pub(crate) fn scan_runs(
         total: 0,
         completed: 0,
         failed: 0,
+        cancelled: 0,
         retired: 0,
         uncertain: 0,
         ready: 0,
@@ -312,6 +316,7 @@ pub(crate) fn scan_runs(
         match run.phase {
             Phase::Completed => scan.completed += 1,
             Phase::Failed { .. } => scan.failed += 1,
+            Phase::Cancelled => scan.cancelled += 1,
             Phase::Retired { .. } => scan.retired += 1,
             Phase::Uncertain => scan.uncertain += 1,
             Phase::Ready => scan.ready += 1,
@@ -617,6 +622,7 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
                 "total": 0,
                 "completed": 0,
                 "failed": 0,
+                "cancelled": 0,
                 "retiredUnknown": 0,
                 "uncertain": 0,
                 "nonterminal": 0,
@@ -738,6 +744,7 @@ pub fn doctor(
                     "total": 0,
                     "completed": 0,
                     "failed": 0,
+                    "cancelled": 0,
                     "retiredUnknown": 0,
                     "uncertain": 0,
                     "nonterminal": 0,

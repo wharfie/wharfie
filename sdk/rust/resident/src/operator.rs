@@ -3,9 +3,15 @@ use crate::{
     ledger::{self, Event, Ledger, Phase, Resolution, Run, Session, Step},
     now_ms, scheduler, warning,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, process::ExitCode, thread, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub(crate) const USAGE: &str = "\
 <app> [ARG...]
@@ -20,6 +26,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie worker-status
 <app> wharfie worker-stop --epoch EPOCH
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON
+<app> wharfie cancel --name NAME --request-id ID
 <app> wharfie inspect --name NAME
 <app> wharfie output --name NAME
 <app> wharfie status [--json]
@@ -51,7 +58,13 @@ pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Res
                 let launch = runner
                     .launch()
                     .context("activity not started; repair, then resume")?;
-                let frame = db.begin_attempt(session, now_ms()?)?;
+                let frame = match db.begin_attempt(session, now_ms()?) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        or_cancelled(db, session, error)?;
+                        continue;
+                    }
+                };
                 let result = launch.attempt(&frame, &mut |delivery| db.effect(session, delivery));
                 let terminal = match result {
                     Ok(terminal) => terminal,
@@ -71,20 +84,56 @@ pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Res
                 let now = now_ms()?;
                 if now < due_ms {
                     thread::sleep(Duration::from_millis((due_ms - now).min(1000)));
-                } else {
-                    db.commit(session, Event::Fired, now)?;
+                    db.refresh(session)?;
+                } else if let Err(error) = db.commit(session, Event::Fired, now) {
+                    or_cancelled(db, session, error)?;
                 }
             }
             Phase::SignalWaiting => {
                 thread::sleep(Duration::from_millis(200));
                 db.refresh(session)?;
             }
-            Phase::Completed | Phase::Failed { .. } | Phase::Uncertain | Phase::Retired { .. } => {
+            Phase::Completed
+            | Phase::Failed { .. }
+            | Phase::Cancelled
+            | Phase::Uncertain
+            | Phase::Retired { .. } => {
                 return Ok(());
             }
             Phase::Started => unreachable!("dispatch must settle or leave the driver"),
         }
     }
+}
+
+/// Another process may cancel this run at any time. That is the only way to
+/// lose the store and still know how the run ended.
+fn or_cancelled(db: &mut Ledger, session: &mut Session, error: Error) -> Result<()> {
+    if db.refresh(session).is_ok() && matches!(session.run.phase, Phase::Cancelled) {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// The operator confirms that an uncertain attempt is over, but may be wrong.
+/// It can't start again. Of any other run, only a repeated decision is of
+/// interest, and the next step may be running by now.
+fn ensure_stopped(host: &dyn Host, root: &Path, name: &str) -> Result<()> {
+    let run = Ledger::inspect(root, name)?;
+    if matches!(run.phase, Phase::Uncertain)
+        && let Some(fence) = &run.attempt_fence
+    {
+        // Right after its reply an activity still has to exit, and its guard to
+        // notice that.
+        let asked = Instant::now();
+        while host.running(root, fence)? {
+            ensure!(
+                asked.elapsed() < Duration::from_secs(2),
+                "the activity is still running; wait for it, or stop it with `wharfie cancel`"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
 }
 
 fn report(run: &Run, show_output: bool) -> Result<ExitCode> {
@@ -165,6 +214,7 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
                 && helpers == "--confirm-helpers-stopped"
                 && missing == "--confirm-no-transcript" =>
         {
+            ensure_stopped(host, &root, name)?;
             let receipt = Ledger::open(&root, false)?.retire_unknown(name, path.as_ref())?;
             println!("{receipt}");
             return Ok(ExitCode::SUCCESS);
@@ -187,9 +237,14 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
                 ExitCode::FAILURE
             });
         }
+        ("cancel", [flag, id]) if flag == "--request-id" => {
+            println!("{}", Ledger::open(&root, false)?.cancel(name, id)?);
+            return Ok(ExitCode::SUCCESS);
+        }
         ("reconcile" | "reconcile-effect", [flag, first, other, second, confirm])
             if confirm == "--confirm-runner-stopped" =>
         {
+            ensure_stopped(host, &root, name)?;
             let (id, resolution) = match (command.as_str(), flag.as_str(), other.as_str()) {
                 ("reconcile", "--reconciliation-id", "--evidence-file") => {
                     (first, Resolution::Evidence(host.evidence(second.as_ref())?))
@@ -262,7 +317,7 @@ impl Run {
             .attempt_fence
             .as_ref()
             .context("missing original attempt fence")?;
-        Ok(json!({
+        let mut frame = json!({
             "protocol": "wharfie.activity",
             "protocolVersion": 1,
             "type": "start",
@@ -274,6 +329,10 @@ impl Run {
             "fencingToken": fence,
             "caller": {"metadata": {}},
             "input": self.resolve(input)?,
-        }))
+        });
+        if let Some(deadline) = self.deadline_ms() {
+            frame["deadlineUnixMs"] = json!(deadline);
+        }
+        Ok(frame)
     }
 }

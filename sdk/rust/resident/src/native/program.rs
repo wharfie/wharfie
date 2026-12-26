@@ -2,8 +2,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::{
-    io::retry_on_intr,
-    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group, waitid},
+    io::{Errno, retry_on_intr},
+    process::{
+        Pid, Signal, WaitId, WaitIdOptions, WaitOptions, getpid, kill_process, kill_process_group,
+        test_kill_process_group, waitid, waitpgid,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,10 +16,10 @@ use std::{
     process::{Child, Command, ExitStatus},
     sync::{
         Mutex,
-        mpsc::{self, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wharfie_app::host::MODE;
 
@@ -106,12 +109,21 @@ impl Program {
     }
 }
 
-/// Let a child work until the limit. A group ends with its leader, which stays
-/// a zombie until then so that its ID can't name another group.
+/// Give a child a fixed time.
+pub fn limit(limit: Duration) -> impl FnOnce(&Receiver<()>) -> Option<String> + Send {
+    move |exited| {
+        let late = exited.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+        late.then(|| format!("stopped after {} seconds", limit.as_secs()))
+    }
+}
+
+/// Let a child work until it exits or `watch` gives a reason to stop it. A
+/// group ends with its leader, which stays a zombie until then so that its ID
+/// can't name another group.
 pub fn supervise(
     child: &mut Child,
-    limit: Duration,
     group: bool,
+    watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
     deliver: impl FnOnce(),
 ) -> Result<ExitStatus> {
     let pid = Pid::from_child(child);
@@ -122,35 +134,103 @@ pub fn supervise(
             let _ = kill_process_group(pid, Signal::KILL);
         }
     };
-    let (exited, timer) = mpsc::channel::<()>();
-    let late = thread::scope(|scope| -> Result<bool> {
+    let (exited, exit) = mpsc::channel::<()>();
+    let stopped = thread::scope(|scope| -> Result<Option<String>> {
         let watchdog = thread::Builder::new().spawn_scoped(scope, move || {
-            let late = timer.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
-            if late {
+            let reason = watch(&exit);
+            if reason.is_some() {
                 stop();
             }
-            late
+            reason
         })?;
         deliver();
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
         let _ = retry_on_intr(|| waitid(WaitId::Pid(pid), options));
         drop(exited);
-        Ok(watchdog.join().unwrap_or(true))
+        let failed = |_| Some("nothing limited its time".into());
+        Ok(watchdog.join().unwrap_or_else(failed))
     });
     stop();
     let status = child.wait()?;
-    let late = late?;
-    ensure!(
-        status.success() || !late,
-        "stopped after {} seconds",
-        limit.as_secs()
-    );
-    Ok(status)
+    match stopped? {
+        Some(reason) if !status.success() => bail!(reason),
+        _ => Ok(status),
+    }
+}
+
+/// A killed process can take a while to end, for example if it waits for a
+/// disk. Until all of them have, the next writer could overlap with this one,
+/// so there is no outcome. The leader must already have been waited for.
+pub fn confirm_exit(group: Pid, patience: Duration) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        // In a container this can be the process that inherits orphans.
+        if getpid().is_init() {
+            while matches!(waitpgid(group, WaitOptions::NOHANG), Ok(Some(_))) {}
+        }
+        // macOS can also refuse the signal while the last of them is ending.
+        if test_kill_process_group(group) == Err(Errno::SRCH) || only_zombies(group) {
+            return Ok(());
+        }
+        ensure!(
+            started.elapsed() < patience,
+            "something that it started did not end within {} seconds",
+            patience.as_secs()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether Linux lists only zombies in this group. They can't do anything any
+/// more, but a container's first process may never wait for them.
+fn only_zombies(group: Pid) -> bool {
+    let group = group.to_string();
+    let mut found = false;
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        // `ID (NAME) STATE PARENT GROUP …`, with anything in the name.
+        let stat = fs::read(entry.path().join("stat")).unwrap_or_default();
+        let stat = String::from_utf8_lossy(&stat);
+        let Some((_, stat)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let stat: Vec<_> = stat.split(' ').collect();
+        if stat.get(2) == Some(&group.as_str()) {
+            // A process whose first thread has ended looks the same, except
+            // that it has other threads.
+            if stat[0] != "Z" || stat.get(17) != Some(&"1") {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_has_ended_only_once_all_of_it_has() -> Result<()> {
+        let sleep = |group: i32| {
+            let mut sleep = Command::new("/bin/sleep");
+            sleep.arg("30").process_group(group).spawn()
+        };
+        let mut leader = sleep(0)?;
+        let group = Pid::from_child(&leader);
+        let mut member = sleep(leader.id().try_into()?)?;
+        leader.kill()?;
+        leader.wait()?;
+        assert!(confirm_exit(group, Duration::from_millis(50)).is_err());
+        kill_process_group(group, Signal::KILL)?;
+        if cfg!(target_os = "linux") {
+            // Nobody has waited for the other one yet.
+            confirm_exit(group, Duration::from_secs(5))?;
+            assert!(only_zombies(group));
+        }
+        member.wait()?;
+        confirm_exit(group, Duration::from_secs(5))
+    }
 
     #[test]
     fn any_change_to_the_program_is_noticed_and_only_the_same_bytes_are_accepted() -> Result<()> {
