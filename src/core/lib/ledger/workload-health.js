@@ -211,7 +211,8 @@ export async function observeWorkloadRun(scan, state, readResult) {
 function plausible(sample, observedAt) {
   return sample &&
     sample.finishedAt <= observedAt &&
-    sample.finishedAt >= sample.createdAt
+    sample.finishedAt >= sample.createdAt &&
+    sample.createdAt >= sample.startedAt
     ? sample
     : undefined;
 }
