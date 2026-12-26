@@ -51,10 +51,10 @@ const require = createRequire(import.meta.url);
 // --- bundle-isolated workers + response routing ---
 let nextId = 1;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-// Both bound a hang, not expected latency. A busy or swapping host can take
-// several seconds to schedule a new thread.
-const DEFAULT_ACTIVITY_WORKER_BOOT_TIMEOUT_MS = 60_000;
-const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 60_000;
+// Packaged workflows allow this much time separately for thread startup
+// and bundle loading. Other attempts keep their combined ready limit.
+const WORKFLOW_WORKER_STARTUP_TIMEOUT_MS = 60_000;
+const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
 const ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS = 5_000;
 const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
 
@@ -1961,15 +1961,11 @@ function validateActivityAttemptCancellationGrace(value) {
 /**
  * @param {'bootTimeoutMs'|'readyTimeoutMs'} name - Startup phase being bounded.
  * @param {unknown} value - Candidate startup timeout duration.
+ * @param {number} fallback - Default for this dispatch path and phase.
  * @returns {number} - Valid positive finite timeout.
  */
-function validateActivityAttemptStartupTimeout(name, value) {
-  const timeout =
-    value !== undefined
-      ? value
-      : name === 'bootTimeoutMs'
-        ? DEFAULT_ACTIVITY_WORKER_BOOT_TIMEOUT_MS
-        : DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS;
+function validateActivityAttemptStartupTimeout(name, value, fallback) {
+  const timeout = value === undefined ? fallback : value;
   if (
     typeof timeout !== 'number' ||
     !Number.isSafeInteger(timeout) ||
@@ -2017,14 +2013,14 @@ async function waitForActivityRunner(state, timeoutMs, signal) {
  * and the worker has received nothing but the trusted runner's own source.
  * @param {string} name - Declared activity logical ID.
  * @param {string} codeString - Exact bundled activity source.
- * @param {Pick<ActivityAttemptSandboxOptions, 'externalsTar'|'externalBundleDigest'>} options - Frozen external bundle.
+ * @param {Pick<ActivityAttemptSandboxOptions, 'externalsTar'|'externalBundleDigest'> & {beforeClaim?: boolean}} options - Frozen external bundle and whether worker startup can be retried.
  * @param {number} openedAt - Monotonic time for diagnostics.
  * @returns {Promise<{state: WorkerState, sandbox: Sandbox}>} - Idle worker holding one active execution.
  */
 async function openActivityWorker(
   name,
   codeString,
-  { externalsTar, externalBundleDigest: expectedDigest },
+  { externalsTar, externalBundleDigest: expectedDigest, beforeClaim },
   openedAt,
 ) {
   // A physical attempt gets an isolated sandbox/worker even for identical
@@ -2087,6 +2083,7 @@ async function openActivityWorker(
       );
       detachSandbox(sandbox);
       await discardSandbox(sandbox);
+      if (beforeClaim) throw new ActivityWorkerStartError(failure);
       throw failure;
     }
   }
@@ -2110,8 +2107,8 @@ async function releaseActivityWorker(state) {
 
 /**
  * Start the worker for one attempt before the caller records that the attempt
- * exists. Rejection is always `ActivityWorkerStartError`: no application
- * code was evaluated, so the caller may safely try again later.
+ * exists. Only worker startup and interrupted waits are retryable. Leave
+ * sandbox preparation failures to the ordinary recorded attempt.
  * @param {string} name - Declared activity logical ID.
  * @param {string} codeString - Exact bundled activity source.
  * @param {Pick<ActivityAttemptSandboxOptions, 'externalsTar'|'externalBundleDigest'|'signal'|'bootTimeoutMs'>} [options] - Startup inputs.
@@ -2121,24 +2118,21 @@ async function bootActivityWorker(name, codeString, options = {}) {
   const timeoutMs = validateActivityAttemptStartupTimeout(
     'bootTimeoutMs',
     options.bootTimeoutMs,
+    WORKFLOW_WORKER_STARTUP_TIMEOUT_MS,
   );
-  /** @type {{state: WorkerState, sandbox: Sandbox}} */
-  let opened;
+  if (options.signal?.aborted) {
+    throw new ActivityWorkerStartError(options.signal.reason);
+  }
+  const opened = await openActivityWorker(
+    name,
+    codeString,
+    { ...options, beforeClaim: true },
+    performance.now(),
+  );
   try {
-    options.signal?.throwIfAborted();
-    opened = await openActivityWorker(
-      name,
-      codeString,
-      options,
-      performance.now(),
-    );
-    try {
-      await waitForActivityRunner(opened.state, timeoutMs, options.signal);
-    } catch (error) {
-      await releaseActivityWorker(opened.state);
-      throw error;
-    }
+    await waitForActivityRunner(opened.state, timeoutMs, options.signal);
   } catch (cause) {
+    await releaseActivityWorker(opened.state);
     throw new ActivityWorkerStartError(cause);
   }
   const activityKey = getActivityKey(name, codeString);
@@ -2224,6 +2218,9 @@ async function runActivityAttemptInSandbox(
   const readyTimeout = validateActivityAttemptStartupTimeout(
     'readyTimeoutMs',
     readyTimeoutMs,
+    booted
+      ? WORKFLOW_WORKER_STARTUP_TIMEOUT_MS
+      : DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS,
   );
   const transcript = new ActivityProtocolTranscriptValidator();
   const start = transcript.acceptHostFrame(startFrame);

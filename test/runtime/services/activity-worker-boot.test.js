@@ -102,6 +102,20 @@ describe('activity worker startup before dispatch', () => {
     expect(existsSync(mark)).toBe(false);
   });
 
+  it('keeps the five-second ready limit for attempts without preboot', async () => {
+    const { default: worker } = await import(WORKER_IMPORT);
+    const { codeString, entrypointSymbol } = markedBundle();
+    const slowBundle = `
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6000);
+      ${codeString}
+    `;
+    await expect(
+      worker.runActivityAttemptInSandbox(ACTIVITY_ID, slowBundle, START, {
+        entrypointSymbol,
+      }),
+    ).rejects.toThrow('did not become ready within 5000ms');
+  }, 15_000);
+
   it('replaces an idle worker that exited before its attempt', async () => {
     const { default: worker } = await import(WORKER_IMPORT);
     const { mark, codeString, entrypointSymbol } = markedBundle();
