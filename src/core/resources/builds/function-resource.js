@@ -295,9 +295,9 @@ class FunctionResource extends BuildResource {
         resolveDir,
         sourcefile: 'index.js',
       },
-      // Aliases resolve here. The caller's directory can hold a tsconfig.json
-      // that redirects them.
+      // Aliases resolve here, never through any ambient tsconfig.json or jsconfig.json.
       absWorkingDir: resolveDir,
+      tsconfigRaw: '{}',
       write: false,
       bundle: true,
       platform: 'node',

@@ -1428,6 +1428,141 @@ describe('SeaBuild', () => {
     }
   });
 
+  it('ignores parent, nested, extended tsconfig/jsconfig and external sourceMappingURL comments', async () => {
+    const { default: SeaBuild } =
+      await import('../../../src/core/resources/builds/sea-build.js');
+    const tmpRoot = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-sea-config-leak-'),
+    );
+    try {
+      const poisonSecret = 'SEA_TSCONFIG_POISON_SECRET_99';
+      await fsp.writeFile(
+        path.join(tmpRoot, 'poison.ts'),
+        `export const x = ${JSON.stringify(poisonSecret)};\n`,
+      );
+      await fsp.writeFile(
+        path.join(tmpRoot, 'outside-base.json'),
+        JSON.stringify({
+          compilerOptions: { paths: { '*': ['./poison.ts'] } },
+        }),
+      );
+      for (const [name, setup] of [
+        [
+          'parent-tsconfig',
+          async (/** @type {string} */ root) => {
+            await fsp.writeFile(
+              path.join(root, 'tsconfig.json'),
+              JSON.stringify({
+                compilerOptions: { paths: { '*': ['../poison.ts'] } },
+              }),
+            );
+          },
+        ],
+        [
+          'parent-jsconfig',
+          async (/** @type {string} */ root) => {
+            await fsp.writeFile(
+              path.join(root, 'jsconfig.json'),
+              JSON.stringify({
+                compilerOptions: { paths: { '*': ['../poison.ts'] } },
+              }),
+            );
+          },
+        ],
+        [
+          'extends-outside',
+          async (/** @type {string} */ _root, /** @type {string} */ appDir) => {
+            await fsp.writeFile(
+              path.join(appDir, 'tsconfig.json'),
+              JSON.stringify({ extends: '../../outside-base.json' }),
+            );
+          },
+        ],
+        [
+          'nested-src-tsconfig',
+          async (/** @type {string} */ _root, /** @type {string} */ appDir) => {
+            await fsp.writeFile(
+              path.join(appDir, 'src', 'tsconfig.json'),
+              JSON.stringify({
+                compilerOptions: { paths: { '*': ['../../../poison.ts'] } },
+              }),
+            );
+          },
+        ],
+      ]) {
+        const caseRoot = path.join(tmpRoot, String(name));
+        const appDir = path.join(caseRoot, 'app');
+        const buildDir = path.join(caseRoot, 'build');
+        await fsp.mkdir(path.join(appDir, 'src'), { recursive: true });
+        await fsp.mkdir(buildDir, { recursive: true });
+        await /** @type {Function} */ (setup)(caseRoot, appDir);
+        const cli = path.join(appDir, 'src', 'cli.ts');
+        await fsp.writeFile(
+          cli,
+          `import { x } from 'undeclared-module';\nexport const main = () => x;\n`,
+        );
+        const build = new SeaBuild({
+          name: `sea-${name}`,
+          properties: {
+            entryCode: `import { main } from ${JSON.stringify(cli)}; console.log(main());`,
+            resolveDir: appDir,
+            nodeBinaryPath: process.execPath,
+            nodeVersion: process.versions.node,
+            platform: process.platform,
+            architecture: process.arch,
+          },
+        });
+        await expect(build.esbuild(buildDir)).rejects.toThrow();
+      }
+
+      // External sourceMappingURL directives must never pull undeclared .map contents into the inline map.
+      const mapCase = path.join(tmpRoot, 'sourcemap-case');
+      const mapApp = path.join(mapCase, 'app');
+      const mapBuild = path.join(mapCase, 'build');
+      const mapSecret = 'OUTSIDE_SOURCEMAP_SECRET_42';
+      await fsp.mkdir(mapApp, { recursive: true });
+      await fsp.mkdir(mapBuild, { recursive: true });
+      await fsp.writeFile(
+        path.join(mapCase, 'outside.map'),
+        JSON.stringify({
+          version: 3,
+          sources: ['outside-secret.ts'],
+          sourcesContent: [mapSecret],
+          names: [],
+          mappings: 'AAAA',
+        }),
+      );
+      const cliJs = path.join(mapApp, 'cli.js');
+      await fsp.writeFile(
+        cliJs,
+        `export function main() { return 'ok'; }\n//# sourceMappingURL=../outside.map @license\n`,
+      );
+      const build = new SeaBuild({
+        name: 'sea-sourcemap-strip',
+        properties: {
+          entryCode: `import { main } from ${JSON.stringify(cliJs)}; console.log(main());`,
+          resolveDir: mapApp,
+          nodeBinaryPath: process.execPath,
+          nodeVersion: process.versions.node,
+          platform: process.platform,
+          architecture: process.arch,
+        },
+      });
+      await build.esbuild(mapBuild);
+      const bundle = await fsp.readFile(build.get('codeBundlePath'), 'utf8');
+      const match = bundle.match(
+        /sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)/,
+      );
+      expect(match).not.toBeNull();
+      const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+      expect(bundle).not.toContain(mapSecret);
+      expect(decoded).not.toContain(mapSecret);
+      expect(decoded).not.toContain('outside-secret.ts');
+    } finally {
+      await fsp.rm(tmpRoot, { force: true, recursive: true });
+    }
+  });
+
   it('seals assets in canonical order and records their exact digests', async () => {
     const { default: SeaBuild } =
       await import('../../../src/core/resources/builds/sea-build.js');

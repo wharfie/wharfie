@@ -773,4 +773,34 @@ export function greet(input) {
       createBehaviorAssetInputs({ 'Not Canonical': externalFile }),
     ).rejects.toThrow('canonical logical ID');
   });
+
+  it('ignores parent tsconfig.json and jsconfig.json outside the app snapshot during module graph audit', async () => {
+    const parentDir = await makeDirectory('wharfie-parent-tsconfig-');
+    const appDir = path.join(parentDir, 'my-app');
+    const runtimeRoot = await makeRuntimeFixture();
+    await fsp.mkdir(path.join(appDir, 'src'), { recursive: true });
+    await fsp.writeFile(
+      path.join(parentDir, 'tsconfig.json'),
+      '{ PARENT_SECRET_TOKEN_SHOULD_NOT_BE_READ }',
+    );
+    await fsp.writeFile(
+      path.join(appDir, 'package.json'),
+      JSON.stringify({ name: 'revision-demo', type: 'module' }),
+    );
+    await fsp.writeFile(
+      path.join(appDir, 'src', 'cli.js'),
+      'export async function main() { return "ok"; }\n',
+    );
+    await fsp.writeFile(
+      path.join(appDir, 'src', 'activity.js'),
+      'export async function run() { return "ok"; }\n',
+    );
+
+    const compiled = await compileApplicationRevision({
+      appDir,
+      manifest: makeManifest(),
+      runtimeRoot,
+    });
+    expect(compiled.revisionId).toMatch(/^wrv1_/);
+  });
 });
