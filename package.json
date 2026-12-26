@@ -63,6 +63,7 @@
     "src/cli/**",
     "examples/README.md",
     "examples/hello-world/",
+    "examples/mcp-greetings/",
     "examples/steady-file/"
   ],
   "scripts": {
@@ -87,7 +88,8 @@
     "verify:package": "node ./scripts/verify-package-contents.js",
     "verify:magnetic-first-run": "node ./scripts/verify-magnetic-first-run.js",
     "verify:provider-boundary": "node ./scripts/verify-provider-boundary.js",
-    "verify:package:sea": "node ./scripts/verify-package-sea.js",
+    "verify:package:sea": "node ./scripts/verify-package-sea.js && npm run verify:mcp",
+    "verify:mcp": "node ./scripts/verify-mcp.js",
     "verify:checkpoint-worker": "node ./scripts/verify-checkpoint-worker.js",
     "verify:release:preview": "node ./scripts/build-preview-release.js --check",
     "verify:release:recipient": "node ./scripts/verify-preview-recipient.js",
@@ -243,6 +245,7 @@
     "@babel/eslint-parser": "^7.28.5",
     "@babel/plugin-syntax-import-attributes": "^7.27.1",
     "@jest/globals": "^30.4.1",
+    "@modelcontextprotocol/client": "^2.6.0",
     "@types/diff": "^5.2.1",
     "@types/jest": "^30.0.0",
     "@types/node": "^24.0.0",
@@ -286,7 +289,9 @@
   },
   "dependencies": {
     "@babel/parser": "^7.28.5",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@paralleldrive/cuid2": "^2.2.2",
+    "ajv": "^8.20.0",
     "chalk": "^4.1.0",
     "commander": "^12.1.0",
     "diff": "^5.2.0",

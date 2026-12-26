@@ -1,7 +1,7 @@
 # Wharfie Application Structure Guide
 
 This guide follows the development checkout. The published v0.0.17 preview
-rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
+rejects `mcp`, `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
 `overlap: 'coalesce'` in a manifest, and doesn't provide `runtime.helpers`.
 
 A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
@@ -50,7 +50,7 @@ behavior:
 - shorthand activity entries use only `path`, `export`, `uncertainty`, and
   `externalPackages`; `defineApp()` expands them into the full Node entrypoint
   shape; and
-- `workflows`, `schedules`, and `targets` keep the same strict data contracts as
+- `workflows`, `schedules`, `webhooks`, `mcp`, and `targets` keep the same strict data contracts as
   the expanded manifest. `activityModule` requires a nonempty `activities` map,
   but it remains valid when every declared activity supplies its own `path`.
 
@@ -121,7 +121,7 @@ export default {
 
 `schemaVersion`, `app`, and `cli` are required in the expanded v4 object;
 the compact `defineApp({ id, main })` form supplies them mechanically.
-`activities`, `workflows`, `schedules`, `webhooks`, and `targets` are optional,
+`activities`, `workflows`, `schedules`, `webhooks`, `mcp`, and `targets` are optional,
 although every declared map and the packaging target list must be nonempty.
 All entrypoints currently use
 `{ kind: 'node', path, export }`; both `path` and the named `export` are
@@ -270,6 +270,11 @@ A `webhooks` entry exposes `POST /hooks/<id>` to start one declared workflow
 with the JSON body as input. The resident serves only explicitly enabled routes.
 See [Start a workflow with a webhook](./workflow-webhooks.md) for authentication,
 HTTPS, and retry semantics.
+
+`mcp.tools` selects which activities and workflows a local Model Context
+Protocol client can call. The tool names, descriptions, input schemas and
+targets are part of the application revision. See
+[Serve local MCP tools](cli-reference.md#serve-local-mcp-tools) for a runnable example.
 
 The schema does not accept application- or activity-level `resources`; those
 are unknown fields. A property named `resources` inside caller metadata remains

@@ -46,6 +46,7 @@ const actorSystemDir =
  * @property {BuildTarget[] | function(): BuildTarget[]} targets - targets.
  * @property {import('./function.js').default[]} [functions] - functions.
  * @property {{ entrypoint: string, export?: string }} [cli] - CLI entrypoint config.
+ * @property {boolean} [includeMcp] - Bundle the optional stdio operator command.
  */
 
 /**
@@ -354,7 +355,7 @@ class ActorSystem extends BuildResourceGroup {
           const runtimeCliPath = path.resolve(
             actorSystemDir,
             'actor-system-cli',
-            'index.js',
+            this.get('includeMcp', false) ? 'with-mcp.js' : 'index.js',
           );
           const runtimeLedgerServicePath = path.resolve(
             actorSystemDir,

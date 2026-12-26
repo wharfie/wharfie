@@ -245,6 +245,19 @@ export interface WorkflowWebhookDefinition {
   deliveryIdField?: string;
 }
 
+/** A local MCP tool invokes one activity or admits one durable workflow. */
+export type McpToolDefinition = {
+  description: string;
+  inputSchema: JsonObject & { type: 'object' };
+} & (
+  | { activity: LogicalId; workflow?: never }
+  | { workflow: LogicalId; activity?: never }
+);
+
+export interface McpDefinition {
+  tools: Readonly<Record<LogicalId, McpToolDefinition>>;
+}
+
 interface WharfieAppDefinitionBase {
   app: AppIdentity;
   cli: AppCliDefinition;
@@ -253,6 +266,7 @@ interface WharfieAppDefinitionBase {
   workflows?: Readonly<Record<LogicalId, WorkflowDefinition>>;
   schedules?: Readonly<Record<LogicalId, WorkflowScheduleDefinition>>;
   webhooks?: Readonly<Record<LogicalId, WorkflowWebhookDefinition>>;
+  mcp?: McpDefinition;
 }
 
 export type WharfieAppDefinition = WharfieAppDefinitionBase & {
@@ -286,6 +300,7 @@ export interface WharfieAppShorthand {
   workflows?: Readonly<Record<LogicalId, WorkflowDefinition>>;
   schedules?: Readonly<Record<LogicalId, WorkflowScheduleDefinition>>;
   webhooks?: Readonly<Record<LogicalId, WorkflowWebhookDefinition>>;
+  mcp?: McpDefinition;
 }
 
 type ExpandedShorthandActivity<
@@ -429,6 +444,9 @@ export type ExpandedWharfieAppShorthand<App extends WharfieAppShorthand> = {
     : unknown) &
   (App extends { readonly webhooks: infer Webhooks }
     ? { readonly webhooks: Webhooks }
+    : unknown) &
+  (App extends { readonly mcp: infer Mcp }
+    ? { readonly mcp: Mcp }
     : unknown);
 
 type StrictShape<Actual, Shape> = Shape extends unknown
@@ -477,6 +495,18 @@ type TriggerReferencesDeclaredWorkflow<
       : never
     : unknown;
 
+type McpReferencesDeclaredTargets<App> = App extends {
+  readonly mcp: { readonly tools: infer Tools };
+}
+  ? keyof Tools extends never
+    ? never
+    : Tools[keyof Tools] extends
+          | { activity: App extends { activities: infer A } ? keyof A : never }
+          | { workflow: App extends { workflows: infer W } ? keyof W : never }
+      ? unknown
+      : never
+  : unknown;
+
 type DurableCliReferencesDeclaredWorkflow<Actual> = Actual extends {
   readonly cli: { readonly durable: infer Durable };
 }
@@ -496,6 +526,7 @@ export declare function defineApp<const App>(
     NonEmptyWhenDeclared<App, 'workflows'> &
     NonEmptyWhenDeclared<App, 'schedules'> &
     NonEmptyWhenDeclared<App, 'webhooks'> &
+    McpReferencesDeclaredTargets<App> &
     TriggerReferencesDeclaredWorkflow<App, 'webhooks'> &
     TriggerReferencesDeclaredWorkflow<App, 'schedules'> &
     DurableCliReferencesDeclaredWorkflow<App>,
@@ -508,6 +539,7 @@ export declare function defineApp<const App extends WharfieAppShorthand>(
     NonEmptyWhenDeclared<App, 'workflows'> &
     NonEmptyWhenDeclared<App, 'schedules'> &
     NonEmptyWhenDeclared<App, 'webhooks'> &
+    McpReferencesDeclaredTargets<App> &
     TriggerReferencesDeclaredWorkflow<App, 'webhooks'> &
     TriggerReferencesDeclaredWorkflow<App, 'schedules'> &
     ShorthandDurableReferencesDeclaredWorkflow<App> &

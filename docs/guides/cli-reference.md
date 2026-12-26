@@ -9,6 +9,7 @@ operates durable work from source. In a packaged executable, ordinary arguments
 belong to your application. `<app> wharfie …` selects its operator commands.
 
 - [Create an app](#create-an-app) or [package it](#package-the-app).
+- [Serve local MCP tools](#serve-local-mcp-tools) from a packaged app.
 - [Start a workflow](#start-a-durable-workflow), [trigger one from a webhook](workflow-webhooks.md), or [run a local resident](#run-a-local-resident).
 - [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
@@ -260,6 +261,88 @@ briefly acquires the local owner and appends the same `RUNNABLE` invocation
 while offline. The receipt contains the exact app revision and derived run ID;
 reuse the idempotency key only with the identical activity, input, and caller
 metadata. It does not imply that physical execution has begun.
+
+## Serve local MCP tools
+
+Add `mcp.tools` to `defineApp` to let a Model Context Protocol client launch
+the packaged executable as a local stdio server. For example, an app with a
+`greet` activity and a `save-greeting` workflow can expose two tools:
+
+```js
+const inputSchema = /** @type {const} */ ({
+  type: 'object',
+  properties: { name: { type: 'string', minLength: 1, maxLength: 80 } },
+  required: ['name'],
+  additionalProperties: false,
+});
+
+export default defineApp({
+  // ...existing app, activities and workflows
+  mcp: {
+    tools: {
+      hello: {
+        description: 'Return a greeting now.',
+        inputSchema,
+        activity: 'greet',
+      },
+      'queue-hello': {
+        description: 'Start a durable greeting and return its run receipt.',
+        inputSchema,
+        workflow: 'save-greeting',
+      },
+    },
+  },
+});
+```
+
+Declare 1–64 tools using Wharfie logical IDs. Each needs a description,
+a self-contained JSON Schema 2020-12 with `type: 'object'`, and exactly one
+declared activity or workflow. Packaging checks schemas in strict mode.
+Arguments are validated without coercion and passed directly as JSON input.
+Use `additionalProperties: false` to reject unexpected fields.
+
+Build the [example](../../examples/mcp-greetings/wharfie.app.js)
+from the development checkout:
+
+```bash
+node ./bin/wharfie app package ./examples/mcp-greetings --json
+```
+
+Set the client command to the absolute `artifacts[0].path` from the receipt.
+For clients using `mcpServers`, the configuration looks like this:
+
+```json
+{
+  "mcpServers": {
+    "greetings": {
+      "command": "/absolute/path/to/the/executable",
+      "args": ["wharfie", "mcp"]
+    }
+  }
+}
+```
+
+Only `<app> wharfie mcp` starts the server. `<app> mcp` still goes to your CLI.
+Apps that omit `mcp` have no server command. Discovery returns only the listed
+tools. The server reserves stdout for MCP and exposes no operator commands,
+raw logs, resources, prompts or network listener.
+
+Call `hello` with `{"name":"Ada"}` to get `{"message":"Hello, Ada!"}`.
+Activity results are returned as JSON text, with object results also available
+as `structuredContent`. Choose short activities whose results are safe to share
+with the client.
+
+`queue-hello` returns a redacted start receipt with a `runId`. Each call
+requests a new run, so check `wharfie list` before retrying a disconnected
+call. The run survives the client session. Run the matching worker if one is
+not already running, then inspect the run in another terminal using the same
+local account and data root:
+
+```bash
+<app> wharfie worker
+<app> wharfie inspect --run-id <run-id>
+<app> wharfie output --run-id <run-id> --confirm-sensitive-output
+```
 
 ## Start a durable workflow
 

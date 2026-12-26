@@ -11,6 +11,7 @@ import {
 import { cloneJsonObject } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import { assertManifestIsSecretFree } from './manifest-security.js';
+import { compileMcpInputSchema } from './mcp-input-schema.js';
 import { validateScheduleDefinitions } from './schedule-definition.js';
 import { validateWorkflowDefinitions } from './workflow-definition.js';
 
@@ -25,6 +26,7 @@ const TOP_LEVEL_KEYS = new Set([
   'workflows',
   'schedules',
   'webhooks',
+  'mcp',
 ]);
 const APP_KEYS = new Set(['id']);
 const CLI_KEYS = new Set(['entrypoint', 'durable']);
@@ -45,6 +47,13 @@ const ACTIVITY_KEYS = new Set([
 ]);
 const WRITER_GROUP_KEYS = new Set(['writerGroup']);
 const WEBHOOK_KEYS = new Set(['workflow', 'deliveryIdField']);
+const MCP_KEYS = new Set(['tools']);
+const MCP_TOOL_KEYS = new Set([
+  'description',
+  'inputSchema',
+  'activity',
+  'workflow',
+]);
 const EXTERNAL_PACKAGE_KEYS = new Set(['name', 'version']);
 const NPM_PACKAGE_NAME_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)$/;
@@ -429,6 +438,44 @@ export function validateAppManifest(value, valuePath = 'manifest') {
     }
   }
   assertManifestIsSecretFree(manifest, valuePath);
+  if (Object.hasOwn(manifest, 'mcp')) {
+    const label = `${valuePath}.mcp`;
+    assertPlainObject(manifest.mcp, label);
+    assertExactKeys(manifest.mcp, MCP_KEYS, label, schemaVersion);
+    assertPlainObject(manifest.mcp.tools, `${label}.tools`);
+    const tools = Object.entries(manifest.mcp.tools);
+    if (!tools.length || tools.length > 64) {
+      throw new TypeError(
+        `${label}.tools must declare between 1 and 64 tools.`,
+      );
+    }
+    for (const [name, tool] of tools) {
+      const toolPath = `${label}.tools.${name}`;
+      assertLogicalId(name, toolPath);
+      assertPlainObject(tool, toolPath);
+      assertExactKeys(tool, MCP_TOOL_KEYS, toolPath, schemaVersion);
+      assertNonemptyCanonicalString(
+        tool.description,
+        `${toolPath}.description`,
+      );
+      const activity = Object.hasOwn(tool, 'activity');
+      if (activity === Object.hasOwn(tool, 'workflow')) {
+        throw new TypeError(
+          `${toolPath} must target exactly one activity or workflow.`,
+        );
+      }
+      const key = activity ? 'activity' : 'workflow';
+      const targets = activity ? manifest.activities : manifest.workflows;
+      assertLogicalId(tool[key], `${toolPath}.${key}`);
+      if (!Object.hasOwn(targets || {}, tool[key])) {
+        throw new TypeError(
+          `${toolPath}.${key} must reference a declared ${key}.`,
+        );
+      }
+      assertPlainObject(tool.inputSchema, `${toolPath}.inputSchema`);
+      compileMcpInputSchema(tool.inputSchema, `${toolPath}.inputSchema`);
+    }
+  }
   return manifest;
 }
 
