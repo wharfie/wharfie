@@ -344,6 +344,48 @@ describe('native activity outcomes', () => {
 });
 
 describe('native activity interruption', () => {
+  it.each(['normal', 'cancelled'])(
+    'uses the %s exit limit while confirming a slow native process group',
+    async (mode) => {
+      const controller = new AbortController();
+      const kill = process.kill;
+      const now = performance.now.bind(performance);
+      const before = new Set(worker._getOwnedSandboxRoots());
+      let probes = 0;
+      let elapsed = 0;
+      jest.spyOn(performance, 'now').mockImplementation(() => now() + elapsed);
+      jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        // The first probe authorizes launch. Interrupt on the first exit
+        // probe, after the guest has answered but before the host can commit.
+        if (pid < 0 && signal === 0 && ++probes === 2) {
+          if (mode === 'cancelled') controller.abort();
+          elapsed = 10_000;
+          throw Object.assign(new Error('exiting'), { code: 'EPERM' });
+        }
+        return kill(pid, signal);
+      });
+      try {
+        const execution = run(
+          { mode: 'echo', value: 'done' },
+          { signal: controller.signal },
+        );
+        if (mode === 'cancelled') {
+          await expectUncertain(execution, 'helper-termination-failed');
+        } else {
+          expect((await execution).terminal.result.value).toBe('done');
+        }
+        expect(probes).toBeGreaterThanOrEqual(2);
+      } finally {
+        jest.restoreAllMocks();
+        for (const root of worker._getOwnedSandboxRoots()) {
+          if (!before.has(root)) {
+            await fsp.rm(root, { recursive: true, force: true });
+          }
+        }
+      }
+    },
+  );
+
   it.each(['cancelled', 'completed', 'failed'])(
     'reports cancelled when the program answers a cancellation with %s',
     async (answer) => {

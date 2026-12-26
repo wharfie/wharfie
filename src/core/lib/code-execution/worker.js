@@ -665,7 +665,8 @@ function armActivityAttemptDeadlineWatchdog(state, id, attempt) {
     }
     // A native program has the deadline from its start frame, and the same
     // grace as a Node handler to stop.
-    if (!attempt.native) state.helper?.stop();
+    if (state.helper?.interrupt) state.helper.interrupt('deadline');
+    else state.helper?.stop();
     if (!attempt.effectController.signal.aborted) {
       try {
         attempt.effectController.abort(
@@ -772,7 +773,7 @@ function requestActivityAttemptCancellation(state, id, reason) {
     });
     attempt.frames.push(cancel);
     attempt.cancelRequested = true;
-    if (state.helper?.cancel) state.helper.cancel();
+    if (state.helper?.interrupt) state.helper.interrupt('cancel');
     else state.helper?.stop();
     if (!attempt.effectController.signal.aborted) {
       try {

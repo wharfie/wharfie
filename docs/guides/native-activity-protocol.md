@@ -101,6 +101,11 @@ and confirmed exit of the process group. The `code`, `name`, `message` and
 `details` of a `failed` error are shown to operators and retained like those
 of an exception from a Node activity, so keep secrets out of them.
 
+After the program exits, the host allows up to 60 seconds to confirm that
+the group is gone. A cancellation or expired deadline shortens that wait to
+at most five seconds, even if the program already sent a terminal. An
+unconfirmed exit leaves the attempt uncertain.
+
 Anything else is a transport failure without a terminal: a crash, a nonzero
 status, a malformed or extra byte, or an ignored interruption. The program may
 have done its work, so Wharfie never retries it on this evidence. `inspect`

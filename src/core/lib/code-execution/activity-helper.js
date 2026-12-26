@@ -63,7 +63,7 @@ kill -KILL 0
 /**
  * @typedef {'invalid'|'failed'|'timeout'|'output-limit'|'interrupted'|'protocol'} HelperFailure
  * @typedef {{ok: true, stdout: string} | {ok: false, reason: HelperFailure}} HelperResult
- * @typedef {{stop: () => void, cancel?: () => void, closed: Promise<HelperResult>}} ActivityHelper
+ * @typedef {{stop: () => void, interrupt?: (kind: 'cancel'|'deadline') => void, closed: Promise<HelperResult>}} ActivityHelper
  */
 
 /**
@@ -234,8 +234,11 @@ export function startActivityHelper(
    */
   function stop(reason) {
     failure ??= reason;
-    const allowance =
-      reason === 'interrupted' ? STOP_TIMEOUT_MS : CLOSE_TIMEOUT_MS;
+    // A native reply isn't accepted until the whole group exits. A caller
+    // can still interrupt that wait even if the program exited cleanly.
+    const forced =
+      reason === 'interrupted' || (wire && (failure || interrupted?.()));
+    const allowance = forced ? STOP_TIMEOUT_MS : CLOSE_TIMEOUT_MS;
     const deadline = performance.now() + allowance;
     if (deadline >= until) return;
     until = deadline;
@@ -272,13 +275,15 @@ export function startActivityHelper(
   }
 
   /**
-   * Tell a running program to finish. The worker's grace, not this request,
-   * bounds the answer. A program without a launch lease never starts.
+   * A running program gets the worker's grace to answer. During shutdown
+   * shorten the group deadline without discarding an otherwise clean reply.
+   * @param {'cancel'|'deadline'} kind - Only cancellation needs a new frame.
    * @returns {void}
    */
-  function cancel() {
-    if (stopping) return;
+  function interrupt(kind) {
+    if (stopping) return stop();
     if (!wire?.launched) return stop('interrupted');
+    if (kind === 'deadline') return;
     const frame = wire.cancel();
     if (frame) input.write(frame);
   }
@@ -379,6 +384,6 @@ export function startActivityHelper(
   return {
     stop: () => stop('interrupted'),
     closed,
-    ...(wire ? { cancel } : {}),
+    ...(wire ? { interrupt } : {}),
   };
 }
