@@ -1,7 +1,7 @@
 //! What an activity, the argument mapper and the ordinary CLI may rely on.
 use crate::{
     STEADY, TYPED,
-    support::{Gate, Sandbox, wait},
+    support::{Gate, Sandbox, ended, wait},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -138,6 +138,20 @@ fn copy_program(source: &str, destination: &Path) -> Result<()> {
 }
 
 #[test]
+fn a_program_that_cannot_guard_its_activities_starts_nothing() -> Result<()> {
+    let mut app = Sandbox::new(TYPED)?;
+    app.start("queued", "fixed", Value::Null)?;
+    app.program = app.path("installed");
+    copy_program(TYPED, &app.program)?;
+    fs::write(app.path("installed.unguarded"), "")?;
+    let (_, error) = app.refused(&["worker"])?;
+    assert!(error.contains("did not end an activity"), "{error}");
+    let status = app.call(&["worker-status"])?;
+    assert_eq!((&status["epoch"], &status["ready"]), (&json!(0), &json!(1)));
+    Ok(())
+}
+
+#[test]
 fn a_changed_program_must_reach_an_activity_again() -> Result<()> {
     let mut app = Sandbox::new(TYPED)?;
     let installed = app.path("installed");
@@ -176,38 +190,6 @@ fn a_new_data_root_needs_no_temporary_directory() -> Result<()> {
         assert_eq!(left, [only]);
     }
     Ok(())
-}
-
-#[test]
-#[ignore = "waits for the 30-second limit"]
-fn a_hung_activity_is_stopped_with_everything_it_started() -> Result<()> {
-    let app = Sandbox::new(TYPED)?;
-    let input = json!("hang").to_string();
-    let run = [
-        "run",
-        "--name",
-        "hang",
-        "--activity",
-        "probe",
-        "--input",
-        &input,
-    ];
-    let (_, error) = app.refused(&run)?;
-    assert!(error.contains("stopped after 30 seconds"), "{error}");
-    assert_eq!(app.inspect("hang")?["status"], "UNCERTAIN");
-    let transcript = String::from_utf8_lossy(&fs::read(app.transcript()?)?).into_owned();
-    let child = transcript.split("\"child\":").nth(1).context("child")?;
-    let child: String = child.chars().take_while(char::is_ascii_digit).collect();
-    wait(|| ended(&child))
-}
-
-/// A zombie has ended, although its new parent hasn't noticed yet.
-fn ended(pid: &str) -> Result<bool> {
-    let ps = Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()?;
-    let state = String::from_utf8(ps.stdout)?;
-    Ok(state.trim().is_empty() || state.starts_with('Z'))
 }
 
 #[test]

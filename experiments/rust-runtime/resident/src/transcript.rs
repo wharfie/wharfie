@@ -23,7 +23,7 @@ struct ComponentFrame {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 enum Payload {
     Log(ActivityLog),
     Completed {
@@ -31,6 +31,12 @@ enum Payload {
     },
     #[serde(alias = "protocol-failed")]
     Failed {
+        error: ActivityError,
+    },
+    Cancelled {
+        error: ActivityError,
+    },
+    DeadlineExceeded {
         error: ActivityError,
     },
 }
@@ -60,7 +66,10 @@ fn component(raw: Value, attempt_id: &str, sequence: usize) -> Result<Payload> {
             && frame.attempt_id == attempt_id,
         "mismatched activity frame"
     );
-    if let Payload::Failed { error } = &frame.payload {
+    if let Payload::Failed { error }
+    | Payload::Cancelled { error }
+    | Payload::DeadlineExceeded { error } = &frame.payload
+    {
         ensure!(
             logical_id(&error.code) && (1..=512).contains(&error.name.len()),
             "invalid activity error"
@@ -180,6 +189,18 @@ pub fn outcome(
                     logs,
                 });
             }
+            // The ledger also requires a request that it recorded itself.
+            Payload::Cancelled { .. } if terminal => return Ok(Event::Cancelled { logs }),
+            Payload::DeadlineExceeded { error } if terminal => {
+                ensure!(
+                    start["deadlineUnixMs"].is_u64(),
+                    "this attempt had no deadline"
+                );
+                return Ok(Event::DeadlineExceeded {
+                    error: serde_json::to_value(error)?,
+                    logs,
+                });
+            }
             _ => bail!("frames after terminal"),
         }
     }
@@ -226,6 +247,27 @@ mod tests {
             parse(json!([log, frame]))
         };
         assert!(matches!(failed("no-quota", "E")?, Event::Failed { .. }));
+        let stopped = |kind: &str, start: Value| {
+            let error = json!({"code": kind, "name": "E", "message": "", "details": {}});
+            let mut frame = json!({
+                "protocol": "wharfie.activity", "protocolVersion": 1, "attemptId": "a",
+                "sequence": 1, "type": kind, "error": error,
+            });
+            let accepted = outcome(&start, vec![frame.clone()], &[]);
+            frame["result"] = Value::Null;
+            assert!(outcome(&start, vec![frame], &[]).is_err());
+            accepted
+        };
+        let timed = || json!({"attemptId": "a", "deadlineUnixMs": 1});
+        assert!(matches!(
+            stopped("cancelled", timed())?,
+            Event::Cancelled { .. }
+        ));
+        assert!(matches!(
+            stopped("deadline-exceeded", timed())?,
+            Event::DeadlineExceeded { .. }
+        ));
+        assert!(stopped("deadline-exceeded", json!({"attemptId": "a"})).is_err());
         assert!(failed("No quota", "E").is_err());
         assert!(failed("no-quota", "").is_err());
         for (key, value) in [

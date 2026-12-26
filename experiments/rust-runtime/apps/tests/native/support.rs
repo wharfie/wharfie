@@ -97,7 +97,7 @@ impl Sandbox {
             if run["status"] == status {
                 return Ok(run);
             }
-            let stopped = ["COMPLETED", "FAILED", "UNCERTAIN"]
+            let stopped = ["COMPLETED", "FAILED", "CANCELLED", "UNCERTAIN"]
                 .contains(&run["status"].as_str().context("missing status")?);
             if stopped || started.elapsed() > Duration::from_secs(20) {
                 bail!("expected {name} to reach {status}, not {run}");
@@ -110,6 +110,10 @@ impl Sandbox {
         self.call(&["worker-stop", "--epoch", epoch])?;
         ensure!(worker.exit()?.success(), "worker did not drain");
         Ok(())
+    }
+
+    pub fn cancel(&self, name: &str) -> Result<Value> {
+        self.call(&["cancel", "--name", name, "--request-id", "stop"])
     }
 
     pub fn reconcile(&self, name: &str, transcript: &Path) -> Command {
@@ -137,6 +141,24 @@ impl Sandbox {
     }
 }
 
+/// A number from the first log that has this field.
+pub fn logged(transcript: &Path, field: &str) -> Result<String> {
+    let bytes = fs::read(transcript)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let value = text.split(&format!("\"{field}\":")).nth(1);
+    let digits = value.context("not logged")?.chars();
+    Ok(digits.take_while(char::is_ascii_digit).collect())
+}
+
+/// A zombie has ended, although its new parent hasn't noticed yet.
+pub fn ended(pid: &str) -> Result<bool> {
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()?;
+    let state = String::from_utf8(ps.stdout)?;
+    Ok(state.trim().is_empty() || state.starts_with('Z'))
+}
+
 /// Input for the `hold` activity, which waits for [`Gate::release`].
 pub struct Gate(tempfile::TempDir);
 
@@ -147,6 +169,10 @@ impl Gate {
 
     pub fn input(&self, name: &str) -> Value {
         json!({"directory": self.0.path(), "name": name})
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
     }
 
     pub fn visits(&self) -> String {

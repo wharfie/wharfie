@@ -1,6 +1,7 @@
 //! Node-free applications, run as an operator runs them: with an empty
 //! environment and a `PATH` that holds no programs.
 mod activities;
+mod interruption;
 mod recovery;
 mod steady_file;
 mod support;

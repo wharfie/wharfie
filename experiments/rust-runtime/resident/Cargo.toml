@@ -10,10 +10,11 @@ publish = false
 anyhow = "1"
 base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+signal-hook = { version = "0.3", default-features = false }
 tempfile = "3"
 wharfie-app = { path = "../../../sdk/rust" }
 

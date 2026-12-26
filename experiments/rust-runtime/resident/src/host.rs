@@ -31,6 +31,13 @@ pub trait Host {
     /// Check the launch configuration before anything takes ownership.
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>>;
 
+    /// Whether anything of the attempt with this fence can still be running,
+    /// even without a resident. A host that can't tell leaves that to the
+    /// operator, who has to confirm it anyway.
+    fn running(&self, _root: &Path, _fence: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Read one complete transcript and check it as strictly as a live one.
     fn evidence(&self, path: &Path) -> Result<Value>;
 }

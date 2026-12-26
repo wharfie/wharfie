@@ -1,31 +1,42 @@
 //! Runs an application from its own executable. The CLI, the argument mapper
 //! and every activity are roles of one program, with no other runtime.
+mod guard;
 mod ids;
 mod manifest;
 mod program;
+mod watch;
 
 use crate::{
     host::{Effects, Host, Identity, Launch, Runner, Start},
-    ledger::{Event, Request},
+    ledger::{Event, Request, Requests, database_path},
+    now_ms,
     operator::operate,
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
     warning,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use guard::Guard;
 use manifest::Manifest;
-use program::{FileId, Program, supervise};
-use rustix::fs::statvfs;
+use program::{FileId, Program, confirm_exit, limit, supervise};
+use rustix::{fs::statvfs, process::Pid};
 use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{self, Read, Seek, Write},
-    os::unix::{fs::DirBuilderExt, process::CommandExt},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::DirBuilderExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
     path::{Path, PathBuf, absolute},
     process::{Child, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, mpsc::Receiver},
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
+use watch::{PATIENCE, Watch};
 use wharfie_app::{
     App,
     host::{MODE, decode, encode},
@@ -40,6 +51,9 @@ use wharfie_app::{
 /// the activities that `app` registers. Its `target` and entrypoints may be
 /// left out, because this program is both.
 pub fn run(app: App, manifest: &str) -> ExitCode {
+    if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
+        return guard::run();
+    }
     let mut args = env::args_os().skip(1);
     // A host has already chosen a role, whatever the arguments are.
     if env::var_os(MODE).is_some() || args.next().is_none_or(|word| word != "wharfie") {
@@ -88,7 +102,7 @@ impl Native {
             .stdin(Stdio::null())
             .stdout(reply.try_clone()?);
         let mut child = self.program.spawn(&mut mapper, self.program.check()?)?;
-        let status = supervise(&mut child, Duration::from_secs(10), false, || {})?;
+        let status = supervise(&mut child, false, limit(Duration::from_secs(10)), || {})?;
         ensure!(status.success(), "{status}");
         let mut bytes = Vec::new();
         reply.rewind()?;
@@ -116,17 +130,22 @@ fn activity(
 }
 
 /// Deliver the start frame, wait for the process and read its transcript.
+/// `input` stays empty unless the whole frame was accepted. The SDK reads all
+/// of it before it calls a handler, so without it none has run.
 fn exchange(
     child: &mut Child,
     mut transcript: fs::File,
     frame: &[u8],
-    delivering: impl FnOnce(),
+    input: &OnceLock<fs::File>,
+    watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
 ) -> Result<Vec<Value>> {
-    let mut stdin = child.stdin.take().context("missing stdin")?;
-    let status = supervise(child, Duration::from_secs(30), true, move || {
-        delivering();
+    let stdin = child.stdin.take().context("missing stdin")?;
+    let mut stdin = fs::File::from(OwnedFd::from(stdin));
+    let status = supervise(child, true, watch, || {
         // If the program has gone, its status and transcript say so.
-        let _ = write_frame(&mut stdin, frame);
+        if write_frame(&mut stdin, frame).is_ok() {
+            let _ = input.set(stdin);
+        }
     })?;
     ensure!(status.success(), "the activity ended with {status}");
     transcript.rewind()?;
@@ -161,14 +180,23 @@ impl Host for Native {
         let attempts = Attempts {
             program: self.program.clone(),
             revision_id: self.revision_id.clone(),
-            directory: root.join("rust-demo/attempts"),
+            root: absolute(root)?,
+            directory: root.join(ATTEMPTS),
             rehearsed: Mutex::default(),
         };
         // The store creates a data root that doesn't exist yet.
-        let root = absolute(root)?;
+        let root = &attempts.root;
         let existing = root.ancestors().find(|path| path.is_dir());
         attempts.rehearse(existing.context("missing data root")?)?;
         Ok(Box::new(attempts))
+    }
+
+    fn running(&self, root: &Path, fence: &str) -> Result<bool> {
+        match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
+            Ok(transcript) => Ok(guard::is_shared(&transcript)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("open the transcript of this attempt"),
+        }
     }
 
     fn evidence(&self, path: &Path) -> Result<Value> {
@@ -185,23 +213,26 @@ impl Host for Native {
     }
 }
 
-/// Starts one process for each attempt.
+/// In the data root.
+const ATTEMPTS: &str = "rust-demo/attempts";
+
+/// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
+fn transcript_name(fence: &str) -> String {
+    let (_, attempt) = fence.split_once(':').unwrap_or_default();
+    format!("{}.frames", attempt.replace(':', "-"))
+}
+
+/// Starts one activity and its guard for each attempt.
 struct Attempts {
     program: Arc<Program>,
     revision_id: String,
+    root: PathBuf,
     directory: PathBuf,
     /// The file that can run an activity.
     rehearsed: Mutex<Option<FileId>>,
 }
 
 impl Attempts {
-    /// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
-    fn transcript(&self, fence: &str) -> PathBuf {
-        let (_, attempt) = fence.split_once(':').unwrap_or_default();
-        let name = attempt.replace(':', "-");
-        self.directory.join(format!("{name}.frames"))
-    }
-
     /// Go through an attempt that is over before it starts, so that the SDK
     /// runs no handler. A program that fails here would lose every attempt,
     /// and each run with it.
@@ -243,10 +274,30 @@ impl Attempts {
         let transcript = tempfile::tempfile_in(scratch)?;
         let mut child = activity(&self.program, file, scratch, &transcript)?;
         let frame = encode(&start).context("a rehearsal frame")?;
-        let frames = exchange(&mut child, transcript, &frame, || {})?;
+        let allowed = || limit(Duration::from_secs(30));
+        let frames = exchange(
+            &mut child,
+            transcript.try_clone()?,
+            &frame,
+            &OnceLock::new(),
+            allowed(),
+        )?;
         ensure!(
             matches!(&frames[..], [end] if end["type"] == "deadline-exceeded"),
             "it did not answer a rehearsal"
+        );
+
+        // Another one must not outlive a resident that ends before the start.
+        // Then every pipe from the resident closes. Without a guard, that alone
+        // would make the activity give up by itself.
+        let mut child = activity(&self.program, file, scratch, &transcript)?;
+        let mut guard = Guard::start(&self.program, file, &child, scratch, scratch)?;
+        child.stdin = None;
+        guard.abandon();
+        let status = supervise(&mut child, true, allowed(), || {})?;
+        ensure!(
+            status.signal() == Some(9),
+            "its guard did not end an activity, which ended with {status} instead"
         );
         Ok(())
     }
@@ -278,20 +329,37 @@ impl Runner for Attempts {
             .prefix("unclaimed-")
             .append(true)
             .tempfile_in(&self.directory)?;
+        // The activity shares this lock through its stdout, unlike anything
+        // that it starts.
+        guard::share(transcript.as_file());
         let scratch = tempfile::Builder::new()
             .prefix("scratch-")
             .tempdir_in(&self.directory)?;
-        Ok(Box::new(Waiting {
+        let ledger = database_path(&self.root)?;
+        let child = activity(&self.program, file, scratch.path(), transcript.as_file())?;
+        // From here on, dropping this ends the activity.
+        let mut waiting = Waiting {
             attempts: self,
-            child: activity(&self.program, file, scratch.path(), transcript.as_file())?,
+            child,
+            guard: None,
+            input: OnceLock::new(),
+            ledger,
             transcript: Some(transcript),
             _scratch: scratch,
-        }))
+        };
+        waiting.guard = Some(Guard::start(
+            &self.program,
+            file,
+            &waiting.child,
+            &waiting.ledger,
+            &self.directory,
+        )?);
+        Ok(Box::new(waiting))
     }
 
     fn committed(&self, fence: &str) {
         // Only a duplicate of the ledger is left if this fails.
-        let _ = fs::remove_file(self.transcript(fence));
+        let _ = fs::remove_file(self.directory.join(transcript_name(fence)));
     }
 }
 
@@ -301,6 +369,9 @@ impl Runner for Attempts {
 struct Waiting<'a> {
     attempts: &'a Attempts,
     child: Child,
+    guard: Option<Guard>,
+    input: OnceLock<fs::File>,
+    ledger: PathBuf,
     transcript: Option<NamedTempFile>,
     _scratch: TempDir,
 }
@@ -315,10 +386,9 @@ impl Drop for Waiting<'_> {
 
 impl Launch for Waiting<'_> {
     fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
-        let mut delivered = false;
-        match self.run(start, &mut delivered) {
+        match self.run(start) {
             // The handler did not run, so this outcome is known.
-            Err(error) if !delivered => Ok(Event::Failed {
+            Err(error) if self.input.get().is_none() => Ok(Event::Failed {
                 error: json!({
                     "code": "activity-not-started",
                     "name": "ActivityLaunchError",
@@ -333,17 +403,40 @@ impl Launch for Waiting<'_> {
 }
 
 impl Waiting<'_> {
-    fn run(&mut self, start: &Value, delivered: &mut bool) -> Result<Event> {
+    fn run(&mut self, start: &Value) -> Result<Event> {
         // An earlier output can leave no room for the identities around it.
         let frame = encode(start).context("the input does not fit in a 1 MiB start frame")?;
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let transcript = self.transcript.take().context("already claimed")?;
-        let mut transcript = transcript.persist(self.attempts.transcript(fence))?;
+        let name = transcript_name(fence);
+        let mut transcript = transcript.persist(self.attempts.directory.join(&name))?;
         write_frame(&mut transcript, &frame)?;
-        let started = || *delivered = true;
-        let mut frames = exchange(&mut self.child, transcript, &frame, started)?;
+        // Only a guard that somebody killed can refuse this. It matters once
+        // this resident is killed too, and not to the outcome.
+        let guard = self.guard.as_mut();
+        let guard = guard.and_then(|guard| guard.arm(start, &name).ok());
+        let deadline = start["deadlineUnixMs"].as_u64();
+        let run_id = start["runId"].as_str().context("missing run ID")?;
+        let watch = Watch::new(
+            &self.input,
+            start["attemptId"].as_str().context("missing attempt")?,
+            deadline,
+            Requests::new(self.ledger.clone(), run_id.to_owned()),
+        )
+        .telling(guard);
+        let mut frames = exchange(&mut self.child, transcript, &frame, &self.input, |exited| {
+            watch.wait(exited)
+        })?;
+        // The guard is in the same group, so wait for it first.
+        self.guard = None;
+        confirm_exit(Pid::from_child(&self.child), PATIENCE)?;
         ensure!(frames.first() == Some(start), "the start frame changed");
-        transcript::outcome(start, frames.split_off(1), &[])
+        let event = transcript::outcome(start, frames.split_off(1), &[])?;
+        if let Event::DeadlineExceeded { .. } = event {
+            let now = now_ms()?;
+            ensure!(deadline.is_some_and(|at| now >= at), "it stopped too early");
+        }
+        Ok(event)
     }
 }
 

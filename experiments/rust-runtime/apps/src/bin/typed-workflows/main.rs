@@ -5,7 +5,7 @@ use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, abort, exit};
+use std::process::{Command, ExitCode, abort, exit, id};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,19 +28,36 @@ struct Gate {
     name: String,
 }
 
-/// Record this entry, then stay open until the test creates `release`.
+/// Record this entry, then stay open until the test creates `release`. Nothing
+/// else ends it.
 fn hold(gate: Gate, ctx: &Context) -> Result<String, ActivityError> {
+    wait(gate, ctx, Duration::from_secs(20), || Ok(()))
+}
+
+/// Do the same, but stop when asked to, and leave a process behind.
+fn patient(gate: Gate, ctx: &Context) -> Result<String, ActivityError> {
+    ctx.log(LogLevel::Info, "Started", json!({"child": sleeper()?}))?;
+    wait(gate, ctx, Duration::from_secs(120), || ctx.checkpoint())
+}
+
+fn wait(
+    gate: Gate,
+    ctx: &Context,
+    limit: Duration,
+    check: impl Fn() -> Result<(), ActivityError>,
+) -> Result<String, ActivityError> {
     let visits = gate.directory.join("visits");
     let mut visits = OpenOptions::new()
         .append(true)
         .create(true)
         .open(visits)
         .map_err(failed)?;
-    ctx.log(LogLevel::Info, "Entered", ())?;
+    ctx.log(LogLevel::Info, "Entered", json!({"pid": id()}))?;
     writeln!(visits, "{}", gate.name).map_err(failed)?;
     let started = Instant::now();
     while !gate.directory.join("release").exists() {
-        if started.elapsed() > Duration::from_secs(20) {
+        check()?;
+        if started.elapsed() > limit {
             return Err(ActivityError::new("abandoned", "Nobody released the gate."));
         }
         thread::sleep(Duration::from_millis(10));
@@ -49,9 +66,11 @@ fn hold(gate: Gate, ctx: &Context) -> Result<String, ActivityError> {
     Ok(gate.name)
 }
 
-/// Leave a process behind and return its ID.
+/// Leave a process behind that only SIGKILL ends early, and return its ID.
 fn sleeper() -> Result<u32, ActivityError> {
-    let child = Command::new("/bin/sleep").arg("120").spawn();
+    let child = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; exec /bin/sleep 120"])
+        .spawn();
     Ok(child.map_err(failed)?.id())
 }
 
@@ -68,9 +87,21 @@ fn probe(kind: String, ctx: &Context) -> Result<Value, ActivityError> {
         "abort" => abort(),
         "background" => Ok(json!(sleeper()?)),
         "hang" => {
-            ctx.log(LogLevel::Info, "Hanging", json!({"child": sleeper()?}))?;
+            let child = sleeper()?;
+            ctx.log(
+                LogLevel::Info,
+                "Hanging",
+                json!({"pid": id(), "child": child}),
+            )?;
             loop {
                 thread::sleep(Duration::from_secs(60));
+            }
+        }
+        "slow" => {
+            ctx.log(LogLevel::Info, "Working", json!({"pid": id()}))?;
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                ctx.checkpoint()?;
             }
         }
         "surroundings" => {
@@ -94,8 +125,13 @@ fn prelude() {
     if name == "configured" {
         env::var("CONFIGURATION").expect("CONFIGURATION is required");
     }
-    let broken = PathBuf::from(name).with_extension("broken");
+    let broken = PathBuf::from(&name).with_extension("broken");
     assert!(!broken.exists(), "{} exists", broken.display());
+    // Fail only in the role of a guard.
+    let unguarded = PathBuf::from(name).with_extension("unguarded");
+    if env::var("WHARFIE_NATIVE_MODE").is_ok_and(|role| role == "guard") {
+        assert!(!unguarded.exists(), "{} exists", unguarded.display());
+    }
 }
 
 fn main() -> ExitCode {
@@ -104,6 +140,7 @@ fn main() -> ExitCode {
         .cli(|args| println!("{args:?}"))
         .activity("echo", echo)
         .activity("hold", hold)
+        .activity("patient", patient)
         .activity("probe", probe)
         .activity("repeat", repeat);
     wharfie_resident::run(app, include_str!("wharfie.app.json"))

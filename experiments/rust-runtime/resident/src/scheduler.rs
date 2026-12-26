@@ -50,10 +50,24 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String]) -> Result<()> {
         "{}",
         json!({"status":"RUNNING", "epoch":epoch, "concurrency":limit})
     );
-    // On loss of authority, drop all effect receivers first. The scope
-    // then keeps the child deadlines and reaping alive without accepting
-    // any more results from this epoch.
-    thread::scope(|scope| coordinate(scope, runner.as_ref(), &mut db, epoch, limit))
+    thread::scope(|scope| {
+        let mut active = Vec::with_capacity(limit);
+        let result = coordinate(scope, runner.as_ref(), &mut db, epoch, limit, &mut active);
+        // On loss of authority, drop all effect receivers first. The scope
+        // then keeps the child deadlines and reaping alive without accepting
+        // any more results from this epoch. That can take long, so say why.
+        let running = active.len();
+        drop(active);
+        if let Err(error) = &result
+            && running > 0
+        {
+            warn(format_args!(
+                "this worker can't commit anything more and only waits for {running} running \
+                 activities to end: {error:#}"
+            ));
+        }
+        result
+    })
 }
 
 fn coordinate<'scope>(
@@ -62,14 +76,14 @@ fn coordinate<'scope>(
     db: &mut Ledger,
     epoch: i64,
     limit: usize,
+    active: &mut Vec<Active<'scope>>,
 ) -> Result<()> {
-    let mut active: Vec<Active<'scope>> = Vec::with_capacity(limit);
     // When to try again after an activity could not be launched.
     let mut retry: Option<Instant> = None;
     loop {
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
-        for job in &mut active {
+        for job in active.iter_mut() {
             if let Ok(call) = job.calls.try_recv() {
                 let _ = call.reply.send(db.effect(&mut job.session, call.delivery));
             }

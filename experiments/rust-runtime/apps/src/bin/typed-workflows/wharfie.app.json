@@ -2,7 +2,13 @@
   "kind": "wharfie.native-app",
   "schemaVersion": 1,
   "app": { "id": "typed-workflows" },
-  "activities": { "echo": {}, "hold": {}, "probe": {}, "repeat": {} },
+  "activities": {
+    "echo": {},
+    "hold": {},
+    "patient": {},
+    "probe": {},
+    "repeat": {}
+  },
   "workflows": {
     "fixed": {
       "steps": [
@@ -36,6 +42,77 @@
       ]
     },
     "approval": { "steps": [{ "id": "approve", "kind": "signal" }] },
+    "later": {
+      "steps": [
+        { "id": "delay", "kind": "timer", "delayMs": 3600000 },
+        {
+          "id": "observation",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "step-output", "step": "delay" }
+        }
+      ]
+    },
+    "patient": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "patient",
+          "input": { "kind": "workflow-input" }
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "step-output", "step": "first" }
+        }
+      ]
+    },
+    "twice": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "patient",
+          "input": { "kind": "workflow-input" }
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "patient",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    },
+    "limited": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "patient",
+          "input": { "kind": "workflow-input" },
+          "timeoutMs": 1500
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "step-output", "step": "first" }
+        }
+      ]
+    },
+    "overrun": {
+      "steps": [
+        {
+          "id": "work",
+          "kind": "activity",
+          "activity": "probe",
+          "input": { "kind": "workflow-input" },
+          "timeoutMs": 500
+        }
+      ]
+    },
     "relay": {
       "steps": [
         {
