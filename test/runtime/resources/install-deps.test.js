@@ -655,7 +655,7 @@ describe('installForTarget', () => {
     /**
      * Build a raw gzipped ustar archive so case and Unicode colliding paths
      * can be tested deterministically on case-insensitive filesystems too.
-     * @param {{name: string, content?: string}[]} entries
+     * @param {ReadonlyArray<{name: string, content?: string}>} entries
      */
     const createRawTarball = (entries) => {
       /** @type {Buffer[]} */
