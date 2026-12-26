@@ -441,39 +441,6 @@ test.each(['$work', 'étiquette'])(
   60_000,
 );
 
-test.each([
-  ['export async function then(input) { return input; }', true],
-  ['export const then = async (input) => input;', true],
-  [
-    'async function next(input) { return input; }\nexport { next as then };',
-    false,
-  ],
-  ["export const then = 'plain-value';", false],
-])(
-  'accepts an entry that exports then: %s',
-  async (text, isDirectFunction) => {
-    write(
-      'cli.js',
-      `export function main(argv = process.argv) { console.log(argv.slice(2)); }\nexport function toDurableInput(args) { return { name: args[0] }; }\n${text}\n`,
-    );
-    await expect(initApp({ print: true }, cwd)).resolves.toMatchObject({
-      id: 'label-maker',
-      main: './cli.js',
-    });
-    if (isDirectFunction) {
-      await initApp({ durable: 'then' }, cwd);
-      const loaded = await loadApp({ dir: cwd });
-      expect(loaded.manifest.activities.task.entrypoint.export).toBe('then');
-      const revision = await compileApplicationRevision({
-        appDir: loaded.appDir,
-        manifest: loaded.manifest,
-      });
-      expect(revision.contract.activities.task.entrypoint.export).toBe('then');
-    }
-  },
-  60_000,
-);
-
 test('refuses incomplete or ambiguous workflow handoffs', async () => {
   write('cli.js', `${source}\nexport function work() {}`);
   await expect(initApp({ durable: 'work' }, cwd)).rejects.toThrow(

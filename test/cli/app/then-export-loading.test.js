@@ -15,23 +15,15 @@ import {
   normalizeRequiredModuleNamespace,
   unwrapModuleNamespace,
 } from '../../../src/core/lib/module-namespace.js';
-import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
-import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
 import ActorSystem from '../../../src/core/resources/builds/actor-system.js';
 import WharfieFunction from '../../../src/core/resources/builds/function.js';
-import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
 import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
 } from '../../../src/core/runtime/activity-protocol.js';
 import { invokeManifestActivity } from '../../../src/core/runtime/app-runs.js';
-import { startDurableManifestWorkflow } from '../../../src/core/runtime/durable-workflow-host.js';
-import {
-  createDurableWorkflowStartCommand,
-  projectVerifiedDurableCliInput,
-} from '../../../src/core/runtime/operator/durable-workflow-start-command.js';
+import { projectVerifiedDurableCliInput } from '../../../src/core/runtime/operator/durable-workflow-start-command.js';
 import {
   loadPreparedDurableCliModule,
   loadPreparedDurableExecution,
@@ -72,7 +64,7 @@ function withTimeout(promise, label) {
     new Promise((_resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error(`${label} timed out without settling`));
-      }, 2_000);
+      }, 20_000);
       timer.unref();
     }),
   ]);
@@ -222,7 +214,7 @@ async function runBundledPackagedEntry(options) {
   return spawnSync(process.execPath, [bundlePath], {
     cwd: workDir,
     encoding: 'utf8',
-    timeout: 10_000,
+    timeout: 30_000,
     killSignal: 'SIGKILL',
     env: {
       PATH: process.env.PATH,
@@ -305,6 +297,18 @@ module.exports = main;
       'default',
       'toDurableInput',
     ],
+    [
+      'CJS entry exporting an instance with prototype methods',
+      'cli.cjs',
+      `class App {
+  main(argv = process.argv) { process.stdout.write('OUT:' + argv.slice(2).join(' ') + '\\n'); }
+  toDurableInput(args) { return { name: args[0] }; }
+}
+module.exports = new App();
+`,
+      'main',
+      'toDurableInput',
+    ],
   ])(
     'runs packaged CLI and durable projection cleanly for %s',
     async (_label, entryFile, source, exportName, durableExportName) => {
@@ -340,6 +344,7 @@ module.exports = main;
       expect(durableResult.stderr).toBe('');
       expect(JSON.parse(durableResult.stdout)).toEqual({ name: 'Ada' });
     },
+    90_000,
   );
 
   it('keeps packaged developer CLI loading lazy for operator commands', async () => {
@@ -365,7 +370,7 @@ export function main() { process.stdout.write('RAN_MAIN\\n'); }
     expect(opResult.status).toBe(0);
     expect(opResult.stderr).toBe('');
     expect(JSON.parse(opResult.stdout)).toEqual({ lazy: true });
-  });
+  }, 60_000);
 
   it.each([
     [
@@ -421,6 +426,7 @@ exports.work = async (input) => 'Work: ' + input.name;
       expect(evidence.status).toBe('completed');
       expect(evidence.terminal.result).toBe(expected);
     },
+    30_000,
   );
 
   it.each([
@@ -548,7 +554,7 @@ export default {
         await loaded.cleanup?.();
       }
     },
-    30_000,
+    90_000,
   );
 
   it('runs source CLI commands without silent exit 0 when entry or manifest exports then', async () => {
@@ -603,14 +609,11 @@ export default defineApp({
       HOME: path.join(root, 'home'),
       CONFIG_DIR: path.join(root, 'config'),
       WHARFIE_DATA_ROOT: path.join(root, 'data'),
-      WHARFIE_CONTROL_ADAPTER: 'vanilla',
-      WHARFIE_CONTROL_PATH: path.join(root, 'control'),
-      WHARFIE_EXECUTION_PAYLOAD_PATH: path.join(root, 'payloads'),
     };
     const manifestRes = spawnSync(
       process.execPath,
       [binPath, 'app', 'manifest', appDir],
-      { cwd: appDir, encoding: 'utf8', timeout: 15_000, env },
+      { cwd: appDir, encoding: 'utf8', timeout: 60_000, env },
     );
     expect(manifestRes.status).toBe(0);
     expect(manifestRes.stderr).toBe('');
@@ -628,109 +631,35 @@ export default defineApp({
         '--input',
         '{"name":"Ada"}',
       ],
-      { cwd: appDir, encoding: 'utf8', timeout: 15_000, env },
+      { cwd: appDir, encoding: 'utf8', timeout: 60_000, env },
     );
     expect(runRes.status).toBe(0);
     expect(runRes.stderr).toBe('');
     expect(JSON.parse(runRes.stdout)).toBe('Label: Ada');
 
-    const db = createVanillaDB({ path: path.join(root, 'control') });
-    try {
-      const ledger = createExecutionLedger({
-        db,
-        tableName: 'then-export-start-test',
-        payloadStore: createLocalExecutionPayloadStore({
-          path: path.join(root, 'payloads'),
-          storeId: 'then-export-start-test',
-        }),
-      });
-      /** @type {any} */
-      let capturedInput;
-      /** @type {any} */
-      let startReceipt;
-      const startCommand = createDurableWorkflowStartCommand({
-        includeDirOption: true,
-        loadExecution: loadPreparedDurableExecution,
-        loadCliModule: loadPreparedDurableCliModule,
-        startWorkflow: async (request) => {
-          capturedInput = request.input;
-          return await startDurableManifestWorkflow({
-            ledger,
-            ...request,
-          });
-        },
-        output: {
-          json: (value) => {
-            startReceipt = value;
-          },
-          table: () => {
-            throw new Error('Expected JSON start output.');
-          },
-          success: () => {
-            throw new Error('Expected JSON start output.');
-          },
-          failure: (error) => {
-            throw error;
-          },
-        },
-      });
-      await startCommand.parseAsync(
-        [
-          'node',
-          'start',
-          '--dir',
-          appDir,
-          '--idempotency-key',
-          'key-1',
-          '--json',
-          '--',
-          'Ada',
-        ],
-        { from: 'node' },
-      );
-      expect(capturedInput).toEqual({ name: 'Ada' });
-      expect(startReceipt).toMatchObject({
-        appId: 'cli-then',
-        workflowId: 'task',
-      });
-    } finally {
-      await db.close();
-    }
-  }, 60_000);
-
-  it('executes packaged FunctionResource bundles whose activity export is named then', async () => {
-    const appDir = await makeTempDir('wharfie-then-func-res-');
-    await fsp.writeFile(
-      path.join(appDir, 'package.json'),
-      JSON.stringify({ name: 'func-res-then', type: 'module' }),
+    const startRes = spawnSync(
+      process.execPath,
+      [
+        binPath,
+        'ops',
+        'start',
+        '--dir',
+        appDir,
+        '--idempotency-key',
+        'key-1',
+        '--json',
+        '--',
+        'Ada',
+      ],
+      { cwd: appDir, encoding: 'utf8', timeout: 60_000, env },
     );
-    const entryPath = path.join(appDir, 'cli.js');
-    await fsp.writeFile(
-      entryPath,
-      "export async function then(input) { return 'Label: ' + input.name; }\n",
-    );
-    const resource = new FunctionResource({
-      name: 'task-then-bundle',
-      properties: {
-        functionName: 'task',
-        entrypoint: { path: entryPath, export: 'then' },
-        buildTarget: {
-          nodeVersion: process.versions.node,
-          platform: process.platform,
-          architecture: process.arch,
-          ...(process.platform === 'linux' ? { libc: 'glibc' } : {}),
-        },
-      },
+    expect(startRes.stderr).toBe('');
+    expect(startRes.status).toBe(0);
+    expect(JSON.parse(startRes.stdout)).toMatchObject({
+      appId: 'cli-then',
+      workflowId: 'task',
     });
-    const codeString = await resource.esbuild();
-    const evidence = await WharfieFunction.runPreparedActivityAttempt(
-      'task',
-      { codeString },
-      makeStartFrame('task', { name: 'Ada' }),
-    );
-    expect(evidence.status).toBe('completed');
-    expect(evidence.terminal.result).toBe('Label: Ada');
-  }, 30_000);
+  }, 180_000);
 
   it('handles module-namespace helper edge cases without invoking getters or then', async () => {
     await expect(

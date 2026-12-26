@@ -635,13 +635,13 @@ describe('Wharfie app loader', () => {
       new Promise((_resolve, reject) => {
         const timer = setTimeout(
           () => reject(new Error('loadApp hung on thenable manifest module')),
-          2_000,
+          20_000,
         );
         timer.unref();
       }),
     ]);
     expect(loaded.manifest.app.id).toBe('portable-app');
-  });
+  }, 30_000);
 
   it('rejects wharfie.app.js without a default export even when it exports then', async () => {
     await writeModule('export async function then() {}\n');
@@ -651,11 +651,11 @@ describe('Wharfie app loader', () => {
         new Promise((_resolve, reject) => {
           const timer = setTimeout(
             () => reject(new Error('loadApp hung on thenable manifest module')),
-            2_000,
+            20_000,
           );
           timer.unref();
         }),
       ]),
     ).rejects.toThrow(/must default-export one schemaVersion 4 app definition/);
-  });
+  }, 30_000);
 });

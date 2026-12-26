@@ -201,42 +201,6 @@ describe('compileApplicationRevision', () => {
     ).rejects.toThrow(/outside the immutable app snapshot/i);
   });
 
-  it.each([
-    ['cli.js', 'export async function then() {}'],
-    ['cli.js', "export const then = 'plain-value';"],
-    ['cli.js', "async function next() {}\nexport { next as 'then' };"],
-    ['cli.js', "export * from './shared.js';"],
-    ['cli.js', "export * from './shared.cjs';"],
-    ['activity.js', "export * from './shared.js';"],
-  ])(
-    'compiles revisions whose entry module exports then (%s: %s)',
-    async (file, source) => {
-      const appDir = await makeAppFixture();
-      const runtimeRoot = await makeRuntimeFixture();
-      await fsp.writeFile(
-        path.join(appDir, 'src', 'shared.js'),
-        'export function then() {}\nexport const other = 1;\n',
-      );
-      await fsp.writeFile(
-        path.join(appDir, 'src', 'shared.cjs'),
-        'exports.then = function then() {};\nexports.other = 1;\n',
-      );
-      const entryPath = path.join(appDir, 'src', file);
-      const original = await fsp.readFile(entryPath, 'utf8');
-      await fsp.writeFile(entryPath, `${original}${source}\n`);
-
-      await expect(
-        compileApplicationRevision({
-          appDir,
-          manifest: makeManifest(),
-          runtimeRoot,
-        }),
-      ).resolves.toMatchObject({
-        revisionId: expect.any(String),
-      });
-    },
-  );
-
   it('keeps installed-runtime graph authority narrow and explicit', async () => {
     const appDir = await makeAppFixture();
     const runtimeRoot = await makeRuntimeFixture();

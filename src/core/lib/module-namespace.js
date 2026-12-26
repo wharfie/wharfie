@@ -43,8 +43,10 @@ export function normalizeRequiredModuleNamespace(mod) {
   ) {
     return /** @type {Record<string, any>} */ (mod);
   }
+  // Bundled import() keeps the prototype, so methods of an exported instance
+  // stay callable as if they were named exports.
   /** @type {Record<string, any>} */
-  const namespace = Object.create(null);
+  const namespace = Object.create(Object.getPrototypeOf(mod));
   Object.defineProperty(namespace, 'default', {
     enumerable: true,
     value: mod,
