@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as threads from 'node:worker_threads';
 import { brotliCompressSync } from 'node:zlib';
 import { c } from 'tar';
@@ -59,6 +60,22 @@ async function readTarStream(stream) {
  */
 function makeName(prefix) {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+}
+
+/**
+ * Stand in for a slow host at the next wait the worker host starts.
+ * @param {(limitMs: number) => number} shorten - Maps its limit to real time.
+ */
+function shortenNextTimer(shorten) {
+  const start = globalThis.setTimeout;
+  jest
+    .spyOn(globalThis, 'setTimeout')
+    .mockImplementationOnce(
+      /** @type {any} */ (
+        (/** @type {() => void} */ callback, /** @type {number} */ limitMs) =>
+          start(callback, shorten(limitMs))
+      ),
+    );
 }
 
 function deferred() {
@@ -423,6 +440,54 @@ describe('sandbox worker lifecycle isolation', () => {
     expect(sandboxWorker._getOwnedSandboxRoots()).toEqual([]);
   });
 
+  it.each([
+    ['keeps a completed result', false],
+    ['stops waiting after a deadline', true],
+  ])(
+    '%s when the worker takes more than five seconds to exit',
+    async (_label, hang) => {
+      const name = makeName('slow-exit');
+      const asset = createFunctionAsset(name, 'done');
+      if (hang) {
+        asset.codeBundle = brotliCompressSync(
+          `globalThis[Symbol.for(${JSON.stringify(
+            getActivityAttemptProtocolSymbol(name),
+          )})] = () => new Promise(() => {});`,
+        ).toString('base64');
+      }
+      seaAssets.set(name, asset);
+      const { default: WharfieFunction } = await import(FUNCTION_IMPORT);
+      const { transportDiagnosticFields } =
+        await import('../../../src/core/runtime/activity-transport-diagnostic.js');
+      const terminate = threads.Worker.prototype.terminate;
+      /** @type {Promise<number> | undefined} */
+      let stopped;
+      jest.spyOn(threads.Worker.prototype, 'terminate').mockImplementationOnce(
+        /** @this {threads.Worker} */
+        function () {
+          // Only a longer limit outlasts this worker.
+          shortenNextTimer((limitMs) => (limitMs > 5_000 ? limitMs : 1));
+          stopped = delay(250).then(() => terminate.call(this));
+          return stopped;
+        },
+      );
+      const outcome = await WharfieFunction.runActivityAttempt(name, {
+        ...startFrame(name),
+        ...(hang ? { deadlineUnixMs: Date.now() + 100 } : {}),
+      }).catch((/** @type {unknown} */ cause) => cause);
+      if (hang) {
+        expect(transportDiagnosticFields(outcome).diagnostic).toMatchObject({
+          category: 'deadline-exceeded',
+          termination: 'timeout',
+        });
+      } else {
+        expect(outcome).toMatchObject({ status: 'completed' });
+      }
+      await stopped;
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it.each(['reject', 'resolve-without-exit', 'timeout'])(
     'withholds closed evidence and scratch until the worker actually exits (%s)',
     async (mode) => {
@@ -442,7 +507,10 @@ describe('sandbox worker lifecycle isolation', () => {
         /** @this {threads.Worker} */
         async function () {
           workers.push(this);
-          if (mode === 'timeout') return new Promise(() => {});
+          if (mode === 'timeout') {
+            shortenNextTimer(() => 1);
+            return new Promise(() => {});
+          }
           if (mode === 'reject')
             throw new Error('private-termination-sentinel');
           return 1;

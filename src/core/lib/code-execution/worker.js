@@ -55,6 +55,11 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
 // and bundle loading. Other attempts keep their combined ready limit.
 const WORKFLOW_WORKER_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
+// A closed transcript only needs its thread to exit. A slow host must not turn
+// that result into an uncertain attempt.
+const ACTIVITY_WORKER_CLOSE_TIMEOUT_MS = 60_000;
+// Any other stop has no result to keep. It must also fit, with the resident's
+// drain, inside the service manager's stop limit.
 const ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS = 5_000;
 const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
 
@@ -425,7 +430,7 @@ function discardSandbox(sandbox) {
 
 /**
  * @param {WorkerState} state - Worker state.
- * @param {{ force?: boolean }} [options] - Termination options.
+ * @param {{ force?: boolean, exitTimeoutMs?: number }} [options] - Termination options.
  * @returns {Promise<void>}
  */
 async function terminateWorkerState(state, options = {}) {
@@ -457,7 +462,7 @@ async function terminateWorkerState(state, options = {}) {
       if (!state.exited) {
         await waitForWorkerOperation(
           state.worker.terminate(),
-          ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS,
+          options.exitTimeoutMs ?? ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS,
         );
       }
       if (!state.exited) throw new WorkerTerminationUnconfirmed();
@@ -554,7 +559,10 @@ function closeVerifiedActivityAttempt(state, id, attempt) {
     frames: [...attempt.frames],
     transcript: attempt.transcript.snapshot(),
   };
-  terminateWorkerState(state, { force: true }).then(
+  terminateWorkerState(state, {
+    force: true,
+    exitTimeoutMs: ACTIVITY_WORKER_CLOSE_TIMEOUT_MS,
+  }).then(
     () => {
       if (state.closingActivityAttempts.get(id) !== attempt) return;
       state.closingActivityAttempts.delete(id);

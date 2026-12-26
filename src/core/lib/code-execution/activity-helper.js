@@ -5,6 +5,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const MAX_REQUEST_BYTES = 64 * 1024;
 const STOP_TIMEOUT_MS = 5_000;
+// Nothing interrupted the attempt, so its handler still gets this result. The
+// leader kills the group itself; a slow host only needs longer to confirm it.
+const CLOSE_TIMEOUT_MS = 60_000;
 
 // A detached group leader, independent of both the JS worker and its host.
 // Only the host writes the lease on stdin. EOF (including a host SIGKILL)
@@ -202,12 +205,14 @@ export function startActivityHelper(request, cwd, beforeStart, interrupted) {
     if (stopping) return;
     stopping = true;
     clearTimeout(budget);
-    until = performance.now() + STOP_TIMEOUT_MS;
+    const allowance =
+      reason === 'interrupted' ? STOP_TIMEOUT_MS : CLOSE_TIMEOUT_MS;
+    until = performance.now() + allowance;
     watchdog = setTimeout(() => {
       child.unref();
       for (const pipe of child.stdio) pipe?.destroy();
       rejectClosed(new Error('Activity helper group exit unconfirmed.'));
-    }, STOP_TIMEOUT_MS);
+    }, allowance);
     lease.end();
   }
 
