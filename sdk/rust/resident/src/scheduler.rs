@@ -56,9 +56,14 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
     let mut db = Ledger::open(root, takeover.is_none())?;
     let service = managed.then(|| Service::claim(root)).transpose()?;
     let epoch = db.acquire(takeover, service.as_ref())?;
+    let status = db.worker_status()?;
+    ensure!(
+        status["epoch"] == epoch,
+        "worker lost coordinator authority"
+    );
     println!(
         "{}",
-        json!({"status":"RUNNING", "epoch":epoch, "concurrency":limit})
+        json!({"status":status["status"], "epoch":epoch, "concurrency":limit})
     );
     // On loss of authority, drop all effect receivers first. The scope
     // then keeps the child deadlines and reaping alive without accepting

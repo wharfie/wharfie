@@ -8,7 +8,7 @@ These records capture product-level decisions that should survive implementation
 | [0002 — One recoverable authoritative coordinator](0002-one-recoverable-active-coordinator.md)                                           | Accepted; automatic replacement amended by 0037    |
 | [0003 — Capability fulfillment, not general IaC](0003-capability-fulfillment.md)                                                         | Accepted                                           |
 | [0004 — One authoritative terminal outcome and explicit effects](0004-logical-outcomes-and-effects.md)                                   | Accepted                                           |
-| [0005 — TypeScript control plane with a component boundary](0005-typescript-and-component-boundary.md)                                   | Accepted; authoring amended by 0051                |
+| [0005 — TypeScript control plane with a component boundary](0005-typescript-and-component-boundary.md)                                   | Accepted; amended by 0051                          |
 | [0006 — One strict version 2 application manifest](0006-strict-v2-app-manifest.md)                                                       | Superseded by 0026                                 |
 | [0007 — Atomic, fenced operation snapshots](0007-atomic-operation-snapshots.md)                                                          | Superseded by 0011                                 |
 | [0008 — Immutable revision, artifact, and deployment-profile identities](0008-immutable-identity-spine.md)                               | Accepted; profile V1 superseded by 0021            |

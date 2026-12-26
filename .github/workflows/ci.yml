@@ -174,9 +174,9 @@ jobs:
           ../../node_modules/.bin/eslint --max-warnings=0 tests/*.mjs
           ../../node_modules/.bin/prettier --check tests/*.mjs
           cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo doc --locked --package wharfie-app --no-deps
-          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo doc --locked --package wharfie-app --package wharfie-resident --no-deps
+          cargo test --locked --workspace --all-features
       - name: run Rust activities against the protocol validator
         working-directory: sdk/rust
         run: |

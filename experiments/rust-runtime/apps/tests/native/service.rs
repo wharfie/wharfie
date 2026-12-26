@@ -49,6 +49,29 @@ fn a_service_recovers_only_its_own_dead_worker_and_drains_on_term() -> Result<()
 }
 
 #[test]
+fn a_crash_during_drain_cannot_restart_dispatch() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let gate = Gate::new()?;
+    app.start("working", "gated", gate.input("once"))?;
+    app.start("later", "fixed", Value::Null)?;
+    let run = ["service", "run", "--concurrency", "1"];
+    let mut first = Resident(app.command(&run).spawn()?);
+    gate.entered(1)?;
+    app.call(&["worker-stop", "--epoch", "1"])?;
+    first.crash()?;
+    gate.release()?;
+    let mut replacement = Resident(app.command(&run).spawn()?);
+    assert!(replacement.exit()?.success());
+    let status = app.call(&["worker-status"])?;
+    assert_eq!(status["status"], "IDLE");
+    assert_eq!(status["epoch"], 2);
+    assert_eq!(app.inspect("working")?["status"], "UNCERTAIN");
+    assert_eq!(app.inspect("later")?["eventCount"], 0);
+    assert_eq!(gate.visits(), "once\n");
+    Ok(())
+}
+
+#[test]
 fn the_unit_pins_the_executable_revision_before_opening_a_store() -> Result<()> {
     let app = Sandbox::new(TYPED)?;
     let unit = app.command(&["service", "unit"]).output()?;

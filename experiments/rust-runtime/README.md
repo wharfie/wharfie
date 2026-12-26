@@ -1,4 +1,10 @@
-# Wharfie Rust resident experiment
+# Rust resident: integration fixtures, JS/TS bridge and Linux comparison
+
+The supported [Node-free Rust host](../../sdk/rust/resident) lives with the
+[Rust SDK](../../docs/guides/rust-applications.md). See its
+[operator guide](../../docs/guides/rust-operations.md) for services, writer
+groups and recovery. The experiment here runs **JavaScript or TypeScript**
+on that resident and compares the three runtime combinations.
 
 Build one executable per application. Run a workflow or a single activity in
 the foreground, or use a persistent worker to process a local SQLite queue.
@@ -22,7 +28,7 @@ in this checkout too:
 
 ```toml
 [dependencies]
-wharfie-resident = { path = "/path/to/wharfie/experiments/rust-runtime/resident" }
+wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident" }
 ```
 
 Then end `main` with `wharfie_resident::run` instead of `App::run`:
@@ -36,7 +42,7 @@ fn main() -> ExitCode {
 The `App` stays the same. The manifest is the `wharfie.app.json` described in
 that guide, except that you may leave out `target` and every `entrypoint`,
 because this program is both. It must declare exactly the activities that the
-program registers. [`apps/src/bin`](apps/src/bin) has three applications.
+program registers. [`apps/src/bin`](apps/src/bin) has integration fixtures.
 
 Build on the platform that will run the program, with Rust and a C compiler for
 SQLite. Node and npm aren't needed. From `experiments/rust-runtime`:
@@ -76,8 +82,7 @@ both kinds of application. These things are particular to Rust applications:
 
 - **An attempt runs the program again**, from the start of `main`. It has an
   empty environment and a private directory that is removed afterwards. Whatever
-  it prints goes to the resident's stderr. It has 30 seconds, and everything in
-  its process group ends with it.
+  it prints goes to the resident's stderr. Keep side effects out of `main`.
 - **Work is claimed only once its process is running.** `run`, `resume` and
   `worker` first rehearse an activity without calling any handler. They start
   nothing if `main` needs an environment variable or prints before `run`. A
@@ -87,20 +92,16 @@ both kinds of application. These things are particular to Rust applications:
   result makes it larger than 1 MiB, the run fails with `activity-not-started`.
 - **The program is the revision.** The revision ID is a hash of the executable
   and its manifest. A copy under any name is the same revision. Any other bytes
-  are a new one, even after stripping or signing, and it refuses the old store.
-  Keep an executable until its runs have finished.
+  are a new one, even after stripping or signing. Keep the executable for recovery.
 - **You can replace the file of a running worker.** On Linux the worker keeps
   using its own file. On macOS it pauses activities until the original program
   is back at that path. Put it there with `mv`, not `cp`, because macOS won't
   run a file that was overwritten in place.
-- **There are no managed writes.** The SDK has no `effects`. The manifest can't
-  declare `schedules`, `webhooks`, `uncertainty` or `timeoutMs`.
 
 ### Settle an activity that outlived its resident
 
-Killing or interrupting the resident doesn't stop an activity that is running.
-It carries on without a time limit and writes to its own file in the data root,
-so that you can still find out how it ended.
+Losing the coordinator does not establish whether an activity finished.
+Its private transcript in the data root may contain a terminal outcome.
 
 After a takeover the run is `UNCERTAIN`, and `inspect` shows its `attemptId`.
 Once the activity has ended, drain the worker and pass the transcript as
@@ -119,9 +120,8 @@ the outcome. A transcript that is cut short, has been altered in a way that
 breaks the protocol or belongs to another attempt is refused. It isn't synced
 to disk, so a power failure can cut it short.
 
-An activity that crashed leaves no usable evidence. Its run stays `UNCERTAIN`
-and other runs carry on. The file still has the input and the logs from before,
-so check what the activity did, then start a new run under another name.
+Without usable evidence a run stays `UNCERTAIN` and retains its writer group.
+See [how to settle unknown outcomes](../../docs/guides/rust-operations.md#protect-writers-and-settle-unknown-outcomes).
 
 Transcripts contain inputs, logs and results. The resident deletes each one
 when its outcome is committed, and leaves the others for you to delete. If it is
@@ -415,12 +415,12 @@ Repurposing the ID within that run is a conflict.
   and replies. The protocol reserves stdout. The start and subsequent transcript
   are each limited to 1 MiB, with at most 512 frames including the start,
   a 5 MiB evidence file limit and a 30-second child deadline.
-- `resident/src/scheduler.rs` runs one coordinator with 1–32 activity slots (default 2).
+- [The scheduler](../../sdk/rust/resident/src/scheduler.rs) runs one coordinator with 1–32 activity slots (default 2).
   Each turn can fire one due timer and claim one ready activity. Timers
   still fire at capacity, and ready successors go to the back of the queue.
   It polls SQLite at most 200 ms apart while idle. Only physical attempts
   use worker threads.
-- `resident/src/ledger.rs` stores bound requests, events, authority, an indexed pending
+- [The ledger](../../sdk/rust/resident/src/ledger.rs) stores bound requests, events, authority, an indexed pending
   queue and delivery receipts in `$WHARFIE_DATA_ROOT/rust-demo/app-<id>.sqlite3`.
   A `BEGIN IMMEDIATE` transaction guards each claim or mutation. `STARTED`
   commits before an activity gets its input. Completion checks both the epoch and the run's event
@@ -437,7 +437,7 @@ Repurposing the ID within that run is a conflict.
 
 `resident` is a library, and both kinds of application use the same ledger,
 scheduler and operator commands. A `Host` supplies the rest: `src/worker.rs`
-starts Node, and `resident/src/native.rs` starts the program itself. The latter
+starts Node, and [the Rust host](../../sdk/rust/resident/src/native.rs) starts the program itself. The latter
 derives the same run, plan, step and attempt IDs as Wharfie's JavaScript.
 
 Keep the original binary for recovery. Schema v4 binds each app database to
@@ -502,7 +502,8 @@ The [Linux CI job](../../.github/workflows/ci.yml) uses Rust 1.100.1 and runs
 everything below. For Rust applications, only the last command needs Node:
 
 ```sh
-cargo test --locked --release --package resident-apps --package wharfie-resident -- --include-ignored
+cargo test --locked --release --manifest-path ../../sdk/rust/Cargo.toml --package wharfie-resident
+cargo test --locked --release --package resident-apps -- --include-ignored
 cargo build --locked --package resident-apps
 node --test apps/identity.test.mjs
 ```
@@ -725,10 +726,7 @@ wait IDs and returned their respective outputs.
 
 ## Scope
 
-This is a trusted local experiment with one coordinator per app per data
-root. Its private control store is separate from Wharfie's production ledgers,
-application state and LMDB snapshots. The experimental SQLite destination
-has its own receipt format. Takeover is explicit. Workflow-managed effects,
-other effect adapters, external activity packages, supervised helpers,
-automatic retries, cancellation, recurring schedules, webhooks, service
-management and distributed failover are outside this subset.
+The JS/TS bridge experiment uses one coordinator per app per data root.
+The resident's SQLite databases and receipts are separate from Node-hosted
+ledgers, application state and LMDB snapshots. The bridge does not model the
+full Node builder, external activity packages or distributed failover.

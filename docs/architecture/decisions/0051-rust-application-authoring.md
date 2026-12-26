@@ -15,7 +15,13 @@ Support Rust alongside TypeScript/JavaScript. Maintain the SDK, a working
 example, the author guide and end-to-end tests in this repository. Keep one
 workflow model and one packaged operator interface, `<app> wharfie …`.
 
-The default host is Node. Cargo produces a target-specific executable.
+Support **Node-free Rust** as a first-class runtime. Cargo builds an executable
+with the [resident](../../../sdk/rust/resident), SQLite and the application.
+Neither building it nor running it requires Node. The executable bytes and
+embedded manifest identify the revision. The [operator guide](../../guides/rust-operations.md)
+describes how to keep work running and recover it on one trusted host.
+
+The default host for the package builder is Node. Cargo produces a target-specific executable.
 The builder validates the executable and [JSON manifest](../../guides/native-applications.md)
 without running the program, then translates the entrypoints into the existing
 v4 application model. The revision covers the program bytes and adapters.
@@ -43,9 +49,11 @@ to maintaining an SDK or compiler for every language.
   Stop it at its timer, change the file and resume. Require the original
   observation, exactly two attempts and a replay that needs no input file.
   Each host uses its own store and recovery commands.
-- **Keep the [Rust resident](../../../experiments/rust-runtime/README.md)
-  experimental.** Its SQLite store is bound to one exact revision. Do not
-  switch an existing installation between hosts. Changing the default needs
-  evidence for storage compatibility, recovery across revisions, service
-  upgrades and rollback, operator and workflow parity, and the
-  [Linux comparison](../../../ROADMAP.md#in-parallel-measure-the-rust-resident).
+- **Test the Node-free contract independently.** Block Node and npm on Linux
+  x64, Linux arm64 and macOS arm64. Build an external Cargo consumer from the
+  guide, relocate its executable and exercise its CLI, mapper, worker and replay.
+  Exercise crash recovery under a real systemd user manager on Linux.
+- **Keep storage host-specific.** A shared protocol doesn't make SQLite and
+  the Node host's stores interchangeable. Never switch hosts under a live or
+  retained run. The [JS/TS bridge and Linux comparison](../../../experiments/rust-runtime/README.md)
+  evaluate a separate question: hosting JavaScript on the Rust resident.

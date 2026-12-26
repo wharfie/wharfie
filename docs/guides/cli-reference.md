@@ -9,6 +9,7 @@ operates durable work from source. In a packaged executable, ordinary arguments
 belong to your application. `<app> wharfie …` selects its operator commands.
 
 - [Create an app](#create-an-app), [package it](#package-the-app) or [package a native program](native-applications.md).
+- [Build a Rust executable without Node](rust-applications.md) and use the [Rust resident operator commands](rust-operations.md). The commands below describe the Node host.
 - [Start a workflow](#start-a-durable-workflow), [trigger one from a webhook](workflow-webhooks.md), or [run a local resident](#run-a-local-resident).
 - [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).

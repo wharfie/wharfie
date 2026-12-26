@@ -4,11 +4,12 @@
 
 Wharfie turns a TypeScript, JavaScript or Rust CLI into an executable you can share.
 Run it with ordinary arguments, or give it a workflow and let a trusted Linux
-server keep that work running after you disconnect. The builder uses Node;
-the person running the executable doesn't need Node or your source tree.
+server keep that work running after you disconnect. The recipient needs
+neither Node nor your source tree.
 
-**Writing Rust?** Start with the [Rust guide](docs/guides/rust-applications.md)
-in a development checkout. The published preview below is for JS/TS.
+**Writing Rust?** [Build and run with Cargo alone](docs/guides/rust-applications.md)
+or package Rust alongside JavaScript with the Node builder. Both hosts are
+supported in the development checkout. The published preview below is for JS/TS.
 
 [Documentation](https://docs.wharfie.dev/) · [Published preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.17) · [CI](https://github.com/wharfie/wharfie/actions/workflows/ci.yml)
 
@@ -57,8 +58,9 @@ the [published preview](ROADMAP.md#release-state).
 
 - [Bring an existing JS or TS CLI](docs/guides/existing-cli.md) with `wharfie app init` and optionally add a one-step workflow.
 - [Package a native program](docs/guides/native-applications.md) with `wharfie.app.json`, including Rust activities alongside JS/TS.
+- [Operate a Node-free Rust service](docs/guides/rust-operations.md) with the same executable you use locally.
 - [Inspect work and schedules](docs/guides/operator-status.md) with `status` or [check an unattended worker](docs/guides/operator-status.md#check-an-unattended-worker) with `doctor`.
 - [Back up and restore a stopped packaged app](docs/guides/backup-restore.md), [drain work before an update](docs/guides/graceful-updates.md), or [roll back a deployment](docs/guides/remote-recovery.md#roll-back-a-settled-deployment).
 
-Checkout experiments (not generally available): [Rust resident and Linux comparison](experiments/rust-runtime/README.md)
+Checkout experiments: [JS/TS on the Rust resident and Linux runtime comparison](experiments/rust-runtime/README.md)
 · [Trusted-node proof on one host](docs/guides/trusted-node-proof.md).

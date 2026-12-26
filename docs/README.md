@@ -21,8 +21,8 @@ was never published. Use the exact version or source commit when reporting resul
 | -------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Build a CLI, share it, and keep it running         | [Recipient preview](guides/recipient-preview.md)                                                |
 | Install the builder or matching AWS companion      | [Installation](guides/installation.md)                                                          |
-| Write a JS or TS application                      | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
-| Write a Rust application (development)             | [Rust SDK and worked example](guides/rust-applications.md)                                     |
+| Write a JS or TS application                       | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
+| Write a Rust application (development)             | [Rust SDK and worked example](guides/rust-applications.md)                                      |
 | Inspect and recover a crashed cloud deployment     | [Remote recovery](guides/remote-recovery.md)                                                    |
 | Operate an existing Linux service                  | [Single-host developer preview](guides/developer-preview.md)                                    |
 | Look up source and packaged commands (development) | [CLI and runtime reference](guides/cli-reference.md)                                            |
@@ -63,7 +63,7 @@ Use the [contributor toolchain](../contributing/contributing.md) and rebuild
 the application to get new packaged commands. `wharfie app` and `wharfie ops`
 run on the builder; `<app> wharfie …` runs the embedded operator.
 
-- [Write an application in Rust](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo, then package them with the checkout's Node builder.
+- [Write an application in Rust](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo. [Operate the Node-free executable](guides/rust-operations.md) or package it with the checkout's Node builder.
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
 - [Package a native program](guides/native-applications.md) — describe a compiled Rust, C or Go program in `wharfie.app.json` and ship one executable, with optional durable steps and no JavaScript. SDK authors can use the [activity protocol](guides/native-activity-protocol.md).
 - [Start a workflow from a webhook](guides/workflow-webhooks.md) — authenticate a POST and retry the same delivery after a lost reply.
@@ -76,9 +76,8 @@ run on the builder; `<app> wharfie …` runs the embedded operator.
 - [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.
 
 **Checkout experiments (not generally available):** try the
-[Rust resident experiment](../experiments/rust-runtime/README.md) and its
+[JS/TS bridge to the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and its
 [Linux comparison](../experiments/rust-runtime/README.md#paired-linux-proof),
-[run a Rust application without Node](../experiments/rust-runtime/README.md#run-a-rust-application-without-node)
 or [run the trusted-node proof](guides/trusted-node-proof.md). The latter
 uses separate processes on one host. None of them is part of the published
 preview; see the [roadmap](../ROADMAP.md) for the evidence still needed before

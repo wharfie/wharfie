@@ -28,21 +28,9 @@ wharfie-resident = {{ path = {json.dumps(str(SDK / 'resident'))} }}
 """
     )
     guide = (SDK.parents[1] / "docs/guides/rust-applications.md").read_text()
-    source = guide.split("```rust\n", 1)[1].split("```", 1)[0]
-    source = source.replace("    App::new()", "    let app = App::new()").replace(
-        '\n        .run()', ';\n    wharfie_resident::run(app, include_str!("app.json"))'
-    )
-    (project / "src/main.rs").write_text(source)
-    (project / "src/app.json").write_text(json.dumps({
-        "kind": "wharfie.native-app", "schemaVersion": 1,
-        "app": {"id": "count-words"},
-        "cli": {"durable": {"workflow": "words"}},
-        "activities": {"count": {"uncertainty": "read-only"}},
-        "workflows": {"words": {"steps": [
-            {"kind": "activity", "id": "total", "activity": "count",
-             "input": {"kind": "workflow-input"}},
-        ]}},
-    }))
+    for language, filename in [("rust", "main.rs"), ("json", "app.json")]:
+        example = guide.split(f"```{language}\n", 1)[1].split("```", 1)[0]
+        (project / "src" / filename).write_text(example)
     subprocess.run(
         ["cargo", "build", "--offline", "--release"], cwd=project, check=True,
         env={**os.environ, "CARGO_TARGET_DIR": str(project / "target")},

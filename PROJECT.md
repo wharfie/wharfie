@@ -59,8 +59,8 @@ Wharfie should provide:
 
 - TypeScript/JavaScript and Rust authoring with one workflow model and a shared operator interface;
 - a normal local CLI experience before any deployment is required;
-- portable application executables, currently built by the npm-distributed Node
-  toolchain with Node SEA; a standalone self-hosting builder remains future work;
+- portable application executables built with Cargo for Node-free Rust applications
+  or the Node SEA toolchain for Node-hosted applications;
 - durable single-node execution with an inspectable run, invocation, attempt, and effect ledger;
 - schedules, workflows, retries, cancellation, intervention, and recovery;
 - a trusted-node mesh with explicit enrollment, capability-aware placement, and fenced leases;
@@ -123,9 +123,9 @@ Provisioning must use normal credential chains, preview mutations, distinguish m
 
 ### Language boundary
 
-TypeScript/JavaScript and [Rust](docs/guides/rust-applications.md) are first-class ways to write an application. Rust authors can implement the CLI, durable argument mapper and typed activities without writing JavaScript. Cargo builds the program; Wharfie validates and packages it. Both paths use the same workflow definitions, revision pinning, fencing and rules for uncertain outcomes.
+TypeScript/JavaScript and [Rust](docs/guides/rust-applications.md) are first-class ways to write an application. Rust authors can implement the CLI, durable argument mapper and typed activities without writing JavaScript. Both paths use the same workflow definitions, revision pinning, fencing and rules for uncertain outcomes.
 
-Node remains the default host and owns orchestration. It starts a fresh process for each native activity attempt over the versioned activity protocol. A native activity has no managed effect API. The [Node-free Rust resident](experiments/rust-runtime/README.md) is a separate experiment with a smaller feature set. [ADR 0051](docs/architecture/decisions/0051-rust-application-authoring.md) defines the support boundary and release criteria.
+The [Node-free Rust resident](sdk/rust/resident) is a fully supported orchestration host. Cargo links the application, resident and SQLite into one executable without Node at build time or runtime. Node remains the default host for the package builder and supports mixed-language applications. Each host starts a fresh process for each native activity attempt over the versioned activity protocol. [ADR 0051](docs/architecture/decisions/0051-rust-application-authoring.md) defines host responsibilities and release criteria.
 
 ## Design principles
 

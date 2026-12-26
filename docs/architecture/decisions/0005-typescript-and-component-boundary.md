@@ -4,7 +4,8 @@
 
 **Amended 2026-12-26 by [0051](0051-rust-application-authoring.md):** Rust
 joins TypeScript/JavaScript for application authoring. Native activities can
-run as one subprocess per attempt. Node remains the default orchestration host.
+run as one subprocess per attempt. The Rust resident supports Node-free
+orchestration. Node remains the package builder's default host.
 
 ## Context
 
