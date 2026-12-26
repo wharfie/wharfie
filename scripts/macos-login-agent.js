@@ -141,6 +141,9 @@ export function renderMacOSLoginAgent(options, createTemporary) {
       ? ''
       : `  access)
     [ "$#" -eq 1 ] && [ "\${XPC_SERVICE_NAME-}" = ${quote(`${label}.access`)} ] || refuse
+    target="./access.\${digest%% *}.json"
+    [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
+    /bin/rm -f "$target"
     system=$(/usr/bin/sw_vers -buildVersion) || refuse
     answer=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
     report=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
@@ -149,9 +152,8 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     ${run} "$binary" ${accessCheck.map(quote).join(' ')} >"$answer" || result=$?
     printf '{"schemaVersion":1,"kind":"wharfie.macos-access-check","job":"%s","artifactDigest":"%s","osBuild":"%s","observedAt":%s000,"exitCode":%s,"permissions":' \\
       "$XPC_SERVICE_NAME" "\${digest%% *}" "$system" "$(/bin/date +%s)" "$result" >"$report"
-    if [ -s "$answer" ]; then /bin/cat "$answer" >>"$report"; else echo null >>"$report"; fi
+    if [ "$result" -eq 0 ] && [ -s "$answer" ]; then /bin/cat "$answer" >>"$report"; else echo null >>"$report"; fi
     echo '}' >>"$report"
-    target="./access.\${digest%% *}.json"
     [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
     /bin/mv -f "$report" "$target"
     exit "$result"

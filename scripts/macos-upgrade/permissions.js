@@ -6,28 +6,51 @@ import { isFresh } from './worker-state.js';
  * @typedef {{name: string, installed: Access, candidate: Access, changed: string[], recheck: boolean}} PermissionReview
  */
 
+const ACCESS_REPORT_KEYS = new Set([
+  'schemaVersion',
+  'kind',
+  'job',
+  'artifactDigest',
+  'osBuild',
+  'observedAt',
+  'exitCode',
+  'permissions',
+]);
+
 /**
  * Read one answer recorded by the profile's `.access` job. It describes that
  * job, those bytes, that macOS build and that moment. Nothing else implies it.
  * @param {string} name - Permission named by the application.
  * @param {Record<string, any> | null | undefined} report - Null when no check has run, undefined when unreadable.
- * @param {{label: string, digest: string, osBuild: string, now: number}} scope - Expected check.
+ * @param {{label: string, digest: string, osBuild: string, now: number, notBefore?: number}} scope - Expected check.
  * @returns {Access} - Observed or explicitly unknown access.
  */
 export function readAccess(name, report, scope) {
   const unanswered = { answer: null, observedAt: null };
   if (report === null) return { status: 'missing', ...unanswered };
   if (
-    report?.schemaVersion !== 1 ||
+    !report ||
+    typeof report !== 'object' ||
+    Array.isArray(report) ||
+    Object.keys(report).length !== ACCESS_REPORT_KEYS.size ||
+    Object.keys(report).some((key) => !ACCESS_REPORT_KEYS.has(key)) ||
+    report.schemaVersion !== 1 ||
     report.kind !== 'wharfie.macos-access-check' ||
     report.job !== `${scope.label}.access` ||
     report.artifactDigest !== scope.digest ||
+    typeof report.osBuild !== 'string' ||
+    !/^[0-9A-Za-z]+$/.test(report.osBuild) ||
     !Number.isSafeInteger(report.observedAt)
   )
     return { status: 'unverified', ...unanswered };
   const { observedAt, permissions } = report;
   const answer =
-    permissions && Object.hasOwn(permissions, name) ? permissions[name] : null;
+    permissions &&
+    typeof permissions === 'object' &&
+    !Array.isArray(permissions) &&
+    Object.hasOwn(permissions, name)
+      ? permissions[name]
+      : null;
   if (
     report.exitCode !== 0 ||
     !['granted', 'denied', 'unknown'].includes(answer)
@@ -36,7 +59,9 @@ export function readAccess(name, report, scope) {
   return {
     // An old answer stays visible, but it says nothing about access now.
     status:
-      report.osBuild === scope.osBuild && isFresh(observedAt, scope.now)
+      report.osBuild === scope.osBuild &&
+      isFresh(observedAt, scope.now) &&
+      (scope.notBefore === undefined || observedAt >= scope.notBefore)
         ? answer
         : 'stale',
     answer,

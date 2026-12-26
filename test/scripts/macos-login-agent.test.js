@@ -330,6 +330,88 @@ itOnMac(
 );
 
 itOnMac(
+  'clears stale answers before an access check and ignores stdout on failure',
+  () => {
+    const options = fixture();
+    const app = join(options.directory, 'app');
+    const answer = join(options.directory, 'answer');
+    const codeFile = join(options.directory, 'code');
+    const hangFile = join(options.directory, 'hang');
+    const killFile = join(options.directory, 'kill');
+    writeFileSync(
+      app,
+      `#!/bin/sh
+if [ -f ./kill ]; then kill -KILL $$; fi
+if [ -f ./hang ]; then exec /bin/sleep 2; fi
+/bin/cat ./answer
+read -r code <./code
+exit "$code"
+`,
+      { mode: 0o700 },
+    );
+    execFileSync('/usr/bin/codesign', ['--sign', '-', app]);
+    const digest = createHash('sha256').update(readFileSync(app)).digest('hex');
+    const { launcher } = prepareMacOSLoginAgent({
+      ...options,
+      artifactIds: [
+        createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
+      ],
+      accessCheck: ['check-access'],
+    });
+    const report = join(options.directory, `access.${digest}.json`);
+    const runAccess = (timeout = 5000) =>
+      spawnSync('/bin/sh', [launcher, 'access'], {
+        env: { XPC_SERVICE_NAME: `${options.label}.access` },
+        timeout,
+      });
+
+    // Establish a valid granted answer first.
+    writeFileSync(codeFile, '0\n');
+    writeFileSync(answer, '{"calendar":"granted"}');
+    expect(runAccess().status).toBe(0);
+    expect(JSON.parse(readFileSync(report, 'utf8')).permissions).toEqual({
+      calendar: 'granted',
+    });
+
+    // A failed check ignores stdout and writes a valid null-permissions report.
+    writeFileSync(codeFile, '1\n');
+    writeFileSync(
+      answer,
+      'null,"exitCode":0,"permissions":{"calendar":"granted"}',
+    );
+    expect(runAccess().status).toBe(1);
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({
+      exitCode: 1,
+      permissions: null,
+    });
+
+    // Re-establish a granted answer, then kill the child mid-check:
+    // the report must record the nonzero signal exit with null permissions.
+    writeFileSync(codeFile, '0\n');
+    writeFileSync(answer, '{"calendar":"granted"}');
+    expect(runAccess().status).toBe(0);
+    writeFileSync(killFile, '');
+    expect(runAccess().status).not.toBe(0);
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({
+      permissions: null,
+    });
+    expect(JSON.parse(readFileSync(report, 'utf8')).exitCode).not.toBe(0);
+    rmSync(killFile);
+
+    // Re-establish a granted answer, then interrupt the launcher mid-flight:
+    // the previous answer must already be gone.
+    writeFileSync(answer, '{"calendar":"granted"}');
+    expect(runAccess().status).toBe(0);
+    expect(existsSync(report)).toBe(true);
+    writeFileSync(hangFile, '');
+    const interrupted = runAccess(250);
+    expect(interrupted.status).not.toBe(0);
+    expect(existsSync(report)).toBe(false);
+    expect(readdirSync(join(options.directory, 'tmp'))).toEqual([]);
+  },
+);
+
+itOnMac(
   'renders an existing profile again to admit a second executable without touching it',
   () => {
     const options = fixture();

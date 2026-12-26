@@ -1,11 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { validateArtifactRecordObservation } from '../../src/core/runtime/artifact-record.js';
-import { inspectArtifactBytes } from '../../src/core/runtime/packaged-artifact.js';
+import { createSha256Id } from '../../src/core/runtime/content-id.js';
+import { hashDescriptor } from './files.js';
 import { check, Refusal } from './issues.js';
 import { readEmbeddedIdentity } from './sea.js';
 
 /**
- * @typedef {{artifactId: string, revisionId: string, revision: Readonly<import('../../src/core/runtime/application-revision.js').ApplicationRevision>, record: import('../../src/core/runtime/artifact-record.js').ArtifactRecord, signature: import('./tools.js').Signature}} Release
+ * @typedef {{artifactId: string, revisionId: string, recordDigest: string, revision: Readonly<import('../../src/core/runtime/application-revision.js').ApplicationRevision>, record: import('../../src/core/runtime/artifact-record.js').ArtifactRecord, signature: import('./tools.js').Signature}} Release
  * @typedef {{reader: import('./files.js').FileReader, tools: import('./tools.js').SystemTools}} Inspection
  */
 
@@ -15,21 +16,31 @@ import { readEmbeddedIdentity } from './sea.js';
  * @param {string} executable - Retained private copy.
  * @param {string} recordPath - Its package record.
  * @param {import('./files.js').FileReader} reader - Stable reads.
- * @returns {Promise<Pick<Release, 'record'|'revision'>>} - Verified package.
+ * @returns {Promise<Pick<Release, 'record'|'recordDigest'|'revision'>>} - Verified package.
  */
 async function identify(executable, recordPath, reader) {
-  reader.observe(executable);
-  const observation = await inspectArtifactBytes(executable);
-  const { architecture, revision, runtime } = await (async () => {
-    try {
-      return reader.open(executable, {}, readEmbeddedIdentity);
-    } catch {
-      throw new Refusal('artifact-unsupported');
-    }
-  })();
+  const { observation, architecture, revision, runtime } = reader.open(
+    executable,
+    {},
+    (fd, size) => {
+      const observed = hashDescriptor(fd, size);
+      try {
+        return { observation: observed, ...readEmbeddedIdentity(fd, size) };
+      } catch (error) {
+        if (error instanceof Refusal && error.code === 'changed-during-check')
+          throw error;
+        throw new Refusal('artifact-unsupported');
+      }
+    },
+  );
+  const recordBytes = reader.bytes(recordPath);
+  const recordDigest = createSha256Id({ prefix: 'file', payload: recordBytes });
   let record;
   try {
-    record = validateArtifactRecordObservation(reader.json(recordPath), {
+    const parsed = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(recordBytes),
+    );
+    record = validateArtifactRecordObservation(parsed, {
       observation,
       revision,
     });
@@ -46,7 +57,7 @@ async function identify(executable, recordPath, reader) {
       architecture === process.arch,
     'target-mismatch',
   );
-  return { record, revision };
+  return { record, recordDigest, revision };
 }
 
 /**
@@ -57,7 +68,7 @@ async function identify(executable, recordPath, reader) {
  */
 export async function inspectRelease(planned, profile, { reader, tools }) {
   const { executable } = planned;
-  const { record, revision } = await identify(
+  const { record, recordDigest, revision } = await identify(
     executable,
     planned.record,
     reader,
@@ -88,6 +99,7 @@ export async function inspectRelease(planned, profile, { reader, tools }) {
   return {
     artifactId: record.artifactId,
     revisionId: record.revisionId,
+    recordDigest,
     revision,
     record,
     signature,
@@ -100,8 +112,7 @@ export async function inspectRelease(planned, profile, { reader, tools }) {
  * @returns {Promise<{digest: string, requirement: string | null}>} - Bytes and any signing requirement.
  */
 export async function inspectHelper(path, { reader, tools }) {
-  reader.observe(path, { system: true });
-  const { artifactId } = await inspectArtifactBytes(path);
+  const { artifactId } = reader.hash(path, { system: true });
   return {
     digest: artifactId,
     requirement: tools.readSignature(path)?.requirement ?? null,

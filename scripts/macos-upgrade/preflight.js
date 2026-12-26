@@ -6,7 +6,6 @@ import {
   createCanonicalJsonSha256Id,
   createSha256Id,
 } from '../../src/core/runtime/content-id.js';
-import { inspectArtifactBytes } from '../../src/core/runtime/packaged-artifact.js';
 import { renderMacOSLoginAgent } from '../macos-login-agent.js';
 import {
   compareCalendars,
@@ -53,20 +52,15 @@ function bindingId(value) {
 }
 
 /**
- * @param {Record<string, any>} report - Report fields that one clearance covers.
+ * @param {Record<string, any>} report - Complete report fields covered by one clearance.
  * @returns {string} - Identity of this exact result.
  */
-function preflightId({
-  step,
-  cleared,
-  observedAt,
-  bindingId: binding,
-  worker,
-}) {
+function preflightId(report) {
+  const { preflightId: _ignored, ...body } = report;
   return createCanonicalJsonSha256Id({
     domain: 'wharfie:macos-upgrade-preflight:v1',
     prefix: 'wmp1',
-    value: { step, cleared, observedAt, binding, worker },
+    value: body,
   });
 }
 
@@ -136,6 +130,9 @@ async function inspectJobs(plan, profile, { reader, tools, issues }) {
   ];
   const rows = [];
   const digests = [];
+  const ownedPaths = new Set(profile.jobs.keys());
+  /** @type {Set<string>} */
+  const claimedLabels = new Set();
   for (const [index, { plist, loaded }] of plan.otherJobs.entries()) {
     const subject = `otherJobs[${index}]`;
     const found = await issues.attempt(subject, 'job-unverified', () => {
@@ -146,6 +143,8 @@ async function inspectJobs(plan, profile, { reader, tools, issues }) {
           plist,
           loaded,
           owned: profile.jobs.values(),
+          ownedPaths,
+          claimedLabels,
           paths,
         }),
       };
@@ -188,16 +187,29 @@ async function inspectHelpers(plan, { issues, ...inspection }) {
 /**
  * @param {string | undefined} path - Saved replace report.
  * @param {FileReader} reader - Stable reads.
+ * @param {number} now - Current review time.
  * @returns {Record<string, any>} - Intact, cleared replace result.
  */
-function readPrevious(path, reader) {
+function readPrevious(path, reader, now) {
   const report = reader.json(path ?? '', { secret: true });
   check(
     report.schemaVersion === 1 &&
       report.kind === 'wharfie.macos-upgrade-preflight' &&
+      report.authority === 'none' &&
       report.step === 'replace' &&
       report.cleared === true &&
+      Array.isArray(report.issues) &&
+      report.issues.length === 0 &&
+      Number.isSafeInteger(report.observedAt) &&
+      report.observedAt <= now &&
       report.worker &&
+      typeof report.worker === 'object' &&
+      !Array.isArray(report.worker) &&
+      Number.isSafeInteger(report.worker.admissionVersion) &&
+      report.worker.admissionVersion >= 0 &&
+      typeof report.worker.pausedRevisionId === 'string' &&
+      Number.isSafeInteger(report.worker.observedAt) &&
+      report.worker.observedAt <= report.observedAt &&
       report.preflightId === preflightId(report),
     'previous-review-invalid',
   );
@@ -291,7 +303,7 @@ export async function runPreflight(input, dependencies = {}) {
       'executable-unexpected',
       async () => {
         const { mode, nlink } = reader.observe(binary, { secret: true });
-        const { artifactId } = await inspectArtifactBytes(binary);
+        const { artifactId } = reader.hash(binary, { secret: true });
         if (expected)
           check(
             artifactId === expected.artifactId &&
@@ -339,24 +351,24 @@ export async function runPreflight(input, dependencies = {}) {
         ? {
             artifactId: release.artifactId,
             revisionId: release.revisionId,
-            requirement: release.signature.requirement,
+            recordDigest: release.recordDigest,
+            signature: release.signature,
           }
         : null,
     ),
   });
 
+  // Take the time after the slow reads, so they cannot hide stale evidence.
+  const observedAt = now();
   /** @type {Record<string, any> | undefined} */
   let previous;
   if (step === 'handoff') {
     previous = await issues.attempt('previous', 'previous-review-invalid', () =>
-      readPrevious(input.previousPath, reader),
+      readPrevious(input.previousPath, reader, observedAt),
     );
     if (previous && previous.bindingId !== binding)
       issues.add('changed-since-review', 'previous');
   }
-
-  // Take the time after the slow reads, so they cannot hide stale evidence.
-  const observedAt = now();
   /** @type {Omit<import('./worker-state.js').WorkerFacts, 'startup'> | null} */
   let worker = null;
   let startup = null;
@@ -389,6 +401,7 @@ export async function runPreflight(input, dependencies = {}) {
     const access = (
       /** @type {import('./plan.js').PlannedRelease} */ planned,
       /** @type {import('./release.js').Release} */ release,
+      /** @type {number | undefined} */ notBefore,
     ) => {
       const digest = hexDigest(release.artifactId);
       /** @type {Record<string, any> | null | undefined} */
@@ -397,6 +410,7 @@ export async function runPreflight(input, dependencies = {}) {
         try {
           report = reader.json(join(directory, `access.${digest}.json`), {
             secret: true,
+            maxBytes: 64 * 1024,
           });
         } catch (error) {
           report =
@@ -404,16 +418,23 @@ export async function runPreflight(input, dependencies = {}) {
               ? null
               : undefined;
         }
-      const scope = { label, digest, osBuild: deployed.osBuild };
+      const scope = { label, digest, osBuild: deployed.osBuild, notBefore };
       return {
         required: planned.permissions,
         read: (/** @type {string} */ name) =>
           readAccess(name, report, { ...scope, now: observedAt }),
       };
     };
+    // A handoff answer must come from after replacement was cleared (truncating
+    // to whole seconds to match `date +%s`), so a fast rollback cannot reuse an
+    // earlier grant.
+    const candidateNotBefore =
+      step === 'handoff' && previous
+        ? Math.floor(previous.worker.observedAt / 1000) * 1000
+        : undefined;
     const reviewed = reviewPermissions({
-      installed: access(plan.installed, releases.installed),
-      candidate: access(plan.candidate, releases.candidate),
+      installed: access(plan.installed, releases.installed, undefined),
+      candidate: access(plan.candidate, releases.candidate, candidateNotBefore),
       changed: [
         'executable-bytes',
         ...(changes?.designatedRequirement === 'changed'
@@ -440,6 +461,7 @@ export async function runPreflight(input, dependencies = {}) {
   const cleared = issues.items.length === 0;
   const evidence = [
     worker?.observedAt,
+    startup?.observedAt,
     ...(step === 'handoff'
       ? permissions.map((row) => row.candidate.observedAt)
       : []),

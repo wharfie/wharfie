@@ -135,6 +135,7 @@ export function wrapMachO(blob) {
   segment.writeUInt32LE(0x19, 0);
   segment.writeUInt32LE(152, 4);
   segment.write('NODE_SEA', 8, 'latin1');
+  segment.writeBigUInt64LE(BigInt(blob.length), 32);
   segment.writeBigUInt64LE(BigInt(start), 40);
   segment.writeBigUInt64LE(BigInt(blob.length), 48);
   segment.writeUInt32LE(1, 64);
