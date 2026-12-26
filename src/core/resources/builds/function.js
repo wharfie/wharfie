@@ -1,4 +1,5 @@
 import { getAsset } from '../../lib/node-sea.js';
+import { importModuleNamespace } from '../../lib/module-namespace.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -610,12 +611,14 @@ class Function {
       ? this.entrypoint.path
       : path.resolve(this.entrypoint.path);
 
-    // CJS: require() exists. ESM: use dynamic import().
+    // CJS: require() exists. ESM: import via a static-import wrapper so an
+    // exported `then` is never treated as a promise resolver.
     const handler =
       typeof require === 'function'
         ? // eslint-disable-next-line import/no-dynamic-require, no-undef
           require(entryPath)
-        : await import(pathToFileURL(entryPath).href);
+        : (await importModuleNamespace(pathToFileURL(entryPath).href))
+            .namespace;
 
     const candidate = this.entrypoint.export
       ? handler?.[this.entrypoint.export]

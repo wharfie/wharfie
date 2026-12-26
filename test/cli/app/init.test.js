@@ -442,23 +442,36 @@ test.each(['$work', 'étiquette'])(
 );
 
 test.each([
-  'export async function then(input) { return input; }',
-  'export const then = async (input) => input;',
-  'async function next(input) { return input; }\nexport { next as then };',
+  ['export async function then(input) { return input; }', true],
+  ['export const then = async (input) => input;', true],
+  [
+    'async function next(input) { return input; }\nexport { next as then };',
+    false,
+  ],
+  ["export const then = 'plain-value';", false],
 ])(
-  'refuses an entry that import() would treat as a promise: %s',
-  async (text) => {
+  'accepts an entry that exports then: %s',
+  async (text, isDirectFunction) => {
     write(
       'cli.js',
-      `${source}\nexport function toDurableInput() {}\n${text}\n`,
+      `export function main(argv = process.argv) { console.log(argv.slice(2)); }\nexport function toDurableInput(args) { return { name: args[0] }; }\n${text}\n`,
     );
-    for (const options of [{}, { durable: 'then' }, { print: true }]) {
-      await expect(initApp(options, cwd)).rejects.toThrow(
-        /exports then.*Rename/,
-      );
+    await expect(initApp({ print: true }, cwd)).resolves.toMatchObject({
+      id: 'label-maker',
+      main: './cli.js',
+    });
+    if (isDirectFunction) {
+      await initApp({ durable: 'then' }, cwd);
+      const loaded = await loadApp({ dir: cwd });
+      expect(loaded.manifest.activities.task.entrypoint.export).toBe('then');
+      const revision = await compileApplicationRevision({
+        appDir: loaded.appDir,
+        manifest: loaded.manifest,
+      });
+      expect(revision.contract.activities.task.entrypoint.export).toBe('then');
     }
-    expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
   },
+  60_000,
 );
 
 test('refuses incomplete or ambiguous workflow handoffs', async () => {

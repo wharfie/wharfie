@@ -4,6 +4,10 @@ import { pathToFileURL } from 'node:url';
 import { prepareApplicationRevision } from './compile-application-revision.js';
 import { loadApp } from './load-app.js';
 import {
+  boxModuleNamespace,
+  importModuleNamespace,
+} from '../../core/lib/module-namespace.js';
+import {
   assertSourceRuntimeResolution,
   getManifestActivityNames,
   getManifestWorkflowNames,
@@ -103,7 +107,9 @@ export async function loadPreparedDurableCliModule(execution) {
   /** @type {unknown} */
   let importError;
   try {
-    moduleLike = await import(pathToFileURL(entrypointPath).href);
+    moduleLike = (
+      await importModuleNamespace(pathToFileURL(entrypointPath).href)
+    ).namespace;
   } catch (error) {
     importFailed = true;
     importError = error;
@@ -120,7 +126,7 @@ export async function loadPreparedDurableCliModule(execution) {
     throw verificationError;
   }
   if (importFailed) throw importError;
-  return /** @type {Record<string, any>} */ (moduleLike);
+  return /** @type {Record<string, any>} */ (boxModuleNamespace(moduleLike));
 }
 
 export default loadPreparedDurableExecution;

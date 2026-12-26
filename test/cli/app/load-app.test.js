@@ -623,4 +623,39 @@ describe('Wharfie app loader', () => {
     expect(thrown.message).toMatch(/app\.resources is not supported/i);
     expect(thrown.message).not.toContain(secret);
   });
+
+  it('loads wharfie.app.js cleanly even when it exports a function named then', async () => {
+    await writeModule(
+      'export async function then() {}\nexport default ' +
+        JSON.stringify(makeValidSource(), null, 2) +
+        ';\n',
+    );
+    const loaded = await Promise.race([
+      loadApp({ dir: appDir }),
+      new Promise((_resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('loadApp hung on thenable manifest module')),
+          2_000,
+        );
+        timer.unref();
+      }),
+    ]);
+    expect(loaded.manifest.app.id).toBe('portable-app');
+  });
+
+  it('rejects wharfie.app.js without a default export even when it exports then', async () => {
+    await writeModule('export async function then() {}\n');
+    await expect(
+      Promise.race([
+        loadApp({ dir: appDir }),
+        new Promise((_resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error('loadApp hung on thenable manifest module')),
+            2_000,
+          );
+          timer.unref();
+        }),
+      ]),
+    ).rejects.toThrow(/must default-export one schemaVersion 4 app definition/);
+  });
 });

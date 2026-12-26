@@ -299,10 +299,6 @@ supported. Runtime-computed specifiers, native `require` aliases,
 are rejected because they could load host files that are absent from the
 portable artifact. This is a portability rule, not a hostile-code sandbox.
 
-The CLI module and activity modules can't export the name `then`, including
-through `export *`. JavaScript's `import()` treats such a module as a promise
-and may never finish loading it. Modules they import can still use the name.
-
 Activity exports use `(input, runtime)`, rather than the former `(event,
 context)` convention. `runtime.caller.metadata` carries caller-supplied JSON
 metadata separately from `input`, while `runtime.invocation` supplies immutable
