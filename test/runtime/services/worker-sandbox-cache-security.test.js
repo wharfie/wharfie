@@ -268,6 +268,16 @@ describe('worker sandbox cache security', () => {
     );
     const before = sandboxWorker._getOwnedSandboxRoots();
 
+    // A permanently invalid archive must not become a retryable worker
+    // shortage and hold the serial resident on this activation forever.
+    await expect(
+      sandboxWorker.bootActivityWorker(name, codeString, {
+        externalsTar: archive,
+        externalBundleDigest,
+      }),
+    ).rejects.toThrow(/unsupported entry type|symbolic link/i);
+    expect(sandboxWorker._getOwnedSandboxRoots()).toEqual(before);
+
     const attempt = sandboxWorker.runActivityAttemptInSandbox(
       name,
       codeString,

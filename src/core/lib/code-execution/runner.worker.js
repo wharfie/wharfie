@@ -990,6 +990,9 @@ if (!isMainThread && !workerInitialization.handlerInstalled && parentPort) {
       await openActivityAttempt(msg);
     }
   });
+  // Only this trusted runner is loaded so far. The host withholds the bundle
+  // until it sees this message, so a missing one proves no app code was read.
+  parentPort.postMessage({ kind: 'activity-runner-online' });
 }
 
 export default () => {};

@@ -25,6 +25,7 @@ import {
   recordUnconfirmedTermination,
 } from '../../runtime/activity-transport-diagnostic.js';
 import {
+  ActivityWorkerStartError,
   localActivityWorkerGuard,
   WorkerTerminationUnconfirmed,
 } from '../../runtime/activity-worker-guard.js';
@@ -50,6 +51,9 @@ const require = createRequire(import.meta.url);
 // --- bundle-isolated workers + response routing ---
 let nextId = 1;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+// Packaged workflows allow this much time separately for thread startup
+// and bundle loading. Other attempts keep their combined ready limit.
+const WORKFLOW_WORKER_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS = 5_000;
 const ACTIVITY_WORKER_TERMINATION_TIMEOUT_MS = 5_000;
 const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
@@ -65,6 +69,8 @@ const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
  * @property {import('./activity-helper.js').ActivityHelper | null} helper - One private process group, held until confirmed gone.
  * @property {Map<number, PendingActivityAttempt>} activityAttempts - Framed Activity Protocol attempts awaiting completion.
  * @property {Map<number, PendingActivityAttempt>} closingActivityAttempts - Terminal attempts kept until their dedicated worker exits.
+ * @property {Promise<void>} online - Settles once the trusted runner answers, or fails, before any bundle is sent.
+ * @property {boolean} bundleSent - Whether application code may have reached this worker.
  * @property {number} activeExecutions - Number of active framed attempt calls.
  * @property {boolean} destroyRequested - Whether to terminate once idle.
  * @property {boolean} terminating - Whether termination has started.
@@ -457,13 +463,19 @@ async function terminateWorkerState(state, options = {}) {
       if (!state.exited) throw new WorkerTerminationUnconfirmed();
     } catch (error) {
       if (!state.exited) {
-        state.guard?.abort(new WorkerTerminationUnconfirmed());
         state.worker.unref();
+        if (state.bundleSent) {
+          state.guard?.abort(new WorkerTerminationUnconfirmed());
+        } else {
+          // The runner never received application code or the scratch path.
+          // Don't retain one extracted archive per retry waiting for exit.
+          await discardSandbox(state.sandbox);
+        }
         throw error;
       }
     }
-    // Only the exit listener disposes of the worker's scratch. A filesystem
-    // error cannot invalidate a closed transcript or mask a transport failure.
+    // A filesystem error cannot invalidate a closed transcript or mask a
+    // transport failure.
     await state.disposalPromise;
   })();
   await state.terminationPromise;
@@ -1559,6 +1571,18 @@ function ensureWorker(name, codeString, sandbox) {
     stdout: true,
     stderr: true,
   });
+  const online = new Promise((resolve, reject) => {
+    // Nothing else can post here yet: the bundle is sent only after this.
+    w.once('message', (message) => {
+      if (message?.kind === 'activity-runner-online') resolve(undefined);
+      else reject(new Error('The activity runner sent an invalid greeting.'));
+    });
+    w.once('error', reject);
+    w.once('exit', () =>
+      reject(new Error('The activity runner exited while starting.')),
+    );
+  });
+  online.catch(() => {}); // The caller may stop waiting first.
   /** @type {WorkerState} */
   const state = {
     key,
@@ -1570,6 +1594,8 @@ function ensureWorker(name, codeString, sandbox) {
     helper: null,
     activityAttempts: new Map(),
     closingActivityAttempts: new Map(),
+    online,
+    bundleSent: false,
     activeExecutions: 0,
     destroyRequested: false,
     terminating: false,
@@ -1908,7 +1934,9 @@ async function materializeExternalBundle(externalsTar) {
  * @property {AbortSignal} [signal] - Optional host cancellation signal.
  * @property {(frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>} [onComponentFrame] - Optional ordered host component-frame sink. Resolution acknowledges the frame.
  * @property {(request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>} [handleEffect] - Optional trusted host managed-effect handler. Once dispatched it must eventually settle after signal abort; the attempt retains its lifetime until it does.
- * @property {number} [readyTimeoutMs] - Maximum private-wrapper startup time.
+ * @property {BootedActivityWorker} [booted] - Worker started ahead of a durable claim. Consumed by this attempt.
+ * @property {number} [bootTimeoutMs] - Maximum trusted-runner startup time when booting ahead of a claim.
+ * @property {number} [readyTimeoutMs] - Maximum time to load the bundle and report readiness.
  * @property {number} [cancellationGraceMs] - Cooperative cancellation grace before worker termination.
  */
 
@@ -1933,12 +1961,13 @@ function validateActivityAttemptCancellationGrace(value) {
 }
 
 /**
- * @param {unknown} value - Candidate wrapper-ready timeout duration.
- * @returns {number} - Valid positive finite ready timeout.
+ * @param {'bootTimeoutMs'|'readyTimeoutMs'} name - Startup phase being bounded.
+ * @param {unknown} value - Candidate startup timeout duration.
+ * @param {number} fallback - Default for this dispatch path and phase.
+ * @returns {number} - Valid positive finite timeout.
  */
-function validateActivityAttemptReadyTimeout(value) {
-  const timeout =
-    value === undefined ? DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS : value;
+function validateActivityAttemptStartupTimeout(name, value, fallback) {
+  const timeout = value === undefined ? fallback : value;
   if (
     typeof timeout !== 'number' ||
     !Number.isSafeInteger(timeout) ||
@@ -1946,10 +1975,194 @@ function validateActivityAttemptReadyTimeout(value) {
     timeout > MAX_TIMER_DELAY_MS
   ) {
     throw new TypeError(
-      `readyTimeoutMs must be a positive safe integer no greater than ${MAX_TIMER_DELAY_MS}.`,
+      `${name} must be a positive safe integer no greater than ${MAX_TIMER_DELAY_MS}.`,
     );
   }
   return timeout;
+}
+
+/**
+ * Wait for the trusted runner without sending it application code.
+ * @param {WorkerState} state - New one-shot worker.
+ * @param {number} timeoutMs - Startup allowance.
+ * @param {AbortSignal} [signal] - Host stop before any dispatch.
+ */
+async function waitForActivityRunner(state, timeoutMs, signal) {
+  if (signal?.aborted) throw signal.reason;
+  /** @type {(() => void) | undefined} */
+  let stop;
+  try {
+    await waitForWorkerOperation(
+      signal
+        ? Promise.race([
+            state.online,
+            new Promise((_resolve, reject) => {
+              stop = () => reject(signal.reason);
+              signal.addEventListener('abort', stop, { once: true });
+            }),
+          ])
+        : state.online,
+      timeoutMs,
+    );
+  } finally {
+    if (stop) signal?.removeEventListener('abort', stop);
+  }
+}
+
+/**
+ * Create the isolated sandbox and worker for one physical attempt. This does
+ * not evaluate the bundle: extraction writes only its external package files,
+ * and the worker has received nothing but the trusted runner's own source.
+ * @param {string} name - Declared activity logical ID.
+ * @param {string} codeString - Exact bundled activity source.
+ * @param {Pick<ActivityAttemptSandboxOptions, 'externalsTar'|'externalBundleDigest'> & {beforeClaim?: boolean}} options - Frozen external bundle and whether worker startup can be retried.
+ * @param {number} openedAt - Monotonic time for diagnostics.
+ * @returns {Promise<{state: WorkerState, sandbox: Sandbox}>} - Idle worker holding one active execution.
+ */
+async function openActivityWorker(
+  name,
+  codeString,
+  { externalsTar, externalBundleDigest: expectedDigest, beforeClaim },
+  openedAt,
+) {
+  // A physical attempt gets an isolated sandbox/worker even for identical
+  // bundle bytes. This makes host-enforced Worker.terminate() precisely scoped.
+  const isolationId = randomUUID();
+  let materializedExternals;
+  let externalBundleDigest;
+  try {
+    materializedExternals = await materializeExternalBundle(externalsTar);
+    externalBundleDigest = getExternalBundleDigest(materializedExternals);
+    if (
+      expectedDigest !== undefined &&
+      expectedDigest !== externalBundleDigest
+    ) {
+      throw new Error(
+        'External bundle digest does not match externalsTar bytes.',
+      );
+    }
+  } catch (error) {
+    throw recordTransportFailure(
+      error instanceof Error
+        ? error
+        : new Error('Activity bundle preparation failed.', { cause: error }),
+      'sandbox-setup-failed',
+      { openedAt },
+    );
+  }
+  for (;;) {
+    /** @type {Sandbox} */
+    let sandbox;
+    try {
+      sandbox = await ensureSandboxForName(
+        name,
+        codeString,
+        materializedExternals,
+        externalBundleDigest,
+        { isolationId },
+      );
+    } catch (error) {
+      if (error instanceof SandboxPreparationInvalidatedError) continue;
+      throw recordTransportFailure(
+        error instanceof Error
+          ? error
+          : new Error('Activity sandbox preparation failed.', { cause: error }),
+        'sandbox-setup-failed',
+        { openedAt },
+      );
+    }
+
+    try {
+      const state = ensureWorker(name, codeString, sandbox);
+      if (!state) continue;
+      state.activeExecutions += 1;
+      return { state, sandbox };
+    } catch (error) {
+      const failure = recordTransportFailure(
+        new Error('Activity worker startup failed.', { cause: error }),
+        'worker-start-failed',
+        { openedAt },
+      );
+      detachSandbox(sandbox);
+      await discardSandbox(sandbox);
+      if (beforeClaim) throw new ActivityWorkerStartError(failure);
+      throw failure;
+    }
+  }
+}
+
+/**
+ * Stop a worker that never received a bundle or scratch path.
+ * @param {WorkerState} state - Unused worker.
+ */
+async function releaseActivityWorker(state) {
+  state.activeExecutions -= 1;
+  await terminateWorkerState(state, { force: true }).catch(() => {});
+}
+
+/**
+ * @typedef BootedActivityWorker
+ * @property {(name: string, codeString: string) => {state: WorkerState, sandbox: Sandbox} | null} take - Transfer the worker to one attempt, or null if no longer usable.
+ * @property {() => Promise<void>} release - Stop the worker unless an attempt took it.
+ */
+
+/**
+ * Start the worker for one attempt before the caller records that the attempt
+ * exists. Only worker startup and interrupted waits are retryable. Leave
+ * sandbox preparation failures to the ordinary recorded attempt.
+ * @param {string} name - Declared activity logical ID.
+ * @param {string} codeString - Exact bundled activity source.
+ * @param {Pick<ActivityAttemptSandboxOptions, 'externalsTar'|'externalBundleDigest'|'signal'|'bootTimeoutMs'>} [options] - Startup inputs.
+ * @returns {Promise<BootedActivityWorker>} - One unused worker.
+ */
+async function bootActivityWorker(name, codeString, options = {}) {
+  const timeoutMs = validateActivityAttemptStartupTimeout(
+    'bootTimeoutMs',
+    options.bootTimeoutMs,
+    WORKFLOW_WORKER_STARTUP_TIMEOUT_MS,
+  );
+  if (options.signal?.aborted) {
+    throw new ActivityWorkerStartError(options.signal.reason);
+  }
+  const opened = await openActivityWorker(
+    name,
+    codeString,
+    { ...options, beforeClaim: true },
+    performance.now(),
+  );
+  try {
+    await waitForActivityRunner(opened.state, timeoutMs, options.signal);
+  } catch (cause) {
+    await releaseActivityWorker(opened.state);
+    throw new ActivityWorkerStartError(cause);
+  }
+  const activityKey = getActivityKey(name, codeString);
+  let taken = false;
+  return Object.freeze({
+    take: (
+      /** @type {string} */ takenName,
+      /** @type {string} */ takenCode,
+    ) => {
+      if (taken || getActivityKey(takenName, takenCode) !== activityKey) {
+        throw new Error('A booted activity worker belongs to one attempt.');
+      }
+      const { state } = opened;
+      // Error detaches a worker immediately, even if exit is still pending.
+      // Exit and explicit termination also remove it from the registry. A
+      // closed coordinator must not send code to this worker either; opening
+      // a replacement repeats that check. Leave an unused one to release().
+      if (workers.get(state.key) !== state || state.guard?.signal.aborted) {
+        return null;
+      }
+      taken = true;
+      return opened;
+    },
+    release: async () => {
+      if (taken) return;
+      taken = true;
+      await releaseActivityWorker(opened.state);
+    },
+  });
 }
 
 /**
@@ -1968,12 +2181,13 @@ async function runActivityAttemptInSandbox(
   startFrame,
   {
     externalsTar,
-    externalBundleDigest: expectedDigest,
+    externalBundleDigest,
     env = {},
     entrypointSymbol,
     signal,
     onComponentFrame,
     handleEffect,
+    booted,
     readyTimeoutMs,
     cancellationGraceMs,
   } = /** @type {ActivityAttemptSandboxOptions} */ ({}),
@@ -2009,7 +2223,13 @@ async function runActivityAttemptInSandbox(
   }
 
   const grace = validateActivityAttemptCancellationGrace(cancellationGraceMs);
-  const readyTimeout = validateActivityAttemptReadyTimeout(readyTimeoutMs);
+  const readyTimeout = validateActivityAttemptStartupTimeout(
+    'readyTimeoutMs',
+    readyTimeoutMs,
+    booted
+      ? WORKFLOW_WORKER_STARTUP_TIMEOUT_MS
+      : DEFAULT_ACTIVITY_WORKER_READY_TIMEOUT_MS,
+  );
   const transcript = new ActivityProtocolTranscriptValidator();
   const start = transcript.acceptHostFrame(startFrame);
   if (start.type !== 'start') {
@@ -2024,72 +2244,15 @@ async function runActivityAttemptInSandbox(
   }
 
   const openedAt = performance.now();
-  // A physical attempt gets an isolated sandbox/worker even for identical
-  // bundle bytes. This makes host-enforced Worker.terminate() precisely scoped.
-  const isolationId = randomUUID();
-  let materializedExternals;
-  let externalBundleDigest;
-  try {
-    materializedExternals = await materializeExternalBundle(externalsTar);
-    externalBundleDigest = getExternalBundleDigest(materializedExternals);
-    if (
-      expectedDigest !== undefined &&
-      expectedDigest !== externalBundleDigest
-    ) {
-      throw new Error(
-        'External bundle digest does not match externalsTar bytes.',
-      );
-    }
-  } catch (error) {
-    throw recordTransportFailure(
-      error instanceof Error
-        ? error
-        : new Error('Activity bundle preparation failed.', { cause: error }),
-      'sandbox-setup-failed',
-      { openedAt },
-    );
-  }
-  /** @type {Sandbox} */
-  let sb;
-  /** @type {WorkerState} */
-  let state;
-  for (;;) {
-    try {
-      sb = await ensureSandboxForName(
-        name,
-        codeString,
-        materializedExternals,
-        externalBundleDigest,
-        { isolationId },
-      );
-    } catch (error) {
-      if (error instanceof SandboxPreparationInvalidatedError) continue;
-      throw recordTransportFailure(
-        error instanceof Error
-          ? error
-          : new Error('Activity sandbox preparation failed.', { cause: error }),
-        'sandbox-setup-failed',
-        { openedAt },
-      );
-    }
-
-    try {
-      const candidate = ensureWorker(name, codeString, sb);
-      if (!candidate) continue;
-      state = candidate;
-      state.activeExecutions += 1;
-      break;
-    } catch (error) {
-      const failure = recordTransportFailure(
-        new Error('Activity worker startup failed.', { cause: error }),
-        'worker-start-failed',
-        { openedAt },
-      );
-      detachSandbox(sb);
-      await discardSandbox(sb);
-      throw failure;
-    }
-  }
+  // A booted worker that exited while idle never received a bundle either.
+  const { state, sandbox: sb } =
+    booted?.take(name, codeString) ??
+    (await openActivityWorker(
+      name,
+      codeString,
+      { externalsTar, externalBundleDigest },
+      openedAt,
+    ));
 
   const id = nextId++;
   /** @type {PendingActivityAttempt | null} */
@@ -2173,6 +2336,7 @@ async function runActivityAttemptInSandbox(
       }
 
       try {
+        state.bundleSent = true;
         state.worker.postMessage(
           {
             kind: 'activity-attempt-open',
@@ -2272,7 +2436,7 @@ async function destroyWorker(name, codeString, externalBundleDigest) {
 
 /**
  * Invalidate cached/preparing sandboxes, terminate their workers, and wait
- * for bounded disposal. A worker detached for shutdown owns its root until exit.
+ * for bounded disposal. A worker sent a bundle owns its root until exit.
  * @returns {Promise<void>}
  */
 async function clearSandboxCache() {
@@ -2310,6 +2474,7 @@ async function clearSandboxCache() {
 }
 
 export default {
+  bootActivityWorker,
   runActivityAttemptInSandbox,
   getExternalBundleDigest,
   _destroyWorker: destroyWorker,

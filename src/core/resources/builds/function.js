@@ -65,8 +65,15 @@ import { normalizeExternalDependencies } from './lib/resolve-externals.js';
  * @property {AbortSignal} [signal] - Optional host cancellation signal.
  * @property {(frame: Readonly<Record<string, any>>) => unknown | Promise<unknown>} [onComponentFrame] - Optional ordered host component-frame sink. Resolution acknowledges the frame.
  * @property {(request: Readonly<Record<string, any>>, options: {signal: AbortSignal}) => unknown | Promise<unknown>} [handleEffect] - Optional trusted host managed-effect handler. Once dispatched it must eventually settle after options.signal aborts; the attempt retains its lifetime until it does.
+ * @property {import('../../lib/code-execution/worker.js').BootedActivityWorker} [booted] - Worker started before this attempt was recorded.
  * @property {number} [readyTimeoutMs] - Maximum time for the one-shot worker to load its private wrapper.
  * @property {number} [cancellationGraceMs] - Cooperative cancellation grace before the one-shot worker is terminated.
+ */
+
+/**
+ * @typedef BootedActivityAttempt
+ * @property {(startFrame: unknown, options?: ActivityAttemptRunOptions) => Promise<Readonly<import('../../runtime/activity-attempt.js').ActivityAttemptEvidence>>} run - Run the single attempt this worker was started for.
+ * @property {() => Promise<void>} release - Stop the worker if it was never used.
  */
 
 /**
@@ -462,6 +469,7 @@ class Function {
             ? { onComponentFrame: options.onComponentFrame }
             : {}),
           ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.booted !== undefined ? { booted: options.booted } : {}),
           ...(options.readyTimeoutMs !== undefined
             ? { readyTimeoutMs: options.readyTimeoutMs }
             : {}),
@@ -561,6 +569,36 @@ class Function {
       startFrame,
       options,
     );
+  }
+
+  /**
+   * Start the worker for one packaged attempt without giving it the activity
+   * bundle. The caller can then record the attempt, or safely try again after
+   * an `ActivityWorkerStartError`. Always release the result.
+   * @param {string} name - Declared activity ID.
+   * @param {{signal?: AbortSignal, bootTimeoutMs?: number}} [options] - Host stop and startup allowance.
+   * @returns {Promise<BootedActivityAttempt>} - Worker for exactly one attempt.
+   */
+  static async bootActivityAttempt(name, options = {}) {
+    const bundle = await Function.readPackagedBundle(name);
+    const { functionCodeString, externalsTar, externalBundleDigest } =
+      validatePreparedBundle(bundle);
+    const booted = await worker.bootActivityWorker(name, functionCodeString, {
+      ...(externalsTar && externalsTar.length > 0 ? { externalsTar } : {}),
+      externalBundleDigest,
+      ...options,
+    });
+    return Object.freeze({
+      run: (
+        /** @type {unknown} */ startFrame,
+        /** @type {ActivityAttemptRunOptions} */ runOptions = {},
+      ) =>
+        Function.runPreparedActivityAttempt(name, bundle, startFrame, {
+          ...runOptions,
+          booted,
+        }),
+      release: booted.release,
+    });
   }
 
   /**
