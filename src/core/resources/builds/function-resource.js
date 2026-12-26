@@ -421,10 +421,10 @@ class FunctionResource extends BuildResource {
     }
     await promises.chmod(FunctionResource.TEMP_ASSET_PATH, 0o700);
     const inputs = this.captureBuildInputs();
-    const [codeBlob, bundledExternals] = await Promise.all([
-      this.esbuild(inputs),
-      this.bundleExternals(inputs),
-    ]);
+    // Compile before installing, so code that can't compile never leaves an
+    // install running after this attempt has failed.
+    const codeBlob = await this.esbuild(inputs);
+    const bundledExternals = await this.bundleExternals(inputs);
     const hasDeclaredExternals = inputs.external.length > 0;
     if (
       hasDeclaredExternals &&

@@ -2,9 +2,11 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { once } from 'node:events';
 
 import BuildResource from '../../../src/core/resources/builds/build-resource.js';
 import BuildResourceGroup from '../../../src/core/resources/builds/build-resource-group.js';
+import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
 import Reconcilable from '../../../src/core/resources/reconcilable.js';
 
 class DelayedBuildResource extends BuildResource {
@@ -91,8 +93,11 @@ describe('build steps that fail for good', () => {
       await expect(run.mock.results[0].value).rejects.toBe(failure);
     }
     expect(build.attempt).toHaveBeenCalledTimes(3);
-    expect(signature.attempt).not.toHaveBeenCalled();
-    expect(publish.attempt).not.toHaveBeenCalled();
+    // Waiting steps give up at once instead of spending their own retries.
+    for (const { resource, attempt } of [signature, publish]) {
+      expect(attempt).not.toHaveBeenCalled();
+      expect(resource._reconcileErrors).toEqual([]);
+    }
   });
 
   it('releases waiting steps when a dependency fails before its first attempt', async () => {
@@ -111,20 +116,65 @@ describe('build steps that fail for good', () => {
     expect(signature.attempt).not.toHaveBeenCalled();
   });
 
-  it('lets running steps finish before reporting a failure', async () => {
+  it('waits for every step, then reports the first failure and not the first member', async () => {
     jest.spyOn(console, 'trace').mockImplementation(() => {});
-    const failure = new Error('bad source');
-    const build = step('build', () => {
+    const failure = new Error('cannot save status');
+    const build = step('build', () => {});
+    build.resource._pre_reconcile = async () => {
       throw failure;
+    };
+    const download = step('download', () => {
+      throw new Error('download failed later');
     });
-    const download = step('download', async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    const copy = step('copy', async () => {
+      await new Promise((resolve) => setImmediate(resolve));
     });
 
     await expect(
-      group(build.resource, download.resource).reconcile(),
+      group(download.resource, build.resource, copy.resource).reconcile(),
     ).rejects.toBe(failure);
-    expect(download.resource.isStable()).toBe(true);
+    expect(download.attempt).toHaveBeenCalledTimes(3);
+    expect(copy.resource.isStable()).toBe(true);
+  });
+
+  it('leaves no install running after an activity fails to compile', async () => {
+    jest.spyOn(console, 'trace').mockImplementation(() => {});
+    const failure = new Error('bad source');
+    const activity = new FunctionResource({
+      name: 'work',
+      properties: {
+        functionName: 'work',
+        entrypoint: { path: '/app/work.js', export: 'work' },
+        buildTarget: {
+          nodeVersion: '24.13.1',
+          platform: 'darwin',
+          architecture: 'arm64',
+        },
+        external: [{ name: 'some-package', version: '1.0.0' }],
+      },
+    });
+    activity._MAX_RETRIES = 3;
+    activity._MAX_RETRY_TIMEOUT_SECONDS = 0;
+    /** @type {(value?: unknown) => void} */
+    let finishInstalls = () => {};
+    const slowNetwork = new Promise((resolve) => {
+      finishInstalls = resolve;
+    });
+    let installing = 0;
+    jest.spyOn(activity, 'esbuild').mockRejectedValue(failure);
+    jest.spyOn(activity, 'bundleExternals').mockImplementation(async () => {
+      installing++;
+      await slowNetwork;
+      installing--;
+      return { externalsTar: '', receipt: null };
+    });
+
+    try {
+      await expect(group(activity).reconcile()).rejects.toBe(failure);
+      expect(installing).toBe(0);
+    } finally {
+      finishInstalls();
+    }
   });
 
   it('still waits for a dependency that recovers on a retry', async () => {
@@ -138,6 +188,13 @@ describe('build steps that fail for good', () => {
       () => expect(build.resource.isStable()).toBe(true),
       [build.resource],
     );
+    // Look at the dependency after its first failure, before it recovers.
+    signature.resource._pre_reconcile = async () => {
+      await once(
+        build.resource.getEmitter(),
+        Reconcilable.Events.WHARFIE_ERROR,
+      );
+    };
 
     await group(signature.resource, build.resource).reconcile();
     expect(build.attempt).toHaveBeenCalledTimes(2);
