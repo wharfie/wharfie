@@ -1275,6 +1275,7 @@ async function auditBehaviorModuleGraph(snapshotAppDir, manifest) {
     try {
       result = await esbuild({
         absWorkingDir: snapshotAppDir,
+        tsconfigRaw: '{}',
         entryPoints: [path.join(snapshotAppDir, entrypoint.logicalPath)],
         write: false,
         bundle: true,

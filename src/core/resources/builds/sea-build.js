@@ -1,6 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   constants as fsConstants,
@@ -160,7 +168,12 @@ function canonicalizeInlineSourceMap(
     let canonicalized = 0;
     sourceMap.sources = sourceMap.sources.map(
       (/** @type {string} */ source) => {
-        const absoluteSource = resolve(sourceBase, source);
+        let absoluteSource = resolve(sourceBase, source);
+        try {
+          absoluteSource = realpathSync(absoluteSource);
+        } catch {
+          // Synthetic entry sources do not exist on disk.
+        }
         const relativeSource = relative(canonicalRoot, absoluteSource);
         if (
           relativeSource === '' ||
@@ -184,6 +197,115 @@ function canonicalizeInlineSourceMap(
     'base64',
   );
   return bundle.slice(0, start) + encoded + bundle.slice(end);
+}
+
+const INPUT_SOURCE_MAP_JS_EXTENSIONS = new Set([
+  '',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.jsx',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.tsx',
+]);
+
+const INPUT_SOURCE_MAP_DIRECTIVE_PATTERN = /\/[/*][@#]\s*sourceMappingURL=/u;
+
+/**
+ * Prevent esbuild's inline sourcemap generator from reading external `.map`
+ * files referenced by `sourceMappingURL` comments in input modules.
+ * @returns {import('esbuild').Plugin} - Input sourcemap comment neutralizer.
+ */
+function createStripInputSourceMapCommentsPlugin() {
+  /** @type {import('esbuild').Plugin} */
+  return {
+    name: 'wharfie-strip-input-source-map-comments',
+    setup(buildContext) {
+      buildContext.onLoad(
+        { filter: /(?:^|[/\\])[^./\\]+$|\.[cm]?[jt]sx?$/iu, namespace: 'file' },
+        async (args) => {
+          if (args.path.endsWith('.worker.js')) return null;
+          const extension = extname(args.path).toLowerCase();
+          if (!INPUT_SOURCE_MAP_JS_EXTENSIONS.has(extension)) return null;
+          const contents = await promises.readFile(args.path, 'utf8');
+          if (!INPUT_SOURCE_MAP_DIRECTIVE_PATTERN.test(contents)) return null;
+          const { parse: parseJavaScript } = await import('@babel/parser');
+          /** @type {import('@babel/parser').ParserPlugin[]} */
+          const basePlugins = [
+            'decoratorAutoAccessors',
+            'explicitResourceManagement',
+            'importAttributes',
+          ];
+          if (extension === '.jsx' || extension === '.tsx') {
+            basePlugins.push('jsx');
+          }
+          if (['.cts', '.mts', '.ts', '.tsx'].includes(extension)) {
+            basePlugins.push('typescript');
+          }
+          let ast;
+          for (const decoratorPlugin of /** @type {const} */ ([
+            'decorators',
+            'decorators-legacy',
+          ])) {
+            try {
+              ast = parseJavaScript(contents, {
+                allowAwaitOutsideFunction: true,
+                allowReturnOutsideFunction: true,
+                plugins: [...basePlugins, decoratorPlugin],
+                sourceType: 'unambiguous',
+              });
+              break;
+            } catch {
+              // Retry with legacy decorator syntax before failing closed.
+            }
+          }
+          if (!ast) {
+            return {
+              errors: [
+                {
+                  text: 'Cannot neutralize sourceMappingURL directive in unparseable module.',
+                },
+              ],
+            };
+          }
+          const comments = (ast.comments ?? []).filter(
+            (comment) =>
+              typeof comment.start === 'number' &&
+              typeof comment.end === 'number' &&
+              /^[@#]\s*sourceMappingURL=/u.test(comment.value),
+          );
+          if (!comments.length) return null;
+          let sanitized = contents;
+          for (const comment of comments.sort(
+            (left, right) => right.start - left.start,
+          )) {
+            sanitized =
+              sanitized.slice(0, comment.start) +
+              sanitized
+                .slice(comment.start, comment.end)
+                .replace(/[^\r\n]/gu, ' ') +
+              sanitized.slice(comment.end);
+          }
+          /** @type {import('esbuild').Loader} */
+          const loader =
+            extension === '.tsx'
+              ? 'tsx'
+              : extension === '.jsx'
+                ? 'jsx'
+                : ['.ts', '.mts', '.cts'].includes(extension)
+                  ? 'ts'
+                  : 'js';
+          return {
+            contents: sanitized,
+            loader,
+            resolveDir: dirname(args.path),
+          };
+        },
+      );
+    },
+  };
 }
 
 /**
@@ -1390,8 +1512,9 @@ class SeaBuild extends BaseResource {
       ...(this.get('volumeBoundSupervision', false)
         ? { banner: { js: VOLUME_SUPERVISION_BANNER } }
         : {}),
-      // Aliases resolve here, never beside a caller's tsconfig.json.
+      // Aliases resolve here, never through any ambient tsconfig.json or jsconfig.json.
       absWorkingDir: this.get('resolveDir'),
+      tsconfigRaw: '{}',
       write: false,
       bundle: true,
       platform: 'node',
@@ -1400,7 +1523,10 @@ class SeaBuild extends BaseResource {
       sourcemap: 'inline',
       target: `node${nodeVersion}`,
       logLevel: 'silent',
-      plugins: providerBoundaryPlugins,
+      plugins: [
+        ...providerBoundaryPlugins,
+        createStripInputSourceMapCommentsPlugin(),
+      ],
       external: ['esbuild', 'node-gyp/bin/node-gyp.js', 'lmdb'],
       alias: {
         [WHARFIE_PUBLIC_APP_SPECIFIER]: getWharfiePublicAppEntrypoint(),

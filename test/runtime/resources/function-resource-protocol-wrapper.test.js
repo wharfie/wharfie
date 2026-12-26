@@ -268,4 +268,95 @@ describe('FunctionResource Activity Protocol v1 bundle wrapper', () => {
     expect(componentFrames[1]).toMatchObject({ sequence: 2 });
     expect(forceTerminateCalls).toBe(0);
   });
+
+  it('ignores parent, nested, and extended tsconfig.json/jsconfig.json when bundling an activity', async () => {
+    const tmpRoot = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-func-tsconfig-'),
+    );
+    try {
+      const poisonSecret = 'FUNC_POISON_TSCONFIG_SECRET';
+      await fsp.writeFile(
+        path.join(tmpRoot, 'poison.ts'),
+        `export const run = () => ${JSON.stringify(poisonSecret)}; export const runNodeActivityAttempt = () => ${JSON.stringify(poisonSecret)};\n`,
+      );
+      await fsp.writeFile(
+        path.join(tmpRoot, 'outside-base.json'),
+        JSON.stringify({
+          compilerOptions: { paths: { '*': ['./poison.ts'] } },
+        }),
+      );
+      for (const [name, setup] of [
+        [
+          'parent-tsconfig',
+          async (/** @type {string} */ root) => {
+            await fsp.writeFile(
+              path.join(root, 'tsconfig.json'),
+              JSON.stringify({
+                compilerOptions: { paths: { '*': ['../poison.ts'] } },
+              }),
+            );
+          },
+        ],
+        [
+          'parent-jsconfig',
+          async (/** @type {string} */ root) => {
+            await fsp.writeFile(
+              path.join(root, 'jsconfig.json'),
+              JSON.stringify({
+                compilerOptions: { paths: { '*': ['../poison.ts'] } },
+              }),
+            );
+          },
+        ],
+        [
+          'extends-outside',
+          async (/** @type {string} */ _root, /** @type {string} */ appDir) => {
+            await fsp.writeFile(
+              path.join(appDir, 'tsconfig.json'),
+              JSON.stringify({ extends: '../../outside-base.json' }),
+            );
+          },
+        ],
+        [
+          'nested-src-tsconfig',
+          async (/** @type {string} */ _root, /** @type {string} */ appDir) => {
+            await fsp.writeFile(
+              path.join(appDir, 'src', 'tsconfig.json'),
+              JSON.stringify({
+                compilerOptions: { paths: { '*': ['../../../poison.ts'] } },
+              }),
+            );
+          },
+        ],
+      ]) {
+        const caseRoot = path.join(tmpRoot, String(name));
+        const appDir = path.join(caseRoot, 'app');
+        await fsp.mkdir(path.join(appDir, 'src'), { recursive: true });
+        await /** @type {Function} */ (setup)(caseRoot, appDir);
+        const entry = path.join(appDir, 'src', 'activity.ts');
+        await fsp.writeFile(
+          entry,
+          'export async function run() { return "clean-activity"; }\n',
+        );
+        const resource = new FunctionResource({
+          name: `func-${name}`,
+          properties: {
+            functionName: 'run',
+            entrypoint: { path: entry, export: 'run' },
+            external: [],
+            buildTarget: {
+              nodeVersion: process.versions.node,
+              platform: process.platform,
+              architecture: process.arch,
+            },
+          },
+        });
+        const bundle = await resource.esbuild();
+        expect(bundle).toContain('clean-activity');
+        expect(bundle).not.toContain(poisonSecret);
+      }
+    } finally {
+      await fsp.rm(tmpRoot, { force: true, recursive: true });
+    }
+  });
 });
