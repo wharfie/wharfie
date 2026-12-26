@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
@@ -352,6 +353,9 @@ describe('application modules', () => {
     ],
     [`import.meta.dirname + '/x'`, /uses import\.meta\.dirname.*'utf8'\)\.$/u],
     [`__dirname`, /uses __dirname/u],
+    [`({})[__dirname]`, /uses __dirname/u],
+    [`Object.keys({ [__dirname]: 1 })[0]`, /uses __dirname/u],
+    [`Object.keys({ [__filename]: 1 })[0]`, /uses __filename/u],
     [
       `await 1`,
       /src\/cli\.ts:2 Top-level await .* Move that await into a function\.$/u,
@@ -398,6 +402,67 @@ describe('application modules', () => {
     project.declaration.app.main = './src/other.ts';
     project.save();
     await expect(prepare()).rejects.toThrow(/must name a listed source/u);
+  });
+
+  test('never opens undeclared host files or staging internals via bundler resolution', async () => {
+    const outsideSecret = path.join(project.root, 'outside-secret.json');
+    const secretToken = 'SECRET_OUTSIDE_TOKEN_98765';
+    writeFileSync(outsideSecret, secretToken);
+    project.declaration.assets = {};
+    for (const specifier of [
+      outsideSecret,
+      path.join(project.dir, '.env'),
+      '../package.json',
+      '../../entry/runtime.mjs',
+      '../../lock.json',
+      '../../../../../../etc/hosts',
+      'node:../../../etc/hosts',
+    ]) {
+      project.write(
+        'src/cli.ts',
+        `import leaked from ${JSON.stringify(specifier)};\nexport const main = () => console.log(leaked);`,
+      );
+      project.save();
+      const failure = await prepare('prepared').catch((error) => error);
+      expect(failure.message).toMatch(
+        /Cannot resolve outside declared inputs/u,
+      );
+      expect(failure.message).not.toContain(secretToken);
+      expect(failure.message).not.toContain(SENTINEL);
+      expect(failure.message).not.toContain('outside-secret.json');
+      expect(failure.message).not.toContain('.env');
+      expect(failure.message).not.toContain(project.root);
+      expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
+    }
+  });
+
+  test('refuses package.json at any depth in sources', async () => {
+    project.declaration.assets = {};
+    for (const file of ['package.json', 'src/package.json']) {
+      project.write(file, JSON.stringify({ imports: { '#alt': './cli.ts' } }));
+      project.declaration.sources = ['src/cli.ts', file];
+      project.save();
+      await expect(prepare('prepared')).rejects.toThrow(
+        /sources cannot include .*package\.json/u,
+      );
+      expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
+    }
+  });
+
+  test('strips sourceMappingURL directives even when marked as legal comments', async () => {
+    project.declaration.assets = {};
+    project.write(
+      'src/cli.ts',
+      `export const main = () => console.log('ok');\n//# sourceMappingURL=../../outside.map @license\n`,
+    );
+    project.save();
+    await prepare('prepared');
+    const staged = readFileSync(
+      path.join(project.dir, 'prepared/cli.cjs'),
+      'utf8',
+    );
+    expect(staged).not.toContain('sourceMappingURL');
+    expect(staged).not.toContain('outside.map');
   });
 });
 

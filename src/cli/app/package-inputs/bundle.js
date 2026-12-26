@@ -3,6 +3,8 @@ import { isUtf8 } from 'node:buffer';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 
+import { parse as parseJavaScript } from '@babel/parser';
+
 import { build } from '../../../core/lib/esbuild.js';
 import { portableSource } from './source-files.js';
 
@@ -10,7 +12,191 @@ import { portableSource } from './source-files.js';
 
 const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const APP_SPECIFIER = '@wharfie/wharfie/app';
-const isScript = (/** @type {string} */ file) => /\.[cm]?[jt]sx?$/u.test(file);
+const isScript = (/** @type {string} */ file) => /\.[cm]?[jt]sx?$/iu.test(file);
+const isDependencyScript = (/** @type {string} */ file) => {
+  const ext = path.posix.extname(file);
+  return ext === '' || isScript(file);
+};
+
+/**
+ * @param {string} root - Allowed directory root.
+ * @param {string} target - Candidate absolute path.
+ * @returns {boolean} - Whether target stays strictly beneath root.
+ */
+function isWithin(root, target) {
+  const relative = path.relative(root, target);
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+/**
+ * Keep every esbuild resolution and file read inside the staged inputs before
+ * any undeclared host file can be opened, parsed, or named in an error.
+ * @param {string} work - Canonical private staging root.
+ * @returns {import('esbuild').Plugin} - Confinement plugin.
+ */
+function createConfinementPlugin(work) {
+  const entryDir = path.join(work, 'entry');
+  const appDir = path.join(work, 'app');
+  const appPackageJson = path.join(appDir, 'package.json');
+  const assetsDir = path.join(work, 'assets');
+  const nodeModulesDir = path.join(work, 'node_modules');
+  const allAllowed = [entryDir, appDir, assetsDir, nodeModulesDir];
+
+  /**
+   * @param {string} importer - Absolute importer path.
+   * @param {boolean} allowPackages - Whether bare package resolution is allowed.
+   * @returns {string[]} - Roots this importer may reach.
+   */
+  function allowedRoots(importer, allowPackages) {
+    if (isWithin(entryDir, importer)) return [entryDir, appDir];
+    if (isWithin(appDir, importer)) {
+      return allowPackages
+        ? [appDir, assetsDir, nodeModulesDir]
+        : [appDir, assetsDir];
+    }
+    if (isWithin(nodeModulesDir, importer)) return [nodeModulesDir];
+    return [];
+  }
+
+  /** @type {import('esbuild').Plugin} */
+  return {
+    name: 'wharfie-package-inputs-confinement',
+    setup(buildContext) {
+      buildContext.onResolve({ filter: /.*/u }, async (args) => {
+        if (args.pluginData?.confined || args.kind === 'entry-point') {
+          return null;
+        }
+        const inEntry = isWithin(entryDir, args.importer);
+        if (
+          args.path === APP_SPECIFIER ||
+          (inEntry && args.path === './package-inputs.receipt.json')
+        ) {
+          return { path: args.path, external: true };
+        }
+        if (args.path.startsWith('node:')) {
+          return isBuiltin(args.path)
+            ? { path: args.path, external: true }
+            : { errors: [{ text: 'Cannot resolve outside declared inputs.' }] };
+        }
+        if (
+          path.isAbsolute(args.path) ||
+          args.path.includes('\\') ||
+          /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(args.path)
+        ) {
+          return {
+            errors: [{ text: 'Cannot resolve outside declared inputs.' }],
+          };
+        }
+        const isRelative =
+          args.path === '.' ||
+          args.path === '..' ||
+          args.path.startsWith('./') ||
+          args.path.startsWith('../');
+        if (isRelative) {
+          const candidate = path.resolve(args.resolveDir, args.path);
+          const roots = allowedRoots(args.importer, false);
+          if (
+            candidate === appPackageJson ||
+            !roots.some(
+              (root) => candidate === root || isWithin(root, candidate),
+            )
+          ) {
+            return {
+              errors: [{ text: 'Cannot resolve outside declared inputs.' }],
+            };
+          }
+        } else if (args.path.split('/').includes('..')) {
+          return {
+            errors: [{ text: 'Cannot resolve outside declared inputs.' }],
+          };
+        }
+
+        const resolved = await buildContext.resolve(args.path, {
+          kind: args.kind,
+          importer: args.importer,
+          resolveDir: args.resolveDir,
+          with: args.with,
+          pluginData: { confined: true },
+        });
+        if (resolved.errors.length > 0) {
+          const escaped = resolved.errors.some(
+            ({ location }) =>
+              location && !/^(?:app|entry|node_modules)\//u.test(location.file),
+          );
+          return escaped
+            ? { errors: [{ text: 'Cannot resolve outside declared inputs.' }] }
+            : null;
+        }
+        if (resolved.external) return resolved;
+        if (
+          (resolved.namespace && resolved.namespace !== 'file') ||
+          !resolved.path ||
+          resolved.path === appPackageJson
+        ) {
+          return {
+            errors: [{ text: 'Cannot resolve outside declared inputs.' }],
+          };
+        }
+        const roots = allowedRoots(args.importer, !isRelative);
+        if (!roots.some((root) => isWithin(root, resolved.path))) {
+          return {
+            errors: [{ text: 'Cannot resolve outside declared inputs.' }],
+          };
+        }
+        return resolved;
+      });
+
+      buildContext.onLoad({ filter: /.*/u }, (args) => {
+        if (
+          (args.namespace && args.namespace !== 'file') ||
+          args.path === appPackageJson ||
+          !allAllowed.some((root) => isWithin(root, args.path))
+        ) {
+          return {
+            errors: [{ text: 'Cannot read outside declared inputs.' }],
+          };
+        }
+        return null;
+      });
+    },
+  };
+}
+
+/**
+ * Strip sourceMappingURL comments that survived legalComments so downstream
+ * SEA bundling never reads external .map files referenced by sources or deps.
+ * @param {string} code - Bundled JavaScript module text.
+ * @returns {string} - Module text without sourceMappingURL directives.
+ */
+function stripSourceMapComments(code) {
+  if (!code.includes('sourceMappingURL')) return code;
+  const ast = parseJavaScript(code, {
+    allowReturnOutsideFunction: true,
+    sourceType: 'unambiguous',
+  });
+  const comments = (ast.comments ?? []).filter(
+    (comment) =>
+      typeof comment.start === 'number' &&
+      typeof comment.end === 'number' &&
+      /^[@#]\s*sourceMappingURL=/u.test(comment.value),
+  );
+  if (!comments.length) return code;
+  let output = code;
+  for (const comment of comments.sort(
+    (left, right) => right.start - left.start,
+  )) {
+    output =
+      output.slice(0, comment.start) +
+      output.slice(comment.start, comment.end).replace(/[^\r\n]/gu, ' ') +
+      output.slice(comment.end);
+  }
+  return output;
+}
 
 /**
  * Materialize only declared bytes. The bundler resolves modules here, never
@@ -63,6 +249,9 @@ function describeFailure(error) {
     /** @type {{errors?: import('esbuild').Message[]}} */ (error).errors ?? [];
   if (!problem) return error instanceof Error ? error : new Error('Failed.');
   const { text, location } = problem;
+  if (location && !/^(?:app|entry|node_modules)\//u.test(location.file)) {
+    return new Error('Cannot bundle: Cannot resolve outside declared inputs.');
+  }
   const missing = /^Could not resolve "([^"]+)"/u.exec(text)?.[1];
   const hint = !missing
     ? /^Top-level await/u.test(text)
@@ -71,9 +260,10 @@ function describeFailure(error) {
     : missing.startsWith('.')
       ? ' List that module in sources.'
       : ' List that npm package in dependencies.';
-  const place = location
-    ? `${location.file.replace(/^app\//u, '')}:${location.line} `
-    : '';
+  const place =
+    location && /^(?:app|node_modules)\//u.test(location.file)
+      ? `${location.file.replace(/^app\//u, '')}:${location.line} `
+      : '';
   return new Error(
     `Cannot bundle ${place}${text}${/[.!?]$/u.test(text) ? '' : '.'}${hint}`,
   );
@@ -110,7 +300,11 @@ async function auditGraph(work, metafile) {
         `Cannot bundle ${label}: it can load ${outside.path}, which package-lock.json does not provide.`,
       );
     }
-    if (file.startsWith('node_modules/') && used.has(file) && isScript(file)) {
+    if (
+      file.startsWith('node_modules/') &&
+      used.has(file) &&
+      isDependencyScript(file)
+    ) {
       try {
         portableSource(await fs.readFile(path.join(work, file), 'utf8'), file);
       } catch (error) {
@@ -168,6 +362,7 @@ export async function bundleInputs(work, inputs, wrappers) {
       target: 'node24',
       tsconfigRaw: '{}',
       nodePaths: [],
+      plugins: [createConfinementPlugin(work)],
       external: ['./package-inputs.receipt.json', APP_SPECIFIER],
       define: { 'import.meta.main': 'false' },
       legalComments: 'inline',
@@ -181,7 +376,10 @@ export async function bundleInputs(work, inputs, wrappers) {
   if (!metafile) throw new Error('The bundler returned no module graph.');
   const used = await auditGraph(work, metafile);
   const modules = new Map(
-    outputFiles.map(({ path: file, text }) => [path.basename(file), text]),
+    outputFiles.map(({ path: file, text }) => [
+      path.basename(file),
+      stripSourceMapComments(text),
+    ]),
   );
   if (
     outputFiles.reduce((total, { contents }) => total + contents.length, 0) >

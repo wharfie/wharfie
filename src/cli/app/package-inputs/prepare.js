@@ -134,7 +134,10 @@ function describeEmbedded(used, sources, assets, packages, dependencies) {
   const unused = [
     ...[...assets.keys()].filter((name) => !used.has(`assets/${name}.cjs`)),
     ...dependencies.filter(
-      (name) => !embeddedPackages.some((item) => item.name === name),
+      (name) =>
+        !embeddedPackages.some(
+          (item) => item.location === `node_modules/${name}`,
+        ),
     ),
   ];
   if (unused.length) {

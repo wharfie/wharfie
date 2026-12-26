@@ -203,9 +203,13 @@ export function parseDeclaration(value) {
   }
   const sources = input.sources.map((/** @type {unknown} */ source) => {
     const file = relativeFile(source, 'sources');
-    if (!/\.(?:[cm]?[jt]s|json)$/u.test(file) || /\.d\.[cm]?ts$/u.test(file)) {
+    if (
+      !/\.(?:[cm]?[jt]s|json)$/u.test(file) ||
+      /\.d\.[cm]?ts$/u.test(file) ||
+      /(?:^|\/)package\.json$/iu.test(file)
+    ) {
       throw new TypeError(
-        `sources cannot include ${file}. Use .js, .mjs, .cjs, .ts, .mts, .cts or .json modules.`,
+        `sources cannot include ${file}. Use .js, .mjs, .cjs, .ts, .mts, .cts or .json modules, excluding package.json.`,
       );
     }
     return file;
