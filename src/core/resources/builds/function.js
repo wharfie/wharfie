@@ -1,4 +1,5 @@
 import { getAsset } from '../../lib/node-sea.js';
+import { importModuleNamespace } from '../../lib/module-namespace.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -603,19 +604,20 @@ class Function {
 
   /**
    * Resolve the selected source export for the protocol attempt path.
-   * @returns {Promise<(input: any, runtime: any) => any>} - Selected handler.
+   * @returns {Promise<{handler: (input: any, runtime: any) => any}>} - Selected handler.
    */
   async _loadEntrypoint() {
     const entryPath = path.isAbsolute(this.entrypoint.path)
       ? this.entrypoint.path
       : path.resolve(this.entrypoint.path);
 
-    // CJS: require() exists. ESM: use dynamic import().
+    // CJS: require() exists. ESM: import via a static-import wrapper so an
+    // exported `then` is never treated as a promise resolver.
     const handler =
       typeof require === 'function'
         ? // eslint-disable-next-line import/no-dynamic-require, no-undef
           require(entryPath)
-        : await import(pathToFileURL(entryPath).href);
+        : (await importModuleNamespace(pathToFileURL(entryPath))).namespace;
 
     const candidate = this.entrypoint.export
       ? handler?.[this.entrypoint.export]
@@ -629,7 +631,8 @@ class Function {
         } is not a function`,
       );
     }
-    return candidate;
+    // A callable default export can itself have a `then` property.
+    return { handler: candidate };
   }
 
   /**
@@ -655,7 +658,7 @@ class Function {
       );
     }
     const start = validateActivityAttemptStart(this.name, startFrame);
-    const handler = await this._loadEntrypoint();
+    const { handler } = await this._loadEntrypoint();
     return await runNodeActivityAttempt({
       startFrame: start,
       handler,

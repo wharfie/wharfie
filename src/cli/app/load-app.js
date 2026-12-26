@@ -2,6 +2,7 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { importModuleNamespace } from '../../core/lib/module-namespace.js';
 import {
   APP_MANIFEST_SCHEMA_VERSION,
   validateAppManifest,
@@ -359,7 +360,9 @@ export async function loadApp(options = {}) {
     throw new Error(`Could not find wharfie.app.js in: ${appDir}`);
   }
 
-  const mod = await import(createFreshImportUrl(appPath));
+  const { namespace: mod } = await importModuleNamespace(
+    createFreshImportUrl(appPath),
+  );
   if (!Object.prototype.hasOwnProperty.call(mod, 'default')) {
     throw new Error(
       'wharfie.app.js must default-export one schemaVersion 4 app definition.',
