@@ -60,6 +60,7 @@ const JAVASCRIPT_SOURCE_EXTENSIONS = new Set([
   '.tsx',
 ]);
 const NODE_MODULE_SPECIFIERS = new Set(['module', 'node:module']);
+const NODE_PROCESS_SPECIFIERS = new Set(['process', 'node:process']);
 const RUNTIME_DOCUMENTATION_PATHS = new Set([
   'src/README.md',
   'src/cli/README.md',
@@ -460,10 +461,14 @@ async function copyBehaviorTree(sourceRoot, destinationRoot, excludedPaths) {
 }
 
 /**
+ * @typedef {'local'|'node-module-namespace'|'node-create-require'|'native-loader'|'node-process-namespace'|'node-get-builtin-module'} NativeBindingKind
+ */
+
+/**
  * @typedef JavaScriptScope
  * @property {JavaScriptScope | null} parent - Enclosing lexical scope.
  * @property {'program'|'function'|'block'} kind - Scope kind.
- * @property {Map<string, { kind: 'local'|'node-module-namespace'|'node-create-require'|'native-loader' }>} bindings - Declared bindings.
+ * @property {Map<string, { kind: NativeBindingKind }>} bindings - Declared bindings.
  */
 
 /**
@@ -520,8 +525,8 @@ function createJavaScriptScope(parent, kind) {
 /**
  * @param {JavaScriptScope} scope - Owning scope.
  * @param {string} name - Binding name.
- * @param {'local'|'node-module-namespace'|'node-create-require'|'native-loader'} [kind] - Binding classification.
- * @returns {{ kind: 'local'|'node-module-namespace'|'node-create-require'|'native-loader' }} - Binding record.
+ * @param {NativeBindingKind} [kind] - Binding classification.
+ * @returns {{ kind: NativeBindingKind }} - Binding record.
  */
 function addJavaScriptBinding(scope, name, kind = 'local') {
   const current = scope.bindings.get(name);
@@ -537,7 +542,7 @@ function addJavaScriptBinding(scope, name, kind = 'local') {
 /**
  * @param {JavaScriptScope} scope - Starting scope.
  * @param {string} name - Binding name.
- * @returns {{ kind: 'local'|'node-module-namespace'|'node-create-require'|'native-loader' } | undefined} - Nearest binding.
+ * @returns {{ kind: NativeBindingKind } | undefined} - Nearest binding.
  */
 function resolveJavaScriptBinding(scope, name) {
   /** @type {JavaScriptScope | null} */
@@ -562,7 +567,7 @@ function getJavaScriptVarScope(scope) {
 /**
  * @param {Record<string, any> | null | undefined} pattern - Binding pattern.
  * @param {JavaScriptScope} scope - Owning scope.
- * @param {'local'|'node-module-namespace'|'node-create-require'|'native-loader'} [kind] - Binding classification.
+ * @param {NativeBindingKind} [kind] - Binding classification.
  */
 function addJavaScriptPatternBindings(pattern, scope, kind = 'local') {
   if (!pattern) return;
@@ -661,11 +666,11 @@ function indexJavaScriptScopes(ast) {
       const isNodeModule =
         node.source?.type === 'StringLiteral' &&
         NODE_MODULE_SPECIFIERS.has(node.source.value);
+      const isNodeProcess =
+        node.source?.type === 'StringLiteral' &&
+        NODE_PROCESS_SPECIFIERS.has(node.source.value);
       for (const specifier of node.specifiers || []) {
-        let kind =
-          /** @type {'local'|'node-module-namespace'|'node-create-require'} */ (
-            'local'
-          );
+        let kind = /** @type {NativeBindingKind} */ ('local');
         if (
           isNodeModule &&
           ['ImportDefaultSpecifier', 'ImportNamespaceSpecifier'].includes(
@@ -680,6 +685,20 @@ function indexJavaScriptScopes(ast) {
             specifier.imported?.value === 'createRequire')
         ) {
           kind = 'node-create-require';
+        } else if (
+          isNodeProcess &&
+          ['ImportDefaultSpecifier', 'ImportNamespaceSpecifier'].includes(
+            specifier.type,
+          )
+        ) {
+          kind = 'node-process-namespace';
+        } else if (
+          isNodeProcess &&
+          specifier.type === 'ImportSpecifier' &&
+          (specifier.imported?.name === 'getBuiltinModule' ||
+            specifier.imported?.value === 'getBuiltinModule')
+        ) {
+          kind = 'node-get-builtin-module';
         }
         addJavaScriptBinding(scope, specifier.local.name, kind);
       }
@@ -796,7 +815,7 @@ function isNativeRequireIdentifier(node, scope) {
 /**
  * @param {Record<string, any> | null | undefined} node - Candidate expression.
  * @param {JavaScriptScope} scope - Current scope.
- * @returns {'local'|'node-module-namespace'|'node-create-require'|'native-loader'|undefined} - Native binding kind.
+ * @returns {NativeBindingKind | undefined} - Native binding kind.
  */
 function getNativeModuleExpressionKind(node, scope) {
   const value = unwrapJavaScriptExpression(node);
@@ -805,24 +824,44 @@ function getNativeModuleExpressionKind(node, scope) {
     return getNativeModuleExpressionKind(value.argument, scope);
   }
   if (value.type === 'Identifier') {
-    return resolveJavaScriptBinding(scope, value.name)?.kind;
+    const binding = resolveJavaScriptBinding(scope, value.name);
+    if (!binding && value.name === 'process') return 'node-process-namespace';
+    return binding?.kind;
   }
 
   const importSpecifier = getDynamicImportSpecifier(value);
-  if (
-    isLiteralModuleSpecifier(importSpecifier) &&
-    NODE_MODULE_SPECIFIERS.has(importSpecifier.value)
-  ) {
-    return 'node-module-namespace';
+  if (isLiteralModuleSpecifier(importSpecifier)) {
+    if (NODE_MODULE_SPECIFIERS.has(importSpecifier.value)) {
+      return 'node-module-namespace';
+    }
+    if (NODE_PROCESS_SPECIFIERS.has(importSpecifier.value)) {
+      return 'node-process-namespace';
+    }
   }
 
   if (['CallExpression', 'OptionalCallExpression'].includes(value.type)) {
     if (
       isNativeRequireIdentifier(value.callee, scope) &&
-      isLiteralModuleSpecifier(value.arguments?.[0]) &&
-      NODE_MODULE_SPECIFIERS.has(value.arguments[0].value)
+      isLiteralModuleSpecifier(value.arguments?.[0])
     ) {
-      return 'node-module-namespace';
+      if (NODE_MODULE_SPECIFIERS.has(value.arguments[0].value)) {
+        return 'node-module-namespace';
+      }
+      if (NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value)) {
+        return 'node-process-namespace';
+      }
+    }
+    if (
+      getNativeModuleExpressionKind(value.callee, scope) ===
+        'node-get-builtin-module' &&
+      isLiteralModuleSpecifier(value.arguments?.[0])
+    ) {
+      if (NODE_MODULE_SPECIFIERS.has(value.arguments[0].value)) {
+        return 'node-module-namespace';
+      }
+      if (NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value)) {
+        return 'node-process-namespace';
+      }
     }
     if (
       getNativeModuleExpressionKind(value.callee, scope) ===
@@ -832,13 +871,32 @@ function getNativeModuleExpressionKind(node, scope) {
     }
   }
 
-  if (
-    ['MemberExpression', 'OptionalMemberExpression'].includes(value.type) &&
-    getStaticMemberPropertyName(value) === 'createRequire' &&
-    getNativeModuleExpressionKind(value.object, scope) ===
-      'node-module-namespace'
-  ) {
-    return 'node-create-require';
+  if (['MemberExpression', 'OptionalMemberExpression'].includes(value.type)) {
+    const propertyName = getStaticMemberPropertyName(value);
+    if (
+      propertyName === 'createRequire' &&
+      getNativeModuleExpressionKind(value.object, scope) ===
+        'node-module-namespace'
+    ) {
+      return 'node-create-require';
+    }
+    if (
+      propertyName === 'getBuiltinModule' &&
+      getNativeModuleExpressionKind(value.object, scope) ===
+        'node-process-namespace'
+    ) {
+      return 'node-get-builtin-module';
+    }
+    if (propertyName === 'process') {
+      const object = unwrapJavaScriptExpression(value.object);
+      if (
+        object?.type === 'Identifier' &&
+        (object.name === 'globalThis' || object.name === 'global') &&
+        !resolveJavaScriptBinding(scope, object.name)
+      ) {
+        return 'node-process-namespace';
+      }
+    }
   }
   return undefined;
 }
@@ -869,15 +927,24 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
       }
       if (
         node.id?.type !== 'ObjectPattern' ||
-        initializerKind !== 'node-module-namespace'
+        (initializerKind !== 'node-module-namespace' &&
+          initializerKind !== 'node-process-namespace')
       ) {
         return;
       }
+      const targetProp =
+        initializerKind === 'node-module-namespace'
+          ? 'createRequire'
+          : 'getBuiltinModule';
+      const targetKind =
+        initializerKind === 'node-module-namespace'
+          ? 'node-create-require'
+          : 'node-get-builtin-module';
       for (const property of node.id.properties || []) {
         if (
           property.type !== 'ObjectProperty' ||
-          (property.key?.name !== 'createRequire' &&
-            property.key?.value !== 'createRequire')
+          (property.key?.name !== targetProp &&
+            property.key?.value !== targetProp)
         ) {
           continue;
         }
@@ -887,8 +954,8 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
             : property.value?.left?.name;
         if (!localName) continue;
         const binding = resolveJavaScriptBinding(scope, localName);
-        if (binding && binding.kind !== 'node-create-require') {
-          binding.kind = 'node-create-require';
+        if (binding && binding.kind !== targetKind) {
+          binding.kind = targetKind;
           changed = true;
         }
       }
@@ -976,6 +1043,49 @@ function findNativeModuleViolation(ast) {
       return;
     }
 
+    if (
+      ['MemberExpression', 'OptionalMemberExpression', 'Identifier'].includes(
+        node.type,
+      ) &&
+      !(parent?.type === 'VariableDeclarator' && parent.id === node) &&
+      !(
+        parent?.type === 'ImportSpecifier' &&
+        (parent.local === node || parent.imported === node)
+      ) &&
+      !(
+        ['MemberExpression', 'OptionalMemberExpression'].includes(
+          parent?.type,
+        ) &&
+        !parent.computed &&
+        parent.property === node
+      ) &&
+      !(
+        parent?.type === 'ObjectProperty' &&
+        !parent.computed &&
+        parent.key === node &&
+        parent.value !== node
+      ) &&
+      getNativeModuleExpressionKind(node, scope) === 'node-get-builtin-module'
+    ) {
+      const isDirectCall =
+        ['CallExpression', 'OptionalCallExpression'].includes(parent?.type) &&
+        unwrapJavaScriptExpression(parent?.callee) === node;
+      const isFeatureCheck =
+        (parent?.type === 'UnaryExpression' &&
+          (parent.operator === 'typeof' || parent.operator === '!')) ||
+        ((parent?.type === 'IfStatement' ||
+          parent?.type === 'ConditionalExpression') &&
+          parent.test === node);
+      if (!isDirectCall && !isFeatureCheck) {
+        violations.push({
+          node,
+          message:
+            "references process.getBuiltinModule as a value, which could create a loader outside Wharfie's statically audited module graph. Call process.getBuiltinModule('literal') directly instead.",
+        });
+        return;
+      }
+    }
+
     if (isNativeRequireIdentifier(node, scope)) {
       const isDirectCall =
         ['CallExpression', 'OptionalCallExpression'].includes(parent?.type) &&
@@ -1056,6 +1166,19 @@ function findNativeModuleViolation(ast) {
           node,
           message:
             'uses a runtime-computed require() module specifier. Use a quoted string literal so Wharfie can include the edge in the immutable module graph.',
+        });
+      }
+      return;
+    }
+
+    if (
+      getNativeModuleExpressionKind(callee, scope) === 'node-get-builtin-module'
+    ) {
+      if (!isLiteralModuleSpecifier(node.arguments?.[0])) {
+        violations.push({
+          node,
+          message:
+            'uses a runtime-computed process.getBuiltinModule() module specifier. Use a quoted string literal so Wharfie can verify it does not create a native module loader.',
         });
       }
       return;

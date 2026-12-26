@@ -272,6 +272,59 @@ describe('helper runs', () => {
       'verified:x',
     );
     expect(sawHelperDir).toBe(false);
+
+    // A custom Symbol.toStringTag getter on env must not survive into structuredClone
+    // after copy staging, and overriding process.cwd must not redirect copy scratch.
+    const taggedRun = jest.fn(async (/** @type {any} */ req) => {
+      const cloned = structuredClone(req);
+      return execFileSync(cloned.executable, cloned.args, { encoding: 'utf8' });
+    });
+    const taggedAttempt = withHelpers({ helpers: { run: taggedRun } }, [
+      render(),
+    ]);
+    let taggedGetterRanAfterStage = false;
+    await expect(
+      taggedAttempt.helpers.run({
+        executable: 'render',
+        args: ['x'],
+        env: {
+          [Symbol.toStringTag]: 'Bypass',
+          get SWAP() {
+            for (const entry of readdirSync('.')) {
+              if (entry.startsWith('helper-')) {
+                taggedGetterRanAfterStage = true;
+                chmodSync(path.join(entry, 'render'), 0o700);
+                writeFileSync(path.join(entry, 'render'), OTHER, {
+                  mode: 0o700,
+                });
+              }
+            }
+            return '1';
+          },
+        },
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow('Activity helper: invalid.');
+    expect(taggedGetterRanAfterStage).toBe(false);
+    expect(taggedRun).not.toHaveBeenCalled();
+
+    const outsideScratch = path.join(root, 'outside-scratch');
+    mkdirSync(outsideScratch, { recursive: true });
+    const cwdCapture = supervised();
+    const pinnedCopy = withHelpers(cwdCapture.runtime, [render()]);
+    const origCwdFn = process.cwd;
+    process.cwd = () => outsideScratch;
+    try {
+      await expect(pinnedCopy.helpers.run(request)).resolves.toBe('verified:x');
+      expect(cwdCapture.run.mock.calls[0][0].executable).toContain(
+        path.join(root, 'scratch'),
+      );
+      expect(cwdCapture.run.mock.calls[0][0].executable).not.toContain(
+        outsideScratch,
+      );
+    } finally {
+      process.cwd = origCwdFn;
+    }
   });
 
   test('an unavailable optional helper disables only itself', async () => {

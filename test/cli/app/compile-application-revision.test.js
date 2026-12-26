@@ -803,4 +803,27 @@ export function greet(input) {
     });
     expect(compiled.revisionId).toMatch(/^wrv1_/);
   });
+
+  it('rejects process.getBuiltinModule createRequire, computed specifiers, and value aliases', async () => {
+    const { auditPortableJavaScriptText } =
+      await import('../../../src/cli/app/compile-application-revision.js');
+    for (const source of [
+      `export const f = () => process.getBuiltinModule('node:module').createRequire('/tmp/x');`,
+      `export const f = () => { const { createRequire } = process.getBuiltinModule('module'); return createRequire; };`,
+      `export const f = () => globalThis.process.getBuiltinModule('node:module').createRequire('/tmp/x');`,
+      `import p from 'node:process'; export const f = () => p.getBuiltinModule('node:module').createRequire('/tmp/x');`,
+      `export const f = (name) => process.getBuiltinModule(name);`,
+      `export const f = (fn) => fn(process.getBuiltinModule);`,
+      `export const f = () => { const g = process.getBuiltinModule; return g('node:module'); };`,
+    ]) {
+      expect(() => auditPortableJavaScriptText(source, 'src/cli.js')).toThrow();
+    }
+    // Literal non-module builtin checks remain allowed.
+    expect(() =>
+      auditPortableJavaScriptText(
+        `export const f = () => (typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:fs') : null);`,
+        'src/cli.js',
+      ),
+    ).not.toThrow();
+  });
 });

@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, realpathSync } from 'node:fs';
 import { isUtf8 } from 'node:buffer';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
@@ -40,12 +40,44 @@ function isWithin(root, target) {
  * @returns {import('esbuild').Plugin} - Confinement plugin.
  */
 function createConfinementPlugin(work) {
-  const entryDir = path.join(work, 'entry');
-  const appDir = path.join(work, 'app');
+  const workRoot = realpathSync.native(work);
+  const entryDir = path.join(workRoot, 'entry');
+  const appDir = path.join(workRoot, 'app');
   const appPackageJson = path.join(appDir, 'package.json');
-  const assetsDir = path.join(work, 'assets');
-  const nodeModulesDir = path.join(work, 'node_modules');
+  const assetsDir = path.join(workRoot, 'assets');
+  const nodeModulesDir = path.join(workRoot, 'node_modules');
   const allAllowed = [entryDir, appDir, assetsDir, nodeModulesDir];
+
+  /**
+   * @param {string} target - Candidate path from esbuild.
+   * @param {string[]} roots - Allowed canonical roots.
+   * @param {string} outsideMessage - Rejection text for out-of-tree targets.
+   * @returns {{ errors: [{ text: string }] } | null} - Error if outside or case-mismatched.
+   */
+  function checkPath(target, roots, outsideMessage) {
+    let canonical;
+    try {
+      canonical = realpathSync.native(target);
+    } catch {
+      return { errors: [{ text: outsideMessage }] };
+    }
+    if (
+      canonical === appPackageJson ||
+      !roots.some((root) => isWithin(root, canonical))
+    ) {
+      return { errors: [{ text: outsideMessage }] };
+    }
+    if (canonical !== target) {
+      return {
+        errors: [
+          {
+            text: 'Module path case must match the declared file on disk.',
+          },
+        ],
+      };
+    }
+    return null;
+  }
 
   /**
    * @param {string} importer - Absolute importer path.
@@ -101,7 +133,7 @@ function createConfinementPlugin(work) {
           const candidate = path.resolve(args.resolveDir, args.path);
           const roots = allowedRoots(args.importer, false);
           if (
-            candidate === appPackageJson ||
+            path.relative(appDir, candidate).toLowerCase() === 'package.json' ||
             !roots.some(
               (root) => candidate === root || isWithin(root, candidate),
             )
@@ -135,33 +167,33 @@ function createConfinementPlugin(work) {
         if (resolved.external) return resolved;
         if (
           (resolved.namespace && resolved.namespace !== 'file') ||
-          !resolved.path ||
-          resolved.path === appPackageJson
+          !resolved.path
         ) {
           return {
             errors: [{ text: 'Cannot resolve outside declared inputs.' }],
           };
         }
         const roots = allowedRoots(args.importer, !isRelative);
-        if (!roots.some((root) => isWithin(root, resolved.path))) {
-          return {
-            errors: [{ text: 'Cannot resolve outside declared inputs.' }],
-          };
-        }
+        const pathError = checkPath(
+          resolved.path,
+          roots,
+          'Cannot resolve outside declared inputs.',
+        );
+        if (pathError) return pathError;
         return resolved;
       });
 
       buildContext.onLoad({ filter: /.*/u }, (args) => {
-        if (
-          (args.namespace && args.namespace !== 'file') ||
-          args.path === appPackageJson ||
-          !allAllowed.some((root) => isWithin(root, args.path))
-        ) {
+        if (args.namespace && args.namespace !== 'file') {
           return {
             errors: [{ text: 'Cannot read outside declared inputs.' }],
           };
         }
-        return null;
+        return checkPath(
+          args.path,
+          allAllowed,
+          'Cannot read outside declared inputs.',
+        );
       });
     },
   };
@@ -346,10 +378,11 @@ export async function bundleInputs(work, inputs, wrappers) {
     );
   }
 
+  const workRoot = realpathSync.native(work);
   let result;
   try {
     result = await build({
-      absWorkingDir: work,
+      absWorkingDir: workRoot,
       entryPoints: Object.fromEntries(
         wrappers.map(({ file }) => [file, `entry/${file}.mjs`]),
       ),
@@ -362,7 +395,7 @@ export async function bundleInputs(work, inputs, wrappers) {
       target: 'node24',
       tsconfigRaw: '{}',
       nodePaths: [],
-      plugins: [createConfinementPlugin(work)],
+      plugins: [createConfinementPlugin(workRoot)],
       external: ['./package-inputs.receipt.json', APP_SPECIFIER],
       define: { 'import.meta.main': 'false' },
       legalComments: 'inline',

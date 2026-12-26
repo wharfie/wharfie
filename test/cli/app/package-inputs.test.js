@@ -413,6 +413,8 @@ describe('application modules', () => {
       outsideSecret,
       path.join(project.dir, '.env'),
       '../package.json',
+      '../Package.json',
+      '../PACKAGE.JSON',
       '../../entry/runtime.mjs',
       '../../lock.json',
       '../../../../../../etc/hosts',
@@ -463,6 +465,21 @@ describe('application modules', () => {
     );
     expect(staged).not.toContain('sourceMappingURL');
     expect(staged).not.toContain('outside.map');
+  });
+
+  test('refuses case-mismatched source imports that would omit bundled files from the receipt', async () => {
+    project.declaration.assets = {};
+    project.write('src/helper.ts', 'export const value = 1;\n');
+    project.write(
+      'src/cli.ts',
+      `import { value } from './HELPER.ts';\nexport const main = () => value;\n`,
+    );
+    project.declaration.sources = ['src/cli.ts', 'src/helper.ts'];
+    project.save();
+    await expect(prepare('prepared')).rejects.toThrow(
+      /case must match|Could not resolve/u,
+    );
+    expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
   });
 });
 
