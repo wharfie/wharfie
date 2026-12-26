@@ -2,7 +2,15 @@
   "kind": "wharfie.native-app",
   "schemaVersion": 1,
   "app": { "id": "typed-workflows" },
-  "activities": { "echo": {}, "hold": {}, "probe": {}, "repeat": {} },
+  "activities": {
+    "echo": {},
+    "hold": {},
+    "nested": {},
+    "probe": {},
+    "repeat": {},
+    "save": {},
+    "unopted-save": {}
+  },
   "workflows": {
     "fixed": {
       "steps": [
@@ -36,6 +44,16 @@
       ]
     },
     "approval": { "steps": [{ "id": "approve", "kind": "signal" }] },
+    "without-effects": {
+      "steps": [
+        {
+          "id": "write",
+          "kind": "activity",
+          "activity": "save",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    },
     "relay": {
       "steps": [
         {

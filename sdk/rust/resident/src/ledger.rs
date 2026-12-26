@@ -7,6 +7,7 @@ mod signals;
 mod writers;
 
 pub use effects::Delivery;
+pub(crate) use effects::{RequestFrame, is_dispatchable as is_dispatchable_effect};
 pub use queue::Work;
 pub use reconcile::Resolution;
 

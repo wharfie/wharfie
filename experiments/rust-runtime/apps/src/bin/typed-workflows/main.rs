@@ -87,6 +87,100 @@ fn repeat(count: usize, _: &Context) -> Result<String, ActivityError> {
     Ok("x".repeat(count))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SaveEntry {
+    key: String,
+    value: Value,
+    effect_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavePlan {
+    entries: Vec<SaveEntry>,
+    visits_path: Option<PathBuf>,
+    gate_directory: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SaveInput {
+    Entries(Vec<SaveEntry>),
+    Plan(SavePlan),
+}
+
+fn save(input: SaveInput, ctx: &Context) -> Result<Vec<bool>, ActivityError> {
+    let (entries, visits_path, gate_directory) = match input {
+        SaveInput::Entries(entries) => (entries, None, None),
+        SaveInput::Plan(plan) => (plan.entries, plan.visits_path, plan.gate_directory),
+    };
+    if let Some(path) = visits_path {
+        let mut visits = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .map_err(failed)?;
+        writeln!(visits, "save").map_err(failed)?;
+        visits.sync_all().map_err(failed)?;
+    }
+    let mut results = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        ctx.log(LogLevel::Info, "Storing value", json!({"index": index}))?;
+        let effect_id = entry.effect_id.unwrap_or_else(|| format!("put-{index}"));
+        let outcome =
+            ctx.effects()
+                .application_state_put_if_absent(&effect_id, &entry.key, entry.value)?;
+        results.push(outcome.inserted);
+    }
+    if let Some(dir) = gate_directory {
+        std::fs::write(dir.join("after-effects"), "").map_err(failed)?;
+        let started = Instant::now();
+        while !dir.join("release").exists() {
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err(ActivityError::new("abandoned", "Nobody released the gate."));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        ctx.log(LogLevel::Info, "Finished", ())?;
+    }
+    Ok(results)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nested {
+    depth: usize,
+    kind: String,
+}
+
+fn nested(input: Nested, ctx: &Context) -> Result<Value, ActivityError> {
+    let mut value = json!(true);
+    for _ in 0..input.depth {
+        value = json!([value]);
+    }
+    match input.kind.as_str() {
+        "log" => {
+            ctx.log(LogLevel::Info, "Nested", json!({"value": value}))?;
+            Ok(json!(true))
+        }
+        "put" => {
+            let outcome = ctx
+                .effects()
+                .application_state_put_if_absent("nested", "nested", value)?;
+            Ok(json!(outcome.inserted))
+        }
+        _ => Ok(value),
+    }
+}
+
+fn unopted_save(_: Value, ctx: &Context) -> Result<bool, ActivityError> {
+    Ok(ctx
+        .effects()
+        .application_state_put_if_absent("put-0", "k", "v")?
+        .inserted)
+}
+
 /// Many programs can fail before they reach `run`. A test chooses how through
 /// this one's name, which an activity inherits, unlike the environment.
 fn prelude() {
@@ -105,6 +199,9 @@ fn main() -> ExitCode {
         .activity("echo", echo)
         .activity("hold", hold)
         .activity("probe", probe)
-        .activity("repeat", repeat);
+        .activity("repeat", repeat)
+        .activity("unopted-save", unopted_save)
+        .activity_with_effects("save", save)
+        .activity_with_effects("nested", nested);
     wharfie_resident::run(app, include_str!("wharfie.app.json"))
 }

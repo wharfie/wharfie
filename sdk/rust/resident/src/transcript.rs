@@ -1,9 +1,10 @@
 //! Activity Protocol v1 as the ledger retains it: the ordered frames of one
 //! physical attempt, from its start to its only terminal.
-use crate::ledger::{ActivityLog, Delivery, Event, check_depth};
+use crate::ledger::{ActivityLog, Delivery, Event, check_depth, is_dispatchable_effect};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use wharfie_app::host::logical_id;
 
 pub const MAX_FRAME: u64 = 1024 * 1024;
@@ -80,6 +81,109 @@ pub fn verify_log(raw: &Value, attempt_id: &str, sequence: usize) -> Result<()> 
     Ok(())
 }
 
+pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
+    ensure!(
+        start["protocol"] == "wharfie.activity"
+            && start["protocolVersion"] == 1
+            && start["type"] == "start",
+        "invalid start frame"
+    );
+    let attempt_id = start["attemptId"]
+        .as_str()
+        .filter(|id| (1..=512).contains(&id.len()))
+        .context("missing attempt ID")?;
+    let manual = start["invocationId"] == "manual";
+    let count = frames.len();
+    ensure!(
+        count > 0 && count < 512 && serde_json::to_vec(frames)?.len() as u64 <= MAX_TRANSCRIPT,
+        "oversized transcript"
+    );
+    let rejection = frames
+        .last()
+        .filter(|terminal| {
+            manual
+                && terminal["type"] == "protocol-failed"
+                && terminal["error"]["code"] == "effect-handler-failed"
+        })
+        .and_then(|terminal| terminal["error"]["details"]["effectId"].as_str())
+        .map(str::to_owned);
+    let mut next_sequence = 1usize;
+    let mut pending: Option<String> = None;
+    let mut completed_effects = 0usize;
+    let mut seen_effects = BTreeSet::new();
+    for (index, raw) in frames.iter().enumerate() {
+        if raw["type"] == "effect-result" {
+            let Some(expected) = pending.take() else {
+                bail!("unexpected effect result");
+            };
+            ensure!(
+                manual
+                    && raw.as_object().is_some_and(|fields| fields.len() == 9)
+                    && raw["protocol"] == "wharfie.activity"
+                    && raw["protocolVersion"] == 1
+                    && raw["attemptId"] == attempt_id
+                    && raw["effectId"] == expected
+                    && raw["ok"] == true
+                    && raw["result"]
+                        .as_object()
+                        .is_some_and(|result| result.len() == 1 && result["inserted"].is_boolean())
+                    && raw["substantiatedReplayProperties"]
+                        == json!(["idempotent", "transactional"])
+                    && raw["evidence"].is_object(),
+                "invalid effect result"
+            );
+            check_depth(raw)?;
+            completed_effects += 1;
+            continue;
+        }
+        let is_last = index + 1 == count;
+        if raw["type"] == "effect-request" {
+            ensure!(manual && pending.is_none(), "unexpected effect request");
+            let effect_id = raw["effectId"]
+                .as_str()
+                .filter(|id| (1..=512).contains(&id.len()))
+                .context("invalid effect ID")?;
+            ensure!(
+                raw["protocol"] == "wharfie.activity"
+                    && raw["protocolVersion"] == 1
+                    && raw["attemptId"] == attempt_id
+                    && raw["sequence"] == next_sequence,
+                "invalid effect request"
+            );
+            check_depth(&raw["input"])?;
+            if index + 2 == count && rejection.as_deref() == Some(effect_id) {
+                ensure!(
+                    !is_dispatchable_effect(raw, completed_effects, &seen_effects),
+                    "missing managed effect result"
+                );
+            } else {
+                ensure!(
+                    is_dispatchable_effect(raw, completed_effects, &seen_effects),
+                    "unsupported managed effect"
+                );
+                seen_effects.insert(effect_id.to_owned());
+            }
+            pending = Some(effect_id.to_owned());
+            next_sequence += 1;
+            continue;
+        }
+        let payload = component(raw.clone(), attempt_id, next_sequence)?;
+        next_sequence += 1;
+        match payload {
+            Payload::Log(_) if pending.is_none() => {}
+            Payload::Completed { .. } if is_last && pending.is_none() => return Ok(()),
+            Payload::Failed { .. }
+                if is_last
+                    && (pending.is_none() || (pending.is_some() && pending == rejection)) =>
+            {
+                return Ok(());
+            }
+            _ => bail!("frames after terminal"),
+        }
+    }
+    bail!("missing activity terminal")
+}
+
 pub fn recovered(
     start: &Value,
     evidence: &Value,
@@ -146,6 +250,14 @@ pub fn outcome(
                         && raw["sequence"] == sequence
                         && rejection.as_deref().is_some_and(|id| raw["effectId"] == id),
                     "unexpected effect request"
+                );
+                let seen_effects: BTreeSet<String> = exchanges[..requested]
+                    .iter()
+                    .map(|(delivery, _)| delivery.request.effect_id.clone())
+                    .collect();
+                ensure!(
+                    !is_dispatchable_effect(&raw, requested, &seen_effects),
+                    "missing managed effect result"
                 );
                 check_depth(&raw["input"])?;
                 continue;
@@ -241,6 +353,67 @@ mod tests {
                 "accepted invalid {key}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_evidence_checks_effect_exchanges_and_rejects_eligible_unanswered_puts() -> Result<()>
+    {
+        let start = json!({
+            "protocol": "wharfie.activity", "protocolVersion": 1, "type": "start",
+            "attemptId": "a", "invocationId": "manual"
+        });
+        let req = |seq: usize, id: &str, key: &str| {
+            json!({
+                "protocol": "wharfie.activity", "protocolVersion": 1, "type": "effect-request",
+                "attemptId": "a", "sequence": seq, "effectId": id,
+                "capability": "application-state", "operation": "put-if-absent",
+                "input": {"key": key, "value": "v"},
+                "requestedReplayProperties": ["idempotent", "transactional"]
+            })
+        };
+        let reply = |id: &str| {
+            json!({
+                "protocol": "wharfie.activity", "protocolVersion": 1, "type": "effect-result",
+                "attemptId": "a", "effectId": id, "ok": true, "result": {"inserted": true},
+                "substantiatedReplayProperties": ["idempotent", "transactional"],
+                "evidence": {"kind": "rust-demo-put-if-absent", "version": 1,
+                             "destinationEffectId": "wfx_1", "receiptDigest": "0"}
+            })
+        };
+        let done = json!({
+            "protocol": "wharfie.activity", "protocolVersion": 1, "type": "completed",
+            "attemptId": "a", "sequence": 2, "result": [true]
+        });
+        verify_evidence(
+            &start,
+            &[req(1, "put-0", "k"), reply("put-0"), done.clone()],
+        )?;
+
+        // Workflow invocations cannot carry managed effects.
+        let mut workflow_start = start.clone();
+        workflow_start["invocationId"] = json!("wfi_step");
+        assert!(
+            verify_evidence(
+                &workflow_start,
+                &[req(1, "put-0", "k"), reply("put-0"), done.clone()]
+            )
+            .is_err()
+        );
+
+        // Missing effect-result is rejected, even with protocol-failed if eligible.
+        let rejected = |id: &str| {
+            json!({
+                "protocol": "wharfie.activity", "protocolVersion": 1, "type": "protocol-failed",
+                "attemptId": "a", "sequence": 2,
+                "error": {"code": "effect-handler-failed", "name": "Error",
+                          "message": "rejected", "details": {"effectId": id}}
+            })
+        };
+        assert!(verify_evidence(&start, &[req(1, "put-0", "k"), done]).is_err());
+        assert!(verify_evidence(&start, &[req(1, "put-0", "k"), rejected("put-0")]).is_err());
+        // An ineligible request (empty key) followed by its correlated rejection is allowed.
+        verify_evidence(&start, &[req(1, "put-0", ""), rejected("put-0")])?;
         Ok(())
     }
 }

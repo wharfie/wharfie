@@ -1,5 +1,6 @@
 //! Runs an application from its own executable. The CLI, the argument mapper
 //! and every activity are roles of one program, with no other runtime.
+mod exchange;
 mod ids;
 mod manifest;
 mod program;
@@ -28,7 +29,7 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 use wharfie_app::{
     App,
-    host::{MODE, decode, encode},
+    host::{ACTIVITY_EFFECTS_MODE, MODE, decode, encode},
 };
 
 /// Return this from `main` to make `app` durable without any other program.
@@ -63,6 +64,7 @@ struct Native {
     program: Arc<Program>,
     manifest: Manifest,
     revision_id: String,
+    managed_effects: bool,
 }
 
 impl Native {
@@ -74,6 +76,7 @@ impl Native {
             revision_id: ids::revision(&manifest.value, &program.digest),
             program: Arc::new(program),
             manifest,
+            managed_effects: app.has_managed_effects(),
         })
     }
 
@@ -103,11 +106,12 @@ fn activity(
     file: FileId,
     directory: &Path,
     transcript: &fs::File,
+    mode: &str,
 ) -> Result<Child> {
-    let mut activity = program.role("activity");
+    let mut activity = program.role(mode);
     activity
         .env_clear()
-        .env(MODE, "activity")
+        .env(MODE, mode)
         .current_dir(directory)
         .process_group(0)
         .stdin(Stdio::piped())
@@ -162,6 +166,7 @@ impl Host for Native {
             program: self.program.clone(),
             revision_id: self.revision_id.clone(),
             directory: root.join("rust-demo/attempts"),
+            managed_effects: self.managed_effects,
             rehearsed: Mutex::default(),
         };
         // The store creates a data root that doesn't exist yet.
@@ -178,7 +183,7 @@ impl Host for Native {
         let [start, .., terminal] = frames.as_slice() else {
             bail!("missing activity terminal");
         };
-        transcript::outcome(start, frames[1..].to_vec(), &[])?;
+        transcript::verify_evidence(start, &frames[1..])?;
         Ok(json!({
             "status": terminal["type"], "start": start, "terminal": terminal, "frames": frames,
         }))
@@ -190,11 +195,19 @@ struct Attempts {
     program: Arc<Program>,
     revision_id: String,
     directory: PathBuf,
+    managed_effects: bool,
     /// The file that can run an activity.
     rehearsed: Mutex<Option<FileId>>,
 }
 
 impl Attempts {
+    fn activity_mode(&self) -> &'static str {
+        if self.managed_effects {
+            ACTIVITY_EFFECTS_MODE
+        } else {
+            "activity"
+        }
+    }
     /// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
     fn transcript(&self, fence: &str) -> PathBuf {
         let (_, attempt) = fence.split_once(':').unwrap_or_default();
@@ -241,7 +254,13 @@ impl Attempts {
             "input": null,
         });
         let transcript = tempfile::tempfile_in(scratch)?;
-        let mut child = activity(&self.program, file, scratch, &transcript)?;
+        let mut child = activity(
+            &self.program,
+            file,
+            scratch,
+            &transcript,
+            self.activity_mode(),
+        )?;
         let frame = encode(&start).context("a rehearsal frame")?;
         let frames = exchange(&mut child, transcript, &frame, || {})?;
         ensure!(
@@ -283,7 +302,13 @@ impl Runner for Attempts {
             .tempdir_in(&self.directory)?;
         Ok(Box::new(Waiting {
             attempts: self,
-            child: activity(&self.program, file, scratch.path(), transcript.as_file())?,
+            child: activity(
+                &self.program,
+                file,
+                scratch.path(),
+                transcript.as_file(),
+                self.activity_mode(),
+            )?,
             transcript: Some(transcript),
             _scratch: scratch,
         }))
@@ -314,9 +339,9 @@ impl Drop for Waiting<'_> {
 }
 
 impl Launch for Waiting<'_> {
-    fn attempt(mut self: Box<Self>, start: &Value, _: Effects) -> Result<Event> {
+    fn attempt(mut self: Box<Self>, start: &Value, effects: Effects) -> Result<Event> {
         let mut delivered = false;
-        match self.run(start, &mut delivered) {
+        match self.run(start, effects, &mut delivered) {
             // The handler did not run, so this outcome is known.
             Err(error) if !delivered => Ok(Event::Failed {
                 error: json!({
@@ -333,13 +358,25 @@ impl Launch for Waiting<'_> {
 }
 
 impl Waiting<'_> {
-    fn run(&mut self, start: &Value, delivered: &mut bool) -> Result<Event> {
+    fn run(&mut self, start: &Value, effects: Effects, delivered: &mut bool) -> Result<Event> {
         // An earlier output can leave no room for the identities around it.
         let frame = encode(start).context("the input does not fit in a 1 MiB start frame")?;
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let transcript = self.transcript.take().context("already claimed")?;
-        let mut transcript = transcript.persist(self.attempts.transcript(fence))?;
+        let path = self.attempts.transcript(fence);
+        let mut transcript = transcript.persist(&path)?;
         write_frame(&mut transcript, &frame)?;
+        if self.attempts.managed_effects && start["invocationId"] == "manual" {
+            return exchange::manual(
+                &mut self.child,
+                transcript,
+                &path,
+                start,
+                &frame,
+                effects,
+                delivered,
+            );
+        }
         let started = || *delivered = true;
         let mut frames = exchange(&mut self.child, transcript, &frame, started)?;
         ensure!(frames.first() == Some(start), "the start frame changed");

@@ -59,6 +59,22 @@ pub fn decode(bytes: &[u8]) -> Option<Value> {
     (members(&value)? == members_written(bytes)).then_some(value)
 }
 
+/// Whether a JSON value stays within `max_depth` levels of nested containers.
+pub(crate) fn within_depth(value: &Value, max_depth: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            max_depth > 0 && items.iter().all(|item| within_depth(item, max_depth - 1))
+        }
+        Value::Object(fields) => {
+            max_depth > 0
+                && fields
+                    .values()
+                    .all(|item| within_depth(item, max_depth - 1))
+        }
+        _ => true,
+    }
+}
+
 /// Convert author data by way of its text, so that duplicate keys from
 /// `#[serde(flatten)]` are seen before a map collapses them.
 pub(crate) fn to_value(output: impl Serialize) -> Option<Value> {
@@ -288,5 +304,10 @@ mod tests {
         let nested = |depth| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
         assert!(decode(nested(127).as_bytes()).is_some());
         assert!(decode(nested(128).as_bytes()).is_none());
+        let depth_64 = decode(nested(64).as_bytes()).unwrap();
+        let depth_65 = decode(nested(65).as_bytes()).unwrap();
+        assert!(within_depth(&json!(true), 0));
+        assert!(within_depth(&depth_64, 64));
+        assert!(!within_depth(&depth_65, 64));
     }
 }

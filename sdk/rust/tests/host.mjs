@@ -117,6 +117,32 @@ export function cancelFrame(fields = {}) {
 }
 
 /**
+ * @param {string} effectId - Effect ID being answered.
+ * @param {boolean} inserted - Whether the put inserted a new key.
+ * @param {object} [fields] - Replacement fields.
+ * @returns {Record<string, any>} - Host effect-result frame.
+ */
+export function effectResultFrame(effectId, inserted, fields = {}) {
+  return {
+    protocol: 'wharfie.activity',
+    protocolVersion: 1,
+    type: 'effect-result',
+    attemptId: 'attempt-1',
+    effectId,
+    ok: true,
+    result: { inserted },
+    substantiatedReplayProperties: ['idempotent', 'transactional'],
+    evidence: {
+      kind: 'rust-demo-put-if-absent',
+      version: 1,
+      destinationEffectId: `wfx_${effectId}`,
+      receiptDigest: '0'.repeat(64),
+    },
+    ...fields,
+  };
+}
+
+/**
  * Start a program with only the environment that selects a role.
  * @param {string} name - Executable.
  * @param {string[]} [args] - Arguments.
@@ -214,4 +240,76 @@ export async function attempt(name, start, { cancel, split, release } = {}) {
   assert.ok(terminal && terminal.type === validator.snapshot().terminalType);
   assert.ok(frames.every((frame) => frame.type === 'log'));
   return { logs: frames, terminal, stderr, stdout };
+}
+
+/**
+ * Run one direct attempt with managed effects enabled and check every host and
+ * component frame with Wharfie's own Activity Protocol v1 validator.
+ * @param {string} name - Executable.
+ * @param {Record<string, any>} start - Start frame.
+ * @param {(request: Record<string, any>) => Record<string, any>} handleEffect - Replies with an effect-result frame.
+ * @param {{env?: NodeJS.ProcessEnv}} [options] - Environment override.
+ * @returns {Promise<{frames: Record<string, any>[], logs: Record<string, any>[], requests: Record<string, any>[], terminal: Record<string, any>, stderr: string, stdout: Buffer}>} - Accepted transcript.
+ */
+export async function attemptWithEffects(
+  name,
+  start,
+  handleEffect,
+  { env = { WHARFIE_NATIVE_MODE: 'activity-effects' } } = {},
+) {
+  const validator = new ActivityProtocolTranscriptValidator();
+  const { child, exited } = launch(name, [], env);
+  validator.acceptHostFrame(start);
+  const all = [start];
+  const logs = [];
+  const requests = [];
+  let pending = Buffer.alloc(0);
+  let terminal = null;
+  const rawChunks = [];
+
+  const handleChunk = async (/** @type {Buffer} */ chunk) => {
+    rawChunks.push(chunk);
+    pending = Buffer.concat([pending, chunk]);
+    while (pending.length >= 4) {
+      const size = pending.readUInt32BE(0);
+      assert.ok(size >= 1 && size <= MAX_FRAME_BYTES, `frame length ${size}`);
+      if (pending.length < 4 + size) break;
+      const body = pending.subarray(4, 4 + size);
+      pending = pending.subarray(4 + size);
+      const frame = parseStrict(body);
+      assert.equal(size, Buffer.byteLength(JSON.stringify(frame)));
+      validator.acceptComponentFrame(frame);
+      all.push(frame);
+      if (frame.type === 'log') {
+        logs.push(frame);
+      } else if (frame.type === 'effect-request') {
+        requests.push(frame);
+        const reply = handleEffect(frame);
+        validator.acceptHostFrame(reply);
+        all.push(reply);
+        await write(child, encode(reply));
+      } else {
+        terminal = frame;
+      }
+    }
+  };
+
+  let chain = Promise.resolve();
+  child.stdout.on('data', (chunk) => {
+    chain = chain.then(() => handleChunk(chunk));
+  });
+  await write(child, encode(start));
+  const { status, stderr } = await exited;
+  await chain;
+  assert.equal(pending.length, 0, 'truncated trailing bytes');
+  assert.equal(status, 0, stderr);
+  assert.ok(terminal && terminal.type === validator.snapshot().terminalType);
+  return {
+    frames: all,
+    logs,
+    requests,
+    terminal,
+    stderr,
+    stdout: Buffer.concat(rawChunks),
+  };
 }

@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -21,17 +22,62 @@ pub struct Delivery {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RequestFrame {
-    protocol: String,
-    protocol_version: u32,
+    pub(crate) protocol: String,
+    pub(crate) protocol_version: u32,
     #[serde(rename = "type")]
-    kind: String,
-    attempt_id: String,
-    sequence: usize,
+    pub(crate) kind: String,
+    pub(crate) attempt_id: String,
+    pub(crate) sequence: usize,
     pub effect_id: String,
-    capability: String,
-    operation: String,
+    pub(crate) capability: String,
+    pub(crate) operation: String,
     pub input: Put,
-    requested_replay_properties: Vec<String>,
+    pub(crate) requested_replay_properties: Vec<String>,
+}
+
+impl Delivery {
+    pub(crate) fn new(
+        run_id: &str,
+        fencing_token: String,
+        logs: Vec<Value>,
+        request: RequestFrame,
+    ) -> Result<Self> {
+        let destination_effect_id = destination_id(run_id, &request.effect_id)?;
+        Ok(Self {
+            logs,
+            request,
+            destination_effect_id,
+            fencing_token,
+        })
+    }
+}
+
+/// Whether `raw` satisfies the closed `application-state` / `put-if-absent`
+/// request catalog, per-attempt cap and distinct effect ID requirement.
+pub(crate) fn is_dispatchable(
+    raw: &Value,
+    prior: usize,
+    seen_effect_ids: &BTreeSet<String>,
+) -> bool {
+    if prior >= 16 {
+        return false;
+    }
+    let Ok(f) = serde_json::from_value::<RequestFrame>(raw.clone()) else {
+        return false;
+    };
+    f.protocol == "wharfie.activity"
+        && f.protocol_version == 1
+        && f.kind == "effect-request"
+        && f.capability == "application-state"
+        && f.operation == "put-if-absent"
+        && f.requested_replay_properties == ["idempotent", "transactional"]
+        && (1..=512).contains(&f.input.key.len())
+        && (1..=512).contains(&f.effect_id.len())
+        && !seen_effect_ids.contains(&f.effect_id)
+        && serde_json::to_vec(&f.input).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+        && wharfie_app::host::encode(&json!({"key": &f.input.key, "value": &f.input.value}))
+            .is_some_and(|bytes| bytes.len() <= 256 * 1024)
+        && (1..512).contains(&f.sequence)
 }
 
 #[derive(Clone, Serialize, Deserialize)]

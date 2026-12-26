@@ -1,14 +1,26 @@
 //! The reserved pipes. There is no reader thread: a checkpoint polls for a
-//! cancellation, keeps an incomplete frame, and never waits for the rest.
+//! cancellation, keeps an incomplete frame, and never waits for the rest. A
+//! synchronous managed effect blocks on stdin until the host answers, cancels
+//! or closes the pipe, or the deadline passes.
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::retry_on_intr;
 use rustix::stdio::{dup2_stdin, dup2_stdout};
 
-use crate::{json::MAX_BYTES, protocol};
+use crate::{ActivityError, json::MAX_BYTES, protocol};
+
+pub(crate) enum EffectWait {
+    Applied { inserted: bool, bytes: usize },
+    Rejected { error: ActivityError, bytes: usize },
+    Cancelled,
+    DeadlineExceeded,
+    Disconnected,
+    ProtocolFailed,
+}
 
 /// Keep stdout for the SDK alone. Afterwards descriptor 1 is stderr, so
 /// `println!`, C libraries and child processes can't write into a reply. The
@@ -70,7 +82,28 @@ impl Controls {
     /// Consume what has arrived. Closing stdin is not a cancellation.
     pub(crate) fn poll_cancel(&mut self, attempt: &str) -> io::Result<bool> {
         let mut buf = [0; 8192];
-        while self.ready()? {
+        loop {
+            while let Some((header, payload)) = self.pending.split_first_chunk() {
+                if self.cancelled {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let len = length(*header)?;
+                if payload.len() < len {
+                    break;
+                }
+                let valid = protocol::cancel(&payload[..len], attempt);
+                self.pending.drain(..4 + len);
+                if !valid {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.cancelled = true;
+            }
+            if self.cancelled && !self.pending.is_empty() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if !self.ready()? {
+                break;
+            }
             let n = match self.input.read(&mut buf) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,
@@ -85,20 +118,95 @@ impl Controls {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             self.pending.extend_from_slice(&buf[..n]);
-            let Some((header, payload)) = self.pending.split_first_chunk() else {
-                continue;
-            };
-            let len = length(*header)?;
-            if payload.len() < len {
-                continue;
-            }
-            if payload.len() != len || !protocol::cancel(payload, attempt) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            self.cancelled = true;
-            self.pending.clear();
         }
         Ok(self.cancelled)
+    }
+
+    /// Wait for the matching `effect-result` (or an interruption).
+    pub(crate) fn wait_effect_result(
+        &mut self,
+        attempt: &str,
+        effect_id: &str,
+        deadline_unix_ms: Option<u64>,
+    ) -> EffectWait {
+        let mut buf = [0; 8192];
+        loop {
+            if let Some((header, payload)) = self.pending.split_first_chunk() {
+                if self.cancelled {
+                    return EffectWait::ProtocolFailed;
+                }
+                let Ok(len) = length(*header) else {
+                    return EffectWait::ProtocolFailed;
+                };
+                if payload.len() >= len {
+                    let frame = self.pending[4..4 + len].to_vec();
+                    self.pending.drain(..4 + len);
+                    if protocol::cancel(&frame, attempt) {
+                        self.cancelled = true;
+                        return EffectWait::Cancelled;
+                    }
+                    return match protocol::put_if_absent_result(&frame, attempt, effect_id) {
+                        Some(Ok(inserted)) => EffectWait::Applied {
+                            inserted,
+                            bytes: frame.len(),
+                        },
+                        Some(Err(error)) => EffectWait::Rejected {
+                            error,
+                            bytes: frame.len(),
+                        },
+                        None => EffectWait::ProtocolFailed,
+                    };
+                }
+            }
+            let timeout = match deadline_unix_ms {
+                None => None,
+                Some(deadline) => {
+                    let remaining_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .and_then(|now| u128::from(deadline).checked_sub(now.as_millis()));
+                    match remaining_ms {
+                        None | Some(0) => {
+                            // Poll once without blocking so a cancellation or reply
+                            // that already arrived takes precedence over the clock.
+                            match self.ready() {
+                                Ok(true) => Some(Timespec::default()),
+                                Ok(false) if self.partial() => return EffectWait::ProtocolFailed,
+                                Ok(false) => return EffectWait::DeadlineExceeded,
+                                Err(_) => return EffectWait::Disconnected,
+                            }
+                        }
+                        Some(ms) => {
+                            let capped = ms.min(1_000) as u64;
+                            Some(Timespec {
+                                tv_sec: (capped / 1_000) as _,
+                                tv_nsec: ((capped % 1_000) * 1_000_000) as _,
+                            })
+                        }
+                    }
+                }
+            };
+            let mut input = [PollFd::new(&self.input, PollFlags::IN)];
+            let ready = match retry_on_intr(|| poll(&mut input, timeout.as_ref())) {
+                Ok(ready) => ready,
+                Err(_) => return EffectWait::Disconnected,
+            };
+            if ready == 0 {
+                continue;
+            }
+            let n = match self.input.read(&mut buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return EffectWait::Disconnected,
+                Ok(n) => n,
+            };
+            if n == 0 {
+                return EffectWait::Disconnected;
+            }
+            if self.cancelled {
+                return EffectWait::ProtocolFailed;
+            }
+            self.pending.extend_from_slice(&buf[..n]);
+        }
     }
 }
 

@@ -10,8 +10,10 @@ import {
 } from '../../../src/core/lib/ledger/attempt-log.js';
 import {
   attempt,
+  attemptWithEffects,
   cancelFrame,
   decode,
+  effectResultFrame,
   encode,
   launch,
   parseStrict,
@@ -22,6 +24,7 @@ import {
 
 const GUEST = 'conformance-guest';
 const ACTIVITY = { WHARFIE_NATIVE_MODE: 'activity' };
+const ACTIVITY_EFFECTS = { WHARFIE_NATIVE_MODE: 'activity-effects' };
 const MAP = { WHARFIE_NATIVE_MODE: 'map' };
 
 test('typed values cross unchanged', async () => {
@@ -495,5 +498,267 @@ test('only the mode variable selects a role', async () => {
     const { status, stdout } = await launch('verify-digest', [], env).exited;
     assert.equal(status, 1);
     assert.equal(stdout.length, 0);
+  }
+});
+
+test('managed effects fail closed without wire output when unavailable', async () => {
+  const sample = { effectId: 'put-0', key: 'k', value: 'v' };
+
+  // Plain WHARFIE_NATIVE_MODE=activity (as Node hosts use), even with manual invocationId.
+  const nodeHosted = await attempt(
+    GUEST,
+    startFrame('effect-catch', sample, { invocationId: 'manual' }),
+  );
+  assert.equal(nodeHosted.terminal.type, 'completed');
+  assert.equal(nodeHosted.terminal.sequence, 1);
+  assert.deepEqual(nodeHosted.logs, []);
+  assert.deepEqual(nodeHosted.terminal.result, {
+    available: false,
+    ok: false,
+    code: 'effect-handler-unavailable',
+    name: 'ActivityEffectUnavailableError',
+    message: 'Managed effects are not available in this attempt.',
+    details: {},
+  });
+
+  // Uncaught call fails cleanly as `failed` with zero effect-request frames.
+  const uncaught = await attempt(
+    GUEST,
+    startFrame('effect-put', [sample], { invocationId: 'manual' }),
+  );
+  assert.equal(uncaught.terminal.type, 'failed');
+  assert.equal(uncaught.terminal.sequence, 1);
+  assert.equal(uncaught.terminal.error.code, 'effect-handler-unavailable');
+
+  // Host advertises effects, but workflow invocationId is not manual.
+  const workflowStep = await attemptWithEffects(
+    GUEST,
+    startFrame('effect-catch', sample, { invocationId: 'wfi_step' }),
+    () => {
+      throw new Error('effect handler must not be called');
+    },
+  );
+  assert.deepEqual(workflowStep.requests, []);
+  assert.equal(workflowStep.terminal.type, 'completed');
+  assert.equal(workflowStep.terminal.sequence, 1);
+  assert.equal(workflowStep.terminal.result.available, false);
+  assert.equal(workflowStep.terminal.result.code, 'effect-handler-unavailable');
+
+  // Host advertises effects and invocationId is manual, but activity did not opt in.
+  const unopted = await attemptWithEffects(
+    GUEST,
+    startFrame('effect-unopted', null, { invocationId: 'manual' }),
+    () => {
+      throw new Error('effect handler must not be called');
+    },
+  );
+  assert.deepEqual(unopted.requests, []);
+  assert.equal(unopted.terminal.type, 'completed');
+  assert.equal(unopted.terminal.sequence, 1);
+  assert.deepEqual(unopted.terminal.result, {
+    available: false,
+    code: 'effect-handler-unavailable',
+    name: 'ActivityEffectUnavailableError',
+  });
+});
+
+test('opted-in direct activities exchange typed put-if-absent frames', async () => {
+  const seen = new Map();
+  const start = startFrame(
+    'effect-put',
+    [
+      {
+        effectId: 'put-0',
+        key: 'order-1',
+        value: { amount: 1.0, ratio: 0.1, tags: ['a'] },
+        log: 'before-first',
+      },
+      {
+        effectId: 'put-1',
+        key: 'order-1',
+        value: { amount: 2 },
+        log: 'before-second',
+      },
+    ],
+    { invocationId: 'manual' },
+  );
+  const { logs, requests, terminal } = await attemptWithEffects(
+    GUEST,
+    start,
+    (request) => {
+      assert.equal(request.capability, 'application-state');
+      assert.equal(request.operation, 'put-if-absent');
+      assert.deepEqual(request.requestedReplayProperties, [
+        'idempotent',
+        'transactional',
+      ]);
+      const inserted = !seen.has(request.input.key);
+      if (inserted) seen.set(request.input.key, request.input.value);
+      return effectResultFrame(request.effectId, inserted);
+    },
+  );
+  assert.equal(logs.length, 2);
+  assert.equal(requests.length, 2);
+  assert.equal(logs[0].sequence, 1);
+  assert.equal(requests[0].sequence, 2);
+  assert.equal(logs[1].sequence, 3);
+  assert.equal(requests[1].sequence, 4);
+  assert.equal(terminal.sequence, 5);
+  assert.equal(terminal.type, 'completed');
+  assert.deepEqual(terminal.result, {
+    available: true,
+    results: [true, false],
+  });
+  assert.deepEqual(seen.get('order-1'), { amount: 1, ratio: 0.1, tags: ['a'] });
+});
+
+test('effect requests reject invalid inputs, duplicates and the 17th write locally', async () => {
+  const bad = await attemptWithEffects(
+    GUEST,
+    startFrame('effect-bad-requests', null, { invocationId: 'manual' }),
+    (request) => effectResultFrame(request.effectId, true),
+  );
+  assert.equal(bad.requests.length, 1);
+  assert.equal(bad.requests[0].effectId, 'good');
+  assert.equal(bad.requests[0].sequence, 1);
+  assert.equal(bad.terminal.sequence, 2);
+  assert.deepEqual(bad.terminal.result, {
+    codes: Array(10).fill('invalid-effect-request'),
+    inserted: true,
+    dupCode: 'duplicate-effect-id',
+  });
+
+  const many = await attemptWithEffects(
+    GUEST,
+    startFrame('effect-many', null, { invocationId: 'manual' }),
+    (request) => effectResultFrame(request.effectId, true),
+  );
+  assert.equal(many.requests.length, 16);
+  assert.equal(many.terminal.sequence, 17);
+  assert.deepEqual(many.terminal.result, { sent: 16, code: 'effect-limit' });
+});
+
+test('a host-rejected effect result surfaces as a catchable ActivityError', async () => {
+  const { requests, terminal } = await attemptWithEffects(
+    GUEST,
+    startFrame(
+      'effect-catch',
+      { effectId: 'put-0', key: 'k', value: 'v' },
+      { invocationId: 'manual' },
+    ),
+    (request) => ({
+      protocol: 'wharfie.activity',
+      protocolVersion: 1,
+      type: 'effect-result',
+      attemptId: 'attempt-1',
+      effectId: request.effectId,
+      ok: false,
+      error: {
+        code: 'quota-exceeded',
+        name: 'QuotaError',
+        message: 'Store full.',
+        details: { limit: 16 },
+      },
+      substantiatedReplayProperties: ['idempotent', 'transactional'],
+      evidence: { kind: 'test', version: 1 },
+    }),
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(terminal.type, 'completed');
+  assert.deepEqual(terminal.result, {
+    available: true,
+    ok: false,
+    code: 'quota-exceeded',
+    name: 'QuotaError',
+    message: 'Store full.',
+    details: { limit: 16 },
+  });
+});
+
+test('cancellation, deadline, disconnect and invalid effect results fail closed', async () => {
+  const start = (fields = {}) =>
+    startFrame('effect-stubborn', null, { invocationId: 'manual', ...fields });
+
+  // EOF while waiting for effect-result must withhold any terminal frame.
+  {
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(child, encode(start()));
+    while (!output.length) await once(child.stdout, 'data');
+    child.stdin.end();
+    const { status, stdout } = await exited;
+    assert.equal(status, 1);
+    const frames = decode(stdout);
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].type, 'effect-request');
+  }
+
+  // Cancel arriving while waiting for effect-result produces cancelled terminal.
+  {
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(child, encode(start()));
+    while (!output.length) await once(child.stdout, 'data');
+    await write(child, encode(cancelFrame()));
+    const { status, stdout } = await exited;
+    assert.equal(status, 0);
+    const frames = decode(stdout);
+    assert.equal(frames.at(-1)?.type, 'cancelled');
+  }
+
+  // Pipelined effect-result followed by cancel still reports cancelled terminal.
+  {
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(child, encode(start()));
+    while (!output.length) await once(child.stdout, 'data');
+    await write(
+      child,
+      Buffer.concat([
+        encode(effectResultFrame('put-0', true)),
+        encode(cancelFrame()),
+      ]),
+    );
+    const { status, stdout } = await exited;
+    assert.equal(status, 0);
+    assert.equal(decode(stdout).at(-1)?.type, 'cancelled');
+  }
+
+  // Deadline expiring while waiting for effect-result reports deadline-exceeded.
+  {
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(child, encode(start({ deadlineUnixMs: Date.now() + 150 })));
+    while (!output.length) await once(child.stdout, 'data');
+    const { status, stdout } = await exited;
+    assert.equal(status, 0);
+    assert.equal(decode(stdout).at(-1)?.type, 'deadline-exceeded');
+  }
+
+  // Malformed or mismatched effect-result frames produce protocol-failed.
+  for (const [label, reply] of [
+    ['wrong effectId', effectResultFrame('other', true)],
+    ['wrong attemptId', effectResultFrame('put-0', true, { attemptId: 'b' })],
+    [
+      'missing replay property',
+      effectResultFrame('put-0', true, {
+        substantiatedReplayProperties: ['idempotent'],
+      }),
+    ],
+    [
+      'extra result field',
+      effectResultFrame('put-0', true, {
+        result: { inserted: true, extra: 1 },
+      }),
+    ],
+    [
+      'non-object evidence',
+      effectResultFrame('put-0', true, { evidence: 'bad' }),
+    ],
+    ['extra top field', effectResultFrame('put-0', true, { extra: 1 })],
+  ]) {
+    const { child, output, exited } = launch(GUEST, [], ACTIVITY_EFFECTS);
+    await write(child, encode(start()));
+    while (!output.length) await once(child.stdout, 'data');
+    await write(child, encode(reply));
+    const { status, stdout } = await exited;
+    assert.equal(status, 0, label);
+    assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed', label);
   }
 });

@@ -27,6 +27,7 @@ import {
   createWorkflowSignalWaitId,
   createWorkflowTimerId,
 } from '../../../src/core/lib/ledger/workflow-execution-contract.js';
+import { createManagedEffectDestinationId } from '../../../src/core/lib/ledger/execution-ledger-contract.js';
 import { ActivityProtocolTranscriptValidator } from '../../../src/core/runtime/activity-protocol.js';
 import { createCanonicalJsonSha256Id } from '../../../src/core/runtime/content-id.js';
 import {
@@ -223,4 +224,65 @@ test('a retained transcript is valid Activity Protocol v1', async (t) => {
   assert.equal(validator.snapshot().terminalType, 'completed');
   assert.equal(frames.at(-1).result, 'kept');
   assert.deepEqual(frames[0].input, JSON.parse(input));
+});
+
+test('a retained managed-effect transcript is valid Activity Protocol v1 with matching destinationEffectId', async (t) => {
+  const { root, program, options, call } = sandbox(t, 'typed-workflows');
+  const gate = mkdtempSync(path.join(tmpdir(), 'wharfie-effect-gate-'));
+  t.after(() => rmSync(gate, { recursive: true, force: true }));
+  const input = JSON.stringify({
+    entries: [{ key: 'order-1', value: { amount: 1 } }],
+    gateDirectory: gate,
+  });
+  const submitted = call(
+    'submit',
+    '--name',
+    'direct-effect',
+    '--activity',
+    'save',
+    '--input',
+    input,
+  );
+  const worker = spawn(program, ['wharfie', 'worker'], options);
+  const exited = once(worker, 'exit');
+  while (!existsSync(path.join(gate, 'after-effects'))) await setTimeout(10);
+  worker.kill('SIGKILL');
+  await exited;
+  writeFileSync(path.join(gate, 'release'), '');
+
+  const attempts = path.join(root, 'rust-demo/attempts');
+  const [name] = readdirSync(attempts).filter((f) => f.endsWith('.frames'));
+  let bytes;
+  do {
+    await setTimeout(10);
+    bytes = readFileSync(path.join(attempts, name));
+  } while (!bytes.includes('"type":"completed"'));
+
+  const validator = new ActivityProtocolTranscriptValidator();
+  const frames = [];
+  for (let offset = 0; offset < bytes.length; ) {
+    const end = offset + 4 + bytes.readUInt32BE(offset);
+    const frame = JSON.parse(bytes.toString('utf8', offset + 4, end));
+    assert.equal(end - offset - 4, Buffer.byteLength(JSON.stringify(frame)));
+    if (offset === 0 || frame.type === 'effect-result') {
+      validator.acceptHostFrame(frame);
+    } else {
+      validator.acceptComponentFrame(frame);
+    }
+    frames.push(frame);
+    offset = end;
+  }
+  assert.equal(validator.snapshot().terminalType, 'completed');
+  const reply = frames.find((frame) => frame.type === 'effect-result');
+  assert.ok(reply, 'missing effect-result frame');
+  assert.equal(
+    reply.evidence.destinationEffectId,
+    createManagedEffectDestinationId({
+      appId: 'typed-workflows',
+      runId: submitted.runId,
+      invocationId: MANUAL_LEDGER_INVOCATION_ID,
+      effectId: 'put-0',
+    }),
+  );
+  assert.deepEqual(frames.at(-1).result, [true]);
 });
