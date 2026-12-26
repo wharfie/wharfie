@@ -2,6 +2,7 @@
 //! environment and a `PATH` that holds no programs.
 mod activities;
 mod effects;
+mod operations;
 mod recovery;
 mod service;
 mod steady_file;
@@ -10,4 +11,5 @@ mod writers;
 
 const STEADY: &str = env!("CARGO_BIN_EXE_steady-file");
 const TYPED: &str = env!("CARGO_BIN_EXE_typed-workflows");
+const TYPED_V2: &str = env!("CARGO_BIN_EXE_typed-workflows-v2");
 const CRASH: &str = env!("CARGO_BIN_EXE_workflow-crash");
