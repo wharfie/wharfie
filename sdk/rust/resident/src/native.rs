@@ -35,7 +35,7 @@ use std::{
     },
     path::{Path, PathBuf, absolute},
     process::{Child, ExitCode, Stdio},
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc::Receiver},
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -472,6 +472,7 @@ impl Waiting<'_> {
             Requests::new(self.ledger.clone(), run_id.to_owned()),
         )
         .telling(guard);
+        let cancelled = watch.cancelled_flag();
         let watch = |exited: &Receiver<()>| watch.wait(exited);
         let (mut frames, exchanges) =
             if self.attempts.managed_effects && start["invocationId"] == "manual" {
@@ -482,6 +483,7 @@ impl Waiting<'_> {
                     start,
                     &frame,
                     &self.input,
+                    &cancelled,
                     watch,
                     effects,
                 )?
@@ -497,6 +499,12 @@ impl Waiting<'_> {
         if let Event::DeadlineExceeded { .. } = event {
             let now = now_ms()?;
             ensure!(deadline.is_some_and(|at| now >= at), "it stopped too early");
+        }
+        if let Event::Cancelled { .. } = event {
+            ensure!(
+                cancelled.load(Ordering::Acquire),
+                "it claimed cancellation without a request"
+            );
         }
         Ok(event)
     }
@@ -526,4 +534,118 @@ fn read_frames(file: fs::File) -> Result<Vec<Value>> {
         rest = tail;
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::Ledger;
+    use std::process::Command;
+
+    #[test]
+    fn a_spurious_cancelled_terminal_is_rejected_before_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_path = dir.path().canonicalize()?;
+        let ledger_path = dir_path.join("ledger.sqlite3");
+        rusqlite::Connection::open(&ledger_path)?.execute_batch(
+            "CREATE TABLE cancellations(run_id TEXT PRIMARY KEY, name TEXT, request_id TEXT, observed_ms INTEGER);",
+        )?;
+        let script = dir.path().join("rogue.sh");
+        // Read the start frame, emit a valid-looking `cancelled` terminal
+        // without any host cancel frame, and exit 0.
+        let reply = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "cancelled",
+            "attemptId": "attempt-1",
+            "sequence": 1,
+            "error": {
+                "code": "cancelled",
+                "name": "ActivityError",
+                "message": "Attempt cancelled.",
+                "details": {},
+            },
+        })
+        .to_string();
+        let mut frame = Vec::new();
+        write_frame(&mut frame, reply.as_bytes())?;
+        let reply_file = dir.path().join("reply.bin");
+        fs::write(&reply_file, &frame)?;
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nexec /bin/cat '{}'\n",
+                reply_file.display()
+            ),
+        )?;
+        let transcript_file = tempfile::Builder::new()
+            .append(true)
+            .tempfile_in(dir.path())?;
+        let mut child = Command::new("/bin/sh")
+            .arg(&script)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(transcript_file.as_file().try_clone()?)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "start",
+            "runId": "run-1",
+            "revisionId": "wrv1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "activityId": "a",
+            "invocationId": "inv-1",
+            "attemptId": "attempt-1",
+            "fencingToken": "1:attempt-1:00000000000000000000000000000000",
+            "caller": {"metadata": {}},
+            "input": null,
+        });
+        let start_bytes = encode(&start).context("start frame")?;
+        let mut transcript = transcript_file.into_file();
+        write_frame(&mut transcript, &start_bytes)?;
+        let input = Input::new();
+        let watch = Watch::new(
+            &input,
+            "attempt-1",
+            None,
+            Requests::new(ledger_path, "run-1".into()),
+        );
+        let cancelled = watch.cancelled_flag();
+        let frames = exchange(
+            &mut child,
+            transcript,
+            &start_bytes,
+            &input,
+            |exited| watch.wait(exited),
+        )?;
+        confirm_exit(Pid::from_child(&child), PATIENCE)?;
+        let event = transcript::outcome(&start, frames[1..].to_vec(), &[])?;
+        assert!(matches!(event, Event::Cancelled { .. }));
+        assert!(!cancelled.load(Ordering::Acquire));
+
+        // Prove that committing this directly would fail the ledger, while
+        // rejecting it in native.rs turns it into a clean per-run abandonment.
+        crate::ledger::identify(Identity {
+            app_id: "effects".into(),
+            revision_id: "revision".into(),
+        });
+        let store = tempfile::tempdir()?;
+        let mut db = Ledger::open(store.path(), true)?;
+        let req = serde_json::from_value(json!({
+            "version": 4, "appId": "effects", "revisionId": "revision",
+            "workflowId": "w", "planId": "p", "runId": "run-1", "input": null,
+            "steps": [{
+                "kind": "activity", "id": "s", "activity": "a",
+                "invocationId": "inv-1", "attemptId": "attempt-1",
+                "input": {"kind": "workflow-input"},
+            }],
+        }))?;
+        let mut session = db.start("rogue", req)?;
+        db.begin_attempt(&mut session, 1)?;
+        assert!(db.commit(&mut session, event, 2).is_err());
+        db.abandon(&mut session, 2)?;
+        assert_eq!(session.run.status(), "UNCERTAIN");
+        Ok(())
+    }
 }

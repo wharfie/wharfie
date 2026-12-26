@@ -8,7 +8,8 @@ use std::{
     fs::File,
     io::Write,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -44,6 +45,8 @@ pub struct Watch<'a> {
     unsent: Option<Vec<u8>>,
     /// The guard, which must not send the same cancellation again.
     guard: Option<File>,
+    /// Set inside the stdin lock right when a `cancel` frame is written.
+    cancelled: Arc<AtomicBool>,
 }
 
 const IGNORED: &str = "it ignored a cancellation for 5 seconds";
@@ -65,7 +68,13 @@ impl<'a> Watch<'a> {
             interrupted: None,
             unsent: None,
             guard: None,
+            cancelled: Arc::default(),
         }
+    }
+
+    /// Whether this watch wrote a `cancel` frame to the activity's stdin.
+    pub fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
     }
 
     /// Announce a cancellation here before it is sent.
@@ -114,6 +123,7 @@ impl<'a> Watch<'a> {
         {
             // The activity takes a second cancellation for a broken protocol.
             // If this process dies in between, it gets none and is stopped.
+            self.cancelled.store(true, Ordering::Release);
             if let Some(mut guard) = self.guard.take() {
                 let _ = guard.write_all(b"cancelled\n");
             }

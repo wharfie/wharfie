@@ -8,7 +8,21 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
+
+/// Returned when `record_effect` refuses a new managed write because a durable
+/// cancellation was already recorded for the run. No `EffectStarted` event was
+/// appended and the destination was not touched.
+#[derive(Debug)]
+pub(crate) struct EffectCancelled;
+
+impl fmt::Display for EffectCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("activity cancelled before effect")
+    }
+}
+
+impl std::error::Error for EffectCancelled {}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -282,10 +296,9 @@ impl Ledger {
             ensure!(matches!(run.phase, Phase::Started), "not a manual attempt");
             // A request can race the last guest checkpoint. Order it against
             // durable cancellation before binding or touching the destination.
-            ensure!(
-                run.cancellation.is_none(),
-                "activity cancelled before effect"
-            );
+            if run.cancellation.is_some() {
+                return Err(EffectCancelled.into());
+            }
             run.validate_delivery(&delivery)?;
             let store_id = destination::bind(db)?;
             Ok(Event::EffectStarted {

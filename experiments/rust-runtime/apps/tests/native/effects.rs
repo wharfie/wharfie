@@ -710,3 +710,114 @@ fn an_orphan_that_waits_for_its_effect_result_gives_up() -> Result<()> {
     assert_eq!(last["type"], "effect-request", "it invented an outcome");
     Ok(())
 }
+
+#[test]
+fn cancelling_a_direct_activity_before_its_next_write_settles_cancelled_without_touching_destination()
+-> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let gate = tempfile::tempdir()?;
+    let visits = app.path("visits");
+    let input = json!({
+        "entries": [
+            {"key": "first", "value": "committed"},
+            {"key": "second", "value": "must-not-write"},
+        ],
+        "visitsPath": visits,
+        "gateDirectory": gate.path(),
+        "gateBeforeIndex": 1,
+    });
+    ensure!(app.save("submit", "work", input).output()?.status.success());
+    let worker = app.worker(&[])?;
+    wait(|| Ok(gate.path().join("before-put").exists()))?;
+
+    // Cancel durably in SQLite and immediately release the activity so it races
+    // directly into its second managed write (or notices cancel first).
+    let asked = app.cancel("work")?;
+    assert_eq!(asked["outcome"], "cancellation-requested");
+    fs::write(gate.path().join("release"), "")?;
+
+    let cancelled = app.until("work", "CANCELLED")?;
+    assert_eq!(
+        cancelled["effects"],
+        json!([{"effectId": "put-0", "status": "COMPLETED"}])
+    );
+    assert_eq!(cancelled["cancellationRequest"]["requestId"], "stop");
+    app.drain(worker, "1")?;
+
+    let state = app.store("state")?;
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM entries WHERE key='first'")?,
+        1
+    );
+    assert_eq!(
+        count(&state, "SELECT count(*) FROM entries WHERE key='second'")?,
+        0
+    );
+    assert_eq!(count(&state, "SELECT count(*) FROM decisions")?, 1);
+    assert_eq!(app.attempts()?.len(), 0);
+
+    // Also verify reconciliation of a transcript with an unstarted second
+    // effect-request immediately followed by `cancelled` (e.g. after takeover).
+    let evidence_app = Sandbox::new(TYPED)?;
+    let evidence = lose_effect_terminal(&evidence_app, "reconcile-cancel")?;
+    assert_eq!(
+        evidence_app.cancel("reconcile-cancel")?["outcome"],
+        "outcome-uncertain"
+    );
+    let mut frames = decode_frames(&fs::read(&evidence)?)?;
+    // Original frames: [start, log(1), req(put-0, 2), reply(put-0), completed(3)].
+    let attempt_id = frames[0]["attemptId"].clone();
+    frames.pop(); // drop completed
+    frames.push(json!({
+        "protocol": "wharfie.activity",
+        "protocolVersion": 1,
+        "type": "effect-request",
+        "attemptId": attempt_id,
+        "sequence": 3,
+        "effectId": "put-1",
+        "capability": "application-state",
+        "operation": "put-if-absent",
+        "input": {"key": "never", "value": 1},
+        "requestedReplayProperties": ["idempotent", "transactional"],
+    }));
+    frames.push(json!({
+        "protocol": "wharfie.activity",
+        "protocolVersion": 1,
+        "type": "cancelled",
+        "attemptId": attempt_id,
+        "sequence": 4,
+        "error": {
+            "code": "cancelled",
+            "name": "ActivityError",
+            "message": "Attempt cancelled.",
+            "details": {},
+        },
+    }));
+    let cancelled_evidence = evidence_app.path("cancelled.frames");
+    fs::write(&cancelled_evidence, encode_frames(&frames)?)?;
+
+    // Omitting the committed put-0 reply must still be rejected even with cancelled.
+    let mut missing_reply = frames.clone();
+    missing_reply.remove(3);
+    let bad_evidence = evidence_app.path("missing-reply-cancelled.frames");
+    fs::write(&bad_evidence, encode_frames(&missing_reply)?)?;
+    assert!(
+        !evidence_app
+            .reconcile("reconcile-cancel", &bad_evidence)
+            .output()?
+            .status
+            .success()
+    );
+
+    let settled = evidence_app
+        .reconcile("reconcile-cancel", &cancelled_evidence)
+        .output()?;
+    ensure!(settled.status.success(), "{settled:?}");
+    let settled: Value = serde_json::from_slice(&settled.stdout)?;
+    assert_eq!(settled["run"]["status"], "CANCELLED");
+    assert_eq!(
+        settled["run"]["effects"],
+        json!([{"effectId": "put-0", "status": "COMPLETED"}])
+    );
+    Ok(())
+}

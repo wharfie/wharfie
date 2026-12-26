@@ -132,6 +132,8 @@ struct SavePlan {
     entries: Vec<SaveEntry>,
     visits_path: Option<PathBuf>,
     gate_directory: Option<PathBuf>,
+    #[serde(default)]
+    gate_before_index: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -142,9 +144,14 @@ enum SaveInput {
 }
 
 fn save(input: SaveInput, ctx: &Context) -> Result<Vec<bool>, ActivityError> {
-    let (entries, visits_path, gate_directory) = match input {
-        SaveInput::Entries(entries) => (entries, None, None),
-        SaveInput::Plan(plan) => (plan.entries, plan.visits_path, plan.gate_directory),
+    let (entries, visits_path, gate_directory, gate_before_index) = match input {
+        SaveInput::Entries(entries) => (entries, None, None, None),
+        SaveInput::Plan(plan) => (
+            plan.entries,
+            plan.visits_path,
+            plan.gate_directory,
+            plan.gate_before_index,
+        ),
     };
     if let Some(path) = visits_path {
         let mut visits = OpenOptions::new()
@@ -157,6 +164,18 @@ fn save(input: SaveInput, ctx: &Context) -> Result<Vec<bool>, ActivityError> {
     }
     let mut results = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
+        if gate_before_index == Some(index)
+            && let Some(dir) = &gate_directory
+        {
+            std::fs::write(dir.join("before-put"), "").map_err(failed)?;
+            let started = Instant::now();
+            while !dir.join("release").exists() {
+                if started.elapsed() > Duration::from_secs(20) {
+                    return Err(ActivityError::new("abandoned", "Nobody released the gate."));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         ctx.log(LogLevel::Info, "Storing value", json!({"index": index}))?;
         let effect_id = entry.effect_id.unwrap_or_else(|| format!("put-{index}"));
         let outcome =
@@ -164,7 +183,9 @@ fn save(input: SaveInput, ctx: &Context) -> Result<Vec<bool>, ActivityError> {
                 .application_state_put_if_absent(&effect_id, &entry.key, entry.value)?;
         results.push(outcome.inserted);
     }
-    if let Some(dir) = gate_directory {
+    if gate_before_index.is_none()
+        && let Some(dir) = gate_directory
+    {
         std::fs::write(dir.join("after-effects"), "").map_err(failed)?;
         let started = Instant::now();
         while !dir.join("release").exists() {

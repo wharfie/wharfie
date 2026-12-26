@@ -130,8 +130,11 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
         })
         .and_then(|terminal| terminal["error"]["details"]["effectId"].as_str())
         .map(str::to_owned);
+    let cancelled_terminal =
+        manual && frames.last().is_some_and(|terminal| terminal["type"] == "cancelled");
     let mut next_sequence = 1usize;
     let mut pending: Option<String> = None;
+    let mut pending_cancelled = false;
     let mut completed_effects = 0usize;
     let mut seen_effects = BTreeSet::new();
     for (index, raw) in frames.iter().enumerate() {
@@ -185,6 +188,9 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
                     "unsupported managed effect"
                 );
                 seen_effects.insert(effect_id.to_owned());
+                if index + 2 == count && cancelled_terminal {
+                    pending_cancelled = true;
+                }
             }
             pending = Some(effect_id.to_owned());
             next_sequence += 1;
@@ -194,9 +200,10 @@ pub fn verify_evidence(start: &Value, frames: &[Value]) -> Result<()> {
         next_sequence += 1;
         match payload {
             Payload::Log(_) if pending.is_none() => {}
-            Payload::Completed { .. } | Payload::Cancelled { .. }
-                if is_last && pending.is_none() =>
-            {
+            Payload::Completed { .. } if is_last && pending.is_none() => {
+                return Ok(());
+            }
+            Payload::Cancelled { .. } if is_last && (pending.is_none() || pending_cancelled) => {
                 return Ok(());
             }
             Payload::DeadlineExceeded { .. } if is_last && pending.is_none() => {
@@ -261,6 +268,10 @@ pub fn outcome(
         })
         .and_then(|terminal| terminal["error"]["details"]["effectId"].as_str())
         .map(str::to_owned);
+    let cancelled_terminal = start["invocationId"] == "manual"
+        && frames
+            .last()
+            .is_some_and(|terminal| terminal["type"] == "cancelled");
     let mut logs = Vec::new();
     let (mut requested, mut answered, mut prefix_logs) = (0, 0, 0);
     for (index, raw) in frames.into_iter().enumerate() {
@@ -281,14 +292,25 @@ pub fn outcome(
                         && raw["protocol"] == "wharfie.activity"
                         && raw["protocolVersion"] == 1
                         && raw["attemptId"] == attempt_id
-                        && raw["sequence"] == sequence
-                        && rejection.as_deref().is_some_and(|id| raw["effectId"] == id),
+                        && raw["sequence"] == sequence,
                     "unexpected effect request"
                 );
                 let seen_effects: BTreeSet<String> = exchanges[..requested]
                     .iter()
                     .map(|(delivery, _)| delivery.request.effect_id.clone())
                     .collect();
+                if cancelled_terminal {
+                    ensure!(
+                        is_dispatchable_effect(&raw, requested, &seen_effects),
+                        "unsupported managed effect"
+                    );
+                    check_effect_input_depth(&raw["input"])?;
+                    continue;
+                }
+                ensure!(
+                    rejection.as_deref().is_some_and(|id| raw["effectId"] == id),
+                    "unexpected effect request"
+                );
                 ensure!(
                     !is_dispatchable_effect(&raw, requested, &seen_effects),
                     "missing managed effect result"
@@ -494,6 +516,71 @@ mod tests {
         let mut req65 = req(1, "put-65", "k");
         req65["input"]["value"] = depth65;
         assert!(verify_evidence(&start, &[req65, reply("put-65"), done]).is_err());
+
+        // An eligible effect-request interrupted by cancellation before execution
+        // may terminate immediately with `cancelled`, but never with `completed`
+        // or intervening logs, and never if the ledger recorded an exchange for it.
+        let cancelled = |seq: usize| {
+            json!({
+                "protocol": "wharfie.activity", "protocolVersion": 1, "type": "cancelled",
+                "attemptId": "a", "sequence": seq,
+                "error": {"code": "cancelled", "name": "ActivityError",
+                          "message": "Attempt cancelled.", "details": {}}
+            })
+        };
+        let log = |seq: usize| {
+            json!({
+                "protocol": "wharfie.activity", "protocolVersion": 1, "type": "log",
+                "attemptId": "a", "sequence": seq, "level": "info", "message": "hi", "fields": {}
+            })
+        };
+        verify_evidence(&start, &[log(1), req(2, "put-0", "k"), cancelled(3)])?;
+        assert!(verify_evidence(&workflow_start, &[req(1, "put-0", "k"), cancelled(2)]).is_err());
+        assert!(verify_evidence(&start, &[req(1, "put-0", "k"), log(2), cancelled(3)]).is_err());
+        assert!(verify_evidence(&start, &[req(1, "put-0", ""), cancelled(2)]).is_err());
+
+        // In `outcome`, unstarted effect-request + cancelled succeeds with logs preserved,
+        // while omitting a committed exchange's effect-result is rejected.
+        let Event::Cancelled { logs } = outcome(
+            &start,
+            vec![log(1), req(2, "put-0", "k"), cancelled(3)],
+            &[],
+        )?
+        else {
+            bail!("expected cancelled");
+        };
+        assert_eq!(logs.len(), 1);
+        let delivery = serde_json::from_value(json!({
+            "logs": [log(1)],
+            "request": req(2, "put-0", "k"),
+            "destinationEffectId": "wfx_1",
+            "fencingToken": "fence",
+        }))?;
+        let committed = vec![(delivery, reply("put-0"))];
+        assert!(
+            outcome(
+                &start,
+                vec![log(1), req(2, "put-0", "k"), cancelled(3)],
+                &committed,
+            )
+            .is_err()
+        );
+        let Event::Cancelled { logs } = outcome(
+            &start,
+            vec![
+                log(1),
+                req(2, "put-0", "k"),
+                reply("put-0"),
+                log(3),
+                req(4, "put-1", "k2"),
+                cancelled(5),
+            ],
+            &committed,
+        )?
+        else {
+            bail!("expected cancelled after committed put-0");
+        };
+        assert_eq!(logs.len(), 2);
         Ok(())
     }
 }
