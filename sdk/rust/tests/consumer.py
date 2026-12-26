@@ -1,5 +1,6 @@
 """Build outside both workspaces, then run the relocated binary without a PATH."""
 
+import argparse
 import json
 import os
 import plistlib
@@ -13,7 +14,7 @@ import time
 SDK = Path(__file__).resolve().parents[1]
 
 
-def build(root):
+def build(root, login_fixture):
     project = root / "consumer"
     (project / "src").mkdir(parents=True)
     (project / "Cargo.toml").write_text(
@@ -32,12 +33,27 @@ wharfie-resident = {{ path = {json.dumps(str(SDK / 'resident'))} }}
     for language, filename in [("rust", "main.rs"), ("json", "app.json")]:
         example = guide.split(f"```{language}\n", 1)[1].split("```", 1)[0]
         (project / "src" / filename).write_text(example)
-    subprocess.run(
-        ["cargo", "build", "--offline", "--release"], cwd=project, check=True,
-        env={**os.environ, "CARGO_TARGET_DIR": str(project / "target")},
-    )
+
+    def compile_app():
+        subprocess.run(
+            ["cargo", "build", "--offline", "--release"], cwd=project, check=True,
+            env={**os.environ, "CARGO_TARGET_DIR": str(project / "target")},
+        )
+        return project / "target/release/word-count"
+
     binary = root / "relocated & runnable"
-    (project / "target/release/word-count").rename(binary)
+    compile_app().rename(binary)
+    if login_fixture:
+        # Build the guide's optional trigger example for the disposable
+        # service-manager test. Keep the portable example above unchanged.
+        manifest = project / "src/app.json"
+        app = json.loads(manifest.read_text())
+        app.update(json.loads(guide.split("```json\n", 2)[2].split("```", 1)[0]))
+        # Keep a real calendar occurrence from racing the test at 08:30.
+        later = (time.gmtime().tm_mon + 5) % 12 + 1
+        app["schedules"]["morning"].update(runAtLogin=True, cron=f"30 8 1 {later} *")
+        manifest.write_text(json.dumps(app))
+        shutil.copy2(compile_app(), login_fixture)
     shutil.rmtree(project)
     return binary
 
@@ -82,6 +98,9 @@ def verify(binary, root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--login-fixture", type=Path)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
-        verify(build(root), root)
+        verify(build(root, args.login_fixture), root)

@@ -136,3 +136,38 @@ run_fixed rollback '["fixed",false,null]'
 "$app" wharfie admission status | jq -e '.handoffCount == 2 and .version == 4'
 stop_service
 "$app" wharfie worker-status | jq -e '.epoch == 6 and .status == "IDLE"'
+
+# The guide's second build opts in to one workflow per verified GUI login.
+app="$(realpath "$3")"
+if [[ "$(uname -s)" == Linux ]]; then
+  if timeout 20 "$app" wharfie worker 2>"$root/refusal"; then
+    echo "accepted a login trigger on Linux" >&2
+    exit 1
+  fi
+  grep -q 'runAtLogin requires a macOS GUI user session' "$root/refusal"
+  [[ ! -e "$root/rust-demo/app-count-words.sqlite3" ]]
+elif [[ "$domain" == gui/* ]]; then
+  job="$root/io.wharfie.count-words.plist"
+  target="$domain/io.wharfie.count-words"
+  if launchctl print "$target" >/dev/null 2>&1; then
+    echo "refusing to replace an existing job" >&2
+    exit 1
+  fi
+  start_service
+  await_worker 1 0
+  name=''
+  for ((i=0; i<120; i++)); do
+    if name="$("$app" wharfie trigger-status | jq -er '.schedules[0].latest | select(.loginMode == "only") | .name')" &&
+       "$app" wharfie output --name "$name" | jq -e '.output == 2' >/dev/null; then
+      break
+    fi
+    sleep 0.25
+  done
+  "$app" wharfie output --name "$name" | jq -e '.output == 2'
+  kill_service
+  await_worker 2 0
+  stop_service
+  "$app" wharfie list | jq -e --arg name "$name" '[.items[].name] == [$name]'
+else
+  echo 'No GUI domain; verified launchd service lifecycle only.'
+fi

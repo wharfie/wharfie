@@ -203,6 +203,19 @@ restarts after a failed exit. To stop it for an update, run
 handoff, regenerate the plist with the selected binary and bootstrap it
 again. Check file permissions from the actual login job.
 
+Starting the job starts the worker. To also run a workflow once per GUI
+login, add `"runAtLogin": true` to a schedule with `"overlap": "coalesce"`.
+The worker checks that it belongs to the logged-in user's macOS Aqua session
+before taking ownership. A Linux worker, a root process or a session that
+cannot be verified will refuse to start with that schedule.
+
+An admission pause or an unfinished run delays the login work. If a calendar
+occurrence is due, the latest one satisfies the login too. Otherwise the
+worker starts a login-only run. `trigger-status` shows `latest.loginMode`
+as `catch-up` or `only` when applicable. Restarting the worker, resetting a
+schedule or changing revisions does not repeat a consumed login. Sessions
+that no worker observed are not replayed.
+
 ## Upgrade or roll back
 
 Keep both binaries at distinct permanent paths. New runs use the selected

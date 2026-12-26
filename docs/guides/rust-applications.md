@@ -184,6 +184,10 @@ be running to observe schedules or receive requests. See
 [operate triggers](rust-operations.md#operate-schedules-and-webhooks) for
 credentials, delivery IDs and recovery.
 
+On macOS, add `"runAtLogin": true` to the `morning` schedule to also
+[run once per GUI login](rust-operations.md#run-at-login-on-macos).
+Keep `overlap` set to `coalesce`. Omit `runAtLogin` for a portable calendar.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.
