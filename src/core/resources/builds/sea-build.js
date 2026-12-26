@@ -46,8 +46,8 @@ const NODE_SEA_SENTINEL_FUSE = Buffer.from(
 const FILE_SEQUENCE_SCAN_CHUNK_SIZE = 1024 * 1024;
 const FUSE_MARKER_GENERATION_ATTEMPTS = 16;
 const FUSE_MARKER_DOMAIN = 'wharfie.sea.nested-fuse-mask.v1\0';
-const INLINE_SOURCE_MAP_PATTERN =
-  /(\/\/# sourceMappingURL=data:application\/json;base64,)([A-Za-z0-9+/=]+)(\r?\n)?$/;
+const INLINE_SOURCE_MAP_PREFIX =
+  '//# sourceMappingURL=data:application/json;base64,';
 
 /**
  * Render one sealed build input as a canonical path relative to the private
@@ -89,8 +89,19 @@ function canonicalizeInlineSourceMap(
   entryCode,
   applicationSourceRoot,
 ) {
-  const match = bundle.match(INLINE_SOURCE_MAP_PATTERN);
-  if (!match) {
+  // The map is megabytes long. After a process has compiled many regular
+  // expressions, V8 stops optimizing new ones, and matching text this long then
+  // fails with "Maximum call stack size exceeded". Use plain string operations.
+  const prefixStart = bundle.lastIndexOf(INLINE_SOURCE_MAP_PREFIX);
+  const mapStart = prefixStart + INLINE_SOURCE_MAP_PREFIX.length;
+  const lineEnding = ['\r\n', '\n'].find((end) => bundle.endsWith(end)) ?? '';
+  const encodedMap = bundle.slice(mapStart, bundle.length - lineEnding.length);
+  const mapBytes = Buffer.from(encodedMap, 'base64');
+  if (
+    prefixStart === -1 ||
+    encodedMap === '' ||
+    mapBytes.toString('base64') !== encodedMap
+  ) {
     throw new Error(
       'SEA bundle must contain one terminal inline source map for canonicalization.',
     );
@@ -98,7 +109,7 @@ function canonicalizeInlineSourceMap(
   /** @type {Record<string, any>} */
   let sourceMap;
   try {
-    sourceMap = JSON.parse(Buffer.from(match[2], 'base64').toString('utf8'));
+    sourceMap = JSON.parse(mapBytes.toString('utf8'));
   } catch (error) {
     throw new Error('SEA bundle contains an invalid inline source map.', {
       cause: error,
@@ -170,10 +181,7 @@ function canonicalizeInlineSourceMap(
   const encoded = Buffer.from(JSON.stringify(sourceMap), 'utf8').toString(
     'base64',
   );
-  return bundle.replace(
-    INLINE_SOURCE_MAP_PATTERN,
-    `${match[1]}${encoded}${match[3] || ''}`,
-  );
+  return `${bundle.slice(0, mapStart)}${encoded}${lineEnding}`;
 }
 
 /**

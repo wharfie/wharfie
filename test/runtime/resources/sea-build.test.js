@@ -2,10 +2,12 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
@@ -188,6 +190,55 @@ describe('SeaBuild', () => {
     }
   }, 60_000);
 
+  it('canonicalizes a large source map after V8 stops optimizing regular expressions', async () => {
+    const root = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-large-source-map-'),
+    );
+    try {
+      await fsp.writeFile(
+        path.join(root, 'large.js'),
+        `export default 'built'; // ${'x'.repeat(5_000_000)}\n`,
+      );
+      const seaBuildUrl = pathToFileURL(
+        path.resolve('src/core/resources/builds/sea-build.js'),
+      ).href;
+      const script = `
+        import SeaBuild from ${JSON.stringify(seaBuildUrl)};
+        const build = new SeaBuild({
+          name: 'large-source-map',
+          properties: {
+            entryCode: "import value from './large.js'; console.log(value);",
+            resolveDir: process.cwd(),
+            nodeBinaryPath: process.execPath,
+            nodeVersion: process.versions.node,
+            platform: process.platform,
+            architecture: process.arch,
+          },
+        });
+        await build.esbuild(process.cwd());
+      `;
+      /** @param {string[]} args */
+      const node = (...args) =>
+        spawnSync(process.execPath, args, {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 60_000,
+        });
+      // A process that has compiled many expressions gets here without the flag.
+      const built = node(
+        '--no-regexp-optimization',
+        '--input-type=module',
+        '--eval',
+        script,
+      );
+      expect(built.stderr).toBe('');
+      expect(built.status).toBe(0);
+      expect(node('esbundle.js').stdout).toBe('built\n');
+    } finally {
+      await fsp.rm(root, { force: true, recursive: true });
+    }
+  }, 120_000);
+
   it('canonicalizes private snapshot paths without weakening inspector source binding', async () => {
     const { default: ActorSystem } =
       await import('../../../src/core/resources/builds/actor-system.js');
@@ -253,13 +304,13 @@ describe('SeaBuild', () => {
         path.join(buildDir, 'esbundle.js'),
         'utf8',
       );
-      const match = bundle.match(
-        /sourceMappingURL=data:application\/json;base64,([^\n]+)/,
-      );
-      if (!match) throw new Error('Expected one inline SEA source map.');
+      const prefix = '//# sourceMappingURL=data:application/json;base64,';
+      const start = bundle.lastIndexOf(prefix);
+      if (start === -1) throw new Error('Expected one inline SEA source map.');
+      const encoded = bundle.slice(start + prefix.length).trimEnd();
       return {
         bundle,
-        sourceMap: JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')),
+        sourceMap: JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')),
       };
     };
 
