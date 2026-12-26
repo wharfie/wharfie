@@ -8,7 +8,7 @@ import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
 } from './canonical-order.js';
-import { cloneJsonObject } from './json-value.js';
+import { cloneBoundedJsonObject, cloneJsonObject } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import { assertManifestIsSecretFree } from './manifest-security.js';
 import { compileMcpInputSchema } from './mcp-input-schema.js';
@@ -16,6 +16,8 @@ import { validateScheduleDefinitions } from './schedule-definition.js';
 import { validateWorkflowDefinitions } from './workflow-definition.js';
 
 export const APP_MANIFEST_SCHEMA_VERSION = 4;
+export const MCP_MAX_TOOLS = 64;
+export const MCP_DEFINITIONS_MAX_BYTES = 1024 * 1024;
 
 const TOP_LEVEL_KEYS = new Set([
   'schemaVersion',
@@ -437,19 +439,28 @@ export function validateAppManifest(value, valuePath = 'manifest') {
       }
     }
   }
-  assertManifestIsSecretFree(manifest, valuePath);
   if (Object.hasOwn(manifest, 'mcp')) {
     const label = `${valuePath}.mcp`;
     assertPlainObject(manifest.mcp, label);
+    manifest.mcp = cloneBoundedJsonObject(
+      manifest.mcp,
+      MCP_DEFINITIONS_MAX_BYTES,
+      label,
+    );
     assertExactKeys(manifest.mcp, MCP_KEYS, label, schemaVersion);
     assertPlainObject(manifest.mcp.tools, `${label}.tools`);
-    const tools = Object.entries(manifest.mcp.tools);
-    if (!tools.length || tools.length > 64) {
+    const toolNames = Object.keys(manifest.mcp.tools).sort(
+      compareCanonicalStrings,
+    );
+    if (!toolNames.length || toolNames.length > MCP_MAX_TOOLS) {
       throw new TypeError(
-        `${label}.tools must declare between 1 and 64 tools.`,
+        `${label}.tools must declare between 1 and ${MCP_MAX_TOOLS} tools.`,
       );
     }
-    for (const [name, tool] of tools) {
+    /** @type {Record<string, any>} */
+    const normalizedTools = {};
+    for (const name of toolNames) {
+      const tool = manifest.mcp.tools[name];
       const toolPath = `${label}.tools.${name}`;
       assertLogicalId(name, toolPath);
       assertPlainObject(tool, toolPath);
@@ -473,8 +484,17 @@ export function validateAppManifest(value, valuePath = 'manifest') {
         );
       }
       assertPlainObject(tool.inputSchema, `${toolPath}.inputSchema`);
-      compileMcpInputSchema(tool.inputSchema, `${toolPath}.inputSchema`);
+      normalizedTools[name] = tool;
     }
+    manifest.mcp.tools = normalizedTools;
+  }
+  // Keep rejected inline secrets out of compiled schemas and the cache.
+  assertManifestIsSecretFree(manifest, valuePath);
+  for (const [name, tool] of Object.entries(manifest.mcp?.tools ?? {})) {
+    compileMcpInputSchema(
+      tool.inputSchema,
+      `${valuePath}.mcp.tools.${name}.inputSchema`,
+    );
   }
   return manifest;
 }
@@ -495,6 +515,8 @@ export function stringifyAppManifest(value, options = {}) {
 
 export default {
   APP_MANIFEST_SCHEMA_VERSION,
+  MCP_DEFINITIONS_MAX_BYTES,
+  MCP_MAX_TOOLS,
   stringifyAppManifest,
   validateAppManifest,
 };

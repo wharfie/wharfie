@@ -495,17 +495,26 @@ type TriggerReferencesDeclaredWorkflow<
       : never
     : unknown;
 
-type McpReferencesDeclaredTargets<App> = App extends {
-  readonly mcp: { readonly tools: infer Tools };
-}
-  ? keyof Tools extends never
-    ? never
-    : Tools[keyof Tools] extends
-          | { activity: App extends { activities: infer A } ? keyof A : never }
-          | { workflow: App extends { workflows: infer W } ? keyof W : never }
-      ? unknown
-      : never
-  : unknown;
+// Check for two required keys explicitly: optional `never` also accepts
+// an explicit `undefined` without exactOptionalPropertyTypes.
+type InvalidMcpTool<Tool, Activities, Workflows> = 0 extends 1 & Tool
+  ? never
+  : Tool extends { activity: unknown; workflow: unknown }
+    ? Tool
+    : Exclude<Tool, { activity: Activities } | { workflow: Workflows }>;
+
+type McpReferencesDeclaredTargets<App> = NonEmptyWhenDeclared<App, 'mcp'> &
+  (App extends { readonly mcp: { readonly tools: infer Tools } }
+    ? keyof Tools extends never
+      ? never
+      : InvalidMcpTool<
+            Tools[keyof Tools],
+            App extends { readonly activities: infer A } ? keyof A : never,
+            App extends { readonly workflows: infer W } ? keyof W : never
+          > extends never
+        ? unknown
+        : never
+    : unknown);
 
 type DurableCliReferencesDeclaredWorkflow<Actual> = Actual extends {
   readonly cli: { readonly durable: infer Durable };

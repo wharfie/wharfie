@@ -10,12 +10,17 @@ import {
 // eslint-disable-next-line import/no-unresolved -- Node resolves this SDK export map subpath.
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
-import { WORKFLOW_START_PAYLOAD_MAX_BYTES } from '../../lib/ledger/workflow-execution-contract.js';
+import {
+  WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
+  WORKFLOW_START_PAYLOAD_KIND,
+  WORKFLOW_START_PAYLOAD_MAX_BYTES,
+  createWorkflowRunId,
+  normalizeWorkflowStartPayload,
+} from '../../lib/ledger/workflow-execution-contract.js';
 import {
   invokeManifestActivity,
   resolveManifestActivityExecutionBinding,
 } from '../app-runs.js';
-import { compareCanonicalStrings } from '../canonical-order.js';
 import { cloneBoundedJsonObject } from '../json-value.js';
 import { compileMcpInputSchema } from '../mcp-input-schema.js';
 import {
@@ -32,36 +37,45 @@ function toolError(text) {
 }
 
 /**
+ * Describe why arguments failed using only the published schema and the
+ * caller's own property path, so a model can correct its next call.
+ * @param {import('ajv').ErrorObject | undefined} error - First schema violation.
+ * @returns {string} - Client-facing diagnostic.
+ */
+function describeInvalidArguments(error) {
+  const reason = error?.message ?? 'does not match the tool schema';
+  return `Invalid arguments: ${error?.instancePath || 'input'} ${reason}.`;
+}
+
+/**
  * Bind discovery and calls to the same immutable allowlist. The transport
  * never supplies an activity name, workflow identity or admission options.
  * @param {import('../durable-activity-host.js').ManifestActivityExecution} source - Packaged execution.
+ * @param {Set<Promise<unknown>>} [inFlight] - Receives each call until it settles.
  * @returns {Server} - One MCP session.
  */
-export function createMcpServer(source) {
+export function createMcpServer(source, inFlight = new Set()) {
   const { identity, execution } =
     resolveManifestActivityExecutionBinding(source);
   const declarations = identity.manifest.mcp?.tools;
   if (!declarations) throw new Error('This application declares no MCP tools.');
   const tools = new Map(
-    Object.keys(declarations)
-      .sort(compareCanonicalStrings)
-      .map((name) => {
-        const { description, inputSchema, activity, workflow } =
-          declarations[name];
-        const validate = compileMcpInputSchema(
-          inputSchema,
-          `mcp.tools.${name}.inputSchema`,
-        );
-        return [
-          name,
-          {
-            publicTool: { name, description, inputSchema },
-            activity,
-            workflow,
-            validate,
-          },
-        ];
-      }),
+    Object.entries(declarations).map(([name, declaration]) => {
+      const { description, inputSchema, activity, workflow } = declaration;
+      const validate = compileMcpInputSchema(
+        inputSchema,
+        `mcp.tools.${name}.inputSchema`,
+      );
+      return [
+        name,
+        {
+          publicTool: { name, description, inputSchema },
+          activity,
+          workflow,
+          validate,
+        },
+      ];
+    }),
   );
   const server = new Server(
     { name: identity.appId, version: identity.revisionId },
@@ -85,14 +99,29 @@ export function createMcpServer(source) {
     return { tools: Array.from(tools.values(), (tool) => tool.publicTool) };
   });
 
+  // The SDK's record parser drops this JSON key. Reject the original call
+  // rather than validating and dispatching a different set of arguments.
+  server.use('tools/call', (request, context, next) => {
+    const args = request.params?.arguments;
+    if (args && typeof args === 'object' && Object.hasOwn(args, '__proto__')) {
+      throw new ProtocolError(
+        ProtocolErrorCode.InvalidParams,
+        'Unsupported MCP argument name: __proto__.',
+      );
+    }
+    return next(request, context);
+  });
+
   // Stdin callbacks may originate outside the app's async storage context.
   const dispatch = AsyncLocalStorage.bind(
     /**
      * @param {import('@modelcontextprotocol/server').CallToolRequest} request - Tool request.
+     * @param {AbortSignal} signal - Aborts on client cancellation or disconnect.
      * @returns {Promise<import('@modelcontextprotocol/server').CallToolResult>} - Client-safe result.
      */
-    async ({ params }) => {
+    async ({ params }, signal) => {
       requireReady();
+      signal.throwIfAborted();
       const tool = tools.get(params.name);
       if (!tool) {
         throw new ProtocolError(
@@ -100,22 +129,31 @@ export function createMcpServer(source) {
           'Unknown MCP tool.',
         );
       }
+      const callerMetadata = { mcpTool: params.name };
       let input;
       try {
-        input = cloneBoundedJsonObject(
-          params.arguments ?? {},
-          WORKFLOW_START_PAYLOAD_MAX_BYTES,
-          'MCP arguments',
-        );
+        const args = params.arguments === undefined ? {} : params.arguments;
+        // Workflow limits include the envelope. A request that cannot fit
+        // has a known outcome and must not produce an unconfirmed run ID.
+        input = tool.workflow
+          ? normalizeWorkflowStartPayload({
+              schemaVersion: WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
+              kind: WORKFLOW_START_PAYLOAD_KIND,
+              input: args,
+              callerMetadata,
+            }).input
+          : cloneBoundedJsonObject(
+              args,
+              WORKFLOW_START_PAYLOAD_MAX_BYTES,
+              'MCP arguments',
+            );
         if (!tool.validate(input)) {
-          return toolError(
-            'Invalid arguments: input does not match the tool schema.',
-          );
+          return toolError(describeInvalidArguments(tool.validate.errors?.[0]));
         }
       } catch {
         return toolError('Invalid or oversized tool arguments.');
       }
-      const callerMetadata = { mcpTool: params.name };
+      const idempotencyKey = `mcp-${randomUUID()}`;
       try {
         const result = tool.activity
           ? await invokeManifestActivity({
@@ -123,6 +161,7 @@ export function createMcpServer(source) {
               activityName: tool.activity,
               input,
               callerMetadata,
+              signal,
             })
           : await startWorkflowWithReceipt(identity, {
               execution,
@@ -130,7 +169,7 @@ export function createMcpServer(source) {
               input,
               callerMetadata,
               actor: { kind: 'mcp-tool', id: params.name },
-              idempotencyKey: `mcp-${randomUUID()}`,
+              idempotencyKey,
             });
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
@@ -140,22 +179,34 @@ export function createMcpServer(source) {
         };
       } catch {
         // Runtime errors can include arguments, activity logs or ledger details.
+        if (tool.activity) return toolError('Activity failed.');
+        // The run may exist. Its ID lets the operator check before a retry.
+        const runId = createWorkflowRunId({
+          appId: identity.appId,
+          idempotencyKey,
+        });
         return toolError(
-          tool.activity
-            ? 'Activity failed.'
-            : 'Workflow admission could not be confirmed.',
+          `Workflow admission could not be confirmed. Check run ${runId} before retrying.`,
         );
       }
     },
   );
-  server.setRequestHandler('tools/call', dispatch);
+  server.setRequestHandler('tools/call', async (request, { mcpReq }) => {
+    const call = dispatch(request, mcpReq.signal);
+    inFlight.add(call);
+    try {
+      return await call;
+    } finally {
+      inFlight.delete(call);
+    }
+  });
   return server;
 }
 
 /**
  * Reserve stdout once for the entire session, including concurrent requests.
  * @param {import('../durable-activity-host.js').ManifestActivityExecution} execution - Embedded execution.
- * @returns {Promise<void>} - Resolves on transport close.
+ * @returns {Promise<void>} - Resolves after transport close and call settlement.
  */
 export async function serveMcp(execution) {
   const write = process.stdout.write.bind(process.stdout);
@@ -165,7 +216,9 @@ export async function serveMcp(execution) {
     },
   });
   await withOperatorStdoutReserved(async () => {
-    const server = createMcpServer(execution);
+    /** @type {Set<Promise<unknown>>} */
+    const inFlight = new Set();
+    const server = createMcpServer(execution, inFlight);
     const transport = new StdioServerTransport(process.stdin, output);
     const closed = new Promise((resolve) => {
       server.onclose = () => resolve(undefined);
@@ -175,6 +228,9 @@ export async function serveMcp(execution) {
     try {
       await server.connect(transport);
       await closed;
+      // Closing aborts activities. Finish an admission already being persisted
+      // and keep stdout reserved until no application work remains.
+      await Promise.allSettled(inFlight);
     } finally {
       process.stdout.off('error', onError);
     }

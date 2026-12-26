@@ -55,8 +55,61 @@ const shorthandApp = defineApp({
   },
 });
 const mcpActivity: 'say-hello' = shorthandApp.mcp.tools.hello.activity;
+const mcpWorkflow: 'greet-later' = shorthandApp.mcp.tools.later.workflow;
 void mcpActivity;
+void mcpWorkflow;
 defineApp(shorthandApp);
+
+const explicitMcpApp = defineApp({
+  schemaVersion: 4,
+  app: { id: 'explicit-mcp-app' },
+  cli: {
+    entrypoint: {
+      kind: 'node',
+      path: './src/cli.ts',
+      export: 'main',
+    },
+  },
+  activities: {
+    greet: {
+      entrypoint: {
+        kind: 'node',
+        path: './src/greet.ts',
+        export: 'greet',
+      },
+    },
+  },
+  workflows: {
+    'greet-later': {
+      steps: [{ id: 'ready', kind: 'signal' }],
+    },
+  },
+  mcp: {
+    tools: {
+      hello: {
+        description: 'Greet now',
+        inputSchema: {
+          type: 'object',
+          properties: { name: { type: 'string' } },
+          required: ['name'],
+          additionalProperties: false,
+        },
+        activity: 'greet',
+      },
+      later: {
+        description: 'Queue greeting',
+        inputSchema: { type: 'object' },
+        workflow: 'greet-later',
+      },
+    },
+  },
+});
+const explicitMcpActivity: 'greet' = explicitMcpApp.mcp.tools.hello.activity;
+const explicitMcpWorkflow: 'greet-later' =
+  explicitMcpApp.mcp.tools.later.workflow;
+void explicitMcpActivity;
+void explicitMcpWorkflow;
+
 const invalidMcpTarget = {
   ...shorthandApp,
   mcp: {
@@ -65,6 +118,135 @@ const invalidMcpTarget = {
 } as const;
 // @ts-expect-error MCP tool targets must be declared by the application.
 defineApp(invalidMcpTarget);
+
+const invalidMcpWorkflowTarget = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      later: { ...explicitMcpApp.mcp.tools.later, workflow: 'missing' },
+    },
+  },
+} as const;
+// @ts-expect-error MCP workflow tools must reference a declared workflow.
+defineApp(invalidMcpWorkflowTarget);
+
+const shorthandUndefinedMcp = {
+  id: 'undefined-mcp-shorthand',
+  main: './src/cli.ts',
+  mcp: undefined,
+} as const;
+// @ts-expect-error A declared shorthand mcp field must not be undefined.
+defineApp(shorthandUndefinedMcp);
+
+const explicitUndefinedMcp = {
+  schemaVersion: 4,
+  app: { id: 'undefined-mcp-explicit' },
+  cli: {
+    entrypoint: {
+      kind: 'node',
+      path: './src/cli.ts',
+      export: 'main',
+    },
+  },
+  mcp: undefined,
+} as const;
+// @ts-expect-error A declared explicit mcp field must not be undefined.
+defineApp(explicitUndefinedMcp);
+
+const emptyMcpTools = {
+  ...explicitMcpApp,
+  mcp: { tools: {} },
+} as const;
+// @ts-expect-error A declared mcp.tools map must be nonempty.
+defineApp(emptyMcpTools);
+
+const extraMcpField = {
+  ...explicitMcpApp,
+  mcp: { ...explicitMcpApp.mcp, transport: 'http' },
+} as const;
+// @ts-expect-error MCP definitions reject unsupported top-level fields.
+defineApp(extraMcpField);
+
+const extraMcpToolField = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      hello: { ...explicitMcpApp.mcp.tools.hello, command: 'logs' },
+    },
+  },
+} as const;
+// @ts-expect-error MCP tools reject unsupported fields.
+defineApp(extraMcpToolField);
+
+const mcpToolWithBothTargets = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      hello: {
+        ...explicitMcpApp.mcp.tools.hello,
+        workflow: 'greet-later',
+      },
+    },
+  },
+} as const;
+// @ts-expect-error MCP tools must target exactly one activity or workflow.
+defineApp(mcpToolWithBothTargets);
+
+const mcpToolWithUndefinedWorkflow = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      hello: {
+        ...explicitMcpApp.mcp.tools.hello,
+        workflow: undefined,
+      },
+    },
+  },
+} as const;
+// @ts-expect-error MCP activity tools must not include an explicit workflow property.
+defineApp(mcpToolWithUndefinedWorkflow);
+
+const mcpToolWithUndefinedActivity = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      later: {
+        ...explicitMcpApp.mcp.tools.later,
+        activity: undefined,
+      },
+    },
+  },
+} as const;
+// @ts-expect-error MCP workflow tools must not include an explicit activity property.
+defineApp(mcpToolWithUndefinedActivity);
+
+const mcpToolWithNonObjectSchema = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      hello: {
+        ...explicitMcpApp.mcp.tools.hello,
+        inputSchema: { type: 'string' },
+      },
+    },
+  },
+} as const;
+// @ts-expect-error MCP tool inputSchema must declare type 'object'.
+defineApp(mcpToolWithNonObjectSchema);
+
+const mcpToolWithNonJsonSchema = {
+  ...explicitMcpApp,
+  mcp: {
+    tools: {
+      hello: {
+        ...explicitMcpApp.mcp.tools.hello,
+        inputSchema: { type: 'object', default: new Date() },
+      },
+    },
+  },
+} as const;
+// @ts-expect-error MCP tool inputSchema must contain only JSON values.
+defineApp(mcpToolWithNonJsonSchema);
 const shorthandSchemaVersion: 4 = shorthandApp.schemaVersion;
 const shorthandId: 'shorthand-app' = shorthandApp.app.id;
 const shorthandMainPath: './src/cli.ts' = shorthandApp.cli.entrypoint.path;

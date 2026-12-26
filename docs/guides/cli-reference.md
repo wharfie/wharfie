@@ -270,6 +270,8 @@ the packaged executable as a local stdio server. For example, an app with a
 `greet` activity and a `save-greeting` workflow can expose two tools:
 
 ```js
+import { defineApp } from '@wharfie/wharfie/app';
+
 const inputSchema = /** @type {const} */ ({
   type: 'object',
   properties: { name: { type: 'string', minLength: 1, maxLength: 80 } },
@@ -278,7 +280,22 @@ const inputSchema = /** @type {const} */ ({
 });
 
 export default defineApp({
-  // ...existing app, activities and workflows
+  id: 'mcp-greetings',
+  main: './greetings.js',
+  activityModule: './greetings.js',
+  activities: { greet: {}, archive: {} },
+  workflows: {
+    'save-greeting': {
+      steps: [
+        {
+          id: 'save',
+          kind: 'activity',
+          activity: 'archive',
+          input: { kind: 'workflow-input' },
+        },
+      ],
+    },
+  },
   mcp: {
     tools: {
       hello: {
@@ -298,19 +315,27 @@ export default defineApp({
 
 Declare 1–64 tools using Wharfie logical IDs. Each needs a description,
 a self-contained JSON Schema 2020-12 with `type: 'object'`, and exactly one
-declared activity or workflow. Packaging checks schemas in strict mode.
-Arguments are validated without coercion and passed directly as JSON input.
-Use `additionalProperties: false` to reject unexpected fields.
+declared activity or workflow. The encoded JSON limits are 64 KiB per schema
+and 1 MiB for the entire `mcp` section. Packaging checks schemas in strict
+mode. Manifest secret checks also apply to tool and property names (for
+example, use `cursor` instead of `pageToken` for pagination).
 
-Build the [example](../../examples/mcp-greetings/wharfie.app.js)
-from the development checkout:
+Arguments are validated without coercion and passed directly as JSON input.
+Use `additionalProperties: false` to reject unexpected fields. The key
+`__proto__` is reserved. Arguments are limited to 960 KiB of encoded JSON.
+For workflows, the start request and its metadata must fit within that limit.
+
+The [example handlers](../../examples/mcp-greetings/greetings.js) implement
+both activities. Clients can call `hello` and `queue-hello`; `archive` is
+only a workflow step. Build the example from the development checkout:
 
 ```bash
 node ./bin/wharfie app package ./examples/mcp-greetings --json
 ```
 
-Set the client command to the absolute `artifacts[0].path` from the receipt.
-For clients using `mcpServers`, the configuration looks like this:
+Use a stdio client that supports the MCP `initialize` handshake. Set its
+command to the absolute `artifacts[0].path` from the receipt. For clients
+using `mcpServers`, the configuration looks like this:
 
 ```json
 {
@@ -331,13 +356,15 @@ raw logs, resources, prompts or network listener.
 Call `hello` with `{"name":"Ada"}` to get `{"message":"Hello, Ada!"}`.
 Activity results are returned as JSON text, with object results also available
 as `structuredContent`. Choose short activities whose results are safe to share
-with the client.
+with the client. Cancelling a call or closing the connection requests
+cancellation of the running activity.
 
 `queue-hello` returns a redacted start receipt with a `runId`. Each call
-requests a new run, so check `wharfie list` before retrying a disconnected
-call. The run survives the client session. Run the matching worker if one is
-not already running, then inspect the run in another terminal using the same
-local account and data root:
+requests a new run. If admission is unconfirmed, inspect the run ID in the
+error before retrying. If the connection dropped before a reply, check
+`<app> wharfie list`. An admitted workflow survives cancellation or disconnect.
+Run the matching worker if one is not already running, then inspect the run in
+another terminal using the same local account and data root:
 
 ```bash
 <app> wharfie worker

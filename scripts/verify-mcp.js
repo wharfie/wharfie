@@ -8,25 +8,37 @@ import { Client } from '@modelcontextprotocol/client';
 // eslint-disable-next-line import/no-unresolved -- Node resolves this SDK export map subpath.
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
+import { createIsolatedAuthoredAppFixture } from '../test/helpers/isolated-authored-app.js';
+
 const root = mkdtempSync(join(tmpdir(), 'wharfie-mcp-'));
 try {
-  const build = JSON.parse(
-    execFileSync(
-      process.execPath,
-      [
-        './bin/wharfie',
-        'app',
-        'package',
-        './examples/mcp-greetings',
-        '--output-dir',
-        join(root, 'out'),
-        '--json',
-      ],
-      { encoding: 'utf8', timeout: 240_000 },
-    ),
-  );
+  const fixture = createIsolatedAuthoredAppFixture('./examples/mcp-greetings');
+  let build;
+  try {
+    build = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          './bin/wharfie',
+          'app',
+          'package',
+          fixture.appDir,
+          '--output-dir',
+          join(root, 'out'),
+          '--json',
+        ],
+        { encoding: 'utf8', timeout: 240_000 },
+      ),
+    );
+  } finally {
+    fixture.cleanup();
+  }
   const command = build.artifacts[0].path;
   const env = { HOME: root, PATH: root, WHARFIE_DATA_ROOT: join(root, 'data') };
+  /**
+   * @param {string[]} args - Packaged app arguments.
+   * @returns {string} - Captured stdout.
+   */
   const run = (args) =>
     execFileSync(command, args, {
       cwd: root,
@@ -43,9 +55,10 @@ try {
     cwd: root,
   });
   const client = new Client({ name: 'wharfie-verifier', version: '1.0.0' });
+  /** @type {Error[]} */
   const errors = [];
   client.onerror = (error) => errors.push(error);
-  let receipt;
+  let runId;
   try {
     await client.connect(transport);
     assert.deepEqual(client.getServerVersion(), {
@@ -64,6 +77,12 @@ try {
       'name',
     ]);
     assert.deepEqual(tools[0].inputSchema.required, ['name']);
+    assert.equal(tools[0].inputSchema.additionalProperties, false);
+    /**
+     * @param {string} name - Public tool name.
+     * @param {Record<string, unknown>} args - Client-supplied arguments.
+     * @returns {ReturnType<Client['callTool']>} - MCP tool response.
+     */
     const call = (name, args) => client.callTool({ name, arguments: args });
     for (const name of ['archive', 'save-greeting', 'logs', 'constructor']) {
       await assert.rejects(call(name, {}), { code: -32602 });
@@ -76,6 +95,12 @@ try {
     ]) {
       assert.equal((await call('queue-hello', args)).isError, true);
     }
+    // The activity itself would accept these. A success means the server
+    // bypassed validation on the immediate path.
+    assert.equal(
+      (await call('hello', { name: 'Ada', extra: 1 })).isError,
+      true,
+    );
     const failed = await call('hello', { name: ' ' });
     assert.equal(failed.isError, true);
     assert.doesNotMatch(
@@ -88,14 +113,20 @@ try {
       call('queue-hello', { name: 'Grace' }),
     ]);
     assert.deepEqual(hello.structuredContent, { message: 'Hello, Ada!' });
+    assert.equal(hello.content[0].type, 'text');
     assert.deepEqual(
       JSON.parse(hello.content[0].text),
       hello.structuredContent,
     );
-    receipt = queued.structuredContent;
+    assert.equal(queued.content[0].type, 'text');
+    /** @type {Record<string, unknown>} */
+    const receipt = JSON.parse(queued.content[0].text);
+    assert.deepEqual(receipt, queued.structuredContent);
     assert.equal(receipt.kind, 'wharfie.execution-ledger.workflow-start');
     assert.equal(receipt.workflowId, 'save-greeting');
     assert.equal(receipt.revisionId, build.revisionId);
+    assert.ok(typeof receipt.runId === 'string' && receipt.runId.length > 0);
+    runId = receipt.runId;
     assert.doesNotMatch(JSON.stringify(queued), /Grace/);
   } finally {
     await client.close();
@@ -105,15 +136,16 @@ try {
     [],
     'Unexpected non-protocol output or client error',
   );
+  /** @type {{items: {runId: string}[]}} */
   const page = JSON.parse(run(['wharfie', 'list', '--json']));
   assert.deepEqual(
     page.items.map((item) => item.runId),
-    [receipt.runId],
+    [runId],
   );
   const { run: admitted } = JSON.parse(
-    run(['wharfie', 'inspect', '--run-id', receipt.runId, '--json']),
+    run(['wharfie', 'inspect', '--run-id', runId, '--json']),
   );
-  assert.equal(admitted.runId, receipt.runId);
+  assert.equal(admitted.runId, runId);
   assert.equal(admitted.trigger.workflowId, 'save-greeting');
   console.log(
     'Packaged MCP discovery, activity and workflow admission passed.',

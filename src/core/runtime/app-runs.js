@@ -715,6 +715,7 @@ function validateManifestActivityAttemptOptions(options) {
     'input',
     'callerMetadata',
     'deadlineUnixMs',
+    'signal',
     'execution',
   ]);
   for (const key of Object.keys(options)) {
@@ -733,6 +734,10 @@ function validateManifestActivityAttemptOptions(options) {
     throw new TypeError('invokeManifestActivityAttempt.execution is required.');
   }
   assertLogicalId(options.activityName, 'activityName');
+  assertOptionalAbortSignal(
+    options.signal,
+    'invokeManifestActivityAttempt.signal',
+  );
 }
 
 /**
@@ -1037,7 +1042,7 @@ export async function invokeManifestActivityAttemptWithStart(options) {
  * Execute one source or packaged activity as exactly one bounded physical
  * Activity Protocol attempt. The returned evidence is not a durable result;
  * callers that want a value must explicitly unwrap only a completed terminal.
- * @param {{ activityName: string, input?: any, callerMetadata?: Record<string, any>, deadlineUnixMs?: number, execution: { kind: 'prepared-source', prepared: import('../../cli/app/compile-application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Bound invocation options.
+ * @param {{ activityName: string, input?: any, callerMetadata?: Record<string, any>, deadlineUnixMs?: number, signal?: AbortSignal, execution: { kind: 'prepared-source', prepared: import('../../cli/app/compile-application-revision.js').PreparedApplicationRevision } | { kind: 'embedded', manifest: any, embeddedRevision: import('../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair } }} options - Bound invocation options.
  * @returns {Promise<Readonly<import('./activity-attempt.js').ActivityAttemptEvidence>>} - Physical attempt evidence.
  */
 export async function invokeManifestActivityAttempt(options) {
@@ -1057,6 +1062,7 @@ export async function invokeManifestActivityAttempt(options) {
     execution,
     options.activityName,
     startFrame,
+    options.signal === undefined ? {} : { signal: options.signal },
   );
 }
 
@@ -1078,6 +1084,7 @@ export async function invokeEmbeddedManifestActivityAttempt(options) {
     { kind: 'embedded', embedded },
     options.activityName,
     startFrame,
+    options.signal === undefined ? {} : { signal: options.signal },
   );
 }
 
