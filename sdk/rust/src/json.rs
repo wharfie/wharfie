@@ -4,7 +4,7 @@
 use std::io;
 
 use serde::Serialize;
-use serde_json::ser::{Formatter, Serializer};
+use serde_json::ser::{CompactFormatter, Formatter, Serializer};
 use serde_json::{Number, Value};
 
 use crate::finite::Finite;
@@ -64,17 +64,87 @@ pub(crate) fn to_value(output: impl Serialize) -> Option<Value> {
     decode(&serde_json::to_vec(&Finite(&output)).ok()?)
 }
 
-/// Write doubles as JavaScript does. The host measures a frame by encoding it
-/// again, so `1e-6`, which it writes as `0.000001`, must count as that long.
+/// Write doubles as JavaScript does (ECMA-262 Number::toString). The host
+/// measures a frame by encoding it again, and strict parsers compare its
+/// digits against JavaScript's `String(n)`. `CompactFormatter` supplies the
+/// shortest decimal with ECMA-262's round-half-to-even tie breaking.
 struct HostNumbers;
 
 impl Formatter for HostNumbers {
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, n: f64) -> io::Result<()> {
-        if n != 0.0 && n.abs() < 1e-6 {
-            write!(writer, "{n:e}")
-        } else {
-            write!(writer, "{n}")
+        if !n.is_finite() {
+            return CompactFormatter.write_f64(writer, n);
         }
+        if n == 0.0 {
+            return writer.write_all(b"0");
+        }
+        if n.is_sign_negative() {
+            writer.write_all(b"-")?;
+        }
+        let mut raw = [0_u8; 32];
+        let mut cursor = io::Cursor::new(raw.as_mut_slice());
+        CompactFormatter.write_f64(&mut cursor, n.abs())?;
+        let len = cursor.position() as usize;
+        let text = std::str::from_utf8(&raw[..len]).expect("ASCII float");
+        let (mantissa, base_exp) = match text.split_once(['e', 'E']) {
+            Some((mantissa, exp)) => (mantissa, exp.parse::<i32>().expect("integer exponent")),
+            None => (text, 0),
+        };
+        let mut digits = [0_u8; 32];
+        let mut digit_len = 0;
+        let mut before_dot = None;
+        for byte in mantissa.bytes() {
+            if byte == b'.' {
+                before_dot = Some(digit_len);
+            } else {
+                digits[digit_len] = byte;
+                digit_len += 1;
+            }
+        }
+        let digits = &digits[..digit_len];
+        let before_dot = before_dot.unwrap_or(digit_len) as i32;
+        let first = digits
+            .iter()
+            .position(|&b| b != b'0')
+            .expect("nonzero float");
+        let last = digits
+            .iter()
+            .rposition(|&b| b != b'0')
+            .expect("nonzero float");
+        let sig = &digits[first..=last];
+        let k = sig.len() as i32;
+        // ECMA-262 `n`: |value| = 0.<sig> * 10^n, so scientific exponent is n - 1.
+        let n_exp = base_exp + before_dot - first as i32;
+        if (k..=21).contains(&n_exp) {
+            writer.write_all(sig)?;
+            for _ in k..n_exp {
+                writer.write_all(b"0")?;
+            }
+        } else if (1..k).contains(&n_exp) {
+            let split = n_exp as usize;
+            writer.write_all(&sig[..split])?;
+            writer.write_all(b".")?;
+            writer.write_all(&sig[split..])?;
+        } else if (-5..=0).contains(&n_exp) {
+            writer.write_all(b"0.")?;
+            for _ in 0..(-n_exp) {
+                writer.write_all(b"0")?;
+            }
+            writer.write_all(sig)?;
+        } else {
+            writer.write_all(&sig[..1])?;
+            if sig.len() > 1 {
+                writer.write_all(b".")?;
+                writer.write_all(&sig[1..])?;
+            }
+            let sci = n_exp - 1;
+            if sci >= 0 {
+                write!(writer, "e+{sci}")?;
+            } else {
+                write!(writer, "e{sci}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -183,8 +253,24 @@ mod tests {
 
     #[test]
     fn writes_numbers_as_javascript_does() {
-        let value = json!([1.0, 1.5e10, 1e-6, 0.00012, 1e-7, -1.5e-9, 5e-324, 0.0, 7]);
-        let text = "[1,15000000000,0.000001,0.00012,1e-7,-1.5e-9,5e-324,0,7]";
+        let value = json!([
+            1.0,
+            1.5e10,
+            1e-6,
+            9.999999999999997e-7,
+            0.00012,
+            1e-7,
+            2.0_f64.powi(-25),
+            1e15_f64 + 0.25,
+            -1.5e-9,
+            5e-324,
+            0.0,
+            7
+        ]);
+        let text = concat!(
+            "[1,15000000000,0.000001,9.999999999999997e-7,0.00012,1e-7,",
+            "2.9802322387695312e-8,1000000000000000.2,-1.5e-9,5e-324,0,7]"
+        );
         assert_eq!(encode(&value).unwrap(), text.as_bytes());
         // Shorter than 1 MiB as serde_json writes it, but not for the host.
         let value = to_value(vec![1e-6; 200_000]).unwrap();

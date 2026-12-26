@@ -288,9 +288,9 @@ impl Context {
         // Encoding a large result takes time, so look only afterwards.
         let bytes = match self.interruption() {
             Some(Interruption::Cancelled) => encode(Outcome::Cancelled),
-            Some(Interruption::DeadlineExceeded) => encode(Outcome::DeadlineExceeded),
             Some(Interruption::ProtocolFailed) => None,
-            None if self.controls.borrow().partial() => None,
+            _ if self.controls.borrow().partial() => None,
+            Some(Interruption::DeadlineExceeded) => encode(Outcome::DeadlineExceeded),
             None => candidate,
         }
         .or_else(|| encode(Outcome::ProtocolFailed))

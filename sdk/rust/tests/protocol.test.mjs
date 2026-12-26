@@ -27,7 +27,19 @@ const MAP = { WHARFIE_NATIVE_MODE: 'map' };
 test('typed values cross unchanged', async () => {
   const input = {
     text: 'é\n"\\\u2028😀',
-    numbers: [0, -1, 0.1, 1e-7, 5e-324, Number.MAX_SAFE_INTEGER, 1.5e10],
+    numbers: [
+      0,
+      -1,
+      0.1,
+      1e-6,
+      9.999999999999997e-7,
+      1e-7,
+      2 ** -25,
+      1000000000000000.25,
+      5e-324,
+      Number.MAX_SAFE_INTEGER,
+      1.5e10,
+    ],
     nested: { empty: {}, list: [[], null, true] },
     '': 'a:b',
   };
@@ -353,6 +365,20 @@ test('an unfinished control frame never blocks or succeeds', async (t) => {
       assert.equal(status, 0);
       assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed');
     }
+  }
+  // An unfinished control frame must still fail closed after a deadline passes.
+  for (const length of [1, 4, bytes.length - 1]) {
+    const { child, exited } = launch(GUEST, [], ACTIVITY);
+    await write(
+      child,
+      Buffer.concat([
+        encode(startFrame('oblivious', null, { deadlineUnixMs: 1 })),
+        bytes.subarray(0, length),
+      ]),
+    );
+    const { status, stdout } = await exited;
+    assert.equal(status, 0);
+    assert.equal(decode(stdout).at(-1)?.type, 'protocol-failed');
   }
 });
 
