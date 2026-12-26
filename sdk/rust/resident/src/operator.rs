@@ -22,6 +22,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie worker-stop --epoch EPOCH
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON
 <app> wharfie inspect --name NAME
+<app> wharfie logs --name NAME --confirm-sensitive-output [--attempt-id ID] [--limit N] [--cursor TOKEN] [--json]
 <app> wharfie output --name NAME
 <app> wharfie status [--json]
 <app> wharfie list [--limit N] [--cursor TOKEN] [--status STATUS] [--revision REV] [--json]

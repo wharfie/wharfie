@@ -142,6 +142,29 @@ fn foreground_and_queued_puts_race_one_key_and_replay_without_new_receipts() -> 
         serde_json::from_slice::<Value>(&app.save("run", "one", first_input).output()?.stdout)?;
     assert_eq!(replay, first);
     assert_eq!(fs::read_to_string(&visits)?, "save\n");
+    assert!(app.refused(&["logs", "--name", "one"])?.0.is_empty());
+    let page = app.call(&[
+        "logs",
+        "--name",
+        "one",
+        "--confirm-sensitive-output",
+        "--limit",
+        "1",
+    ])?;
+    assert_eq!(page["items"][0]["fields"]["index"], 0);
+    assert!(!page.to_string().contains("order-7"));
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let next = app.call(&[
+        "logs",
+        "--name",
+        "one",
+        "--confirm-sensitive-output",
+        "--cursor",
+        cursor,
+    ])?;
+    assert_eq!(next["items"].as_array().unwrap().len(), 1);
+    assert_eq!(next["items"][0]["fields"]["index"], 1);
+    assert!(next["nextCursor"].is_null());
 
     let input = |name: &str| {
         json!({
@@ -172,6 +195,18 @@ fn foreground_and_queued_puts_race_one_key_and_replay_without_new_receipts() -> 
         assert_eq!(replayed, result);
     }
     app.drain(worker, "2")?;
+    assert!(
+        app.refused(&[
+            "logs",
+            "--name",
+            "a",
+            "--confirm-sensitive-output",
+            "--cursor",
+            cursor
+        ])?
+        .0
+        .is_empty()
+    );
     let state = app.store("state")?;
     let value: String =
         state.query_row("SELECT value FROM entries WHERE key='shared'", [], |row| {

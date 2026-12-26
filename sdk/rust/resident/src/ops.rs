@@ -25,6 +25,10 @@ pub(crate) fn try_dispatch(
     };
     let identity = host.identity();
     match command.as_str() {
+        "logs" => {
+            println!("{}", ledger::logs::read(root, &identity, rest)?);
+            Ok(Some(ExitCode::SUCCESS))
+        }
         "status" => {
             parse_only_json_flag(rest)?;
             let report = ledger::inspect::operator_status(root, &identity, now_ms()?)?;

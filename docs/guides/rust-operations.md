@@ -57,6 +57,12 @@ the returned `nextCursor` as `--cursor TOKEN` with the same filters to keep
 going. `--revision REV` selects the original revision of the run. Names, IDs
 and writer groups are visible; keep secrets out of them.
 
+Read committed activity logs with `logs --name NAME --confirm-sensitive-output`.
+Use `--attempt-id ID` to select one attempt and `--limit` and `--cursor` to
+page through entries. Each entry includes its step and attempt ID. An
+unfinished or uncertain attempt has no committed terminal logs. A successful
+reconciliation makes its verified logs available once.
+
 `doctor` checks SQLite integrity, the bound application-state store, disk
 space and the running executable. Exit 0 means healthy, 2 means inspect
 `issues`, and 1 means the check itself failed. `--require-worker` also

@@ -2,6 +2,7 @@ pub(crate) mod admission;
 pub(crate) mod destination;
 mod effects;
 pub(crate) mod inspect;
+pub(crate) mod logs;
 mod queue;
 mod reconcile;
 mod retire;
@@ -409,6 +410,18 @@ impl Run {
 
     // The same transition checks apply to fresh commands and retained history.
     fn apply(&mut self, event: Event, observed_ms: u64) -> Result<()> {
+        self.apply_recording(event, observed_ms, None)
+    }
+
+    fn apply_recording(
+        &mut self,
+        event: Event,
+        observed_ms: u64,
+        mut page: Option<&mut logs::Page>,
+    ) -> Result<()> {
+        if let Some(page) = &mut page {
+            page.observe(self.step(), &event);
+        }
         self.phase = match (&self.phase, self.step(), event) {
             (Phase::Ready, Some(Step::Activity { attempt_id, .. }), Event::Started { nonce }) => {
                 ensure!(
@@ -465,7 +478,7 @@ impl Run {
                 // Preserve the original Started and Uncertain events; fold the
                 // logical result at this new sequence without another dispatch.
                 self.phase = Phase::Started;
-                return self.apply(terminal, observed_ms);
+                return self.apply_recording(terminal, observed_ms, page);
             }
             (
                 Phase::Started,
@@ -636,6 +649,15 @@ pub(crate) fn load_for_app(
     name: &str,
     expected_app_id: &str,
 ) -> Result<Option<Run>> {
+    replay(db, name, expected_app_id, None)
+}
+
+fn replay(
+    db: &Connection,
+    name: &str,
+    expected_app_id: &str,
+    mut page: Option<&mut logs::Page>,
+) -> Result<Option<Run>> {
     let request: Option<String> = db
         .query_row("SELECT request FROM runs WHERE name=?1", [name], |r| {
             r.get(0)
@@ -658,9 +680,10 @@ pub(crate) fn load_for_app(
             "inconsistent event history"
         );
         run.epoch = epoch;
-        run.apply(
+        run.apply_recording(
             serde_json::from_str(&row.get::<_, String>(4)?)?,
             row.get(3)?,
+            page.as_deref_mut(),
         )?;
     }
     if !run.stopped() {
