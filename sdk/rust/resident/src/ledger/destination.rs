@@ -1,5 +1,5 @@
-//! Private experiment destination, independent of the control transaction and
-//! of production application-state/LMDB storage. No authored code runs here.
+//! The Rust host's application-state destination, independent of the control
+//! transaction and the Node host's LMDB storage. No authored code runs here.
 use super::{app_id, effects::Intent};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior::Immediate, params};

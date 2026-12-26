@@ -103,6 +103,10 @@ pub fn operate(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
 }
 
 fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
+    if matches!(args, [option] if matches!(option.as_str(), "--help" | "-h" | "help")) {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let root = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context(USAGE)?);
     ensure!(!root.as_os_str().is_empty(), "{USAGE}");
     ledger::identify(host.identity());
@@ -162,7 +166,7 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
                 name,
                 id,
                 delivery,
-                serde_json::from_str(payload).context("invalid --payload JSON")?,
+                wharfie_app::host::decode(payload.as_bytes()).context("invalid --payload JSON")?,
             )?;
             println!("{receipt}");
             return Ok(if receipt["outcome"] == "accepted" {
@@ -193,8 +197,10 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
                     Start::Arguments(argv.to_vec())
                 }
                 [kind, id, input_flag, input] if input_flag == "--input" => {
-                    let mut input = serde_json::from_str(input).context("invalid --input JSON")?;
-                    // Reject unsafe integers before JSON.parse can round them.
+                    // Reject repeated keys and unsafe numbers before binding a
+                    // durable name to data that would change on the wire.
+                    let mut input = wharfie_app::host::decode(input.as_bytes())
+                        .context("invalid --input JSON")?;
                     ledger::normalize_payload(&mut input)?;
                     match kind.as_str() {
                         "--workflow" if command != "submit" => Start::Workflow(id.clone(), input),

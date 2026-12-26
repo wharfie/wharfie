@@ -340,3 +340,35 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
     assert_eq!(gate.visits(), "first\nsecond\n");
     Ok(())
 }
+#[test]
+fn duplicate_json_keys_cannot_reserve_a_name_or_a_signal_delivery() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let duplicate = r#"{"x":1,"\u0078":2}"#;
+    app.refused(&[
+        "start",
+        "--name",
+        "job",
+        "--workflow",
+        "approval",
+        "--input",
+        duplicate,
+    ])?;
+    app.start("job", "approval", Value::Null)?;
+    let signal = |payload: &'static str| {
+        [
+            "signal",
+            "--name",
+            "job",
+            "--signal",
+            "approve",
+            "--delivery-id",
+            "once",
+            "--payload",
+            payload,
+        ]
+    };
+    app.refused(&signal(duplicate))?;
+    assert_eq!(app.call(&signal("true"))?["reused"], false);
+    assert_eq!(app.output("job")?, true);
+    Ok(())
+}

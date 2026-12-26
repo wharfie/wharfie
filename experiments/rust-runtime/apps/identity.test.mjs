@@ -86,7 +86,7 @@ function attemptId(runId, invocationId) {
   });
 }
 
-for (const app of ['typed-workflows', 'workflow-crash']) {
+for (const app of ['typed-workflows', 'workflow-crash', 'writers']) {
   test(`every identity of ${app} is the one that Wharfie derives`, (t) => {
     const { root, program, manifest, call } = sandbox(t, app);
     const appId = manifest.app.id;
@@ -153,8 +153,11 @@ for (const app of ['typed-workflows', 'workflow-crash']) {
           stepIndex,
           activityId: step.activity,
         });
+        const writerGroup =
+          manifest.activities[step.activity].uncertainty?.writerGroup;
         return {
           ...step,
+          ...(writerGroup ? { writerGroup } : {}),
           invocationId,
           attemptId: attemptId(runId, invocationId),
         };
@@ -175,6 +178,10 @@ for (const app of ['typed-workflows', 'workflow-crash']) {
     assert.deepEqual([planId, workflowId], [null, null]);
     assert.equal(requests.get(name).runId, runId);
     assert.equal(steps[0].invocationId, MANUAL_LEDGER_INVOCATION_ID);
+    assert.equal(
+      steps[0].writerGroup,
+      manifest.activities[activityId].uncertainty?.writerGroup,
+    );
     assert.equal(
       steps[0].attemptId,
       attemptId(runId, MANUAL_LEDGER_INVOCATION_ID),

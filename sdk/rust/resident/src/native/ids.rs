@@ -101,7 +101,7 @@ pub fn plan(app_id: &str, revision_id: &str, workflow_id: &str, definition: &Val
     )
 }
 
-/// This prototype never retries a started invocation, so generation is one.
+/// A started invocation is never automatically retried, so generation is one.
 pub fn attempt(run_id: &str, invocation_id: &str) -> String {
     id(
         "wla",
