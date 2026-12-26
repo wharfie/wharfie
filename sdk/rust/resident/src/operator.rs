@@ -205,7 +205,12 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [cmd] if cmd == "trigger-status" => {
-            println!("{}", Ledger::read_only(&root)?.trigger_status()?);
+            let mut status = Ledger::read_only(&root)?.trigger_status()?;
+            // The inspector can be a candidate binary before a handoff.
+            // Its rules aren't necessarily the ones that admitted past runs.
+            status["inspectingRevisionId"] = json!(host.identity().revision_id);
+            status["inspectingTimeZoneData"] = json!(jiff_tzdb::VERSION);
+            println!("{status}");
             return Ok(ExitCode::SUCCESS);
         }
         [cmd, flag, id] if cmd == "reset-schedule" && flag == "--schedule" => {

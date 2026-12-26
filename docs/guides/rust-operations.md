@@ -77,8 +77,16 @@ reserved for these runs.
 
 **Schedules.** A new schedule begins at the first worker start. Cron has five
 fields separated by single spaces. Use `*` or ascending comma-separated
-numbers; Sunday is `0`. The default is UTC. Named zones use the rules compiled
-into the executable, which can differ from another runtime's time zone data.
+numbers; Sunday is `0`. The default is UTC. In a named zone a repeated minute
+runs at its first instant. Missing minutes count at the first real minute
+after the gap, together with any match there.
+
+`trigger-status` shows `inspectingRevisionId` and `inspectingTimeZoneData` for
+the executable you ran. Compare them before upgrading: named zones use the
+rules built into that executable, independent of the machine. The Rust
+lockfile selects IANA 2026f; Node 24.13.1 uses 2025c. A change in local law
+can therefore give different UTC times. Use UTC for a fixed instant.
+
 `missed: "latest"` starts only the newest missed occurrence. `overlap: "allow"`
 permits concurrent runs. With `"coalesce"`, an unfinished or uncertain run
 holds the schedule until it settles.

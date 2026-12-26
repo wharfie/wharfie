@@ -52,8 +52,12 @@ to maintaining an SDK or compiler for every language.
 - **Test the Node-free contract independently.** Block Node and npm on Linux
   x64, Linux arm64 and macOS arm64. Build an external Cargo consumer from the
   guide, relocate its executable and exercise its CLI, mapper, worker and replay.
-  Exercise crash recovery, update and rollback under a real systemd user
-  manager on Linux.
+  Exercise crash recovery, update and rollback under systemd on Linux and
+  launchd on macOS.
+- **Evaluate schedules in the resident.** Bind calendar decisions and webhook
+  deliveries to the run they start in one fenced transaction. Use the same
+  cron and daylight-saving rules as the Node host, with time zone data
+  compiled into the executable. Report its version for upgrade review.
 - **Fence the local store.** Upgrade or roll back only at a paused, quiescent
   revision boundary. Keep the original revision on every retained run.
   Direct Rust activities can opt into managed `application-state` writes.

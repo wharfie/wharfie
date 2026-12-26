@@ -320,7 +320,7 @@ test('the resident knows the time zones that Wharfie accepts', () => {
 });
 
 test('triggers start what Wharfie would start, under the same identities', async (t) => {
-  const { root, program, options, manifest } = sandbox(t, 'triggered');
+  const { root, program, options, manifest, call } = sandbox(t, 'triggered');
   const appId = manifest.app.id;
   const revisionId = revision(manifest, program);
   const reservation = createServer().listen(0, '127.0.0.1');
@@ -356,6 +356,9 @@ test('triggers start what Wharfie would start, under the same identities', async
   const first = await work();
   first.kill('SIGKILL');
   await once(first, 'exit');
+  const status = call('trigger-status');
+  assert.equal(status.inspectingRevisionId, revisionId);
+  assert.match(status.inspectingTimeZoneData, /^\d{4}[a-z]+$/);
   const store = path.join(root, `rust-demo/app-${appId}.sqlite3`);
   const database = new DatabaseSync(store);
   t.after(() => database.close());
