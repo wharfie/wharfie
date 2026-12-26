@@ -369,6 +369,26 @@ fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Resul
         );
     }
     assert!(!root.path().join("rust-demo/state-effects.sqlite3").exists());
+    // The guest may have emitted a valid request before noticing a cancel.
+    // A stale in-memory session must see the operator's committed decision.
+    let cancelled = tempfile::tempdir()?;
+    let mut db = Ledger::open(cancelled.path(), true)?;
+    let mut active = db.start("test", session.run.request.clone())?;
+    let start = db.begin_attempt(&mut active, 1)?;
+    let mut raced = delivery.clone();
+    raced["fencingToken"] = start["fencingToken"].clone();
+    Ledger::open(cancelled.path(), false)?.cancel("test", "stop")?;
+    let error = db
+        .effect(&mut active, serde_json::from_value(raced)?)
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled before effect"));
+    assert!(
+        !cancelled
+            .path()
+            .join("rust-demo/state-effects.sqlite3")
+            .exists()
+    );
+
     old.record_effect(&mut session, serde_json::from_value(delivery.clone())?)?;
     let mut new = Ledger::open(root.path(), false)?;
     let mut replacement = new.takeover("test", session.run.epoch)?;

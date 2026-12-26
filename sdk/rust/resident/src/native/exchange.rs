@@ -38,6 +38,9 @@ use wharfie_app::host::{decode, encode};
 const MAX_READ_BYTES: u64 = MAX_TRANSCRIPT + 4 * 512;
 const ERROR_EXIT_GRACE: Duration = Duration::from_millis(200);
 
+/// Component frames and the durable request/reply pairs they must match.
+type RecordedExchange = (Vec<Value>, Vec<(Delivery, Value)>);
+
 fn child_exited(pid: Pid) -> Result<bool> {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
     Ok(retry_on_intr(|| waitid(WaitId::Pid(pid), options))?.is_some())
@@ -71,7 +74,7 @@ pub(super) fn manual(
     input: &Input,
     watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
     effects: Effects,
-) -> Result<(Vec<Value>, Vec<(Delivery, Value)>)> {
+) -> Result<RecordedExchange> {
     let run_id = start["runId"].as_str().context("missing runId")?;
     let attempt_id = start["attemptId"].as_str().context("missing attemptId")?;
     let fence = start["fencingToken"].as_str().context("missing fence")?;

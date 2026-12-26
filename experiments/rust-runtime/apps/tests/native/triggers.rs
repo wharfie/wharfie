@@ -37,7 +37,10 @@ impl Hooks {
     }
 
     fn command(&self, options: &[&str]) -> Command {
-        let mut command = self.app.command(&["worker"]);
+        self.configured(self.app.command(&["worker"]), options)
+    }
+
+    fn configured(&self, mut command: Command, options: &[&str]) -> Command {
         command
             .args(options)
             .env("WHARFIE_WEBHOOK_PORT", self.port.to_string())
@@ -123,6 +126,35 @@ fn alert(body: &str) -> String {
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
+}
+
+#[test]
+fn paused_service_recovers_without_admitting_new_deliveries() -> Result<()> {
+    let hooks = Hooks::new()?;
+    let app = &hooks.app;
+    let start = || running(hooks.configured(app.command(&["service", "run"]), &[]));
+    let (mut first, _) = start()?;
+    let body = r#"{"event_id":"before"}"#;
+    let (code, receipt) = hooks.post(body)?;
+    assert_eq!(code, 202);
+    let name = receipt["name"].as_str().context("run name")?;
+    app.until(name, "COMPLETED")?;
+    app.call(&["admission", "pause", "--if-version", "0"])?;
+    first.crash()?;
+    let (second, status) = start()?;
+    assert_eq!(status["epoch"], 2);
+    assert_eq!(hooks.post(body)?, (202, receipt.clone()));
+    let next = r#"{"event_id":"next"}"#;
+    assert_eq!(hooks.post(next)?.0, 503);
+    assert_eq!(app.call(&["trigger-status"])?["webhooks"][0]["started"], 1);
+    app.call(&["admission", "resume", "--if-version", "1"])?;
+    let (code, accepted) = hooks.post(next)?;
+    assert_eq!(code, 202);
+    app.until(accepted["name"].as_str().context("next name")?, "COMPLETED")?;
+    assert_eq!(app.call(&["trigger-status"])?["webhooks"][0]["started"], 2);
+    app.drain(second, "2")?;
+    assert!(hooks.connect().is_err());
+    Ok(())
 }
 
 #[test]

@@ -702,6 +702,47 @@ mod tests {
     }
 
     #[test]
+    fn pause_preserves_due_minutes_across_real_handoff_and_rollback() -> Result<()> {
+        let app = application(json!({"hourly": schedule("0 * * * *", "work", "coalesce")}))?;
+        let root = tempfile::tempdir()?;
+        let mut old = Worker::start(root.path(), &app, START)?;
+        let schedules = app.triggers()?.schedules;
+        old.db.pause_admission(0)?;
+        old.at(ONE)?;
+        assert_eq!(old.db.cursor(&schedules[0])?.horizon, START);
+        assert!(old.started("hourly")?.is_empty());
+        let mut original = old.stop()?;
+
+        let candidate = Identity {
+            app_id: "effects".into(),
+            revision_id: "v2".into(),
+        };
+        let mut new = Ledger::open_with_identity(root.path(), false, candidate, false)?;
+        new.handoff_revision("revision", 1)?;
+        // A stale reset must fail even before the new worker rebinds.
+        assert!(original.reset_schedule(&schedules[0], ONE).is_err());
+        let epoch = new.acquire_worker(None)?;
+        let next = app.0.triggers("v2")?.schedules;
+        new.bind_schedules(epoch, &next, ONE)?;
+        assert_eq!(new.cursor(&next[0])?.horizon, START);
+        new.pause_admission(2)?;
+        new.request_stop(epoch)?;
+        new.release_worker(epoch)?;
+        original.handoff_revision("v2", 3)?;
+
+        let mut worker = Worker::start(root.path(), &app, ONE + HOUR)?;
+        assert_eq!(worker.started("hourly")?, [(ONE + HOUR, 1)]);
+        let name = ids::occurrence("effects", "hourly", ONE + HOUR);
+        worker.db.cancel(&name, "cancel")?;
+        worker.at(ONE + 2 * HOUR)?;
+        assert_eq!(
+            worker.started("hourly")?,
+            [(ONE + HOUR, 1), (ONE + 2 * HOUR, 0)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_draining_or_replaced_worker_admits_nothing() -> Result<()> {
         let app = application(json!({"hourly": schedule("0 * * * *", "work", "allow")}))?;
         let request = |name: &str, input| {
