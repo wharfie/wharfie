@@ -60,8 +60,12 @@ export function prepareMacOSLoginAgent(options) {
     !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
     appRootVariable.startsWith('WHARFIE_') ||
     (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
+    !helpers ||
+    typeof helpers !== 'object' ||
+    Array.isArray(helpers) ||
     Object.values(helpers).some(
-      (path) => !isAbsolute(path) || /\p{Cc}/u.test(path),
+      (path) =>
+        typeof path !== 'string' || !isAbsolute(path) || /\p{Cc}/u.test(path),
     )
   ) {
     throw new Error('Invalid macOS login agent configuration.');

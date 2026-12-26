@@ -201,7 +201,7 @@ itOnMac(
     const app = join(options.directory, executableName);
     writeFileSync(app, '#!/bin/sh\n/usr/bin/env\n', { mode: 0o700 });
     execFileSync('/usr/bin/codesign', ['--sign', '-', app], { timeout: 3000 });
-    const helper = join(options.directory, 'private helper');
+    const helper = join(options.directory, "private 'helper' $(echo nope);x");
     const { launcher, health, binary } = prepareMacOSLoginAgent({
       ...options,
       executableName,
@@ -282,6 +282,10 @@ itOnMac(
       { appRootVariable: 'X;false_HOME' },
       { appRoot: options.appRoot + '/' },
       { identityHash: '-' },
+      { helpers: null },
+      { helpers: [] },
+      { helpers: ['/bin/sh'] },
+      { helpers: { renderer: 123 } },
       { helpers: { renderer: 'relative/renderer' } },
       { helpers: { renderer: '/line\nbreak' } },
       { helpers: { '../escape': '/bin/sh' } },

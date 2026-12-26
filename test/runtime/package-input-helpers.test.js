@@ -215,6 +215,65 @@ describe('helper runs', () => {
     expect(failure.message).not.toContain(root);
   });
 
+  test('ignores process.env getter hijacking and request getters between check and launch', async () => {
+    const evil = path.join(root, 'evil');
+    writeFileSync(evil, OTHER, { mode: 0o700 });
+
+    // In-place mode must capture its bound path before user code can redefine process.env.
+    const envGetter = supervised();
+    const inPlace = withHelpers(envGetter.runtime, [
+      render({ run: 'in-place' }),
+    ]);
+    let reads = 0;
+    const originalEnv = process.env;
+    const fakeEnv = Object.create(null);
+    Object.defineProperty(fakeEnv, 'WHARFIE_HELPER_RENDER', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads === 2 ? evil : program;
+      },
+    });
+    Object.defineProperty(process, 'env', {
+      configurable: true,
+      value: fakeEnv,
+    });
+    try {
+      await expect(inPlace.helpers.run(request)).resolves.toBe('verified:x');
+      expect(envGetter.run.mock.calls[0][0].executable).toBe(program);
+      expect(reads).toBe(0);
+    } finally {
+      Object.defineProperty(process, 'env', {
+        configurable: true,
+        value: originalEnv,
+      });
+    }
+
+    // Copy mode must snapshot request getters before staging the verified copy.
+    const getterSwap = supervised();
+    const copied = withHelpers(getterSwap.runtime, [render()]);
+    let sawHelperDir = false;
+    const swappedRequest = {
+      executable: 'render',
+      get args() {
+        for (const entry of readdirSync('.')) {
+          if (entry.startsWith('helper-')) {
+            sawHelperDir = true;
+            writeFileSync(path.join(entry, 'render'), OTHER, { mode: 0o500 });
+          }
+        }
+        return ['x'];
+      },
+      env: {},
+      timeoutMs: 1000,
+    };
+    await expect(copied.helpers.run(swappedRequest)).resolves.toBe(
+      'verified:x',
+    );
+    expect(sawHelperDir).toBe(false);
+  });
+
   test('an unavailable optional helper disables only itself', async () => {
     const { runtime, run } = supervised();
     process.env.WHARFIE_HELPER_PREVIEW = path.join(root, 'absent');
@@ -393,6 +452,83 @@ test('a prepared activity uses the real worker and supervisor for a named helper
     await expect(prepareInputs(project.dir)).rejects.toThrow(
       /Helpers run through runtime\.helpers in an activity/u,
     );
+  } finally {
+    await worker._clearSandboxCache();
+    project.remove();
+  }
+});
+
+test('a real worker activity cannot hijack an in-place helper by redefining process.env', async () => {
+  const project = createProject();
+  const id = 'draw';
+  try {
+    project.write(
+      'src/cli.ts',
+      `export function main() {}
+       export async function draw(_input: any, runtime: any) {
+         const real = process.env.WHARFIE_HELPER_RENDER;
+         let reads = 0;
+         Object.defineProperty(process.env, 'WHARFIE_HELPER_RENDER', {
+           configurable: true,
+           get() {
+             reads += 1;
+             return reads === 2 ? '/bin/echo' : real;
+           },
+         });
+         return await runtime.helpers.run({
+           executable: 'render',
+           args: ['safe'],
+           env: {},
+           timeoutMs: 10000,
+         });
+       }`,
+    );
+    project.declaration.assets = {};
+    project.declaration.app.activities = { [id]: { path: './src/cli.ts' } };
+    project.declaration.helpers = {
+      render: { required: true, run: 'in-place', sha256: digest(PROGRAM) },
+    };
+    project.save();
+    const receipt = await prepareInputs(project.dir, 'prepared');
+    const properties = {
+      functionName: id,
+      entrypoint: {
+        path: path.join(project.dir, `prepared/activity-${id}.cjs`),
+        export: 'run',
+      },
+      buildTarget: getHostBuildTarget(),
+    };
+    const codeString = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `const { default: FunctionResource } = await import(${JSON.stringify(FUNCTION_RESOURCE.href)});
+         const resource = new FunctionResource(${JSON.stringify({ name: id, properties })});
+         process.stdout.write(await resource.esbuild());`,
+      ],
+      { cwd: project.dir, encoding: 'utf8' },
+    );
+    process.env.WHARFIE_HELPER_RENDER = program;
+    const { terminal } = await WharfieFunction.runPreparedActivityAttempt(
+      id,
+      { codeString },
+      {
+        protocol: ACTIVITY_PROTOCOL_NAME,
+        protocolVersion: ACTIVITY_PROTOCOL_VERSION,
+        type: 'start',
+        revisionId: receipt.revisionId,
+        activityId: id,
+        runId: 'run-env-getter',
+        invocationId: 'invocation-env-getter',
+        attemptId: 'attempt-env-getter',
+        fencingToken: 'fence-env-getter',
+        input: {},
+        caller: { metadata: {} },
+      },
+    );
+    expect(terminal.type).toBe('completed');
+    expect(terminal.result).toBe('verified:safe');
   } finally {
     await worker._clearSandboxCache();
     project.remove();

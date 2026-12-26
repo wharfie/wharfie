@@ -37,11 +37,11 @@ function identity(stat) {
  * may be a link, as interpreters often are: the digest is the authority.
  * Results never carry a path or an operating-system message.
  * @param {HelperDeclaration} helper - Embedded declaration.
+ * @param {string | undefined} file - Bound executable path.
  * @param {string} [destination] - New private file for the same bytes.
  * @returns {{status: HelperStatus, identity?: string}} - Public status and private file identity.
  */
-function verify(helper, destination) {
-  const file = process.env[helper.variable];
+function verify(helper, file, destination) {
   if (!file) return { status: 'unbound' };
   let input;
   let output;
@@ -94,20 +94,19 @@ export function inspectHelpers(helpers) {
   return helpers.map((helper) => ({
     name: helper.name,
     required: helper.required,
-    status: verify(helper).status,
+    status: verify(helper, process.env[helper.variable]).status,
   }));
 }
 
 /**
  * @param {HelperDeclaration} helper - Embedded declaration.
+ * @param {string | undefined} file - Bound executable path captured at attempt start.
  * @param {string} [bound] - Identity observed when the bytes were hashed.
  */
-function assertUnchanged(helper, bound) {
+function assertUnchanged(helper, file, bound) {
   let current;
   try {
-    current = identity(
-      statSync(process.env[helper.variable] || '', { bigint: true }),
-    );
+    current = identity(statSync(file || '', { bigint: true }));
   } catch {
     // A missing program has changed too.
   }
@@ -122,10 +121,11 @@ function assertUnchanged(helper, bound) {
  * macOS kills a copy of most programs that ship with it. The supervisor sees
  * only a failed run, and verification has already succeeded, so name the fix.
  * @param {HelperDeclaration} helper - Embedded declaration.
+ * @param {string | undefined} file - Bound executable path captured at attempt start.
  * @param {any} error - Failure from the supervised copy.
  * @returns {any} - The same failure, or one that explains it.
  */
-function explainCopyFailure(helper, error) {
+function explainCopyFailure(helper, file, error) {
   if (
     process.platform !== 'darwin' ||
     error?.message !== 'Activity helper: failed.'
@@ -134,7 +134,7 @@ function explainCopyFailure(helper, error) {
   }
   let program = '';
   try {
-    program = realpathSync(process.env[helper.variable] || '');
+    program = realpathSync(file || '');
   } catch {
     // The original may be gone. Keep the run's own outcome.
   }
@@ -144,6 +144,27 @@ function explainCopyFailure(helper, error) {
   return new Error(
     `${error.message} macOS stops most copies of its own programs. Declare helper '${helper.name}' with "run": "in-place".`,
   );
+}
+
+/**
+ * Copy authored helper request fields before verifying or staging the binary
+ * so getters on request, args, or env cannot run between check and launch.
+ * @param {unknown} request - Authored helper request.
+ * @returns {Record<string, any> | undefined} - Plain snapshot without getters.
+ */
+function snapshotRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    return undefined;
+  }
+  const copy = { .../** @type {Record<string, any>} */ (request) };
+  if (Array.isArray(copy.args)) copy.args = Array.from(copy.args);
+  if (
+    copy.env &&
+    Object.prototype.toString.call(copy.env) === '[object Object]'
+  ) {
+    copy.env = { ...copy.env };
+  }
+  return copy;
 }
 
 /**
@@ -162,10 +183,18 @@ function explainCopyFailure(helper, error) {
 export function withHelpers(runtime, helpers) {
   if (!helpers.length) return runtime;
   const supervised = runtime.helpers;
+  /** @type {Map<string, string | undefined>} */
+  const bindings = new Map();
   /** @type {Map<string, HelperStatus>} */
   const states = new Map();
-  for (const { name, status } of inspectHelpers(helpers)) {
-    states.set(name, supervised ? status : 'unsupported');
+  for (const helper of helpers) {
+    const bound = process.env[helper.variable];
+    const file = typeof bound === 'string' ? bound : undefined;
+    bindings.set(helper.name, file);
+    states.set(
+      helper.name,
+      supervised ? verify(helper, file).status : 'unsupported',
+    );
   }
   const blocked = helpers.filter(
     ({ name, required }) => required && states.get(name) !== 'verified',
@@ -183,7 +212,8 @@ export function withHelpers(runtime, helpers) {
    * @returns {Promise<string>} - Supervised standard output.
    */
   async function run(request) {
-    const helper = helpers.find(({ name }) => name === request?.executable);
+    const copy = snapshotRequest(request);
+    const helper = helpers.find(({ name }) => name === copy?.executable);
     if (!helper) {
       throw new Error(
         'runtime.helpers.run accepts only the name of a declared helper as executable.',
@@ -194,15 +224,15 @@ export function withHelpers(runtime, helpers) {
         `Helper '${helper.name}' is unavailable (${states.get(helper.name)}).`,
       );
     }
+    const file = bindings.get(helper.name);
     if (helper.run === 'in-place') {
-      const { status, identity: bound } = verify(helper);
-      if (status !== 'verified') {
+      const { status, identity: bound } = verify(helper, file);
+      if (status !== 'verified' || !file) {
         throw new Error(`Helper '${helper.name}' was refused (${status}).`);
       }
-      const executable = process.env[helper.variable];
-      assertUnchanged(helper, bound);
-      const result = await supervised.run({ ...request, executable });
-      assertUnchanged(helper, bound);
+      assertUnchanged(helper, file, bound);
+      const result = await supervised.run({ ...copy, executable: file });
+      assertUnchanged(helper, file, bound);
       return result;
     }
     // The worker host deletes scratch after the helper's process group ends,
@@ -215,14 +245,14 @@ export function withHelpers(runtime, helpers) {
     }
     try {
       const executable = path.join(directory, helper.name);
-      const { status } = verify(helper, executable);
+      const { status } = verify(helper, file, executable);
       if (status !== 'verified') {
         throw new Error(`Helper '${helper.name}' was refused (${status}).`);
       }
       try {
-        return await supervised.run({ ...request, executable });
+        return await supervised.run({ ...copy, executable });
       } catch (error) {
-        throw explainCopyFailure(helper, error);
+        throw explainCopyFailure(helper, file, error);
       }
     } finally {
       try {
