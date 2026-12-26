@@ -3,10 +3,39 @@ import { isDeepStrictEqual } from 'node:util';
 /** Captured output must describe the present, not an earlier attempt. */
 export const OBSERVATION_MAX_AGE_MS = 10 * 60_000;
 
+const SCHEDULE_BINDINGS = new Set([
+  'current',
+  'transferable',
+  'different',
+  'inactive',
+]);
+const TIMING_KEYS = new Set([
+  'observedAt',
+  'startingAt',
+  'readyAt',
+  'startupMs',
+]);
+
 /**
  * @typedef {Record<string, any>} Json
  * @typedef {{admissionVersion: number, pausedRevisionId: string, observedAt: number, startup: Json | null}} WorkerFacts
  */
+
+/**
+ * @param {unknown} value - Candidate JSON object.
+ * @returns {value is Json} - Whether value is a non-array object.
+ */
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * @param {unknown} value - Candidate nonnegative integer.
+ * @returns {value is number} - Whether value is a nonnegative safe integer.
+ */
+function isNonnegativeInteger(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 /**
  * @param {unknown} observedAt - Epoch milliseconds.
@@ -23,48 +52,159 @@ export function isFresh(observedAt, now) {
 }
 
 /**
+ * @param {unknown} timing - Optional `admission status --timing` section.
+ * @returns {boolean} - Whether the timing record has valid internal invariants.
+ */
+function isValidTiming(timing) {
+  if (
+    !isObject(timing) ||
+    Object.keys(timing).length !== TIMING_KEYS.size ||
+    Object.keys(timing).some((key) => !TIMING_KEYS.has(key)) ||
+    !Number.isSafeInteger(timing.observedAt)
+  )
+    return false;
+  const { observedAt, startingAt, readyAt, startupMs } = timing;
+  if (
+    (startingAt !== null && !isNonnegativeInteger(startingAt)) ||
+    (readyAt !== null && !isNonnegativeInteger(readyAt)) ||
+    (startupMs !== null && !isNonnegativeInteger(startupMs))
+  )
+    return false;
+  if (startingAt !== null && startingAt > observedAt) return false;
+  if (readyAt !== null && readyAt > observedAt) return false;
+  if (startingAt !== null && readyAt !== null)
+    return readyAt >= startingAt && startupMs === readyAt - startingAt;
+  return startupMs === null;
+}
+
+/**
  * Accept added fields from another build, but none of the ones used here may
  * be absent or contradict the dated doctor report.
  * @param {Json} doctor - `doctor --json`.
  * @param {Json} admission - `admission status --json`.
  * @param {{appId: string, revisionId: string}} release - Inspecting build.
  * @param {number} now - Review time.
+ * @param {Json | undefined} previous - Bound replace worker state for handoff.
  * @returns {string | null} - Refusal, or null for usable evidence.
  */
-function verifyObservations(doctor, admission, { appId, revisionId }, now) {
+function verifyObservations(
+  doctor,
+  admission,
+  { appId, revisionId },
+  now,
+  previous,
+) {
   const { recorded, work, admission: barrier } = doctor;
-  const { quiescence, lifecycle } = admission;
+  const { quiescence, lifecycle, timing } = admission;
   if (
     doctor.schemaVersion !== 1 ||
     doctor.kind !== 'wharfie.resident-health' ||
     doctor.controlStore !== 'present' ||
     typeof doctor.ownerProbe !== 'string' ||
+    typeof doctor.readiness !== 'string' ||
     ![doctor, admission].every(
       (report) => report.appId === appId && report.revisionId === revisionId,
     ) ||
-    ![recorded, work, barrier, quiescence].every(
-      (value) => value && typeof value === 'object',
-    ) ||
+    ![recorded, work, barrier, quiescence].every(isObject) ||
+    !Object.hasOwn(recorded, 'activation') ||
+    !Object.hasOwn(recorded, 'lifecycle') ||
+    !Object.hasOwn(admission, 'lifecycle') ||
+    (recorded.lifecycle !== null &&
+      (!isObject(recorded.lifecycle) ||
+        ((Object.hasOwn(recorded.lifecycle, 'updatedAt') ||
+          timing !== undefined) &&
+          !isNonnegativeInteger(recorded.lifecycle.updatedAt)))) ||
+    (lifecycle !== null && !isObject(lifecycle)) ||
+    !isNonnegativeInteger(work.nonterminal) ||
+    !isNonnegativeInteger(work.scanned) ||
+    (Object.hasOwn(work, 'blocked') && !isNonnegativeInteger(work.blocked)) ||
+    !isNonnegativeInteger(quiescence.nonterminalRunCount) ||
+    !isNonnegativeInteger(quiescence.scannedRunCount) ||
+    typeof quiescence.quiescent !== 'boolean' ||
+    !isNonnegativeInteger(admission.version) ||
+    typeof admission.state !== 'string' ||
+    (barrier.selectedRevisionId != null &&
+      typeof barrier.selectedRevisionId !== 'string') ||
+    (admission.selectedRevisionId != null &&
+      typeof admission.selectedRevisionId !== 'string') ||
     ![doctor.schedules, admission.schedules, admission.resetSchedules].every(
       Array.isArray,
     ) ||
-    !Number.isSafeInteger(admission.version) ||
-    Object.values(admission.timing ?? {}).some(
-      (value) => value !== null && !Number.isSafeInteger(value),
-    )
+    doctor.schedules.some(
+      (/** @type {unknown} */ row) =>
+        !isObject(row) ||
+        typeof row.scheduleId !== 'string' ||
+        !SCHEDULE_BINDINGS.has(row.binding) ||
+        typeof row.overLimit !== 'boolean' ||
+        (row.cursorRevisionId !== null &&
+          typeof row.cursorRevisionId !== 'string'),
+    ) ||
+    admission.schedules.some(
+      (/** @type {unknown} */ row) =>
+        !isObject(row) ||
+        typeof row.scheduleId !== 'string' ||
+        !SCHEDULE_BINDINGS.has(row.binding),
+    ) ||
+    admission.resetSchedules.some(
+      (/** @type {unknown} */ id) => typeof id !== 'string',
+    ) ||
+    (timing !== undefined && !isValidTiming(timing))
   )
     return 'observation-invalid';
-  if (!isFresh(doctor.observedAt, now)) return 'observation-stale';
+  if (
+    !isFresh(doctor.observedAt, now) ||
+    (recorded.lifecycle &&
+      Object.hasOwn(recorded.lifecycle, 'updatedAt') &&
+      recorded.lifecycle.updatedAt > doctor.observedAt) ||
+    (timing !== undefined && !isFresh(timing.observedAt, now)) ||
+    (previous &&
+      (doctor.observedAt < previous.observedAt ||
+        (timing !== undefined && timing.observedAt < previous.observedAt)))
+  )
+    return 'observation-stale';
   const bindings = (/** @type {Json[]} */ rows) =>
     rows.map(({ scheduleId, binding }) => [scheduleId, binding]);
+  const schedulesAgree =
+    isDeepStrictEqual(
+      bindings(doctor.schedules),
+      bindings(admission.schedules),
+    ) &&
+    doctor.schedules.every(
+      (/** @type {Json} */ row, /** @type {number} */ i) => {
+        const other = admission.schedules[i];
+        return (
+          (!Object.hasOwn(other, 'revisionId') ||
+            other.revisionId === row.cursorRevisionId) &&
+          (!Object.hasOwn(other, 'overLimit') ||
+            other.overLimit === row.overLimit)
+        );
+      },
+    );
+  // When --timing is present, cross-check the lifecycle timestamps so a worker
+  // restart between the two captures cannot pass on the same revision.
+  const timingAgrees =
+    timing === undefined
+      ? true
+      : lifecycle === null
+        ? timing.startingAt === null && timing.readyAt === null
+        : lifecycle.status === 'READY'
+          ? timing.startingAt !== null &&
+            timing.readyAt === recorded.lifecycle?.updatedAt
+          : timing.readyAt === null &&
+            timing.startingAt !== null &&
+            timing.startingAt <= recorded.lifecycle?.updatedAt;
   return barrier.version === admission.version &&
     barrier.state === admission.state &&
     barrier.pausedRevisionId === admission.pausedRevisionId &&
+    (barrier.selectedRevisionId ?? null) ===
+      (admission.selectedRevisionId ?? null) &&
+    (recorded.lifecycle === null) === (lifecycle === null) &&
     recorded.lifecycle?.status === lifecycle?.status &&
     recorded.lifecycle?.revisionId === lifecycle?.revisionId &&
     work.nonterminal === quiescence.nonterminalRunCount &&
     work.scanned === quiescence.scannedRunCount &&
-    isDeepStrictEqual(bindings(doctor.schedules), bindings(admission.schedules))
+    schedulesAgree &&
+    timingAgrees
     ? null
     : 'observations-disagree';
 }
@@ -99,6 +239,7 @@ export function reviewWorker(input) {
       revisionId: inspecting.revisionId,
     },
     input.now,
+    input.previous,
   );
   if (refusal) return { facts: null, issues: [refusal] };
   const facts = {
@@ -116,10 +257,15 @@ export function reviewWorker(input) {
     issues.push('service-managed');
   if (
     admission.state !== 'CLOSED' ||
-    admission.pausedRevisionId !== installed.revisionId
+    admission.pausedRevisionId !== installed.revisionId ||
+    admission.selectedRevisionId !== null
   )
     issues.push('admission-not-paused');
-  if (work.nonterminal !== 0 || admission.quiescence.quiescent !== true)
+  if (
+    work.nonterminal !== 0 ||
+    (work.blocked ?? 0) !== 0 ||
+    admission.quiescence.quiescent !== true
+  )
     issues.push('work-outstanding');
   const calendars = Object.keys(inspecting.revision.contract.schedules ?? {});
   const paused = (/** @type {Json} */ row) =>
@@ -129,6 +275,7 @@ export function reviewWorker(input) {
     // A candidate that never took over may have been the last to stop. The
     // pause and every cursor still belong to the installed release.
     if (
+      doctor.readiness !== 'UNKNOWN' ||
       recorded.lifecycle?.status !== 'STOPPED' ||
       ![installed.revisionId, candidate.revisionId].includes(
         recorded.lifecycle.revisionId,
@@ -152,7 +299,12 @@ export function reviewWorker(input) {
   if (
     doctor.readiness !== 'READY' ||
     doctor.ownerProbe !== 'responding' ||
-    serving?.revisionId !== candidate.revisionId ||
+    recorded.lifecycle?.status !== 'READY' ||
+    recorded.lifecycle.revisionId !== candidate.revisionId ||
+    recorded.coordinatorStatus !== 'ACTIVE' ||
+    !isObject(serving) ||
+    serving.revisionId !== candidate.revisionId ||
+    serving.foregroundRunId != null ||
     serving.activeWork !== null
   )
     issues.push('worker-not-ready');
@@ -166,12 +318,15 @@ export function reviewWorker(input) {
     issues.push('admission-changed');
   if (!isDeepStrictEqual(admission.resetSchedules, resets))
     issues.push('calendar-reset-mismatch');
-  // A reset replaces any retained cursor. Its owner can be this candidate, if
-  // it ran before and the release now paused had dropped the calendar.
+  const installedSchedules = installed.revision.contract.schedules ?? {};
+  // A reset replaces any retained cursor. A schedule the paused release owned
+  // must still hold its cursor; an added schedule may retain this candidate's.
   if (
     !ownsCalendars(schedules, calendars, (row) =>
       resets.includes(row.scheduleId)
-        ? row.binding !== 'transferable'
+        ? Object.hasOwn(installedSchedules, row.scheduleId)
+          ? row.binding === 'different' && paused(row)
+          : row.binding !== 'transferable'
         : row.binding === 'transferable' && paused(row),
     )
   )

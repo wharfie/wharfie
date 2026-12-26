@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   closeSync,
   constants,
@@ -8,12 +9,14 @@ import {
   realpathSync,
 } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { ARTIFACT_ID_PREFIX } from '../../src/core/runtime/artifact-record.js';
 import { check } from './issues.js';
 
 const MAX_READ = 8 * 1024 * 1024;
+const HASH_CHUNK_SIZE = 64 * 1024;
 
 /**
- * @typedef {{secret?: boolean, system?: boolean}} FilePolicy
+ * @typedef {{secret?: boolean, system?: boolean, maxBytes?: number}} FilePolicy
  * `secret` rejects any access by other users. `system` also accepts root.
  */
 
@@ -21,10 +24,18 @@ const MAX_READ = 8 * 1024 * 1024;
  * @param {number} fd - Held regular file.
  * @param {number} position - Absolute offset.
  * @param {number} length - Bounded byte count.
+ * @param {number} [maxLength] - Upper bound for this read.
  * @returns {Buffer} - Exact bytes.
  */
-export function readAt(fd, position, length) {
-  check(length >= 0 && length <= MAX_READ, 'file-unverified');
+export function readAt(fd, position, length, maxLength = MAX_READ) {
+  check(
+    Number.isSafeInteger(position) &&
+      position >= 0 &&
+      Number.isSafeInteger(length) &&
+      length >= 0 &&
+      length <= maxLength,
+    'file-unverified',
+  );
   const buffer = Buffer.alloc(length);
   for (let read = 0; read < length; ) {
     const size = readSync(fd, buffer, read, length - read, position + read);
@@ -32,6 +43,35 @@ export function readAt(fd, position, length) {
     read += size;
   }
   return buffer;
+}
+
+/**
+ * Stream-hash one held regular file descriptor without reopening by path.
+ * @param {number} fd - Held regular file.
+ * @param {number} size - Observed byte length.
+ * @returns {Readonly<{artifactId: string, byteDigest: Readonly<{algorithm: 'sha256', value: string}>, size: number}>} - Exact byte observation.
+ */
+export function hashDescriptor(fd, size) {
+  check(Number.isSafeInteger(size) && size >= 0, 'file-unverified');
+  const hash = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(
+    Math.min(HASH_CHUNK_SIZE, Math.max(size, 1)),
+  );
+  for (let position = 0; position < size; ) {
+    const requested = Math.min(chunk.length, size - position);
+    const bytesRead = readSync(fd, chunk, 0, requested, position);
+    check(bytesRead > 0, 'changed-during-check');
+    hash.update(
+      bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead),
+    );
+    position += bytesRead;
+  }
+  const digest = hash.digest('base64url');
+  return Object.freeze({
+    artifactId: `${ARTIFACT_ID_PREFIX}_${digest}`,
+    byteDigest: Object.freeze({ algorithm: 'sha256', value: digest }),
+    size,
+  });
 }
 
 /**
@@ -45,6 +85,7 @@ function same(left, right) {
     'ino',
     'uid',
     'mode',
+    'nlink',
     'size',
     'mtimeNs',
     'ctimeNs',
@@ -97,6 +138,7 @@ export class FileReader {
    */
   open(path, policy, read) {
     const stats = this.observe(path, policy);
+    check(stats.size <= BigInt(Number.MAX_SAFE_INTEGER), 'file-unverified');
     const fd = openSync(
       path,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -106,7 +148,12 @@ export class FileReader {
         same(stats, fstatSync(fd, { bigint: true })),
         'changed-during-check',
       );
-      return read(fd, Number(stats.size));
+      const result = read(fd, Number(stats.size));
+      check(
+        same(stats, fstatSync(fd, { bigint: true })),
+        'changed-during-check',
+      );
+      return result;
     } finally {
       closeSync(fd);
     }
@@ -115,10 +162,20 @@ export class FileReader {
   /**
    * @param {string} path - Explicit path.
    * @param {FilePolicy} [policy] - Required ownership.
+   * @returns {ReturnType<typeof hashDescriptor>} - Exact byte observation from one held descriptor.
+   */
+  hash(path, policy = {}) {
+    return this.open(path, policy, hashDescriptor);
+  }
+
+  /**
+   * @param {string} path - Explicit path.
+   * @param {FilePolicy} [policy] - Required ownership.
    * @returns {Buffer} - Complete small file.
    */
   bytes(path, policy = {}) {
-    return this.open(path, policy, (fd, size) => readAt(fd, 0, size));
+    const maxBytes = policy.maxBytes ?? MAX_READ;
+    return this.open(path, policy, (fd, size) => readAt(fd, 0, size, maxBytes));
   }
 
   /**
@@ -142,8 +199,10 @@ export class FileReader {
   /** @returns {boolean} - Whether every input still has its first identity. */
   unchanged() {
     try {
-      return [...this.seen].every(([path, stats]) =>
-        same(stats, lstatSync(path, { bigint: true })),
+      return [...this.seen].every(
+        ([path, stats]) =>
+          realpathSync(path) === path &&
+          same(stats, lstatSync(path, { bigint: true })),
       );
     } catch {
       return false;

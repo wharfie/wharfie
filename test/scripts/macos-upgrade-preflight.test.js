@@ -121,8 +121,8 @@ describeAsUser('macOS upgrade preflight', () => {
         admission: {
           timing: {
             observedAt: d.system.now,
-            startingAt: 1000,
-            readyAt: 9500,
+            startingAt: d.system.now - 10_500,
+            readyAt: d.system.now - 2000,
             startupMs: 8500,
           },
         },
@@ -268,10 +268,53 @@ describeAsUser('macOS upgrade preflight', () => {
   it('refuses a handoff when the worker and the packages disagree about calendars', async () => {
     const d = deploy();
     d.answerAccess(d.candidate, { calendar: 'granted' });
-    expect(codes((await d.handoff({ resets: ['daily'] })).report)).toEqual([
+    const { report: mismatch } = await d.handoff({ resets: ['daily'] });
+    expect(codes(mismatch)).toEqual([
       'calendar-reset-mismatch',
       'calendar-not-transferable',
     ]);
+  });
+
+  it('refuses a reset schedule whose prior cursor disappeared or moved to another revision', async () => {
+    const d = deploy({
+      candidate: { schedules: { daily: { ...DAILY, cron: '0 7 * * *' } } },
+    });
+    d.plan.acceptedResets = ['daily'];
+    d.answerAccess(d.candidate, { calendar: 'granted' });
+    const missingCursor = await d.handoff({
+      resets: ['daily'],
+      doctor: {
+        schedules: [
+          {
+            scheduleId: 'daily',
+            binding: 'inactive',
+            cursorRevisionId: null,
+            overLimit: false,
+          },
+        ],
+      },
+      admission: {
+        schedules: [{ scheduleId: 'daily', binding: 'inactive' }],
+      },
+    });
+    expect(codes(missingCursor.report)).toEqual(['calendar-not-transferable']);
+    const foreignCursor = await d.check('handoff', {
+      ...d.observe('ready', {
+        resets: ['daily'],
+        doctor: {
+          schedules: [
+            {
+              scheduleId: 'daily',
+              binding: 'different',
+              cursorRevisionId: createRevision({ source: 'third' }).revisionId,
+              overLimit: false,
+            },
+          ],
+        },
+      }),
+      previousPath: missingCursor.previousPath,
+    });
+    expect(codes(foreignCursor)).toEqual(['calendar-not-transferable']);
   });
 
   it('reports changed packaged and listed helpers', async () => {
@@ -363,6 +406,15 @@ describeAsUser('macOS upgrade preflight', () => {
         (d) => {
           symlinkSync(d.at('releases'), d.at('linked'));
           d.plan.candidate.executable = d.at('linked', 'candidate');
+        },
+        ['file-unverified'],
+      ],
+      [
+        'a symlinked record',
+        (d) => {
+          const link = d.at('releases', 'record-link.json');
+          symlinkSync(d.plan.candidate.record, link);
+          d.plan.candidate.record = link;
         },
         ['file-unverified'],
       ],
@@ -601,10 +653,74 @@ describeAsUser('macOS upgrade preflight', () => {
     it('ignores empty and disabled triggers', () => {
       expect(
         classifyJob(
-          { KeepAlive: false, RunAtLoad: false, WatchPaths: [] },
+          {
+            KeepAlive: false,
+            OnDemand: true,
+            RunAtLoad: false,
+            StartCalendarInterval: [],
+            WatchPaths: [],
+          },
           { plist: '/a/LaunchAgents/x', loaded: true, owned: [], paths: [] },
         ),
       ).toEqual({ triggers: [], sameApplication: false, issue: null });
+    });
+
+    it('blocks OnDemand=false, wildcard StartCalendarInterval and empty KeepAlive dicts', async () => {
+      const d = deploy();
+      list(d, { OnDemand: false }, true);
+      list(d, { OnDemand: false, Disabled: true }, false, 'LaunchAgents');
+      list(d, { StartCalendarInterval: {} }, true);
+      list(d, { StartCalendarInterval: {} }, false, 'LaunchAgents');
+      list(d, { KeepAlive: {} }, true);
+      const report = await d.check('review');
+      expect(
+        report.issues.map((/** @type {Record<string, any>} */ row) => [
+          row.code,
+          row.subject,
+        ]),
+      ).toEqual([
+        ['job-still-active', 'otherJobs[0]'],
+        ['job-returns-at-login', 'otherJobs[1]'],
+        ['job-still-active', 'otherJobs[2]'],
+        ['job-returns-at-login', 'otherJobs[3]'],
+        ['job-still-active', 'otherJobs[4]'],
+      ]);
+      expect(report.otherJobs[0].triggers).toEqual(['OnDemand']);
+      expect(report.otherJobs[2].triggers).toEqual(['StartCalendarInterval']);
+      expect(report.otherJobs[4].triggers).toEqual(['KeepAlive']);
+    });
+
+    it('refuses a LaunchDaemons copy or duplicate LaunchAgents copy of a profile job', async () => {
+      const d = deploy();
+      const worker = d.rendered.jobs.get(d.rendered.files.plist) ?? {};
+      mkdirSync(d.at('LaunchDaemons'), { mode: 0o700 });
+      const daemon = d.write(
+        d.at('LaunchDaemons', 'worker.plist'),
+        worker,
+        0o644,
+      );
+      d.plan.otherJobs = [{ plist: daemon, loaded: false }];
+      expect((await d.check('review')).issues).toMatchObject([
+        { code: 'job-label-reused', subject: 'otherJobs[0]' },
+      ]);
+      const first = d.write(d.at('LaunchAgents', 'a.plist'), worker, 0o644);
+      const second = d.write(d.at('LaunchAgents', 'b.plist'), worker, 0o644);
+      d.plan.otherJobs = [
+        { plist: first, loaded: true },
+        { plist: second, loaded: false },
+      ];
+      expect((await d.check('review')).issues).toMatchObject([
+        { code: 'job-label-reused', subject: 'otherJobs[1]' },
+      ]);
+      const deployDup = d.write(
+        join(d.profile.directory, 'dup.plist'),
+        worker,
+        0o600,
+      );
+      d.plan.otherJobs = [{ plist: deployDup, loaded: false }];
+      expect((await d.check('review')).issues).toMatchObject([
+        { code: 'job-label-reused', subject: 'otherJobs[0]' },
+      ]);
     });
   });
 
@@ -692,11 +808,49 @@ describeAsUser('macOS upgrade preflight', () => {
         'permission-unconfirmed',
       ],
       [
+        'a truncated answer',
+        (d) => {
+          d.write(
+            join(d.profile.directory, `access.${d.candidate.digest}.json`),
+            '{"schemaVersion":1,"kind":"wharfie.macos-access-check","permissions":{"calendar":"gran',
+          );
+        },
+        'unverified',
+        'permission-unconfirmed',
+      ],
+      [
+        'an oversized answer',
+        (d) => {
+          d.answerAccess(d.candidate, {
+            calendar: 'granted',
+            pad: 'a'.repeat(70_000),
+          });
+        },
+        'unverified',
+        'permission-unconfirmed',
+      ],
+      [
         'an unknown answer',
         (d) => {
           d.answerAccess(d.candidate, { calendar: 'unknown' });
         },
         'unknown',
+        'permission-unconfirmed',
+      ],
+      [
+        'an answer with extra injected fields',
+        (d) => {
+          d.answerAccess(d.candidate, { calendar: 'granted' }, { extra: 1 });
+        },
+        'unverified',
+        'permission-unconfirmed',
+      ],
+      [
+        'an answer whose permissions field is not an object',
+        (d) => {
+          d.answerAccess(d.candidate, /** @type {any} */ (['granted']));
+        },
+        'unverified',
         'permission-unconfirmed',
       ],
       [
@@ -768,6 +922,42 @@ describeAsUser('macOS upgrade preflight', () => {
       none.plan.candidate.permissions = [];
       none.plan.installed.permissions = [];
       expect(codes((await none.handoff()).report)).toEqual([]);
+    });
+
+    it('blocks a fast rollback or handoff that reuses an access answer from before replacement', async () => {
+      const d = deploy();
+      // Recorded 5 seconds before replace, still well within the 10-minute cap.
+      d.answerAccess(
+        d.candidate,
+        { calendar: 'granted' },
+        { observedAt: d.system.now - 5000 },
+      );
+      const { report, previousPath } = await d.replace();
+      expect(report.cleared).toBe(true);
+      d.select(d.candidate);
+      const blocked = await d.check('handoff', {
+        ...d.observe('ready'),
+        previousPath,
+      });
+      expect(blocked.cleared).toBe(false);
+      expect(blocked.permissions[0].candidate.status).toBe('stale');
+      expect(blocked.issues).toMatchObject([
+        { code: 'permission-unconfirmed', subject: 'permissions.calendar' },
+      ]);
+      // A fresh check run after replacement clears handoff.
+      d.answerAccess(
+        d.candidate,
+        { calendar: 'granted' },
+        { observedAt: d.system.now },
+      );
+      expect(
+        (
+          await d.check('handoff', {
+            ...d.observe('ready'),
+            previousPath,
+          })
+        ).cleared,
+      ).toBe(true);
     });
   });
 
@@ -988,17 +1178,253 @@ describeAsUser('macOS upgrade preflight', () => {
           ['worker-not-ready'],
         ],
         ['a new admission version', { version: 7 }, ['admission-changed']],
+        [
+          'a candidate that restarted between doctor and admission status --timing',
+          {
+            admission: {
+              timing: {
+                observedAt: 1_800_000_000_000,
+                startingAt: 1_799_999_998_500,
+                readyAt: 1_799_999_999_500,
+                startupMs: 1000,
+              },
+            },
+          },
+          ['observations-disagree'],
+        ],
+        [
+          'a stale admission --timing capture paired with a fresh doctor',
+          {
+            admission: {
+              timing: {
+                observedAt: 1_799_999_399_999,
+                startingAt: 1_799_999_398_000,
+                readyAt: 1_799_999_398_500,
+                startupMs: 500,
+              },
+            },
+          },
+          ['observation-stale'],
+        ],
+        [
+          'a future-dated admission --timing capture',
+          {
+            admission: {
+              timing: {
+                observedAt: 1_800_000_001_000,
+                startingAt: 1_799_999_997_000,
+                readyAt: 1_799_999_998_000,
+                startupMs: 1000,
+              },
+            },
+          },
+          ['observation-stale'],
+        ],
+        [
+          'a malformed admission --timing section',
+          {
+            admission: {
+              timing: {
+                observedAt: 1_800_000_000_000,
+                startingAt: 1_799_999_998_000,
+                readyAt: 1_799_999_997_000,
+                startupMs: 1000,
+              },
+            },
+          },
+          ['observation-invalid'],
+        ],
+        [
+          'a doctor claiming READY while recorded lifecycle is STOPPING',
+          {
+            doctor: {
+              recorded: {
+                lifecycle: {
+                  revisionId: null,
+                  status: 'STOPPING',
+                  updatedAt: 1_799_999_998_000,
+                },
+                coordinatorStatus: 'ACTIVE',
+                activation: null,
+              },
+            },
+            admission: {
+              lifecycle: { revisionId: null, status: 'STOPPING' },
+            },
+          },
+          ['worker-not-ready'],
+        ],
+        [
+          'a doctor claiming READY while coordinator is RELEASED',
+          {
+            doctor: {
+              recorded: {
+                lifecycle: {
+                  revisionId: null,
+                  status: 'READY',
+                  updatedAt: 1_799_999_998_000,
+                },
+                coordinatorStatus: 'RELEASED',
+                activation: null,
+              },
+            },
+          },
+          ['worker-not-ready'],
+        ],
+        [
+          'a foreground-only serving worker',
+          {
+            doctor: {
+              serving: {
+                revisionId: null,
+                supervision: 'attached',
+                foregroundRunId: 'wfr_1',
+                activeWork: null,
+              },
+            },
+          },
+          ['worker-not-ready'],
+        ],
       ]),
     )('refuses handoff to %s', async (_name, changes, expected) => {
       const d = deploy();
       d.answerAccess(d.candidate, { calendar: 'granted' });
       if (changes.doctor?.serving)
         changes.doctor.serving.revisionId = d.candidate.revision.revisionId;
+      if (changes.doctor?.recorded?.lifecycle)
+        changes.doctor.recorded.lifecycle.revisionId =
+          d.candidate.revision.revisionId;
+      if (changes.admission?.lifecycle)
+        changes.admission.lifecycle.revisionId =
+          d.candidate.revision.revisionId;
       const { report } = await d.handoff(changes);
       expect(report.issues).toMatchObject(
         expected.map((code) => ({ code, subject: 'candidate' })),
       );
       expect(report.nextActions).toEqual([]);
+    });
+
+    it('refuses contradictory, partial or causally reversed observations', async () => {
+      const d = deploy();
+      // Installed worker started after doctor observed STOPPED.
+      expect(
+        codes(
+          await d.check(
+            'replace',
+            d.observe('stopped', {
+              admission: {
+                timing: {
+                  observedAt: d.system.now,
+                  startingAt: d.system.now - 1500,
+                  readyAt: null,
+                  startupMs: null,
+                },
+              },
+            }),
+          ),
+        ),
+      ).toEqual(['observations-disagree']);
+      // Contradictory doctor readiness on replace.
+      expect(
+        codes(
+          await d.check(
+            'replace',
+            d.observe('stopped', { doctor: { readiness: 'READY' } }),
+          ),
+        ),
+      ).toEqual(['worker-not-stopped']);
+      // Blocked work hidden behind zero nonterminal count.
+      expect(
+        codes(
+          await d.check(
+            'replace',
+            d.observe('stopped', {
+              doctor: { work: { scanned: 3, nonterminal: 0, blocked: 1 } },
+            }),
+          ),
+        ),
+      ).toEqual(['work-outstanding']);
+      // Partial observation omitting scanned counts on both sides.
+      expect(
+        codes(
+          await d.check(
+            'replace',
+            d.observe('stopped', {
+              doctor: { work: { nonterminal: 0, blocked: 0 } },
+              admission: {
+                quiescence: { quiescent: true, nonterminalRunCount: 0 },
+              },
+            }),
+          ),
+        ),
+      ).toEqual(['observation-invalid']);
+      // Disagreement on selectedRevisionId.
+      expect(
+        codes(
+          await d.check(
+            'replace',
+            d.observe('stopped', {
+              admission: {
+                selectedRevisionId: d.installed.revision.revisionId,
+              },
+            }),
+          ),
+        ),
+      ).toEqual(['observations-disagree']);
+      // Handoff doctor observation predates replace's worker observation.
+      d.answerAccess(d.candidate, { calendar: 'granted' });
+      const { previousPath } = await d.replace();
+      d.select(d.candidate);
+      expect(
+        codes(
+          await d.check('handoff', {
+            ...d.observe('ready', {
+              doctor: { observedAt: d.system.now - 2000 },
+            }),
+            previousPath,
+          }),
+        ),
+      ).toEqual(['observation-stale']);
+      // validUntil tracks the earlier of doctor and admission --timing captures.
+      const earlierTiming = await d.check('handoff', {
+        ...d.observe('ready', {
+          doctor: { observedAt: d.system.now - 100 },
+          admission: {
+            timing: {
+              observedAt: d.system.now - 500,
+              startingAt: d.system.now - 10_500,
+              readyAt: d.system.now - 2000,
+              startupMs: 8500,
+            },
+          },
+        }),
+        previousPath,
+      });
+      expect(earlierTiming.cleared).toBe(true);
+      expect(earlierTiming.validUntil).toBe(d.system.now - 1000 + 600_000);
+      d.answerAccess(
+        d.candidate,
+        { calendar: 'granted' },
+        { observedAt: d.system.now },
+      );
+      const timingLimitsValidity = await d.check('handoff', {
+        ...d.observe('ready', {
+          doctor: { observedAt: d.system.now - 100 },
+          admission: {
+            timing: {
+              observedAt: d.system.now - 500,
+              startingAt: d.system.now - 10_500,
+              readyAt: d.system.now - 2000,
+              startupMs: 8500,
+            },
+          },
+        }),
+        previousPath,
+      });
+      expect(timingLimitsValidity.cleared).toBe(true);
+      expect(timingLimitsValidity.validUntil).toBe(
+        d.system.now - 500 + 600_000,
+      );
     });
   });
 
@@ -1038,6 +1464,30 @@ describeAsUser('macOS upgrade preflight', () => {
             d.system.osBuild = '99Z1000';
           },
           ['changed-since-review', 'permission-unconfirmed'],
+        ],
+        [
+          'the entitlements of a retained release',
+          (d) =>
+            d.system.signatures.set(d.plan.candidate.executable, {
+              entitlements: { 'com.apple.security.cs.allow-jit': false },
+            }),
+          ['changed-since-review'],
+        ],
+        [
+          'a package record provenance field',
+          (d) => {
+            d.write(d.plan.candidate.record, {
+              ...d.candidate.record,
+              provenance: {
+                ...d.candidate.record.provenance,
+                builder: {
+                  ...d.candidate.record.provenance.builder,
+                  version: '0.0.19',
+                },
+              },
+            });
+          },
+          ['changed-since-review'],
         ],
       ]),
     )(
@@ -1080,6 +1530,15 @@ describeAsUser('macOS upgrade preflight', () => {
       for (const previous of [
         { ...report, worker: { ...report.worker, admissionVersion: 4 } },
         { ...report, bindingId: review.preflightId },
+        {
+          ...report,
+          issues: [
+            { code: 'edited', subject: 'x', message: '.', nextStep: '.' },
+          ],
+        },
+        { ...report, validUntil: 1 },
+        { ...report, authority: 'full' },
+        { ...report, extra: true },
         { ...blocked, cleared: true },
         review,
         blocked,
@@ -1089,6 +1548,18 @@ describeAsUser('macOS upgrade preflight', () => {
           'previous-review-invalid',
         ]);
       }
+      // A future-dated replace report is refused even when its preflightId matches.
+      d.system.now += 60_000;
+      const future = await d.replace();
+      d.system.now -= 60_000;
+      expect(
+        codes(
+          await d.check('handoff', {
+            ...d.observe('ready'),
+            previousPath: future.previousPath,
+          }),
+        ),
+      ).toEqual(['previous-review-invalid']);
     });
 
     it('refuses a file that changes while the check runs', async () => {
@@ -1098,6 +1569,36 @@ describeAsUser('macOS upgrade preflight', () => {
         utimesSync(d.rendered.files.launcher, 1, 1);
       };
       expect(codes(await d.check('review'))).toEqual(['changed-during-check']);
+    });
+
+    it('refuses a parent directory swapped for a symlink during the check', async () => {
+      const d = deploy();
+      const target = d.at('releases-real');
+      const baseNow = d.system.now;
+      let swapped = false;
+      Object.defineProperty(d.system, 'now', {
+        configurable: true,
+        get() {
+          if (!swapped) {
+            swapped = true;
+            renameSync(d.at('releases'), target);
+            symlinkSync(target, d.at('releases'));
+          }
+          return baseNow;
+        },
+      });
+      expect(codes(await d.check('review'))).toEqual(['changed-during-check']);
+    });
+
+    it('refuses a file modified while its descriptor is held open', () => {
+      const d = deploy();
+      const path = d.write(d.at('output', 'mutated.json'), '{}');
+      expect(() =>
+        new FileReader().open(path, { secret: true }, () => {
+          appendFileSync(path, ' ');
+          return true;
+        }),
+      ).toThrow('changed-during-check');
     });
   });
 
@@ -1190,8 +1691,81 @@ describeAsUser('embedded identity', () => {
       bytes.writeUInt32LE(value, offset);
       return bytes;
     };
+    const changed64 = (
+      /** @type {number} */ offset,
+      /** @type {bigint} */ value,
+    ) => {
+      const bytes = wrapMachO(blob);
+      bytes.writeBigUInt64LE(value, offset);
+      return bytes;
+    };
     const { [Object.keys(assets)[1]]: _revision, ...missing } = assets;
     const other = embeddedAssets(createRevision({ source: 'other' }));
+    const splitView = (() => {
+      const decoy = blob;
+      const hidden = encodeSeaBlob(other);
+      const combined = Buffer.concat([decoy, hidden]);
+      const bytes = wrapMachO(combined);
+      // Point section.size at the decoy while section.addr points at the hidden blob.
+      bytes.writeBigUInt64LE(BigInt(decoy.length), 32 + 112);
+      bytes.writeBigUInt64LE(BigInt(decoy.length), 32 + 104);
+      return bytes;
+    })();
+    const duplicateSegment = (() => {
+      const one = wrapMachO(blob);
+      const seg = one.subarray(32, 184);
+      const header = Buffer.from(one.subarray(0, 32));
+      header.writeUInt32LE(2, 16);
+      header.writeUInt32LE(304, 20);
+      const start = 32 + 304;
+      const fix = (/** @type {Buffer} */ segment) => {
+        const copy = Buffer.from(segment);
+        copy.writeBigUInt64LE(BigInt(start), 40);
+        copy.writeUInt32LE(start, 120);
+        return copy;
+      };
+      return Buffer.concat([header, fix(seg), fix(seg), blob]);
+    })();
+    const aliasedSegment = (() => {
+      const one = wrapMachO(blob);
+      const seg = one.subarray(32, 184);
+      const header = Buffer.from(one.subarray(0, 32));
+      header.writeUInt32LE(2, 16);
+      header.writeUInt32LE(304, 20);
+      const hidden = encodeSeaBlob(other);
+      const firstStart = 32 + 304;
+      const secondStart = firstStart + hidden.length;
+      const decoy = Buffer.from(seg);
+      // NUL-terminated "NODE_SEA" with non-zero trailing byte still matches
+      // Apple getsectdata's strncmp, so skipping it would allow a split view.
+      decoy.write('NODE_SEA\0x', 8, 'latin1');
+      decoy.writeBigUInt64LE(BigInt(hidden.length), 32);
+      decoy.writeBigUInt64LE(BigInt(firstStart), 40);
+      decoy.writeBigUInt64LE(BigInt(hidden.length), 48);
+      decoy.writeBigUInt64LE(BigInt(hidden.length), 112);
+      decoy.writeUInt32LE(firstStart, 120);
+      const real = Buffer.from(seg);
+      real.writeBigUInt64LE(BigInt(secondStart), 40);
+      real.writeUInt32LE(secondStart, 120);
+      return Buffer.concat([header, decoy, real, hidden, blob]);
+    })();
+    const shortSegment = (() => {
+      const one = wrapMachO(blob);
+      const header = Buffer.from(one.subarray(0, 32));
+      header.writeUInt32LE(2, 16);
+      header.writeUInt32LE(16 + 152, 20);
+      const stub = Buffer.alloc(16);
+      stub.writeUInt32LE(0x19, 0);
+      stub.writeUInt32LE(16, 4);
+      stub.write('NODE_SEA', 8, 'latin1');
+      const real = Buffer.from(one.subarray(32, 184));
+      const start = 32 + 16 + 152;
+      real.writeBigUInt64LE(BigInt(start), 40);
+      real.writeUInt32LE(start, 120);
+      return Buffer.concat([header, stub, real, blob]);
+    })();
+    const hugeLengthBlob = Buffer.from(blob);
+    hugeLengthBlob.writeBigUInt64LE(0xffffffffffffffffn, 9);
     for (const bytes of [
       Buffer.alloc(0),
       wrapMachO(blob).subarray(0, 100),
@@ -1205,6 +1779,11 @@ describeAsUser('embedded identity', () => {
           [Object.keys(assets)[2]]: Object.values(other)[2],
         }),
       ),
+      splitView,
+      duplicateSegment,
+      aliasedSegment,
+      shortSegment,
+      wrapMachO(hugeLengthBlob),
       changed(0, 0xcafebabe),
       changed(4, 7),
       changed(16, 2),
@@ -1212,6 +1791,11 @@ describeAsUser('embedded identity', () => {
       changed(32 + 4, 0),
       changed(32 + 64, 2),
       changed(32 + 120, 0),
+      changed(32 + 136, 1), // S_ZEROFILL section
+      changed64(32 + 32, 0n), // vmsize < filesize
+      changed64(32 + 48, 0n), // filesize < section.size
+      changed64(32 + 48, BigInt(blob.length + 1)), // fileoff + filesize > file size
+      changed64(32 + 104, 4096n), // section.addr !== segment.vmaddr
       changed(184 + 4, 0x10),
     ])
       expect(() => read(bytes)).toThrow();
@@ -1351,6 +1935,16 @@ describeAsUser('command', () => {
       expect(plain?.requirement).not.toBe(signature?.requirement);
       expect(systemTools.readSignature(entitlements)).toBeNull();
       expect(systemTools.readPropertyList(readFileSync(entitlements))).toEqual({
+        'com.apple.security.cs.allow-jit': true,
+      });
+      const binaryPlist = execFileSync('/usr/bin/plutil', [
+        '-convert',
+        'binary1',
+        '-o',
+        '-',
+        entitlements,
+      ]);
+      expect(systemTools.readPropertyList(binaryPlist)).toEqual({
         'com.apple.security.cs.allow-jit': true,
       });
       for (const invalid of ['nonsense {', '[]'])

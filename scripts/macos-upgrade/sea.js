@@ -21,6 +21,7 @@ const ARCHITECTURES = { 0x100000c: 'arm64', 0x1000007: 'x64' };
  * @returns {{architecture: string, start: number, end: number}} - Exact section bounds.
  */
 function findBlob(fd, size) {
+  check(Number.isSafeInteger(size) && size >= 32, UNSUPPORTED);
   const header = readAt(fd, 0, 32);
   const architecture = ARCHITECTURES[header.readUInt32LE(4)];
   check(
@@ -29,37 +30,54 @@ function findBlob(fd, size) {
       header.readUInt32LE(12) === 2,
     UNSUPPORTED,
   );
-  const commands = readAt(fd, 32, header.readUInt32LE(20));
+  const commandsLength = header.readUInt32LE(20);
+  check(commandsLength <= size - 32, UNSUPPORTED);
+  const commands = readAt(fd, 32, commandsLength);
   let cursor = 0;
   let blob;
   for (let index = header.readUInt32LE(16); index > 0; index--) {
+    check(cursor + 8 <= commands.length, UNSUPPORTED);
     const length = commands.readUInt32LE(cursor + 4);
     check(length >= 8 && cursor + length <= commands.length, UNSUPPORTED);
     const command = commands.subarray(cursor, cursor + length);
     cursor += length;
-    if (
-      command.readUInt32LE(0) !== LC_SEGMENT_64 ||
-      command.toString('latin1', 8, 24) !== SEGMENT
-    )
-      continue;
-    // One 72-byte segment command, then one 80-byte section.
+    if (command.readUInt32LE(0) !== LC_SEGMENT_64) continue;
+    check(length >= 72, UNSUPPORTED);
+    // Apple's getsectdata compares segment names as NUL-terminated C strings.
+    // Never skip a NODE_SEA segment that carries non-zero trailing padding.
+    const rawSegment = command.toString('latin1', 8, 24);
+    if (rawSegment.split('\0', 1)[0] !== 'NODE_SEA') continue;
+    check(rawSegment === SEGMENT, UNSUPPORTED);
+    // One 72-byte segment command, then one 80-byte regular section.
     check(
       !blob &&
         length === 152 &&
         command.readUInt32LE(64) === 1 &&
         command.toString('latin1', 72, 88) === SECTION &&
-        command.toString('latin1', 88, 104) === SEGMENT,
+        command.toString('latin1', 88, 104) === SEGMENT &&
+        (command.readUInt32LE(136) & 0xff) === 0,
       UNSUPPORTED,
     );
+    const vmaddr = command.readBigUInt64LE(24);
+    const vmsize = command.readBigUInt64LE(32);
+    const fileoff = command.readBigUInt64LE(40);
+    const filesize = command.readBigUInt64LE(48);
+    const sectionAddr = command.readBigUInt64LE(104);
+    const sectionSize = command.readBigUInt64LE(112);
     const start = command.readUInt32LE(120);
-    const end = start + Number(command.readBigUInt64LE(112));
     check(
-      command.readBigUInt64LE(40) === BigInt(start) &&
+      sectionAddr === vmaddr &&
+        fileoff === BigInt(start) &&
         start >= 32 + commands.length &&
-        end <= size,
+        start <= size &&
+        sectionSize >= 9n &&
+        sectionSize <= BigInt(size - start) &&
+        filesize >= sectionSize &&
+        vmsize >= filesize &&
+        fileoff + filesize <= BigInt(size),
       UNSUPPORTED,
     );
-    blob = { architecture, start, end };
+    blob = { architecture, start, end: start + Number(sectionSize) };
   }
   check(blob && cursor === commands.length, UNSUPPORTED);
   return blob;
@@ -83,9 +101,10 @@ export function readEmbeddedIdentity(fd, size) {
   let cursor = start + 9;
   const integer = () => {
     check(cursor + 8 <= end, UNSUPPORTED);
-    const value = Number(readAt(fd, cursor, 8).readBigUInt64LE());
+    const raw = readAt(fd, cursor, 8).readBigUInt64LE();
+    check(raw <= BigInt(Number.MAX_SAFE_INTEGER), UNSUPPORTED);
     cursor += 8;
-    return value;
+    return Number(raw);
   };
   const skip = () => {
     const length = integer();
