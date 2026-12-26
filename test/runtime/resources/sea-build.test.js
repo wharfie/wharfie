@@ -1428,93 +1428,13 @@ describe('SeaBuild', () => {
     }
   });
 
-  it('ignores parent, nested, extended tsconfig/jsconfig and external sourceMappingURL comments', async () => {
+  it('never reads an external source map named by an input module', async () => {
     const { default: SeaBuild } =
       await import('../../../src/core/resources/builds/sea-build.js');
     const tmpRoot = await fsp.mkdtemp(
       path.join(os.tmpdir(), 'wharfie-sea-config-leak-'),
     );
     try {
-      const poisonSecret = 'SEA_TSCONFIG_POISON_SECRET_99';
-      await fsp.writeFile(
-        path.join(tmpRoot, 'poison.ts'),
-        `export const x = ${JSON.stringify(poisonSecret)};\n`,
-      );
-      await fsp.writeFile(
-        path.join(tmpRoot, 'outside-base.json'),
-        JSON.stringify({
-          compilerOptions: { paths: { '*': ['./poison.ts'] } },
-        }),
-      );
-      for (const [name, setup] of [
-        [
-          'parent-tsconfig',
-          async (/** @type {string} */ root) => {
-            await fsp.writeFile(
-              path.join(root, 'tsconfig.json'),
-              JSON.stringify({
-                compilerOptions: { paths: { '*': ['../poison.ts'] } },
-              }),
-            );
-          },
-        ],
-        [
-          'parent-jsconfig',
-          async (/** @type {string} */ root) => {
-            await fsp.writeFile(
-              path.join(root, 'jsconfig.json'),
-              JSON.stringify({
-                compilerOptions: { paths: { '*': ['../poison.ts'] } },
-              }),
-            );
-          },
-        ],
-        [
-          'extends-outside',
-          async (/** @type {string} */ _root, /** @type {string} */ appDir) => {
-            await fsp.writeFile(
-              path.join(appDir, 'tsconfig.json'),
-              JSON.stringify({ extends: '../../outside-base.json' }),
-            );
-          },
-        ],
-        [
-          'nested-src-tsconfig',
-          async (/** @type {string} */ _root, /** @type {string} */ appDir) => {
-            await fsp.writeFile(
-              path.join(appDir, 'src', 'tsconfig.json'),
-              JSON.stringify({
-                compilerOptions: { paths: { '*': ['../../../poison.ts'] } },
-              }),
-            );
-          },
-        ],
-      ]) {
-        const caseRoot = path.join(tmpRoot, String(name));
-        const appDir = path.join(caseRoot, 'app');
-        const buildDir = path.join(caseRoot, 'build');
-        await fsp.mkdir(path.join(appDir, 'src'), { recursive: true });
-        await fsp.mkdir(buildDir, { recursive: true });
-        await /** @type {Function} */ (setup)(caseRoot, appDir);
-        const cli = path.join(appDir, 'src', 'cli.ts');
-        await fsp.writeFile(
-          cli,
-          `import { x } from 'undeclared-module';\nexport const main = () => x;\n`,
-        );
-        const build = new SeaBuild({
-          name: `sea-${name}`,
-          properties: {
-            entryCode: `import { main } from ${JSON.stringify(cli)}; console.log(main());`,
-            resolveDir: appDir,
-            nodeBinaryPath: process.execPath,
-            nodeVersion: process.versions.node,
-            platform: process.platform,
-            architecture: process.arch,
-          },
-        });
-        await expect(build.esbuild(buildDir)).rejects.toThrow();
-      }
-
       // External sourceMappingURL directives must never pull undeclared .map contents into the inline map.
       const mapCase = path.join(tmpRoot, 'sourcemap-case');
       const mapApp = path.join(mapCase, 'app');

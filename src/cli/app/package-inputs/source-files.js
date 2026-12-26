@@ -133,7 +133,7 @@ function resultType(args) {
  * @returns {string} - Text to bundle.
  */
 export function portableSource(text, file, embed) {
-  const ast = auditPortableJavaScriptText(text, file);
+  const ast = auditPortableJavaScriptText(text, file, true);
   const directory = path.posix.dirname(file);
   /** @type {{start: number, end: number, text: string}[]} */
   const edits = [];

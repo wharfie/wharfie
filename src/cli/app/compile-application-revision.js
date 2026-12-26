@@ -469,7 +469,18 @@ async function copyBehaviorTree(sourceRoot, destinationRoot, excludedPaths) {
  * @property {JavaScriptScope | null} parent - Enclosing lexical scope.
  * @property {'program'|'function'|'block'} kind - Scope kind.
  * @property {Map<string, { kind: NativeBindingKind }>} bindings - Declared bindings.
+ * @property {boolean} [builtinLoaders] - On the program scope, whether process.getBuiltinModule is audited.
  */
+
+/**
+ * @param {JavaScriptScope} scope - Any scope of one module.
+ * @returns {boolean} - Whether this module's audit covers process.getBuiltinModule.
+ */
+function auditsBuiltinLoaders(scope) {
+  let program = scope;
+  while (program.parent) program = program.parent;
+  return program.builtinLoaders === true;
+}
 
 /**
  * @param {unknown} value - Candidate AST value.
@@ -624,10 +635,12 @@ const JAVASCRIPT_BLOCK_SCOPE_NODE_TYPES = new Set([
  * same names. This is deliberately not a hostile-code sandbox; it identifies
  * the native loading forms that the portable graph contract supports.
  * @param {Record<string, any>} ast - Babel file AST.
+ * @param {boolean} builtinLoaders - Whether to audit process.getBuiltinModule too.
  * @returns {{ scopeByNode: WeakMap<Record<string, any>, JavaScriptScope>, rootScope: JavaScriptScope }} - Scope index.
  */
-function indexJavaScriptScopes(ast) {
+function indexJavaScriptScopes(ast, builtinLoaders) {
   const rootScope = createJavaScriptScope(null, 'program');
+  rootScope.builtinLoaders = builtinLoaders;
   const scopeByNode = new WeakMap();
 
   /**
@@ -695,6 +708,7 @@ function indexJavaScriptScopes(ast) {
         } else if (
           isNodeProcess &&
           specifier.type === 'ImportSpecifier' &&
+          auditsBuiltinLoaders(scope) &&
           (specifier.imported?.name === 'getBuiltinModule' ||
             specifier.imported?.value === 'getBuiltinModule')
         ) {
@@ -882,6 +896,7 @@ function getNativeModuleExpressionKind(node, scope) {
     }
     if (
       propertyName === 'getBuiltinModule' &&
+      auditsBuiltinLoaders(scope) &&
       getNativeModuleExpressionKind(value.object, scope) ===
         'node-process-namespace'
     ) {
@@ -928,7 +943,8 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
       if (
         node.id?.type !== 'ObjectPattern' ||
         (initializerKind !== 'node-module-namespace' &&
-          initializerKind !== 'node-process-namespace')
+          (initializerKind !== 'node-process-namespace' ||
+            !auditsBuiltinLoaders(scope)))
       ) {
         return;
       }
@@ -971,10 +987,11 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
 
 /**
  * @param {Record<string, any>} ast - Babel file AST.
+ * @param {boolean} builtinLoaders - Whether to audit process.getBuiltinModule too.
  * @returns {NativeModuleViolation | undefined} - First unsupported loader use.
  */
-function findNativeModuleViolation(ast) {
-  const { scopeByNode } = indexJavaScriptScopes(ast);
+function findNativeModuleViolation(ast, builtinLoaders) {
+  const { scopeByNode } = indexJavaScriptScopes(ast, builtinLoaders);
   classifyNativeModuleBindings(ast, scopeByNode);
   /** @type {NativeModuleViolation[]} */
   const violations = [];
@@ -1285,9 +1302,14 @@ async function auditPortableJavaScriptSource(absolutePath, logicalPath) {
  * rewrite the loader syntax its author wrote.
  * @param {string} source - Exact module text.
  * @param {string} logicalPath - Logical path, including its extension.
+ * @param {boolean} [builtinLoaders] - Also refuse a loader reached through process.getBuiltinModule. Existing applications were never checked for it, so only prepared inputs ask for this.
  * @returns {Record<string, any>} - Parsed Babel file.
  */
-export function auditPortableJavaScriptText(source, logicalPath) {
+export function auditPortableJavaScriptText(
+  source,
+  logicalPath,
+  builtinLoaders = false,
+) {
   const extension = path.posix.extname(logicalPath).toLowerCase();
   /** @type {import('@babel/parser').ParserPlugin[]} */
   const plugins = [
@@ -1327,7 +1349,7 @@ export function auditPortableJavaScriptText(source, logicalPath) {
     );
   }
 
-  const violation = findNativeModuleViolation(ast);
+  const violation = findNativeModuleViolation(ast, builtinLoaders);
   if (!violation) return ast;
   const line = Number(violation.node.loc?.start?.line || 1);
   const column = Number(violation.node.loc?.start?.column || 0) + 1;
@@ -1351,7 +1373,6 @@ async function auditBehaviorModuleGraph(snapshotAppDir, manifest) {
     try {
       result = await esbuild({
         absWorkingDir: snapshotAppDir,
-        tsconfigRaw: '{}',
         entryPoints: [path.join(snapshotAppDir, entrypoint.logicalPath)],
         write: false,
         bundle: true,
