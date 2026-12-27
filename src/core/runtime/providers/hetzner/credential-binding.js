@@ -39,8 +39,9 @@ const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const SALT_BYTE_LENGTH = 32;
 const BINDING_FILE_MAX_BYTES = 2048;
-const MAX_PUBLICATION_ENTRIES = 17;
-const MAX_PUBLICATION_SCANS = 8;
+// Independent first writers may each have a candidate awaiting fsync.
+const MAX_PUBLICATION_ENTRIES = 65;
+const MAX_PUBLICATION_SCANS = 12;
 const TEMPORARY_NAME =
   /^\.binding\.[1-9]\d{0,9}\.(?:0|[1-9]\d{0,15})\.(whcb1_[A-Za-z0-9_-]{43})\.tmp$/u;
 const OPTIONS_ROOT_KEYS = new Set(['root']);
@@ -229,7 +230,7 @@ function assertPrivateStats(
     stats.isSymbolicLink() ||
     !Number.isSafeInteger(stats.uid) ||
     stats.uid !== expectedUid ||
-    (stats.mode & 0o777) !== exactMode ||
+    (stats.mode & 0o7777) !== exactMode ||
     (kind === 'file' &&
       (!Number.isSafeInteger(stats.nlink) ||
         stats.nlink < 1 ||
@@ -597,6 +598,47 @@ function nextTemporaryPath(directory, bindingId) {
 }
 
 /**
+ * Recheck the writer's inode before linking or removing its private name.
+ * A concurrent resume can add a link, but only to the published path.
+ * @param {string} temporaryPath - Writer's candidate name.
+ * @param {import('node:fs').Stats} created - Writer's descriptor state.
+ * @param {{bindingPath: string, expectedUid: number}} options - Exact publication.
+ */
+async function verifyWriterFile(temporaryPath, created, options) {
+  const current = await lstat(temporaryPath);
+  assertPrivateStats(
+    current,
+    'file',
+    options.expectedUid,
+    PRIVATE_FILE_MODE,
+    2,
+  );
+  if (
+    current.dev !== created.dev ||
+    current.ino !== created.ino ||
+    current.size !== created.size ||
+    current.mtimeMs !== created.mtimeMs
+  ) {
+    throw new HetznerCredentialBindingInvalidError();
+  }
+  if (current.nlink === 2) {
+    const published = await lstat(options.bindingPath);
+    assertPrivateStats(
+      published,
+      'file',
+      options.expectedUid,
+      PRIVATE_FILE_MODE,
+      2,
+    );
+    if (published.dev !== current.dev || published.ino !== current.ino) {
+      throw new HetznerCredentialBindingInvalidError();
+    }
+    // If another writer already cleaned the alias, ENOENT is benign.
+    await assertSameFile(temporaryPath, current, options.expectedUid);
+  }
+}
+
+/**
  * Atomically publish one immutable candidate without replacing a winner.
  * @param {{directory: string, bindingPath: string, candidate: ReturnType<typeof createBindingCandidate>, expectedUid: number}} options - Publication.
  * @returns {Promise<boolean>} - Whether this invocation won publication.
@@ -607,7 +649,7 @@ async function publishBinding(options) {
     options.candidate.document.bindingId,
   );
   let handle;
-  let temporaryCreated = false;
+  let created;
   let linked = false;
   /** @type {unknown} */
   let failure;
@@ -620,18 +662,15 @@ async function publishBinding(options) {
         (fsConstants.O_NOFOLLOW || 0),
       PRIVATE_FILE_MODE,
     );
-    temporaryCreated = true;
-    assertPrivateStats(
-      await handle.stat(),
-      'file',
-      options.expectedUid,
-      PRIVATE_FILE_MODE,
-    );
+    created = await handle.stat();
+    assertPrivateStats(created, 'file', options.expectedUid, PRIVATE_FILE_MODE);
     await handle.writeFile(options.candidate.text, 'utf8');
     await handle.sync();
+    created = await handle.stat();
     await handle.close();
     handle = undefined;
     try {
+      await verifyWriterFile(temporaryPath, created, options);
       await link(temporaryPath, options.bindingPath);
       linked = true;
     } catch (error) {
@@ -646,8 +685,9 @@ async function publishBinding(options) {
   await handle?.close().catch((error) => {
     failure ||= error;
   });
-  if (temporaryCreated) {
+  if (created) {
     try {
+      await verifyWriterFile(temporaryPath, created, options);
       await unlink(temporaryPath);
     } catch (error) {
       if (!hasCode(error, 'ENOENT')) failure ||= error;
@@ -689,19 +729,68 @@ async function readBoundedDirectoryNames(directory) {
 }
 
 /**
- * A candidate is never read as a published binding. Only a complete, private
- * candidate for this deployment can be resumed, and only when there is no
- * winner. Once published the sole extra name must be its exact second link.
- * Concurrent first publishers may briefly have several candidates in flight.
+ * Older writers could publish a new winner beside an interrupted, separate
+ * candidate. Authenticate the winner first. These files can never supply
+ * authority or be removed as aliases, even when their contents authenticate.
+ * @param {string} filePath - Strict temporary path.
+ * @param {string} bindingId - Candidate ID from the filename.
+ * @param {{evidence: ReturnType<typeof bindingEvidence>, stats: import('node:fs').Stats}} winner - Authenticated winner.
+ * @param {number} expectedUid - Local owner.
+ * @param {string} token - Verified winner token.
+ */
+async function verifyLegacyCandidate(
+  filePath,
+  bindingId,
+  winner,
+  expectedUid,
+  token,
+) {
+  const stats = await lstat(filePath);
+  assertPrivateStats(stats, 'file', expectedUid, PRIVATE_FILE_MODE);
+  if (stats.dev !== winner.stats.dev || stats.ino === winner.stats.ino) {
+    throw new HetznerCredentialBindingInvalidError();
+  }
+  if (stats.size === 0) {
+    // SIGKILL between O_EXCL and the first write. No verifier exists: only
+    // tolerate a private empty file predating the winner, never publish it.
+    if (
+      stats.mtimeMs > winner.stats.mtimeMs ||
+      stats.birthtimeMs > winner.stats.birthtimeMs
+    ) {
+      throw new HetznerCredentialBindingInvalidError();
+    }
+  } else {
+    const candidate = await readBinding({
+      filePath,
+      deploymentInstanceId: winner.evidence.deploymentInstanceId,
+      expectedUid,
+      maximumFileLinks: 1,
+    });
+    if (candidate?.evidence.bindingId !== bindingId)
+      throw new HetznerCredentialBindingInvalidError();
+    try {
+      assertMatchingToken(candidate.document, token);
+    } catch {
+      throw new HetznerCredentialBindingInvalidError();
+    }
+  }
+  await assertSameFile(filePath, stats, expectedUid);
+}
+
+/**
+ * Only a complete private candidate with no winner can be resumed. For a
+ * published binding return only its authenticated second link for cleanup.
  * @param {{directory: string, bindingPath: string}} paths - Verified paths.
  * @param {string} deploymentInstanceId - Expected deployment.
  * @param {number} expectedUid - Local owner.
+ * @param {string|null} [token] - Required to tolerate separate legacy candidates.
  * @param {boolean} [resume] - Sync any pre-link candidate for publication.
  */
 async function inspectPublication(
   paths,
   deploymentInstanceId,
   expectedUid,
+  token = null,
   resume = false,
 ) {
   for (let scan = 0; scan < MAX_PUBLICATION_SCANS; scan += 1) {
@@ -714,33 +803,60 @@ async function inspectPublication(
     if (extras.some((name) => !TEMPORARY_NAME.test(name))) {
       throw new HetznerCredentialBindingInvalidError();
     }
-    if (extras.length <= 1) {
-      const temporary = extras.length
-        ? path.join(paths.directory, extras[0])
-        : null;
+    if (published || extras.length === 1) {
+      const filePath = published
+        ? paths.bindingPath
+        : path.join(paths.directory, extras[0]);
       try {
         const stored = await readBinding({
-          filePath: published
-            ? paths.bindingPath
-            : /** @type {string} */ (temporary),
+          filePath,
           deploymentInstanceId,
           expectedUid,
-          maximumFileLinks: published && temporary ? 2 : 1,
+          maximumFileLinks: published && extras.length ? 2 : 1,
           sync: !published && resume,
         });
         if (stored !== null) {
-          if (temporary === null) return { stored, published, temporary };
-          if (
-            TEMPORARY_NAME.exec(extras[0])?.[1] === stored.evidence.bindingId &&
-            stored.stats.nlink === (published ? 2 : 1)
-          ) {
-            await assertSameFile(temporary, stored.stats, expectedUid);
-            return { stored, published, temporary };
+          if (published && token !== null)
+            assertMatchingToken(stored.document, token);
+          let temporary = null;
+          const seen = new Set();
+          for (const name of extras) {
+            const id = TEMPORARY_NAME.exec(name)?.[1];
+            try {
+              assertDomainSeparatedSha256Id(
+                id,
+                HETZNER_CREDENTIAL_BINDING_ID_PREFIX,
+              );
+            } catch {
+              throw new HetznerCredentialBindingInvalidError();
+            }
+            if (seen.has(id)) throw new HetznerCredentialBindingInvalidError();
+            seen.add(id);
+            const candidatePath = path.join(paths.directory, name);
+            if (id === stored.evidence.bindingId) {
+              await assertSameFile(candidatePath, stored.stats, expectedUid);
+              temporary = candidatePath;
+            } else if (published && token !== null) {
+              await verifyLegacyCandidate(
+                candidatePath,
+                id,
+                stored,
+                expectedUid,
+                token,
+              );
+            } else {
+              throw new HetznerCredentialBindingInvalidError();
+            }
           }
+          if (stored.stats.nlink !== (published && temporary ? 2 : 1)) {
+            throw new HetznerCredentialBindingInvalidError();
+          }
+          await assertSameFile(filePath, stored.stats, expectedUid);
+          return { stored, published, temporary };
         }
       } catch (error) {
         if (
-          !temporary ||
+          !extras.length ||
           (!(error instanceof HetznerCredentialBindingInvalidError) &&
             !hasCode(error, 'ENOENT'))
         ) {
@@ -749,7 +865,11 @@ async function inspectPublication(
       }
     }
     // A writer can finish or unlink between readdir, open and lstat.
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    if (scan + 1 < MAX_PUBLICATION_SCANS) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(32, 2 ** (scan + 1))),
+      );
+    }
   }
   throw new HetznerCredentialBindingInvalidError();
 }
@@ -788,18 +908,33 @@ async function assertSameFile(filePath, stats, expectedUid) {
  */
 async function finishPublication(paths, publication, expectedUid) {
   await syncDirectory(paths.directory, expectedUid);
-  if (publication.temporary === null || !publication.published) return;
+  const { stats } = publication.stored;
+  if (publication.temporary === null) {
+    await assertSameFile(paths.bindingPath, stats, expectedUid);
+    return;
+  }
+  const winner = await lstat(paths.bindingPath);
+  assertPrivateStats(winner, 'file', expectedUid, PRIVATE_FILE_MODE, 2);
+  if (winner.dev !== stats.dev || winner.ino !== stats.ino) {
+    throw new HetznerCredentialBindingInvalidError();
+  }
   try {
-    await assertSameFile(
-      publication.temporary,
-      publication.stored.stats,
-      expectedUid,
-    );
+    await assertSameFile(publication.temporary, stats, expectedUid);
     await unlink(publication.temporary);
   } catch (error) {
     if (!hasCode(error, 'ENOENT')) throw error;
   }
   await syncDirectory(paths.directory, expectedUid);
+  const cleaned = await lstat(paths.bindingPath);
+  assertPrivateStats(cleaned, 'file', expectedUid, PRIVATE_FILE_MODE);
+  if (
+    cleaned.dev !== stats.dev ||
+    cleaned.ino !== stats.ino ||
+    cleaned.size !== stats.size ||
+    cleaned.mtimeMs !== stats.mtimeMs
+  ) {
+    throw new HetznerCredentialBindingInvalidError();
+  }
 }
 
 /**
@@ -925,6 +1060,7 @@ export function createHetznerCredentialBindingStore(value) {
         paths,
         deploymentInstanceId,
         expectedUid,
+        token,
         true,
       );
       if (existing !== null) {
@@ -935,6 +1071,11 @@ export function createHetznerCredentialBindingStore(value) {
         }
         // Complete an interrupted first bind without replacing a racing winner.
         try {
+          await verifyWriterFile(
+            /** @type {string} */ (existing.temporary),
+            existing.stored.stats,
+            { ...paths, expectedUid },
+          );
           await link(
             /** @type {string} */ (existing.temporary),
             paths.bindingPath,
@@ -958,6 +1099,7 @@ export function createHetznerCredentialBindingStore(value) {
         paths,
         deploymentInstanceId,
         expectedUid,
+        token,
       );
       if (!winner?.published) {
         throw new HetznerCredentialBindingInvalidError();
@@ -1006,6 +1148,7 @@ export function createHetznerCredentialBindingStore(value) {
         paths,
         deploymentInstanceId,
         expectedUid,
+        token,
       );
       if (!existing?.published) {
         throw new HetznerCredentialBindingMissingError();

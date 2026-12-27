@@ -15,6 +15,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 
@@ -513,7 +514,166 @@ describe('Hetzner credential binding corruption boundaries', () => {
   });
 });
 
+/**
+ * A legacy retry used new salt and published its own candidate beside the
+ * first one. Construct that directory without running an old binary.
+ * @param {{empty?:boolean, token?:string, otherDeployment?:boolean}} [options]
+ */
+async function legacyPublication(options = {}) {
+  const { root, store, parent } = await makeFixture();
+  const id = deploymentInstanceId();
+  const paths = bindingPaths(root, id);
+  const first = await store.ensureBinding(
+    ensureRequest(
+      options.otherDeployment ? deploymentInstanceId('other') : id,
+      options.token,
+    ),
+  );
+  const held = join(parent, 'held');
+  await rename(
+    bindingPaths(root, first.deploymentInstanceId).bindingPath,
+    held,
+  );
+  if (options.empty) await writeFile(held, '');
+  const request = ensureRequest(id);
+  const winner = await store.ensureBinding(request);
+  const temporary = join(
+    paths.directory,
+    `.binding.4242.1.${first.bindingId}.tmp`,
+  );
+  await rename(held, temporary);
+  return { root, store, parent, paths, request, temporary, winner };
+}
+
 describe('Hetzner credential binding concurrency and removal', () => {
+  it('rechecks the published winner while a slower competing writer finishes', async () => {
+    const { store, request, temporary, winner, paths } =
+      await legacyPublication();
+    // A concurrent writer has only partially written its private candidate.
+    // It loses the link race and removes its own name after more than 100ms.
+    await writeFile(temporary, '{');
+    const before = await lstat(paths.bindingPath);
+    const [required, ensured] = await Promise.all([
+      store.requireBinding(request),
+      store.ensureBinding(request),
+      wait(125).then(() => unlink(temporary)),
+    ]);
+    expect(required).toEqual(winner);
+    expect(ensured).toEqual(winner);
+    expect(await lstat(paths.bindingPath)).toMatchObject({
+      ino: before.ino,
+      nlink: 1,
+    });
+  });
+
+  it.each(['empty', 'complete'])(
+    'keeps the published winner beside a separate %s legacy candidate',
+    async (kind) => {
+      const { root, paths, request, temporary, winner } =
+        await legacyPublication({ empty: kind === 'empty' });
+      const before = await readFile(temporary);
+      const inode = (await lstat(paths.bindingPath)).ino;
+      const randomBytes = jest.fn(deterministicRandomBytes(40));
+      const restarted = createHetznerCredentialBindingStore({
+        root,
+        randomBytes,
+      });
+      await expect(restarted.requireBinding(request)).resolves.toEqual(winner);
+      await expect(
+        restarted.ensureBinding({ ...request, token: 'different' }),
+      ).rejects.toBeInstanceOf(HetznerCredentialBindingMismatchError);
+      await expect(restarted.ensureBinding(request)).resolves.toEqual(winner);
+      // A subsequent interrupted link cleanup can coexist with the old orphan.
+      await link(
+        paths.bindingPath,
+        join(paths.directory, `.binding.42.2.${winner.bindingId}.tmp`),
+      );
+      const results = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          i % 2
+            ? restarted.ensureBinding(request)
+            : restarted.requireBinding(request),
+        ),
+      );
+      expect(results).toEqual(Array(12).fill(winner));
+      expect(randomBytes).not.toHaveBeenCalled();
+      // Removal evidence covers only the winner, not the unrelated inode.
+      await expect(restarted.removeBinding(winner)).rejects.toBeInstanceOf(
+        HetznerCredentialBindingInvalidError,
+      );
+      expect(await readFile(temporary)).toEqual(before);
+      expect(await lstat(paths.bindingPath)).toMatchObject({
+        ino: inode,
+        nlink: 1,
+      });
+      expect(await readdir(paths.directory)).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    'other deployment',
+    'different token',
+    'wrong filename',
+    'hard link',
+    'symlink',
+    'mode',
+    'truncated',
+    'noncanonical digest',
+  ])(
+    'rejects a legacy-looking %s without changing either file',
+    async (kind) => {
+      const { store, parent, paths, request, temporary } =
+        await legacyPublication({
+          token: kind === 'different token' ? 'different' : TOKEN,
+          otherDeployment: kind === 'other deployment',
+          empty: kind === 'noncanonical digest',
+        });
+      if (kind === 'wrong filename' || kind === 'noncanonical digest') {
+        const digest =
+          kind === 'noncanonical digest'
+            ? 'x'.repeat(43)
+            : sha256Base64Url('other');
+        await rename(
+          temporary,
+          join(paths.directory, `.binding.4242.1.whcb1_${digest}.tmp`),
+        );
+      }
+      if (kind === 'hard link') await link(temporary, join(parent, 'external'));
+      if (kind === 'symlink') {
+        const external = join(parent, 'external');
+        await rename(temporary, external);
+        await symlink(external, temporary);
+      }
+      if (kind === 'mode') await chmod(temporary, 0o644);
+      if (kind === 'truncated') await writeFile(temporary, '{');
+      const before = await readdir(paths.directory);
+      const winner = await readFile(paths.bindingPath);
+      for (const operation of [store.requireBinding, store.ensureBinding]) {
+        await expect(operation(request)).rejects.toBeInstanceOf(
+          HetznerCredentialBindingInvalidError,
+        );
+      }
+      expect(await readdir(paths.directory)).toEqual(before);
+      expect(await readFile(paths.bindingPath)).toEqual(winner);
+    },
+  );
+
+  it('never publishes a standalone empty file or treats it as a binding', async () => {
+    const { store, paths, request, temporary } = await legacyPublication({
+      empty: true,
+    });
+    await unlink(paths.bindingPath);
+    for (const operation of [store.requireBinding, store.ensureBinding]) {
+      await expect(operation(request)).rejects.toBeInstanceOf(
+        HetznerCredentialBindingInvalidError,
+      );
+    }
+    expect((await lstat(temporary)).size).toBe(0);
+    await expect(lstat(paths.bindingPath)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
   it('resumes an unpublished, synced candidate only with the matching token', async () => {
     const { root, store } = await makeFixture();
     const instanceId = deploymentInstanceId();
@@ -640,8 +800,8 @@ describe('Hetzner credential binding concurrency and removal', () => {
     });
   });
 
-  it('converges concurrent same-token first binds to one durable winner', async () => {
-    const randomSources = Array.from({ length: 16 }, (_unused, index) =>
+  it('converges 24 synchronized same-token first binds to one durable winner', async () => {
+    const randomSources = Array.from({ length: 24 }, (_unused, index) =>
       jest.fn(deterministicRandomBytes(21 + index)),
     );
     const fixture = await makeFixture({
@@ -649,7 +809,7 @@ describe('Hetzner credential binding concurrency and removal', () => {
     });
     const stores = [
       fixture.store,
-      ...Array.from({ length: 15 }, (_unused, index) =>
+      ...Array.from({ length: randomSources.length - 1 }, (_unused, index) =>
         createHetznerCredentialBindingStore({
           root: fixture.root,
           randomBytes: randomSources[index + 1],
