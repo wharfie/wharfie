@@ -260,6 +260,7 @@ describe('packageSingleNodeSelfDeployableApp', () => {
     expect(packageLocalApp.mock.calls[0][0]).toEqual({
       dir: '/app',
       outputDir: privateOutput,
+      operatorOutputDir: path.join('/app', 'dist'),
       targetOverrides: [SINGLE_NODE_DEPLOYMENT_PACKAGE_TARGET],
       awsProviderEmbeddingPolicy: 'provider-free',
     });

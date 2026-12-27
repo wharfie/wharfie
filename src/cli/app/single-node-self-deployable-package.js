@@ -163,7 +163,7 @@ export async function packageSingleNodeSelfDeployableApp(options) {
       ...createSharedPackageOptions(options),
       outputDir: privateOutputDir,
       // Prior operator artifacts aren't source, even in the private pass.
-      operatorOutputDir: options.outputDir,
+      operatorOutputDir: options.outputDir || path.join(options.dir, 'dist'),
       targetOverrides: [SINGLE_NODE_DEPLOYMENT_PACKAGE_TARGET],
       awsProviderEmbeddingPolicy: AWS_PROVIDER_EMBEDDING_POLICY.PROVIDER_FREE,
     });
