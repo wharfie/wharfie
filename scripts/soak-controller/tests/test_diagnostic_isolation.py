@@ -254,6 +254,23 @@ class DiagnosticIsolationTests(unittest.TestCase):
             operator.teardown()
         operator.delete_controller.assert_called_once_with()
 
+    def test_any_local_approval_entry_contradicts_a_prelaunch_refusal(self):
+        operator = self.refused_soak()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        receipt = self.root / (self.label + '-approval.json')
+        for data in (b'{"campaignId":"fixture-campaign"}', b'{', None):
+            with self.subTest(data=data):
+                if data is None:
+                    receipt.symlink_to(self.root / 'missing')
+                else:
+                    receipt.write_bytes(data)
+                for action in (operator.collect, operator.teardown):
+                    with self.assertRaisesRegex(RuntimeError, 'invalid-never-launched-evidence'):
+                        action()
+                receipt.unlink()
+        operator.delete_controller.assert_not_called()
+
     def test_missing_export_needs_exact_uncontradicted_prelaunch_evidence(self):
         operator = self.refused_soak()
         key = 'fixture-campaign/supervisor.json'

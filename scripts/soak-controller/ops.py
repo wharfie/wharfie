@@ -721,7 +721,10 @@ class Operator:
                 or summary.get('campaignId') != self.config['campaignId']
                 or summary.get('specSha256') != self.config['specSha256']
                 or not never_launched_evidence(label, outcome)
-                or path_present(self.root / 'collected' / label)):
+                or path_present(self.root / 'collected' / label)
+                # Written after the IAM update, before the approval upload.
+                # Even an unreadable entry or dangling link conflicts.
+                or path_present(self.root / (label + '-approval.json'))):
             raise Refusal('invalid-never-launched-evidence')
         # The summary is the positive evidence. Conflicting runner or gate
         # authority (or an unreadable object) must still block the exemption.

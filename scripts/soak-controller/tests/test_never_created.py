@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -45,7 +46,8 @@ def evidence(provider='hetzner'):
     retirement = {
         'format': 'wharfie.live-deployment.retirement.v1',
         'binding': {'runId': RUN_ID, 'deploymentId': 'acceptance-' + RUN_ID,
-                    'deploymentInstanceId': None, 'provider': provider},
+                    'deploymentInstanceId': None, 'provider': provider,
+                    'runStateId': supervisor.run_state_id(run)},
         'cleanup': {'status': 'not-created'},
     }
     cleanup = {
@@ -95,6 +97,25 @@ def operations_files():
 
 
 class NeverCreatedEvidenceTests(unittest.TestCase):
+    def test_run_state_identity_matches_the_real_js_canonicalizer(self):
+        runs = [evidence()['run.json'], absence_files('aws')['run.json']]
+        runs.append(dict(runs[1], artifactRecord={'size': 175639744, 'label': 'é\n"☃',
+                                                 'z': [None, True, False, {'b': 0, 'a': 'nested'}],
+                                                 '10': 10, '2': 2, '🌎': 1, '\ue000': 2},
+                         soak={'startedAt': 1800000000000, 'durationMs': 172800000}))
+        script = '''
+import { readFileSync } from 'node:fs';
+import { createCanonicalJsonSha256Id } from './src/core/runtime/content-id.js';
+const runs = JSON.parse(readFileSync(0, 'utf8'));
+console.log(JSON.stringify(runs.map(value => createCanonicalJsonSha256Id({
+  domain: 'wharfie:live-deployment-run:v1', prefix: 'wlrs1', value,
+}))));
+'''
+        actual = subprocess.run(['node', '--input-type=module', '-e', script], check=True,
+                                cwd=Path(__file__).resolve().parents[3], input=json.dumps(runs),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual([supervisor.run_state_id(run) for run in runs], json.loads(actual.stdout))
+
     def test_accepts_exact_pre_apply_failure_evidence(self):
         self.assertTrue(accepted(evidence()))
         files = evidence()
@@ -118,6 +139,11 @@ class NeverCreatedEvidenceTests(unittest.TestCase):
                 cleanup={'status': 'absent'}),
             'retained workspace': lambda f: f['cleanup-report.json'].update(workspaceRemoved=False),
             'foreign retirement run': lambda f: f['retirement.json']['binding'].update(runId='other'),
+            'missing state id': lambda f: f['retirement.json']['binding'].pop('runStateId'),
+            'wrong format': lambda f: f['retirement.json'].update(format='other'),
+            'changed placement': lambda f: f['run.json'].update(placement='other'),
+            'extra binding': lambda f: f['retirement.json']['binding'].update(unexpected=True),
+            'unsafe integer': lambda f: f['run.json'].update(size=2**53),
             'foreign provider': lambda f: f['retirement.json']['binding'].update(provider='aws'),
             'extra cleanup detail': lambda f: f['retirement.json']['cleanup'].update(reason='lost'),
             'empty phases': lambda f: f['report.json'].update(phases=[]),
@@ -518,7 +544,8 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         operator.delete_controller.assert_not_called()
 
     def test_teardown_requires_collected_bound_absence_and_complete_inventory(self):
-        for case in ('unlisted', 'missing role', 'late resource', 'foreign identity'):
+        for case in ('unlisted', 'missing role', 'late resource', 'foreign identity',
+                     'changed placement', 'missing state id', 'extra binding'):
             with self.subTest(case):
                 outcome, files = self.absent_aws()
                 inventory = files['report.json']['cleanup']['inventory']
@@ -528,6 +555,12 @@ class NeverCreatedTeardownTests(unittest.TestCase):
                     inventory[0]['count'] = 1
                 if case == 'foreign identity':
                     files['run.json']['deploymentInstanceId'] = 'other'
+                if case == 'changed placement':
+                    files['run.json']['placement'] = 'us-east-1'
+                if case == 'missing state id':
+                    files['retirement.json']['binding'].pop('runStateId')
+                if case == 'extra binding':
+                    files['retirement.json']['binding']['unexpected'] = None
                 operator = self.operator({'rehearsal-aws': (outcome, files)},
                                          [('rehearsal-aws', 'retirement.json')] if case == 'unlisted' else [])
                 with self.assertRaisesRegex(RuntimeError, 'independent-guest-audit-not-absent'):

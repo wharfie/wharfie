@@ -168,6 +168,18 @@ chmod 777 node_modules/fixture
                 self.npm(action)
                 self.assert_refused(self.install(), message)
 
+    def test_tracked_node_modules_cannot_bypass_the_manifest_as_generated_content(self):
+        (self.origin / 'node_modules').mkdir()
+        (self.origin / 'node_modules/tracked.js').write_text('tracked')
+        self.git(self.origin, 'add', '-f', 'node_modules/tracked.js')
+        self.git(self.origin, 'commit', '-q', '-m', 'tracked dependency')
+        self.commit = self.git(self.origin, 'rev-parse', 'HEAD')
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('tracked harness file under generated path', result.stderr)
+        self.assertNotIn('npm-ci-reached', result.stdout)
+        self.assertFalse(self.harness.exists())
+
     def test_install_that_changes_the_checkout_is_refused(self):
         for action, message in (
                 ('echo changed > package.json', 'harness file changed during npm ci: package.json'),

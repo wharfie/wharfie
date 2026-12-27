@@ -36,8 +36,10 @@ LABELS_FOR_TEST = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzn
 def absence_files(provider, run=None):
     """Model the runner's durable removal authority after a successful audit."""
     run = run or {'provider': provider, 'runId': 'fixture-run', 'deploymentId': 'acceptance-fixture-run',
+                  'placement': 'us-east-2' if provider == 'aws' else 'fsn1',
                   'applyAttempted': True, 'deploymentInstanceId': 'wsnd1_' + 'A' * 43}
     binding = {key: run[key] for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider')}
+    binding['runStateId'] = supervisor.run_state_id(run)
     roles = (('instance', 'rootVolume', 'securityGroup') if run['provider'] == 'aws'
              else ('firewall', 'primaryIp', 'server'))
     cleanup = {'kind': 'wharfie.live-deployment.cleanup', 'schemaVersion': 1, 'status': 'absent',
@@ -1865,6 +1867,24 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result['settlementAttempts'], supervisor.CLEANUP_ATTEMPTS)
         self.assertEqual(result['status'], 'failed')
         self.assertIn('fixture-campaign/runs/soak-hetzner/cleanup-report.json', self.client.objects)
+
+    def test_last_cleanup_receipt_for_different_placement_cannot_settle_after_restart(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        original = self.campaign()
+        outcome = self.saved_outcome(original, label)
+        original.put_outcome(label, dict(outcome, settlementAttempts=supervisor.CLEANUP_ATTEMPTS))
+        self.cleanup_success(run_dir)
+        run = supervisor.read_json(run_dir / 'run.json')
+        self.write(run_dir / 'run.json', dict(run, placement='nbg1'))
+        restarted = self.campaign(creator=False)
+        with patch.object(restarted, 'invoke') as invoke, patch.object(supervisor.time, 'sleep'), \
+             self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+            restarted.run()
+        invoke.assert_not_called()
+        result = restarted.state['runs'][label]
+        self.assertFalse(result['cleanupVerifiedAbsent'])
+        self.assertEqual(result['status'], 'failed')
 
     def test_failed_cleanup_has_three_total_attempts_across_restarts_and_exports_recovery(self):
         label = 'soak-hetzner'

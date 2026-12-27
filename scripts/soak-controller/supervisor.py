@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Finite, restartable campaign supervisor. No IAM or controller-delete calls."""
+import base64
 import concurrent.futures
 from contextlib import contextmanager
 import fcntl
@@ -422,6 +423,46 @@ def workspace_removed(run_dir):
     return False
 
 
+def run_state_id(run):
+    """Runner createCanonicalJsonSha256Id for persisted v1 run authority.
+
+    JSON.stringify emits array-index keys first, then the other keys in the
+    runner's UTF-16 sort order. Run numbers are integer sizes, versions and
+    millisecond times. Reject unsupported numbers rather than round authority.
+    """
+    def order(key):
+        if re.fullmatch(r'0|[1-9][0-9]{0,9}', key) and int(key) < 2**32 - 1:
+            return (0, int(key))
+        return (1, key.encode('utf-16-be'))
+
+    def canonical(value):
+        if isinstance(value, dict):
+            return {key: canonical(value[key]) for key in sorted(value, key=order)}
+        if isinstance(value, list):
+            return [canonical(item) for item in value]
+        if isinstance(value, float) or (type(value) is int and abs(value) >= 2**53):
+            raise ValueError('unsupported-run-number')
+        return value
+
+    payload = json.dumps(canonical(run), separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    digest = hashlib.sha256(b'wharfie:live-deployment-run:v1\0' + payload).digest()
+    return 'wlrs1_' + base64.urlsafe_b64encode(digest).rstrip(b'=').decode('ascii')
+
+
+def bound_retirement(run, retirement):
+    """Match the runner's complete retirementBinding, including pre-apply runs."""
+    if retirement.get('format') != 'wharfie.live-deployment.retirement.v1':
+        return False
+    try:
+        expected = {key: run[key] for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider')}
+        expected['runStateId'] = run_state_id(run)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
+    return (isinstance(run['runId'], str) and bool(run['runId'])
+            and run['deploymentId'] == 'acceptance-' + run['runId']
+            and retirement.get('binding') == expected)
+
+
 def verified_absence(run_dir, report):
     """A lost workspace and a status string cannot supersede a missing journal."""
     if (not isinstance(report, dict) or not isinstance(report.get('cleanup'), dict)
@@ -434,7 +475,6 @@ def verified_absence(run_dir, report):
         return False
     if not isinstance(run, dict) or not isinstance(retirement, dict) or run_dir.name not in LABELS:
         return False
-    binding = retirement.get('binding')
     cleanup = report['cleanup']
     provider = run_dir.name.split('-')[-1]
     roles = (('instance', 'rootVolume', 'securityGroup') if provider == 'aws'
@@ -453,11 +493,8 @@ def verified_absence(run_dir, report):
                 return False
         if len({entry['role'] for entry in entries}) != len(roles):
             return False
-    return (run.get('applyAttempted') is True and isinstance(binding, dict)
-            and retirement.get('format') == 'wharfie.live-deployment.retirement.v1'
-            and all(isinstance(run.get(key), str) and run[key] and run[key] == binding.get(key)
-                    for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider'))
-            and run['deploymentId'] == 'acceptance-' + run['runId']
+    return (run.get('applyAttempted') is True and bound_retirement(run, retirement)
+            and isinstance(run['deploymentInstanceId'], str)
             and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', run['deploymentInstanceId']) is not None
             and run['provider'] == report.get('provider') == cleanup.get('provider') == provider
             and cleanup.get('deploymentInstanceId') == run['deploymentInstanceId']
@@ -511,17 +548,12 @@ def never_created_evidence(provider, run, report, retirement, cleanup):
         return False
     if not all(isinstance(value, dict) for value in (run, report, retirement, cleanup)):
         return False
-    binding = retirement.get('binding')
     phases = report.get('phases')
     failure = report.get('failure')
-    run_id = run.get('runId')
     return (run.get('applyAttempted') is False
             and run.get('deploymentInstanceId') is None
-            and isinstance(run_id, str) and len(run_id) > 0
-            and isinstance(binding, dict)
-            and binding.get('provider') == run.get('provider') == report.get('provider') == provider
-            and binding.get('runId') == run_id
-            and binding.get('deploymentInstanceId') is None
+            and bound_retirement(run, retirement)
+            and run.get('provider') == report.get('provider') == provider
             and retirement.get('cleanup') == {'status': 'not-created'}
             and report.get('status') == 'failed'
             and isinstance(failure, dict) and failure.get('phase') in PRE_APPLY_PHASES

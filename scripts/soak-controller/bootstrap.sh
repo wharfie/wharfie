@@ -282,6 +282,8 @@ if action == 'record':
     for entry in filter(None, listing.split(b'\0')):
         meta, name = entry.split(b'\t', 1)
         name = name.decode()
+        if name == GENERATED or name.startswith(GENERATED + '/'):
+            sys.exit('tracked harness file under generated path: ' + name)
         path = os.path.join(root, name)
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode):
