@@ -3,10 +3,14 @@
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { once } from 'node:events';
+import { promises as fsp } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import BuildResource from '../../../src/core/resources/builds/build-resource.js';
 import BuildResourceGroup from '../../../src/core/resources/builds/build-resource-group.js';
 import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
+import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
 import Reconcilable from '../../../src/core/resources/reconcilable.js';
 
 class DelayedBuildResource extends BuildResource {
@@ -216,6 +220,198 @@ describe('build steps that fail for good', () => {
     expect(steps.isStable()).toBe(true);
     expect(signature.attempt).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('which build errors are retried', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // Fixed, so these tests do the same on every machine. Nothing here runs it.
+  /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+  const target = {
+    nodeVersion: process.versions.node,
+    platform: 'linux',
+    architecture: 'x64',
+    libc: 'glibc',
+  };
+
+  /** @type {[string, (source: string) => FunctionResource | SeaBuild][]} */
+  const compilers = [
+    [
+      'activity',
+      (source) =>
+        new FunctionResource({
+          name: 'work',
+          properties: {
+            functionName: 'work',
+            entrypoint: { path: source, export: 'work' },
+            buildTarget: target,
+          },
+        }),
+    ],
+    [
+      'executable',
+      (source) =>
+        new SeaBuild({
+          name: 'app',
+          properties: {
+            ...target,
+            entryCode: `import ${JSON.stringify(source)};`,
+            resolveDir: path.dirname(source),
+            nodeBinaryPath: process.execPath,
+          },
+        }),
+    ],
+  ];
+
+  /** @param {FunctionResource | SeaBuild} resource - Step to run quickly. */
+  function retryQuickly(resource) {
+    jest.spyOn(console, 'trace').mockImplementation(() => {});
+    resource._MAX_RETRIES = 3;
+    resource._MAX_RETRY_TIMEOUT_SECONDS = 0;
+    return resource;
+  }
+
+  it.each(
+    compilers.flatMap(([kind, create]) => [
+      /** @type {const} */ ([kind, 'has an error', create, 'await 1;']),
+      /** @type {const} */ ([
+        kind,
+        'has an error and an unreadable import',
+        create,
+        "import './blocked.js'; await 1;",
+      ]),
+    ]),
+  )(
+    'compiles an %s once when its source %s',
+    async (_kind, _problem, create, code) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
+      try {
+        const source = path.join(root, 'source.js');
+        await fsp.writeFile(source, `${code}\nexport function work() {}\n`);
+        await fsp.symlink('blocked.js', path.join(root, 'blocked.js'));
+        const resource = retryQuickly(create(source));
+        const compile = jest.spyOn(resource, 'esbuild');
+
+        await expect(resource.reconcile()).rejects.toThrow('Top-level await');
+        expect(compile).toHaveBeenCalledTimes(1);
+      } finally {
+        await fsp.rm(root, { force: true, recursive: true });
+      }
+    },
+  );
+
+  it('compiles an executable once even if its cleanup fails too', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
+    try {
+      const source = path.join(root, 'source.js');
+      await fsp.writeFile(source, 'await 1;\n');
+      const [, [, createExecutable]] = compilers;
+      const resource = retryQuickly(createExecutable(source));
+      const compile = jest.spyOn(resource, 'esbuild');
+      const cleanupFailure = new Error('cannot remove the build directory');
+      const remove = fsp.rm;
+      jest.spyOn(fsp, 'rm').mockImplementationOnce(async (...args) => {
+        await remove(...args);
+        throw cleanupFailure;
+      });
+
+      await expect(resource.reconcile()).rejects.toMatchObject({
+        errors: [
+          { message: expect.stringContaining('Top-level await') },
+          cleanupFailure,
+        ],
+      });
+      expect(compile).toHaveBeenCalledTimes(1);
+    } finally {
+      await fsp.rm(root, { force: true, recursive: true });
+    }
+  });
+
+  /** @type {[string, (source: string) => Promise<void>][]} */
+  const unreadable = [
+    // A link to itself can't be followed, even by root.
+    [
+      'Cannot read directory',
+      async (source) => await fsp.symlink(source, source),
+    ],
+    [
+      'Cannot read file',
+      async (source) => {
+        const config = path.join(path.dirname(source), 'tsconfig.json');
+        await fsp.writeFile(source, '');
+        await fsp.writeFile(config, '{"extends":"./base.json"}');
+        await fsp.symlink(
+          'base.json',
+          path.join(path.dirname(source), 'base.json'),
+        );
+      },
+    ],
+    [
+      'Could not resolve',
+      async (source) => {
+        const library = path.join(path.dirname(source), 'lib');
+        await fsp.writeFile(source, "import './lib';");
+        await fsp.mkdir(library);
+        await fsp.symlink('index.js', path.join(library, 'index.js'));
+      },
+    ],
+  ];
+
+  // These use esbuild's own errors, because the check depends on their wording.
+  it.each(
+    compilers.flatMap(([kind, create]) =>
+      unreadable.map(
+        ([text, block]) => /** @type {const} */ ([kind, text, create, block]),
+      ),
+    ),
+  )(
+    'retries an %s when esbuild reports only: %s',
+    async (_kind, text, create, block) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
+      try {
+        const source = path.join(root, 'source.js');
+        await block(source);
+        const resource = retryQuickly(create(source));
+        const attempt = jest
+          .spyOn(resource, '_reconcile')
+          .mockImplementationOnce(async () => {
+            if (resource instanceof SeaBuild) await resource.esbuild(root);
+            else await resource.esbuild();
+          })
+          .mockResolvedValueOnce(undefined);
+
+        await resource.reconcile();
+        expect(attempt).toHaveBeenCalledTimes(2);
+        await expect(attempt.mock.results[0].value).rejects.toThrow(text);
+      } finally {
+        await fsp.rm(root, { force: true, recursive: true });
+      }
+    },
+  );
+
+  it.each(compilers)(
+    'retries an %s after a temporary failure',
+    async (_kind, create) => {
+      const resource = retryQuickly(create('/app/source.js'));
+      // Node reports a refused connection with a list of errors, as esbuild
+      // does for source errors.
+      const refused = new AggregateError(
+        [new Error('connect ECONNREFUSED ::1:443')],
+        'connection refused',
+      );
+      const attempt = jest
+        .spyOn(resource, '_reconcile')
+        .mockRejectedValueOnce(refused)
+        .mockRejectedValueOnce(new Error('The service was stopped'))
+        .mockResolvedValueOnce(undefined);
+
+      await resource.reconcile();
+      expect(attempt).toHaveBeenCalledTimes(3);
+      expect(resource.isStable()).toBe(true);
+    },
+  );
 });
 
 describe('build resource reconcile lifecycle', () => {

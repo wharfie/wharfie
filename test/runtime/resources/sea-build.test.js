@@ -91,6 +91,7 @@ describe('SeaBuild', () => {
         EMBED_IF_AVAILABLE: 'embed-if-available',
       }),
       build: buildBundle,
+      isSourceError: () => false,
       withEmbeddedAwsProvider: async (
         /** @type {import('esbuild').BuildOptions} */ options,
       ) => options,

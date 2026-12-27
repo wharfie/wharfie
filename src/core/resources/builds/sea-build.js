@@ -12,6 +12,7 @@ import {
 import {
   AWS_PROVIDER_EMBEDDING_POLICY,
   build as _build,
+  isSourceError,
   withEmbeddedAwsProvider,
 } from '../../lib/esbuild.js';
 import paths from '../../lib/paths.js';
@@ -1686,6 +1687,16 @@ class SeaBuild extends BaseResource {
       coreRuntimeDependencyEvidence:
         preparedAssets.coreRuntimeDependencyEvidence,
     };
+  }
+
+  /**
+   * @param {unknown} error - Why the attempt failed.
+   * @returns {boolean} - Whether to try again.
+   */
+  _retriesReconcile(error) {
+    // If cleanup failed too, build() lists the build's own error first.
+    const failure = error instanceof AggregateError ? error.errors[0] : error;
+    return !isSourceError(failure);
   }
 
   async _reconcile() {
