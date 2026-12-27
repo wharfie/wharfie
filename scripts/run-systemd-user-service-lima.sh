@@ -39,6 +39,11 @@ case "${SCENARIO}" in
     GUEST_FINAL_NAME="steady-file-final.json"
     ;;
   remote-recovery)
+    RECOVERY_ACTION="${WHARFIE_REMOTE_RECOVERY_ACTION:-repair}"
+    case "${RECOVERY_ACTION}" in
+      repair|restore|update) ;;
+      *) echo "WHARFIE_REMOTE_RECOVERY_ACTION must be repair, restore or update." >&2; exit 1 ;;
+    esac
     DEFAULT_INSTANCE="wfsr-$$"
     DEFAULT_OUTPUT_ROOT="${REPO_ROOT}/llm_artifacts/remote-recovery-proof"
     PROOF_UNIT_NAME="wharfie-remote-recovery-proof.service"
@@ -433,6 +438,7 @@ else
   lima shell --tty=false --workdir "${GUEST_REPO}" "${INSTANCE}" \
     /usr/bin/env "WHARFIE_SYSTEMD_PROOF_COMMIT=${COMMIT}" \
     "WHARFIE_SYSTEMD_PROOF_DISPOSABLE=lima" \
+    "WHARFIE_REMOTE_RECOVERY_ACTION=${RECOVERY_ACTION}" \
     /usr/local/bin/node \
     scripts/verify-single-node-remote-recovery-linux.js \
     "${GUEST_REPO}" > "${VERIFY_LOG}"

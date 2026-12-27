@@ -59,7 +59,6 @@ const MARKERS = '/home/wharfie/remote-recovery-markers.jsonl';
 const BOOTSTRAP = '/etc/wharfie/bootstrap-v1.json';
 const DATA_ROOT = `${ROOT}/controller`;
 const ADDRESS = '127.0.0.1';
-const TIMER_DELAY_MS = 60_000;
 let currentPhase = 'preflight';
 let lastProcess = null;
 let failedProcess = null;
@@ -208,7 +207,7 @@ function syntheticProviderApi() {
 }
 
 /** Build through the installed candidate, retaining a real x64 guest artifact. */
-async function buildArtifacts(repoRoot) {
+async function buildArtifacts(repoRoot, drain) {
   const consumer = path.join(ROOT, 'consumer');
   mkdirSync(consumer, { mode: 0o700 });
   writeFileSync(
@@ -243,7 +242,8 @@ async function buildArtifacts(repoRoot) {
   let manifest = readFileSync(manifestPath, 'utf8')
     .replace('../../../../src/app.js', '@wharfie/wharfie/app')
     .replace('systemd-service-proof', APP_ID)
-    .replace('delayMs: 180_000', `delayMs: ${TIMER_DELAY_MS}`);
+    // Leave room for staging and the full 60s drain timeout before SIGKILL.
+    .replace('delayMs: 180_000', `delayMs: ${drain ? 180_000 : 60_000}`);
   manifest = manifest
     .replace(
       "        {\n          id: 'resume-after-reboot',\n          kind: 'signal',\n        },\n",
@@ -260,9 +260,9 @@ async function buildArtifacts(repoRoot) {
       'remote-recovery',
     ),
   );
-  const packagePass = (pass) => {
-    const resultPath = path.join(ROOT, `${pass}-package-result.json`);
-    announce(`${pass}-package-started`);
+  const packagePass = (pass, name = pass) => {
+    const resultPath = path.join(ROOT, `${name}-package-result.json`);
+    announce(`${name}-package-started`);
     const child = run(
       process.execPath,
       [
@@ -272,7 +272,7 @@ async function buildArtifacts(repoRoot) {
         pass,
         installed,
         fixture,
-        path.join(ROOT, `${pass}-build`),
+        path.join(ROOT, `${name}-build`),
         resultPath,
       ],
       { timeout: 600_000 },
@@ -311,7 +311,21 @@ async function buildArtifacts(repoRoot) {
   assert.equal(guest.revision.revisionId, outer.revision.revisionId);
   assert.equal(guest.artifacts[0].record.target.architecture, 'x64');
   announce('self-deployable-controller-sea-packaged');
-  return { guest, outer };
+  if (!drain) return { guest, outer, next: null };
+  writeFileSync(
+    activityPath,
+    readFileSync(activityPath, 'utf8').replace(
+      "'remote-recovery'",
+      "'remote-recovery-next'",
+    ),
+  );
+  const next = packagePass('controller', 'next-controller');
+  assert.notEqual(next.revision.revisionId, guest.revision.revisionId);
+  assert.notEqual(
+    next.deploymentPayload.artifactRecord.artifactId,
+    guest.artifacts[0].record.artifactId,
+  );
+  return { guest, outer, next };
 }
 
 /** Run the real packaged remote crash/recovery journey in an owned Linux VM. */
@@ -320,6 +334,8 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
   assert.equal(process.versions.node, '24.13.1');
   assert.ok((process.getuid?.() || 0) > 0);
   const disposableMode = process.env.WHARFIE_SYSTEMD_PROOF_DISPOSABLE;
+  const action = process.env.WHARFIE_REMOTE_RECOVERY_ACTION ?? 'repair';
+  assert.ok(['repair', 'restore', 'update'].includes(action));
   assert.ok(['lima', 'owned-linux', 'github-actions'].includes(disposableMode));
   if (disposableMode === 'github-actions') {
     assert.equal(process.env.GITHUB_ACTIONS, 'true');
@@ -399,17 +415,24 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     ]).stdout.trim();
     assert.equal(guestExecutionProbe, 'x64:v24.13.1');
     announce('real-x64-node-execution-ready');
-    const { guest, outer } = await buildArtifacts(repoRoot);
+    const { guest, outer, next } = await buildArtifacts(
+      repoRoot,
+      action !== 'repair',
+    );
     const artifact = guest.artifacts[0];
-    const outerPath = outer.artifacts[0].path;
+    let outerPath = outer.artifacts[0].path;
     const environment = {
       PATH: '/usr/bin:/bin',
       HOME: process.env.HOME,
       LANG: 'C',
       WHARFIE_DATA_ROOT: path.join(ROOT, 'outer-runtime'),
     };
-    const app = (args, options = /** @type {Record<string, any>} */ ({})) =>
-      run(outerPath, ['wharfie', ...args], {
+    const app = (
+      args,
+      options = /** @type {Record<string, any>} */ ({}),
+      controller = outerPath,
+    ) =>
+      run(controller, ['wharfie', ...args], {
         ...options,
         env: environment,
       });
@@ -603,7 +626,15 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         app(['deployment', 'coordinator', 'inspect', ...selectors, '--json']),
       );
     const service = () =>
-      json(asGuest(remotePath, ['wharfie', 'service', 'status', '--json']));
+      json(
+        asGuest(remotePath, [
+          'wharfie',
+          'service',
+          'status',
+          ...(next ? ['--retained-transition'] : []),
+          '--json',
+        ]),
+      );
     const inspectRun = (runId) =>
       json(
         asGuest(remotePath, [
@@ -642,6 +673,66 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     const pid = service().systemd.mainPid;
     assert.ok(Number.isSafeInteger(pid) && pid > 0);
     asGuest('/usr/bin/test', ['-d', `/proc/${pid}`]);
+    let pending = null;
+    if (next) {
+      announce('start-managed-drain');
+      const timeout = app(
+        ['deployment', 'update', '--drain', ...selectors, '--json'],
+        { allowFailure: true, timeout: 180_000 },
+        next.artifacts[0].path,
+      );
+      assert.equal(timeout.status, 1);
+      assert.match(timeout.stderr, /Remote drain-timeout: 1 nonterminal run/);
+      const { release, journalId } = await store.read();
+      const target = next.deploymentPayload.artifactRecord;
+      assert.equal(
+        release.current.desired.artifact.artifactId,
+        artifact.record.artifactId,
+      );
+      assert.equal(release.transition.kind, 'update');
+      assert.equal(release.transition.drain, true);
+      assert.equal(
+        release.transition.target.desired.artifact.artifactId,
+        target.artifactId,
+      );
+      const paused = service();
+      assert.equal(paused.systemd.mainPid, pid);
+      assert.equal(paused.runtime.currentOwner, true);
+      assert.equal(paused.activation.phase, 'QUIESCING');
+      assert.deepEqual(paused.activation.selected, before.activation.selected);
+      assert.deepEqual(paused.activation.desired, {
+        artifactId: target.artifactId,
+        revisionId: next.revision.revisionId,
+      });
+      assert.equal(paused.admission.state, 'CLOSED');
+      assert.equal(paused.admission.revisionId, guest.revision.revisionId);
+      assert.ok(paused.retainedTransition.pending);
+      assert.equal(
+        paused.admission.drain.transitionId,
+        paused.retainedTransition.pending,
+      );
+      assert.equal(paused.admission.drain.target.artifactId, target.artifactId);
+      assert.equal(
+        paused.admission.drain.target.revisionId,
+        next.revision.revisionId,
+      );
+      pending = {
+        journalId,
+        admission: paused.admission,
+        activation: paused.activation,
+      };
+      // The resident is still live. The timeout alone cannot permit remote commands.
+      assert.notEqual(
+        exec(['wharfie', 'service', 'status', '--json'], { allowFailure: true })
+          .status,
+        0,
+      );
+      assert.equal(
+        inspectRun(started.runId).workflowCursor.disposition,
+        'TIMER_WAITING',
+      );
+      announce('source-alive-admission-closed-target-pending');
+    }
     receipt('remote-recovery-prepare.json', {
       schemaVersion: 1,
       kind: 'wharfie.remote-recovery.prepare',
@@ -659,6 +750,8 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       predecessor,
       processId: pid,
       initialActivation: activation,
+      action,
+      pending,
     });
     asGuest('/usr/bin/kill', ['-KILL', String(pid)]);
     announce('resident-killed');
@@ -729,6 +822,16 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       takeover.takeoverAuthority.epoch,
       predecessor.observedAuthority.epoch + 1,
     );
+    if (pending) {
+      // Retry as if the SSH reply was lost, before repairing either release.
+      const repeated = json(app(takeoverArgs));
+      assert.equal(repeated.applied, false);
+      assert.deepEqual(repeated.resultAuthority, takeover.resultAuthority);
+      assert.equal((await store.read()).journalId, pending.journalId);
+      assert.deepEqual(service().admission, pending.admission);
+      assert.deepEqual(markers(), beforeMarkers);
+      announce('takeover-replayed-drain-still-closed');
+    }
     recoveryUnit = {
       beforeRecover: observeRecoveryUnit(),
       afterRecover: null,
@@ -736,12 +839,53 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     };
     let recovered;
     try {
-      recovered = json(
-        app(['deployment', 'recover', ...selectors, '--json'], {
-          timeout: 180_000,
-        }),
-      );
-      assert.equal(recovered.action, 'repair');
+      const recover = ['deployment', 'recover', ...selectors, '--json'];
+      if (action === 'update') outerPath = next.artifacts[0].path;
+      let result = app(recover, {
+        timeout: 180_000,
+        allowFailure: action === 'update',
+      });
+      if (result.status !== 0) {
+        // A may need more than one bounded drain window to reach its timer.
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /Remote drain-timeout: 1 nonterminal run/);
+        assert.deepEqual(service().admission, pending.admission);
+        await waitFor(
+          () => inspectRun(started.runId),
+          (view) => view.workflowCursor?.disposition === 'COMPLETED',
+          'original timer completion on the recovering source',
+          180_000,
+        );
+        result = app(recover, { timeout: 180_000 });
+      }
+      recovered = json(result);
+      assert.equal(recovered.action, action);
+      if (pending) {
+        const settled = await store.read();
+        const selected =
+          action === 'update'
+            ? pending.activation.desired
+            : pending.activation.selected;
+        assert.equal(settled.release.transition, null);
+        assert.equal(
+          settled.release.current.desired.artifact.artifactId,
+          selected.artifactId,
+        );
+        remotePath = settled.release.current.activation.artifact.remotePath;
+        const reopened = service();
+        assert.deepEqual(reopened.activation.selected, selected);
+        assert.equal(reopened.activation.phase, 'ACTIVE');
+        assert.equal(reopened.admission.state, 'OPEN');
+        assert.equal(reopened.admission.revisionId, selected.revisionId);
+        assert.equal(reopened.admission.drain, null);
+        assert.equal(
+          reopened.retainedTransition.last,
+          pending.admission.drain.transitionId,
+        );
+        assert.equal(json(app(recover, { timeout: 180_000 })).action, 'repair');
+        assert.equal((await store.read()).journalId, settled.journalId);
+        assert.deepEqual(service().admission, reopened.admission);
+      }
       recoveryUnit.afterRecover = observeRecoveryUnit();
     } catch (error) {
       recoveryUnit.afterFailure = observeRecoveryUnit();
@@ -758,8 +902,9 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     assert.ok(
       successor.observedAuthority.epoch > takeover.resultAuthority.epoch,
     );
-    const replay = json(app(takeoverArgs));
-    assert.equal(replay.applied, false);
+    // After a handoff the inspection names A, not B. Only replay against A.
+    const replay = action === 'update' ? null : json(app(takeoverArgs));
+    if (replay) assert.equal(replay.applied, false);
     assert.deepEqual(inspectCoordinator(), successor);
     assert.equal(
       service().systemd.mainPid,
@@ -771,6 +916,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       () => inspectRun(started.runId),
       (view) => view.workflowCursor?.disposition === 'COMPLETED',
       'workflow completion',
+      210_000,
     );
     assert.equal(completed.run.status, 'COMPLETED');
     assert.equal(completed.timers.length, 1);
@@ -783,6 +929,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       [0, 1],
     );
     assert.deepEqual(afterMarkers[0], beforeMarkers[0]);
+    assert.equal(afterMarkers[1].release, 'remote-recovery');
     const output = json(
       exec([
         'wharfie',
@@ -793,6 +940,16 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         '--json',
       ]),
     );
+    assert.equal(output.scope.revisionId, guest.revision.revisionId);
+    assert.deepEqual(output.terminal, {
+      type: 'completed',
+      result: {
+        markerPath: MARKERS,
+        stepIndex: 2,
+        bootId: beforeMarkers[0].bootId,
+        release: 'remote-recovery',
+      },
+    });
     const uninstall = json(
       asGuest(remotePath, ['wharfie', 'service', 'uninstall', '--json']),
     );
@@ -810,6 +967,8 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       artifactId: artifact.record.artifactId,
       runId: started.runId,
       failedService: failed,
+      action,
+      pending,
       interrupted,
       inspection,
       takeover,
