@@ -6,13 +6,25 @@ license = "Apache-2.0"
 description = "Durable workflows for a Wharfie application, embedded in its executable"
 publish = false
 
+[features]
+# Keep schema validation and the stdio server out of apps without tools.
+mcp = ["dep:getrandom", "dep:jsonschema", "dep:percent-encoding"]
+
+[[example]]
+name = "mcp-greetings"
+required-features = ["mcp"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+getrandom = { version = "0.4", optional = true }
 httparse = "1"
 # Only the calendar rules. Their data is jiff-tzdb, never the host's.
 jiff = { version = "1", default-features = false, features = ["std"] }
 jiff-tzdb = "1"
+# Tool schemas are self-contained. Never resolve files or HTTP URLs.
+jsonschema = { version = "0.67", default-features = false, optional = true }
+percent-encoding = { version = "2", optional = true }
 rusqlite = { version = "0.37", features = ["backup", "bundled"] }
 rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

@@ -15,7 +15,7 @@ use wharfie_app::host::{MAX_BYTES, decode, encode, logical_id};
 
 /// As in Wharfie's workflow contract, this leaves room in a start frame for
 /// the identities around an input.
-const MAX_INPUT: usize = MAX_BYTES - 64 * 1024;
+pub(super) const MAX_INPUT: usize = MAX_BYTES - 64 * 1024;
 
 // Fields that other hosts support are listed, so that the error can say so.
 #[derive(Deserialize)]
@@ -36,6 +36,9 @@ struct Document {
     schedules: Section<DeclaredSchedule>,
     #[serde(default, deserialize_with = "present")]
     webhooks: Section<DeclaredWebhook>,
+    #[cfg(feature = "mcp")]
+    #[serde(default, deserialize_with = "present")]
+    mcp: Option<super::mcp::Tools>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +181,11 @@ impl Manifest {
         )?;
         // Give a literal the form it has after crossing the activity protocol.
         normalize_payload(&mut value)?;
+        #[cfg(not(feature = "mcp"))]
+        ensure!(
+            value.get("mcp").is_none(),
+            "enable the mcp feature of wharfie-resident to declare MCP tools"
+        );
         let document: Document = serde_json::from_value(value.clone())?;
         document.check(registered.collect())?;
         Ok(Self { value, document })
@@ -185,6 +193,11 @@ impl Manifest {
 
     pub fn app_id(&self) -> &str {
         &self.document.app.id
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn mcp(&self) -> Option<&super::mcp::Tools> {
+        self.document.mcp.as_ref()
     }
 
     pub fn triggers(&self, revision_id: &str) -> Result<Triggers> {
@@ -208,6 +221,17 @@ impl Manifest {
         name: &str,
         workflow_id: &str,
         input: Value,
+    ) -> Result<Request> {
+        self.workflow_request(revision_id, name, workflow_id, input, None)
+    }
+
+    pub(super) fn workflow_request(
+        &self,
+        revision_id: &str,
+        name: &str,
+        workflow_id: &str,
+        input: Value,
+        mcp_tool: Option<String>,
     ) -> Result<Request> {
         let workflow = self.document.workflows.get(workflow_id);
         let workflow = workflow.with_context(|| format!("unknown workflow {workflow_id}"))?;
@@ -254,7 +278,7 @@ impl Manifest {
         });
         let steps = steps.collect();
         let workflow = Some((workflow_id.to_owned(), plan_id));
-        self.request(revision_id, workflow, run_id, input, steps)
+        self.request(revision_id, workflow, run_id, input, steps, mcp_tool)
     }
 
     pub fn start_activity(
@@ -278,7 +302,7 @@ impl Manifest {
             input: Binding::WorkflowInput {},
             timeout_ms: None,
         };
-        self.request(revision_id, None, run_id, input, vec![step])
+        self.request(revision_id, None, run_id, input, vec![step], None)
     }
 
     fn request(
@@ -288,25 +312,29 @@ impl Manifest {
         run_id: String,
         input: Value,
         steps: Vec<Step>,
+        mcp_tool: Option<String>,
     ) -> Result<Request> {
-        let start = json!({
-            "schemaVersion": 1, "kind": "workflowStart", "input": input, "callerMetadata": {},
-        });
-        ensure!(
-            encode(&start).is_some_and(|bytes| bytes.len() <= MAX_INPUT),
-            "the input exceeds {MAX_INPUT} bytes"
-        );
         let (workflow_id, plan_id) = workflow.unzip();
-        Ok(Request {
+        let request = Request {
             version: 4,
             app_id: self.app_id().to_owned(),
             revision_id: revision_id.to_owned(),
             workflow_id,
             plan_id,
             run_id,
+            mcp_tool,
             input,
             steps,
-        })
+        };
+        let start = json!({
+            "schemaVersion": 1, "kind": "workflowStart",
+            "input": request.input, "callerMetadata": request.caller_metadata(),
+        });
+        ensure!(
+            encode(&start).is_some_and(|bytes| bytes.len() <= MAX_INPUT),
+            "the input exceeds {MAX_INPUT} bytes"
+        );
+        Ok(request)
     }
 }
 
@@ -359,6 +387,28 @@ impl Document {
                 self.workflows.contains_key(workflow),
                 "cli.durable names the unknown workflow {workflow}"
             );
+        }
+        #[cfg(feature = "mcp")]
+        if let Some(mcp) = &self.mcp {
+            use super::mcp::Target;
+            for (name, tool) in &mcp.tools {
+                match &tool.target {
+                    Target::Activity(id) => {
+                        let activity = self
+                            .activities
+                            .get(id)
+                            .with_context(|| format!("tool {name}: unknown activity {id}"))?;
+                        ensure!(
+                            activity.writer_group().is_none(),
+                            "tool {name}: use a workflow for a writer-group activity"
+                        );
+                    }
+                    Target::Workflow(id) => ensure!(
+                        self.workflows.contains_key(id),
+                        "tool {name}: unknown workflow {id}"
+                    ),
+                }
+            }
         }
         triggers::check(&self.schedules, &self.webhooks, &|id| {
             self.workflows.contains_key(id)
@@ -441,6 +491,74 @@ mod tests {
         let parsed = Manifest::parse(text, ["b", "a"].into_iter());
         let error = parsed.err().unwrap_or_else(|| panic!("accepted {text}"));
         format!("{error:#}")
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_binds_only_declared_targets_and_cannot_bypass_writer_groups() -> Result<()> {
+        let mut value = valid();
+        let parse = |value: &Value| Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+        let plain = parse(&value)?;
+        assert!(plain.mcp().is_none());
+        let read = json!({"description":"Read", "activity":"a", "inputSchema":{"type":"object"}});
+        value["mcp"] = json!({"tools":{"read":read}});
+        let with_tool = parse(&value)?;
+        assert_ne!(
+            ids::revision(&plain.value, "exe"),
+            ids::revision(&with_tool.value, "exe")
+        );
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!({"tools":{}}),
+            json!({"tools":{"Bad":read}}),
+            json!({"tools":{"read":read}, "transport":"http"}),
+            json!({"tools":{"read":["Read",{"type":"object"},"a"]}}),
+        ] {
+            value["mcp"] = bad;
+            refusal(&value.to_string());
+        }
+        for (field, bad) in [
+            ("description", json!(" leading")),
+            ("activity", json!("other")),
+            ("activity", Value::Null),
+            ("workflow", json!("work")),
+            ("workflow", Value::Null),
+            ("command", json!("logs")),
+            (
+                "inputSchema",
+                json!({"type":"object","properties":{"pageToken":{"type":"string"}}}),
+            ),
+            (
+                "inputSchema",
+                json!({"type":"object","const":[{"__proto__":{}}]}),
+            ),
+            ("description", json!("Bearer sentinel")),
+            ("description", json!("Authorization : Bearer\tsentinel")),
+            (
+                "description",
+                json!("https://example.org?accessToken=sentinel"),
+            ),
+            (
+                "inputSchema",
+                json!({"type":"object","default":"https://a:sentinel@example.org"}),
+            ),
+        ] {
+            value["mcp"] = json!({"tools":{"read":read}});
+            value["mcp"]["tools"]["read"][field] = bad;
+            assert!(!refusal(&value.to_string()).contains("sentinel"));
+        }
+        value["mcp"] = json!({"tools":{"read":read}});
+        value["activities"]["a"]["uncertainty"] = json!({"writerGroup":"catalog"});
+        value["activities"]["b"]["uncertainty"] = json!("read-only");
+        assert!(refusal(&value.to_string()).contains("writer-group"));
+        let tool = &mut value["mcp"]["tools"]["read"];
+        tool.as_object_mut().unwrap().remove("activity");
+        tool["workflow"] = json!("missing");
+        assert!(refusal(&value.to_string()).contains("unknown workflow"));
+        value["mcp"]["tools"]["read"]["workflow"] = json!("work");
+        parse(&value)?;
+        Ok(())
     }
 
     #[test]
@@ -723,6 +841,18 @@ mod tests {
         let largest = MAX_INPUT - around.to_string().len();
         assert!(start(largest).is_ok());
         assert!(start(largest + 1).is_err());
+        #[cfg(feature = "mcp")]
+        assert!(
+            manifest
+                .workflow_request(
+                    "wrv1_",
+                    "n",
+                    "work",
+                    json!("x".repeat(largest)),
+                    Some("tool".into())
+                )
+                .is_err()
+        );
         Ok(())
     }
 }

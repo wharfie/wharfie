@@ -4,6 +4,8 @@ mod exchange;
 mod guard;
 pub(crate) mod ids;
 pub(crate) mod manifest;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod program;
 mod triggers;
 mod watch;
@@ -52,7 +54,8 @@ use wharfie_app::{
 ///
 /// `manifest` is the application's `wharfie.app.json`. It must declare exactly
 /// the activities that `app` registers. Its `target` and entrypoints may be
-/// left out, because this program is both.
+/// left out, because this program is both. Enable the `mcp` Cargo feature
+/// and declare `mcp.tools` to serve those tools over `wharfie mcp` on stdio.
 pub fn run(app: App, manifest: &str) -> ExitCode {
     if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
         return guard::run();
@@ -68,7 +71,20 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
                 .map_err(|arg| anyhow!("expected UTF-8, not {arg:?}"))
         })
         .collect::<Result<Vec<_>>>()
-        .and_then(|args| operate(&Native::open(&app, manifest)?, &args));
+        .and_then(|args| {
+            let host = Native::open(&app, manifest)?;
+            #[cfg(feature = "mcp")]
+            if let [cmd] = args.as_slice() {
+                if cmd == "mcp" {
+                    return mcp::serve(&host);
+                }
+                if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some()
+                {
+                    println!("<app> wharfie mcp");
+                }
+            }
+            operate(&host, &args)
+        });
     result.unwrap_or_else(|error| {
         warning::warn(format_args!("Error: {error:?}"));
         warning::flush();
@@ -124,15 +140,25 @@ fn activity(
     transcript: &fs::File,
     mode: &str,
 ) -> Result<Child> {
-    let mut activity = program.role(mode);
-    activity
+    let mut command = activity_command(program, directory, transcript, mode)?;
+    program.spawn(&mut command, file)
+}
+
+fn activity_command(
+    program: &Program,
+    directory: &Path,
+    transcript: &fs::File,
+    mode: &str,
+) -> Result<std::process::Command> {
+    let mut command = program.role(mode);
+    command
         .env_clear()
         .env(MODE, mode)
         .current_dir(directory)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(transcript.try_clone()?);
-    program.spawn(&mut activity, file)
+    Ok(command)
 }
 
 /// Deliver the start frame, wait for the process and read its transcript.

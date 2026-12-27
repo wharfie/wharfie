@@ -1,0 +1,260 @@
+//! Short activities don't create a ledger entry. Workflows use the same
+//! admission transaction as `wharfie start`, never a foreground driver.
+use super::{
+    super::{
+        Guard, Input, Lease, Native, Watch, activity_command, confirm_exit, exchange,
+        manifest::MAX_INPUT, watch::PATIENCE,
+    },
+    Session, Target, error, result,
+    schema::{Tool, reserved},
+};
+use crate::{
+    ledger::{self, Event, Ledger, Phase, Run, Step},
+    transcript,
+};
+use anyhow::{Context, Result, bail, ensure};
+use jsonschema::error::{TypeKind, ValidationErrorKind};
+use rustix::process::Pid;
+use serde_json::{Value, json};
+use std::{
+    env,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use wharfie_app::host::encode;
+
+fn failure(message: &str) -> Value {
+    result(json!({"isError":true, "content":[{"type":"text","text":message}]}))
+}
+
+// Formatting the validator's error directly can quote private input. Use
+// only the path and rules already published in tools/list.
+fn invalid_arguments(error: &jsonschema::ValidationError<'_>) -> Value {
+    let path = error.instance_path().to_string();
+    let field = if path.is_empty() || path.len() > 256 {
+        "input"
+    } else {
+        &path
+    };
+    let reason = match error.kind() {
+        ValidationErrorKind::Required { property } => {
+            format!("must have required property {property}")
+        }
+        ValidationErrorKind::Type {
+            kind: TypeKind::Single(kind),
+        } => format!("must be {kind}"),
+        ValidationErrorKind::AdditionalProperties { .. } => {
+            "must not have additional properties".into()
+        }
+        ValidationErrorKind::MinLength { limit } => {
+            format!("must have at least {limit} characters")
+        }
+        ValidationErrorKind::MaxLength { limit } => format!("must have at most {limit} characters"),
+        _ => format!("does not satisfy inputSchema#{}", error.schema_path()),
+    };
+    failure(&format!("Invalid arguments: {field} {reason}."))
+}
+
+fn success(value: Value) -> Value {
+    let mut reply = json!({"content":[{"type":"text","text":value.to_string()}]});
+    if value.is_object() {
+        reply["structuredContent"] = value;
+    }
+    result(reply)
+}
+
+// Project a freshly committed start into the same schema-v1 receipt as
+// durable-operation-receipt.js. The Rust operator calls the key a run name.
+fn receipt(run: &Run) -> Result<Value> {
+    let (step_id, disposition, kind, status) = match (&run.phase, run.step()) {
+        (Phase::Ready, Some(Step::Activity { id, .. })) => {
+            (id, "ACTIVITY_RUNNABLE", "activity", "RUNNABLE")
+        }
+        (Phase::Waiting { .. }, Some(Step::Timer { id, .. })) => {
+            (id, "TIMER_WAITING", "timer", "WAITING")
+        }
+        (Phase::SignalWaiting, Some(Step::Signal { id, .. })) => {
+            (id, "SIGNAL_WAITING", "signal", "WAITING")
+        }
+        _ => bail!("unexpected workflow start"),
+    };
+    Ok(json!({
+        "schemaVersion": 1, "kind": "wharfie.execution-ledger.workflow-start",
+        "appId": run.request.app_id, "runId": run.request.run_id,
+        "revisionId": run.request.revision_id, "workflowId": run.request.workflow_id,
+        "idempotencyKey": run.name(), "reused": false, "runStatus": "RUNNING",
+        "cursor": {"disposition":disposition, "stepId":step_id, "stepIndex":0},
+        "nextActivation": {"kind":kind, "status":status},
+    }))
+}
+
+impl Session<'_> {
+    pub(super) fn call(
+        &self,
+        name: &str,
+        tool: &Tool,
+        mut params: Value,
+        cancelled: &AtomicBool,
+    ) -> Value {
+        let mut args = params
+            .get_mut("arguments")
+            .map(Value::take)
+            .unwrap_or_else(|| json!({}));
+        if reserved(&args) {
+            return error(-32602, "Unsupported MCP argument name: __proto__.");
+        }
+        if !args.is_object() {
+            return error(-32602, "Expected an arguments object.");
+        }
+        const INVALID: &str = "Invalid or oversized tool arguments.";
+        if ledger::normalize_payload(&mut args).is_err() {
+            return failure(INVALID);
+        }
+        let mut nonce = [0; 16];
+        if getrandom::fill(&mut nonce).is_err() {
+            return failure("Could not allocate a call ID.");
+        }
+        let key = format!("mcp-{:032x}", u128::from_be_bytes(nonce));
+        match &tool.target {
+            Target::Activity(id) => {
+                if !encode(&args).is_some_and(|b| b.len() <= MAX_INPUT) {
+                    return failure(INVALID);
+                }
+                if let Err(error) = tool.validator.validate(&args) {
+                    return invalid_arguments(&error);
+                }
+                match invoke(self.host, name, id, args, &key, cancelled) {
+                    Ok(value) => success(value),
+                    Err(_) => failure("Activity failed."),
+                }
+            }
+            Target::Workflow(id) => {
+                let Ok(request) = self.host.manifest.workflow_request(
+                    &self.host.revision_id,
+                    &key,
+                    id,
+                    args,
+                    Some(name.to_owned()),
+                ) else {
+                    return failure(INVALID);
+                };
+                if let Err(error) = tool.validator.validate(&request.input) {
+                    return invalid_arguments(&error);
+                }
+                let Some(root) = env::var_os("WHARFIE_DATA_ROOT").filter(|s| !s.is_empty()) else {
+                    return failure("Set WHARFIE_DATA_ROOT for workflow tools.");
+                };
+                let root = PathBuf::from(root);
+                let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+                if cancelled.load(Ordering::Acquire) {
+                    return failure("Cancelled.");
+                }
+                let run_id = request.run_id.clone();
+                let admitted = Ledger::open(&root, true).and_then(|mut db| {
+                    ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
+                    receipt(&db.enqueue(&key, request)?)
+                });
+                match admitted {
+                    Ok(receipt) => success(receipt),
+                    Err(_) => failure(&format!(
+                        "Workflow admission could not be confirmed. Check run {run_id} with wharfie inspect --name {key} before retrying."
+                    )),
+                }
+            }
+        }
+    }
+}
+
+fn invoke(
+    host: &Native,
+    name: &str,
+    id: &str,
+    args: Value,
+    key: &str,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let start = json!({
+        "protocol":"wharfie.activity", "protocolVersion":1, "type":"start",
+        "revisionId":host.revision_id, "activityId":id, "runId":key,
+        "invocationId":key, "attemptId":key, "fencingToken":key,
+        "caller":{"metadata":{"mcpTool":name}}, "input":args,
+    });
+    let frame = encode(&start).context("oversized start")?;
+    let scratch = tempfile::tempdir()?;
+    let transcript = tempfile::tempfile_in(scratch.path())?;
+    let file = host.program.check()?;
+    ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
+    let mut command = activity_command(&host.program, scratch.path(), &transcript, "activity")?;
+    command.stderr(std::process::Stdio::null());
+    let mut child = host.program.spawn(&mut command, file)?;
+    // Never arm a durable lease: the guard should stop this group immediately
+    // if the server dies, rather than trying to recover it from a store.
+    let guard = Guard::start(&host.program, file, &child, scratch.path(), scratch.path());
+    let guard = match guard {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let input = Input::new();
+    let watch = Watch::observing(&input, key, None, || cancelled.load(Ordering::Acquire));
+    let frames = exchange(
+        &mut child,
+        transcript,
+        &frame,
+        &input,
+        &Lease::default(),
+        |exited| watch.wait(exited),
+    )?;
+    drop(guard);
+    confirm_exit(Pid::from_child(&child), PATIENCE)?;
+    match transcript::outcome(&start, frames, &[])? {
+        Event::Completed { result, .. } => Ok(result),
+        _ => bail!("activity failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Identity, native::manifest::Manifest};
+
+    #[test]
+    fn a_workflow_can_start_at_a_wait_without_any_registered_activities() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let identity = Identity {
+            app_id: "waits".into(),
+            revision_id: "revision".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, identity, true)?;
+        for (kind, disposition) in [("timer", "TIMER_WAITING"), ("signal", "SIGNAL_WAITING")] {
+            let mut step = json!({"id":"pause", "kind":kind});
+            if kind == "timer" {
+                step["delayMs"] = json!(1000);
+            }
+            let text = json!({
+                "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"waits"},
+                "workflows":{"work":{"steps":[step]}},
+                "mcp":{"tools":{"wait":{"description":"Wait", "inputSchema":{"type":"object"}, "workflow":"work"}}}
+            }).to_string();
+            let manifest = Manifest::parse(&text, std::iter::empty())?;
+            let request = manifest.workflow_request(
+                "revision",
+                kind,
+                "work",
+                json!({}),
+                Some("wait".into()),
+            )?;
+            let reply = receipt(&db.enqueue(kind, request.clone())?)?;
+            assert_eq!(reply["cursor"]["disposition"], disposition);
+            assert_eq!(
+                reply["nextActivation"],
+                json!({"kind":kind, "status":"WAITING"})
+            );
+            assert!(db.enqueue(kind, request).is_err());
+        }
+        Ok(())
+    }
+}

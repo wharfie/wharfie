@@ -39,7 +39,7 @@ pub struct Watch<'a> {
     input: &'a Input,
     attempt_id: String,
     deadline_ms: Option<u64>,
-    requests: Requests,
+    requested: Box<dyn FnMut() -> bool + Send + 'a>,
     started: Instant,
     replied: Option<Instant>,
     interrupted: Option<(Instant, &'static str)>,
@@ -57,13 +57,22 @@ impl<'a> Watch<'a> {
         input: &'a Input,
         attempt_id: &str,
         deadline_ms: Option<u64>,
-        requests: Requests,
+        mut requests: Requests,
+    ) -> Self {
+        Self::observing(input, attempt_id, deadline_ms, move || requests.requested())
+    }
+
+    pub(super) fn observing(
+        input: &'a Input,
+        attempt_id: &str,
+        deadline_ms: Option<u64>,
+        requested: impl FnMut() -> bool + Send + 'a,
     ) -> Self {
         Self {
             input,
             attempt_id: attempt_id.to_owned(),
             deadline_ms,
-            requests,
+            requested: Box::new(requested),
             started: Instant::now(),
             replied: None,
             interrupted: None,
@@ -111,7 +120,7 @@ impl<'a> Watch<'a> {
             let expired = |at| now_ms().is_ok_and(|now| now >= at);
             if self.deadline_ms.is_some_and(expired) {
                 self.interrupted = Some((now, "it went on for 5 seconds after its deadline"));
-            } else if self.requests.requested() {
+            } else if (self.requested)() {
                 self.interrupted = Some((now, IGNORED));
                 self.unsent = cancel(&self.attempt_id);
             }

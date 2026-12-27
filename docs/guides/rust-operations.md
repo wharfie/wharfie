@@ -42,6 +42,24 @@ Run a manual worker with `"$app" wharfie worker --concurrency 2` or install a
 service. One worker owns the queue. Concurrency is 1–32, default 2. Waiting
 for timers or signals doesn't occupy an activity slot.
 
+## Follow a workflow started by MCP
+
+For [workflow tools](rust-applications.md#serve-local-mcp-tools), use the
+same executable, account and `WHARFIE_DATA_ROOT` as the MCP client. Start
+`"$app" wharfie worker` if no worker is running. The receipt's
+`idempotencyKey` is the Rust run name. In another terminal:
+
+```sh
+"$app" wharfie inspect --name "$idempotencyKey"
+"$app" wharfie output --name "$idempotencyKey"
+```
+
+The receipt's `RUNNING` means the workflow is active. `inspect` can show
+`READY` until a worker picks it up. Each call requests a new run. If the
+client lost the reply, check `"$app" wharfie list` before retrying.
+Cancelling an MCP call or disconnecting doesn't cancel an admitted workflow.
+Use `wharfie cancel` with the run name to stop it.
+
 ## Cancel a run
 
 ```sh

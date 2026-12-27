@@ -98,8 +98,21 @@ pub struct Request {
     pub(crate) workflow_id: Option<String>,
     pub(crate) plan_id: Option<String>,
     pub run_id: String,
+    // Keep the host-selected tool across worker restarts and reconstruction
+    // of the exact start frame. Existing requests have no caller metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_tool: Option<String>,
     pub(crate) input: Value,
     pub(crate) steps: Vec<Step>,
+}
+
+impl Request {
+    pub(crate) fn caller_metadata(&self) -> Value {
+        match &self.mcp_tool {
+            Some(name) => json!({"mcpTool": name}),
+            None => json!({}),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -319,6 +332,12 @@ impl Run {
     fn from_stored(name: &str, mut request: Request, expected_app_id: &str) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
+        if let Some(tool) = &request.mcp_tool {
+            ensure!(
+                request.workflow_id.is_some() && wharfie_app::host::logical_id(tool),
+                "invalid workflow caller"
+            );
+        }
         ensure!(
             request.version == 4
                 && !request.revision_id.is_empty()
@@ -989,6 +1008,9 @@ impl Ledger {
             "data root belongs to a different application revision"
         );
         if let Some(run) = load_for_app(&tx, name, &self.1.app_id)? {
+            // MCP generates a fresh name per call. A collision can never
+            // attest to a new start, even for identical arguments.
+            ensure!(request.mcp_tool.is_none(), "MCP run name already in use");
             ensure!(
                 run.request == request,
                 "run name conflicts with retained input or plan"

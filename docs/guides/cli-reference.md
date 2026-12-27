@@ -274,8 +274,10 @@ metadata. It does not imply that physical execution has begun.
 
 ## Serve local MCP tools
 
-Add `mcp.tools` to `defineApp` to let a Model Context Protocol client launch
-the packaged executable as a local stdio server. For example, an app with a
+Add `mcp.tools` to let a Model Context Protocol client launch the executable
+as a local stdio server. For a Cargo build, see
+[Serve local MCP tools in Rust](rust-applications.md#serve-local-mcp-tools).
+With the Node builder, an app with a
 `greet` activity and a `save-greeting` workflow can expose two tools:
 
 ```js
@@ -381,7 +383,9 @@ If admission is unconfirmed, inspect the run ID in the
 error before retrying. If the connection dropped before a reply, check
 `<app> wharfie list`. An admitted workflow survives cancellation or disconnect.
 Run the matching worker if one is not already running, then inspect the run in
-another terminal using the same local account and data root:
+another terminal using the same local account and data root. For the
+[Rust operator](rust-operations.md#follow-a-workflow-started-by-mcp), use
+`--name` with the receipt's `idempotencyKey`. For the Node operator:
 
 ```bash
 <app> wharfie worker
