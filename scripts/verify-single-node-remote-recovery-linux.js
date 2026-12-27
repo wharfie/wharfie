@@ -445,7 +445,8 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         env: environment,
       });
     const intent = createSingleNodeDeploymentIntent({
-      deployment: { id: 'disposable-ssh' },
+      // Keep the proof's lock port (62386) outside Linux's default ephemeral SSH client range.
+      deployment: { id: 'recovery-proof' },
       appId: APP_ID,
       target: artifact.record.target,
       mode: SINGLE_NODE_DEPLOYMENT_MODE,

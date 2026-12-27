@@ -711,9 +711,7 @@ async function runSuccessor(options, loaded, runtime, authorityDependencies) {
       createAdmissionBarrier: (input) => {
         const barrier = createCoordinatorQuiescenceBarrier(input);
         return Object.freeze({
-          get: barrier.get,
-          prepareFreshAdmission: barrier.prepareFreshAdmission,
-          close: barrier.close,
+          ...barrier,
           /** @param {Parameters<typeof barrier.adopt>[0]} intent */
           async adopt(intent) {
             const adopted = await barrier.adopt(intent);
