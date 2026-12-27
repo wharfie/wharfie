@@ -323,8 +323,11 @@ function transform(source, options) {
 /**
  * Whether esbuild refused the source, which it would do again. Network failures
  * can also carry an `errors` list, but only esbuild adds `warnings`. If esbuild
- * itself stops, its error has neither. A file or directory it couldn't read is
- * listed like a source error, but may be readable next time.
+ * itself stops, its error has neither.
+ *
+ * Trouble reaching a file is listed like a source error, but may not come back.
+ * An unreadable directory can show up as only "Could not resolve". Imports that
+ * are really missing were already rejected before the build.
  * @param {unknown} error - Failure from a build step.
  * @returns {boolean} - Whether the source can't be built as it is.
  */
@@ -334,7 +337,9 @@ function isSourceError(error) {
   return (
     Array.isArray(errors) &&
     Array.isArray(warnings) &&
-    !errors.some(({ text }) => /^Cannot read (?:file|directory)\b/u.test(text))
+    errors.some(
+      ({ text }) => !/^(?:Cannot read|Could not resolve) /u.test(text),
+    )
   );
 }
 

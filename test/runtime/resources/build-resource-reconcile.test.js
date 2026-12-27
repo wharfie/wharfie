@@ -273,13 +273,24 @@ describe('which build errors are retried', () => {
     return resource;
   }
 
-  it.each(compilers)(
-    'compiles an %s once when its source has an error',
-    async (_kind, create) => {
+  it.each(
+    compilers.flatMap(([kind, create]) => [
+      /** @type {const} */ ([kind, 'has an error', create, 'await 1;']),
+      /** @type {const} */ ([
+        kind,
+        'has an error and an unreadable import',
+        create,
+        "import './blocked.js'; await 1;",
+      ]),
+    ]),
+  )(
+    'compiles an %s once when its source %s',
+    async (_kind, _problem, create, code) => {
       const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
       try {
         const source = path.join(root, 'source.js');
-        await fsp.writeFile(source, 'await 1;\nexport function work() {}\n');
+        await fsp.writeFile(source, `${code}\nexport function work() {}\n`);
+        await fsp.symlink('blocked.js', path.join(root, 'blocked.js'));
         const resource = retryQuickly(create(source));
         const compile = jest.spyOn(resource, 'esbuild');
 
@@ -321,26 +332,43 @@ describe('which build errors are retried', () => {
   /** @type {[string, (source: string) => Promise<void>][]} */
   const unreadable = [
     // A link to itself can't be followed, even by root.
-    ['directory', async (source) => await fsp.symlink(source, source)],
+    [
+      'Cannot read directory',
+      async (source) => await fsp.symlink(source, source),
+    ],
+    [
+      'Cannot read file',
+      async (source) => {
+        const config = path.join(path.dirname(source), 'tsconfig.json');
+        await fsp.writeFile(source, '');
+        await fsp.writeFile(config, '{"extends":"./base.json"}');
+        await fsp.symlink(
+          'base.json',
+          path.join(path.dirname(source), 'base.json'),
+        );
+      },
+    ],
+    [
+      'Could not resolve',
+      async (source) => {
+        const library = path.join(path.dirname(source), 'lib');
+        await fsp.writeFile(source, "import './lib';");
+        await fsp.mkdir(library);
+        await fsp.symlink('index.js', path.join(library, 'index.js'));
+      },
+    ],
   ];
-  // File permissions don't stop root.
-  if (process.getuid?.() !== 0) {
-    unreadable.push([
-      'file',
-      async (source) => await fsp.writeFile(source, '', { mode: 0 }),
-    ]);
-  }
 
   // These use esbuild's own errors, because the check depends on their wording.
   it.each(
     compilers.flatMap(([kind, create]) =>
       unreadable.map(
-        ([entry, block]) => /** @type {const} */ ([kind, entry, create, block]),
+        ([text, block]) => /** @type {const} */ ([kind, text, create, block]),
       ),
     ),
   )(
-    'retries an %s when esbuild cannot read a %s',
-    async (_kind, entry, create, block) => {
+    'retries an %s when esbuild reports only: %s',
+    async (_kind, text, create, block) => {
       const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
       try {
         const source = path.join(root, 'source.js');
@@ -356,9 +384,7 @@ describe('which build errors are retried', () => {
 
         await resource.reconcile();
         expect(attempt).toHaveBeenCalledTimes(2);
-        await expect(attempt.mock.results[0].value).rejects.toThrow(
-          `Cannot read ${entry}`,
-        );
+        await expect(attempt.mock.results[0].value).rejects.toThrow(text);
       } finally {
         await fsp.rm(root, { force: true, recursive: true });
       }
