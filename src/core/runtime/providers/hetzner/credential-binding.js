@@ -855,15 +855,39 @@ async function inspectPublication(
     if (extras.some((name) => !TEMPORARY_NAME.test(name))) {
       throw new HetznerCredentialBindingInvalidError();
     }
-    if (published || extras.length === 1) {
-      const filePath = published
-        ? paths.bindingPath
-        : path.join(paths.directory, extras[0]);
+    if (published || extras.length === 1 || (resume && extras.length === 2)) {
       try {
+        let filePath = published
+          ? paths.bindingPath
+          : path.join(paths.directory, extras[0]);
+        let companion;
+        if (!published && extras.length === 2) {
+          // A second interruption can leave the synced replacement beside
+          // the older empty inode. Never choose between two possible writers.
+          const entries = await Promise.all(
+            extras.map(async (name) => {
+              const candidate = path.join(paths.directory, name);
+              const stats = await lstat(candidate);
+              assertPrivateStats(stats, 'file', expectedUid, PRIVATE_FILE_MODE);
+              return { path: candidate, stats };
+            }),
+          );
+          companion = entries.find((entry) => entry.stats.size === 0);
+          const complete = entries.find((entry) => entry.stats.size > 0);
+          if (!companion || !complete)
+            throw new HetznerCredentialBindingInvalidError();
+          assertOlderPrewrite(companion.stats, complete.stats);
+          prewrite ??= companion;
+          if (scan < PREWRITE_GRACE_SCANS || companion.path !== prewrite.path)
+            throw new HetznerCredentialBindingInvalidError();
+          await assertSameFile(prewrite.path, prewrite.stats, expectedUid);
+          filePath = complete.path;
+        }
         if (!published && resume) {
           const stats = await lstat(filePath);
           assertPrivateStats(stats, 'file', expectedUid, PRIVATE_FILE_MODE);
           if (stats.size === 0) {
+            if (companion) throw new HetznerCredentialBindingInvalidError();
             temporaryBindingId(extras[0]);
             // Give a concurrent first writer time to finish. An unchanged,
             // private empty inode has no authority. Keep it, and allow only
@@ -898,6 +922,11 @@ async function inspectPublication(
             if (seen.has(id)) throw new HetznerCredentialBindingInvalidError();
             seen.add(id);
             const candidatePath = path.join(paths.directory, name);
+            if (candidatePath === companion?.path) {
+              assertOlderPrewrite(companion.stats, stored.stats);
+              await assertSameFile(candidatePath, companion.stats, expectedUid);
+              continue;
+            }
             if (id === stored.evidence.bindingId) {
               await assertSameFile(candidatePath, stored.stats, expectedUid);
               temporary = candidatePath;
@@ -913,11 +942,14 @@ async function inspectPublication(
               throw new HetznerCredentialBindingInvalidError();
             }
           }
-          if (stored.stats.nlink !== (published && temporary ? 2 : 1)) {
+          if (
+            (!published && temporary !== filePath) ||
+            stored.stats.nlink !== (published && temporary ? 2 : 1)
+          ) {
             throw new HetznerCredentialBindingInvalidError();
           }
           await assertSameFile(filePath, stored.stats, expectedUid);
-          return { stored, published, temporary };
+          return { stored, published, temporary, prewrite: companion };
         }
       } catch (error) {
         if (
@@ -1136,6 +1168,12 @@ export function createHetznerCredentialBindingStore(value) {
         }
         // Complete an interrupted first bind without replacing a racing winner.
         try {
+          if (existing.prewrite)
+            await assertSameFile(
+              existing.prewrite.path,
+              existing.prewrite.stats,
+              expectedUid,
+            );
           await verifyWriterFile(
             /** @type {string} */ (existing.temporary),
             existing.stored.stats,
