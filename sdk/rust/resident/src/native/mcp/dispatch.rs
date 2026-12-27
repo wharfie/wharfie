@@ -18,6 +18,8 @@ use rustix::process::Pid;
 use serde_json::{Value, json};
 use std::{
     env,
+    fs::Permissions,
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -151,8 +153,9 @@ impl Session<'_> {
                 }
                 let run_id = request.run_id.clone();
                 let admitted = Ledger::open(&root, true).and_then(|mut db| {
-                    ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
-                    receipt(&db.enqueue(&key, request)?)
+                    let run =
+                        db.enqueue_if(&key, request, || !cancelled.load(Ordering::Acquire))?;
+                    receipt(&run)
                 });
                 match admitted {
                     Ok(receipt) => success(receipt),
@@ -180,7 +183,11 @@ fn invoke(
         "caller":{"metadata":{"mcpTool":name}}, "input":args,
     });
     let frame = encode(&start).context("oversized start")?;
-    let scratch = tempfile::tempdir()?;
+    // Unlike durable attempts, these directories can be directly under a
+    // shared TMPDIR. Keep any files written by the handler private from birth.
+    let scratch = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
     let transcript = tempfile::tempfile_in(scratch.path())?;
     let file = host.program.check()?;
     ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
@@ -189,7 +196,14 @@ fn invoke(
     let mut child = host.program.spawn(&mut command, file)?;
     // Never arm a durable lease: the guard should stop this group immediately
     // if the server dies, rather than trying to recover it from a store.
-    let guard = Guard::start(&host.program, file, &child, scratch.path(), scratch.path());
+    let guard = Guard::start(&host.program, file, &child, scratch.path(), scratch.path()).and_then(
+        |guard| {
+            // Both children can take time to spawn. If cancelled meanwhile,
+            // stop here before the handler ever receives its start frame.
+            ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
+            Ok(guard)
+        },
+    );
     let guard = match guard {
         Ok(guard) => guard,
         Err(e) => {
@@ -240,20 +254,21 @@ mod tests {
                 "mcp":{"tools":{"wait":{"description":"Wait", "inputSchema":{"type":"object"}, "workflow":"work"}}}
             }).to_string();
             let manifest = Manifest::parse(&text, std::iter::empty())?;
+            let key = format!("mcp-{kind}");
             let request = manifest.workflow_request(
                 "revision",
-                kind,
+                &key,
                 "work",
                 json!({}),
                 Some("wait".into()),
             )?;
-            let reply = receipt(&db.enqueue(kind, request.clone())?)?;
+            let reply = receipt(&db.enqueue(&key, request.clone())?)?;
             assert_eq!(reply["cursor"]["disposition"], disposition);
             assert_eq!(
                 reply["nextActivation"],
                 json!({"kind":kind, "status":"WAITING"})
             );
-            assert!(db.enqueue(kind, request).is_err());
+            assert!(db.enqueue(&key, request).is_err());
         }
         Ok(())
     }

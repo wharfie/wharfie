@@ -98,9 +98,9 @@ pub struct Request {
     pub(crate) workflow_id: Option<String>,
     pub(crate) plan_id: Option<String>,
     pub run_id: String,
-    // Keep the host-selected tool across worker restarts and reconstruction
-    // of the exact start frame. Existing requests have no caller metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Older v4 binaries reject unknown request fields when scanning runs for
+    // rollback. Store the tool in mcp_starts, atomically with the request.
+    #[serde(skip)]
     pub(crate) mcp_tool: Option<String>,
     pub(crate) input: Value,
     pub(crate) steps: Vec<Step>,
@@ -782,7 +782,17 @@ fn replay(
     let Some(request) = request else {
         return Ok(None);
     };
-    let mut run = Run::from_stored(name, serde_json::from_str(&request)?, expected_app_id)?;
+    let mut request: Request = serde_json::from_str(&request)?;
+    // The name is only a lookup hint. An operator-supplied name cannot set
+    // caller metadata, and older stores may not have any MCP starts.
+    if name.starts_with("mcp-") && db.table_exists(Some("main"), "mcp_starts")? {
+        request.mcp_tool = db
+            .query_row("SELECT tool FROM mcp_starts WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+    }
+    let mut run = Run::from_stored(name, request, expected_app_id)?;
     run.cancellation = cancel::Cancellation::find(db, &run.request.run_id)?;
     let mut statement = db.prepare(
         "SELECT seq, epoch, step, observed_ms, event FROM events WHERE name=?1 ORDER BY seq",
@@ -861,6 +871,18 @@ fn create(db: &Connection, name: &str, request: Request, expected: &Identity) ->
         "INSERT INTO runs VALUES (?1, ?2)",
         params![name, serde_json::to_string(&run.request)?],
     )?;
+    if let Some(tool) = &run.request.mcp_tool {
+        ensure!(name.starts_with("mcp-"), "invalid MCP run name");
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mcp_starts (
+                name TEXT PRIMARY KEY REFERENCES runs(name), tool TEXT NOT NULL
+            ) STRICT;",
+        )?;
+        db.execute(
+            "INSERT INTO mcp_starts(name, tool) VALUES (?1, ?2)",
+            params![name, tool],
+        )?;
+    }
     Ok(run)
 }
 
@@ -987,14 +1009,29 @@ impl Ledger {
     }
 
     pub fn start(&mut self, name: &str, request: Request) -> Result<Session> {
-        self.admit(name, request, false)
+        self.admit(name, request, false, || true)
     }
 
     pub fn enqueue(&mut self, name: &str, request: Request) -> Result<Run> {
-        Ok(self.admit(name, request, true)?.run)
+        self.enqueue_if(name, request, || true)
     }
 
-    fn admit(&mut self, name: &str, request: Request, queued: bool) -> Result<Session> {
+    pub(crate) fn enqueue_if(
+        &mut self,
+        name: &str,
+        request: Request,
+        proceed: impl FnOnce() -> bool,
+    ) -> Result<Run> {
+        Ok(self.admit(name, request, true, proceed)?.run)
+    }
+
+    fn admit(
+        &mut self,
+        name: &str,
+        request: Request,
+        queued: bool,
+        proceed: impl FnOnce() -> bool,
+    ) -> Result<Session> {
         triggers::check_name(name)?;
         let tx = self
             .0
@@ -1028,6 +1065,10 @@ impl Ledger {
         if !queued {
             writers::check_foreground(&tx, &request)?;
         }
+        // BEGIN IMMEDIATE may have waited behind another writer. This is
+        // the admission boundary: once persistence starts, finish it even
+        // if the caller disconnects.
+        ensure!(proceed(), "admission cancelled");
         let mut run = create(&tx, name, request, &self.1)?;
         run.epoch = if queued {
             tx.query_row(

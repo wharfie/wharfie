@@ -583,6 +583,58 @@ mod tests {
         }))?)
     }
 
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn cancelled_admission_checks_under_the_write_lock_and_publishes_nothing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let identity = Identity {
+            app_id: "mcp-admission".into(),
+            revision_id: "revision".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, identity.clone(), true)?;
+        let mut other = Ledger::open_with_identity(root.path(), false, identity.clone(), true)?;
+        other.0.busy_timeout(std::time::Duration::ZERO)?;
+        let key = "mcp-test";
+        let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
+        request.mcp_tool = Some("save".into());
+        let mut checked = false;
+        let result = db.enqueue_if(key, request.clone(), || {
+            checked = true;
+            let Err(lock) = other.0.transaction_with_behavior(Immediate) else {
+                panic!("admission checked before taking the write lock")
+            };
+            assert_eq!(
+                lock.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            false
+        });
+        assert!(result.is_err() && checked);
+        assert!(load_for_app(&other.0, key, &identity.app_id)?.is_none());
+
+        // The same name is still available. A worker reconstructs the MCP
+        // caller, while a pre-MCP binary can still decode the v4 request.
+        db.enqueue(key, request.clone())?;
+        let raw: String =
+            other
+                .0
+                .query_row("SELECT request FROM runs WHERE name=?1", [key], |r| {
+                    r.get(0)
+                })?;
+        assert!(
+            serde_json::from_str::<Value>(&raw)?
+                .get("mcpTool")
+                .is_none()
+        );
+        let epoch = other.acquire_worker(None)?;
+        let Work::Attempt(_, frame) = other.next_work(epoch, true)? else {
+            anyhow::bail!("expected a ready MCP run");
+        };
+        assert_eq!(frame["caller"]["metadata"], json!({"mcpTool":"save"}));
+        assert_eq!(frame["input"], request.input);
+        Ok(())
+    }
+
     #[test]
     fn open_handles_are_strictly_fenced_across_upgrade_and_rollback() -> Result<()> {
         let root = tempfile::tempdir()?;
