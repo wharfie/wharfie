@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it, jest } from '@jest/globals';
 
+import { createLiveDeploymentCleanupChildAuditor } from '../../scripts/live-deployment-audit-child.js';
 import { createLiveDeploymentCleanupAuditor } from '../../scripts/live-deployment-provider-audit.js';
 import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
@@ -559,7 +560,24 @@ describe('independent live deployment cleanup audit', () => {
     );
     expect((await audit({ journal })).status).toBe('unknown');
     api.describeVolumes.mockResolvedValue({ Volumes: [] });
-    expect((await audit({ journal })).status).toBe('absent');
+    const absent = await audit({ journal });
+    expect(absent.status).toBe('absent');
+    // The isolated audit protocol must bind the same ID on the way back
+    // to the runner, including when no root resource was ever adopted.
+    const child = createLiveDeploymentCleanupChildAuditor({
+      run: async () => ({
+        stdout: JSON.stringify(absent),
+        stderr: '',
+        status: 0,
+        signal: null,
+        durationMs: 1,
+      }),
+    });
+    const input = { journal, dataRoot: DATA_ROOT, env: {} };
+    await expect(child(input)).resolves.toEqual(absent);
+    absent.resources[1].id = null;
+    absent.resources[1].status = 'unrecorded';
+    await expect(child(input)).rejects.toThrow(/cleanup audit failed/);
   });
 
   it('checks attachments independently of tags and volume IDs after termination', async () => {

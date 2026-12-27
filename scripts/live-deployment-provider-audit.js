@@ -168,7 +168,7 @@ async function awsRecords(api, role, filters) {
 }
 
 /** @param {Record<string, any>} journal @param {string} role @returns {string|number|null} */
-function resourceId(journal, role) {
+export function cleanupResourceId(journal, role) {
   const resource = journal.resources.find(
     (/** @type {Record<string, any>} */ entry) => entry.role === role,
   );
@@ -242,12 +242,12 @@ async function auditAws(journal, report, ports) {
     const filters = getAwsSingleNodeDeploymentInventoryFilters(
       journal.deploymentInstanceId,
     );
-    const instanceId = resourceId(journal, 'instance');
+    const instanceId = cleanupResourceId(journal, 'instance');
     const token = createAwsSingleNodeRunInstancesClientToken(
       journal.providerIntent.intent,
     );
     const checks = AWS_ROLES.flatMap((role, index) => {
-      const id = resourceId(journal, role.role);
+      const id = cleanupResourceId(journal, role.role);
       return [
         async () => {
           const found = await awsRecords(authority.api, role, filters);
@@ -280,6 +280,7 @@ async function auditAws(journal, report, ports) {
               continue;
             present.add(entry[role.id]);
           }
+          if (present.size > MAX_RECORDS) throw new AuditError();
           report.inventory[index] = {
             role: role.role,
             status: present.size === 0 ? 'absent' : 'present',
@@ -373,7 +374,7 @@ async function auditHetzner(journal, dataRoot, report, ports) {
     journal.deploymentInstanceId,
   );
   const checks = HETZNER_ROLES.flatMap((role, index) => {
-    const id = resourceId(journal, role.role);
+    const id = cleanupResourceId(journal, role.role);
     return [
       async () => {
         const found = records(await api[role.list]({ labelSelector }));
@@ -464,7 +465,7 @@ export function createLiveDeploymentCleanupAuditor(dependencies = {}) {
       status: 'unknown',
       resources: roles.map(({ role }) => ({
         role,
-        id: resourceId(journal, role),
+        id: cleanupResourceId(journal, role),
         status: 'unknown',
       })),
       inventory: roles.map(({ role }) => ({

@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { readOperatorJsonObjectStdin } from '../src/core/runtime/operator/json-document-stdin.js';
 import { validateSingleNodeDeploymentJournal } from '../src/core/runtime/single-node-deployment-journal.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
-import { auditLiveDeploymentCleanup } from './live-deployment-provider-audit.js';
+import {
+  auditLiveDeploymentCleanup,
+  cleanupResourceId,
+} from './live-deployment-provider-audit.js';
 
 const CHILD = fileURLToPath(import.meta.url);
 const REPO = fileURLToPath(new URL('../', import.meta.url));
@@ -96,15 +99,13 @@ function checkedReport(input, journal) {
     ]);
     assert.equal(resource.role, role);
     assert.equal(inventory.role, role);
-    const id =
-      journal.resources.find(
-        (/** @type {Record<string, any>} */ entry) => entry.role === role,
-      )?.providerResourceId ?? null;
+    const id = cleanupResourceId(journal, role);
     assert.equal(resource.id, id);
     assert.ok(
       ['unknown', 'present', 'absent', 'unrecorded'].includes(resource.status),
     );
-    if (resource.status === 'unrecorded') assert.equal(id, null);
+    if (resource.status !== 'unknown')
+      assert.equal(resource.status === 'unrecorded', id === null);
     assert.ok(['unknown', 'present', 'absent'].includes(inventory.status));
     if (inventory.status === 'unknown') assert.equal(inventory.count, null);
     else {
