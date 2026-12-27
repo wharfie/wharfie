@@ -18,11 +18,12 @@ use the original deployment journal root and exact deployment instance.
   --data-root "$journal_root" --json
 ```
 
-The source must already support managed drains. If the installed release
-rejects one, the command reports `refused` / `source-retained` with
-`source-rejected-drain`. Nothing changed: admission stays open, and a
-deployment journal returns to its current release. Update that release once
-without `--drain`, when it is idle.
+For a remote drain the controller first reads A's selection and admission
+generation from the pinned guest. If A lacks generation support, this fails
+before the controller records intent. Update once without `--drain` when A
+is idle. If A explicitly rejects the pause (`source-rejected-drain`), A stays
+selected. The controller clears the request only after it verifies A's
+health and the guest's retirement of that exact request.
 
 Without `--drain`, an ordinary busy update refuses the switch. A refused
 `deployment update` stays pending in the journal. Before retrying it with
@@ -50,6 +51,11 @@ No controller has to stay running to keep the pause in effect.
   with the same instance and journal root. Recovery reads the persisted
   transition. A third release cannot replace it. Use this procedure after an
   interrupted command, lost reply or restart too.
+- **If the guest is open but the controller still names B as pending:**
+  opening alone cannot tell you whether A ever paused. Choose A's
+  `deployment recover` to keep A, or B's to continue. Recovery checks the
+  original generation or traces the guest's reopen to that exact pause.
+  A later manual pause and resume cannot supply that proof.
 - **To inspect on the host:** `./app-a wharfie admission status --json`
   includes the pending target in `serviceDrain.target`. Check
   `./app-a wharfie service status --json` and
@@ -67,8 +73,8 @@ No controller has to stay running to keep the pause in effect.
   access through `deployment exec` for a waiting guest: finish recovery
   before using remote commands requiring settled authority. Once source
   quiescence has been recorded, finish the exact B transition first. If B
-  is already fully open but the journal still names A, recovery from A can
-  require a new drain of B to restore A.
+  is already fully open but the journal still names A, settle from B before
+  requesting a separate rollback.
 - **If B fails to start definitively:** activation restores A. An update
   reports `failed` / `source-restored`; use A's `deployment recover` to
   settle a pending controller journal. Uncertain start or recovery failures

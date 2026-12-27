@@ -819,6 +819,9 @@ use that same value for every foreground and service-management invocation,
 and the generated unit pins it for the resident. Retired per-store overrides
 are rejected for every packaged invocation, even when `WHARFIE_DATA_ROOT` is
 unset. Wharfie does not automatically migrate a legacy split-store layout.
+`service stop` and `service uninstall` clear a lingering systemd failure
+only on the exact managed unit with no main process, then check inactivity
+again. That cleanup does not replace a retained coordinator.
 Uninstall disables the unit and removes the executable selector while preserving
 immutable releases, ledger data, payloads, and application state. It retains
 both an installation identity tombstone and
@@ -1549,6 +1552,10 @@ unresolved transition. `deployment exec` runs only the committed current
 artifact and fails closed if the guest advanced before local settlement. Its
 argv may be ordinary application arguments or the artifact's reserved
 `wharfie ...` operator namespace; it is not a remote shell.
+It relays confirmed exit statuses 0–254. SSH also uses 255 for transport
+failure, so even a genuine application exit 255 is treated as unconfirmed:
+the controller exits 1 and withholds partial output. Inspect the run and
+any external effects before retrying a command that may have executed.
 
 `deployment rollback` selects the one prior release retained by a settled
 deployment. It verifies that release on the pinned guest without a local copy

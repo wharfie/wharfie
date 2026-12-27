@@ -94,31 +94,38 @@ restores the committed release and clears the pending target.
 
 This is in the development checkout, not the published v0.0.17 preview.
 
-While `deployment update --drain` from A to B is pending, A has to keep running
-to finish its accepted work. If A's resident is killed then, for example by the
-OOM killer, A can't restart until its old coordinator authority is replaced.
-`deployment recover` needs A to start whether you run it from A or from B, so
-replace that authority first:
+While `deployment update --drain` from A to B is pending, A may die before
+it accepts the pause, while finishing accepted work, or after reopening A
+but before the controller records that result. If the old coordinator is
+still `ACTIVE`, restarting the unit cannot replace it. Even if all work
+finished, the switch must not advance past `QUIESCING` with that writer held.
 
 1. Establish that A's resident died. A `drain-timeout`, a lost controller or a
-   `degraded` status doesn't show that. Status is always `degraded` during a
-   drain.
+   `degraded` status doesn't show that. Neither does `OPEN` admission.
 2. Run the `deployment coordinator inspect` and `deployment coordinator takeover`
    commands above with the same deployment instance and data root. Use a
    controller with this recovery support. The installed A must support
    `service status --retained-transition` to prove which drain is pending.
+   If inspection shows no active authority, skip takeover.
 3. Choose how to finish. Takeover replaces the dead writer and nothing else: the
-   drain stays pending, admission stays closed and A's unfinished work is kept.
-   - **To keep A**, run A's `deployment recover`. It restarts A, reopens
-     admission and clears B.
+   controller intent, admission state and unfinished work are preserved.
+   - **To keep A**, run A's `deployment recover`. It verifies healthy A,
+     reopens the managed pause if necessary and clears B. Before the first
+     pause it retires that exact request so a delayed pause cannot take effect.
    - **To continue to B**, run B's `deployment recover`. It uses the saved
      `--drain` request, restarts A and waits for the same unfinished work.
      If the drain times out again, let A finish and retry from B.
 
-Both coordinator commands first check that the journal's pending update used
-`--drain`, and that the guest is still draining the committed A for that exact
-B. They also require that no resident is running on A. If any of this can't be
-proven, they refuse and change nothing.
+Before a new remote drain, a read-only check on the pinned guest identifies
+the next A → B transition and admission version. Both are saved before the
+first remote change. A fresh takeover requires the same installed A, PID zero in a
+stopped, failed or automatic-restart gap, and an absent resident session.
+For `OPEN`, the original selection and admission generations must still match,
+or the guest must prove retirement or a completed return to A for that exact
+request. A reopen needs the stored receipt tracing it back to the managed
+pause. A manual pause/resume cannot substitute. To continue after a return to
+A, B journals a fresh request before pausing again. Older pending journals
+without this proof still require a matching closed drain.
 
 - **"running or starting"**: A has a resident. systemd retries a crashed A about
   every five seconds, and a command that lands during an attempt is refused.
@@ -136,9 +143,8 @@ resident alone.
 
 Every other pending change still refuses these commands, including an update
 without `--drain`, a rollback or a drain that has recorded A's quiescence.
-Check `deployment status` before starting a drain. If A was already dead, or
-if A dies after reopening admission but before the controller records the
-abandonment, the controller can be [stuck with B pending](https://github.com/wharfie/wharfie/issues/258).
+If the initial read-only preflight failed, check `deployment status` before
+retrying. With no intent recorded, use the settled recovery procedure above.
 
 ## Roll back a settled deployment
 
@@ -179,6 +185,9 @@ first tries to restart it. If that fails, rollback can proceed only after
 proving B is stopped, with no unfinished work or held coordinator authority.
 Recover the coordinator as above if necessary. A pinned revision switch still
 needs B to run so that it can close admission and capture the schedule cursors.
+If rollback began because B could not start and A also fails, fix A and run
+`deployment recover` again. The same request keeps trying A. A rollback
+from a healthy B still permits restoration of B.
 
 If the guest rejects the request before starting it, Wharfie clears the request
 and reports that rollback did not start. The deployment stays settled on B, so
@@ -206,6 +215,8 @@ request and reports the unhealthy source. Inspect `deployment status` and run
 Save the `requestId` from the receipt. After success, repeating `rollback`
 only verifies A and returns the same ID with `replayed: true`. It cannot
 restart a stopped A or select B again. Use `deployment recover` to repair A.
+This also repairs a disabled managed unit after checking its identity and
+verifies it is enabled and healthy before reporting success.
 Only a subsequent successful update to another release enables a new rollback.
 Use `deployment update --drain` with B to intentionally redeploy B when
 admission is pinned.
@@ -229,6 +240,11 @@ durable timer. It checks the original run, timer deadline and committed output,
 and one execution of each activity. The drain cases first prove a timeout
 cannot evict live A. They then kill A, repeat the takeover with the same IDs
 while admission is closed, and repeat recovery from the selected release.
+The update case also kills A after preflight but before the pause. The restore
+case kills A again after the guest reopens admission but before controller
+settlement. Each extra takeover is replayed while the journal remains pending.
+The update case also kills A after the timer completes and checks that B
+cannot switch until A's authority is replaced.
 On Apple Silicon the proof uses Rosetta to run the x64 deployment payload.
 Native x64 GitHub CI runs all three cases without emulation.
 
