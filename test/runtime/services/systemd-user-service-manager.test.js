@@ -45,6 +45,8 @@ import {
 import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
 import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
 import {
+  isSingleNodeRemoteResidentStopped,
+  validateSingleNodeRemoteDrainSource,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from '../../../src/core/runtime/single-node-remote-activation.js';
@@ -3194,6 +3196,126 @@ describe('systemd user service manager', () => {
         basis: 'durable-active',
       },
     });
+  });
+
+  it('reports the exact pending drain and the death of its source to a remote controller', async () => {
+    const pairA = createDrainPair('killed-a');
+    const pairB = createDrainPair('killed-b');
+    const pairsByRevision = new Map([
+      [pairA.runtime.revisionId, pairA],
+      [pairB.runtime.revisionId, pairB],
+    ]);
+    let currentPair = pairA;
+    const harness = await createHarness({
+      readEmbeddedRevisionRuntimePair: async () => currentPair,
+      sendResidentAdmissionChange: async (
+        control,
+        _sessionRoot,
+        request,
+        artifactId,
+      ) =>
+        await applyLocalAdmission(
+          harness,
+          pairsByRevision,
+          control,
+          request,
+          artifactId,
+        ),
+      listRuns: async () => ({
+        items: [
+          {
+            runId: 'unfinished-work',
+            appId: APP_ID,
+            revisionId: pairA.runtime.revisionId,
+            kind: 'workflow',
+            status: 'BLOCKED',
+            version: 1,
+            lastSequence: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+    });
+    const installed = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const targetBytes = await inspectArtifactBytes(harness.artifactPath);
+    currentPair = pairB;
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: installed.activeArtifactId,
+      }),
+    ).resolves.toMatchObject({
+      requestStatus: 'pending',
+      reason: 'drain-blocked',
+      activeArtifactId: installed.activeArtifactId,
+      admission: { state: 'CLOSED' },
+    });
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    currentPair = pairA;
+    const source = {
+      intent: { appId: APP_ID },
+      artifact: {
+        artifactId: installed.activeArtifactId,
+        revisionId: pairA.runtime.revisionId,
+      },
+    };
+    const target = {
+      intent: { appId: APP_ID },
+      artifact: {
+        artifactId: targetBytes.artifactId,
+        revisionId: pairB.runtime.revisionId,
+      },
+    };
+    const observe = async () =>
+      JSON.parse(
+        JSON.stringify(
+          await harness.operator.status({ retainedTransition: true }),
+        ),
+      );
+    const draining = await observe();
+    expect(
+      validateSingleNodeRemoteDrainSource(draining, source, target),
+    ).toMatchObject({ activeArtifactId: installed.activeArtifactId });
+    expect(isSingleNodeRemoteResidentStopped(draining)).toBe(false);
+    expect(() =>
+      validateSingleNodeRemoteServiceIdentity(draining, source),
+    ).toThrow(/exact installed release authority/);
+
+    harness.state.restartPending = true;
+    harness.state.runtimeMode = 'stale-session';
+    harness.calls.length = 0;
+    const killed = await observe();
+    expect(
+      validateSingleNodeRemoteDrainSource(killed, source, target),
+    ).toMatchObject({ activeArtifactId: installed.activeArtifactId });
+    expect(isSingleNodeRemoteResidentStopped(killed)).toBe(true);
+    expect(() =>
+      validateSingleNodeRemoteDrainSource(killed, target, source),
+    ).toThrow(/exact installed release authority/);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+
+    // Once the drain is abandoned, no later crash can use this exception.
+    harness.state.restartPending = false;
+    harness.state.runtimeMode = 'matching';
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: targetBytes.artifactId,
+      }),
+    ).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: installed.activeArtifactId,
+      admission: { state: 'OPEN' },
+    });
+    const settled = await observe();
+    expect(() =>
+      validateSingleNodeRemoteDrainSource(settled, source, target),
+    ).toThrow(/exact installed release authority/);
+    expect(
+      validateSingleNodeRemoteServiceStatus(settled, source),
+    ).toMatchObject({ health: 'healthy' });
   });
 
   it('permits only the staged service update during a manual handoff and keeps admission closed', async () => {

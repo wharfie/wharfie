@@ -6,8 +6,9 @@ application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
 The published v0.0.17 preview includes the takeover commands. The wait
-described next and [deployment rollback](#roll-back-a-settled-deployment) are
-in the development checkout only.
+described next, [recovery during a pending drain](#recover-a-source-killed-during-a-pending-drain)
+and [deployment rollback](#roll-back-a-settled-deployment) are in the
+development checkout only.
 
 If `deployment recover` finds the selected service `starting` after takeover,
 it waits up to 60 seconds for the resident to prove readiness. A process that
@@ -16,7 +17,9 @@ may stop and restart it during repair. If recovery times out, inspect the
 service and coordinator again before retrying.
 
 This procedure applies to an existing deployment with a settled release. Finish
-or restore an interrupted deployment update or rollback before using it. Keep
+or restore an interrupted deployment update or rollback before using it. The
+one exception is a source that was
+[killed during a pending drain](#recover-a-source-killed-during-a-pending-drain). Keep
 the original controller's data and SSH identity; use the same `--data-root` passed
 to apply. The commands derive the host and installed executable from that local
 deployment record.
@@ -86,6 +89,51 @@ process does not establish that the guest resident died or authorize coordinator
 takeover. With a pending update, the target executable's `deployment recover`
 continues that update; the currently committed executable's `deployment recover`
 restores the committed release and clears the pending target.
+
+## Recover a source killed during a pending drain
+
+This is in the development checkout, not the published v0.0.17 preview.
+
+While `deployment update --drain` from A to B is pending, A has to keep running
+to finish its accepted work. If A's resident is killed then, for example by the
+OOM killer, A can't restart until its old coordinator authority is replaced.
+`deployment recover` needs A to start whether you run it from A or from B, so
+replace that authority first:
+
+1. Establish that A's resident died. A `drain-timeout`, a lost controller or a
+   `degraded` status doesn't show that. Status is always `degraded` during a
+   drain.
+2. Run the `coordinator inspect` and `coordinator takeover` commands above with
+   the same deployment instance and data root. Either A's or B's packaged
+   controller works.
+3. Choose how to finish. Takeover replaces the dead writer and nothing else: the
+   drain stays pending, admission stays closed and A's unfinished work is kept.
+   - **To keep A**, run A's `deployment recover`. It restarts A, reopens
+     admission and clears B.
+   - **To continue to B**, run B's `deployment update --drain` again. It
+     restarts A and waits for the same unfinished work.
+
+Both coordinator commands first check that the journal's pending update used
+`--drain`, and that the guest is still draining the committed A for that exact
+B. They also require that no resident is running on A. If any of this can't be
+proven, they refuse and change nothing.
+
+- **"running or starting"**: A has a resident. systemd retries a crashed A about
+  every five seconds, and a command that lands during an attempt is refused.
+  Repeat the same command, with the same inspection file and IDs for a takeover.
+  If A stays up, it doesn't need a takeover; use `deployment recover`.
+- **"still the source of this pending drain"**: the guest has moved past this
+  drain or doesn't match the journal. Use `deployment recover`.
+
+systemd can restart A as soon as takeover releases the authority, sometimes
+before the receipt arrives. Repeating that takeover with the original inspection
+and IDs is still safe. It returns the original receipt and leaves the new
+resident alone.
+
+Every other pending change still refuses these commands. That includes an update
+without `--drain`, a rollback, a drain that has already recorded A's quiescence,
+and a drain requested when A was already dead. Check `deployment status` before
+you start a drain.
 
 ## Roll back a settled deployment
 

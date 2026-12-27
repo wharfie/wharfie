@@ -24,6 +24,8 @@ import {
   validateSingleNodeDeploymentJournal,
 } from './single-node-deployment-journal.js';
 import {
+  isSingleNodeRemoteResidentStopped,
+  validateSingleNodeRemoteDrainSource,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from './single-node-remote-activation.js';
@@ -57,6 +59,12 @@ const COORDINATOR_TAKEOVER_KEYS = new Set([
   'coordinatorId',
   'requestId',
   'confirmAuthorityReplacement',
+]);
+const COORDINATOR_INSPECT_ARGV = Object.freeze([
+  'wharfie',
+  'coordinator',
+  'inspect',
+  '--json',
 ]);
 const DEPENDENCY_KEYS = new Set([
   'readIdentity',
@@ -531,12 +539,72 @@ export function createSingleNodeRemoteExecutor(dependencies) {
   }
 
   /**
+   * Refuse a coordinator command while the drain source has a resident, unless
+   * the inspected predecessor was already replaced. systemd can restart the
+   * source as soon as a takeover releases authority, before its receipt
+   * arrives. The guest compares the exact predecessor, so from then on the
+   * same request can only replay its receipt or conflict. It cannot fence the
+   * new resident.
+   * @param {ReturnType<typeof transportRunner>} runRemoteArgv - Pinned transport.
+   * @param {Readonly<Record<string, any>>} release - Committed drain source.
+   * @param {Readonly<Record<string, any>> | null} predecessor - Inspected authority, or null for an inspection.
+   * @returns {Promise<void>} - Resolves only when the predecessor is no longer current.
+   */
+  async function assertPredecessorReplaced(
+    runRemoteArgv,
+    release,
+    predecessor,
+  ) {
+    let current = predecessor;
+    if (predecessor !== null) {
+      try {
+        const outcome = validateProcessOutcome(
+          await Reflect.apply(runRemoteArgv, undefined, [
+            {
+              argv: [
+                release.activation.artifact.remotePath,
+                ...COORDINATOR_INSPECT_ARGV,
+              ],
+              stdin: null,
+              timeoutMilliseconds: 2 * 60 * 1000,
+              maximumStdoutBytes: COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
+              maximumStderrBytes: 16 * 1024,
+            },
+          ]),
+          COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
+          16 * 1024,
+          'singleNodeRemoteExec coordinator comparison',
+        );
+        current = validateCoordinatorAuthorityInspectionDocument(
+          coordinatorDocument(
+            outcome,
+            COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
+          ),
+          release.desired.intent.appId,
+        ).observedAuthority;
+      } catch {
+        throw new Error(
+          'Remote coordinator takeover was not attempted: the source of the pending drain is running or starting, and its current authority could not be read.',
+        );
+      }
+    }
+    if (current === null || current.authorityId === predecessor?.authorityId) {
+      throw new Error(
+        'Remote coordinator operation was not attempted: the source of the pending drain is running or starting. If systemd keeps restarting a crashed source, repeat the same command.',
+      );
+    }
+  }
+
+  /**
    * Re-prove an already-active deployment, then execute its exact artifact
    * with an application command or one internally constructed coordinator command.
+   * A coordinator command also accepts one unsettled state: the journal's own
+   * managed drain, while its committed source is still selected and has died.
    * @param {unknown} value - Existing journal, data root, and app argv.
    * @param {boolean} [coordinator] - Require installed authority independently of health.
    * @param {Buffer|null} [stdin] - Bounded coordinator inspection, never arbitrary application input.
    * @param {number} [maximumStdoutBytes] - Exact operation output bound.
+   * @param {Readonly<Record<string, any>> | null} [predecessor] - Inspected authority a takeover would replace.
    * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
    */
   async function run(
@@ -544,6 +612,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     coordinator = false,
     stdin = null,
     maximumStdoutBytes = SINGLE_NODE_REMOTE_EXEC_MAX_STDOUT_BYTES,
+    predecessor = null,
   ) {
     const input = snapshotExactObject(
       value,
@@ -551,10 +620,14 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       'singleNodeRemoteExec',
     );
     const journal = activeJournal(input);
-    if (
-      coordinator &&
-      getSingleNodeDeploymentReleaseTransition(journal) !== null
-    ) {
+    const transition = coordinator
+      ? getSingleNodeDeploymentReleaseTransition(journal)
+      : null;
+    const drainTarget =
+      transition?.kind === 'update' && transition.drain === true
+        ? transition.target.desired
+        : null;
+    if (transition !== null && drainTarget === null) {
       throw new Error(
         'Remote coordinator operations require a settled deployment release; recover the deployment update first.',
       );
@@ -574,6 +647,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
               'wharfie',
               'service',
               'status',
+              ...(drainTarget === null ? [] : ['--retained-transition']),
               '--json',
             ],
             stdin: null,
@@ -596,23 +670,40 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         'Remote application execution could not verify durable service status.',
       );
     }
+    let stopped;
     try {
-      const validateStatus = coordinator
-        ? validateSingleNodeRemoteServiceIdentity
-        : validateSingleNodeRemoteServiceStatus;
-      validateStatus(
-        decodeJsonObject(
-          serviceOutcome.stdout,
-          MAX_SERVICE_STATUS_BYTES,
-          'singleNodeRemoteExec service status',
-        ),
-        currentRelease.desired,
+      const status = decodeJsonObject(
+        serviceOutcome.stdout,
+        MAX_SERVICE_STATUS_BYTES,
+        'singleNodeRemoteExec service status',
       );
+      if (drainTarget !== null) {
+        validateSingleNodeRemoteDrainSource(
+          status,
+          currentRelease.desired,
+          drainTarget,
+        );
+      } else {
+        const validateStatus = coordinator
+          ? validateSingleNodeRemoteServiceIdentity
+          : validateSingleNodeRemoteServiceStatus;
+        validateStatus(status, currentRelease.desired);
+      }
+      stopped = isSingleNodeRemoteResidentStopped(status);
     } catch {
       throw new Error(
-        coordinator
-          ? 'Remote coordinator operation could not prove the exact installed release.'
-          : 'Remote application execution service is not the exact healthy active release.',
+        drainTarget !== null
+          ? 'Remote coordinator operation could not prove that the installed release is still the source of this pending drain. Use deployment recover to finish or abandon the update.'
+          : coordinator
+            ? 'Remote coordinator operation could not prove the exact installed release.'
+            : 'Remote application execution service is not the exact healthy active release.',
+      );
+    }
+    if (drainTarget !== null && !stopped) {
+      await assertPredecessorReplaced(
+        runRemoteArgv,
+        currentRelease,
+        predecessor,
       );
     }
 
@@ -747,7 +838,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         {
           ...input,
           journal,
-          argv: ['wharfie', 'coordinator', 'inspect', '--json'],
+          argv: [...COORDINATOR_INSPECT_ARGV],
         },
         true,
         null,
@@ -814,6 +905,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         true,
         bytes,
         COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
+        inspection.observedAuthority,
       );
       return validateCoordinatorAuthorityTakeoverReceipt(
         coordinatorDocument(

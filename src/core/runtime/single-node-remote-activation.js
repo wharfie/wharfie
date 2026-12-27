@@ -4,6 +4,7 @@ import { isIPv4 } from 'node:net';
 import { isAbsolute, normalize, posix } from 'node:path';
 import { setTimeout as sleepWithTimer } from 'node:timers/promises';
 
+import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
 import { createBoundedProcessRunner } from './bounded-process.js';
 import { assertArtifactId } from './artifact-record.js';
 import { sortCanonicalJsonValue } from './canonical-order.js';
@@ -777,23 +778,15 @@ function isDesiredRelease(value, desired) {
 }
 
 /**
- * Verify installed release authority independently of resident liveness.
- * Recovery may inspect and fence a crashed coordinator only while the same
- * immutable release, activation selection, and managed service remain proven.
- * Convergence also considers live service ownership: a killed resident can
- * retain matching ownership IDs after its socket disappears. Its conflict or
- * unknown decision cannot block explicit coordinator recovery. The decision's
- * desired release still binds the invoking SEA to the journal's artifact.
+ * Prove the installed and selected release. The activation is either settled
+ * on it, or still draining it for one exact pending target.
  * @param {Record<string, any>} status - Decoded service status.
- * @param {Readonly<Record<string, any>>} desired - Exact desired state.
- * @param {Readonly<Record<string, any>>} [invocation] - Verified wrapper used to inspect the selected release.
+ * @param {Readonly<Record<string, any>>} desired - Exact selected release.
+ * @param {Readonly<Record<string, any>>} invocation - Verified wrapper used to inspect the selected release.
+ * @param {Readonly<Record<string, any>> | null} drainTarget - Pending target, or null when settled.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
  */
-export function validateSingleNodeRemoteServiceIdentity(
-  status,
-  desired,
-  invocation = desired,
-) {
+function proveInstalledRelease(status, desired, invocation, drainTarget) {
   const unit = `wharfie-${desired.intent.appId}.service`;
   const wiring = status.wiring;
   const installation = status.installation;
@@ -828,8 +821,10 @@ export function validateSingleNodeRemoteServiceIdentity(
     runtime.artifactId !== desired.artifact.artifactId ||
     runtime.revisionId !== desired.artifact.revisionId ||
     !isObject(activation) ||
-    activation.phase !== 'ACTIVE' ||
-    !isDesiredRelease(activation.desired, desired) ||
+    (drainTarget === null
+      ? activation.phase !== 'ACTIVE'
+      : activation.phase !== 'QUIESCING' || activation.action !== 'update') ||
+    !isDesiredRelease(activation.desired, drainTarget ?? desired) ||
     !isDesiredRelease(activation.selected, desired) ||
     !isObject(integrity) ||
     integrity.status !== 'verified' ||
@@ -859,6 +854,80 @@ export function validateSingleNodeRemoteServiceIdentity(
     activeArtifactId: desired.artifact.artifactId,
     activeRevisionId: desired.artifact.revisionId,
   });
+}
+
+/**
+ * Verify installed release authority independently of resident liveness.
+ * Recovery may inspect and fence a crashed coordinator only while the same
+ * immutable release, activation selection, and managed service remain proven.
+ * Convergence also considers live service ownership: a killed resident can
+ * retain matching ownership IDs after its socket disappears. Its conflict or
+ * unknown decision cannot block explicit coordinator recovery. The decision's
+ * desired release still binds the invoking SEA to the journal's artifact.
+ * @param {Record<string, any>} status - Decoded service status.
+ * @param {Readonly<Record<string, any>>} desired - Exact desired state.
+ * @param {Readonly<Record<string, any>>} [invocation] - Verified wrapper used to inspect the selected release.
+ * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
+ */
+export function validateSingleNodeRemoteServiceIdentity(
+  status,
+  desired,
+  invocation = desired,
+) {
+  return proveInstalledRelease(status, desired, invocation, null);
+}
+
+/**
+ * Verify that the guest is still draining the committed source for the
+ * journal's exact target, before any change of selection. The closed admission
+ * and the activation must name one transition. This proves which release is
+ * draining, not that its resident died.
+ * @param {Record<string, any>} status - Status from the source's executable, with `--retained-transition`.
+ * @param {Readonly<Record<string, any>>} source - Committed release.
+ * @param {Readonly<Record<string, any>>} target - Pending `--drain` update target.
+ * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact draining source projection.
+ */
+export function validateSingleNodeRemoteDrainSource(status, source, target) {
+  const identity = proveInstalledRelease(status, source, source, target);
+  const { admission, retainedTransition } = status;
+  if (
+    !isObject(admission) ||
+    admission.state !== 'CLOSED' ||
+    !Number.isSafeInteger(admission.version) ||
+    admission.version < 1 ||
+    admission.revisionId !== source.artifact.revisionId ||
+    !isObject(admission.drain) ||
+    !isDesiredRelease(admission.drain.target, target) ||
+    !isObject(retainedTransition) ||
+    retainedTransition.pending !== admission.drain.transitionId ||
+    status.desiredConvergence.disposition === 'authorized'
+  ) {
+    throw new Error(
+      'Remote service status did not prove the exact pending managed drain.',
+    );
+  }
+  assertLocalApplicationActivationTransitionId(
+    admission.drain.transitionId,
+    'remote drain transition',
+  );
+  return identity;
+}
+
+/**
+ * Whether an identity-checked status proves that no resident is running.
+ * systemd retries a killed resident every few seconds, so an observation made
+ * during an attempt is not proof. Absent or unknown evidence is not either.
+ * @param {Record<string, any>} status - Status with proven release identity.
+ * @returns {boolean} - Whether systemd has no process and no session answers.
+ */
+export function isSingleNodeRemoteResidentStopped({ systemd, runtime }) {
+  return (
+    systemd.mainPid === 0 &&
+    (['inactive', 'failed'].includes(systemd.activeState) ||
+      (systemd.activeState === 'activating' &&
+        ['auto-restart', 'auto-restart-queued'].includes(systemd.subState))) &&
+    runtime.session === 'absent'
+  );
 }
 
 /**

@@ -6,7 +6,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
-import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
+import {
+  createCoordinatorAuthority,
+  createCoordinatorAuthorityToken,
+} from '../../../src/core/lib/db/tables/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
 import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import {
@@ -171,6 +174,8 @@ async function fixture(changed = false, initialTick = true) {
   let clock = 0;
   /** @type {ReturnType<typeof ledger.bindCoordinatorAuthority>} */
   let writer;
+  /** @type {import('../../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot} */
+  let held;
   /** @type {Readonly<Record<string, any>> | undefined} */
   let owner;
   /** @type {ReturnType<typeof createResidentScheduleObserver>} */
@@ -189,7 +194,7 @@ async function fixture(changed = false, initialTick = true) {
     listRuns: jest.fn(ledger.listRuns),
     getRun: jest.fn(ledger.getRun),
   };
-  const stopService = jest.fn(async () => {
+  const releaseOwner = async () => {
     if (!owner) return;
     const { serviceId, scopeId, principalId, sessionId, generation } = owner;
     await ownershipStore.releaseOwnership({
@@ -200,38 +205,48 @@ async function fixture(changed = false, initialTick = true) {
       generation,
     });
     owner = undefined;
+  };
+  const stopService = jest.fn(async () => {
+    if (!owner) return;
+    await authority.release({
+      authority: createCoordinatorAuthorityToken(held),
+      requestId: `release:${held.coordinatorId}`,
+    });
+    await releaseOwner();
   });
   const start = async () => {
     if (owner) throw new Error('overlapping writers');
     const { revisionId, artifactId } = selected.release;
     await checkLocalWorkerSelection(ledger, control, { appId, revisionId });
-    const prior = await authority.get({ appId });
     const sessionId = createLedgerServiceSessionId();
+    const serviceId = createLedgerServiceId({ appId });
     owner = (
       await ownershipStore.claimOwnership({
-        serviceId: createLedgerServiceId({ appId }),
+        serviceId,
         appId,
         scopeId: 'test',
         principalId: 'local',
         sessionId,
         ownerKind: 'resident',
-        expected: null,
+        // A killed resident leaves its ownership record behind.
+        expected: await ownershipStore.getOwnership({ serviceId }),
         claimedAt: 10,
       })
     ).ownership;
-    const request = {
-      appId,
-      coordinatorId: sessionId,
-      requestId: `acquire:${sessionId}`,
-    };
-    const acquired = prior
-      ? await authority.takeover({
-          ...request,
-          observedAuthority: prior,
-          confirmAuthorityReplacement: true,
+    // A resident never takes over an ACTIVE predecessor by itself.
+    held = (
+      await authority
+        .acquire({
+          appId,
+          coordinatorId: sessionId,
+          requestId: `acquire:${sessionId}`,
         })
-      : await authority.acquire(request);
-    writer = ledger.bindCoordinatorAuthority(acquired.authority);
+        .catch(async (error) => {
+          await releaseOwner();
+          throw error;
+        })
+    ).authority;
+    writer = ledger.bindCoordinatorAuthority(held);
     observer = createResidentScheduleObserver({
       ledger: writer,
       ownership: owner,
@@ -413,10 +428,15 @@ async function fixture(changed = false, initialTick = true) {
     activation,
     barrier,
     schedules,
+    authority,
     writer: () => writer,
     restart: async () => {
       await stopService();
       await start();
+    },
+    // SIGKILL: no authority or ownership release, and no graceful stop.
+    kill: () => {
+      owner = undefined;
     },
   };
 }
@@ -590,6 +610,99 @@ it('gives accepted work its whole wait when a retry has to start A slowly', asyn
   });
   expect(onFastRetry).toHaveBeenCalledTimes(3);
 });
+
+it.each(/** @type {const} */ (['abandon', 'continue']))(
+  'lets the operator %s a drain after an inspected takeover of its killed source, and not before',
+  async (choice) => {
+    const h = await fixture();
+    const { run } = await h.signalWait('accepted');
+    const drainFrom = (/** @type {typeof h.a} */ release) =>
+      h.run(
+        release,
+        false,
+        undefined,
+        (release === h.a ? h.b : h.a).release.artifactId,
+      );
+    const signal = async (/** @type {ReturnType<typeof h.writer>} */ writer) =>
+      await deliverWorkflowLedgerSignal({
+        ledger: writer,
+        appId,
+        runId: run.runId,
+        signalId: 'resume',
+        deliveryId: 'yes',
+        payload: {},
+      });
+    await expect(drainFrom(h.b)).resolves.toMatchObject({
+      reason: 'drain-timeout',
+    });
+    const activation = await h.activation.get({ appId });
+    const closed = await h.barrier.get({ appId });
+    const killedWriter = h.writer();
+    h.kill();
+
+    // The timeout authorized nothing. Neither release can start A, and a
+    // failed attempt leaves the drain and the dead authority as they were.
+    const predecessor = await h.authority.get({ appId });
+    for (const attempt of [
+      () => drainFrom(h.a),
+      () => h.run(h.a, true),
+      () => drainFrom(h.b),
+      () => h.run(h.b, true),
+    ]) {
+      await expect(attempt()).rejects.toThrow(/explicitly taken over/);
+    }
+    expect(await h.authority.get({ appId })).toEqual(predecessor);
+
+    const { authority } = await h.authority.takeover({
+      appId,
+      coordinatorId: 'operator',
+      requestId: 'operator-takeover',
+      observedAuthority: predecessor,
+      confirmAuthorityReplacement: true,
+    });
+    await h.authority.release({
+      authority: createCoordinatorAuthorityToken(authority),
+      requestId: 'operator-release',
+    });
+    // Takeover replaces the dead writer only. The drain is still pending.
+    expect(await h.activation.get({ appId })).toEqual(activation);
+    expect(await h.barrier.get({ appId })).toEqual(closed);
+    await expect(signal(killedWriter)).rejects.toThrow();
+
+    if (choice === 'abandon') {
+      await expect(drainFrom(h.a)).resolves.toMatchObject({
+        requestStatus: 'fulfilled',
+        activation: {
+          selected: h.a.release,
+          lastTransition: { outcome: 'source-retained' },
+        },
+      });
+      expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
+        h.a.release.revisionId,
+      );
+      await expect(h.signalWait('after')).resolves.toMatchObject({
+        applied: true,
+      });
+      await expect(signal(h.writer())).resolves.toMatchObject({
+        run: { revisionId: h.a.release.revisionId, status: 'COMPLETED' },
+      });
+      return;
+    }
+    await expect(drainFrom(h.b)).resolves.toMatchObject({
+      requestStatus: 'pending',
+      reason: 'drain-timeout',
+      quiescence: { blockerCount: 1 },
+    });
+    expect(h.stopService).not.toHaveBeenCalled();
+    await signal(h.writer());
+    await expect(drainFrom(h.b)).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      settledOutcome: 'target-active',
+      activation: { selected: h.b.release, rollbackCandidate: h.a.release },
+    });
+    expect((await h.ledger.getRun(run.runId))?.status).toBe('COMPLETED');
+  },
+);
 
 it('restarts A even when the first scan uses the entire wait, without renewing the wait', async () => {
   const h = await fixture();
