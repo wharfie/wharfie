@@ -1900,6 +1900,14 @@ export async function runLocalResidentActivityService(
           coordinatorId: owner.sessionId,
           ledger,
           context: controlContext,
+          ...(foregroundRunId === undefined
+            ? {
+                residentRelease: {
+                  revisionId: binding.identity.revisionId,
+                  artifactId,
+                },
+              }
+            : {}),
           ...(predecessor ? { predecessor } : {}),
           handler: async (boundLedger, authority) => {
             if (signal?.aborted) return Object.freeze({ processed: 0 });

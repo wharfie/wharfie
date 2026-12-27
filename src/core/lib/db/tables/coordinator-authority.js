@@ -812,7 +812,7 @@ export async function assertCoordinatorAuthorityCurrent(options) {
  * Create the explicit manual-failover coordinator authority store. Heartbeats
  * are diagnostic only. Nothing in this module infers authority from time,
  * heartbeat age, process liveness, or message delivery.
- * @param {{db: import('../base.js').DBClient, tableName: string}} options - Durable table dependencies.
+ * @param {{db: import('../base.js').DBClient, tableName: string, acquisitionFence?: import('../base.js').TransactionConditionCheck}} options - Durable table dependencies and optional local writer admission.
  * @returns {CoordinatorAuthorityStore} - Strict authority state-machine operations.
  */
 export function createCoordinatorAuthority(options) {
@@ -830,6 +830,7 @@ export function createCoordinatorAuthority(options) {
   }
   const db = options.db;
   const tableName = options.tableName.trim();
+  const acquisitionFence = options.acquisitionFence;
 
   /**
    * @param {string} appId - Application identity.
@@ -903,6 +904,11 @@ export function createCoordinatorAuthority(options) {
     try {
       await db.transactionWrite({
         tableName,
+        ...(acquisitionFence &&
+        (action === CoordinatorAuthorityAction.ACQUIRE ||
+          action === CoordinatorAuthorityAction.TAKEOVER)
+          ? { conditionChecks: [acquisitionFence] }
+          : {}),
         putRequests: [
           {
             keyName: KEY_NAME,

@@ -43,6 +43,10 @@ import {
 } from '../../../src/core/runtime/application-revision.js';
 import { createLocalWriterFence } from '../../../src/core/runtime/local-writer-fence.js';
 import {
+  withExecutionLedgerCoordinatorAuthority,
+  withLocalLedgerServiceMutationOwnership,
+} from '../../../src/core/runtime/operator/execution-ledger-store.js';
+import {
   changeLocalAdmission,
   checkLocalWorkerSelection,
 } from '../../../src/core/runtime/services/local-admission.js';
@@ -417,6 +421,14 @@ async function fixture(changed = false, initialTick = true) {
   };
   return {
     db,
+    context: {
+      ...control,
+      adapterName: /** @type {const} */ ('lmdb'),
+      readOnly: false,
+      controlPath: root,
+      sessionPath: root,
+    },
+    selected: () => selected.release,
     a,
     b,
     run,
@@ -541,6 +553,138 @@ it('fences a new acquisition between the authority read and the quiescence trans
     selected: h.a.release,
   });
   await h.takeover(retained);
+  await expect(h.run(h.b, true)).resolves.toMatchObject({
+    settledOutcome: 'target-active',
+  });
+});
+
+it('closes manual ownership and coordinator admission across QUIESCENT and resumed selection', async () => {
+  const h = await fixture();
+  const commit = h.db.transactionWrite.bind(h.db);
+  let interrupted = false;
+  jest.spyOn(h.db, 'transactionWrite').mockImplementation(async (request) => {
+    const result = await commit(request);
+    if (
+      !interrupted &&
+      request.putRequests?.some((p) => p.record.phase === 'QUIESCENT')
+    ) {
+      interrupted = true;
+      throw new Error('crash after QUIESCENT');
+    }
+    return result;
+  });
+  await expect(h.run()).rejects.toThrow(/crash after QUIESCENT/);
+  const current = await h.activation.get({ appId });
+  expect(current?.phase).toBe('QUIESCENT');
+  const handler = jest.fn(async () => {});
+  await expect(
+    withLocalLedgerServiceMutationOwnership({
+      appId,
+      context: h.context,
+      handler,
+    }),
+  ).rejects.toThrow(/writer acquisition/);
+  await expect(
+    withExecutionLedgerCoordinatorAuthority({
+      appId,
+      coordinatorId: 'delayed-manual',
+      context: h.context,
+      ledger: h.ledger,
+      handler,
+    }),
+  ).rejects.toThrow(/writer acquisition/);
+  expect(handler).not.toHaveBeenCalled();
+  // Simulate a previously deployed owner that bypassed the new admission
+  // checks and died with ACTIVE authority after committing QUIESCENT.
+  const { authority } = await h.authority.acquire({
+    appId,
+    coordinatorId: 'legacy-writer',
+    requestId: 'legacy-acquire',
+  });
+  await expect(h.run(h.b, true)).rejects.toThrow(
+    /still holds coordinator authority/,
+  );
+  expect(h.selected()).toEqual(h.a.release);
+  expect(await h.activation.get({ appId })).toEqual(current);
+  expect(await h.authority.get({ appId })).toEqual(authority);
+  await h.takeover(authority);
+  await expect(h.run(h.b, true)).resolves.toMatchObject({
+    settledOutcome: 'target-active',
+  });
+});
+
+it('refuses both a delayed A resident and manual work while B is activating', async () => {
+  const h = await fixture();
+  const commit = h.db.transactionWrite.bind(h.db);
+  const handler = jest.fn(async () => {});
+  const acquire = {
+    appId,
+    coordinatorId: 'late',
+    ledger: h.ledger,
+    context: h.context,
+    handler,
+  };
+  let checked = false;
+  jest.spyOn(h.db, 'transactionWrite').mockImplementation(async (request) => {
+    const result = await commit(request);
+    if (request.putRequests?.some((p) => p.record.phase === 'ACTIVATING')) {
+      checked = true;
+      const before = await h.authority.get({ appId });
+      await expect(
+        withExecutionLedgerCoordinatorAuthority(acquire),
+      ).rejects.toThrow(/writer acquisition/);
+      await expect(
+        withExecutionLedgerCoordinatorAuthority({
+          ...acquire,
+          residentRelease: h.a.release,
+        }),
+      ).rejects.toThrow(/service-start/);
+      expect(await h.authority.get({ appId })).toEqual(before);
+    }
+    return result;
+  });
+  await expect(h.run()).resolves.toMatchObject({
+    settledOutcome: 'target-active',
+  });
+  expect(checked).toBe(true);
+  expect(handler).not.toHaveBeenCalled();
+});
+
+it('blocks a delayed local acquire at commit even if it started before the stop barrier', async () => {
+  const h = await fixture();
+  const commit = h.db.transactionWrite.bind(h.db);
+  const handler = jest.fn(async () => {});
+  let raced = false;
+  jest.spyOn(h.db, 'transactionWrite').mockImplementation(async (request) => {
+    if (
+      !raced &&
+      request.putRequests?.some((p) => p.record.phase === 'QUIESCENT')
+    ) {
+      raced = true;
+      const before = await h.authority.get({ appId });
+      jest
+        .spyOn(h.db, 'transactionWrite')
+        .mockImplementationOnce(async (pending) => {
+          await commit(request);
+          return await commit(pending);
+        });
+      await expect(
+        withExecutionLedgerCoordinatorAuthority({
+          appId,
+          coordinatorId: 'delayed-manual',
+          context: h.context,
+          ledger: h.ledger,
+          handler,
+        }),
+      ).rejects.toThrow(/predecessor race/);
+      expect(await h.authority.get({ appId })).toEqual(before);
+      throw new Error('interrupted at barrier');
+    }
+    return await commit(request);
+  });
+  await expect(h.run()).rejects.toThrow(/interrupted at barrier/);
+  expect(handler).not.toHaveBeenCalled();
+  expect(h.selected()).toEqual(h.a.release);
   await expect(h.run(h.b, true)).resolves.toMatchObject({
     settledOutcome: 'target-active',
   });

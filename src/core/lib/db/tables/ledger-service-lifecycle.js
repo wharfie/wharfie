@@ -22,7 +22,10 @@ import {
   assertCoordinatorAuthorityCurrent,
   createCoordinatorAuthorityFence,
 } from './coordinator-authority.js';
-import { getLocalApplicationServiceStartFence } from './local-application-activation.js';
+import {
+  getLocalApplicationServiceStartFence,
+  getLocalApplicationWriterFence,
+} from './local-application-activation.js';
 
 /**
  * One lifecycle record is intentionally colocated with execution-ledger data,
@@ -1388,9 +1391,16 @@ export function createLedgerServiceOwnership({
       claimedAt: options.claimedAt,
       updatedAt: options.claimedAt,
     });
+    const selection = await getLocalApplicationWriterFence({
+      db,
+      tableName: resolvedTableName,
+      appId: options.appId,
+      resident: options.ownerKind === LedgerServiceOwnerKind.RESIDENT,
+    });
     try {
       await db.transactionWrite({
         tableName: resolvedTableName,
+        conditionChecks: [selection],
         putRequests: [
           {
             keyName: KEY_NAME,

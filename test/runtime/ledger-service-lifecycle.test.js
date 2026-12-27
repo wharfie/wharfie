@@ -914,6 +914,17 @@ describe('ledger service lifecycle', () => {
     });
     expect(racingDb.transactionWrite).toHaveBeenCalledWith({
       tableName: 'execution-ledger-v3',
+      conditionChecks: [
+        {
+          keyName: 'run_id',
+          keyValue: expect.stringMatching(/^wlap_[A-Za-z0-9_-]{43}$/),
+          sortKeyName: 'sort_key',
+          sortKeyValue: 'local-application/v1/activation',
+          conditions: [
+            { conditionType: 'NOT_EXISTS', propertyName: 'sort_key' },
+          ],
+        },
+      ],
       putRequests: [
         expect.objectContaining({
           keyName: 'run_id',

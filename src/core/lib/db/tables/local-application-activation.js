@@ -791,10 +791,8 @@ export function createLocalApplicationActivation({
   }
 
   /**
-   * A stopped resident can still hold authority after SIGKILL. Leaving
-   * QUIESCING would disable both source restart and remote fenced recovery.
-   * Compare the observed release (or absence) in the selection barrier write:
-   * even an acquisition racing the final scan must prevent the switch.
+   * A stopped resident can still hold authority after SIGKILL. Compare the
+   * exact release (or absence) through every selection barrier write.
    * @param {string} appId - Application.
    * @returns {Promise<import('../base.js').TransactionConditionCheck>}
    */
@@ -828,7 +826,11 @@ export function createLocalApplicationActivation({
   async function write(appId, current, record, checks = []) {
     normalizeStorageRecord(record, appId);
     const stopFence =
-      (record.phase === LocalApplicationActivationPhase.QUIESCENT &&
+      ([
+        LocalApplicationActivationPhase.QUIESCENT,
+        LocalApplicationActivationPhase.SELECTED,
+        LocalApplicationActivationPhase.ACTIVATING,
+      ].includes(record.phase) &&
         record.transition_action !==
           LocalApplicationActivationAction.INSTALL) ||
       (record.unhealthy_rollback_id &&
@@ -1174,6 +1176,24 @@ export function createLocalApplicationActivation({
         context.timestamp,
       ),
     );
+  }
+
+  /**
+   * Check before touching the physical selector, including on recovery of a
+   * QUIESCENT row left by an older binary. markSelected repeats the CAS.
+   * @param {{appId:string,transitionId:string}} input - Pending operation.
+   */
+  async function assertCanSelect(input) {
+    const { snapshot } = await currentTransition(input, 'assertCanSelect');
+    if (
+      snapshot.phase !== LocalApplicationActivationPhase.QUIESCENT ||
+      snapshot.transition?.transitionId !== input.transitionId
+    )
+      throw new LocalApplicationActivationConflictError(
+        input.appId,
+        'stale selection',
+      );
+    if (snapshot.transition.source) await stoppedCoordinatorFence(input.appId);
   }
 
   /** @param {{appId: string, transitionId: string, destination: 'source'|'target', observedAt?: number}} input - Selection. @returns {Promise<Record<string, any>>} - Activation result. */
@@ -1532,6 +1552,7 @@ export function createLocalApplicationActivation({
     replaceInstall,
     beginChange,
     markQuiescent,
+    assertCanSelect,
     markSelected,
     markActivating,
     beginSourceRestore,
@@ -1566,6 +1587,28 @@ function createAdmissionFence(appId, record) {
   for (const condition of conditionCheck.conditions) Object.freeze(condition);
   Object.freeze(conditionCheck.conditions);
   return Object.freeze(conditionCheck);
+}
+
+/**
+ * No local writer may enter the stop/selector gap. A manual command has no
+ * selected-service start proof, so it must also wait through ACTIVATING.
+ * Check both ownership and authority: a caller may pause between those steps.
+ * @param {{db:import('../base.js').DBClient,tableName:string,appId:string,resident:boolean}} input - Local writer.
+ */
+export async function getLocalApplicationWriterFence(input) {
+  const record = await readStored(input.db, input.tableName, input.appId);
+  if (
+    record &&
+    (record.phase === LocalApplicationActivationPhase.QUIESCENT ||
+      record.phase === LocalApplicationActivationPhase.SELECTED ||
+      (!input.resident &&
+        record.phase === LocalApplicationActivationPhase.ACTIVATING))
+  )
+    throw new LocalApplicationActivationConflictError(
+      input.appId,
+      'local writer acquisition is closed during service selection',
+    );
+  return createAdmissionFence(input.appId, record);
 }
 
 /** @param {{db: import('../base.js').DBClient, tableName: string, appId: string, revisionId: string}} input - Run admission request. @returns {Promise<Readonly<import('../base.js').TransactionConditionCheck>>} - Same-transaction run fence. */

@@ -53,6 +53,7 @@ const ACTIVATION_METHODS = [
   'replaceInstall',
   'beginChange',
   'markQuiescent',
+  'assertCanSelect',
   'markSelected',
   'markActivating',
   'beginSourceRestore',
@@ -632,6 +633,10 @@ export function createLocalApplicationSystemdActivation(options) {
           previous,
           destination,
           action: current.transition.action,
+          transitionId: current.transition.transitionId,
+        });
+        await activationStore.assertCanSelect({
+          appId,
           transitionId: current.transition.transitionId,
         });
         await options.selectRelease(projection);
