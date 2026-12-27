@@ -54,6 +54,8 @@ import {
   LOCAL_OWNER_COMMAND_MAX_TIMEOUT_MS,
 } from '../../../src/core/runtime/operator/local-owner-command.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../../src/core/runtime/operator/execution-ledger-operator.js';
+import { projectExecutionLedgerRunOutput } from '../../../src/core/runtime/operator/execution-ledger-run-output-command.js';
+import { createExecutionLedgerOperatorView } from '../../../src/core/runtime/operator/execution-ledger-view.js';
 import {
   RESIDENT_ACTIVITY_READY_WORK_LIMIT,
   RESIDENT_ACTIVITY_SUBMIT_COMMAND,
@@ -1438,9 +1440,10 @@ describe('resident activity worker', () => {
     const harness = makeHarness(execution);
     const { appId, revisionId } = harness;
     const root = mkdtempSync(join(tmpdir(), 'wharfie-timer-isolation-'));
-    const db = createVanillaDB({ path: join(root, 'control') });
-    try {
-      const ledger = createExecutionLedger({
+    const path = join(root, 'control');
+    let db = createVanillaDB({ path });
+    const openLedger = () =>
+      createExecutionLedger({
         db,
         tableName: 'resident-timer',
         payloadStore: createLocalExecutionPayloadStore({
@@ -1448,6 +1451,8 @@ describe('resident activity worker', () => {
           storeId: 'resident-timer',
         }),
       });
+    try {
+      const ledger = openLedger();
       const room =
         WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES -
         Buffer.byteLength(
@@ -1498,11 +1503,31 @@ describe('resident activity worker', () => {
       expect(dispatch).toHaveBeenCalledWith(
         expect.objectContaining({ runId: valid }),
       );
-      await expect(ledger.rebuildRun(invalid)).resolves.toMatchObject({
+      // Reopen from disk and check the same projections as inspect and output.
+      await db.close();
+      db = createVanillaDB({ path, readOnly: true });
+      const reopened = openLedger();
+      const view = await reopened.rebuildRun(invalid);
+      if (!view) throw new Error('Missing failed run after reopen.');
+      expect(createExecutionLedgerOperatorView(view)).toMatchObject({
         run: { status: RunStatus.FAILED },
+        workflowCursor: {
+          disposition: 'TIMER_SUCCESSOR_FAILED',
+          stepId: 'pause',
+        },
         invocations: [],
         attempts: [],
         timers: [{ status: 'FIRED' }],
+      });
+      const request = { appId, runId: invalid };
+      const output = await reopened.readRunOutput(request);
+      expect(projectExecutionLedgerRunOutput(output, request)).toMatchObject({
+        terminal: {
+          error: {
+            code: 'workflow-timer-successor-failed',
+            details: { stepId: 'send' },
+          },
+        },
       });
     } finally {
       await db.close();

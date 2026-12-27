@@ -66,6 +66,28 @@ and the [remote recovery guide](remote-recovery.md).
   catch-up exceeded 366 days; a null `next` means no match within the search
   window. Calendar times exclude login triggers.
 
+## When the activity after a timer is too large
+
+If the next activity's input and caller metadata together exceed 983,040
+encoded JSON bytes, the timer fires but the activity never starts. Only
+that run fails. The worker continues other work and handles existing timer
+waits the same way after upgrade.
+
+```sh
+./my-app wharfie inspect --run-id "$RUN_ID" --json
+./my-app wharfie output --run-id "$RUN_ID" --confirm-sensitive-output --json
+```
+
+In `inspect`, `run.status` is `FAILED` and `workflowCursor.disposition` is
+`TIMER_SUCCESSOR_FAILED`. The cursor names the fired timer. In `output`,
+`terminal.error.details.stepId` names the step that could not start and
+`terminal.error.message` explains why. Keep this output private: it includes
+unredacted step results.
+
+**Rollback:** Older binaries cannot read a retained `TIMER_SUCCESSOR_FAILED`
+cursor. Use a compatible build for both the worker and operator commands
+when rolling back against this store.
+
 ## Automate a read
 
 `--json` emits one `wharfie.operator-status` document, `schemaVersion: 1`,
