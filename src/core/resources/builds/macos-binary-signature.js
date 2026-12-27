@@ -1,12 +1,19 @@
-import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { promises } from 'node:fs';
+import { lstatSync, promises, rmdirSync } from 'node:fs';
 
 import { execFileOutput, runCmd } from '../../lib/cmd.js';
 import { assertLogicalId } from '../../runtime/logical-id.js';
 import BaseResource from '../base-resource.js';
-import { writePrivateBuildFile } from './lib/private-build-file.js';
+import {
+  removePrivateBuildFile,
+  writePrivateBuildFile,
+} from './lib/private-build-file.js';
+import {
+  assertSigningFile,
+  digestSigningFile,
+  signingFileIdentity,
+} from './lib/sea-signing-file.js';
 import {
   getMacOSSigningCredentials,
   setMacOSSigningCredentials,
@@ -20,13 +27,27 @@ const CODE_SIGNING_IDENTIFIER_PREFIX = 'io.wharfie.sea.sha256.';
  * Derive a stable codesign identifier from the exact unsigned SEA bytes.
  * This prevents codesign from falling back to the private build filename,
  * whose random suffix is intentionally not part of artifact identity.
- * @param {Buffer | Uint8Array} bytes - Exact unsigned SEA bytes.
+ * @param {string} digest - Base64url SHA-256 of the exact unsigned SEA bytes.
  * @returns {string} - Stable reverse-DNS-style codesign identifier.
  */
-function createCodeSigningIdentifier(bytes) {
-  return `${CODE_SIGNING_IDENTIFIER_PREFIX}${createHash('sha256')
-    .update(bytes)
-    .digest('hex')}`;
+function createCodeSigningIdentifier(digest) {
+  return `${CODE_SIGNING_IDENTIFIER_PREFIX}${Buffer.from(digest, 'base64url').toString('hex')}`;
+}
+
+/**
+ * @param {string} directory - Private staging directory.
+ * @param {import('node:fs').BigIntStats} owner - Identity at creation.
+ * @returns {boolean} - Whether the attempt still owns this directory.
+ */
+function ownsStagingDirectory(directory, owner) {
+  const current = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+  return (
+    current !== undefined &&
+    current.isDirectory() &&
+    current.dev === owner.dev &&
+    current.ino === owner.ino &&
+    current.birthtimeNs === owner.birthtimeNs
+  );
 }
 
 /**
@@ -264,11 +285,13 @@ class MacOSBinarySignature extends BaseResource {
         'macOS signing binaryPath does not match its SEA build generation.',
       );
     }
-    const original = await promises.lstat(binaryPath, { bigint: true });
-    if (!original.isFile()) {
-      throw new Error('macOS signing requires a regular SEA binary.');
-    }
-    const beforeSigningBytes = await promises.readFile(binaryPath);
+    const original = signingFileIdentity(binaryPath);
+    const beforeSigningBytes = Buffer.allocUnsafe(Number(original.size));
+    const unsignedDigest = await digestSigningFile(
+      binaryPath,
+      original,
+      beforeSigningBytes,
+    );
     const evidence =
       generationBuild.getSuccessfulBuildEvidence(beforeSigningBytes);
     if (evidence.signing.mode !== 'unsigned') {
@@ -279,13 +302,7 @@ class MacOSBinarySignature extends BaseResource {
     if (identityHash) assertLogicalId(appId, 'macOS signing appId');
     const codeSigningIdentifier = identityHash
       ? `io.wharfie.app.${appId}`
-      : createCodeSigningIdentifier(beforeSigningBytes);
-    // A signer can modify its input even when it fails. Stage the authenticated
-    // bytes (never reopen the source to copy it) on the destination filesystem.
-    const stagedPath = join(
-      dirname(binaryPath),
-      `.wharfie-sign-${randomUUID()}`,
-    );
+      : createCodeSigningIdentifier(unsignedDigest);
     const signingDir = await promises.mkdtemp(
       join(tmpdir(), 'wharfie-macos-signing-'),
     );
@@ -298,9 +315,9 @@ class MacOSBinarySignature extends BaseResource {
     const signingErrors = [];
     /** @type {{mode: 'ad-hoc'} | {mode: 'identity', signer: string} | undefined} */
     let signingResult;
-    let staged = false;
-    /** @type {import('node:fs').BigIntStats | undefined} */
-    let signed;
+    /** @type {{directory: string, owner: import('node:fs').BigIntStats, path: string, file?: import('node:fs').BigIntStats} | undefined} */
+    let stage;
+    let verifiedDigest;
     try {
       await promises.chmod(signingDir, 0o700);
       await this.writeEntitlements(entitlementsPath);
@@ -319,36 +336,70 @@ class MacOSBinarySignature extends BaseResource {
               hasSigningCredentials ? keychainPath : undefined,
             )
           : undefined;
-      await writePrivateBuildFile(stagedPath, beforeSigningBytes, 0o700);
-      staged = true;
-      await runCmd('codesign', [
-        '--force',
-        '--deep',
-        '--verify',
-        '--options',
-        'runtime',
-        '--identifier',
-        codeSigningIdentifier,
-        '--sign',
-        identity?.hash ?? '-',
-        '--entitlements',
-        entitlementsPath,
-        ...(hasSigningCredentials ? ['--keychain', keychainPath] : []),
+      // codesign can replace its input inode, even on a failing exit. Give
+      // each invocation its own private directory on the destination volume.
+      const directory = await promises.mkdtemp(
+        join(dirname(binaryPath), '.wharfie-sign-'),
+      );
+      const stagedPath = join(directory, 'executable');
+      const owner = lstatSync(directory, { bigint: true });
+      stage = { directory, owner, path: stagedPath };
+      await promises.chmod(directory, 0o700);
+      const staged = await writePrivateBuildFile(
         stagedPath,
-      ]);
-      signed = await promises.lstat(stagedPath, { bigint: true });
-      if (!signed.isFile()) {
-        throw new Error('macOS signing did not produce a regular SEA binary.');
+        beforeSigningBytes,
+        0o700,
+      );
+      stage.file = staged;
+      if (
+        (await digestSigningFile(stagedPath, staged)) !== unsignedDigest ||
+        !ownsStagingDirectory(directory, owner)
+      ) {
+        throw new Error('Staged SEA file changed before macOS signing.');
       }
-      if (identityHash) {
-        // Check the actual signature before advancing the build evidence.
+      assertSigningFile(stagedPath, staged);
+      try {
         await runCmd('codesign', [
+          '--force',
+          '--deep',
           '--verify',
-          '--strict',
-          `-R=identifier "${codeSigningIdentifier}" and certificate leaf = H"${identityHash}"`,
+          '--options',
+          'runtime',
+          '--identifier',
+          codeSigningIdentifier,
+          '--sign',
+          identity?.hash ?? '-',
+          '--entitlements',
+          entitlementsPath,
+          ...(hasSigningCredentials ? ['--keychain', keychainPath] : []),
           stagedPath,
         ]);
+      } catch (error) {
+        // Only the signer is allowed to replace the file. Capture its failed
+        // output now, before any asynchronous credential cleanup.
+        try {
+          if (ownsStagingDirectory(directory, owner)) {
+            stage.file = signingFileIdentity(stagedPath);
+          }
+        } catch {
+          // A missing or non-regular output is not ours to unlink.
+        }
+        throw error;
       }
+      if (!ownsStagingDirectory(directory, owner)) {
+        throw new Error('SEA staging directory changed during macOS signing.');
+      }
+      const signed = signingFileIdentity(stagedPath);
+      stage.file = signed;
+      verifiedDigest = await digestSigningFile(stagedPath, signed);
+      assertSigningFile(stagedPath, signed);
+      await runCmd('codesign', [
+        '--verify',
+        '--strict',
+        `-R=identifier "${codeSigningIdentifier}"${identity ? ` and certificate leaf = H"${identity.hash}"` : ''}`,
+        stagedPath,
+      ]);
+      assertSigningFile(stagedPath, signed);
       signingResult = identity
         ? { mode: 'identity', signer: `${identity.name} [${identity.hash}]` }
         : { mode: 'ad-hoc' };
@@ -377,31 +428,59 @@ class MacOSBinarySignature extends BaseResource {
     }
 
     // Credential cleanup is part of the attempt. Commit only after it succeeds.
-    if (signingResult && signed && cleanupErrors.length === 0) {
+    if (
+      signingResult &&
+      stage?.file &&
+      verifiedDigest &&
+      cleanupErrors.length === 0
+    ) {
       try {
         await generationBuild.advanceSuccessfulBuildEvidence(
           beforeSigningBytes,
           signingResult,
-          { binaryPath, stagedPath, original, signed },
+          {
+            binaryPath,
+            stagedPath: stage.path,
+            original,
+            signed: stage.file,
+            verifiedDigest,
+          },
         );
-        staged = false;
+        stage.file = undefined;
       } catch (error) {
         signingErrors.push(error);
       }
     }
-    if (staged) {
+    if (stage) {
       try {
-        await promises.rm(stagedPath, { force: true });
-      } catch {
-        cleanupErrors.push(
-          new Error('Failed to remove the staged macOS executable.'),
-        );
+        if (ownsStagingDirectory(stage.directory, stage.owner)) {
+          if (stage.file) removePrivateBuildFile(stage.path, stage.file);
+          // Never recursively delete unexpected files or a replacement.
+          rmdirSync(stage.directory);
+        }
+      } catch (error) {
+        if (signingErrors.length || cleanupErrors.length) {
+          cleanupErrors.push(
+            new Error('Failed to remove the macOS staging directory.', {
+              cause: error,
+            }),
+          );
+        } else {
+          // The signature and evidence have already committed. Retrying would
+          // attempt to sign that same generation a second time.
+          console.warn(
+            'Could not remove the empty macOS staging directory.',
+            error,
+          );
+        }
       }
     }
     if (signingErrors.length > 0 && cleanupErrors.length > 0) {
+      const primary = signingErrors[0];
       throw new AggregateError(
         [...signingErrors, ...cleanupErrors],
-        'macOS signing failed and temporary credential cleanup was incomplete.',
+        `macOS signing failed and temporary cleanup was incomplete: ${primary instanceof Error ? primary.message : String(primary)}`,
+        { cause: primary },
       );
     }
     if (signingErrors.length > 0) throw signingErrors[0];
