@@ -330,6 +330,16 @@ describe('MCP server', () => {
       const mcp = await withLocalAppStorageLayout(layout, () =>
         connect(() => createMcpServer(execution, inFlight)),
       );
+      // The SDK can abort before sending. Wait until the server has queued
+      // all five calls so cancellation exercises the admission queue.
+      const queued = new Promise((resolve) => {
+        const add = inFlight.add.bind(inFlight);
+        jest.spyOn(inFlight, 'add').mockImplementation((request) => {
+          add(request);
+          if (inFlight.size === 5) resolve(undefined);
+          return inFlight;
+        });
+      });
       /** @param {AbortSignal} [signal] - Client cancellation. */
       const call = (signal) =>
         mcp.callTool(
@@ -342,6 +352,7 @@ describe('MCP server', () => {
         () => 'answered',
         () => 'cancelled',
       );
+      await queued;
       controller.abort();
       await expect(cancelled).resolves.toBe('cancelled');
       const receipts = (await admitted).map(
@@ -352,6 +363,7 @@ describe('MCP server', () => {
       );
       await Promise.allSettled(inFlight);
       expect(receipts).toEqual(Array(4).fill(expect.any(String)));
+      expect(new Set(receipts).size).toBe(4);
       const { items } = await withLocalAppStorageLayout(layout, () =>
         withExecutionLedger((ledger) =>
           ledger.listRuns({ appId: manifest.app.id }),

@@ -60,7 +60,8 @@ try {
   /** @type {Error[]} */
   const errors = [];
   client.onerror = (error) => errors.push(error);
-  let runId;
+  /** @type {string[]} */
+  const runIds = [];
   try {
     await client.connect(transport);
     assert.deepEqual(client.getServerVersion(), {
@@ -110,8 +111,11 @@ try {
       /recipient is blank|Preparing a greeting/,
     );
 
-    const [hello, queued] = await Promise.all([
+    // With no resident worker, two simultaneous starts must still persist
+    // distinct runs, even when the arguments are identical.
+    const [hello, ...queued] = await Promise.all([
       call('hello', { name: 'Ada' }),
+      call('queue-hello', { name: 'Grace' }),
       call('queue-hello', { name: 'Grace' }),
     ]);
     assert.deepEqual(hello.structuredContent, { message: 'Hello, Ada!' });
@@ -120,15 +124,19 @@ try {
       JSON.parse(hello.content[0].text),
       hello.structuredContent,
     );
-    assert.equal(queued.content[0].type, 'text');
-    /** @type {Record<string, unknown>} */
-    const receipt = JSON.parse(queued.content[0].text);
-    assert.deepEqual(receipt, queued.structuredContent);
-    assert.equal(receipt.kind, 'wharfie.execution-ledger.workflow-start');
-    assert.equal(receipt.workflowId, 'save-greeting');
-    assert.equal(receipt.revisionId, build.revisionId);
-    assert.ok(typeof receipt.runId === 'string' && receipt.runId.length > 0);
-    runId = receipt.runId;
+    for (const result of queued) {
+      assert.ok(!result.isError);
+      assert.equal(result.content[0].type, 'text');
+      /** @type {Record<string, unknown>} */
+      const receipt = JSON.parse(result.content[0].text);
+      assert.deepEqual(receipt, result.structuredContent);
+      assert.equal(receipt.kind, 'wharfie.execution-ledger.workflow-start');
+      assert.equal(receipt.workflowId, 'save-greeting');
+      assert.equal(receipt.revisionId, build.revisionId);
+      assert.ok(typeof receipt.runId === 'string' && receipt.runId.length > 0);
+      runIds.push(receipt.runId);
+    }
+    assert.equal(new Set(runIds).size, 2);
     assert.doesNotMatch(JSON.stringify(queued), /Grace/);
   } finally {
     await client.close();
@@ -140,15 +148,14 @@ try {
   );
   /** @type {{items: {runId: string}[]}} */
   const page = JSON.parse(run(['wharfie', 'list', '--json']));
-  assert.deepEqual(
-    page.items.map((item) => item.runId),
-    [runId],
-  );
-  const { run: admitted } = JSON.parse(
-    run(['wharfie', 'inspect', '--run-id', runId, '--json']),
-  );
-  assert.equal(admitted.runId, runId);
-  assert.equal(admitted.trigger.workflowId, 'save-greeting');
+  assert.deepEqual(page.items.map((item) => item.runId).sort(), runIds.sort());
+  for (const runId of runIds) {
+    const { run: admitted } = JSON.parse(
+      run(['wharfie', 'inspect', '--run-id', runId, '--json']),
+    );
+    assert.equal(admitted.runId, runId);
+    assert.equal(admitted.trigger.workflowId, 'save-greeting');
+  }
   console.log(
     'Packaged MCP discovery, activity and workflow admission passed.',
   );

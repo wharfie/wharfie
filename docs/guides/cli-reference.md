@@ -360,7 +360,9 @@ with the client. Cancelling a call or closing the connection requests
 cancellation of the running activity.
 
 `queue-hello` returns a redacted start receipt with a `runId`. Each call
-requests a new run. If admission is unconfirmed, inspect the run ID in the
+requests a new run. Within one session, the server admits workflow calls
+one at a time. Cancelling a call while it waits prevents that start.
+If admission is unconfirmed, inspect the run ID in the
 error before retrying. If the connection dropped before a reply, check
 `<app> wharfie list`. An admitted workflow survives cancellation or disconnect.
 Run the matching worker if one is not already running, then inspect the run in
