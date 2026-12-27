@@ -1140,6 +1140,40 @@ describe('systemd user service manager', () => {
     });
   });
 
+  it.each(['empty data', 'missing ledger table'])(
+    'refuses service activation without initializing an existing control volume with %s',
+    async (damage) => {
+      const harness = await createHarness({ useProductionControlDB: true });
+      const { controlPath } = harness.layout;
+      const volume = path.join(controlPath, 'lmdb');
+      const data = path.join(volume, 'data.mdb');
+      if (damage === 'empty data') {
+        await fsp.mkdir(volume, { recursive: true, mode: 0o700 });
+        await fsp.writeFile(data, '', { mode: 0o600 });
+      } else {
+        const db = await createControlDBClient('lmdb', { path: controlPath });
+        try {
+          await db.put({
+            tableName: 'other',
+            keyName: 'id',
+            record: { id: 'retained' },
+          });
+        } finally {
+          await db.close();
+        }
+      }
+      const before = await fsp.readFile(data);
+      await expect(harness.operator.converge()).rejects.toMatchObject({
+        code: 'WHARFIE_READ_ONLY_STORE_NOT_FOUND',
+        volumeAbsent: false,
+      });
+      expect(await fsp.readFile(data)).toEqual(before);
+      expect(harness.state.active).toBe(false);
+      if (damage === 'empty data')
+        expect(await fsp.readdir(volume)).toEqual(['data.mdb']);
+    },
+  );
+
   (process.platform === 'linux' ? it : it.skip)(
     'persists desired-target convergence through the production LMDB manager path',
     async () => {

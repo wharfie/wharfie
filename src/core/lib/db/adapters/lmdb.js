@@ -13,10 +13,10 @@ import { dirname, join, resolve } from 'node:path';
 import paths from '../../paths.js';
 import { getLmdbModule } from '../../lmdb-module.js';
 import {
-  LMDB_HOLDER_LOCK_FILE,
   LocalStoreBusyError,
   LocalStoreLockError,
   assertMayCreateLocalStore,
+  probeExistingLmdbHolderLock,
   tryAcquireLmdbHolderLock,
 } from '../lmdb-holder-lock.js';
 import {
@@ -375,15 +375,7 @@ export async function openControlLmdb(options, ledgerTable) {
       // A reader must never create a gate. Also respect older writers that
       // hold the real lock while preparing data.mdb in place.
       const root = error.volumeAbsent ? gate : dbRoot;
-      if (
-        !lstatSync(join(root, LMDB_HOLDER_LOCK_FILE), { throwIfNoEntry: false })
-      )
-        throw error;
-      const probe = tryAcquireLmdbHolderLock(root, {
-        exclusive: false,
-        readOnly: true,
-      });
-      probe?.release();
+      if (!probeExistingLmdbHolderLock(root)) throw error;
       return createLMDB(options);
     }
   }
