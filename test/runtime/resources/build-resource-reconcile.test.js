@@ -321,6 +321,35 @@ describe('private build output ownership', () => {
     },
   );
 
+  it('preserves a replacement at the path of a partially written asset', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'function-assets-'));
+    jest.replaceProperty(FunctionResource, 'TEMP_ASSET_PATH', root);
+    const resource = activity();
+    jest.spyOn(resource, 'esbuild').mockResolvedValue('void 0;');
+    const open = fsp.open;
+    const failure = new Error('ENOSPC');
+    jest.spyOn(fsp, 'open').mockImplementationOnce(async (...args) => {
+      const file = await open(...args);
+      file.writeFile = async () => {
+        await file.write('partial');
+        await fsp.unlink(args[0]);
+        await fsp.writeFile(args[0], 'replacement', { flag: 'wx' });
+        throw failure;
+      };
+      return file;
+    });
+    try {
+      await expect(resource._reconcile()).rejects.toBe(failure);
+      expect(resource.has('singleExecutableAssetPath')).toBe(false);
+      const [other] = await fsp.readdir(root);
+      expect(await fsp.readFile(path.join(root, other), 'utf8')).toBe(
+        'replacement',
+      );
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('leaves an asset created by another writer alone', async () => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'function-assets-'));
     jest.replaceProperty(FunctionResource, 'TEMP_ASSET_PATH', root);
