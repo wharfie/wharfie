@@ -122,6 +122,17 @@ class SupervisorTests(unittest.TestCase):
             supervisor.subprocess, 'Popen', side_effect=AssertionError('unexpected subprocess'))
         self.process_patch.start()
         self.addCleanup(self.process_patch.stop)
+        self.addCleanup(self.close_logs)
+
+    def close_logs(self):
+        # Python caches named loggers across tests. Detach this fixture's
+        # handlers before its temporary controller directory disappears.
+        for label in LABELS_FOR_TEST:
+            logger = supervisor.logging.getLogger(label)
+            for handler in list(logger.handlers):
+                if getattr(handler, 'baseFilename', None) == str(self.root / (label + '.log')):
+                    logger.removeHandler(handler)
+                    handler.close()
 
     def campaign(self, creator=True):
         # The first process for this state directory; restarts pass creator=False.
