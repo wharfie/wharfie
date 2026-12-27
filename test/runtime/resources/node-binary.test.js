@@ -227,6 +227,32 @@ describe('NodeBinary', () => {
     await expect(makeLinuxBinary().getExactVersion()).resolves.toBe('v24.13.1');
   });
 
+  it.each([
+    ['checksum', 503, 'Download failed: 503'],
+    ['archive', 503, 'Download failed: 503'],
+    ['archive', 200, 'Unexpected content-type'],
+  ])(
+    'closes a rejected %s response (HTTP %i) even if the body never ends',
+    async (kind, statusCode, message) => {
+      const binary = makeLinuxBinary();
+      const response = /** @type {import('node:http').IncomingMessage} */ (
+        Object.assign(new Readable({ read() {} }), {
+          statusCode,
+          headers: { 'content-type': 'text/html' },
+        })
+      );
+      jest.spyOn(binary, 'requestUrl').mockResolvedValue(response);
+      const url = 'https://nodejs.org/test';
+      const download =
+        kind === 'checksum'
+          ? binary.fetchText(url)
+          : binary.downloadUrlToFile(url, 'unused');
+
+      await expect(download).rejects.toThrow(String(message));
+      expect(response.destroyed).toBe(true);
+    },
+  );
+
   it('reports bounded byte progress while streaming a Node archive', async () => {
     setLinuxVersionMetadata();
     const tmpRoot = await fsp.mkdtemp(

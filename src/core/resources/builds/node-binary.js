@@ -365,7 +365,8 @@ class NodeBinary extends BaseResource {
   async fetchText(url) {
     const response = await this.requestUrl(url);
     if (response.statusCode !== 200) {
-      response.resume();
+      // Draining an error body can keep the process alive after all retries.
+      response.destroy();
       throw new Error(`Download failed: ${response.statusCode} ${url}`);
     }
 
@@ -384,7 +385,7 @@ class NodeBinary extends BaseResource {
   async downloadUrlToFile(url, destinationPath) {
     const response = await this.requestUrl(url);
     if (response.statusCode !== 200) {
-      response.resume();
+      response.destroy();
       throw new Error(`Download failed: ${response.statusCode} ${url}`);
     }
 
@@ -392,7 +393,7 @@ class NodeBinary extends BaseResource {
       response.headers['content-type'] || '',
     ).toLowerCase();
     if (!/zip|tar|gzip|octet-stream/.test(contentType)) {
-      response.resume();
+      response.destroy();
       throw new Error(`Unexpected content-type '${contentType}' from ${url}`);
     }
 
