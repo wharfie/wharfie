@@ -2,7 +2,9 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -18,7 +20,10 @@ import {
 } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import {
   LocalServiceSessionActiveError,
+  LocalServiceSessionEndpointError,
   acquireLocalServiceSession,
+  getLocalServiceSessionEndpoint,
+  getLocalServiceSessionOwnerCommandEndpoint,
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
@@ -280,6 +285,181 @@ describe('resident ledger service lifecycle', () => {
     });
     await successor.stop();
   });
+
+  it.each([
+    ['resident', 'command'],
+    ['manual', 'command'],
+    ['resident', 'session'],
+    ['resident', 'unknown command'],
+    ['manual', 'unknown command'],
+    ['resident', 'unknown session'],
+  ])(
+    'rechecks the old %s owner after binding the candidate (%s)',
+    async (kind, fault) => {
+      const { lifecycle, ownership, sessionRoot } = createDependencies({
+        adapter: 'lmdb',
+      });
+      const serviceId = createLedgerServiceId({ appId: APP_ID });
+      const old = {
+        serviceId,
+        sessionId: createLedgerServiceSessionId(),
+        sessionRoot,
+      };
+      const stale = await ownership.claimOwnership({
+        serviceId,
+        appId: APP_ID,
+        sessionId: old.sessionId,
+        scopeId: getLocalServiceSessionScopeId({ sessionRoot }),
+        principalId: getLocalServiceSessionPrincipalId(),
+        ownerKind: kind === 'resident' ? 'resident' : 'manual',
+        expected: null,
+      });
+      if (kind === 'resident')
+        await lifecycle.start({
+          serviceId,
+          appId: APP_ID,
+          sessionId: old.sessionId,
+          revisionId: REVISION_B,
+        });
+      const prior = await lifecycle.get({ serviceId });
+      const candidate = {
+        serviceId,
+        sessionId: createLedgerServiceSessionId(),
+        sessionRoot,
+      };
+      const endpoint = fault.endsWith('command')
+        ? getLocalServiceSessionOwnerCommandEndpoint(old)
+        : getLocalServiceSessionEndpoint(old);
+      const listener = net.createServer((socket) => socket.end());
+      const connect = net.createConnection;
+      const service = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        artifactId: ARTIFACT_A,
+        lifecycle,
+        ownership,
+        sessionRoot,
+        sessionId: candidate.sessionId,
+        acquireSession: async (input) => {
+          const bound = await acquireLocalServiceSession(input);
+          cleanups.push(bound.release);
+          // The old endpoint appears only once the candidate has bound. No
+          // earlier absence observation can authorize replacing this owner.
+          if (fault.startsWith('unknown')) {
+            jest
+              .spyOn(net, 'createConnection')
+              .mockImplementation((address) => {
+                if (address === endpoint)
+                  throw Object.assign(new Error('probe unavailable'), {
+                    code: 'EACCES',
+                  });
+                return connect(address);
+              });
+          } else {
+            listener.listen(endpoint);
+            await once(listener, 'listening');
+          }
+          return bound;
+        },
+      });
+      try {
+        await expect(service.start()).rejects.toBeInstanceOf(
+          fault.startsWith('unknown')
+            ? LocalServiceSessionEndpointError
+            : LocalServiceSessionActiveError,
+        );
+        expect(service.ownsLocalSession()).toBe(false);
+        // An automatic retry with the listener already present must fail
+        // before it even binds another candidate.
+        const bind = jest.fn(acquireLocalServiceSession);
+        const restart = createLedgerService({
+          appId: APP_ID,
+          revisionId: REVISION_A,
+          lifecycle,
+          ownership,
+          sessionRoot,
+          acquireSession: bind,
+        });
+        await expect(restart.start()).rejects.toBeInstanceOf(
+          fault.startsWith('unknown')
+            ? LocalServiceSessionEndpointError
+            : LocalServiceSessionActiveError,
+        );
+        expect(bind).not.toHaveBeenCalled();
+        expect(await ownership.getOwnership({ serviceId })).toEqual(
+          stale.ownership,
+        );
+        expect(await lifecycle.get({ serviceId })).toEqual(prior);
+        await expect(
+          probeLocalServiceSession(candidate),
+        ).resolves.toMatchObject({ status: 'absent' });
+      } finally {
+        jest.restoreAllMocks();
+        if (listener.listening) {
+          const closed = once(listener, 'close');
+          listener.close();
+          await closed;
+        }
+      }
+      const retry = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        artifactId: ARTIFACT_A,
+        lifecycle,
+        ownership,
+        sessionRoot,
+      });
+      try {
+        await expect(retry.start()).resolves.toMatchObject({
+          status: 'READY',
+          artifactId: ARTIFACT_A,
+        });
+        expect(retry.getLocalOwner()?.ownership.generation).toBe(
+          stale.ownership.generation + 1,
+        );
+      } finally {
+        await retry.stop();
+      }
+    },
+  );
+
+  it.each(['scope', 'principal'])(
+    'refuses to probe an old owner from a different %s',
+    async (fault) => {
+      const { lifecycle, ownership, sessionRoot } = createDependencies();
+      const serviceId = createLedgerServiceId({ appId: APP_ID });
+      const prior = await ownership.claimOwnership({
+        serviceId,
+        appId: APP_ID,
+        sessionId: createLedgerServiceSessionId(),
+        ownerKind: 'resident',
+        expected: null,
+        scopeId: getLocalServiceSessionScopeId({
+          sessionRoot:
+            fault === 'scope' ? join(sessionRoot, 'other') : sessionRoot,
+        }),
+        principalId:
+          fault === 'principal'
+            ? 'other-user'
+            : getLocalServiceSessionPrincipalId(),
+      });
+      const connect = jest.spyOn(net, 'createConnection');
+      const service = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        lifecycle,
+        ownership,
+        sessionRoot,
+      });
+      await expect(service.start()).rejects.toThrow(
+        /scope or operating-system principal/,
+      );
+      expect(connect).not.toHaveBeenCalled();
+      expect(await ownership.getOwnership({ serviceId })).toEqual(
+        prior.ownership,
+      );
+    },
+  );
 
   it('lets exactly one fresh session replace an absent stale owner without reusing its endpoint', async () => {
     const { lifecycle, ownership, sessionRoot } = createDependencies({

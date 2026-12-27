@@ -17,6 +17,7 @@ import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
+  probeLocalServiceSessionEndpoints,
 } from '../local-service-session.js';
 
 /**
@@ -112,12 +113,20 @@ function isCurrentOwnershipCandidate(value, candidate) {
  * Fail closed unless an existing durable owner is demonstrably absent in this
  * exact local scope and OS principal. Endpoints are derived locally from the
  * persisted typed identity; no pathname is stored or trusted in the record.
- * @param {{ownership: Readonly<Record<string, any>> | null, serviceId: string, scopeId: string, principalId: string, sessionRoot?: string, probeSession: (input: {serviceId: string, sessionId: string, sessionRoot?: string}) => Promise<{endpoint: string, status: 'active'|'absent'|'unknown'}>}} options - Existing ownership observation.
+ * @param {{ownership: Readonly<Record<string, any>> | null, serviceId: string, appId: string, scopeId: string, principalId: string, sessionRoot?: string, probeSession: (input: {serviceId: string, sessionId: string, sessionRoot?: string}) => Promise<{endpoint: string, status: 'active'|'absent'|'unknown'}>}} options - Existing ownership observation.
  * @returns {Promise<void>} - Resolves only when no owner exists or it is conclusively absent.
  */
 async function assertObservedOwnershipAbsent(options) {
   const current = options.ownership;
   if (!current) return;
+  if (
+    current.serviceId !== options.serviceId ||
+    current.appId !== options.appId
+  )
+    throw new LedgerServiceOwnershipConflictError(
+      options.serviceId,
+      'ownership belongs to another service',
+    );
   if (
     current.scopeId !== options.scopeId ||
     current.principalId !== options.principalId
@@ -127,25 +136,28 @@ async function assertObservedOwnershipAbsent(options) {
       'ownership belongs to another local scope or operating-system principal',
     );
   }
-  const probe = await options.probeSession({
-    serviceId: options.serviceId,
-    sessionId: current.sessionId,
-    ...(typeof options.sessionRoot === 'string'
-      ? { sessionRoot: options.sessionRoot }
-      : {}),
-  });
-  if (probe.status === 'active') {
-    throw new LocalServiceSessionActiveError(
-      options.serviceId,
-      current.sessionId,
-      probe.endpoint,
-    );
-  }
-  if (probe.status !== 'absent') {
-    throw new LocalServiceSessionEndpointError(
-      'Could not prove the recorded local ledger-service owner is absent.',
-      probe.endpoint,
-    );
+  const probes = await probeLocalServiceSessionEndpoints(
+    {
+      serviceId: options.serviceId,
+      sessionId: current.sessionId,
+      sessionRoot: options.sessionRoot,
+    },
+    options.probeSession,
+  );
+  for (const probe of probes) {
+    if (probe.status === 'active') {
+      throw new LocalServiceSessionActiveError(
+        options.serviceId,
+        current.sessionId,
+        probe.endpoint,
+      );
+    }
+    if (probe.status !== 'absent') {
+      throw new LocalServiceSessionEndpointError(
+        'Could not prove the recorded local ledger-service owner is absent.',
+        probe.endpoint,
+      );
+    }
   }
 }
 
@@ -193,8 +205,9 @@ export async function acquireLocalLedgerServiceSession(options) {
     ownerKind,
   };
   const prior = await options.ownership.getOwnership({ serviceId });
-  await assertObservedOwnershipAbsent({
+  const predecessor = {
     ownership: prior,
+    appId: options.appId,
     serviceId,
     scopeId,
     principalId,
@@ -202,7 +215,8 @@ export async function acquireLocalLedgerServiceSession(options) {
       ? { sessionRoot: options.sessionRoot }
       : {}),
     probeSession,
-  });
+  };
+  await assertObservedOwnershipAbsent(predecessor);
 
   const localSession = await acquireSession({
     serviceId,
@@ -214,6 +228,10 @@ export async function acquireLocalLedgerServiceSession(options) {
   /** @type {Readonly<Record<string, any>> | undefined} */
   let ownershipSnapshot;
   try {
+    // Binding our candidate can race a surviving listener. Probe the same
+    // predecessor again just before its CAS, including on automatic restart.
+    // A veto here is not an ambiguous claim write.
+    if (prior) await assertObservedOwnershipAbsent(predecessor);
     try {
       const claimed = await options.ownership.claimOwnership({
         serviceId,
