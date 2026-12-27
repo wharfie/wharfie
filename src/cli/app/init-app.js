@@ -187,11 +187,23 @@ function hasNativeFilename(text, typescript) {
     const { program } = parse(text, { sourceType: 'module', plugins });
     const { scopeByNode, rootScope } = indexJavaScriptScopes(program);
     let captured = false;
-    walkJavaScriptAst(program, (node) => {
-      if (node.type === 'MetaProperty' && node.meta.name === 'import') {
-        const scope = scopeByNode.get(node) ?? rootScope;
-        if (resolveJavaScriptBinding(scope, '__filename')) captured = true;
+    walkJavaScriptAst(program, (node, parent) => {
+      // The JS scope index doesn't model all TS value bindings. In particular,
+      // `import __filename = Paths.url` may disappear until the bundle's
+      // define references it. Don't rely on a URL guard in such a module.
+      if (
+        node.type.startsWith('TS') &&
+        node.id?.name === '__filename' &&
+        node.type !== 'TSTypeAliasDeclaration' &&
+        node.type !== 'TSInterfaceDeclaration'
+      ) {
+        captured = true;
       }
+      if (node.type !== 'MetaProperty' || node.meta.name !== 'import') return;
+      // import.meta.main is replaced with false, independent of __filename.
+      if (parent && isMetaProperty(parent, 'main')) return;
+      const scope = scopeByNode.get(node) ?? rootScope;
+      if (resolveJavaScriptBinding(scope, '__filename')) captured = true;
     });
     return !captured;
   } catch {

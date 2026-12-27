@@ -400,6 +400,7 @@ test.each([
   'const isMain = () => import.meta.main; if (isMain()) main();',
   `${importUrl} if (${guardedUrl}) main();`,
   `${importUrl} function other(__filename) { return __filename; } if (${guardedUrl}) main();`,
+  `${importUrl} function other(__filename) { return import.meta.main; } if (${guardedUrl}) main();`,
   `${importUrl} const flag = ${guardedUrl}; if (flag) main();`,
   `${importUrl} function check() { return ${guardedUrl}; } if (check()) main();`,
   "import { pathToFileURL as toURL } from 'node:url';\nif (process.argv[1] && toURL(process.argv[1]).href === import.meta.url) main();",
@@ -411,16 +412,42 @@ test.each([
   });
 });
 
-test('rejects a filename binding erased only by the standalone TypeScript transform', async () => {
+test.each([
+  "import { href as __filename } from './entry-url.js';",
+  `namespace Paths { export const url = process.argv[1] && ${entryUrl}; }
+import __filename = Paths.url;`,
+  `namespace __filename { export const url = process.argv[1] && ${entryUrl}; }`,
+  "enum __filename { value = 'url' }",
+])(
+  'rejects a TypeScript value binding that can capture the URL guard: %s',
+  async (declaration) => {
+    write(
+      'cli.ts',
+      `${importUrl}
+${declaration}
+export function main() { console.log('ran'); }
+if (${guardedUrl}) main();`,
+    );
+    for (const print of [false, true]) {
+      await expect(initApp({ entry: 'cli.ts', print }, cwd)).rejects.toThrow(
+        /extra time/,
+      );
+    }
+    expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+  },
+);
+
+test('allows a URL guard when __filename only names a TypeScript type', async () => {
   write(
     'cli.ts',
     `${importUrl}
-import { href as __filename } from './entry-url.js';
+type __filename = string;
 export function main() {}
 if (${guardedUrl}) main();`,
   );
-  await expect(initApp({ entry: 'cli.ts' }, cwd)).rejects.toThrow(/extra time/);
-  expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
+  await expect(
+    initApp({ entry: 'cli.ts', print: true }, cwd),
+  ).resolves.toMatchObject({ main: './cli.ts' });
 });
 
 test('refuses npm packages in the CLI module but accepts erased types and aliases', async () => {
