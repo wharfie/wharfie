@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +8,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 import { createIsolatedAuthoredAppFixture } from '../test/helpers/isolated-authored-app.js';
+import { runCommand } from './package-verification.js';
 
 const root = mkdtempSync(join(tmpdir(), 'wharfie-mcp-'));
 try {
@@ -16,7 +16,7 @@ try {
   let build;
   try {
     build = JSON.parse(
-      execFileSync(
+      runCommand(
         process.execPath,
         [
           './bin/wharfie',
@@ -27,8 +27,8 @@ try {
           join(root, 'out'),
           '--json',
         ],
-        { encoding: 'utf8', timeout: 240_000 },
-      ),
+        { capture: true, timeoutMs: 240_000, killSignal: 'SIGKILL' },
+      ).stdout,
     );
   } finally {
     fixture.cleanup();
@@ -40,13 +40,15 @@ try {
    * @returns {string} - Captured stdout.
    */
   const run = (args) =>
-    execFileSync(command, args, {
+    runCommand(command, args, {
       cwd: root,
       env,
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
+      capture: true,
+      timeoutMs: 30_000,
+      killSignal: 'SIGKILL',
+    }).stdout;
   assert.equal(run(['mcp', '--json']), 'Hello, mcp --json!\n');
+  assert.match(run(['wharfie', '--help']), /^\s+mcp\b/m);
 
   const transport = new StdioClientTransport({
     command,

@@ -10509,6 +10509,7 @@ export default defineApp({
   assert.match(operatorHelp, /\bsignal\b/);
   assert.match(operatorHelp, /\bservice\b/);
   assert.match(operatorHelp, /\bdeployment\b/);
+  assert.doesNotMatch(operatorHelp, /^\s+mcp\b/m);
   const deploymentHelp = runCommand(
     cleanArtifactPath,
     ['wharfie', 'deployment', '--help'],

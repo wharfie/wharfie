@@ -32,8 +32,18 @@ preview exists.
 `mcp-greetings/` exposes `hello` for an immediate result and `queue-hello`
 for a durable workflow receipt. From a development checkout, run
 `npm run verify:mcp` to package the example and exercise it with an MCP client.
-See [Serve local MCP tools](../docs/guides/cli-reference.md#serve-local-mcp-tools)
-to configure your own client.
+
+From an ESM project with this version of Wharfie installed:
+
+```bash
+cp -R node_modules/@wharfie/wharfie/examples/mcp-greetings ./mcp-greetings
+./node_modules/.bin/wharfie app package ./mcp-greetings --json
+```
+
+Set your stdio client's command to the absolute `artifacts[0].path` from the
+receipt, with arguments `["wharfie", "mcp"]`. Call `hello` with `{"name":"Ada"}`.
+For `queue-hello`, run the same executable with `wharfie worker` to process
+the admitted workflow.
 
 ## Single-host developer preview
 
