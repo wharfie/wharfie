@@ -841,19 +841,30 @@ function connectHost(endpoint, storeRoot, timeouts, writable) {
     let connected = false;
     let settled = false;
     let nextId = 1;
-    /** @type {Map<number, {resolve: (value: any) => void, reject: (error: Error) => void, timer: ReturnType<typeof setTimeout>}>} */
+    /** @typedef {{resolve: (value: any) => void, reject: (error: Error) => void, timer?: ReturnType<typeof setTimeout>}} Waiter */
+    /** @typedef {{waiter?: Waiter, timer: ReturnType<typeof setTimeout>}} PendingCall */
+    /** @type {Map<number, PendingCall>} */
     const pending = new Map();
+    /**
+     * @param {number} id - Completed or abandoned transport call.
+     * @returns {PendingCall | undefined} - Detached call, if the ID was outstanding.
+     */
+    const takeCall = (id) => {
+      const call = pending.get(id);
+      if (call) {
+        pending.delete(id);
+        clearTimeout(call.timer);
+        clearTimeout(call.waiter?.timer);
+      }
+      return call;
+    };
     /** @type {Error | undefined} */
     let broken;
     /** @param {Error} error - Transport failure. */
     const fail = (error) => {
       clearTimeout(handshakeTimer);
       broken ??= error;
-      for (const waiter of pending.values()) {
-        clearTimeout(waiter.timer);
-        waiter.reject(broken);
-      }
-      pending.clear();
+      for (const id of pending.keys()) takeCall(id)?.waiter?.reject(broken);
       if (!settled) {
         settled = true;
         if (!connected && isAbsentEndpointError(error.cause)) {
@@ -880,6 +891,36 @@ function connectHost(endpoint, storeRoot, timeouts, writable) {
         `The process serving this local store${describeHostProcess(endpoint)} did not answer ${what} within ${timeoutMs}ms; it may be paused or stuck. Retry, or stop that process.`,
         { timedOut: true },
       );
+    /**
+     * Stop waiting for one read. Keep just the ID and transport timer so a
+     * late response is consumed exactly once, without retaining the reader.
+     * @param {number} id - Read call.
+     * @param {string} method - Read method.
+     * @param {number} boundMs - Remaining read budget at dispatch.
+     */
+    const expireRead = (id, method, boundMs) => {
+      const call = pending.get(id);
+      if (!call?.waiter) return;
+      call.waiter.reject(timedOut(`a ${method} call`, boundMs));
+      delete call.waiter;
+    };
+    /**
+     * Only the transport timeout can retire a stalled socket. The expired
+     * call itself is never retried. Other reads see a lost connection.
+     * @param {number} id - Unanswered call.
+     * @param {string} method - Method sent to the host.
+     */
+    const expireCall = (id, method) => {
+      const call = takeCall(id);
+      if (!call) return;
+      call.waiter?.reject(timedOut(`a ${method} call`, timeouts.callTimeoutMs));
+      socket.destroy();
+      fail(
+        new LocalStoreHostReadError(
+          'The local store host connection closed after an unanswered call.',
+        ),
+      );
+    };
     const handshakeTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -977,10 +1018,6 @@ function connectHost(endpoint, storeRoot, timeouts, writable) {
               socket,
               call: (method, params, boundMs = Infinity) =>
                 new Promise((resolve, reject) => {
-                  const callTimeoutMs = Math.min(
-                    timeouts.callTimeoutMs,
-                    boundMs,
-                  );
                   if (broken) {
                     reject(broken);
                     return;
@@ -1006,17 +1043,30 @@ function connectHost(endpoint, storeRoot, timeouts, writable) {
                     );
                     return;
                   }
-                  const timer = setTimeout(() => {
-                    // Responses are serial, so a connection with a lost
-                    // answer cannot be reused.
-                    socket.destroy();
-                    fail(timedOut(`a ${method} call`, callTimeoutMs));
-                  }, callTimeoutMs);
-                  pending.set(id, { resolve, reject, timer });
+                  /** @type {Waiter} */
+                  const waiter = { resolve, reject };
+                  if (boundMs < timeouts.callTimeoutMs) {
+                    waiter.timer = setTimeout(
+                      expireRead,
+                      boundMs,
+                      id,
+                      method,
+                      boundMs,
+                    );
+                  }
+                  pending.set(id, {
+                    waiter,
+                    timer: setTimeout(
+                      expireCall,
+                      timeouts.callTimeoutMs,
+                      id,
+                      method,
+                    ),
+                  });
                   socket.write(frame(body));
                 }),
               close: () => {
-                broken ??= new Error('LMDB client is closed.');
+                fail(new Error('LMDB client is closed.'));
                 // destroy, not end: a half-closed socket to a host that has
                 // stopped answering would keep this process from exiting.
                 socket.destroy();
@@ -1038,15 +1088,14 @@ function connectHost(endpoint, storeRoot, timeouts, writable) {
           );
           return;
         }
-        const waiter = pending.get(message?.id);
-        if (!waiter) {
+        const call = takeCall(message?.id);
+        if (!call) {
           socket.destroy();
           return;
         }
-        pending.delete(message.id);
-        clearTimeout(waiter.timer);
-        if (message.kind === 'result') waiter.resolve(message.value);
-        else waiter.reject(rebuildError(message.error));
+        if (!call.waiter) return;
+        if (message.kind === 'result') call.waiter.resolve(message.value);
+        else call.waiter.reject(rebuildError(message.error));
       },
       (cause) => {
         socket.destroy();
@@ -1202,7 +1251,7 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
       if (remaining <= 0) throw expired();
       const current = rerouted;
       try {
-        // Use the same remaining call timeout on every socket. Going through
+        // Pass the remaining reader budget on every socket. Going through
         // another facade's read loop would start a second deadline.
         const socket = current ? hostClients.get(current) : connection;
         if (socket) return await socket.call(method, params, remaining);

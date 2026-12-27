@@ -643,6 +643,135 @@ describeOnUnix('local store host', () => {
     }
   }, 15_000);
 
+  function useTransportClock() {
+    // Leave filesystem and socket I/O real; advance only the reader clocks.
+    jest.useFakeTimers({
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'queueMicrotask',
+      ],
+    });
+  }
+
+  test.each(['initial', 'replacement'])(
+    'expiry on the %s control socket only rejects that reader and consumes its late reply',
+    async (route) => {
+      const storePath = join(createRoot(), 'control');
+      const started = gate();
+      const disconnect = gate();
+      const ready = gate();
+      const release = gate();
+      const bothSent = gate();
+      const replacement = route === 'replacement';
+      let opens = 0;
+      /** @type {Array<() => void>} */
+      const replies = [];
+      await serveTestTransport(storePath, (request, reply, socket) => {
+        if (request.kind === 'open') {
+          opens += 1;
+          const answer = () => reply({ kind: 'opened', processId: 4242 });
+          if (opens === 2) {
+            ready.release();
+            release.promise.then(answer);
+          } else answer();
+          return;
+        }
+        started.release();
+        if (replacement && opens === 1) {
+          disconnect.promise.then(() => socket.destroy());
+          return;
+        }
+        const answer = () =>
+          reply({
+            kind: 'result',
+            id: request.id,
+            value: { sk: request.params.sortKeyValue },
+          });
+        replies.push(answer);
+        if (replies.length === 1) ready.release();
+        if (replies.length === 2) bothSent.release();
+        if (replies.length === 3) answer();
+      });
+      const reader = await createControlDBClient('lmdb', {
+        path: storePath,
+        readOnly: true,
+      });
+      useTransportClock();
+      const read = (/** @type {string} */ sk) =>
+        reader.get(recordKey(sk)).catch((error) => error);
+      try {
+        const first = read('s-a');
+        await started.promise;
+        await jest.advanceTimersByTimeAsync(28_000);
+        disconnect.release();
+        await ready.promise;
+        const second = read('s-b');
+        await jest.advanceTimersByTimeAsync(1_900);
+        release.release();
+        await bothSent.promise;
+        await jest.advanceTimersByTimeAsync(100);
+        await expect(first).resolves.toMatchObject({ timedOut: true });
+        // Only the first read's budget has elapsed. Its response still has
+        // a valid id on this serial connection, followed by the live result.
+        replies[0]();
+        replies[1]();
+        await expect(second).resolves.toEqual({ sk: 's-b' });
+        await expect(read('s-c')).resolves.toEqual({ sk: 's-c' });
+        expect(opens).toBe(replacement ? 2 : 1);
+        expect(replies).toHaveLength(3);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        disconnect.release();
+        release.release();
+        await reader.close();
+        jest.useRealTimers();
+      }
+    },
+    15_000,
+  );
+
+  test('the transport timeout bounds a missing late reply without replaying a pending write', async () => {
+    const storePath = join(createRoot(), 'control');
+    const writing = gate();
+    /** @type {string[]} */
+    const methods = [];
+    await serveTestTransport(storePath, (request, reply) => {
+      if (request.kind === 'open') {
+        reply({ kind: 'opened', processId: 4242, writable: true });
+        return;
+      }
+      methods.push(request.method);
+      if (request.method === 'put') writing.release();
+    });
+    const writer = await createControlDBClient('lmdb', {
+      path: storePath,
+      routeWrites: true,
+    });
+    useTransportClock();
+    try {
+      const read = writer.get(recordKey('s-a')).catch((error) => error);
+      await jest.advanceTimersByTimeAsync(30_000);
+      await expect(read).resolves.toMatchObject({ timedOut: true });
+      const write = writer
+        .put({ tableName: 'records', keyName: 'pk', record: { pk: 'item' } })
+        .catch((error) => error);
+      await writing.promise;
+      // The original call never answered. At 60s its transport timeout
+      // closes the socket, leaving the later mutation's outcome unknown.
+      await jest.advanceTimersByTimeAsync(30_000);
+      await expect(write).resolves.toMatchObject({
+        message: expect.stringContaining('may or may not have been applied'),
+      });
+      expect(methods).toEqual(['get', 'put']);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      await writer.close();
+      jest.useRealTimers();
+    }
+  }, 15_000);
+
   test('close drains a second control reopen on the original deadline even if the handshake stalls', async () => {
     const storePath = join(createRoot(), 'control');
     const stalled = gate();
