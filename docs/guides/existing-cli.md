@@ -53,6 +53,11 @@ submission and again in the worker:
 if (import.meta.main) main();
 ```
 
+Wharfie sets `import.meta.main` to `false` in the executable and in activity
+bundles. Avoid checks like `import.meta.url.endsWith(process.argv[1])`:
+the bundled `import.meta.url` is the executable's path, so launching by
+absolute path or through `PATH` can make that check pass a second time.
+
 ```sh
 "$wharfie" app init --entry ./src/cli.ts --id label-maker
 "$wharfie" app manifest .
@@ -93,10 +98,14 @@ app='/absolute/path/printed/by/package'
 - Init parses direct `export function` and `export const` function or arrow
   definitions, including async functions. For a default export, re-export or
   top-level script, expose a named function in an import-safe module first.
-- Init refuses an entry that calls `main` on import without an `import.meta`
-  guard, uses top-level `await`, converts `import.meta.url` to a file location
-  on import, or imports a declared npm package. Each would repeat your CLI or
-  fail once packaged. A packaged executable has no module file, so load JSON
+- Init checks direct startup calls to `main`. Use `if (import.meta.main)`
+  or a separate launcher. Init also recognizes
+  `import.meta.url === pathToFileURL(process.argv[1]).href` with
+  `pathToFileURL` imported from `node:url`. It can reject custom guards
+  when it can't tell whether the call would run on import.
+- Init refuses top-level `await`, converting `import.meta.url` to a file
+  location on import, or importing a declared npm package.
+  A packaged executable has no module file, so load JSON
   with `import data from './data.json' with { type: 'json' }`.
 - Init doesn't run code or check the modules your entry imports. The same
   limits apply to them. Review code before running later commands;
@@ -172,5 +181,7 @@ run `"$app" wharfie service uninstall`. See [service lifecycle and recovery](cli
 
 **Verify the local path from a checkout:** after `npm ci`, run
 `node scripts/verify-app-init.js`. It installs a packed builder, generates
-both manifests, packages and relocates both executables, and checks ordinary
-argv and named workflow replay with an empty `PATH`. It does not install a service.
+both manifests, and packages and relocates both executables. It checks that
+each CLI runs once by absolute path, relative path and name through `PATH`,
+then tests piped input and named workflow replay with an empty `PATH`.
+It does not install a service.

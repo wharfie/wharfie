@@ -268,6 +268,46 @@ test.each([
   ['process.exitCode = main();', /extra time/],
   ['(async () => { await main(); })();', /extra time/],
   ["if (process.env.NODE_ENV !== 'test') main();", /extra time/],
+  ['if (import.meta.url.endsWith(process.argv[1])) main();', /extra time/],
+  ['if (import.meta.url) main?.();', /extra time/],
+  ['if (!import.meta.main) main();', /extra time/],
+  ['if (import.meta.main) {} else main();', /extra time/],
+  ['import.meta.main ? null : main();', /extra time/],
+  ['import.meta.main || main();', /extra time/],
+  ['if (import.meta.main || process.argv[1]) main();', /extra time/],
+  ['if (main() && import.meta.main) {}', /extra time/],
+  [
+    'const flag = import.meta.main, other = true; if (other) main();',
+    /extra time/,
+  ],
+  [
+    'const flag = import.meta.url.endsWith(process.argv[1]); if (flag) main();',
+    /extra time/,
+  ],
+  [
+    'const flag = import.meta.main; { const flag = true; if (flag) main(); }',
+    /extra time/,
+  ],
+  [
+    'function check() { return !import.meta.main; } if (check()) main();',
+    /extra time/,
+  ],
+  [
+    'async function check() { return import.meta.main; } if (check()) main();',
+    /extra time/,
+  ],
+  [
+    'function check() { return import.meta.main; } check = () => true; if (check()) main();',
+    /extra time/,
+  ],
+  [
+    'const pathToFileURL = href => ({href}); if (import.meta.url === pathToFileURL(process.argv[1]).href) main();',
+    /extra time/,
+  ],
+  [
+    "import { pathToFileURL } from 'node:url';\nif (import.meta.url === pathToFileURL('./cli.js').href) main();",
+    /extra time/,
+  ],
   ['await main();', /top-level await/],
   ['if (import.meta.main) await main();', /top-level await/],
   ['const config = await Promise.resolve({});', /top-level await/],
@@ -297,9 +337,14 @@ test.each([
 test.each([
   'if (import.meta.main) main();',
   'import.meta.main && main().catch(console.error);',
+  'if (!import.meta.main) {} else main();',
+  'import.meta.main ? main() : null;',
+  'if (process.argv[1] && import.meta.main) main();',
   'const isMain = import.meta.main;\nif (isMain) main();',
   'function isMain() { return import.meta.main; }\nif (isMain()) main();',
+  'const isMain = () => import.meta.main; if (isMain()) main();',
   "import { pathToFileURL } from 'node:url';\nif (import.meta.url === pathToFileURL(process.argv[1]).href) main();",
+  "import { pathToFileURL as toURL } from 'node:url';\nif (toURL(process.argv[1]).href === import.meta.url) main();",
   'export async function later() { await main(); }',
 ])('accepts an npm bin with a safe startup guard: %s', async (startup) => {
   write('cli.js', `export async function main() {}\n${startup}\n`);

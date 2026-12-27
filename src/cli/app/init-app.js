@@ -7,7 +7,10 @@ import { transform } from '../../core/lib/esbuild.js';
 import { assertLogicalId } from '../../core/runtime/logical-id.js';
 import {
   forEachJavaScriptAstChild,
+  indexJavaScriptScopes,
   isSourcePathExcluded,
+  resolveJavaScriptBinding,
+  walkJavaScriptAst,
 } from './compile-application-revision.js';
 
 const FUNCTION_NODE_TYPES = new Set([
@@ -228,45 +231,195 @@ function functionExports(program) {
 }
 
 /**
- * @param {AstNode} node - AST root.
- * @param {(node: AstNode) => boolean} matches - Node predicate.
- * @returns {boolean} - Whether the root or any descendant matches.
+ * @param {AstNode} node - Candidate member access.
+ * @param {string} name - Literal property name.
+ * @returns {boolean} - Whether this reads import.meta.name.
  */
-function containsNode(node, matches) {
-  if (matches(node)) return true;
-  let found = false;
-  forEachJavaScriptAstChild(node, (child) => {
-    found ||= containsNode(child, matches);
-  });
-  return found;
+function isMetaProperty(node, name) {
+  return (
+    node.type === 'MemberExpression' &&
+    !node.computed &&
+    node.object.type === 'MetaProperty' &&
+    node.object.meta.name === 'import' &&
+    node.property.name === name
+  );
 }
 
 /**
- * @param {AstNode} node - Candidate node.
- * @returns {boolean} - Whether this is import.meta.
+ * The SEA and activity bundles define import.meta.main as false and
+ * import.meta.url as a native filename, never a file: URL. Recognize only
+ * checks that exclude startup under those definitions.
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @returns {(test: AstNode) => boolean | undefined} - Known truthiness on import, or unknown.
  */
-function isImportMeta(node) {
-  return node.type === 'MetaProperty' && node.meta.name === 'import';
+function startupConditions(program) {
+  const { scopeByNode, rootScope } = indexJavaScriptScopes(program);
+  const urlFunctions = new Set();
+  const flags = new Set();
+  const helpers = new Set();
+
+  /**
+   * @param {AstNode} node - Possible reference to a module binding.
+   * @returns {string | undefined} - Module name, excluding shadowed references.
+   */
+  function moduleName(node) {
+    if (node.type !== 'Identifier') return;
+    const scope = scopeByNode.get(node) ?? rootScope;
+    const binding = resolveJavaScriptBinding(scope, node.name);
+    if (binding && binding === rootScope.bindings.get(node.name)) {
+      return node.name;
+    }
+  }
+
+  for (const node of program.body) {
+    if (
+      node.type !== 'ImportDeclaration' ||
+      !['node:url', 'url'].includes(node.source.value)
+    ) {
+      continue;
+    }
+    for (const specifier of node.specifiers) {
+      if (
+        specifier.type === 'ImportSpecifier' &&
+        specifier.imported.type === 'Identifier' &&
+        specifier.imported.name === 'pathToFileURL'
+      ) {
+        urlFunctions.add(specifier.local.name);
+      }
+    }
+  }
+
+  /**
+   * @param {AstNode} node - Possible pathToFileURL(process.argv[1]).href.
+   * @returns {boolean} - Whether this uses Node's URL conversion.
+   */
+  function isFileUrl(node) {
+    const call = node.object;
+    if (
+      node.type !== 'MemberExpression' ||
+      node.computed ||
+      node.property.name !== 'href' ||
+      call.type !== 'CallExpression' ||
+      !urlFunctions.has(moduleName(call.callee)) ||
+      call.arguments.length !== 1
+    ) {
+      return false;
+    }
+    const [arg] = call.arguments;
+    return (
+      arg.type === 'MemberExpression' &&
+      arg.computed &&
+      arg.property.type === 'NumericLiteral' &&
+      arg.property.value === 1 &&
+      arg.object.type === 'MemberExpression' &&
+      !arg.object.computed &&
+      arg.object.property.name === 'argv' &&
+      arg.object.object.type === 'Identifier' &&
+      arg.object.object.name === 'process'
+    );
+  }
+
+  /**
+   * @param {AstNode} node - Possible direct guard.
+   * @returns {boolean} - Whether the bundled result is false.
+   */
+  function isGuard(node) {
+    return (
+      isMetaProperty(node, 'main') ||
+      (node.type === 'BinaryExpression' &&
+        node.operator === '===' &&
+        ((isMetaProperty(node.left, 'url') && isFileUrl(node.right)) ||
+          (isMetaProperty(node.right, 'url') && isFileUrl(node.left))))
+    );
+  }
+
+  /**
+   * @param {AstNode} node - Function candidate.
+   * @returns {boolean} - Whether a call simply returns a known guard.
+   */
+  function isHelper(node) {
+    if (
+      !FUNCTION_NODE_TYPES.has(node.type) ||
+      node.async ||
+      node.generator ||
+      node.params.length
+    ) {
+      return false;
+    }
+    if (node.body.type !== 'BlockStatement') return isGuard(node.body);
+    const [statement] = node.body.body;
+    return (
+      node.body.body.length === 1 &&
+      statement.type === 'ReturnStatement' &&
+      statement.argument != null &&
+      isGuard(statement.argument)
+    );
+  }
+
+  for (const node of program.body) {
+    if (node.type === 'VariableDeclaration' && node.kind === 'const') {
+      for (const { id, init } of node.declarations) {
+        if (id.type !== 'Identifier' || !init) continue;
+        if (isGuard(init)) flags.add(id.name);
+        if (isHelper(init)) helpers.add(id.name);
+      }
+    }
+    if (node.type === 'FunctionDeclaration' && node.id && isHelper(node)) {
+      helpers.add(node.id.name);
+    }
+  }
+  // Unlike const flags, function declarations can be reassigned. Trust
+  // simple helpers only when all references are direct calls.
+  if (helpers.size) {
+    walkJavaScriptAst(program, (node, parent) => {
+      if (
+        node.type !== 'Identifier' ||
+        parent?.id === node ||
+        parent?.callee === node
+      ) {
+        return;
+      }
+      helpers.delete(moduleName(node));
+    });
+  }
+
+  /**
+   * @param {AstNode} test - Branch condition.
+   * @returns {boolean | undefined} - Known truthiness, without evaluating app code.
+   */
+  function truthiness(test) {
+    if (isGuard(test) || flags.has(moduleName(test))) return false;
+    if (
+      test.type === 'CallExpression' &&
+      helpers.has(moduleName(test.callee))
+    ) {
+      return false;
+    }
+    if (test.type === 'UnaryExpression' && test.operator === '!') {
+      const value = truthiness(test.argument);
+      return value === undefined ? undefined : !value;
+    }
+    if (test.type === 'LogicalExpression' && test.operator !== '??') {
+      const shortCircuit = test.operator === '||';
+      if (
+        truthiness(test.left) === shortCircuit ||
+        truthiness(test.right) === shortCircuit
+      ) {
+        return shortCircuit;
+      }
+    }
+  }
+  return truthiness;
 }
 
 /**
  * Wharfie imports this module to call main and again to run its activities.
- * Refuse startup code that is certain to repeat the CLI or break the package.
+ * Refuse startup code that could repeat the CLI or break the package.
  * This does not prove that the module or its imports have no side effects.
  * @param {import('@babel/types').Program} program - Parsed entry module.
  */
 function assertStartup(program) {
-  // Accept `const isMain = import.meta.main` and equivalent local helpers.
-  const guards = new Set();
-  for (const node of program.body) {
-    if (!containsNode(node, isImportMeta)) continue;
-    if (node.type === 'FunctionDeclaration') guards.add(node.id?.name);
-    if (node.type === 'VariableDeclaration') {
-      for (const { id } of node.declarations) {
-        if (id.type === 'Identifier') guards.add(id.name);
-      }
-    }
-  }
+  const truthiness = startupConditions(program);
 
   /**
    * @param {AstNode} node - Code evaluated during import.
@@ -284,21 +437,22 @@ function assertStartup(program) {
         'app package cannot bundle the top-level await in --entry. Move it into main or a separate launcher. A guarded startup call does not need await: if (import.meta.main) main();',
       );
     }
-    if (node.type === 'CallExpression' || node.type === 'NewExpression') {
+    if (
+      node.type === 'CallExpression' ||
+      node.type === 'OptionalCallExpression' ||
+      node.type === 'NewExpression'
+    ) {
       const { callee } = node;
       const name = callee.name ?? callee.property?.name;
       if (callee.type === 'Identifier' && name === 'main' && !guarded) {
         throw new Error(
-          'Importing --entry calls main, so a packaged app or worker would run the CLI an extra time. Move the call to a separate launcher or guard it: if (import.meta.main) main();',
+          'Importing --entry could call main, so a packaged app or worker could run the CLI an extra time. Move the call to a separate launcher or guard it: if (import.meta.main) main();',
         );
       }
       if (
         (name === 'fileURLToPath' || name === 'URL') &&
-        node.arguments.some(
-          (/** @type {AstNode} */ argument) =>
-            argument.type === 'MemberExpression' &&
-            isImportMeta(argument.object) &&
-            argument.property.name === 'url',
+        node.arguments.some((/** @type {AstNode} */ argument) =>
+          isMetaProperty(argument, 'url'),
         )
       ) {
         throw new Error(
@@ -312,22 +466,20 @@ function assertStartup(program) {
     }
 
     /** @type {AstNode | undefined} */
-    let condition;
-    if (node.type === 'LogicalExpression') condition = node.left;
-    if (node.type === 'IfStatement' || node.type === 'ConditionalExpression') {
-      condition = node.test;
+    let skipped;
+    if (node.type === 'LogicalExpression' && node.operator !== '??') {
+      if (truthiness(node.left) === (node.operator === '||')) {
+        skipped = node.right;
+      }
     }
-    const branchGuarded =
-      guarded ||
-      (condition !== undefined &&
-        containsNode(
-          condition,
-          (child) =>
-            isImportMeta(child) ||
-            (child.type === 'Identifier' && guards.has(child.name)),
-        ));
+    if (node.type === 'IfStatement' || node.type === 'ConditionalExpression') {
+      const value = truthiness(node.test);
+      if (value !== undefined) {
+        skipped = value ? node.alternate : node.consequent;
+      }
+    }
     forEachJavaScriptAstChild(node, (child) =>
-      visit(child, child === condition ? guarded : branchGuarded, topLevel),
+      visit(child, guarded || child === skipped, topLevel),
     );
   }
 
