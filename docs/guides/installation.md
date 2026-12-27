@@ -164,5 +164,30 @@ automated lifecycle coverage and completed the equivalent live slice in
 `fsn1`. Wharfie provisions only its fixed capability substrate and is not a
 general infrastructure-as-code system.
 
+### Recovering an interrupted first apply
+
+Keep the original data root and credentials. On AWS, a first EC2 launch
+refused for a recognized quota or permission error (for example
+`VcpuLimitExceeded`) reports that code after Wharfie checks for an instance
+and disk. Fix the cause and repeat `deployment apply`, or run
+`deployment destroy` to remove the security group without launching a node.
+An earlier request whose reply was lost is different: even a later refusal
+cannot prove that the first request failed. Wharfie keeps the paired create
+records and checks inventory. Recovery can replay the same fenced request
+with the original client token; unresolved or conflicting evidence can still
+block cleanup. Do not discard the journal to force another launch.
+
+If an owned instance terminated before apply recorded its root disk, destroy
+checks the instance and disk independently. An absent disk gets no invented
+volume ID. A retained, owned root still attached to its own instance must
+detach before Wharfie deletes it. An unexpected attachment or an unmapped
+disk blocks cleanup.
+
+On Hetzner, repeat apply with the same `HCLOUD_TOKEN` to finish publishing a
+complete private credential binding after interruption. Status and destroy
+can verify an already published binding even if its temporary hard link
+remains. They cannot establish a binding from a temporary file. Malformed
+files, unrelated directory entries and unverified hard links block recovery.
+
 See the [quickstart](quickstart.md) to package your first CLI, or the
 [CLI and runtime reference](cli-reference.md) for local and deployment commands.
