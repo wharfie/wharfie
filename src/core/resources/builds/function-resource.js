@@ -2,7 +2,7 @@ import { c } from 'tar';
 
 import BuildResource from './build-resource.js';
 import paths from '../../lib/paths.js';
-import { build } from '../../lib/esbuild.js';
+import { build, isSourceError } from '../../lib/esbuild.js';
 import { installForTarget } from './lib/install-deps.js';
 import { assertNoActivityEnvironmentVariables } from './lib/activity-environment.js';
 import {
@@ -386,6 +386,14 @@ class FunctionResource extends BuildResource {
     } finally {
       await promises.rm(tmpBuildDir, { force: true, recursive: true });
     }
+  }
+
+  /**
+   * @param {unknown} error - Why the attempt failed.
+   * @returns {boolean} - Whether to try again.
+   */
+  _retriesReconcile(error) {
+    return !isSourceError(error);
   }
 
   async _reconcile() {

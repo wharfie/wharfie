@@ -171,10 +171,12 @@ class Reconcilable {
   }
 
   /**
-   * A group turns this off because its members already retry on their own.
-   * @returns {boolean} - Whether a failed attempt may run again.
+   * A group never retries because its members already do. A step says no to an
+   * error that would come back every time.
+   * @param {unknown} _error - Why the attempt failed.
+   * @returns {boolean} - Whether to try again.
    */
-  _retriesReconcile() {
+  _retriesReconcile(_error) {
     return true;
   }
 
@@ -231,7 +233,7 @@ class Reconcilable {
         });
         // @ts-ignore
         this._reconcileErrors.push(error);
-        if (!this._retriesReconcile()) throw error;
+        if (!this._retriesReconcile(error)) throw error;
         await new Promise((resolve) =>
           setTimeout(
             resolve,
