@@ -699,6 +699,25 @@ describe('frozen dependency closure planning', () => {
     ]);
   });
 
+  it('does not accept inherited names as peers in a serialized plan', async () => {
+    const lock = createLock(
+      { dependencies: { alpha: '1.0.0' } },
+      {
+        'node_modules/alpha': registryPackage('alpha', '1.0.0', {
+          peerDependencies: { adapter: '1.0.0' },
+          peerDependenciesMeta: { adapter: { optional: true } },
+        }),
+      },
+    );
+    const candidate = structuredClone((await plan(lock)).plan);
+    candidate.packages[0].manifestContract.peerDependenciesMeta.constructor = {
+      optional: true,
+    };
+    expect(() =>
+      validateFrozenDependencyClosurePlan(sortCanonicalJsonValue(candidate)),
+    ).toThrow(/must name a declared peer dependency/);
+  });
+
   it('rejects a required package that is incompatible with the target', async () => {
     const lock = createLock(
       { dependencies: { alpha: '1.0.0' } },
