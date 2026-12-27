@@ -1,16 +1,18 @@
 import { createHmac } from 'node:crypto';
-import {
+import fs, {
   chmod,
   link,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rename,
   rm,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -546,6 +548,63 @@ async function legacyPublication(options = {}) {
 }
 
 describe('Hetzner credential binding concurrency and removal', () => {
+  it.each(['initial stat', 'partial write', 'file sync', 'replacement'])(
+    'cleans only the failed writer’s own temporary inode after %s',
+    async (failure) => {
+      const { root, parent, store } = await makeFixture();
+      const id = deploymentInstanceId();
+      const paths = bindingPaths(root, id);
+      const request = ensureRequest(id);
+      const injected = new Error('injected publication failure');
+      const held = join(parent, 'held');
+      const opening = jest
+        .spyOn(fs, 'open')
+        .mockImplementation(async (...args) => {
+          const handle = await open(...args);
+          const [file] = args;
+          if (typeof file !== 'string' || !file.endsWith('.tmp')) return handle;
+          if (failure === 'initial stat') {
+            jest.spyOn(handle, 'stat').mockRejectedValueOnce(injected);
+          } else if (failure === 'file sync') {
+            jest.spyOn(handle, 'sync').mockRejectedValueOnce(injected);
+          } else {
+            jest.spyOn(handle, 'writeFile').mockImplementationOnce(async () => {
+              await handle.write('{');
+              if (failure === 'replacement') {
+                await rename(file, held);
+                await writeFile(file, '!', { mode: 0o600 });
+              }
+              throw injected;
+            });
+          }
+          return handle;
+        });
+      try {
+        await expect(store.ensureBinding(request)).rejects.toBe(injected);
+      } finally {
+        opening.mockRestore();
+      }
+      await expect(lstat(paths.bindingPath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      const entries = await readdir(paths.directory);
+      if (failure === 'replacement') {
+        expect(entries).toHaveLength(1);
+        expect(await readFile(join(paths.directory, entries[0]), 'utf8')).toBe(
+          '!',
+        );
+        expect(await readFile(held, 'utf8')).toBe('{');
+        await expect(store.ensureBinding(request)).rejects.toBeInstanceOf(
+          HetznerCredentialBindingInvalidError,
+        );
+      } else {
+        expect(entries).toEqual([]);
+        const published = await store.ensureBinding(request);
+        await expect(store.requireBinding(request)).resolves.toEqual(published);
+      }
+    },
+  );
+
   it('rechecks the published winner while a slower competing writer finishes', async () => {
     const { store, request, temporary, winner, paths } =
       await legacyPublication();
@@ -658,20 +717,98 @@ describe('Hetzner credential binding concurrency and removal', () => {
     },
   );
 
-  it('never publishes a standalone empty file or treats it as a binding', async () => {
-    const { store, paths, request, temporary } = await legacyPublication({
+  it('publishes a fresh winner beside one empty pre-write without authenticating or changing the empty file', async () => {
+    const { store, root, paths, request, temporary } = await legacyPublication({
       empty: true,
     });
     await unlink(paths.bindingPath);
-    for (const operation of [store.requireBinding, store.ensureBinding]) {
-      await expect(operation(request)).rejects.toBeInstanceOf(
-        HetznerCredentialBindingInvalidError,
-      );
-    }
-    expect((await lstat(temporary)).size).toBe(0);
+    const before = await lstat(temporary);
+    await expect(store.requireBinding(request)).rejects.toBeInstanceOf(
+      HetznerCredentialBindingInvalidError,
+    );
     await expect(lstat(paths.bindingPath)).rejects.toMatchObject({
       code: 'ENOENT',
     });
+    const writers = Array.from({ length: 12 }, (_, i) =>
+      createHetznerCredentialBindingStore({
+        root,
+        randomBytes: deterministicRandomBytes(50 + i),
+      }),
+    );
+    const results = await Promise.all(
+      writers.map((writer) => writer.ensureBinding(request)),
+    );
+    expect(results).toEqual(Array(12).fill(results[0]));
+    expect(temporary).not.toContain(results[0].bindingId);
+    await expect(store.requireBinding(request)).resolves.toEqual(results[0]);
+    await expect(
+      store.ensureBinding({ ...request, token: 'changed' }),
+    ).rejects.toBeInstanceOf(HetznerCredentialBindingMismatchError);
+    expect(await lstat(temporary)).toMatchObject({
+      ino: before.ino,
+      size: 0,
+      nlink: 1,
+    });
+    expect((await lstat(paths.bindingPath)).ino).not.toBe(before.ino);
+    expect(await readdir(paths.directory)).toHaveLength(2);
+  });
+
+  it.each([
+    'ambiguous',
+    'linked',
+    'wrong mode',
+    'malformed ID',
+    'future dated',
+  ])(
+    'rejects an unsafe empty pre-write (%s) without creating a binding',
+    async (kind) => {
+      const { store, parent, paths, temporary, request } =
+        await legacyPublication({ empty: true });
+      await unlink(paths.bindingPath);
+      const extra = join(
+        paths.directory,
+        `.binding.42.1.whcb1_${sha256Base64Url('other')}.tmp`,
+      );
+      if (kind === 'ambiguous') await writeFile(extra, '', { mode: 0o600 });
+      if (kind === 'linked') await link(temporary, join(parent, 'external'));
+      if (kind === 'wrong mode') await chmod(temporary, 0o644);
+      if (kind === 'future dated') {
+        const future = new Date(Date.now() + 60000);
+        await utimes(temporary, future, future);
+      }
+      if (kind === 'malformed ID')
+        await rename(
+          temporary,
+          join(paths.directory, `.binding.42.1.whcb1_${'x'.repeat(43)}.tmp`),
+        );
+      const before = await readdir(paths.directory);
+      await expect(store.ensureBinding(request)).rejects.toBeInstanceOf(
+        HetznerCredentialBindingInvalidError,
+      );
+      expect(await readdir(paths.directory)).toEqual(before);
+    },
+  );
+
+  it('refuses to publish if the empty candidate starts receiving data before the link', async () => {
+    const { root, paths, temporary, request } = await legacyPublication({
+      empty: true,
+    });
+    await unlink(paths.bindingPath);
+    const { writeFileSync } = await import('node:fs');
+    const writer = createHetznerCredentialBindingStore({
+      root,
+      randomBytes: () => {
+        writeFileSync(temporary, '{');
+        return Buffer.alloc(32, 77);
+      },
+    });
+    await expect(writer.ensureBinding(request)).rejects.toBeInstanceOf(
+      HetznerCredentialBindingInvalidError,
+    );
+    await expect(lstat(paths.bindingPath)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(await readFile(temporary, 'utf8')).toBe('{');
   });
 
   it('resumes an unpublished, synced candidate only with the matching token', async () => {

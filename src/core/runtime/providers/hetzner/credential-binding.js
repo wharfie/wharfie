@@ -1,11 +1,10 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- TypeScript assertion signatures and compact private helpers are not understood cleanly by the current JSDoc lint parser. */
 
 import { constants as fsConstants } from 'node:fs';
-import {
+import fs, {
   link,
   lstat,
   mkdir,
-  open,
   opendir,
   rmdir,
   unlink,
@@ -42,6 +41,7 @@ const BINDING_FILE_MAX_BYTES = 2048;
 // Independent first writers may each have a candidate awaiting fsync.
 const MAX_PUBLICATION_ENTRIES = 65;
 const MAX_PUBLICATION_SCANS = 12;
+const PREWRITE_GRACE_SCANS = 6;
 const TEMPORARY_NAME =
   /^\.binding\.[1-9]\d{0,9}\.(?:0|[1-9]\d{0,15})\.(whcb1_[A-Za-z0-9_-]{43})\.tmp$/u;
 const OPTIONS_ROOT_KEYS = new Set(['root']);
@@ -272,7 +272,7 @@ async function assertTrustedParent(directory, expectedUid) {
  * @returns {Promise<void>}
  */
 async function syncDirectory(directory, expectedUid) {
-  const handle = await open(
+  const handle = await fs.open(
     directory,
     fsConstants.O_RDONLY |
       (fsConstants.O_DIRECTORY || 0) |
@@ -313,7 +313,7 @@ async function ensurePrivateDirectory(directory, expectedUid) {
   }
   assertPrivateStats(stats, 'directory', expectedUid, PRIVATE_DIRECTORY_MODE);
 
-  const parentHandle = await open(
+  const parentHandle = await fs.open(
     parent,
     fsConstants.O_RDONLY |
       (fsConstants.O_DIRECTORY || 0) |
@@ -462,7 +462,7 @@ function parseBinding(text, deploymentInstanceId) {
 async function readBinding(options) {
   let handle;
   try {
-    handle = await open(
+    handle = await fs.open(
       options.filePath,
       fsConstants.O_RDONLY |
         (fsConstants.O_NOFOLLOW || 0) |
@@ -640,7 +640,7 @@ async function verifyWriterFile(temporaryPath, created, options) {
 
 /**
  * Atomically publish one immutable candidate without replacing a winner.
- * @param {{directory: string, bindingPath: string, candidate: ReturnType<typeof createBindingCandidate>, expectedUid: number}} options - Publication.
+ * @param {{directory: string, bindingPath: string, candidate: ReturnType<typeof createBindingCandidate>, expectedUid: number, prewrite?: {path:string,stats:import('node:fs').Stats}}} options - Publication.
  * @returns {Promise<boolean>} - Whether this invocation won publication.
  */
 async function publishBinding(options) {
@@ -654,7 +654,7 @@ async function publishBinding(options) {
   /** @type {unknown} */
   let failure;
   try {
-    handle = await open(
+    handle = await fs.open(
       temporaryPath,
       fsConstants.O_CREAT |
         fsConstants.O_EXCL |
@@ -662,13 +662,27 @@ async function publishBinding(options) {
         (fsConstants.O_NOFOLLOW || 0),
       PRIVATE_FILE_MODE,
     );
-    created = await handle.stat();
-    assertPrivateStats(created, 'file', options.expectedUid, PRIVATE_FILE_MODE);
+    assertPrivateStats(
+      await handle.stat(),
+      'file',
+      options.expectedUid,
+      PRIVATE_FILE_MODE,
+    );
     await handle.writeFile(options.candidate.text, 'utf8');
     await handle.sync();
     created = await handle.stat();
     await handle.close();
     handle = undefined;
+    if (options.prewrite) {
+      // A competing writer may have started writing since the empty scan.
+      // Never link over its evidence, or accept a swapped pre-write inode.
+      assertOlderPrewrite(options.prewrite.stats, created);
+      await assertSameFile(
+        options.prewrite.path,
+        options.prewrite.stats,
+        options.expectedUid,
+      );
+    }
     try {
       await verifyWriterFile(temporaryPath, created, options);
       await link(temporaryPath, options.bindingPath);
@@ -682,16 +696,28 @@ async function publishBinding(options) {
   } catch (error) {
     failure = error;
   }
-  await handle?.close().catch((error) => {
-    failure ||= error;
-  });
-  if (created) {
+  if (created || handle) {
     try {
-      await verifyWriterFile(temporaryPath, created, options);
+      // A partial write or failed sync changes the size and mtime. On failure
+      // use the still-open O_EXCL descriptor, even if the initial stat failed.
+      // No descriptor evidence means no unlink; never trust the name alone.
+      const snapshot = created ?? (await handle?.stat());
+      if (!snapshot) throw new HetznerCredentialBindingInvalidError();
+      assertPrivateStats(
+        snapshot,
+        'file',
+        options.expectedUid,
+        PRIVATE_FILE_MODE,
+        2,
+      );
+      await verifyWriterFile(temporaryPath, snapshot, options);
       await unlink(temporaryPath);
     } catch (error) {
       if (!hasCode(error, 'ENOENT')) failure ||= error;
     }
+    await handle?.close().catch((error) => {
+      failure ||= error;
+    });
     try {
       await syncDirectory(options.directory, options.expectedUid);
     } catch (error) {
@@ -700,6 +726,21 @@ async function publishBinding(options) {
   }
   if (failure) throw failure;
   return linked;
+}
+
+/**
+ * @param {import('node:fs').Stats} empty - Private empty candidate.
+ * @param {import('node:fs').Stats} winner - New or published binding.
+ */
+function assertOlderPrewrite(empty, winner) {
+  if (
+    empty.dev !== winner.dev ||
+    empty.ino === winner.ino ||
+    empty.mtimeMs > winner.mtimeMs ||
+    empty.birthtimeMs > winner.birthtimeMs
+  ) {
+    throw new HetznerCredentialBindingInvalidError();
+  }
 }
 
 /**
@@ -753,12 +794,7 @@ async function verifyLegacyCandidate(
   if (stats.size === 0) {
     // SIGKILL between O_EXCL and the first write. No verifier exists: only
     // tolerate a private empty file predating the winner, never publish it.
-    if (
-      stats.mtimeMs > winner.stats.mtimeMs ||
-      stats.birthtimeMs > winner.stats.birthtimeMs
-    ) {
-      throw new HetznerCredentialBindingInvalidError();
-    }
+    assertOlderPrewrite(stats, winner.stats);
   } else {
     const candidate = await readBinding({
       filePath,
@@ -778,6 +814,20 @@ async function verifyLegacyCandidate(
 }
 
 /**
+ * @param {string} name - A single temporary directory entry.
+ * @returns {string} - Its canonical binding identity.
+ */
+function temporaryBindingId(name) {
+  const id = TEMPORARY_NAME.exec(name)?.[1];
+  try {
+    assertDomainSeparatedSha256Id(id, HETZNER_CREDENTIAL_BINDING_ID_PREFIX);
+    return id;
+  } catch {
+    throw new HetznerCredentialBindingInvalidError();
+  }
+}
+
+/**
  * Only a complete private candidate with no winner can be resumed. For a
  * published binding return only its authenticated second link for cleanup.
  * @param {{directory: string, bindingPath: string}} paths - Verified paths.
@@ -793,6 +843,8 @@ async function inspectPublication(
   token = null,
   resume = false,
 ) {
+  /** @type {{path:string,stats:import('node:fs').Stats}|undefined} */
+  let prewrite;
   for (let scan = 0; scan < MAX_PUBLICATION_SCANS; scan += 1) {
     const names = await readBoundedDirectoryNames(paths.directory);
     if (names.length === 0) return null;
@@ -808,6 +860,27 @@ async function inspectPublication(
         ? paths.bindingPath
         : path.join(paths.directory, extras[0]);
       try {
+        if (!published && resume) {
+          const stats = await lstat(filePath);
+          assertPrivateStats(stats, 'file', expectedUid, PRIVATE_FILE_MODE);
+          if (stats.size === 0) {
+            temporaryBindingId(extras[0]);
+            // Give a concurrent first writer time to finish. An unchanged,
+            // private empty inode has no authority. Keep it, and allow only
+            // apply to publish a separate, freshly salted candidate.
+            if (prewrite?.path === filePath && scan >= PREWRITE_GRACE_SCANS) {
+              await assertSameFile(filePath, prewrite.stats, expectedUid);
+              return {
+                published: false,
+                stored: null,
+                temporary: null,
+                prewrite,
+              };
+            }
+            prewrite ??= { path: filePath, stats };
+            throw new HetznerCredentialBindingInvalidError();
+          }
+        }
         const stored = await readBinding({
           filePath,
           deploymentInstanceId,
@@ -821,15 +894,7 @@ async function inspectPublication(
           let temporary = null;
           const seen = new Set();
           for (const name of extras) {
-            const id = TEMPORARY_NAME.exec(name)?.[1];
-            try {
-              assertDomainSeparatedSha256Id(
-                id,
-                HETZNER_CREDENTIAL_BINDING_ID_PREFIX,
-              );
-            } catch {
-              throw new HetznerCredentialBindingInvalidError();
-            }
+            const id = temporaryBindingId(name);
             if (seen.has(id)) throw new HetznerCredentialBindingInvalidError();
             seen.add(id);
             const candidatePath = path.join(paths.directory, name);
@@ -1063,7 +1128,7 @@ export function createHetznerCredentialBindingStore(value) {
         token,
         true,
       );
-      if (existing !== null) {
+      if (existing?.stored) {
         assertMatchingToken(existing.stored.document, token);
         if (existing.published) {
           await finishPublication(paths, existing, expectedUid);
@@ -1085,13 +1150,21 @@ export function createHetznerCredentialBindingStore(value) {
             throw error;
         }
       } else {
+        const candidate = createBindingCandidate(
+          deploymentInstanceId,
+          token,
+          randomSource,
+        );
+        if (
+          existing?.prewrite &&
+          temporaryBindingId(path.basename(existing.prewrite.path)) ===
+            candidate.document.bindingId
+        )
+          throw new HetznerCredentialBindingInvalidError();
         await publishBinding({
           ...paths,
-          candidate: createBindingCandidate(
-            deploymentInstanceId,
-            token,
-            randomSource,
-          ),
+          candidate,
+          prewrite: existing?.prewrite,
           expectedUid,
         });
       }
@@ -1101,10 +1174,17 @@ export function createHetznerCredentialBindingStore(value) {
         expectedUid,
         token,
       );
-      if (!winner?.published) {
+      if (!winner?.published || !winner.stored) {
         throw new HetznerCredentialBindingInvalidError();
       }
       assertMatchingToken(winner.stored.document, token);
+      if (existing?.prewrite) {
+        await assertSameFile(
+          existing.prewrite.path,
+          existing.prewrite.stats,
+          expectedUid,
+        );
+      }
       await finishPublication(paths, winner, expectedUid);
       return winner.stored.evidence;
     },
@@ -1150,7 +1230,7 @@ export function createHetznerCredentialBindingStore(value) {
         expectedUid,
         token,
       );
-      if (!existing?.published) {
+      if (!existing?.published || !existing.stored) {
         throw new HetznerCredentialBindingMissingError();
       }
       assertMatchingToken(existing.stored.document, token);
@@ -1190,7 +1270,8 @@ export function createHetznerCredentialBindingStore(value) {
         await syncDirectory(root, expectedUid);
         return;
       }
-      if (!existing.published) throw new HetznerCredentialBindingInvalidError();
+      if (!existing.published || !existing.stored)
+        throw new HetznerCredentialBindingInvalidError();
       if (existing.stored.evidence.bindingId !== evidence.bindingId) {
         throw new HetznerCredentialBindingMismatchError();
       }
@@ -1204,6 +1285,7 @@ export function createHetznerCredentialBindingStore(value) {
         );
         if (
           !cleaned?.published ||
+          !cleaned.stored ||
           cleaned.temporary !== null ||
           cleaned.stored.evidence.bindingId !== evidence.bindingId ||
           cleaned.stored.stats.dev !== stored.stats.dev ||
