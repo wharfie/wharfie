@@ -771,7 +771,16 @@ export function createSingleNodeRemoteExecutor(dependencies) {
      * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact application outcome.
      */
     async execute(value) {
-      return await run(value);
+      const outcome = await run(value);
+      return outcome.exitCode === 255
+        ? Object.freeze({
+            ...outcome,
+            status: /** @type {const} */ ('ambiguous'),
+            exitCode: null,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+          })
+        : outcome;
     },
     /**
      * @param {unknown} value - Exact active journal and controller root.

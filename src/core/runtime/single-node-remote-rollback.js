@@ -49,9 +49,21 @@ function matches(actual, desired) {
  * @param {Document} current - Expected active release.
  * @param {Document} previous - Expected rollback candidate.
  * @param {Document} invocation - Verified wrapper used for the observation.
+ * @param {boolean} [repairDisabled] - Preflight only, before guarded repair.
  */
-function assertPair(status, current, previous, invocation) {
-  validateSingleNodeRemoteServiceIdentity(status, current, invocation);
+function assertPair(
+  status,
+  current,
+  previous,
+  invocation,
+  repairDisabled = false,
+) {
+  validateSingleNodeRemoteServiceIdentity(
+    status,
+    current,
+    invocation,
+    repairDisabled,
+  );
   if (
     status.activation.action !== null ||
     status.retainedTransition?.pending !== null ||
@@ -217,14 +229,20 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
 
   /** @param {Document} status - Guest observation with the target selected. */
   function confirmTarget(status) {
+    const repairDisabled = settled && !options.verifyOnly && status === before;
     if (settled && status.retainedTransition?.last !== requestId) {
       // A later refused or restored update records its own guest transition,
       // and may replace the guest's rollback slot, but still selects this
       // release. Recovery repairs that selection and never changes it.
-      validateSingleNodeRemoteServiceIdentity(status, target);
+      validateSingleNodeRemoteServiceIdentity(
+        status,
+        target,
+        target,
+        repairDisabled,
+      );
       return;
     }
-    assertPair(status, target, source, target);
+    assertPair(status, target, source, target, repairDisabled);
     if (
       status.retainedTransition?.last !== requestId ||
       status.activation.lastOutcome !== 'target-active'

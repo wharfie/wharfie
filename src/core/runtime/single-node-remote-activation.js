@@ -784,9 +784,16 @@ function isDesiredRelease(value, desired) {
  * @param {Readonly<Record<string, any>>} desired - Exact selected release.
  * @param {Readonly<Record<string, any>>} invocation - Verified wrapper used to inspect the selected release.
  * @param {Readonly<Record<string, any>> | null} drainTarget - Pending target, or null when settled.
+ * @param {boolean} [repairDisabled] - Preflight for a guarded repair of the already selected release.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
  */
-function proveInstalledRelease(status, desired, invocation, drainTarget) {
+function proveInstalledRelease(
+  status,
+  desired,
+  invocation,
+  drainTarget,
+  repairDisabled = false,
+) {
   const unit = `wharfie-${desired.intent.appId}.service`;
   const wiring = status.wiring;
   const installation = status.installation;
@@ -796,6 +803,10 @@ function proveInstalledRelease(status, desired, invocation, drainTarget) {
   const integrity = status.integrity;
   const persistence = status.persistence;
   const convergence = status.desiredConvergence;
+  const disabled =
+    repairDisabled &&
+    systemd?.unitFileState === 'disabled' &&
+    status.health !== 'healthy';
   if (
     status.schemaVersion !== 3 ||
     status.kind !== 'wharfie.service.status' ||
@@ -816,7 +827,7 @@ function proveInstalledRelease(status, desired, invocation, drainTarget) {
     installation.activeRevisionId !== desired.artifact.revisionId ||
     !isObject(systemd) ||
     systemd.loadState !== 'loaded' ||
-    systemd.unitFileState !== 'enabled' ||
+    (!disabled && systemd.unitFileState !== 'enabled') ||
     !isObject(runtime) ||
     runtime.artifactId !== desired.artifact.artifactId ||
     runtime.revisionId !== desired.artifact.revisionId ||
@@ -831,8 +842,8 @@ function proveInstalledRelease(status, desired, invocation, drainTarget) {
     !isDesiredRelease(integrity, desired) ||
     !isObject(persistence) ||
     persistence.linger !== true ||
-    persistence.unitEnabled !== true ||
-    persistence.bootEnabled !== true ||
+    persistence.unitEnabled !== !disabled ||
+    persistence.bootEnabled !== !disabled ||
     !isObject(convergence) ||
     convergence.schemaVersion !== 1 ||
     convergence.kind !== 'wharfie.service.desired-convergence' ||
@@ -867,14 +878,22 @@ function proveInstalledRelease(status, desired, invocation, drainTarget) {
  * @param {Record<string, any>} status - Decoded service status.
  * @param {Readonly<Record<string, any>>} desired - Exact desired state.
  * @param {Readonly<Record<string, any>>} [invocation] - Verified wrapper used to inspect the selected release.
+ * @param {boolean} [repairDisabled] - Allow consistent disabled wiring before guarded repair only.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
  */
 export function validateSingleNodeRemoteServiceIdentity(
   status,
   desired,
   invocation = desired,
+  repairDisabled = false,
 ) {
-  return proveInstalledRelease(status, desired, invocation, null);
+  return proveInstalledRelease(
+    status,
+    desired,
+    invocation,
+    null,
+    repairDisabled,
+  );
 }
 
 /**
