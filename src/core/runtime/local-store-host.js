@@ -1128,9 +1128,13 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
   const readOnly = async () => {
     throw new Error('LMDB client is read-only.');
   };
-  let closed = false;
-  /** @type {import('../lib/db/base.js').DBClient | undefined} */
+  /** @typedef {import('../lib/db/base.js').DBClient} Client */
+  /** @type {Promise<void> | undefined} */
+  let closing;
+  /** @type {Client | undefined} */
   let rerouted;
+  /** @type {{client: Promise<Client>, waiters: Set<Promise<Client>>} | undefined} */
+  let reopening;
   /**
    * @param {'get'|'query'|'queryPage'} method - Read method.
    * @returns {(params: any) => Promise<any>} - Remote call.
@@ -1167,13 +1171,37 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
       }
     };
     for (let attempt = 0; ; attempt += 1) {
-      if (closed) throw new Error('LMDB client is closed.');
+      if (closing) throw new Error('LMDB client is closed.');
+      if (reopening) {
+        // Share the open, not the deadline. A slow reader must neither
+        // replace a newer route nor close a client another reader still needs.
+        const pending = reopening;
+        const wait = withinDeadline(pending.client);
+        pending.waiters.add(wait);
+        try {
+          const replacement = await wait;
+          if (reopening === pending) {
+            rerouted = replacement;
+            reopening = undefined;
+          }
+        } finally {
+          pending.waiters.delete(wait);
+          if (reopening === pending && !pending.waiters.size) {
+            reopening = undefined;
+            // Every waiter expired or the open failed. A late native facade
+            // or socket still belongs to us, even after close() returns.
+            pending.client.then((late) => late.close()).catch(() => undefined);
+          }
+        }
+        if (closing) throw new Error('LMDB client is closed.');
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw expired();
+      const current = rerouted;
       try {
-        if (rerouted) {
+        if (current) {
           return await withinDeadline(
-            /** @type {any} */ (rerouted)[method](params),
+            /** @type {any} */ (current)[method](params),
           );
         }
         return await connection.call(method, params, remaining);
@@ -1182,6 +1210,7 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
         // the read's own result, and a host that stopped answering is still
         // alive, so waiting on it again would only repeat the timeout.
         if (
+          closing ||
           !reopen ||
           !(error instanceof LocalStoreHostReadError) ||
           error.timedOut ||
@@ -1189,17 +1218,17 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
         ) {
           throw error;
         }
-        const previous = rerouted;
-        rerouted = undefined;
-        if (previous) await previous.close?.().catch(() => undefined);
-        else connection.close();
-        const reopening = reopen();
-        try {
-          rerouted = await withinDeadline(reopening);
-        } catch (reopenError) {
-          // A client that arrives after the deadline must still be closed.
-          reopening.then((late) => late.close?.()).catch(() => undefined);
-          throw reopenError;
+        if (current === rerouted && !reopening) {
+          rerouted = undefined;
+          reopening = {
+            waiters: new Set(),
+            client: Promise.resolve().then(async () => {
+              if (current) await current.close();
+              else connection.close();
+              if (closing) throw new Error('LMDB client is closed.');
+              return await reopen();
+            }),
+          };
         }
       }
     }
@@ -1214,7 +1243,7 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
   const remoteWrite = (method) => async (params) => {
     if (!writable) return await readOnly();
     assertJsonReadParams(params, 'params', 'write');
-    if (closed) throw new Error('LMDB client is closed.');
+    if (closing) throw new Error('LMDB client is closed.');
     try {
       return await connection.call(method, params);
     } catch (error) {
@@ -1235,11 +1264,14 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
       put: remoteWrite('put'),
       get: remote('get'),
       remove: remoteWrite('remove'),
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        connection.close();
-        await rerouted?.close?.();
+      close: () => {
+        closing ??= (async () => {
+          connection.close();
+          // Drain the bounded waiters, not a potentially hung reopen.
+          if (reopening) await Promise.allSettled(reopening.waiters);
+          await rerouted?.close();
+        })();
+        return closing;
       },
     },
     DB_ADAPTER_NAMES.LMDB,

@@ -96,9 +96,11 @@ stuck process can hold the store without serving reads: after about 10
 seconds the command reports that holder instead of `UNKNOWN`. Check that
 process first. Do not start a second worker or replace its coordinator on
 this evidence alone. The command reads verified pages through the
-live store host when present. It creates no missing ledger, claims no work
-and consumes no schedules. This is a scan, not an atomic snapshot: runs
-can change between reads. Use the dedicated admission, service and
+live store host when present. If that host exits, parallel reads on one client
+share a replacement connection or read-only open, each with its own deadline.
+This rerouting never retries a write. The command creates no missing ledger,
+claims no work and consumes no schedules. This is a scan, not an atomic
+snapshot: runs can change between reads. Use the dedicated admission, service and
 deployment checks for their respective operations.
 
 ## Check an unattended worker
