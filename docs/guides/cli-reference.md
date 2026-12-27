@@ -1612,8 +1612,12 @@ and ambient dependency resolution are not accepted. Multiple entries must use
 lowercase npm registry names, be unique, and be sorted by name.
 
 Wharfie resolves those packages from the application's npm v3 lockfile, not
-from its ambient `node_modules`. Dependencies must ship usable bytes for the
-target: packaging does not run package lifecycle scripts or create `bin`
+from its ambient `node_modules`. Each external must be a root production or
+optional dependency. Wharfie checks the requested roots and their dependencies
+without resolving unrelated root declarations, including development tools.
+The entire lockfile still contributes to the application revision.
+Dependencies must ship usable bytes for the target: packaging does not run
+package lifecycle scripts or create `bin`
 links. Private registries, workspace lockfile selection, and musl Linux are
 unsupported. See [application structure](application-structure.md) for a
 manifest example.
