@@ -124,18 +124,21 @@ proven, they refuse and change nothing.
   every five seconds, and a command that lands during an attempt is refused.
   Repeat the same command, with the same inspection file and IDs for a takeover.
   If A stays up, it doesn't need a takeover; use `deployment recover`.
-- **"still the source of this pending drain"**: the guest has moved past this
-  drain or doesn't match the journal. Use `deployment recover`.
+- **"still the source of this pending drain"**: the controller couldn't verify
+  the drain. If a status check was inconclusive, retry the same command. For
+  takeover, reuse the original inspection file and IDs. If the refusal persists,
+  check `deployment status` against the guest before choosing a recovery path.
 
 systemd can restart A as soon as takeover releases the authority, sometimes
 before the receipt arrives. Repeating that takeover with the original inspection
 and IDs is still safe. It returns the original receipt and leaves the new
 resident alone.
 
-Every other pending change still refuses these commands. That includes an update
-without `--drain`, a rollback, a drain that has already recorded A's quiescence,
-and a drain requested when A was already dead. Check `deployment status` before
-you start a drain.
+Every other pending change still refuses these commands, including an update
+without `--drain`, a rollback or a drain that has recorded A's quiescence.
+Check `deployment status` before starting a drain. If A was already dead, or
+if A dies after reopening admission but before the controller records the
+abandonment, the controller can be [stuck with B pending](https://github.com/wharfie/wharfie/issues/258).
 
 ## Roll back a settled deployment
 

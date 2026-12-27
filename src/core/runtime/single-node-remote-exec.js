@@ -701,7 +701,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     } catch {
       throw new Error(
         drainTarget !== null
-          ? 'Remote coordinator operation could not prove that the installed release is still the source of this pending drain. Use deployment recover to finish or abandon the update.'
+          ? 'Remote coordinator operation could not prove that the installed release is still the source of this pending drain. If status was inconclusive, retry the same command (for takeover, use the same inspection and IDs). If this persists, check deployment status before recovery.'
           : coordinator
             ? 'Remote coordinator operation could not prove the exact installed release.'
             : 'Remote application execution service is not the exact healthy active release.',

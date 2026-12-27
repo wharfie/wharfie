@@ -999,11 +999,6 @@ describe('remote coordinator recovery of a source killed during its managed drai
       runtime: {},
     },
     {
-      state: 'in an unknown session',
-      systemd: { activeState: 'inactive', subState: 'dead' },
-      runtime: { session: 'unknown' },
-    },
-    {
       state: 'held by a manual writer',
       systemd: { activeState: 'inactive', subState: 'dead' },
       runtime: { ownerKind: 'manual', session: 'manual' },
@@ -1028,6 +1023,26 @@ describe('remote coordinator recovery of a source killed during its managed drai
       expect(await harness.readAuthority()).toEqual(harness.predecessor);
     },
   );
+
+  it('asks for an exact retry when the session probe is inconclusive', async () => {
+    const harness = await createKilledDrainHarness();
+    const status = clone(harness.killedStatus);
+    status.runtime.session = 'unknown';
+    status.desiredConvergence.disposition = 'unknown';
+    harness.state.serviceStatus = status;
+    await expect(
+      harness.executor.inspectCoordinator(harness.input),
+    ).rejects.toThrow(/retry the same command/);
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).rejects.toThrow(/same inspection and IDs/);
+    expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+    expect(await harness.readAuthority()).toEqual(harness.predecessor);
+    harness.state.serviceStatus = harness.killedStatus;
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).resolves.toMatchObject({ applied: true });
+  });
 
   it('does not attempt takeover when it cannot compare a live source with the inspected predecessor', async () => {
     const harness = await createKilledDrainHarness();
