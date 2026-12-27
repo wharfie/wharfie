@@ -592,7 +592,8 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       predecessor === null ||
       current === null ||
       current.authorityId === predecessor.authorityId ||
-      current.epoch <= predecessor.epoch
+      current.epoch <= predecessor.epoch ||
+      current.recordVersion <= predecessor.recordVersion
     ) {
       throw new Error(
         'Remote coordinator operation was not attempted: the source of the pending drain is running or starting. If systemd keeps restarting a crashed source, repeat the same command.',

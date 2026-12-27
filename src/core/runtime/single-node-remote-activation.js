@@ -878,6 +878,82 @@ export function validateSingleNodeRemoteServiceIdentity(
 }
 
 /**
+ * Reject systemd states that contradict their reported PID or cannot belong
+ * to Wharfie's Type=exec service unit.
+ * @param {Record<string, any>} systemd - Parsed systemd status.
+ * @returns {boolean} - Whether activeState, subState, and mainPid are consistent.
+ */
+function hasConsistentDrainSystemdState(systemd) {
+  if (!Number.isSafeInteger(systemd.mainPid) || systemd.mainPid < 0) {
+    return false;
+  }
+  switch (systemd.activeState) {
+    case 'inactive':
+      return systemd.subState === 'dead' && systemd.mainPid === 0;
+    case 'failed':
+      return systemd.subState === 'failed' && systemd.mainPid === 0;
+    case 'active':
+      return systemd.subState === 'running' && systemd.mainPid > 0;
+    case 'activating':
+      if (['auto-restart', 'auto-restart-queued'].includes(systemd.subState)) {
+        return systemd.mainPid === 0;
+      }
+      return ['start-pre', 'start', 'start-post'].includes(systemd.subState);
+    case 'deactivating':
+      return [
+        'stop',
+        'stop-watchdog',
+        'stop-sigterm',
+        'stop-sigkill',
+        'stop-post',
+        'final-watchdog',
+        'final-sigterm',
+        'final-sigkill',
+        'cleaning',
+      ].includes(systemd.subState);
+    case 'reloading':
+      return ['reload', 'reload-signal', 'reload-notify'].includes(
+        systemd.subState,
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Reject contradictory durable runtime and session-probe fields.
+ * @param {Record<string, any>} runtime - Redacted runtime observation.
+ * @returns {boolean} - Whether status, ownerKind, session, and processId agree.
+ */
+function hasConsistentDrainRuntimeState(runtime) {
+  if (
+    !['STARTING', 'READY', 'STOPPING', 'STOPPED'].includes(runtime.status) ||
+    !['active', 'absent', 'manual', 'unknown'].includes(runtime.session)
+  ) {
+    return false;
+  }
+  if (
+    runtime.ownerKind !== undefined &&
+    runtime.ownerKind !== 'resident' &&
+    runtime.ownerKind !== 'manual'
+  ) {
+    return false;
+  }
+  if ((runtime.ownerKind === 'manual') !== (runtime.session === 'manual')) {
+    return false;
+  }
+  if (
+    runtime.processId !== undefined &&
+    (runtime.session !== 'active' ||
+      !Number.isSafeInteger(runtime.processId) ||
+      runtime.processId < 1)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Verify that the guest is still draining the committed source for the
  * journal's exact target, before any change of selection. The closed admission
  * and the activation must name one transition. This proves which release is
@@ -892,6 +968,8 @@ export function validateSingleNodeRemoteDrainSource(status, source, target) {
   const { admission, retainedTransition } = status;
   if (
     status.health !== 'degraded' ||
+    !hasConsistentDrainSystemdState(status.systemd) ||
+    !hasConsistentDrainRuntimeState(status.runtime) ||
     !isObject(admission) ||
     admission.state !== 'CLOSED' ||
     !Number.isSafeInteger(admission.version) ||

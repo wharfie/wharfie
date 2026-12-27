@@ -912,43 +912,69 @@ describe('remote coordinator recovery of a source killed during its managed drai
     expect(await harness.readAuthority()).toEqual(receipt.resultAuthority);
   });
 
-  it('refuses a live-source comparison whose reported epoch did not advance past the predecessor', async () => {
-    const harness = await createKilledDrainHarness();
-    harness.state.serviceStatus = harness.drainingStatus;
-    const altRoot = mkdtempSync(
-      path.join(os.tmpdir(), 'wharfie-coordinator-same-epoch-'),
-    );
-    roots.push(altRoot);
-    const altDb = await createControlDBClient('vanilla', { path: altRoot });
-    let sameEpoch;
-    try {
-      sameEpoch = (
-        await createCoordinatorAuthority({
-          db: altDb,
-          tableName: TABLE_NAME,
-        }).acquire({
-          appId: harness.appId,
-          coordinatorId: 'reseeded-source',
-          requestId: 'reseeded-source-acquire',
-          observedAt: 10,
-        })
-      ).authority;
-    } finally {
-      await altDb.close();
-    }
-    expect(sameEpoch.epoch).toBe(harness.predecessor.epoch);
-    expect(sameEpoch.authorityId).not.toBe(harness.predecessor.authorityId);
-    harness.state.overrideCoordinatorOutcome = createProcessOutcome({
-      stdout: JSON.stringify(
-        createCoordinatorAuthorityInspectionDocument(harness.appId, sameEpoch),
-      ),
-    });
-    await expect(
-      harness.executor.takeoverCoordinator(harness.takeoverInput),
-    ).rejects.toThrow(/running or starting/);
-    expect(takeoverDispatches(harness)).toBe(0);
-    expect(await harness.readAuthority()).toEqual(harness.predecessor);
-  });
+  it.each(/** @type {const} */ (['equal', 'older']))(
+    'refuses a live-source comparison whose reported authority has an %s epoch',
+    async (relation) => {
+      const harness = await createKilledDrainHarness();
+      let predecessor = harness.predecessor;
+      if (relation === 'older') {
+        // Advance the real store to epoch 2 so an epoch-1 inspection is strictly older.
+        predecessor = await harness.withStore(
+          async (store) =>
+            (
+              await store.takeover({
+                appId: harness.appId,
+                coordinatorId: 'current-draining-source',
+                requestId: 'current-draining-source-takeover',
+                observedAuthority: harness.predecessor,
+                confirmAuthorityReplacement: true,
+              })
+            ).authority,
+        );
+      }
+      harness.state.serviceStatus = harness.drainingStatus;
+      const altRoot = mkdtempSync(
+        path.join(os.tmpdir(), `wharfie-coordinator-${relation}-epoch-`),
+      );
+      roots.push(altRoot);
+      const altDb = await createControlDBClient('vanilla', { path: altRoot });
+      let reported;
+      try {
+        reported = (
+          await createCoordinatorAuthority({
+            db: altDb,
+            tableName: TABLE_NAME,
+          }).acquire({
+            appId: harness.appId,
+            coordinatorId: 'reseeded-source',
+            requestId: 'reseeded-source-acquire',
+            observedAt: 10,
+          })
+        ).authority;
+      } finally {
+        await altDb.close();
+      }
+      if (relation === 'equal') expect(reported.epoch).toBe(predecessor.epoch);
+      else expect(reported.epoch).toBeLessThan(predecessor.epoch);
+      expect(reported.authorityId).not.toBe(predecessor.authorityId);
+      harness.state.overrideCoordinatorOutcome = createProcessOutcome({
+        stdout: JSON.stringify(
+          createCoordinatorAuthorityInspectionDocument(harness.appId, reported),
+        ),
+      });
+      await expect(
+        harness.executor.takeoverCoordinator({
+          ...harness.takeoverInput,
+          inspection: createCoordinatorAuthorityInspectionDocument(
+            harness.appId,
+            predecessor,
+          ),
+        }),
+      ).rejects.toThrow(/running or starting/);
+      expect(takeoverDispatches(harness)).toBe(0);
+      expect(await harness.readAuthority()).toEqual(predecessor);
+    },
+  );
 
   it.each([
     { state: 'running', systemd: { mainPid: 4321 }, runtime: {} },
@@ -968,16 +994,6 @@ describe('remote coordinator recovery of a source killed during its managed drai
       runtime: { session: 'absent' },
     },
     {
-      state: 'inactive with an ambiguous substate',
-      systemd: { activeState: 'inactive', subState: 'unknown' },
-      runtime: { session: 'absent' },
-    },
-    {
-      state: 'failed with an ambiguous substate',
-      systemd: { activeState: 'failed', subState: 'stop-sigkill' },
-      runtime: { session: 'absent' },
-    },
-    {
       state: 'answering without a systemd process',
       systemd: { activeState: 'inactive', subState: 'dead' },
       runtime: {},
@@ -991,35 +1007,6 @@ describe('remote coordinator recovery of a source killed during its managed drai
       state: 'held by a manual writer',
       systemd: { activeState: 'inactive', subState: 'dead' },
       runtime: { ownerKind: 'manual', session: 'manual' },
-    },
-    {
-      state: 'claiming manual ownership with an absent session',
-      systemd: { activeState: 'inactive', subState: 'dead' },
-      runtime: { ownerKind: 'manual', session: 'absent' },
-    },
-    {
-      state: 'reporting an unknown lifecycle status',
-      systemd: { activeState: 'inactive', subState: 'dead' },
-      runtime: { status: 'UNKNOWN', session: 'absent' },
-    },
-    {
-      state: 'reporting an unavailable lifecycle status',
-      systemd: { activeState: 'inactive', subState: 'dead' },
-      runtime: { status: 'UNAVAILABLE', session: 'absent' },
-    },
-    {
-      state: 'reporting a live process ID with an absent session',
-      systemd: { activeState: 'inactive', subState: 'dead' },
-      runtime: { session: 'absent', processId: 4321 },
-    },
-    {
-      state: 'missing its process evidence',
-      systemd: {
-        activeState: 'inactive',
-        subState: 'dead',
-        mainPid: undefined,
-      },
-      runtime: { session: 'absent' },
     },
   ])(
     'does not inspect or replace the coordinator of a source that is $state',
@@ -1202,6 +1189,110 @@ describe('remote coordinator recovery of a source killed during its managed drai
         },
       ],
       [
+        'runtime processId with an absent session',
+        (status) => {
+          status.runtime.session = 'absent';
+          status.runtime.processId = 4321;
+        },
+      ],
+      [
+        'non-positive runtime processId on an active session',
+        (status) => {
+          status.runtime.session = 'active';
+          status.runtime.processId = 0;
+        },
+      ],
+      [
+        'active systemd running state with no PID',
+        (status) => {
+          status.systemd.activeState = 'active';
+          status.systemd.subState = 'running';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'active systemd exited substate',
+        (status) => {
+          status.systemd.activeState = 'active';
+          status.systemd.subState = 'exited';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'inactive systemd state with a live PID',
+        (status) => {
+          status.systemd.activeState = 'inactive';
+          status.systemd.subState = 'dead';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'failed systemd state with a live PID',
+        (status) => {
+          status.systemd.activeState = 'failed';
+          status.systemd.subState = 'failed';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'auto-restart systemd state with a live PID',
+        (status) => {
+          status.systemd.activeState = 'activating';
+          status.systemd.subState = 'auto-restart';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'inactive systemd state with an ambiguous substate',
+        (status) => {
+          status.systemd.activeState = 'inactive';
+          status.systemd.subState = 'unknown';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'failed systemd state with an ambiguous substate',
+        (status) => {
+          status.systemd.activeState = 'failed';
+          status.systemd.subState = 'stop-sigkill';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'missing systemd mainPid evidence',
+        (status) => {
+          status.systemd.activeState = 'inactive';
+          status.systemd.subState = 'dead';
+          status.systemd.mainPid = undefined;
+        },
+      ],
+      [
+        'manual ownership with an absent session',
+        (status) => {
+          status.runtime.ownerKind = 'manual';
+          status.runtime.session = 'absent';
+        },
+      ],
+      [
+        'manual session with resident ownership',
+        (status) => {
+          status.runtime.ownerKind = 'resident';
+          status.runtime.session = 'manual';
+        },
+      ],
+      [
+        'unknown runtime lifecycle status',
+        (status) => {
+          status.runtime.status = 'UNKNOWN';
+        },
+      ],
+      [
+        'unavailable runtime lifecycle status',
+        (status) => {
+          status.runtime.status = 'UNAVAILABLE';
+        },
+      ],
+      [
         'unknown convergence disposition',
         (status) => {
           status.desiredConvergence.disposition = 'unknown';
@@ -1299,6 +1390,57 @@ describe('remote coordinator recovery of a source killed during its managed drai
       ).rejects.toThrow(/source of this pending drain/);
       expect(harness.coordinatorCalls).not.toHaveBeenCalled();
       expect(await harness.readAuthority()).toEqual(harness.predecessor);
+    },
+  );
+
+  it.each(
+    /** @type {Array<[string, (status: Record<string, any>) => void]>} */ ([
+      [
+        'runtime processId with an absent session',
+        (status) => {
+          status.runtime.session = 'absent';
+          status.runtime.processId = 4321;
+        },
+      ],
+      [
+        'active systemd running state with no PID',
+        (status) => {
+          status.systemd.activeState = 'active';
+          status.systemd.subState = 'running';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'impossible healthy QUIESCING status',
+        (status) => {
+          status.health = 'healthy';
+        },
+      ],
+    ]),
+  )(
+    'refuses even a takeover replay when live status reports %s',
+    async (_name, change) => {
+      const harness = await createKilledDrainHarness();
+      await harness.executor.takeoverCoordinator(harness.takeoverInput);
+      const fresh = await harness.withStore(
+        async (store) =>
+          (
+            await store.acquire({
+              appId: harness.appId,
+              coordinatorId: 'restarted-source',
+              requestId: 'restarted-source-acquire',
+            })
+          ).authority,
+      );
+      harness.coordinatorCalls.mockClear();
+      const status = clone(harness.drainingStatus);
+      change(status);
+      harness.state.serviceStatus = status;
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow(/source of this pending drain/);
+      expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+      expect(await harness.readAuthority()).toEqual(fresh);
     },
   );
 
