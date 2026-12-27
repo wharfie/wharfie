@@ -82,6 +82,7 @@ import {
   getLocalServiceSessionScopeId,
 } from '../local-service-session.js';
 import {
+  isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
@@ -459,19 +460,6 @@ function normalizeExpectedIdentity(value) {
     appId,
     ...(revisionId === undefined ? {} : { revisionId }),
   });
-}
-
-/**
- * @param {unknown} error - Candidate adapter error.
- * @returns {boolean} - Whether a read-only local control store/table is absent.
- */
-function isMissingReadOnlyStore(error) {
-  return (
-    !!error &&
-    typeof error === 'object' &&
-    /** @type {{code?: unknown}} */ (error).code ===
-      'WHARFIE_READ_ONLY_STORE_NOT_FOUND'
-  );
 }
 
 /**

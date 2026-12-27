@@ -674,16 +674,9 @@ describe('Function managed-effect worker transport', () => {
       ].join('\n'),
     );
     const controller = new AbortController();
-    /** @type {() => void} */
-    let markHandlerStarted = () => {};
-    const handlerStarted = new Promise((resolve) => {
-      markHandlerStarted = () => resolve(undefined);
-    });
-    /** @type {() => void} */
-    let releaseHandler = () => {};
-    const handlerGate = new Promise((resolve) => {
-      releaseHandler = () => resolve(undefined);
-    });
+    const started = deferred();
+    const interrupted = deferred();
+    const release = deferred();
     /** @type {AbortSignal | null} */
     let effectSignal = null;
     let handlerSettled = false;
@@ -694,22 +687,25 @@ describe('Function managed-effect worker transport', () => {
       startFrame(activityId),
       {
         signal: controller.signal,
-        cancellationGraceMs: 250,
+        // This verifies ordering across a real worker, not the grace timeout.
+        // A busy runner can lose the entire default grace in one event turn.
+        cancellationGraceMs: 3000,
         handleEffect: async (request, options) => {
           effectSignal = options.signal;
-          markHandlerStarted();
+          started.resolve();
           if (!options.signal.aborted) {
             await new Promise((resolve) =>
               options.signal.addEventListener('abort', resolve, { once: true }),
             );
           }
-          await handlerGate;
+          interrupted.resolve();
+          await release.promise;
           handlerSettled = true;
           return successfulEffectResult(request, { ignored: true });
         },
       },
     );
-    await handlerStarted;
+    await started.promise;
     const reason = new Error('cancel managed effect');
     Object.assign(reason, { code: 'managed-effect-cancelled', details: {} });
     let attemptSettled = false;
@@ -722,19 +718,21 @@ describe('Function managed-effect worker transport', () => {
       },
     );
     controller.abort(reason);
-    await new Promise((resolve) => setTimeout(resolve, 30));
-
-    const settledEffectSignal = /** @type {AbortSignal} */ (
-      /** @type {unknown} */ (effectSignal)
-    );
-    expect(settledEffectSignal.aborted).toBe(true);
-    expect(settledEffectSignal.reason).toMatchObject({
-      code: 'managed-effect-cancelled',
-    });
-    expect(handlerSettled).toBe(false);
-    expect(attemptSettled).toBe(false);
-
-    releaseHandler();
+    try {
+      await interrupted.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      const settledEffectSignal = /** @type {AbortSignal} */ (
+        /** @type {unknown} */ (effectSignal)
+      );
+      expect(settledEffectSignal.aborted).toBe(true);
+      expect(settledEffectSignal.reason).toMatchObject({
+        code: 'managed-effect-cancelled',
+      });
+      expect(handlerSettled).toBe(false);
+      expect(attemptSettled).toBe(false);
+    } finally {
+      release.resolve();
+    }
 
     const evidence = await attempt;
 

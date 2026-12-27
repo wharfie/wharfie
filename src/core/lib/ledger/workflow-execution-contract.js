@@ -77,6 +77,7 @@ export const WorkflowCursorDisposition = Object.freeze({
   ACTIVITY_RUNNING: 'ACTIVITY_RUNNING',
   ACTIVITY_UNCERTAIN: 'ACTIVITY_UNCERTAIN',
   TIMER_WAITING: 'TIMER_WAITING',
+  TIMER_SUCCESSOR_FAILED: 'TIMER_SUCCESSOR_FAILED',
   SIGNAL_WAITING: 'SIGNAL_WAITING',
   CANCELLED: 'CANCELLED',
   COMPLETED: 'COMPLETED',
@@ -831,6 +832,15 @@ export function normalizeWorkflowCursor(value, label = 'workflow cursor') {
       expectedOutputCount = stepIndex;
       includesCurrentStepOutput = false;
       break;
+    case WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED:
+      if (activationKey !== 'timerId') {
+        throw new TypeError(
+          `${label}.TIMER_SUCCESSOR_FAILED requires timerId activation.`,
+        );
+      }
+      expectedOutputCount = stepIndex + 1;
+      includesCurrentStepOutput = true;
+      break;
     case WorkflowCursorDisposition.COMPLETED:
       expectedOutputCount = stepIndex + 1;
       includesCurrentStepOutput = true;
@@ -988,7 +998,7 @@ function assertWorkflowCursorContext(cursor, context, label) {
  * caller to supply and rehash the named payload unless it is the output being
  * appended by the same pure success materialization.
  * @param {{step: import('../../runtime/workflow-definition.js').WorkflowStep, stepIndex: number, planPayload: ReturnType<typeof normalizeWorkflowPlanPayload>, startPayload: ReturnType<typeof normalizeWorkflowStartPayload>, outputs: Array<ReturnType<typeof normalizeWorkflowOutputBinding>>, selectedOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, currentOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, label: string}} value - Selection context.
- * @returns {{input: any, callerMetadata: Record<string, any>}} - Exact normalized activity request.
+ * @returns {{input: any, callerMetadata: Record<string, any>}} - Selected validated values, before enforcing the combined request limit.
  */
 function selectWorkflowActivityRequest(value) {
   if (value.step.kind !== 'activity') {
@@ -1056,13 +1066,10 @@ function selectWorkflowActivityRequest(value) {
     }
     selectedInput = selected.payload.value;
   }
-  return normalizeWorkflowActivityRequest(
-    {
-      input: selectedInput,
-      callerMetadata: value.startPayload.callerMetadata,
-    },
-    `${value.label}.activityRequest`,
-  );
+  return {
+    input: selectedInput,
+    callerMetadata: value.startPayload.callerMetadata,
+  };
 }
 
 /**
@@ -1103,15 +1110,18 @@ function materializeNormalizedWorkflowActivityAtCursor(value) {
       `${value.label}.cursor invocationId does not match its exact activity activation.`,
     );
   }
-  const activityRequest = selectWorkflowActivityRequest({
-    step,
-    stepIndex: value.cursor.stepIndex,
-    planPayload: value.context.planPayload,
-    startPayload: value.context.startPayload,
-    outputs: value.cursor.outputs,
-    selectedOutput: value.selectedOutput,
-    label: value.label,
-  });
+  const activityRequest = normalizeWorkflowActivityRequest(
+    selectWorkflowActivityRequest({
+      step,
+      stepIndex: value.cursor.stepIndex,
+      planPayload: value.context.planPayload,
+      startPayload: value.context.startPayload,
+      outputs: value.cursor.outputs,
+      selectedOutput: value.selectedOutput,
+      label: value.label,
+    }),
+    `${value.label}.activityRequest`,
+  );
   return {
     runId: value.cursor.runId,
     ...value.context,
@@ -1376,9 +1386,10 @@ export function materializeWorkflowCancellationIntent(value) {
  * only one activation identity, while the kind-specific descriptor carries
  * the data needed to create its durable projection.
  * @param {{runId: string, context: ReturnType<typeof normalizeWorkflowPayloadContext>, stepIndex: number, outputs: Array<ReturnType<typeof normalizeWorkflowOutputBinding>>, selectedOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, currentOutput?: ReturnType<typeof normalizeSelectedWorkflowOutput>, version: number, lastSequence: number, createdAt: number, observedAt: number, label: string}} value - Exact activation inputs.
- * @returns {Record<string, any>} - Cursor plus one kind-specific activation descriptor.
+ * @param {boolean} [afterTimer] - Return a terminal decision for an unrepresentable timer successor.
+ * @returns {Record<string, any>} - Cursor plus one kind-specific activation descriptor, or a failed timer successor.
  */
-function materializeWorkflowStepActivation(value) {
+function materializeWorkflowStepActivation(value, afterTimer = false) {
   const step = value.context.planPayload.definition.steps[value.stepIndex];
   if (!step) {
     throw new TypeError(`${value.label} does not name a workflow plan step.`);
@@ -1408,7 +1419,7 @@ function materializeWorkflowStepActivation(value) {
     updatedAt: value.observedAt,
   };
   if (step.kind === 'activity') {
-    const activityRequest = selectWorkflowActivityRequest({
+    const selected = selectWorkflowActivityRequest({
       step,
       stepIndex: value.stepIndex,
       planPayload: value.context.planPayload,
@@ -1418,6 +1429,19 @@ function materializeWorkflowStepActivation(value) {
       currentOutput: value.currentOutput,
       label: `${value.label}.activity`,
     });
+    // The plan, start and selected output have each been validated and
+    // rehashed. Only their combined size is a permanent scheduling failure.
+    if (
+      afterTimer &&
+      Buffer.byteLength(JSON.stringify(selected)) >
+        WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES
+    ) {
+      return { failed: true };
+    }
+    const activityRequest = normalizeWorkflowActivityRequest(
+      selected,
+      `${value.label}.activity.activityRequest`,
+    );
     const invocationId = createWorkflowInvocationId({
       runId: value.runId,
       continuationId,
@@ -1450,6 +1474,7 @@ function materializeWorkflowStepActivation(value) {
   if (step.kind === 'timer') {
     const dueAt = value.observedAt + step.delayMs;
     if (!Number.isSafeInteger(dueAt)) {
+      if (afterTimer) return { failed: true };
       throw new RangeError(`${value.label}.dueAt exceeds a safe integer.`);
     }
     const timerId = createWorkflowTimerId({
@@ -1626,42 +1651,43 @@ function materializeWorkflowActivityCompletion(value, options) {
     outputRef,
     outputBinding,
   };
-  if (!nextStep) {
-    if (selectedOutput) {
-      throw new TypeError(
-        `${label}.selectedOutput is not supported when the workflow is complete.`,
-      );
-    }
-    const cursor = normalizeWorkflowCursor({
-      ...currentCursor,
-      disposition: WorkflowCursorDisposition.COMPLETED,
-      outputs,
-      version: currentCursor.version + 1,
-      lastSequence: sequence,
-      updatedAt: observedAt,
-    });
-    return { ...common, completed: true, cursor };
+  if (nextStep) {
+    const activation = materializeWorkflowStepActivation(
+      {
+        runId: currentCursor.runId,
+        context,
+        stepIndex: nextStepIndex,
+        outputs,
+        selectedOutput,
+        currentOutput: { binding: outputBinding, payload: outputPayload },
+        version: currentCursor.version + 1,
+        lastSequence: sequence,
+        createdAt: currentCursor.createdAt,
+        observedAt,
+        label: `${label}.successor`,
+      },
+      currentKind === 'timer',
+    );
+    if (!activation.failed)
+      return { ...common, completed: false, ...activation };
+  } else if (selectedOutput) {
+    throw new TypeError(
+      `${label}.selectedOutput is not supported when the workflow is complete.`,
+    );
   }
-  const currentOutput = { binding: outputBinding, payload: outputPayload };
-  const activation = materializeWorkflowStepActivation({
-    runId: currentCursor.runId,
-    context,
-    stepIndex: nextStepIndex,
+  const cursor = normalizeWorkflowCursor({
+    ...currentCursor,
+    disposition: nextStep
+      ? WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED
+      : WorkflowCursorDisposition.COMPLETED,
     outputs,
-    selectedOutput,
-    currentOutput,
     version: currentCursor.version + 1,
     lastSequence: sequence,
-    createdAt: currentCursor.createdAt,
-    observedAt,
-    label: `${label}.successor`,
+    updatedAt: observedAt,
   });
-  return {
-    ...common,
-    completed: false,
-    cursor: activation.cursor,
-    ...activation,
-  };
+  return nextStep
+    ? { ...common, completed: false, failed: true, cursor }
+    : { ...common, completed: true, cursor };
 }
 
 /**

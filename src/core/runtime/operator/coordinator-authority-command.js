@@ -12,7 +12,10 @@ import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
 import { createCanonicalJsonSha256Id } from '../content-id.js';
 import { cloneBoundedJsonObject } from '../json-value.js';
 import { assertLogicalId } from '../logical-id.js';
-import { resolveExecutionLedgerStoreConfiguration } from './execution-ledger-store.js';
+import {
+  isMissingReadOnlyStore,
+  resolveExecutionLedgerStoreConfiguration,
+} from './execution-ledger-store.js';
 import { readOperatorJsonObjectFile } from './json-document-file.js';
 import { readOperatorJsonObjectStdin } from './json-document-stdin.js';
 import { renderTerminalSafeJson } from './terminal-safe-json.js';
@@ -326,14 +329,6 @@ export function validateCoordinatorAuthorityInspectionDocument(
 }
 
 /**
- * @param {unknown} error - Candidate local read error.
- * @returns {boolean} - Whether an unopened read-only local store is absent.
- */
-function isMissingReadOnlyStore(error) {
-  return isObject(error) && error.code === 'WHARFIE_READ_ONLY_STORE_NOT_FOUND';
-}
-
-/**
  * Open the coordinator authority namespace in the exact execution-ledger
  * table, run one operation, and close the command-local DB client.
  * @template T
@@ -354,6 +349,7 @@ async function withCoordinatorAuthorityStore(handler, options = {}) {
   try {
     db = await createControlDBClient(configuration.adapterName, {
       path: configuration.controlPath,
+      ...(readOnly ? {} : { ledgerTable: configuration.tableName }),
       readOnly,
       // A takeover may fence a coordinator that is still running (the
       // operator confirmed it), and an exact replay must still answer while

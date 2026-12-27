@@ -1,4 +1,7 @@
-import { ACTIVITY_PROTOCOL_LOG_LEVELS } from '../../runtime/activity-protocol.js';
+import {
+  ACTIVITY_PROTOCOL_LOG_LEVELS,
+  ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+} from '../../runtime/activity-protocol.js';
 import { assertApplicationRevisionId } from '../../runtime/application-revision.js';
 import {
   cloneBoundedJsonObject,
@@ -388,9 +391,11 @@ export function createExecutionLedgerAttemptLogPageCursor(input) {
  * @returns {Readonly<ActivityAttemptLogPageItem>} - Frozen raw item.
  */
 function normalizePageItem(input, label) {
+  // A page discloses the verified payload, not the smaller inline reference
+  // record. The omitted protocol envelope is larger than acceptedAt.
   const value = cloneBoundedJsonObject(
     input,
-    EXECUTION_LEDGER_MAX_INLINE_PAYLOAD_BYTES,
+    ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
     label,
   );
   assertExactKeys(value, ITEM_KEYS, label);

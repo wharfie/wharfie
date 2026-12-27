@@ -4166,6 +4166,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const open = async () =>
       await createControlDB('lmdb', {
         path: context.layout.controlPath,
+        ledgerTable: context.layout.executionLedgerTable,
         routeWrites: true,
       });
     const first = await open();

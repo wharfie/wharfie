@@ -62,6 +62,23 @@ import { reconstructResidentExecutionHistory } from '../services/resident-execut
 import { validateResidentReplacementInputReceipt } from '../resident-replacement-input.js';
 
 /**
+ * Only the native open can establish absence. A missing table, a damaged
+ * volume or an error relayed by a live store host is not an empty history.
+ * @param {unknown} error - Read-only store error.
+ * @returns {boolean} - Whether the control volume was verifiably absent.
+ */
+export function isMissingReadOnlyStore(error) {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'WHARFIE_READ_ONLY_STORE_NOT_FOUND' &&
+    'volumeAbsent' in error &&
+    error.volumeAbsent === true
+  );
+}
+
+/**
  * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
  */
 /**
@@ -405,6 +422,9 @@ export async function withExecutionLedger(handler, options = {}) {
     db = await createControlDBClient(configuration.adapterName, {
       path: configuration.controlPath,
       readOnly,
+      ...(localLmdb && !readOnly
+        ? { ledgerTable: configuration.tableName }
+        : {}),
       ...(configuration.region === undefined
         ? {}
         : { region: configuration.region }),
@@ -466,6 +486,7 @@ export async function withExecutionLedger(handler, options = {}) {
         async () =>
           await createControlDBClient('lmdb', {
             path: configuration.controlPath,
+            ledgerTable: configuration.tableName,
           }),
       );
     }

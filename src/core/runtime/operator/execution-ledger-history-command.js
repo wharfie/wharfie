@@ -1,7 +1,10 @@
 import { Command, InvalidArgumentError } from 'commander';
 
 import { assertLogicalId } from '../logical-id.js';
-import { withExecutionLedger } from './execution-ledger-store.js';
+import {
+  isMissingReadOnlyStore,
+  withExecutionLedger,
+} from './execution-ledger-store.js';
 
 export const EXECUTION_LEDGER_HISTORY_PAGE_SCHEMA_VERSION = 1;
 export const EXECUTION_LEDGER_HISTORY_PAGE_KIND =
@@ -104,14 +107,6 @@ function normalizeListRequest(value) {
           'execution-ledger history request.cursor',
         ),
       };
-}
-
-/**
- * @param {unknown} error - Candidate adapter error.
- * @returns {boolean} - Whether the read-only local store is absent.
- */
-function isMissingReadOnlyStore(error) {
-  return isObject(error) && error.code === 'WHARFIE_READ_ONLY_STORE_NOT_FOUND';
 }
 
 /**

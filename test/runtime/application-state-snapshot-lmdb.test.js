@@ -4518,6 +4518,48 @@ describe('LMDB application-state snapshot transport', () => {
     await expect(fsp.readFile(dataPath)).resolves.toEqual(malformedBytes);
   });
 
+  test('isolated inspection reports the failing check without disclosing the target or retrying hydration', async () => {
+    const harness = await createHarness();
+    const transport = await harness.publish();
+    const input = {
+      configuration: harness.replacementConfiguration,
+      controlContext: harness.controlContext,
+      transport,
+      history: transport.snapshot.checkpoint.history,
+      coordinatorAuthority: await harness.takeover(),
+      closedBarrier: harness.currentBarrier,
+      distribution: harness.distribution,
+    };
+    await expect(
+      transportApplicationStateSnapshot(input),
+    ).resolves.toMatchObject({ status: 'HYDRATED' });
+    harness.providerRead.mockClear();
+    const root = join(harness.replacementPath, 'lmdb');
+    const intent = join(
+      root,
+      `.wharfie-application-state-snapshot-activation-intent-${transport.snapshot.snapshotId}`,
+    );
+    const original = await fsp.readFile(intent);
+    await fsp.writeFile(intent, 'private-invalid-activation');
+    await expect(
+      transportApplicationStateSnapshot(input),
+    ).rejects.toMatchObject({
+      reason: 'isolated LMDB target inspection failed (1): activation intent',
+    });
+    if (process.platform !== 'win32') {
+      await fsp.writeFile(intent, original);
+      const lock = join(root, 'wharfie-holder.lock');
+      await fsp.unlink(lock);
+      await fsp.mkdir(lock);
+      await expect(
+        transportApplicationStateSnapshot(input),
+      ).rejects.toMatchObject({
+        reason: 'isolated LMDB target inspection failed (1): local-store-lock',
+      });
+    }
+    expect(harness.providerRead).not.toHaveBeenCalled();
+  });
+
   test('does not recreate a deleted central claim for an ACTIVE target', async () => {
     const harness = await createHarness();
     const transport = await harness.publish();

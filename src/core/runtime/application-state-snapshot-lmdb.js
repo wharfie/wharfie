@@ -197,6 +197,21 @@ const HYDRATION_CLAIM_WAIT_MS = 10;
 const TARGET_PROBE_ARGUMENT = '--wharfie-application-state-target-probe';
 const TARGET_PROBE_MAX_OUTPUT_BYTES = 128 * 1024;
 const TARGET_PROBE_TIMEOUT_MS = 15_000;
+// Only these labels may cross the child boundary on failure. Native errors
+// and validation messages can contain local paths or application data.
+const TARGET_PROBE_FAILURES = new Set([
+  'input',
+  'hydration evidence',
+  'activation intent',
+  'local-store-busy',
+  'local-store-lock',
+  'open',
+  'store identity',
+  'checkpoint',
+  'retirement',
+  'activation',
+  'close',
+]);
 
 /** An existing target is malformed, incomplete, or does not match the pin. */
 export class ApplicationStateSnapshotTargetCorruptionError extends Error {
@@ -4777,10 +4792,14 @@ function normalizeTargetInspectionInput(value) {
   });
 }
 
-/** @param {ReturnType<typeof normalizeTargetInspectionInput>} input */
-async function inspectTargetLocally(input) {
+/**
+ * @param {ReturnType<typeof normalizeTargetInspectionInput>} input
+ * @param {(phase: string) => void} [observe]
+ */
+async function inspectTargetLocally(input, observe) {
   const { configuration, transport, authority, replicaId } = input;
   const destination = transport.snapshot.destination;
+  observe?.('hydration evidence');
   const retainedHydrationStatus = await readHydrationStatus(
     configuration.storePath,
     transport.snapshot.snapshotId,
@@ -4790,6 +4809,7 @@ async function inspectTargetLocally(input) {
       'hydration evidence changed before target inspection',
     );
   }
+  observe?.('activation intent');
   const activationIntent = input.bytesMatch
     ? null
     : await readLocalActivationIntent({
@@ -4804,16 +4824,19 @@ async function inspectTargetLocally(input) {
     );
   }
   try {
+    observe?.('open');
     const applicationState = await openApplicationStateDB({
       configuration,
       readOnly: true,
     });
     try {
+      observe?.('store identity');
       const table = createApplicationStateTable({
         db: applicationState.db,
         tableName: applicationState.context.tableName,
       });
       await table.assertStoreIdentity(destination.configuration.storeId);
+      observe?.('checkpoint');
       const markerKey = createApplicationStateSnapshotMarkerRecord({
         destination,
         transferId: transport.snapshot.transferId,
@@ -4831,6 +4854,7 @@ async function inspectTargetLocally(input) {
         );
       }
       assertApplicationStateSnapshotMarkerMatchesTransport(marker, transport);
+      observe?.('retirement');
       const retirement = await table.readStoreRetirement({
         storeId: destination.configuration.storeId,
         namespace: destination.configuration.namespace,
@@ -4865,6 +4889,7 @@ async function inspectTargetLocally(input) {
         }
         return Object.freeze({ state: 'SEALED' });
       }
+      observe?.('activation');
       const activation = await table.readStoreActivation({
         storeId: destination.configuration.storeId,
         namespace: destination.configuration.namespace,
@@ -4910,7 +4935,10 @@ async function inspectTargetLocally(input) {
         status: activation.transport_status,
       });
     } finally {
-      await applicationState.close();
+      await applicationState.close().catch((error) => {
+        observe?.('close');
+        throw error;
+      });
     }
   } catch (cause) {
     if (cause instanceof ApplicationStateSnapshotTargetCorruptionError) {
@@ -4927,6 +4955,19 @@ async function inspectTargetLocally(input) {
       { cause },
     );
   }
+}
+
+/** @param {string} output */
+function targetProbeFailureDetail(output) {
+  try {
+    const response = JSON.parse(output);
+    if (response?.ok === false && TARGET_PROBE_FAILURES.has(response.failure)) {
+      return `: ${response.failure}`;
+    }
+  } catch {
+    // Crashes and malformed responses still fail with just the exit status.
+  }
+  return '';
 }
 
 /** @param {ReturnType<typeof normalizeTargetInspectionInput>} input */
@@ -4989,7 +5030,7 @@ async function inspectTargetInIsolatedProcess(input) {
         if (code !== 0) {
           reject(
             new ApplicationStateSnapshotTargetCorruptionError(
-              `isolated LMDB target inspection failed (${signal || code})`,
+              `isolated LMDB target inspection failed (${signal || code})${targetProbeFailureDetail(output)}`,
             ),
           );
           return;
@@ -5264,6 +5305,7 @@ export async function transportApplicationStateSnapshot(options) {
 
 /** Run the bounded child-only native target inspection protocol. */
 async function runTargetProbeProcess() {
+  let failure = 'input';
   try {
     /** @type {Buffer[]} */
     const chunks = [];
@@ -5279,10 +5321,17 @@ async function runTargetProbeProcess() {
     const input = normalizeTargetInspectionInput(
       JSON.parse(Buffer.concat(chunks).toString('utf8')),
     );
-    const result = await inspectTargetLocally(input);
+    const result = await inspectTargetLocally(input, (phase) => {
+      failure = phase;
+    });
     process.stdout.write(JSON.stringify({ ok: true, result }));
-  } catch {
-    process.stdout.write(JSON.stringify({ ok: false }));
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause : undefined;
+    const code = /** @type {NodeJS.ErrnoException | undefined} */ (cause)?.code;
+    if (code === 'local-store-busy' || code === 'local-store-lock') {
+      failure = code;
+    }
+    process.stdout.write(JSON.stringify({ ok: false, failure }));
     process.exitCode = 1;
   }
 }

@@ -626,6 +626,25 @@ export function acquireColdLmdbHolderLock(dbRoot) {
 }
 
 /**
+ * Probe an existing initialization or volume lock without creating a missing
+ * store. A live exclusive holder raises the normal retryable busy error.
+ * @param {string} dbRoot - Candidate lock directory.
+ * @returns {boolean} - Whether a lock existed and the caller should recheck the volume.
+ */
+export function probeExistingLmdbHolderLock(dbRoot) {
+  if (
+    !lstatSync(join(dbRoot, LMDB_HOLDER_LOCK_FILE), { throwIfNoEntry: false })
+  )
+    return false;
+  const probe = tryAcquireLmdbHolderLock(dbRoot, {
+    exclusive: false,
+    readOnly: true,
+  });
+  probe?.release();
+  return true;
+}
+
+/**
  * Take a store's holder lock without waiting.
  * @param {string} dbRoot - Canonical LMDB directory; must exist.
  * @param {{exclusive: boolean, readOnly: boolean, effectiveUid?: number}} options - Exclusive for a writable environment; whether a missing lock file may be tolerated on a read-only volume; and, for tests only, the effective uid to act as (default: this process's).
@@ -735,5 +754,6 @@ export default {
   describeLmdbHolder,
   readLmdbHolderLockIdentity,
   readLmdbHolderRecord,
+  probeExistingLmdbHolderLock,
   tryAcquireLmdbHolderLock,
 };

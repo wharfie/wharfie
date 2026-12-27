@@ -199,9 +199,9 @@ async function removeTemporaryFile(filePath) {
 /**
  * @param {import('node:fs').BigIntStats} before - Initial held-file state.
  * @param {import('node:fs').BigIntStats} after - Final held-file state.
- * @returns {boolean} - Whether the same regular file remained unchanged.
+ * @returns {boolean} - Whether everything except link metadata stayed stable.
  */
-function sameFile(before, after) {
+function sameArtifact(before, after) {
   return (
     before.isFile() &&
     after.isFile() &&
@@ -209,9 +209,37 @@ function sameFile(before, after) {
     before.ino === after.ino &&
     before.size === after.size &&
     before.mode === after.mode &&
-    before.mtimeNs === after.mtimeNs &&
-    before.ctimeNs === after.ctimeNs
+    before.uid === after.uid &&
+    before.gid === after.gid &&
+    before.mtimeNs === after.mtimeNs
   );
+}
+
+/**
+ * @param {import('node:fs/promises').FileHandle} handle - Held receipt.
+ * @param {number} size - Previously bounded byte length.
+ * @param {string} id - Expected receipt identity.
+ * @returns {Promise<Buffer>} - Exactly one read from offset zero.
+ */
+async function readArtifact(handle, size, id) {
+  const bytes = Buffer.allocUnsafe(size);
+  let offset = 0;
+  while (offset < size) {
+    const { bytesRead } = await handle.read(
+      bytes,
+      offset,
+      size - offset,
+      offset,
+    );
+    if (bytesRead === 0) {
+      throw new ResidentReplacementInputStoreIntegrityError(
+        id,
+        'artifact ended before its observed size',
+      );
+    }
+    offset += bytesRead;
+  }
+  return bytes;
 }
 
 /**
@@ -272,7 +300,7 @@ export function createLocalResidentReplacementInputStore(options) {
       }
       const handle = await fsp.open(filePath, 'r');
       try {
-        const before = await handle.stat({ bigint: true });
+        let before = await handle.stat({ bigint: true });
         if (
           !before.isFile() ||
           before.dev !== linkStats.dev ||
@@ -293,25 +321,31 @@ export function createLocalResidentReplacementInputStore(options) {
           );
         }
         const size = Number(before.size);
-        const bytes = Buffer.allocUnsafe(size);
-        let offset = 0;
-        while (offset < size) {
-          const { bytesRead } = await handle.read(
-            bytes,
-            offset,
-            size - offset,
-            offset,
-          );
-          if (bytesRead === 0) {
+        const bytes = await readArtifact(handle, size, normalizedId);
+        let after = await handle.stat({ bigint: true });
+        if (
+          before.nlink === 2n &&
+          after.nlink === 1n &&
+          sameArtifact(before, after)
+        ) {
+          // The publisher unlinks its temporary name after readback, changing
+          // ctime. Require one identical stable reread on this descriptor and
+          // prove the surviving name is the retained receipt, not the temp.
+          before = after;
+          const reread = await readArtifact(handle, size, normalizedId);
+          after = await fsp.lstat(filePath, { bigint: true });
+          if (!bytes.equals(reread)) {
             throw new ResidentReplacementInputStoreIntegrityError(
               normalizedId,
-              'artifact ended before its observed size',
+              'artifact bytes changed during publication',
             );
           }
-          offset += bytesRead;
         }
-        const after = await handle.stat({ bigint: true });
-        if (!sameFile(before, after)) {
+        if (
+          !sameArtifact(before, after) ||
+          before.nlink !== after.nlink ||
+          before.ctimeNs !== after.ctimeNs
+        ) {
           throw new ResidentReplacementInputStoreIntegrityError(
             normalizedId,
             'artifact changed while it was read',

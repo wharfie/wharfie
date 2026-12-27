@@ -79,7 +79,9 @@ request without a cursor can observe a later prefix.
 
 The default page size is 50 and the maximum is 100. The existing attempt limits
 remain 256 entries, 8 MiB of canonical log frames, and 1 MiB per protocol
-frame.
+frame. The 64 KiB inline record limit applies to references, not to the
+message and fields returned by the reader. Wide human pages use tab-separated
+columns of escaped JSON to avoid console table truncation and padding.
 
 The opaque cursor is canonical base64url JSON of at most 4096 bytes. It contains
 only its schema version, the non-secret application/revision/run/invocation/

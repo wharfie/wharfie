@@ -66,6 +66,28 @@ and the [remote recovery guide](remote-recovery.md).
   catch-up exceeded 366 days; a null `next` means no match within the search
   window. Calendar times exclude login triggers.
 
+## When the activity after a timer is too large
+
+If the next activity's input and caller metadata together exceed 983,040
+encoded JSON bytes, the timer fires but the activity never starts. Only
+that run fails. The worker continues other work and handles existing timer
+waits the same way after upgrade.
+
+```sh
+./my-app wharfie inspect --run-id "$RUN_ID" --json
+./my-app wharfie output --run-id "$RUN_ID" --confirm-sensitive-output --json
+```
+
+In `inspect`, `run.status` is `FAILED` and `workflowCursor.disposition` is
+`TIMER_SUCCESSOR_FAILED`. The cursor names the fired timer. In `output`,
+`terminal.error.details.stepId` names the step that could not start and
+`terminal.error.message` explains why. Keep this output private: it includes
+unredacted step results.
+
+**Rollback:** Older binaries cannot read a retained `TIMER_SUCCESSOR_FAILED`
+cursor. Use a compatible build for both the worker and operator commands
+when rolling back against this store.
+
 ## Automate a read
 
 `--json` emits one `wharfie.operator-status` document, `schemaVersion: 1`,
@@ -96,10 +118,26 @@ stuck process can hold the store without serving reads: after about 10
 seconds the command reports that holder instead of `UNKNOWN`. Check that
 process first. Do not start a second worker or replace its coordinator on
 this evidence alone. The command reads verified pages through the
-live store host when present. It creates no missing ledger, claims no work
-and consumes no schedules. This is a scan, not an atomic snapshot: runs
-can change between reads. Use the dedicated admission, service and
+live store host when present. If that host exits, parallel reads on one client
+share a replacement connection or read-only open, each with its own deadline.
+This rerouting never retries a write. The command creates no missing ledger,
+claims no work and consumes no schedules. This is a scan, not an atomic
+snapshot: runs can change between reads. Use the dedicated admission, service and
 deployment checks for their respective operations.
+
+Only a missing control volume counts as empty history. If the volume is
+unreachable, has a broken path, or lacks a usable data file or ledger table,
+`status`, `list`, `inspect`, `logs`, `output` and `coordinator inspect` fail.
+Check the configured store and its permissions before resubmitting work.
+
+On first start, Wharfie prepares an empty ledger privately and publishes the
+volume only when its table is ready. Other starters wait for initialization.
+If the first process exits before publication, retry with the same idempotency
+key. An existing volume without its data file or table may instead be damaged,
+including after an interrupted start on an older version. Stop writers, preserve
+that volume, and verify the configured path and table. Restore a verified backup
+if needed. Only move an incomplete volume aside and start fresh if you can
+independently establish that it never held work.
 
 ## Check an unattended worker
 
