@@ -78,6 +78,28 @@ describe('build steps that fail for good', () => {
     jest.restoreAllMocks();
   });
 
+  it.each(/** @type {const} */ (['reconcile', 'destroy']))(
+    'waits only between %s attempts and reports the last error immediately',
+    async (operation) => {
+      jest.spyOn(console, 'trace').mockImplementation(() => {});
+      const step = new Reconcilable({ name: 'fails' });
+      step._MAX_RETRIES = 3;
+      step._MAX_RETRY_TIMEOUT_SECONDS = 0;
+      const failure = new Error('third failure');
+      const attempt = jest
+        .fn(async () => {})
+        .mockRejectedValueOnce(new Error('first failure'))
+        .mockRejectedValueOnce(new Error('second failure'))
+        .mockRejectedValueOnce(failure);
+      step._reconcile = step._destroy = attempt;
+      const waits = jest.spyOn(globalThis, 'setTimeout');
+
+      await expect(step[operation]()).rejects.toBe(failure);
+      expect(attempt).toHaveBeenCalledTimes(3);
+      expect(waits).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('settles every step and reports the original error without repeating its retries', async () => {
     jest.spyOn(console, 'trace').mockImplementation(() => {});
     const failure = new Error('bad source');

@@ -575,10 +575,10 @@ async function invokePreparedSourceExternalActivity(options) {
     dependencyLock: options.dependencyLock,
   });
 
-  const [codeString, bundledExternals] = await Promise.all([
-    resource.esbuild(),
-    resource.bundleExternals(),
-  ]);
+  // Match packaging: a compile failure must not leave an install running.
+  const inputs = resource.captureBuildInputs();
+  const codeString = await resource.esbuild(inputs);
+  const bundledExternals = await resource.bundleExternals(inputs);
   if (!bundledExternals.receipt) {
     throw new Error(
       `Source activity '${options.activityName}' produced no frozen dependency receipt.`,

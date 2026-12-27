@@ -73,6 +73,11 @@ class MockFunctionResource {
   /** @param {any} options */
   constructor(options) {
     functionResourceOptions.push(options);
+    this.properties = options.properties;
+  }
+
+  captureBuildInputs() {
+    return this.properties;
   }
 
   async esbuild() {
@@ -179,6 +184,23 @@ beforeEach(() => {
 });
 
 describe('revision-backed source externals', () => {
+  it('does not start an external install when the source fails to compile', async () => {
+    const { invokeManifestActivity } = await import(APP_RUNS_IMPORT);
+    const failure = new Error('compile failed');
+    esbuild.mockRejectedValueOnce(failure);
+
+    await expect(
+      invokeManifestActivity({
+        activityName: 'work',
+        input: {},
+        callerMetadata: {},
+        execution: { kind: 'prepared-source', prepared: makePrepared() },
+      }),
+    ).rejects.toBe(failure);
+    expect(bundleExternals).not.toHaveBeenCalled();
+    expect(runPreparedActivityAttempt).not.toHaveBeenCalled();
+  });
+
   it('fails closed before bundling when a complete prepared execution handle is absent', async () => {
     const { invokeManifestActivity } = await import(APP_RUNS_IMPORT);
 
