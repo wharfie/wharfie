@@ -333,7 +333,7 @@ export function validateCoordinatorAuthorityInspectionDocument(
  * table, run one operation, and close the command-local DB client.
  * @template T
  * @param {(store: ReturnType<typeof createCoordinatorAuthority>) => Promise<T>} handler - Authority operation.
- * @param {{readOnly?: boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} [options] - Store routing.
+ * @param {{readOnly?: boolean, exclusive?:boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} [options] - Store routing.
  * @returns {Promise<T>} - Operation result.
  */
 async function withCoordinatorAuthorityStore(handler, options = {}) {
@@ -351,11 +351,10 @@ async function withCoordinatorAuthorityStore(handler, options = {}) {
       path: configuration.controlPath,
       ...(readOnly ? {} : { ledgerTable: configuration.tableName }),
       readOnly,
-      // A takeover may fence a coordinator that is still running (the
-      // operator confirmed it), and an exact replay must still answer while
-      // a newer resident holds the store. Either way its conditional writes
-      // run inside the process that holds the store, never in a second open.
-      ...(readOnly ? {} : { routeWrites: true }),
+      // An ordinary confirmed replacement can target a live writer. A
+      // guarded dead-source takeover instead needs the native holder lock
+      // across both CAS writes, never a restarting worker's connection.
+      ...(readOnly || options.exclusive ? {} : { routeWrites: true }),
       ...(configuration.region === undefined
         ? {}
         : { region: configuration.region }),
@@ -428,7 +427,7 @@ export async function inspectCoordinatorAuthority(input) {
  * takeover intent, making both legs safe to retry after an ambiguous response.
  * `resultAuthority` deliberately does not claim that a later resident has not
  * already acquired after the retained release receipt was replayed.
- * @param {{appId: string, coordinatorId: string, requestId: string, inspection: unknown, confirmAuthorityReplacement: boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} input - Exact takeover request.
+ * @param {{appId: string, coordinatorId: string, requestId: string, inspection: unknown, confirmAuthorityReplacement: boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, access?:'exclusive'|'replay'}} input - Exact takeover request.
  * @returns {Promise<Readonly<Record<string, any>>>} - Stable takeover receipt.
  */
 export async function takeoverCoordinatorAuthority(input) {
@@ -532,9 +531,11 @@ export async function takeoverCoordinatorAuthority(input) {
         resultAuthority,
       };
     },
-    input.configuration === undefined
-      ? {}
-      : { configuration: input.configuration },
+    {
+      configuration: input.configuration,
+      exclusive: input.access === 'exclusive',
+      readOnly: input.access === 'replay',
+    },
   );
   return Object.freeze({
     schemaVersion: COORDINATOR_AUTHORITY_TAKEOVER_SCHEMA_VERSION,
@@ -963,13 +964,16 @@ export function createCoordinatorAuthorityCommand(options) {
         identity.appId,
         { requireActive: true },
       );
-      const apply = async () =>
+      const apply = async (
+        /** @type {'exclusive'|'replay'|undefined} */ access = undefined,
+      ) =>
         await takeoverAuthority({
           appId: identity.appId,
           coordinatorId,
           requestId,
           inspection,
           confirmAuthorityReplacement: true,
+          ...(access ? { access } : {}),
         });
       const receipt = validateCoordinatorAuthorityTakeoverReceipt(
         commandOptions.drainGuard === undefined
@@ -1017,7 +1021,7 @@ export function createCoordinatorAuthorityCommand(options) {
  * @param {string} appId - Embedded application.
  * @param {unknown} value - Exact controller guard.
  * @param {Readonly<Record<string,any>>} inspection - Confirmed predecessor.
- * @param {()=>ReturnType<typeof takeoverCoordinatorAuthority>} apply - Fenced takeover.
+ * @param {(access:'exclusive'|'replay')=>ReturnType<typeof takeoverCoordinatorAuthority>} apply - Fenced takeover.
  * @param {typeof inspectCoordinatorAuthority} inspect - Current authority reader.
  * @param {LockedStatus} [readLocked] - Host service operator.
  * @returns {ReturnType<typeof takeoverCoordinatorAuthority>} - Exact receipt.
@@ -1062,8 +1066,11 @@ async function guardedTakeover(
           throw new Error(
             'Takeover was not attempted: the source of the pending drain is running or starting.',
           );
+        // A live process can only serve both immutable receipts. In
+        // particular, never finish a partial release through that process.
+        return await apply('replay');
       }
-      return await apply();
+      return await apply('exclusive');
     },
   );
 }

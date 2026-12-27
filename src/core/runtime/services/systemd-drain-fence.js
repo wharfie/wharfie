@@ -143,7 +143,7 @@ function matches(actual, expected) {
  * from OPEN before the pause: require the receipt's actual predecessor.
  * @param {Document} status - Redacted service proof.
  * @param {DrainGuard} guard - Exact controller intent.
- * @returns {'unstarted'|'retired'|'reopened'|'selected'|'closed'} - Proven state.
+ * @returns {'unstarted'|'retired'|'reopened'|'selected'|'closed'|'retained-closed'|'restoring-closed'|'restored-closed'|'superseded'|'superseded-unstarted'} - Proven state.
  */
 export function identifyDrain(status, guard) {
   const {
@@ -153,7 +153,27 @@ export function identifyDrain(status, guard) {
     drainGeneration: generation,
   } = status;
   const { transitionId, admissionVersion, source, target } = guard;
-  const close = generation?.managedClose;
+  if (
+    !Number.isSafeInteger(generation?.recordVersion) ||
+    generation.recordVersion < 1 ||
+    !Number.isSafeInteger(generation.selectionGeneration) ||
+    generation.selectionGeneration < 1
+  )
+    throw new Error('Missing durable drain generation.');
+  const priorId = (
+    /** @type {number} */ records,
+    /** @type {number} */ selections,
+  ) =>
+    nextDrainId(
+      status.appId,
+      {
+        recordVersion: generation.recordVersion - records,
+        selectionGeneration: generation.selectionGeneration - selections,
+      },
+      source,
+      target,
+    );
+  const close = generation.managedClose;
   const exactClose =
     close?.transitionId === transitionId &&
     close.admissionVersion === admissionVersion &&
@@ -167,9 +187,49 @@ export function identifyDrain(status, guard) {
     admission.revisionId === source.revisionId &&
     Number.isSafeInteger(admission.version) &&
     admission.version > admissionVersion &&
-    (retained.pending ?? retained.last) === transitionId
-  )
+    (retained?.pending ?? retained?.last) === transitionId
+  ) {
+    // A can die before reopening, either after abortChange or on its way
+    // back from a failed B. Only the latter selected B and then A again.
+    const onSource = matches(activation?.selected, source);
+    if (onSource && activation.phase === 'ACTIVE') {
+      const retainedSource = activation.lastOutcome === 'source-retained';
+      if (
+        activation.action !== null ||
+        retained.pending !== null ||
+        !matches(activation.desired, source) ||
+        !(retainedSource
+          ? priorId(2, 0) === transitionId
+          : activation.lastOutcome === 'source-restored' &&
+            priorId(9, 2) === transitionId)
+      )
+        throw new Error('Invalid settled source drain generation.');
+      return retainedSource ? 'retained-closed' : 'restored-closed';
+    }
+    if (onSource && activation.phase === 'ACTIVATING') {
+      // Both selection cycles committed; completeActivation has not.
+      if (
+        activation.action !== 'update' ||
+        !matches(activation.desired, source) ||
+        retained.pending !== transitionId ||
+        retained.last === transitionId ||
+        priorId(8, 2) !== transitionId
+      )
+        throw new Error('Invalid restoring drain generation.');
+      return 'restoring-closed';
+    }
+    if (
+      (activation?.phase === 'QUIESCING' ||
+        activation?.phase === 'QUIESCENT') &&
+      onSource &&
+      (activation.action !== 'update' ||
+        !matches(activation.desired, target) ||
+        retained.pending !== transitionId ||
+        priorId(activation.phase === 'QUIESCING' ? 1 : 2, 0) !== transitionId)
+    )
+      throw new Error('Invalid pending drain generation.');
     return 'closed';
+  }
   if (
     activation?.phase === 'ACTIVE' &&
     activation.action === null &&
@@ -210,25 +270,13 @@ export function identifyDrain(status, guard) {
         return 'retired';
     }
     if (
+      admission.state === 'OPEN' &&
       retained.last === transitionId &&
       admission.version >= admissionVersion + 2 &&
       exactClose
     ) {
       // begin + abort, or begin + quiescent + selected + activating +
       // complete. Restoration repeats all four pre-completion writes.
-      const priorId = (
-        /** @type {number} */ records,
-        /** @type {number} */ selections,
-      ) =>
-        nextDrainId(
-          status.appId,
-          {
-            recordVersion: generation.recordVersion - records,
-            selectionGeneration: generation.selectionGeneration - selections,
-          },
-          source,
-          target,
-        );
       if (
         onSource &&
         ((activation.lastOutcome === 'source-retained' &&

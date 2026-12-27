@@ -829,16 +829,18 @@ function isDesiredRelease(value, desired) {
  * @param {Record<string, any>} status - Decoded service status.
  * @param {Readonly<Record<string, any>>} desired - Exact selected release.
  * @param {Readonly<Record<string, any>>} invocation - Verified wrapper used to inspect the selected release.
- * @param {Readonly<Record<string, any>> | null} drainTarget - Pending target, or null when settled.
+ * @param {Readonly<Record<string, any>> | null} pendingDesired - Desired release during a drain, or null when settled.
  * @param {boolean} [repairDisabled] - Preflight for a guarded repair of the already selected release.
+ * @param {'QUIESCING'|'QUIESCENT'|'ACTIVATING'} [pendingPhase] - Exact guarded phase with the source still selected.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
  */
 function proveInstalledRelease(
   status,
   desired,
   invocation,
-  drainTarget,
+  pendingDesired,
   repairDisabled = false,
+  pendingPhase = 'QUIESCING',
 ) {
   const unit = `wharfie-${desired.intent.appId}.service`;
   const wiring = status.wiring;
@@ -878,10 +880,10 @@ function proveInstalledRelease(
     runtime.artifactId !== desired.artifact.artifactId ||
     runtime.revisionId !== desired.artifact.revisionId ||
     !isObject(activation) ||
-    (drainTarget === null
+    (pendingDesired === null
       ? activation.phase !== 'ACTIVE'
-      : activation.phase !== 'QUIESCING' || activation.action !== 'update') ||
-    !isDesiredRelease(activation.desired, drainTarget ?? desired) ||
+      : activation.phase !== pendingPhase || activation.action !== 'update') ||
+    !isDesiredRelease(activation.desired, pendingDesired ?? desired) ||
     !isDesiredRelease(activation.selected, desired) ||
     !isObject(integrity) ||
     integrity.status !== 'verified' ||
@@ -1074,7 +1076,8 @@ export function validateSingleNodeRemoteDrainSource(
       !isDesiredRelease(guard.target, target))
   )
     throw new Error('Conflicting drain guard releases.');
-  if (guard && identifyDrain(status, guard) !== 'closed') {
+  const state = guard ? identifyDrain(status, guard) : 'closed';
+  if (state === 'unstarted' || state === 'retired' || state === 'reopened') {
     const identity = proveInstalledRelease(status, source, source, null);
     if (
       !hasConsistentDrainSystemdState(status.systemd) ||
@@ -1085,10 +1088,30 @@ export function validateSingleNodeRemoteDrainSource(
       throw new Error('Inconclusive pending drain source.');
     return identity;
   }
-  const identity = proveInstalledRelease(status, source, source, target);
+  const settledSource =
+    state === 'retained-closed' || state === 'restored-closed';
+  const restoring = state === 'restoring-closed';
+  if (state !== 'closed' && !settledSource && !restoring)
+    throw new Error(
+      'Coordinator recovery requires the exact managed drain source.',
+    );
+  const identity = proveInstalledRelease(
+    status,
+    source,
+    source,
+    settledSource ? null : restoring ? source : target,
+    false,
+    restoring
+      ? 'ACTIVATING'
+      : guard && status.activation?.phase === 'QUIESCENT'
+        ? 'QUIESCENT'
+        : 'QUIESCING',
+  );
   const { admission, retainedTransition } = status;
   if (
     status.health !== 'degraded' ||
+    (isSingleNodeRemoteResidentStopped(status) &&
+      status.drainGeneration?.residentHealth === 'healthy') ||
     !hasConsistentDrainSystemdState(status.systemd) ||
     !hasConsistentDrainRuntimeState(status.runtime) ||
     !isObject(admission) ||
@@ -1099,9 +1122,10 @@ export function validateSingleNodeRemoteDrainSource(
     !isObject(admission.drain) ||
     !isDesiredRelease(admission.drain.target, target) ||
     !isObject(retainedTransition) ||
-    retainedTransition.next !== null ||
-    retainedTransition.pending !== admission.drain.transitionId ||
-    retainedTransition.last === admission.drain.transitionId ||
+    (!settledSource &&
+      (retainedTransition.next !== null ||
+        retainedTransition.pending !== admission.drain.transitionId ||
+        retainedTransition.last === admission.drain.transitionId)) ||
     status.desiredConvergence.disposition !== 'conflict'
   ) {
     throw new Error(

@@ -3454,8 +3454,19 @@ describe('systemd user service manager', () => {
   });
 
   it.each(
-    ['closed', 'before-update', 'before-pause', 'reopened'].flatMap((window) =>
-      ['restore', 'update'].map((choice) => [window, choice]),
+    [
+      'closed',
+      'before-update',
+      'before-pause',
+      'retained-closed',
+      'restoring-closed',
+      'restored-closed',
+      'reopened',
+      'quiescent',
+    ].flatMap((window) =>
+      (window === 'quiescent' ? ['update'] : ['restore', 'update']).map(
+        (choice) => [window, choice],
+      ),
     ),
   )(
     'recovers a killed pending-drain source (%s) through real service status fields and controller %s',
@@ -3482,6 +3493,11 @@ describe('systemd user service manager', () => {
       ]);
       let currentPair = pairA;
       let blockedWork = true;
+      const failedTarget =
+        window === 'restoring-closed' || window === 'restored-closed';
+      let interruptReopen =
+        window === 'retained-closed' || window === 'restored-closed';
+      let interruptRestoration = false;
       let residentAlive = false;
       /** @type {import('../../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | null} */
       let liveAuthority = null;
@@ -3517,6 +3533,10 @@ describe('systemd user service manager', () => {
         ) => {
           if (!liveAuthority || !liveOwner)
             throw new Error('resident is not running');
+          if (interruptReopen && request.action === 'resume') {
+            interruptReopen = false;
+            throw new Error('interrupted before reopen');
+          }
           const ledger = createExecutionLedger({
             ...control,
             payloadStore: createLocalExecutionPayloadStore({
@@ -3712,6 +3732,15 @@ describe('systemd user service manager', () => {
             (args[1] === 'start' || args[1] === 'restart')
           ) {
             await startResident();
+            if (
+              interruptRestoration &&
+              (await fsp.readlink(harness.layout.currentLink)).endsWith(
+                a.artifactRecord.artifactId,
+              )
+            ) {
+              interruptRestoration = false;
+              throw new Error('interrupted after starting restored A');
+            }
           }
           return result;
         },
@@ -3719,7 +3748,7 @@ describe('systemd user service manager', () => {
 
       // Install A, start the managed drain A -> B while work is BLOCKED.
       await harness.operator.converge();
-      const predecessor = await withControl((control) =>
+      let predecessor = await withControl((control) =>
         createCoordinatorAuthority(control).get({ appId: APP_ID }),
       );
       expect(predecessor?.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
@@ -3735,14 +3764,33 @@ describe('systemd user service manager', () => {
       const dataRoot = '/private/real-service-fields-controller';
       let loseTakeoverReply = false;
       let raceLiveSource = false;
+      let loseHost = window === 'retained-closed';
       const takeover = jest.fn(
         async (
           /** @type {Parameters<typeof takeoverCoordinatorAuthority>[0]} */ input,
-        ) =>
-          await takeoverCoordinatorAuthority({
+        ) => {
+          if (loseHost) {
+            loseHost = false;
+            // The first transaction committed, but the temporary successor
+            // has not released. The controller must not infer which leg won.
+            await withControl(async (control) =>
+              createCoordinatorAuthority(control).takeover({
+                appId: APP_ID,
+                coordinatorId: input.coordinatorId,
+                requestId: input.requestId,
+                observedAuthority: /** @type {Record<string, any>} */ (
+                  input.inspection
+                ).observedAuthority,
+                confirmAuthorityReplacement: true,
+              }),
+            );
+            throw new Error('The connection to the local store host failed.');
+          }
+          return await takeoverCoordinatorAuthority({
             ...input,
             configuration: authorityConfig,
-          }),
+          });
+        },
       );
       const runRemoteArgv = jest.fn(
         async (/** @type {Record<string, any>} */ request) => {
@@ -3864,7 +3912,7 @@ describe('systemd user service manager', () => {
           });
           if (receipt.requestStatus !== 'fulfilled') {
             throw new Error(
-              `Remote ${receipt.reason}: ${receipt.blockingWork?.blockerCount ?? 0} nonterminal run(s)`,
+              `Remote ${receipt.reason ?? receipt.outcome}: ${receipt.blockingWork?.blockerCount ?? 0} nonterminal run(s)`,
             );
           }
           if (loseRestoreReply) {
@@ -3914,18 +3962,131 @@ describe('systemd user service manager', () => {
       );
       const pending = journal;
       expect(pending.release.transition.drainFence.admissionVersion).toBe(0);
-      if (window === 'reopened') {
+      if (window === 'quiescent') {
+        // A previous binary could leave an acquired writer after the stop
+        // barrier. A must remain physically selected until inspected recovery.
+        blockedWork = false;
+        await stopResidentGracefully();
+        harness.state.active = false;
+        const { transitionId } = pending.release.transition.drainFence;
+        const legacy = await withControl(async (control) => {
+          await createLocalApplicationActivation(control).markQuiescent({
+            appId: APP_ID,
+            transitionId,
+          });
+          return (
+            await createCoordinatorAuthority(control).acquire({
+              appId: APP_ID,
+              coordinatorId: 'legacy-dead-writer',
+              requestId: 'legacy-after-quiescence',
+            })
+          ).authority;
+        });
+        await expect(
+          updateCoordinator.recover(artifactInput(b, bytesB)),
+        ).rejects.toThrow(/still holds coordinator authority/);
+        expect(journal).toBe(pending);
+        expect(
+          await harness.operator.status({ retainedTransition: true }),
+        ).toMatchObject({
+          installation: { activeArtifactId: a.artifactRecord.artifactId },
+          activation: {
+            phase: 'QUIESCENT',
+            selected: { artifactId: a.artifactRecord.artifactId },
+          },
+          admission: { state: 'CLOSED', drain: { transitionId } },
+        });
+        await expect(startResident()).rejects.toThrow(/writer acquisition/);
+        const inspection = await executor.inspectCoordinator({
+          journal,
+          dataRoot,
+        });
+        expect(inspection.observedAuthority).toEqual(legacy);
+        const request = {
+          journal,
+          dataRoot,
+          inspection,
+          coordinatorId: 'recover-stopped',
+          requestId: 'recover-after-quiescence',
+          confirmAuthorityReplacement: true,
+        };
+        const receipt = await executor.takeoverCoordinator(request);
+        expect(receipt.resultAuthority.status).toBe('RELEASED');
+        await expect(
+          executor.takeoverCoordinator(request),
+        ).resolves.toMatchObject({
+          applied: false,
+          resultAuthority: receipt.resultAuthority,
+        });
+        await expect(
+          updateCoordinator.recover(artifactInput(b, bytesB)),
+        ).resolves.toMatchObject({
+          status: 'active',
+          artifactId: b.artifactRecord.artifactId,
+        });
+        expect(journal.release.transition).toBeNull();
+        return;
+      }
+      if (window === 'reopened' || window === 'retained-closed') {
         await expect(
           updateCoordinator.recover(artifactInput(a, bytesA)),
-        ).rejects.toThrow(/lost restore reply/);
+        ).rejects.toThrow(
+          window === 'reopened'
+            ? /lost restore reply/
+            : /interrupted before reopen/,
+        );
         expect(journal).toBe(pending);
+      }
+      if (failedTarget) {
+        // Force the real selection and rollback cycles, including fresh
+        // lifecycle and coordinator records for B and the restored A.
+        blockedWork = false;
+        harness.state.failedArtifactId = b.artifactRecord.artifactId;
+        interruptRestoration = window === 'restoring-closed';
+        await expect(
+          updateCoordinator.recover(artifactInput(b, bytesB)),
+        ).rejects.toThrow(
+          interruptRestoration
+            ? /interrupted after starting restored A/
+            : /interrupted before reopen/,
+        );
+        expect(journal).toBe(pending);
+        const restored = await withControl((control) =>
+          createCoordinatorAuthority(control).get({ appId: APP_ID }),
+        );
+        expect(restored?.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
+        expect(restored?.epoch).toBe((predecessor?.epoch ?? 0) + 2);
+        predecessor = restored;
+        harness.state.failedArtifactId = null;
+        blockedWork = true;
       }
       const boundary = await harness.operator.status({
         retainedTransition: true,
       });
       expect(boundary.admission.state).toBe(
-        window === 'closed' ? 'CLOSED' : 'OPEN',
+        window.endsWith('closed') ? 'CLOSED' : 'OPEN',
       );
+      if (window === 'restoring-closed') {
+        expect(boundary.activation).toMatchObject({
+          phase: 'ACTIVATING',
+          action: 'update',
+          desired: { artifactId: a.artifactRecord.artifactId },
+          selected: { artifactId: a.artifactRecord.artifactId },
+        });
+        expect(boundary.retainedTransition.pending).toBe(
+          pending.release.transition.drainFence.transitionId,
+        );
+      }
+      if (window === 'retained-closed' || window === 'restored-closed') {
+        expect(boundary.activation).toMatchObject({
+          phase: 'ACTIVE',
+          lastOutcome: failedTarget ? 'source-restored' : 'source-retained',
+        });
+        expect(boundary.retainedTransition).toMatchObject({
+          pending: null,
+          last: pending.release.transition.drainFence.transitionId,
+        });
+      }
       if (early) expect(boundary.admission.version).toBe(0);
       if (window === 'reopened') {
         expect(boundary.admission.version).toBeGreaterThan(1);
@@ -4010,6 +4171,18 @@ describe('systemd user service manager', () => {
           {
             drainGeneration: {
               ...status.drainGeneration,
+              recordVersion: status.drainGeneration.recordVersion + 1,
+            },
+          },
+          {
+            drainGeneration: {
+              ...status.drainGeneration,
+              recordVersion: String(status.drainGeneration.recordVersion),
+            },
+          },
+          {
+            drainGeneration: {
+              ...status.drainGeneration,
               selectionGeneration:
                 status.drainGeneration.selectionGeneration + 1,
             },
@@ -4026,10 +4199,18 @@ describe('systemd user service manager', () => {
           {
             retainedTransition: {
               ...status.retainedTransition,
-              pending: guard.transitionId,
+              pending: status.retainedTransition.pending
+                ? null
+                : guard.transitionId,
             },
           },
           { activation: { ...status.activation, selected: guard.target } },
+          { activation: { ...status.activation, desired: guard.target } },
+          { activation: { ...status.activation, action: 'rollback' } },
+          {
+            runtime: { ...status.runtime, session: 'active', processId: 4321 },
+            systemd: { ...status.systemd, mainPid: 4321 },
+          },
           { systemd: { ...status.systemd, mainPid: 123 } },
           { runtime: { ...status.runtime, session: 'manual' } },
         ]) {
@@ -4075,6 +4256,41 @@ describe('systemd user service manager', () => {
         requestId: 'operator-recovery-req',
         confirmAuthorityReplacement: true,
       };
+      if (loseHost) {
+        await expect(
+          executor.takeoverCoordinator(takeoverInput),
+        ).rejects.toThrow(
+          /local store host failed.*Retain the inspection and request IDs/,
+        );
+        expect(takeover).toHaveBeenCalledTimes(1);
+        expect(takeover.mock.calls[0][0].access).toBe('exclusive');
+        expect(journal).toBe(pending);
+        await expect(
+          executor.inspectCoordinator({ journal, dataRoot }),
+        ).resolves.toMatchObject({
+          observedAuthority: {
+            coordinatorId: takeoverInput.coordinatorId,
+            status: 'ACTIVE',
+            acquisitionRequestId: takeoverInput.requestId,
+          },
+        });
+        // Losing the first leg does not authorize completing a write through
+        // a restarting worker. Only a full replay may run with a live PID.
+        raceLiveSource = true;
+        await expect(
+          executor.takeoverCoordinator(takeoverInput),
+        ).rejects.toThrow(/read-only/);
+        expect(takeover.mock.calls.at(-1)?.[0].access).toBe('replay');
+        expect(
+          (
+            await withControl((control) =>
+              createCoordinatorAuthority(control).get({ appId: APP_ID }),
+            )
+          )?.status,
+        ).toBe('ACTIVE');
+        raceLiveSource = false;
+        harness.state.restartPending = true;
+      }
       loseTakeoverReply = true;
       await expect(executor.takeoverCoordinator(takeoverInput)).rejects.toThrow(
         /retry the same inspection and request IDs/i,
@@ -4099,6 +4315,7 @@ describe('systemd user service manager', () => {
         observedAuthority: predecessor,
         resultAuthority: released,
       });
+      expect(takeover.mock.calls.at(-1)?.[0].access).toBe('replay');
       await expect(
         withControl((control) =>
           createCoordinatorAuthority(control).get({ appId: APP_ID }),
@@ -4150,6 +4367,20 @@ describe('systemd user service manager', () => {
       }
 
       // Blocked work still prevents B from switching until it settles.
+      if (window === 'retained-closed' || failedTarget) {
+        // First finish the interrupted source retention. Continuing from
+        // B requires another explicit invocation and a newly journaled CAS.
+        await expect(
+          updateCoordinator.recover(artifactInput(b, bytesB)),
+        ).rejects.toThrow(
+          failedTarget ? /Remote source-restored/ : /Remote source-retained/,
+        );
+        expect(journal).toBe(pending);
+        expect(
+          (await harness.operator.status({ retainedTransition: true }))
+            .admission.state,
+        ).toBe('OPEN');
+      }
       await expect(
         updateCoordinator.recover(artifactInput(b, bytesB)),
       ).rejects.toThrow(/drain-blocked/);
