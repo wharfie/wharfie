@@ -45,6 +45,10 @@ def asset_names(version):
             f'wharfie-v{version}-linux-x64.artifact.json'}
 
 
+class Refusal(RuntimeError):
+    """An operator action code. Only fixed literals, never remote or user input."""
+
+
 class AwsError(RuntimeError):
     def __init__(self, service, action, code, provider_code=None):
         super().__init__(service + '/' + action + ' failed (' + str(code) + ')')
@@ -93,9 +97,9 @@ def frozen_operations(head):
         try:
             committed = git('cat-file', 'blob', head + ':./' + name)
         except (OSError, subprocess.SubprocessError):
-            raise RuntimeError('controller-checkout-commit-unavailable') from None
+            raise Refusal('controller-checkout-commit-unavailable') from None
         if data != committed:
-            raise RuntimeError('controller-operations-differ-from-commit')
+            raise Refusal('controller-operations-differ-from-commit')
         contents[name] = data
     return contents
 
@@ -111,11 +115,11 @@ def controller_commit():
         git('ls-files', '--error-unmatch', '--', *OPERATIONS_FILES)
         changes = git('status', '--porcelain', '--untracked-files=no')
     except (OSError, subprocess.SubprocessError, UnicodeError):
-        raise RuntimeError('controller-checkout-commit-unavailable') from None
+        raise Refusal('controller-checkout-commit-unavailable') from None
     if not re.fullmatch(r'[0-9a-f]{40}', head):
-        raise RuntimeError('controller-checkout-commit-unavailable')
+        raise Refusal('controller-checkout-commit-unavailable')
     if changes:
-        raise RuntimeError('controller-checkout-has-uncommitted-changes')
+        raise Refusal('controller-checkout-has-uncommitted-changes')
     return head
 
 
@@ -174,7 +178,7 @@ def prepare(options):
     # With the current constants latest_start is 75 min after createdAt, so this
     # cannot fire; it guards future changes to the supervisor's constants.
     if latest_start(config) - created < PROVISION_BUDGET:
-        raise RuntimeError('campaign-window-cannot-hold-setup-and-full-soak')
+        raise Refusal('campaign-window-cannot-hold-setup-and-full-soak')
     atomic_json(root / 'campaign.json', config)
     template = render(config, contents=operations)
     atomic_json(root / 'cloudformation.json', template)
@@ -269,7 +273,7 @@ class Operator:
         if sha256(self.root / 'cloudformation.json') != self.ownership['templateSha256']:
             raise RuntimeError('reviewed-template-changed')
         if time.time() > latest_start(self.config):
-            raise RuntimeError('campaign-start-window-passed-prepare-new-campaign')
+            raise Refusal('campaign-start-window-passed-prepare-new-campaign')
 
     def identity(self):
         account = self.aws('sts', 'get-caller-identity')['Account']
@@ -320,7 +324,7 @@ class Operator:
         if remaining < APPLY_START_MARGIN:
             print(json.dumps({'status': 'apply-refused', 'secondsBeforeStartBy': remaining,
                               'requiredSeconds': APPLY_START_MARGIN}), file=sys.stderr)
-            raise RuntimeError('campaign-start-too-close-for-apply-prepare-new-campaign')
+            raise Refusal('campaign-start-too-close-for-apply-prepare-new-campaign')
 
     def apply(self):
         self.verify_local_bundle()
@@ -350,9 +354,9 @@ class Operator:
                 if self.ownership.get('createAttempted'):
                     bucket = self.bucket_state()
                     if bucket == 'present':
-                        raise RuntimeError('campaign-bucket-exists-without-stack-prepare-new-campaign')
+                        raise Refusal('campaign-bucket-exists-without-stack-prepare-new-campaign')
                     if bucket != 'absent':
-                        raise RuntimeError('campaign-bucket-absence-unverified-rerun-apply')
+                        raise Refusal('campaign-bucket-absence-unverified-rerun-apply')
                 self.ownership['createAttempted'] = True
                 self.save()
                 template = (self.root / 'cloudformation.json').read_text()
@@ -370,7 +374,7 @@ class Operator:
                     found = self.existing_stack()
                     if found is None:
                         # Nothing was created; rerunning `apply` retries the create.
-                        raise RuntimeError('campaign-stack-create-failed-rerun-apply') from None
+                        raise Refusal('campaign-stack-create-failed-rerun-apply') from None
             self.ownership['stackId'] = found['StackId']
             self.save()
         self.wait_stack({'CREATE_COMPLETE', 'UPDATE_COMPLETE'})
@@ -431,7 +435,7 @@ class Operator:
         # secret, in ~/.aws/cli/history/history.db, and no option disables it
         # for one command.
         if self.cli_history_possible():
-            raise RuntimeError('aws-cli-history-must-be-disabled-for-token')
+            raise Refusal('aws-cli-history-must-be-disabled-for-token')
         token = sys.stdin.read(4097).strip()
         if not 20 <= len(token) <= 4096 or '\n' in token:
             raise RuntimeError('token-input-invalid')
@@ -452,7 +456,7 @@ class Operator:
             current = self.stored_token()
             if current is None:
                 # Nothing was stored; rerunning `token` retries the put.
-                raise RuntimeError('campaign-token-not-stored-rerun-token')
+                raise Refusal('campaign-token-not-stored-rerun-token')
         if current['Value'] != token or current['Type'] != 'SecureString':
             raise RuntimeError('existing-campaign-token-mismatch')
         # get-parameter does not report the KMS key; only the AWS-managed SSM
@@ -533,7 +537,7 @@ class Operator:
             raise RuntimeError('external-stop-deadline-invalid')
         # Starting later guarantees the full soak is refused after both rehearsals.
         if time.time() > latest_start(self.config):
-            raise RuntimeError('campaign-start-window-passed-prepare-new-campaign')
+            raise Refusal('campaign-start-window-passed-prepare-new-campaign')
         if schedule['State'] != 'ENABLED' or schedule['ScheduleExpression'] != 'at(' + expected + ')':
             raise RuntimeError('external-stop-authority-mismatch')
         if json.loads(schedule['Target']['Input']) != {'InstanceIds': [outputs['ControllerId']], 'Force': True}:
@@ -693,15 +697,15 @@ class Operator:
             if healthy:
                 last_healthy = time.monotonic()
             if failures >= MAX_POLL_FAILURES or time.monotonic() - last_healthy >= MAX_POLL_FAILURE_SECONDS:
-                raise RuntimeError('local-gate-watch-read-failures')
+                raise Refusal('local-gate-watch-read-failures')
             time.sleep(5)
-        raise RuntimeError('local-gate-watch-deadline')
+        raise Refusal('local-gate-watch-deadline')
 
     def poll_json(self, suffix, deadline):
         """One watch read. A failed read is only retried later, never treated as
         absence or approval; approval itself still fails closed in `approve`."""
         if time.monotonic() >= deadline:
-            raise RuntimeError('local-gate-watch-deadline')
+            raise Refusal('local-gate-watch-deadline')
         try:
             return self.remote_json(suffix, optional=True), True
         except (AwsError, subprocess.TimeoutExpired) as error:
@@ -828,7 +832,7 @@ class Operator:
         stack = self.stack()
         parameters = {x['ParameterKey']: x['ParameterValue'] for x in stack['Parameters']}
         if parameters.get('GuestDeploymentIds') != 'UNAUTHORIZED':
-            raise RuntimeError('guest-writes-authorized-use-run-cleanup-and-collection')
+            raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
         # The default role genuinely has no EC2 writes. The pinned supervisor
         # cannot start Hetzner until its AWS rehearsal passes, which requires
         # that external gate. No credentials or journals may be discarded after
@@ -839,7 +843,6 @@ class Operator:
         if actual != read_json(self.root / 'cloudformation.json'):
             raise RuntimeError('unlaunched-stack-template-changed')
         self.ownership['stackId'] = stack['StackId']
-        self.ownership['abortBeforeGuestAuthorization'] = True
         self.save()
         self.delete_controller(allow_setup_failure=True)
 
@@ -850,7 +853,10 @@ class Operator:
         if allow_setup_failure:
             eligible.add('CREATE_FAILED')
         if stack['StackStatus'] not in eligible:
-            raise RuntimeError('controller-stack-not-ready-for-deletion')
+            raise Refusal('controller-stack-not-ready-for-deletion')
+        if allow_setup_failure and {x['ParameterKey']: x['ParameterValue'] for x in
+                                    stack['Parameters']}.get('GuestDeploymentIds') != 'UNAUTHORIZED':
+            raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
         if 'outputs' not in self.ownership or not self.ownership.get('controllerVolumeIds'):
             resources = self.aws('cloudformation', 'describe-stack-resources', {
                 'StackName': self.ownership['stackId']})['StackResources']
@@ -949,6 +955,9 @@ class Operator:
             self.aws('s3api', 'put-bucket-policy', {'Bucket': bucket, 'Policy': json.dumps(policy)})
             actual = self.aws('s3api', 'get-bucket-policy', {'Bucket': bucket})
             assert json.loads(actual['Policy']) == policy
+        # Only a completed, unauthorized setup abort exempts a later purge.
+        # Commit this with the terminal status; normal teardown clears stale flags.
+        self.ownership['abortBeforeGuestAuthorization'] = allow_setup_failure
         self.ownership['status'] = 'controller-cleaned-proofs-retained'
         self.ownership['cleanedAt'] = time.time()
         self.ownership['iamAndSchedulerAbsenceVerified'] = True
@@ -1055,5 +1064,6 @@ if __name__ == '__main__':
         main()
     except Exception as error:
         # Do not print SDK/CLI payloads, token-bearing input, or arbitrary exceptions.
-        print('Campaign operation failed: ' + type(error).__name__, file=sys.stderr)
+        code = str(error) if isinstance(error, Refusal) else type(error).__name__
+        print('Campaign operation failed: ' + code, file=sys.stderr)
         raise SystemExit(1)

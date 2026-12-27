@@ -15,6 +15,8 @@ No September dollar estimate is current price evidence. Before provisioning, que
 
 ## Preparation and launch
 
+On failure, `ops.py` prints the fixed operator refusal codes described below. For other errors it prints only the exception type; SDK responses, command output and token input are private.
+
 Run the local-only checks. Hosted CI runs the unit tests on every pull request:
 
 ```sh
@@ -158,6 +160,8 @@ For recovery, restart the same controller with its original EIP; stop the ordina
 To confirm absence the supervisor and `teardown` require the run identity, a matching `retirement.json`, and the final runner report with a complete zero-count inventory for the provider and a removed workspace. A bare `absent` status does not suffice.
 
 ## Terminal collection and full owned cleanup
+
+The attempt cap limits starting cleanup children. A restart still checks receipts left by the third child and, if valid, exports them with the failed run. Only a completed `abort-setup` before guest authorization exempts a purge from checking the local proof copy. A refused abort grants no exemption.
 
 After all terminal exports, collect and verify their hashes. Independently recheck both providers' exact guest IDs and ownership inventories using the collected run identities before deleting controller authority. The packaged cleanup receipts already include an independent provider inventory; a fresh operator-side check provides the final external confirmation.
 

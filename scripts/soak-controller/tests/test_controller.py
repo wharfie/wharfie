@@ -224,6 +224,7 @@ class OperatorLifecycleTests(unittest.TestCase):
         self.assertFalse((self.operator.root / 'download.tmp.json').exists())
 
     def test_resumes_after_controller_deletion_and_token_already_absent(self):
+        self.operator.ownership['abortBeforeGuestAuthorization'] = True
         self.operator.stack = mock.Mock(return_value={'StackStatus': 'DELETE_COMPLETE'})
         calls = []
         def aws(service, action, value, **kwargs):
@@ -245,6 +246,22 @@ class OperatorLifecycleTests(unittest.TestCase):
         self.assertNotIn('delete-parameter', actions)
         self.assertIn('describe-volumes', actions)
         self.assertEqual(self.operator.ownership['status'], 'controller-cleaned-proofs-retained')
+        self.assertFalse(self.operator.ownership['abortBeforeGuestAuthorization'])
+
+    def test_refused_abort_never_exempts_a_later_purge_from_proof_checks(self):
+        self.operator.identity = mock.Mock()
+        (self.operator.root / 'cloudformation.json').write_text('{}')
+        self.operator.stack = mock.Mock(return_value={
+            'StackId': 'arn:aws:cloudformation:exact', 'StackStatus': 'CREATE_IN_PROGRESS',
+            'Parameters': [{'ParameterKey': 'GuestDeploymentIds', 'ParameterValue': 'UNAUTHORIZED'}]})
+        self.operator.aws = mock.Mock(return_value={'TemplateBody': {}})
+        with self.assertRaisesRegex(RuntimeError, 'controller-stack-not-ready-for-deletion'):
+            self.operator.abort_setup()
+        self.operator.ownership['status'] = 'controller-cleaned-proofs-retained'
+        self.operator.aws = mock.Mock(side_effect=AssertionError('purged without checking local proofs'))
+        with self.assertRaises(FileNotFoundError):
+            self.operator.purge_proofs()
+        self.operator.aws.assert_not_called()
 
     def test_refuses_abort_after_guest_authorization(self):
         self.operator.identity = mock.Mock()

@@ -81,6 +81,11 @@ def request_stop(cause, signum=None):
     with STOP_LOCK:
         first = STOP_REASON is None
         if first:
+            # A handler may already have run while its watcher is still asleep.
+            # In particular, do not let the build deadline win that race.
+            if FIRST_SIGNAL is not None:
+                signum = int(FIRST_SIGNAL)
+                cause = SIGNAL_CAUSES.get(signum, 'signal')
             STOP_REASON = {'cause': cause, 'signal': signum, 'at': time.time(),
                            'monotonicAt': time.monotonic()}
     # Launches are inhibited before the record's I/O, which may be slow.
@@ -1074,16 +1079,21 @@ class Campaign:
         """One cleanup attempt, counted against the cap and saved locally first."""
         outcome = dict(self.state['runs'][label])
         run_dir = safe_relative_run(label)
-        if (not run_dir.exists() or cleanup_settled(outcome)
-                or outcome.get('settlementAttempts', 0) >= CLEANUP_ATTEMPTS):
+        if not run_dir.exists() or cleanup_settled(outcome):
             return
         try:
             has_run = (run_dir / 'run.json').exists()
             if has_run:
                 record_cleanup(run_dir, outcome)
                 if cleanup_settled(outcome):
+                    # Receipts can outlive the supervisor that started even the
+                    # last cleanup child. Export those receipts, not an older set.
+                    outcome['proofExported'] = False
                     self.put_outcome(label, outcome)
                     return
+            if outcome.get('settlementAttempts', 0) >= CLEANUP_ATTEMPTS:
+                self.put_outcome(label, outcome)
+                return
             if self.config['stopAt'] - time.time() < 2400:
                 outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                 self.put_outcome(label, outcome)
@@ -1224,7 +1234,7 @@ class Campaign:
             until = time.monotonic() + 3600
             while not first.done() and not (safe_relative_run('soak-aws') / 'soak-progress.json').exists():
                 if stop_observed() or time.monotonic() >= until:
-                    request_stop('full-build-start-deadline')
+                    request_stop(stop_cause() if stop_observed() else 'full-build-start-deadline')
                     self.record_stop()
                     break
                 time.sleep(2)

@@ -204,6 +204,24 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual(supervisor.STOP_REASON['cause'], cause)
         self.assertIn('install_signal_handlers()', inspect.getsource(supervisor.main))
 
+    def test_signal_during_full_build_wait_wins_before_watcher_runs(self):
+        campaign = self.campaign()
+
+        def run_one(label):
+            if label != 'soak-aws':
+                return {'status': 'passed'}
+            supervisor.stop_for_signal(signal.SIGTERM)
+            supervisor.STOP.wait(5)
+            return {'status': 'failed'}
+
+        with self.signal_handlers(), patch.object(supervisor, 'consume_signal'), \
+             patch.object(campaign, 'run_one', side_effect=run_one), patch.object(supervisor.time, 'sleep'):
+            self.assertEqual(campaign.run(), 0)
+        summary = supervisor.read_json(campaign.state_path)
+        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['stopReason']['cause'], 'signal-SIGTERM')
+        self.assertEqual(summary['stopReason']['signal'], int(signal.SIGTERM))
+
     def test_first_of_two_signals_before_consumption_is_the_cause(self):
         read_fd, write_fd = os.pipe()
         self.addCleanup(os.close, read_fd)
@@ -1591,6 +1609,24 @@ class SupervisorTests(unittest.TestCase):
         with patch.object(again, 'invoke') as invoke_again:
             self.assertEqual(again.run_one(label), result)
         invoke_again.assert_not_called()
+
+    def test_last_cleanup_child_finishes_before_supervisor_can_record_it(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        original = self.campaign()
+        outcome = self.saved_outcome(original, label)
+        outcome.update(settlementAttempts=supervisor.CLEANUP_ATTEMPTS, proofExported=True)
+        original.put_outcome(label, outcome)
+        self.cleanup_success(run_dir)
+        restarted = self.campaign(creator=False)
+        with patch.object(restarted, 'invoke') as invoke:
+            self.assertEqual(restarted.run(), 0)
+        invoke.assert_not_called()
+        result = restarted.state['runs'][label]
+        self.assertTrue(result['cleanupVerifiedAbsent'])
+        self.assertEqual(result['settlementAttempts'], supervisor.CLEANUP_ATTEMPTS)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('fixture-campaign/runs/soak-hetzner/cleanup-report.json', self.client.objects)
 
     def test_failed_cleanup_has_three_total_attempts_across_restarts_and_exports_recovery(self):
         label = 'soak-hetzner'
