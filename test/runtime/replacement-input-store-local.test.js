@@ -4,7 +4,7 @@
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import { APPLICATION_STATE_TABLE_NAME } from '../../src/core/lib/config/db.js';
 import {
@@ -114,6 +114,63 @@ describe('local resident replacement input store', () => {
       ).toEqual([`${expected.receiptId}.json`]);
     });
   });
+
+  it.each(['cleanup', 'replace destination', 'change during reread'])(
+    'requires a stable receipt on the same descriptor after a publication unlink: %s',
+    async (action) => {
+      await withRoot(async (root) => {
+        const store = createLocalResidentReplacementInputStore({ path: root });
+        const expected = await store.put(receipt());
+        const retained = store.getPath(expected.receiptId);
+        const temporary = join(root, '.publication.tmp');
+        await fsp.link(retained, temporary);
+        const open = fsp.open.bind(fsp);
+        let read;
+        const opening = jest
+          .spyOn(fsp, 'open')
+          .mockImplementationOnce(async (...args) => {
+            const handle = await open(...args);
+            const before = await handle.stat({ bigint: true });
+            const stat = handle.stat.bind(handle);
+            read = jest.spyOn(handle, 'read');
+            jest
+              .spyOn(handle, 'stat')
+              .mockImplementationOnce(async () => {
+                // The other publisher removes one name just after our fstat.
+                if (action === 'replace destination') {
+                  await fsp.unlink(retained);
+                  await fsp.copyFile(temporary, retained);
+                } else {
+                  await fsp.unlink(temporary);
+                }
+                return before;
+              })
+              .mockImplementationOnce(async () => {
+                const after = await stat({ bigint: true });
+                if (action === 'change during reread') {
+                  await fsp.chmod(retained, 0o400);
+                }
+                return after;
+              });
+            return handle;
+          });
+        try {
+          const reading = store.read(expected.receiptId);
+          if (action === 'cleanup') {
+            await expect(reading).resolves.toEqual(expected);
+            expect(opening).toHaveBeenCalledTimes(1);
+            expect(read).toHaveBeenCalledTimes(2);
+          } else {
+            await expect(reading).rejects.toBeInstanceOf(
+              ResidentReplacementInputStoreIntegrityError,
+            );
+          }
+        } finally {
+          opening.mockRestore();
+        }
+      });
+    },
+  );
 
   it('copies the exact artifact into a fresh root without changing its receipt', async () => {
     await withRoot(async (outer) => {
