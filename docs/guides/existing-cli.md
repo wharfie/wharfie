@@ -98,11 +98,24 @@ app='/absolute/path/printed/by/package'
 - Init parses direct `export function` and `export const` function or arrow
   definitions, including async functions. For a default export, re-export or
   top-level script, expose a named function in an import-safe module first.
-- Init checks direct startup calls to `main`. Use `if (import.meta.main)`
-  or a separate launcher. Init also recognizes
-  `import.meta.url === pathToFileURL(process.argv[1]).href` with
-  `pathToFileURL` imported from `node:url`. It can reject custom guards
-  when it can't tell whether the call would run on import.
+- Init checks direct startup calls to `main`. Prefer `if (import.meta.main)`
+  or a separate launcher. A packaged worker can start without `process.argv[1]`,
+  so passing it directly to `pathToFileURL` can throw during import. For a
+  legacy URL guard, check `process.argv[1]` **first**, import `pathToFileURL`
+  from `node:url`, and avoid local bindings named `process` or `__filename`:
+
+  ```js
+  if (
+    process.argv[1] &&
+    import.meta.url === pathToFileURL(process.argv[1]).href
+  ) {
+    main();
+  }
+  ```
+
+  Init can reject custom guards when it can't tell whether the call would
+  run on import.
+
 - Init refuses top-level `await`, converting `import.meta.url` to a file
   location on import, or importing a declared npm package.
   A packaged executable has no module file, so load JSON
@@ -180,8 +193,8 @@ retries of the same submission. To remove the service while retaining data,
 run `"$app" wharfie service uninstall`. See [service lifecycle and recovery](cli-reference.md#manage-a-linux-service).
 
 **Verify the local path from a checkout:** after `npm ci`, run
-`node scripts/verify-app-init.js`. It installs a packed builder, generates
-both manifests, and packages and relocates both executables. It checks that
-each CLI runs once by absolute path, relative path and name through `PATH`,
-then tests piped input and named workflow replay with an empty `PATH`.
+`node scripts/verify-app-init.js`. It installs a packed builder and packages
+and relocates plain and durable CLIs. It checks that each CLI runs once by
+absolute path, relative path and name through `PATH`, then tests piped input
+and named workflow replay with both startup guards and an empty `PATH`.
 It does not install a service.

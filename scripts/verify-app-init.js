@@ -76,12 +76,14 @@ export function main(argv = process.argv) {
     `${source}if (import.meta.url.endsWith(process.argv[1])) main();\n`,
   );
   assert.throws(() => runCommand(cli, ['app', 'init'], command), /extra time/u);
-  const binaries = [];
-  for (const durable of [false, true]) {
-    const guard = durable
-      ? 'if (import.meta.main) main();'
-      : `import { pathToFileURL } from 'node:url';
-if (import.meta.url === pathToFileURL(process.argv[1]).href) main();`;
+  const urlGuard = `import { pathToFileURL } from 'node:url';
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();`;
+  const examples = [
+    { name: 'plain', durable: false, guard: urlGuard },
+    { name: 'durable', durable: true, guard: 'if (import.meta.main) main();' },
+    { name: 'durable-url', durable: true, guard: urlGuard },
+  ];
+  for (const { name, durable, guard } of examples) {
     writeFileSync(entry, `${source}${guard}\n`);
     assert.equal(
       runCommand(process.execPath, ['cli.ts', 'Ada'], command).stdout,
@@ -94,7 +96,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) main();`;
     ];
     const probe = { ...command, env: { ...env, INIT_PROBE: '1' } };
     const preview = runCommand(cli, [...init, '--print'], probe);
-    if (durable) renameSync(manifest, path.join(root, 'original.js'));
+    if (durable) renameSync(manifest, path.join(root, `before-${name}.js`));
     runCommand(cli, init, probe);
     assert.equal(readFileSync(manifest, 'utf8'), preview.stdout);
     const app = JSON.parse(
@@ -109,9 +111,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) main();`;
     );
     assert.doesNotMatch(packaged.stderr, /empty-import-meta/u);
     const receipt = JSON.parse(packaged.stdout);
-    const binary = path.join(root, durable ? 'durable' : 'plain');
-    renameSync(receipt.artifacts[0].path, binary);
-    binaries.push(binary);
+    renameSync(receipt.artifacts[0].path, path.join(root, name));
   }
 
   renameSync(cwd, path.join(root, 'hidden-builder'));
@@ -121,8 +121,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) main();`;
     env: { ...env, PATH: '' },
     timeoutMs: 60_000,
   };
-  for (const binary of binaries) {
-    const name = path.basename(binary);
+  for (const { name, durable } of examples) {
+    const binary = path.join(root, name);
     for (const launcher of [binary, `./${name}`, name]) {
       const ordinary = runCommand(launcher, ['--name', 'Ada Lovelace'], {
         ...run,
@@ -140,16 +140,19 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) main();`;
     });
     assert.equal(piped.status, 0, piped.stderr);
     assert.equal(piped.stdout, 'stdin: Zoë €\n');
+    if (!durable) continue;
+    // A real activity worker may import the entry with no process.argv[1].
+    // Use a fresh name so each revision must execute before it can replay.
+    const args = ['wharfie', 'run', '--name', `first-${name}`, '--', 'Ada'];
+    const first = runCommand(binary, args, run);
+    assert.match(first.stdout, /task — committed/u);
+    assert.match(first.stdout, /Label: Ada/u);
+    const replay = runCommand(binary, args, run);
+    assert.match(replay.stdout, /task — retained; not run again/u);
+    assert.match(replay.stdout, /Label: Ada/u);
   }
-  const args = ['wharfie', 'run', '--name', 'first-run', '--', 'Ada'];
-  const first = runCommand(binaries[1], args, run);
-  assert.match(first.stdout, /task — committed/u);
-  assert.match(first.stdout, /Label: Ada/u);
-  const replay = runCommand(binaries[1], args, run);
-  assert.match(replay.stdout, /task — retained; not run again/u);
-  assert.match(replay.stdout, /Label: Ada/u);
   process.stdout.write(
-    'Verified installed app init, both relocated CLIs and named workflow replay.\n',
+    'Verified installed app init, relocated CLIs and named workflow replay with both startup guards.\n',
   );
 } finally {
   packed.cleanup();

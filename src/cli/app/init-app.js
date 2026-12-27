@@ -167,11 +167,45 @@ function sourcePath(entry) {
 }
 
 /**
+ * Check the original scopes: a transform without the bundle's import.meta.url
+ * define can rename a nested __filename or erase an apparently unused TS
+ * import that the real build captures. Escaped identifiers count too.
+ * @param {string} text - Authored source.
+ * @param {boolean} typescript - Whether to parse TypeScript.
+ * @returns {boolean} - Whether the URL guard can rely on a native filename.
+ */
+function hasNativeFilename(text, typescript) {
+  if (!text.includes('__filename') && !text.includes('\\u')) return true;
+  try {
+    /** @type {import('@babel/parser').ParserPlugin[]} */
+    const plugins = [
+      'decorators',
+      'decoratorAutoAccessors',
+      'importAttributes',
+    ];
+    if (typescript) plugins.push('typescript');
+    const { program } = parse(text, { sourceType: 'module', plugins });
+    const { scopeByNode, rootScope } = indexJavaScriptScopes(program);
+    let captured = false;
+    walkJavaScriptAst(program, (node) => {
+      if (node.type === 'MetaProperty' && node.meta.name === 'import') {
+        const scope = scopeByNode.get(node) ?? rootScope;
+        if (resolveJavaScriptBinding(scope, '__filename')) captured = true;
+      }
+    });
+    return !captured;
+  } catch {
+    // Unsupported source syntax cannot establish that a URL guard is safe.
+    return false;
+  }
+}
+
+/**
  * Parse the JavaScript that packaging would keep. The transform sees only this
  * text and drops TypeScript imports that are used solely as types.
  * @param {string} dir - Project root.
  * @param {string} file - Entry module.
- * @returns {Promise<import('@babel/types').Program>} - Parsed module.
+ * @returns {Promise<{program: import('@babel/types').Program, nativeFilename: boolean}>} - Parsed module and filename assumption.
  */
 async function parseEntry(dir, file) {
   const text = await readInput(
@@ -185,7 +219,10 @@ async function parseEntry(dir, file) {
       loader: file.endsWith('ts') ? 'ts' : 'js',
       target: 'node24',
     });
-    return parse(code, { sourceType: 'module' }).program;
+    return {
+      program: parse(code, { sourceType: 'module' }).program,
+      nativeFilename: hasNativeFilename(text, file.endsWith('ts')),
+    };
   } catch {
     throw new Error(
       'Cannot parse --entry. Check the JavaScript or TypeScript module syntax.',
@@ -232,27 +269,33 @@ function functionExports(program) {
 
 /**
  * @param {AstNode} node - Candidate member access.
- * @param {string} name - Literal property name.
- * @returns {boolean} - Whether this reads import.meta.name.
+ * @returns {boolean} - Whether this reads a property of import.meta.
  */
-function isMetaProperty(node, name) {
+function isMetaAccess(node) {
   return (
     node.type === 'MemberExpression' &&
-    !node.computed &&
     node.object.type === 'MetaProperty' &&
-    node.object.meta.name === 'import' &&
-    node.property.name === name
+    node.object.meta.name === 'import'
   );
 }
 
 /**
- * The SEA and activity bundles define import.meta.main as false and
- * import.meta.url as a native filename, never a file: URL. Recognize only
- * checks that exclude startup under those definitions.
- * @param {import('@babel/types').Program} program - Parsed entry module.
- * @returns {(test: AstNode) => boolean | undefined} - Known truthiness on import, or unknown.
+ * @param {AstNode} node - Candidate member access.
+ * @param {string} name - Literal property name.
+ * @returns {boolean} - Whether this reads import.meta.name directly.
  */
-function startupConditions(program) {
+function isMetaProperty(node, name) {
+  return isMetaAccess(node) && !node.computed && node.property.name === name;
+}
+
+/**
+ * The SEA and activity bundles define import.meta.main as false and replace
+ * import.meta.url with __filename. Activity workers may have no argv[1].
+ * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @param {boolean} nativeFilename - Whether __filename is unshadowed.
+ * @returns {{truthiness: (test: AstNode) => boolean | undefined, isEntryPath: (node: AstNode) => boolean, isEntryUrlCall: (node: AstNode) => boolean}} - Static checks for startup and URL conversion.
+ */
+function startupConditions(program, nativeFilename) {
   const { scopeByNode, rootScope } = indexJavaScriptScopes(program);
   const urlFunctions = new Set();
   const flags = new Set();
@@ -290,22 +333,10 @@ function startupConditions(program) {
   }
 
   /**
-   * @param {AstNode} node - Possible pathToFileURL(process.argv[1]).href.
-   * @returns {boolean} - Whether this uses Node's URL conversion.
+   * @param {AstNode} arg - Possible script argument.
+   * @returns {boolean} - Whether this reads the global process.argv[1].
    */
-  function isFileUrl(node) {
-    const call = node.object;
-    if (
-      node.type !== 'MemberExpression' ||
-      node.computed ||
-      node.property.name !== 'href' ||
-      call.type !== 'CallExpression' ||
-      !urlFunctions.has(moduleName(call.callee)) ||
-      call.arguments.length !== 1
-    ) {
-      return false;
-    }
-    const [arg] = call.arguments;
+  function isEntryPath(arg) {
     return (
       arg.type === 'MemberExpression' &&
       arg.computed &&
@@ -315,21 +346,60 @@ function startupConditions(program) {
       !arg.object.computed &&
       arg.object.property.name === 'argv' &&
       arg.object.object.type === 'Identifier' &&
-      arg.object.object.name === 'process'
+      arg.object.object.name === 'process' &&
+      !resolveJavaScriptBinding(scopeByNode.get(arg) ?? rootScope, 'process')
+    );
+  }
+
+  /**
+   * @param {AstNode} node - Possible URL conversion.
+   * @returns {boolean} - Whether this calls Node's pathToFileURL on argv[1].
+   */
+  function isEntryUrlCall(node) {
+    return (
+      node.type === 'CallExpression' &&
+      urlFunctions.has(moduleName(node.callee)) &&
+      node.arguments.length === 1 &&
+      isEntryPath(node.arguments[0])
+    );
+  }
+
+  /**
+   * @param {AstNode} node - Possible pathToFileURL(process.argv[1]).href.
+   * @returns {boolean} - Whether this is the entry's file URL.
+   */
+  function isFileUrl(node) {
+    return (
+      node.type === 'MemberExpression' &&
+      !node.computed &&
+      node.property.name === 'href' &&
+      isEntryUrlCall(node.object)
     );
   }
 
   /**
    * @param {AstNode} node - Possible direct guard.
-   * @returns {boolean} - Whether the bundled result is false.
+   * @returns {boolean} - Whether the bundled result is falsy.
    */
   function isGuard(node) {
+    if (isMetaProperty(node, 'main')) return true;
+    // Require the short circuit inside the guard itself, including in const
+    // initializers and helper bodies. A caller's later check can be too late.
+    if (
+      node.type !== 'LogicalExpression' ||
+      node.operator !== '&&' ||
+      !isEntryPath(node.left)
+    ) {
+      return false;
+    }
+    const test = node.right;
+    // A local __filename captures esbuild's replacement. It can be a URL.
     return (
-      isMetaProperty(node, 'main') ||
-      (node.type === 'BinaryExpression' &&
-        node.operator === '===' &&
-        ((isMetaProperty(node.left, 'url') && isFileUrl(node.right)) ||
-          (isMetaProperty(node.right, 'url') && isFileUrl(node.left))))
+      test.type === 'BinaryExpression' &&
+      test.operator === '===' &&
+      nativeFilename &&
+      ((isMetaProperty(test.left, 'url') && isFileUrl(test.right)) ||
+        (isMetaProperty(test.right, 'url') && isFileUrl(test.left)))
     );
   }
 
@@ -375,7 +445,10 @@ function startupConditions(program) {
       if (
         node.type !== 'Identifier' ||
         parent?.id === node ||
-        parent?.callee === node
+        parent?.callee === node ||
+        (!parent?.computed &&
+          (parent?.property === node ||
+            (parent?.key === node && !parent.shorthand)))
       ) {
         return;
       }
@@ -409,7 +482,7 @@ function startupConditions(program) {
       }
     }
   }
-  return truthiness;
+  return { truthiness, isEntryPath, isEntryUrlCall };
 }
 
 /**
@@ -417,16 +490,21 @@ function startupConditions(program) {
  * Refuse startup code that could repeat the CLI or break the package.
  * This does not prove that the module or its imports have no side effects.
  * @param {import('@babel/types').Program} program - Parsed entry module.
+ * @param {boolean} nativeFilename - Whether __filename is unshadowed.
  */
-function assertStartup(program) {
-  const truthiness = startupConditions(program);
+function assertStartup(program, nativeFilename) {
+  const { truthiness, isEntryPath, isEntryUrlCall } = startupConditions(
+    program,
+    nativeFilename,
+  );
 
   /**
    * @param {AstNode} node - Code evaluated during import.
    * @param {boolean} guarded - Whether a module identity check controls it.
    * @param {boolean} topLevel - Whether await would suspend the module.
+   * @param {boolean} [hasEntryPath] - Whether argv[1] was checked first.
    */
-  function visit(node, guarded, topLevel) {
+  function visit(node, guarded, topLevel, hasEntryPath = false) {
     if (FUNCTION_NODE_TYPES.has(node.type)) return;
     if (
       topLevel &&
@@ -449,10 +527,17 @@ function assertStartup(program) {
           'Importing --entry could call main, so a packaged app or worker could run the CLI an extra time. Move the call to a separate launcher or guard it: if (import.meta.main) main();',
         );
       }
+      if (!guarded && !hasEntryPath && isEntryUrlCall(node)) {
+        throw new Error(
+          'A packaged worker can have no process.argv[1]. Check it before calling pathToFileURL or use if (import.meta.main) main();',
+        );
+      }
       if (
         (name === 'fileURLToPath' || name === 'URL') &&
-        node.arguments.some((/** @type {AstNode} */ argument) =>
-          isMetaProperty(argument, 'url'),
+        node.arguments.some(
+          (/** @type {AstNode} */ argument) =>
+            isMetaAccess(argument) &&
+            (argument.computed || argument.property.name === 'url'),
         )
       ) {
         throw new Error(
@@ -461,25 +546,36 @@ function assertStartup(program) {
       }
       // An immediately invoked function also runs during import.
       if (FUNCTION_NODE_TYPES.has(callee.type)) {
-        visit(callee.body, guarded, false);
+        visit(callee.body, guarded, false, hasEntryPath);
       }
     }
 
     /** @type {AstNode | undefined} */
     let skipped;
+    /** @type {AstNode | undefined} */
+    let withEntryPath;
     if (node.type === 'LogicalExpression' && node.operator !== '??') {
+      if (node.operator === '&&' && isEntryPath(node.left)) {
+        withEntryPath = node.right;
+      }
       if (truthiness(node.left) === (node.operator === '||')) {
         skipped = node.right;
       }
     }
     if (node.type === 'IfStatement' || node.type === 'ConditionalExpression') {
+      if (isEntryPath(node.test)) withEntryPath = node.consequent;
       const value = truthiness(node.test);
       if (value !== undefined) {
         skipped = value ? node.alternate : node.consequent;
       }
     }
     forEachJavaScriptAstChild(node, (child) =>
-      visit(child, guarded || child === skipped, topLevel),
+      visit(
+        child,
+        guarded || child === skipped,
+        topLevel,
+        hasEntryPath || child === withEntryPath,
+      ),
     );
   }
 
@@ -584,14 +680,14 @@ export async function initApp(options, dir = process.cwd()) {
   const id = options.id ?? metadata.name;
   assertLogicalId(id, 'Choose --id (or use package.json name); the app ID');
   const file = sourcePath(options.entry ?? selectBin(metadata.bin));
-  const program = await parseEntry(dir, file);
+  const { program, nativeFilename } = await parseEntry(dir, file);
   const names = functionExports(program);
   if (!names.has('main')) {
     throw new Error(
       'Point --entry at an import-safe module with export function main(argv = process.argv) or a main arrow function exported as a const. Keep startup calls in a separate launcher.',
     );
   }
-  assertStartup(program);
+  assertStartup(program, nativeFilename);
   assertNoPackageImports(program, metadata);
 
   const main = `./${file}`;

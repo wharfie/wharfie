@@ -262,6 +262,11 @@ test.each([
   expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
 });
 
+const importUrl = "import { pathToFileURL } from 'node:url';";
+const entryUrl = 'pathToFileURL(process.argv[1]).href';
+const compareUrl = `import.meta.url === ${entryUrl}`;
+const guardedUrl = `process.argv[1] && ${compareUrl}`;
+
 test.each([
   ['main();', /extra time/],
   ['main().catch(console.error);', /extra time/],
@@ -300,12 +305,57 @@ test.each([
     'function check() { return import.meta.main; } check = () => true; if (check()) main();',
     /extra time/,
   ],
+  [`${importUrl} if (${compareUrl}) main();`, /process\.argv\[1\]/],
   [
-    'const pathToFileURL = href => ({href}); if (import.meta.url === pathToFileURL(process.argv[1]).href) main();',
+    `${importUrl} if (${compareUrl} && process.argv[1]) main();`,
+    /process\.argv\[1\]/,
+  ],
+  [
+    `${importUrl} if (${compareUrl} && import.meta.main) main();`,
+    /process\.argv\[1\]/,
+  ],
+  [
+    `${importUrl} const flag = ${compareUrl}; if (flag) main();`,
+    /process\.argv\[1\]/,
+  ],
+  [
+    `${importUrl} function check() { return ${compareUrl}; } if (check()) main();`,
     /extra time/,
   ],
   [
-    "import { pathToFileURL } from 'node:url';\nif (import.meta.url === pathToFileURL('./cli.js').href) main();",
+    `${importUrl} const __filename = ${entryUrl}; if (${compareUrl}) main();`,
+    /process\.argv\[1\]/,
+  ],
+  [
+    `${importUrl} const __filename = process.argv[1] && ${entryUrl}; if (${guardedUrl}) main();`,
+    /extra time/,
+  ],
+  [
+    `${importUrl} { const { href: __filename } = pathToFileURL('cli.js'); if (${guardedUrl}) main(); }`,
+    /extra time/,
+  ],
+  [
+    `${importUrl} export function other() { return __filename; } { const __filename = process.argv[1] && ${entryUrl}; if (${guardedUrl}) main(); }`,
+    /extra time/,
+  ],
+  [
+    `${importUrl} const __file\\u006eame = process.argv[1] && ${entryUrl}; if (${guardedUrl}) main();`,
+    /extra time/,
+  ],
+  [
+    `${importUrl} ((__filename) => { if (${guardedUrl}) main(); })(process.argv[1] && ${entryUrl});`,
+    /extra time/,
+  ],
+  [
+    `${importUrl} const process = {argv:[null, {}]}; if (${guardedUrl}) main();`,
+    /extra time/,
+  ],
+  [
+    `const pathToFileURL = href => ({href}); if (${guardedUrl}) main();`,
+    /extra time/,
+  ],
+  [
+    `${importUrl} if (process.argv[1] && import.meta.url === pathToFileURL('./cli.js').href) main();`,
     /extra time/,
   ],
   ['await main();', /top-level await/],
@@ -313,6 +363,10 @@ test.each([
   ['const config = await Promise.resolve({});', /top-level await/],
   [
     "import { fileURLToPath } from 'node:url';\nif (process.argv[1] === fileURLToPath(import.meta.url)) main();",
+    /fails in a packaged executable/,
+  ],
+  [
+    "import { fileURLToPath } from 'node:url'; const url = 'url'; fileURLToPath(import.meta[url]);",
     /fails in a packaged executable/,
   ],
   [
@@ -342,15 +396,31 @@ test.each([
   'if (process.argv[1] && import.meta.main) main();',
   'const isMain = import.meta.main;\nif (isMain) main();',
   'function isMain() { return import.meta.main; }\nif (isMain()) main();',
+  'function isMain() { return import.meta.main; } const obj = {isMain: true}; if (obj.isMain && isMain()) main();',
   'const isMain = () => import.meta.main; if (isMain()) main();',
-  "import { pathToFileURL } from 'node:url';\nif (import.meta.url === pathToFileURL(process.argv[1]).href) main();",
-  "import { pathToFileURL as toURL } from 'node:url';\nif (toURL(process.argv[1]).href === import.meta.url) main();",
+  `${importUrl} if (${guardedUrl}) main();`,
+  `${importUrl} function other(__filename) { return __filename; } if (${guardedUrl}) main();`,
+  `${importUrl} const flag = ${guardedUrl}; if (flag) main();`,
+  `${importUrl} function check() { return ${guardedUrl}; } if (check()) main();`,
+  "import { pathToFileURL as toURL } from 'node:url';\nif (process.argv[1] && toURL(process.argv[1]).href === import.meta.url) main();",
   'export async function later() { await main(); }',
 ])('accepts an npm bin with a safe startup guard: %s', async (startup) => {
   write('cli.js', `export async function main() {}\n${startup}\n`);
   await expect(initApp({ print: true }, cwd)).resolves.toMatchObject({
     main: './cli.js',
   });
+});
+
+test('rejects a filename binding erased only by the standalone TypeScript transform', async () => {
+  write(
+    'cli.ts',
+    `${importUrl}
+import { href as __filename } from './entry-url.js';
+export function main() {}
+if (${guardedUrl}) main();`,
+  );
+  await expect(initApp({ entry: 'cli.ts' }, cwd)).rejects.toThrow(/extra time/);
+  expect(existsSync(path.join(cwd, 'wharfie.app.js'))).toBe(false);
 });
 
 test('refuses npm packages in the CLI module but accepts erased types and aliases', async () => {
