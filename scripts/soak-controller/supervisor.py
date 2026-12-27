@@ -299,6 +299,12 @@ def consume_signal():
     request_stop(SIGNAL_CAUSES.get(signum, 'signal'), None if signum is None else int(signum))
 
 
+def reconcile_pending_signal():
+    # The main thread can reach conclusion before the self-pipe watcher runs.
+    if FIRST_SIGNAL is not None and STOP_REASON is None:
+        request_stop(stop_cause(), int(FIRST_SIGNAL))
+
+
 def install_signal_handlers():
     """A self-pipe and one watcher thread turn signals into a fixed stop cause."""
     global SIGNAL_PIPE
@@ -1052,6 +1058,9 @@ class Campaign:
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
+            if not cleanup and '--output-dir' in arguments:
+                # Another soak can publish the summary before this one ends.
+                self.put_outcome(label, {'label': label, 'provider': provider, 'status': 'running'})
             # A cleanup attempt is counted here, once a child exists.
             hook = self.spawn_hooks.pop(label, None)
             if hook is not None:
@@ -1187,7 +1196,7 @@ class Campaign:
                 placement = ['--region', 'us-east-2'] if provider == 'aws' else ['--location', 'fsn1']
                 # A crash around Popen must leave an uncertain outcome even
                 # if the runner never managed to write its first receipt.
-                self.put_outcome(label, dict(outcome, failureReason='launch-outcome-unknown'))
+                self.put_outcome(label, dict(outcome, status='launching'))
                 code = self.invoke(label, ['--provider', provider, *placement,
                     '--allow-ssh-from', self.config['controllerIpv4'] + '/32',
                     '--soak-hours', '0.25' if label.startswith('rehearsal-') else str(self.soak_hours),
@@ -1453,24 +1462,31 @@ class Campaign:
         non-zero while any remains outstanding, so systemd restarts the
         supervisor and retries. `finish` keeps the first finish time and status.
         """
+        reconcile_pending_signal()
         if not self.creator and 'finishedAt' not in self.state:
             # A restart ends the campaign: keep the first recorded cause, or
             # record the restart itself.
             with self.lock:
-                self.state['stopReason'] = (self.state.get('stopReason') or self.recorded_stop()
+                self.state['stopReason'] = (self.state.get('stopReason') or self.recorded_stop() or STOP_REASON
                                             or {'cause': 'supervisor-restarted', 'signal': None, 'at': time.time()})
                 self.state['restarted'] = True
                 self.save()
+        self.record_stop()
         saved = self.state.get('stopReason')
         pending = []
         for label in LABELS:
-            if label not in self.state['runs']:
-                if not path_present(safe_relative_run(label)):
+            previous = self.state['runs'].get(label)
+            if (previous is None or previous.get('status') in ('launching', 'running')
+                    or previous.get('failureReason') == 'launch-outcome-unknown'):
+                exists = path_present(safe_relative_run(label))
+                if previous is None and not exists:
                     continue
-                outcome = {'provider': label.split('-')[-1], 'label': label, 'status': 'failed',
-                           'failureReason': 'outcome-not-saved'}
+                # A dispatch record is not a runner outcome. Recover the
+                # original stop cause without inferring absence from a lost run.
+                outcome = dict(previous or {}, provider=label.split('-')[-1], label=label, status='failed',
+                               failureReason='outcome-not-saved' if exists else 'launch-outcome-unknown')
                 if saved:
-                    outcome['stopReason'] = saved['cause']
+                    outcome.setdefault('stopReason', saved['cause'])
                 self.put_outcome(label, outcome)
             if self.unsettled(label):
                 pending.append(label)
@@ -1487,6 +1503,7 @@ class Campaign:
         return 0
 
     def finish(self):
+        reconcile_pending_signal()
         required = set(LABELS)
         passed = set(self.state['runs']) == required and all(
             x.get('status') == 'passed' and x.get('complete') and x.get('cleanupVerifiedAbsent')
@@ -1498,7 +1515,7 @@ class Campaign:
             self.state['replays'] = self.state.get('replays', 0) + 1
         else:
             # A campaign a restarted process finishes is failed, whatever its runs show.
-            passed = passed and not self.state.get('restarted')
+            passed = passed and not self.state.get('restarted') and not stop_observed() and not self.state.get('stopReason')
             self.state.update(status='passed' if passed else 'failed', finishedAt=time.time())
             self.state['stopReason'] = self.state.get('stopReason') or STOP_REASON
         self.save()
@@ -1508,12 +1525,14 @@ class Campaign:
         # restart an already failed proof. Its JSON status remains failed.
         return 0
 
-    def repair_cleanup(self, label):
+    def repair_cleanup(self, label, started_at=None):
         """One explicit operator cleanup after automatic attempts are exhausted.
 
         Preserves failed proof and its automatic-attempt counter. This command
         is never invoked by the unattended systemd service.
         """
+        if started_at is None:
+            started_at = time.time()
         run_dir = safe_relative_run(label)
         outcome = dict(self.state['runs'][label])
         if outcome.get('status') != 'failed' or self.state.get('status') != 'failed':
@@ -1522,19 +1541,19 @@ class Campaign:
             raise RuntimeError('repair-requires-launched-run')
         if outcome.get('manualCleanupAttempts', 0) >= 32:
             raise RuntimeError('manual-cleanup-report-limit')
-        # A repair started before the scheduled stop cannot turn into a
-        # post-stop recovery just because its credential lookup was slow.
+        # Check receipts even inside the reserve; only dispatch needs time.
+        record_cleanup(run_dir, outcome)
+        post_stop = started_at > self.config['stopAt']
         remaining = self.config['stopAt'] - time.time()
-        if 0 <= remaining < CLEANUP_RESERVE:
+        if not cleanup_settled(outcome) and remaining < CLEANUP_RESERVE and not (post_stop and remaining < 0):
             raise CleanupDeferred('external-stop-close-preserve-authority')
         outcome['manualCleanupAttempts'] = outcome.get('manualCleanupAttempts', 0) + 1
         outcome['proofExported'] = False
         self.state['runs'][label] = dict(outcome)
         self.save()
-        record_cleanup(run_dir, outcome)
         if not cleanup_settled(outcome):
             outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)],
-                                                           cleanup=True, post_stop_repair=remaining < 0)
+                                                           cleanup=True, post_stop_repair=post_stop)
             cause = self.terminations.pop(label, None)
             if outcome['manualCleanupExitCode'] == 124 and cause is not None:
                 outcome['cleanupStopReason'] = cause
@@ -1553,6 +1572,8 @@ class Campaign:
 
 
 def main():
+    # Capture initiation before parsing, local I/O and SDK initialization.
+    started_at = time.time()
     import argparse
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -1567,10 +1588,10 @@ def main():
         creator = not options.repair_cleanup and startup_creator(config['specSha256'])
         bind_stop_record(config['specSha256'])
         install_signal_handlers()
-        return run_service(config, creator=creator, repair=options.repair_cleanup)
+        return run_service(config, creator=creator, repair=options.repair_cleanup, started_at=started_at)
 
 
-def run_service(config, creator, repair):
+def run_service(config, creator, repair, started_at):
     import boto3
     from botocore.config import Config
     from botocore import exceptions as sdk
@@ -1586,7 +1607,7 @@ def run_service(config, creator, repair):
     transport_errors = (sdk.ConnectionError, sdk.HTTPClientError, sdk.IncompleteReadError)
     campaign = Campaign(config, Evidence(config, client, transport_errors), fetch_token, creator=creator)
     if repair:
-        return campaign.repair_cleanup(repair)
+        return campaign.repair_cleanup(repair, started_at=started_at)
     return campaign.run()
 
 

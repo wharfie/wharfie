@@ -224,6 +224,18 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(summary['stopReason']['cause'], 'signal-SIGTERM')
         self.assertEqual(summary['stopReason']['signal'], int(signal.SIGTERM))
 
+    def test_signal_just_before_finish_is_reconciled_without_the_watcher(self):
+        campaign = self.campaign()
+        for label in LABELS_FOR_TEST:
+            self.saved_outcome(campaign, label, passed=True, settled=True)
+        with self.signal_handlers(), patch.object(supervisor, 'consume_signal'), \
+             patch.object(campaign, 'settle_labels', side_effect=lambda _: supervisor.stop_for_signal(signal.SIGTERM)):
+            self.assertEqual(campaign.conclude(), 0)
+        summary = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['stopReason']['cause'], 'signal-SIGTERM')
+        self.assertEqual(summary['stopReason']['signal'], int(signal.SIGTERM))
+
     def test_first_of_two_signals_before_consumption_is_the_cause(self):
         read_fd, write_fd = os.pipe()
         self.addCleanup(os.close, read_fd)
@@ -758,6 +770,25 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(outcome['failureReason'], 'launch-outcome-unknown')
         self.assertEqual(restarted.state['status'], 'failed')
 
+    def test_restart_without_a_directory_stays_uncertain_even_after_spawn(self):
+        label = 'soak-hetzner'
+        campaign = self.campaign()
+        campaign.put_outcome(label, {'label': label, 'provider': 'hetzner', 'status': 'running'})
+        supervisor.request_stop('signal-SIGINT', 2)
+        self.reset_process()
+        for _ in range(2):
+            restarted = self.campaign(creator=False)
+            with patch.object(supervisor.time, 'sleep'), patch.object(restarted, 'invoke') as invoke, \
+                 self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+                restarted.run()
+            invoke.assert_not_called()
+            outcome = json.loads(self.client.objects['fixture-campaign/supervisor.json'])['runs'][label]
+            self.assertEqual(outcome['failureReason'], 'launch-outcome-unknown')
+            self.assertEqual(outcome['stopReason'], 'signal-SIGINT')
+            self.assertEqual(outcome['status'], 'failed')
+            self.assertNotIn('neverLaunched', outcome)
+            self.assertFalse(supervisor.cleanup_settled(outcome))
+
     def test_prior_directory_cannot_be_exempted_by_a_stop_or_later_disappearance(self):
         label = 'soak-hetzner'
         run_dir = self.run_fixture(label)
@@ -1028,7 +1059,7 @@ class SupervisorTests(unittest.TestCase):
             self.assertFalse((self.root / 'supervisor.json').exists())
             return True
 
-        def run_service(config, creator, repair):
+        def run_service(config, creator, repair, started_at):
             self.assertTrue(creator)
             self.assertIsNone(repair)
             with self.assertRaises(BlockingIOError), supervisor.service_lock():
@@ -1449,6 +1480,38 @@ class SupervisorTests(unittest.TestCase):
             outcome = campaign.run_one('rehearsal-aws')
             stopper.join(10)
         self.assertEqual(outcome['stopReason'], 'signal-SIGTERM')
+
+    def test_running_dispatch_is_visible_then_reconciled_with_the_durable_signal(self):
+        label = 'soak-aws'
+        campaign = self.campaign()
+        child = Mock(pid=4242, stdout=open(os.devnull, 'rb'))
+        def spawn(*args, **kwargs):
+            self.assertEqual(supervisor.read_json(campaign.state_path)['runs'][label]['status'], 'launching')
+            self.running_rehearsal(label)
+            return child
+        def interrupted():
+            # Another soak exports the summary while this child is running.
+            self.evidence.put_file('supervisor.json', campaign.state_path)
+            supervisor.request_stop('signal-SIGTERM', 15)
+            raise SystemExit(143)
+        child.poll.side_effect = interrupted
+        with patch.object(supervisor.subprocess, 'Popen', side_effect=spawn), \
+             patch.object(supervisor.os, 'killpg'), patch.object(campaign, 'settle', side_effect=SystemExit), \
+             self.assertRaises(SystemExit):
+            campaign.run_one(label)
+        exported = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(exported['runs'][label], {'label': label, 'provider': 'aws', 'status': 'running'})
+        self.reset_process()
+        restarted = self.campaign(creator=False)
+        calls = []
+        with patch.object(restarted, 'invoke', side_effect=self.cleanup_recorder(calls)):
+            self.assertEqual(restarted.run(), 0)
+        self.assertEqual(calls, [(label, '--cleanup', True)])
+        result = restarted.state['runs'][label]
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['failureReason'], 'outcome-not-saved')
+        self.assertEqual(result['stopReason'], 'signal-SIGTERM')
+        self.assertTrue(result['cleanupVerifiedAbsent'])
 
     def test_run_interrupted_before_its_outcome_was_saved_is_settled_never_resumed(self):
         label = 'rehearsal-aws'
@@ -1978,6 +2041,49 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result['settlementDeferred'], 'external-stop-close-preserve-authority')
         self.assertEqual(result['settlementAttempts'], 0)
         self.assertTrue((run_dir / 'workspace').is_dir())
+
+    def test_repair_reconciles_already_valid_receipts_inside_the_reserve(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        self.saved_outcome(campaign, label)
+        campaign.state['status'] = 'failed'
+        self.cleanup_success(run_dir)
+        self.config['stopAt'] = time.time() + 100
+        with patch.object(campaign, 'invoke') as invoke:
+            self.assertEqual(campaign.repair_cleanup(label), 0)
+        invoke.assert_not_called()
+        state = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(state['status'], 'failed')
+        self.assertIs(state['runs'][label]['cleanupVerifiedAbsent'], True)
+        self.assertIn('fixture-campaign/runs/soak-hetzner/cleanup-report.json', self.client.objects)
+
+    def test_slow_sdk_initialization_cannot_authorize_post_stop_repair(self):
+        label = 'soak-hetzner'
+        self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        self.saved_outcome(campaign, label)
+        campaign.state['status'] = 'failed'
+        campaign.save()
+        now = [1900000000.0]
+        self.config.update(stopAt=now[0] + 5, region='us-east-2')
+        read = supervisor.read_json
+        def local_json(path):
+            return self.config if path.name == 'campaign.json' else read(path)
+        def slow_client(*args, **kwargs):
+            now[0] += 10
+            return Mock()
+        sdk = Mock(client=Mock(side_effect=slow_client))
+        with patch.dict(sys.modules, {'boto3': sdk, 'botocore': Mock(), 'botocore.config': Mock()}), \
+             patch.object(sys, 'argv', ['supervisor.py', '--repair-cleanup', label]), \
+             patch.object(supervisor, 'read_json', side_effect=local_json), \
+             patch.object(supervisor, 'install_signal_handlers'), patch.object(os, 'umask'), \
+             patch.object(supervisor.time, 'time', side_effect=lambda: now[0]), \
+             patch.object(supervisor.Campaign, 'invoke') as invoke, self.assertRaises(supervisor.CleanupDeferred):
+            supervisor.main()
+        self.assertGreater(now[0], self.config['stopAt'])
+        invoke.assert_not_called()
+        self.assertNotIn('manualCleanupAttempts', read(campaign.state_path)['runs'][label])
 
     def test_only_explicit_post_stop_repair_can_spawn_after_the_scheduled_stop(self):
         label = 'soak-hetzner'
