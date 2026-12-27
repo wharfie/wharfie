@@ -322,7 +322,18 @@ async function createSourceExcludedPaths(appDir, options = {}) {
       candidates.push(destination);
       continue;
     }
-    if (!isWithin(realRoot, realOutput)) continue;
+    if (!isWithin(realRoot, realOutput)) {
+      // An explicitly selected in-app link to an external output directory
+      // is generated state. Skip just that name, never traverse the link.
+      if (
+        isWithin(root, destination) &&
+        (await fsp.lstat(destination)).isSymbolicLink() &&
+        (await fsp.lstat(realOutput)).isDirectory()
+      ) {
+        candidates.push(destination);
+      }
+      continue;
+    }
     const relative = path.relative(realRoot, realOutput);
     // An alias above the app root is harmless. A link below it could turn
     // a source directory into an exclusion, even under an ignored parent.

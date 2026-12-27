@@ -452,6 +452,30 @@ export function greet(input) {
     }
   });
 
+  it('excludes only the selected output link to an external directory', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const options = { appDir, runtimeRoot, manifest: makeManifest() };
+    const baseline = await compileApplicationRevision(options);
+    const external = await makeDirectory('wharfie-output-external-');
+    await fsp.writeFile(path.join(external, 'previous'), 'prior artifact');
+    const outputDir = path.join(appDir, 'out');
+    await fsp.symlink(external, outputDir, 'dir');
+    expect(await compileApplicationRevision({ ...options, outputDir })).toEqual(
+      baseline,
+    );
+    expect(
+      await compileApplicationRevision({
+        ...options,
+        operatorOutputDir: outputDir,
+      }),
+    ).toEqual(baseline);
+    await fsp.symlink(external, path.join(appDir, 'other'), 'dir');
+    await expect(
+      compileApplicationRevision({ ...options, outputDir }),
+    ).rejects.toThrow(/'other' must not be a symbolic link/);
+  });
+
   it('refuses to exclude the app root or follow an output link into source', async () => {
     const appDir = await makeAppFixture();
     const link = path.join(appDir, 'dist');
