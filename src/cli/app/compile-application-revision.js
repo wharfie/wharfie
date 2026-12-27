@@ -296,7 +296,7 @@ async function describeFileTree(rootPath, options = {}) {
  * Build the exact top-level and caller-specific source exclusions shared by
  * source hashing and immutable snapshot creation.
  * @param {string} appDir - Application root.
- * @param {{ outputDir?: string, assetPaths?: string[] }} [options] - Exclusion inputs.
+ * @param {{ outputDir?: string, operatorOutputDir?: string, assetPaths?: string[] }} [options] - Exclusion inputs.
  * @returns {Set<string>} - Canonical app-relative paths.
  */
 function createSourceExcludedPaths(appDir, options = {}) {
@@ -304,6 +304,7 @@ function createSourceExcludedPaths(appDir, options = {}) {
   const excludedPaths = new Set(SOURCE_ALWAYS_EXCLUDED_PATHS);
   const candidates = [
     ...(typeof options.outputDir === 'string' ? [options.outputDir] : []),
+    ...(options.operatorOutputDir ? [options.operatorOutputDir] : []),
     ...(Array.isArray(options.assetPaths) ? options.assetPaths : []),
   ];
 
@@ -1677,7 +1678,7 @@ function hasSameDigest(left, right) {
  * Prepare one immutable source/asset snapshot and derive its logical revision.
  * Both packaging and durable source execution must consume the returned paths,
  * never the mutable authored tree used to create them.
- * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string, trustInstalledRuntimeGraph?: boolean }} options - Revision preparation inputs. The trusted graph escape is reserved for Wharfie's installed-package self-host build.
+ * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, operatorOutputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string, trustInstalledRuntimeGraph?: boolean }} options - Revision preparation inputs. The trusted graph escape is reserved for Wharfie's installed-package self-host build.
  * @returns {Promise<PreparedApplicationRevision>} - Sealed snapshot handle.
  */
 export async function prepareApplicationRevision(options) {
@@ -1687,6 +1688,7 @@ export async function prepareApplicationRevision(options) {
   const authoredAssets = options.assets || {};
   const excludedPaths = createSourceExcludedPaths(authoredAppDir, {
     outputDir: options.outputDir,
+    operatorOutputDir: options.operatorOutputDir,
     assetPaths: Object.values(authoredAssets),
   });
   assertEntrypointsIncluded(manifest, excludedPaths);

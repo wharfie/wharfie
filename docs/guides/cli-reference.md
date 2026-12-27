@@ -1415,6 +1415,10 @@ Packaging creates target-specific Node SEA executables. Target machines do not
 need a preinstalled Node runtime, container runtime, or hosted Wharfie service.
 Add `--self-deployable` when the operator SEA should carry an authenticated
 Linux x64 glibc SEA for the packaged deployment command.
+Keep generated files in a dedicated output directory. Both self-deployable
+builds exclude that directory from the source snapshot, including a custom
+`--output-dir ./build` inside the app. If application source changes between
+the two builds, Wharfie stops before publishing the operator executable.
 
 For consistent macOS identity across releases, pass
 `--macos-signing-identity <fingerprint>` to `wharfie app package`. Use the

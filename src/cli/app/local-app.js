@@ -139,6 +139,7 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
  * @typedef PackageLocalAppOptions
  * @property {string} dir - dir.
  * @property {string} [outputDir] - outputDir.
+ * @property {string} [operatorOutputDir] - Also exclude the public output when preparing the private deployment SEA.
  * @property {string[]} [targetFilters] - targetFilters.
  * @property {PackageArtifactTarget[]} [targetOverrides] - Internal exact targets that bypass manifest target declaration and public filter selection.
  * @property {LocalAppBuildConfig} [build] - Ephemeral build request; never embedded in the app manifest.
@@ -1667,6 +1668,7 @@ async function packageLocalAppInternal(options, preparation = {}) {
   const preparedRevision = await prepareApplicationRevision({
     ...loaded,
     outputDir,
+    operatorOutputDir: options.operatorOutputDir,
     ...(typeof preparation.dependencyLockPath === 'string'
       ? { dependencyLockPath: preparation.dependencyLockPath }
       : {}),
