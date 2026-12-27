@@ -625,6 +625,20 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       json(
         app(['deployment', 'coordinator', 'inspect', ...selectors, '--json']),
       );
+    const takeoverRequest = (inspectionFile) => [
+      'deployment',
+      'coordinator',
+      'takeover',
+      ...selectors,
+      '--inspection-file',
+      inspectionFile,
+      '--coordinator-id',
+      `remote-proof-${randomUUID()}`,
+      '--request-id',
+      `remote-proof-${randomUUID()}`,
+      '--confirm-authority-replacement',
+      '--json',
+    ];
     const service = () =>
       json(
         asGuest(remotePath, [
@@ -698,6 +712,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       const paused = service();
       assert.equal(paused.systemd.mainPid, pid);
       assert.equal(paused.runtime.currentOwner, true);
+      assert.equal(paused.runtime.session, 'active');
       assert.equal(paused.activation.phase, 'QUIESCING');
       assert.deepEqual(paused.activation.selected, before.activation.selected);
       assert.deepEqual(paused.activation.desired, {
@@ -721,11 +736,21 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         admission: paused.admission,
         activation: paused.activation,
       };
-      // The resident is still live. The timeout alone cannot permit remote commands.
-      assert.notEqual(
+      // Even a valid observation of the predecessor and explicit confirmation
+      // must not evict the live source just because its drain timed out.
+      receipt('live-inspection.json', predecessor);
+      const live = app(
+        takeoverRequest(path.join(ROOT, 'live-inspection.json')),
+        {
+          allowFailure: true,
+        },
+      );
+      assert.equal(live.status, 1);
+      assert.equal(service().systemd.mainPid, pid);
+      assert.equal(
         exec(['wharfie', 'service', 'status', '--json'], { allowFailure: true })
           .status,
-        0,
+        1,
       );
       assert.equal(
         inspectRun(started.runId).workflowCursor.disposition,
@@ -801,20 +826,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       1,
       'guest must not be able to read controller-local inspection file',
     );
-    const takeoverArgs = [
-      'deployment',
-      'coordinator',
-      'takeover',
-      ...selectors,
-      '--inspection-file',
-      inspectionFile,
-      '--coordinator-id',
-      `remote-proof-${randomUUID()}`,
-      '--request-id',
-      `remote-proof-${randomUUID()}`,
-      '--confirm-authority-replacement',
-      '--json',
-    ];
+    const takeoverArgs = takeoverRequest(inspectionFile);
     const takeover = json(app(takeoverArgs));
     announce('predecessor-taken-over-and-released');
     assert.equal(takeover.resultAuthority.status, 'RELEASED');
@@ -898,7 +910,10 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       'recovered resident',
     );
     assert.notEqual(healthy.systemd.mainPid, pid);
+    assert.equal(healthy.runtime.currentOwner, true);
+    assert.equal(healthy.runtime.session, 'active');
     const successor = inspectCoordinator();
+    assert.equal(successor.observedAuthority.status, 'ACTIVE');
     assert.ok(
       successor.observedAuthority.epoch > takeover.resultAuthority.epoch,
     );
