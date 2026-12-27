@@ -9,7 +9,10 @@ import {
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
 import { CONDITION_TYPE } from '../base.js';
-import { createCoordinatorQuiescenceAdmissionFence } from './coordinator-quiescence-barrier.js';
+import {
+  createCoordinatorQuiescenceAdmissionFence,
+  createCoordinatorQuiescenceBarrierFence,
+} from './coordinator-quiescence-barrier.js';
 import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityStatus,
@@ -1541,7 +1544,13 @@ export function createLocalApplicationActivation({
         },
         now(),
       ),
-      [createCoordinatorQuiescenceAdmissionFence({ appId, barrier })],
+      // Retiring a superseded request creates no work and never changes a
+      // manual pause. Fence that exact CLOSED generation just like OPEN.
+      [
+        barrier?.state === 'CLOSED' && barrier.appId === appId
+          ? createCoordinatorQuiescenceBarrierFence(barrier)
+          : createCoordinatorQuiescenceAdmissionFence({ appId, barrier }),
+      ],
     );
   }
 

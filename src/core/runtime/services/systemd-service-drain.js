@@ -24,7 +24,7 @@ import { identifyDrain, managedClose } from './systemd-drain-fence.js';
 /** A drain refused before the service or its admission could change. */
 export class ServiceDrainRefusedError extends Error {
   /**
-   * @param {'independent-pause'|'source-rejected-drain'} reason - Stable refusal.
+   * @param {'independent-pause'|'source-rejected-drain'|'admission-changed'} reason - Stable refusal.
    * @param {Activation} activation - Unchanged ACTIVE selection.
    * @param {string} message - Operator guidance.
    * @param {{cause?: unknown}} [options] - Underlying refusal.
@@ -154,6 +154,34 @@ export async function drainSystemdService(options) {
       (!forward && state === 'selected')
     )
       throw new Error('Stale or mismatched deployment drain request.');
+    if (state === 'superseded' || state === 'superseded-unstarted') {
+      // Manual admission is never ours to change. Only a currently healthy
+      // source can retire an obsolete request; do not start or stop it here.
+      await driver.verifyActiveRelease({ appId, release: drainGuard.source });
+      if (state === 'superseded-unstarted') {
+        current = (
+          await activation.retireDrain({
+            appId,
+            transitionId: drainGuard.transitionId,
+            target: drainGuard.target,
+            barrier: generation,
+          })
+        ).activation;
+      }
+      if (pause || forward)
+        throw new ServiceDrainRefusedError(
+          pause ? 'independent-pause' : 'admission-changed',
+          current,
+          'Independent admission change superseded the managed drain.',
+        );
+      return {
+        operation,
+        activation: current,
+        requestStatus: 'fulfilled',
+        settledOutcome: 'target-active',
+        reason: null,
+      };
+    }
     retire = !forward && state === 'unstarted';
   }
   if (!current || (pause && !pause.drain)) {

@@ -557,6 +557,7 @@ function makeRemote(fixture, options = {}) {
               desired: invocation,
               disposition: 'authorized',
               basis: 'durable-active',
+              ...options.guardedStatus?.desiredConvergence,
             },
           }),
         });
@@ -628,6 +629,98 @@ function evidenceContext(fixture, evidence, overrides = {}) {
 }
 
 describe('single-node remote activation', () => {
+  it.each([
+    'manual-pause',
+    'resumed',
+    'lost-reopen',
+    'not-retired',
+    'dead',
+    'stale',
+    'wrong-source',
+  ])(
+    'settles independent admission only with a verified healthy retired source (%s)',
+    async (fault) => {
+      const fixture = await makeFixture();
+      const source = {
+        artifactId: artifactId('source'),
+        revisionId: `wrv1_${sha256Base64Url('source')}`,
+      };
+      const target = drainRelease(fixture.desired.artifact);
+      const transitionId = nextDrainId(
+        fixture.desired.intent.appId,
+        { recordVersion: 5, selectionGeneration: 1 },
+        source,
+        target,
+      );
+      const open = fault === 'resumed';
+      const state = open ? 'OPEN' : 'CLOSED';
+      const version = open ? 2 : fault === 'lost-reopen' ? 3 : 1;
+      const remote = makeRemote(fixture, {
+        drainReceipt: {
+          reason: open ? 'admission-changed' : 'independent-pause',
+          admission: { state, version },
+          drainTransitionId: transitionId,
+          activeRevisionId: source.revisionId,
+        },
+        guardedStatus: {
+          health: open ? 'healthy' : 'degraded',
+          activation: {
+            phase: 'ACTIVE',
+            action: null,
+            desired: source,
+            selected: fault === 'wrong-source' ? target : source,
+            lastOutcome: 'source-retained',
+          },
+          admission: {
+            state,
+            version: fault === 'stale' ? 3 : version,
+            revisionId: source.revisionId,
+            drain: null,
+          },
+          retainedTransition: { last: transitionId, pending: null },
+          drainGeneration: {
+            recordVersion:
+              fault === 'not-retired' ? 5 : fault === 'lost-reopen' ? 7 : 6,
+            selectionGeneration: 1,
+            managedClose: null,
+            residentHealth: fault === 'dead' ? 'failed' : 'healthy',
+          },
+          runtime: {
+            ...source,
+            ownerKind: 'resident',
+            status: 'READY',
+            session: 'active',
+            processId: 42,
+            currentOwner: true,
+          },
+          systemd: {
+            loadState: 'loaded',
+            unitFileState: 'enabled',
+            activeState: 'active',
+            subState: 'running',
+            mainPid: 42,
+            result: 'success',
+          },
+          ...(!open
+            ? { desiredConvergence: { disposition: 'conflict', basis: null } }
+            : {}),
+        },
+      });
+      const { activator, input } = makeActivator(fixture, remote);
+      const error = await activator
+        .activate({
+          ...input,
+          drainFromArtifactId: source.artifactId,
+          drainGuard: { source, target, transitionId, admissionVersion: 0 },
+        })
+        .catch((/** @type {unknown} */ error) => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error instanceof SingleNodeRemoteDrainRefusedError).toBe(
+        ['manual-pause', 'resumed', 'lost-reopen'].includes(fault),
+      );
+    },
+  );
+
   it.each([
     'retired',
     'unstarted',

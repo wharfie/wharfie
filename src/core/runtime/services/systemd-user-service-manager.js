@@ -7367,6 +7367,8 @@ export function createSystemdUserServiceOperator(options = {}) {
                 recordVersion: activation?.recordVersion ?? null,
                 selectionGeneration: activation?.selectionGeneration ?? null,
                 managedClose: close ?? null,
+                // Public health is degraded by a pause even for a ready A.
+                residentHealth: observed.health,
               },
               retainedTransition: {
                 next: retainedTransitionId(activation),

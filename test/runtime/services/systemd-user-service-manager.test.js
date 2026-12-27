@@ -1653,6 +1653,54 @@ describe('systemd user service manager', () => {
     expect(systemdMutations(harness.calls)).toEqual([]);
   }, 30_000);
 
+  it('retires a guarded update without touching a later manual pause or authorizing takeover', async () => {
+    const { harness, a, b, retained, inspect, manualPause } =
+      await drainedPair();
+    const before = await inspect();
+    const guard = {
+      source: before.activation.selected,
+      target: before.activation.rollback,
+      transitionId: before.retainedTransition.next,
+      admissionVersion: before.admission.version,
+    };
+    await manualPause();
+    const paused = await inspect();
+    expect(identifyDrain(paused, guard)).toBe('superseded-unstarted');
+    harness.calls.length = 0;
+    const request = {
+      drain: true,
+      fromArtifactId: b.artifactRecord.artifactId,
+      drainGuard: guard,
+    };
+    harness.state.runtimeMode = 'stale-session';
+    await expect(retained().update(request)).rejects.toThrow(/health/);
+    expect((await inspect()).drainGeneration.recordVersion).toBe(
+      before.drainGeneration.recordVersion,
+    );
+    harness.state.runtimeMode = 'matching';
+    await expect(retained().update(request)).resolves.toMatchObject({
+      requestStatus: 'refused',
+      reason: 'independent-pause',
+      outcome: 'source-retained',
+      health: 'healthy',
+      activeArtifactId: b.artifactRecord.artifactId,
+      drainTransitionId: guard.transitionId,
+      admission: { state: 'CLOSED', version: paused.admission.version },
+    });
+    const after = await inspect();
+    expect(identifyDrain(after, guard)).toBe('superseded');
+    expect(after.admission).toEqual(paused.admission);
+    expect(after).toMatchObject({
+      health: 'degraded',
+      drainGeneration: { residentHealth: 'healthy' },
+      desiredConvergence: { disposition: 'conflict' },
+    });
+    expect(() =>
+      validateSingleNodeRemoteDrainSource(after, b.desired, a.desired, guard),
+    ).toThrow(/exact managed drain source/);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+  }, 30_000);
+
   it('checks both retained releases under the activation lock and resumes only their exact change', async () => {
     const harness = await createHarness();
     const a = await harness.operator.converge();

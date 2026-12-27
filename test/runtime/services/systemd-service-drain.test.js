@@ -1099,12 +1099,75 @@ it.each(['retire-first', 'pause-first', 'manual-resume'])(
     if (window === 'manual-resume') {
       const manual = { appId, revisionId: source.revisionId };
       await h.change({ ...manual, action: 'pause', expectedVersion: 2 });
-      await expect(keep()).rejects.toThrow(/generation/);
+      await expect(keep()).rejects.toMatchObject({
+        reason: 'independent-pause',
+      });
       await h.change({ ...manual, action: 'resume', expectedVersion: 3 });
-      await expect(keep()).rejects.toThrow(/generation/);
+      await expect(keep()).resolves.toMatchObject({
+        requestStatus: 'fulfilled',
+      });
     }
     expect(await h.activation.get({ appId })).toEqual(retained);
     expect(h.stopService).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['preflight', 'reopened'])(
+  'settles only healthy A after a manual pause or resume following %s',
+  async (window) => {
+    for (const resumed of [false, true]) {
+      const h = await fixture();
+      const source = h.a.release;
+      const target = h.b.release;
+      const initial = await h.activation.get({ appId });
+      if (!initial) throw new Error('missing selection');
+      const transitionId = nextDrainId(appId, initial, source, target);
+      const guard = { source, target, transitionId, admissionVersion: 0 };
+      const keep = () => h.run(h.a, false, undefined, target.artifactId, guard);
+      const forward = () =>
+        h.run(h.b, false, undefined, source.artifactId, guard);
+      const manual = { appId, revisionId: source.revisionId };
+      const delayed = () =>
+        h.change({
+          ...manual,
+          action: 'pause',
+          expectedVersion: 0,
+          drain: { transitionId, target },
+        });
+      if (window === 'reopened') {
+        await delayed();
+        h.faults.loseReply = 'resume';
+        await expect(keep()).rejects.toThrow(/lost admission/);
+        h.faults.loseReply = '';
+      }
+      const version = window === 'preflight' ? 0 : 2;
+      await h.change({ ...manual, action: 'pause', expectedVersion: version });
+      if (resumed)
+        await h.change({
+          ...manual,
+          action: 'resume',
+          expectedVersion: version + 1,
+        });
+      const admission = await h.barrier.get({ appId });
+      await expect(forward()).rejects.toMatchObject({
+        reason: resumed ? 'admission-changed' : 'independent-pause',
+        activation: {
+          lastTransition: { transitionId, outcome: 'source-retained' },
+        },
+      });
+      if (resumed)
+        await expect(keep()).resolves.toMatchObject({
+          requestStatus: 'fulfilled',
+        });
+      else
+        await expect(keep()).rejects.toMatchObject({
+          reason: 'independent-pause',
+        });
+      if (window === 'preflight') await expect(delayed()).rejects.toThrow();
+      expect(await h.barrier.get({ appId })).toEqual(admission);
+      expect(h.stopService).not.toHaveBeenCalled();
+      expect(h.selected()).toEqual(source);
+    }
   },
 );
 

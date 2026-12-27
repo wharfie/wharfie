@@ -429,6 +429,40 @@ describe('provider-neutral single-node deployment update', () => {
     },
   );
 
+  it('clears a fenced retirement on A even when a separate manual pause remains closed', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const active = createSingleNodeStatusActiveJournal(fixture);
+    const target = createTarget(fixture, 'manual');
+    const fence = await createHarness(
+      fixture,
+      active,
+    ).dependencies.prepareDrain({ target: target.desired.artifact });
+    const pending = prepareSingleNodeDeploymentReleaseUpdate(
+      active,
+      target.desired,
+      true,
+      fence,
+    );
+    const harness = createHarness(fixture, pending, {
+      failActivationCalls: 1,
+      activationError: new SingleNodeRemoteDrainRefusedError(
+        'Independent pause',
+        1,
+        'CLOSED',
+      ),
+    });
+    const { artifactId, byteDigest, size } = fixture.artifactRecord;
+    await expect(
+      createSingleNodeDeploymentUpdateCoordinator(harness.dependencies).recover(
+        createRequest({
+          ...fixture,
+          observation: { artifactId, byteDigest, size },
+        }).value,
+      ),
+    ).rejects.toThrow(/pending update was cleared/);
+    expect(harness.getJournal().release).toEqual(active.release);
+  });
+
   it('keeps the transition when the guest refuses to restore current', async () => {
     const fixture = await createSingleNodeStatusAuthorityFixture();
     const pending = prepareSingleNodeDeploymentReleaseUpdate(

@@ -579,9 +579,13 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
           // drain pending. Keeping the refused target would leave a source that
           // cannot drain (or read this journal) without any way forward.
           if (
-            restoreCurrent ||
             journal.release.transition === null ||
-            !(error instanceof SingleNodeRemoteDrainRefusedError)
+            !(error instanceof SingleNodeRemoteDrainRefusedError) ||
+            (restoreCurrent &&
+              !(
+                transition?.drainFence &&
+                error.independentAdmission === 'CLOSED'
+              ))
           )
             throw error;
           await commit(abandonSingleNodeDeploymentReleaseUpdate(journal));

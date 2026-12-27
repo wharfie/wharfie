@@ -237,11 +237,10 @@ export function identifyDrain(status, guard) {
     ['source-restored', 'source-retained', 'target-active'].includes(
       activation.lastOutcome,
     ) &&
-    admission?.state === 'OPEN' &&
+    (admission?.state === 'OPEN' || admission?.state === 'CLOSED') &&
     admission.drain === null &&
     Number.isSafeInteger(admission.version) &&
     admission.version >= admissionVersion &&
-    generation &&
     matches(activation.desired, activation.selected) &&
     (admission.version === 0
       ? admission.revisionId === null
@@ -249,7 +248,11 @@ export function identifyDrain(status, guard) {
   ) {
     assertLocalApplicationActivationTransitionId(retained.last);
     const onSource = matches(activation.selected, source);
-    if (onSource && admission.version === admissionVersion) {
+    if (
+      onSource &&
+      admission.version === admissionVersion &&
+      admission.state === 'OPEN'
+    ) {
       if (
         retained.last !== transitionId &&
         nextDrainId(status.appId, generation, source, target) === transitionId
@@ -291,6 +294,26 @@ export function identifyDrain(status, guard) {
         priorId(5, 1) === transitionId
       )
         return 'selected';
+    }
+    // A later independent pause (possibly already resumed) invalidates
+    // the old admission CAS. It can only settle a healthy A, never prove
+    // that the managed pause ran or authorize coordinator replacement.
+    if (
+      onSource &&
+      close === null &&
+      admission.version >=
+        admissionVersion + (admission.state === 'OPEN' ? 2 : 1)
+    ) {
+      if (retained.last !== transitionId && priorId(0, 0) === transitionId)
+        return 'superseded-unstarted';
+      if (
+        retained.last === transitionId &&
+        ((activation.lastOutcome === 'source-retained' &&
+          (priorId(1, 0) === transitionId || priorId(2, 0) === transitionId)) ||
+          (activation.lastOutcome === 'source-restored' &&
+            priorId(9, 2) === transitionId))
+      )
+        return 'superseded';
     }
   }
   throw new Error('The service no longer matches the exact drain generation.');
