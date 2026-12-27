@@ -184,6 +184,26 @@ beforeEach(() => {
 });
 
 describe('revision-backed source externals', () => {
+  it('skips installation if the host aborts during a successful compile', async () => {
+    const { invokeManifestActivityAttempt } = await import(APP_RUNS_IMPORT);
+    const controller = new AbortController();
+    const reason = new Error('host stopped');
+    esbuild.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return 'compiled';
+    });
+
+    await expect(
+      invokeManifestActivityAttempt({
+        activityName: 'work',
+        signal: controller.signal,
+        execution: { kind: 'prepared-source', prepared: makePrepared() },
+      }),
+    ).rejects.toBe(reason);
+    expect(bundleExternals).not.toHaveBeenCalled();
+    expect(runPreparedActivityAttempt).not.toHaveBeenCalled();
+  });
+
   it('does not start an external install when the source fails to compile', async () => {
     const { invokeManifestActivity } = await import(APP_RUNS_IMPORT);
     const failure = new Error('compile failed');
