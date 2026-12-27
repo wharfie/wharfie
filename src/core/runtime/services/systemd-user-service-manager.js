@@ -376,6 +376,9 @@ function createActiveReinstallRecoveryRequiredError(
   return failure;
 }
 
+/** A verified release actually failed its start, distinct from a failed probe. */
+class RetainedReleaseStartFailedError extends Error {}
+
 /**
  * Refuse desired-target convergence across an in-flight rollback. Only the
  * direction-neutral recovery command may settle that ambiguity.
@@ -5708,7 +5711,7 @@ export function createSystemdUserServiceOperator(options = {}) {
           release: current.selected,
         });
         if (activated.status !== 'healthy') {
-          throw new Error(
+          throw new RetainedReleaseStartFailedError(
             'Retained systemd activation release failed during reinstall.',
           );
         }
@@ -5901,6 +5904,19 @@ export function createSystemdUserServiceOperator(options = {}) {
     current,
     cause,
   ) {
+    // A lost manager query, failed repair or lost start response says nothing
+    // about whether this release can run. Do not durably disable restoration.
+    const failure =
+      cause instanceof Error &&
+      hasCode(cause, 'systemd-user-service-active-reinstall-recovery-required')
+        ? cause.cause
+        : cause;
+    const stalled =
+      hasCode(failure, 'systemd-user-service-health-timeout') &&
+      /** @type {Record<string, any>} */ (failure).status?.health ===
+        'starting';
+    if (!(failure instanceof RetainedReleaseStartFailedError) && !stalled)
+      throw cause;
     const appId = context.pair.runtime.appId;
     const assertQuiescent = async () =>
       assertLocalApplicationQuiescent(
@@ -5909,11 +5925,23 @@ export function createSystemdUserServiceOperator(options = {}) {
           appId,
         }),
       );
-    await verifyPhysicalSelection(context, {
+    const verified = await verifyPhysicalSelection(context, {
       appId,
       current: current.selected,
       previous: current.rollbackCandidate,
     });
+    const observed = await observeInstallation(verified.installation, {
+      integrity: verified.integrity,
+    });
+    if (observed.health === 'healthy') return;
+    if (
+      observed.integrity.status !== 'verified' ||
+      !observed.persistence.bootEnabled ||
+      !(stalled
+        ? observed.health === 'starting'
+        : ['failed', 'stopped'].includes(observed.health))
+    )
+      throw cause;
     await assertQuiescent();
     await runtime.driver.stopService({ appId });
     await runtime.driver.proveServiceInactive({ appId });

@@ -1777,6 +1777,46 @@ describe('systemd user service manager', () => {
   }, 30_000);
 
   describe('rollback from a release that cannot become healthy', () => {
+    it('keeps healthy-source restoration after an inconclusive UnitPath query', async () => {
+      const h = await createHarness();
+      const a = await h.operator.converge();
+      await fsp.writeFile(h.artifactPath, 'packaged-artifact-v2');
+      const b = await h.operator.converge();
+      await fsp.writeFile(h.artifactPath, 'packaged-artifact-v1');
+      const inspect = () => h.operator.status({ retainedTransition: true });
+      const before = await inspect();
+      const guard = { retainedTransition: before.retainedTransition.next };
+      const execute = h.execute.getMockImplementation();
+      let failOnce = true;
+      h.execute.mockImplementation(
+        async (/** @type {string} */ command, /** @type {string[]} */ args) => {
+          if (failOnce && args.includes('--property=UnitPath')) {
+            failOnce = false;
+            throw new Error('UnitPath temporarily unavailable');
+          }
+          return await execute(command, args);
+        },
+      );
+      h.calls.length = 0;
+      h.state.cleanExitArtifactId = a.activeArtifactId;
+      await expect(h.operator.converge(guard)).rejects.toThrow(
+        /UnitPath temporarily unavailable/,
+      );
+      expect(systemdMutations(h.calls)).toEqual([]);
+      expect((await inspect()).retainedTransition).toEqual(
+        before.retainedTransition,
+      );
+      await expect(h.operator.converge(guard)).resolves.toMatchObject({
+        requestStatus: 'failed',
+        outcome: 'source-restored',
+        activeArtifactId: b.activeArtifactId,
+        health: 'healthy',
+      });
+      await expect(h.operator.converge(guard)).rejects.toThrow(
+        /retained release pair/,
+      );
+    }, 30_000);
+
     /**
      * Install A then B, break only B, and invoke the retained A.
      * @param {'failed'|'starting'|'clean-exit'} mode - How B is broken.
