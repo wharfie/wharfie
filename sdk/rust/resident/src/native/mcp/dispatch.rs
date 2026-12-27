@@ -148,15 +148,12 @@ impl Session<'_> {
                 };
                 let root = PathBuf::from(root);
                 let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
-                if cancelled.load(Ordering::Acquire) {
-                    return failure("Cancelled.");
-                }
                 let run_id = request.run_id.clone();
-                let admitted = Ledger::open(&root, true).and_then(|mut db| {
-                    let run =
-                        db.enqueue_if(&key, request, || !cancelled.load(Ordering::Acquire))?;
-                    receipt(&run)
-                });
+                let admitted =
+                    Ledger::enqueue_while(&root, ledger::identity(), &key, request, || {
+                        !cancelled.load(Ordering::Acquire)
+                    })
+                    .and_then(|run| receipt(&run));
                 match admitted {
                     Ok(receipt) => success(receipt),
                     Err(_) => failure(&format!(

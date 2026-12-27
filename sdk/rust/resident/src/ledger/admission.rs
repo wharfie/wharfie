@@ -598,11 +598,11 @@ mod tests {
         let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
         request.mcp_tool = Some("save".into());
         let mut checked = false;
-        let result = db.enqueue_if(key, request.clone(), || {
-            checked = true;
+        let result = Ledger::enqueue_while(root.path(), &identity, key, request.clone(), || {
             let Err(lock) = other.0.transaction_with_behavior(Immediate) else {
-                panic!("admission checked before taking the write lock")
+                return true;
             };
+            checked = true;
             assert_eq!(
                 lock.sqlite_error_code(),
                 Some(rusqlite::ErrorCode::DatabaseBusy)
@@ -611,6 +611,16 @@ mod tests {
         });
         assert!(result.is_err() && checked);
         assert!(load_for_app(&other.0, key, &identity.app_id)?.is_none());
+
+        // A client that disconnects while another writer holds the lock
+        // should not have to wait for the full operator timeout.
+        let lock = other.0.transaction_with_behavior(Immediate)?;
+        let mut trying = true;
+        let result = Ledger::enqueue_while(root.path(), &identity, key, request.clone(), || {
+            std::mem::take(&mut trying)
+        });
+        assert_eq!(result.err().unwrap().to_string(), "admission cancelled");
+        drop(lock);
 
         // The same name is still available. A worker reconstructs the MCP
         // caller, while a pre-MCP binary can still decode the v4 request.

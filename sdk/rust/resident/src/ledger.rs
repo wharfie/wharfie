@@ -946,6 +946,16 @@ impl Ledger {
         expected: Identity,
         require_revision: bool,
     ) -> Result<Self> {
+        Self::open_with_timeout(root, create, expected, require_revision, LOCK_WAIT)
+    }
+
+    fn open_with_timeout(
+        root: &Path,
+        create: bool,
+        expected: Identity,
+        require_revision: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         if create {
             fs::DirBuilder::new()
@@ -956,7 +966,7 @@ impl Ledger {
         }
         let mut db =
             Connection::open_with_flags(database_path_for(root, &expected.app_id)?, flags)?;
-        db.busy_timeout(LOCK_WAIT)?;
+        db.busy_timeout(timeout)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         if create {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1009,42 +1019,77 @@ impl Ledger {
     }
 
     pub fn start(&mut self, name: &str, request: Request) -> Result<Session> {
-        self.admit(name, request, false, || true)
+        self.admit(name, request, false)
     }
 
     pub fn enqueue(&mut self, name: &str, request: Request) -> Result<Run> {
-        self.enqueue_if(name, request, || true)
+        Ok(self.admit(name, request, true)?.run)
     }
 
-    pub(crate) fn enqueue_if(
-        &mut self,
+    // Both opening the store and BEGIN IMMEDIATE can wait for a writer.
+    // Give the client a chance to cancel during either wait, but never retry
+    // a submission or shorten the commit timeout after taking the lock.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn enqueue_while(
+        root: &Path,
+        expected: &Identity,
         name: &str,
         request: Request,
-        proceed: impl FnOnce() -> bool,
+        mut proceed: impl FnMut() -> bool,
     ) -> Result<Run> {
-        Ok(self.admit(name, request, true, proceed)?.run)
+        const SLICE: Duration = Duration::from_millis(100);
+        triggers::check_name(name)?;
+        let started = std::time::Instant::now();
+        let retry = |e: &rusqlite::Error| {
+            e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                && started.elapsed() < LOCK_WAIT
+        };
+        let mut db = loop {
+            ensure!(proceed(), "admission cancelled");
+            match Self::open_with_timeout(root, true, expected.clone(), true, SLICE) {
+                Err(e) if e.downcast_ref().is_some_and(retry) => continue,
+                opened => break opened?,
+            }
+        };
+        let tx = loop {
+            ensure!(proceed(), "admission cancelled");
+            match db
+                .0
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                Err(e) if retry(&e) => continue,
+                locked => break locked?,
+            }
+        };
+        tx.busy_timeout(LOCK_WAIT)?;
+        ensure!(proceed(), "admission cancelled");
+        Ok(Self::admit_locked(tx, expected, name, request, true)?.run)
     }
 
-    fn admit(
-        &mut self,
-        name: &str,
-        request: Request,
-        queued: bool,
-        proceed: impl FnOnce() -> bool,
-    ) -> Result<Session> {
+    fn admit(&mut self, name: &str, request: Request, queued: bool) -> Result<Session> {
         triggers::check_name(name)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::admit_locked(tx, &self.1, name, request, queued)
+    }
+
+    fn admit_locked(
+        tx: rusqlite::Transaction<'_>,
+        expected: &Identity,
+        name: &str,
+        request: Request,
+        queued: bool,
+    ) -> Result<Session> {
         let active: String =
             tx.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
                 r.get(0)
             })?;
         ensure!(
-            active == self.1.revision_id,
+            active == expected.revision_id,
             "data root belongs to a different application revision"
         );
-        if let Some(run) = load_for_app(&tx, name, &self.1.app_id)? {
+        if let Some(run) = load_for_app(&tx, name, &expected.app_id)? {
             // MCP generates a fresh name per call. A collision can never
             // attest to a new start, even for identical arguments.
             ensure!(request.mcp_tool.is_none(), "MCP run name already in use");
@@ -1065,15 +1110,11 @@ impl Ledger {
         if !queued {
             writers::check_foreground(&tx, &request)?;
         }
-        // BEGIN IMMEDIATE may have waited behind another writer. This is
-        // the admission boundary: once persistence starts, finish it even
-        // if the caller disconnects.
-        ensure!(proceed(), "admission cancelled");
-        let mut run = create(&tx, name, request, &self.1)?;
+        let mut run = create(&tx, name, request, expected)?;
         run.epoch = if queued {
             tx.query_row(
                 "SELECT epoch FROM authority WHERE owner IS NULL AND revision=?1",
-                [&self.1.revision_id],
+                [&expected.revision_id],
                 |r| r.get(0),
             )
             .context("a foreground run holds this store")?
@@ -1082,7 +1123,7 @@ impl Ledger {
                 "UPDATE authority SET epoch=epoch+1, mode='FOREGROUND', owner=?1
                  WHERE mode='IDLE' AND revision=?2 AND NOT EXISTS(SELECT 1 FROM pending)
                  RETURNING epoch",
-                params![name, &self.1.revision_id],
+                params![name, &expected.revision_id],
                 |r| r.get(0),
             )
             .context("store is busy; use start to enqueue work for a worker")?
