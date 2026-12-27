@@ -253,6 +253,7 @@ describe('SeaBuild', () => {
         });
       // A process that has compiled many expressions gets here without the flag.
       const built = node(
+        '--no-warnings',
         '--no-regexp-optimization',
         '--input-type=module',
         '--eval',
