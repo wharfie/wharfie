@@ -156,6 +156,32 @@ export function canStopRestartedRollbackUnit(systemd, runtime, source) {
 }
 
 /**
+ * Older sources could still start while QUIESCING. Only a fully ready,
+ * selected B can qualify for a graceful stop, never a partial startup.
+ * @param {string} phase - Pending target-only rollback phase.
+ * @param {Readonly<Record<string, any>>} systemd - Managed unit.
+ * @param {Readonly<Record<string, any>> | null} runtime - Observed resident.
+ * @param {Readonly<Record<string, any>>} source - Original B.
+ * @returns {boolean} - Whether to check the exact live owner and authority.
+ */
+export function canStopReadyRollbackSource(phase, systemd, runtime, source) {
+  return (
+    phase === 'QUIESCING' &&
+    systemd?.loadState === 'loaded' &&
+    systemd.unitFileState === 'enabled' &&
+    systemd.needDaemonReload === false &&
+    systemd.dropInPaths === '' &&
+    runtime?.status === 'READY' &&
+    Number.isSafeInteger(runtime.generation) &&
+    runtime.generation > 0 &&
+    Number.isSafeInteger(runtime.ownerGeneration) &&
+    runtime.ownerGeneration > 0 &&
+    runtime.absentResidentOwner === undefined &&
+    isRunningRollbackResident(systemd, runtime, source)
+  );
+}
+
+/**
  * Target-only rollback intent records a previously stopped source. A replay
  * must prove the unit and that source's session are stopped before selection.
  * @param {Readonly<Record<string, any>>} systemd - Unit observation.
@@ -191,6 +217,16 @@ export function canResumeRollbackActivation(systemd, runtime, source, target) {
       isPreLifecycleSource(systemd, runtime, source) ||
       isPreLifecycleSource(systemd, runtime, target)
     );
+  return isRunningRollbackResident(systemd, runtime, target);
+}
+
+/**
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Resident observation.
+ * @param {Readonly<Record<string, any>>} release - Expected running release.
+ * @returns {boolean} - Whether this resident owns the running unit's PID.
+ */
+function isRunningRollbackResident(systemd, runtime, release) {
   return (
     systemd?.activeState === 'active' &&
     systemd.subState === 'running' &&
@@ -199,8 +235,8 @@ export function canResumeRollbackActivation(systemd, runtime, source, target) {
     Number.isSafeInteger(systemd.mainPid) &&
     systemd.mainPid > 0 &&
     !!runtime &&
-    runtime.artifactId === target.artifactId &&
-    runtime.revisionId === target.revisionId &&
+    runtime.artifactId === release.artifactId &&
+    runtime.revisionId === release.revisionId &&
     ['STARTING', 'READY'].includes(runtime.status) &&
     runtime.session === 'active' &&
     runtime.ownerKind === 'resident' &&

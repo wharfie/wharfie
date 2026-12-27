@@ -2,6 +2,7 @@ import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/l
 import { cloneBoundedJsonObject } from './json-value.js';
 import {
   canResumeRollbackActivation,
+  canStopReadyRollbackSource,
   canStopRestartedRollbackUnit,
   isStoppedRollbackSource,
 } from './services/systemd-user-service.js';
@@ -387,16 +388,26 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
       const activating = before.activation.phase === 'ACTIVATING';
       const selected =
         activating || before.activation.phase === 'SELECTED' ? target : source;
-      // A reboot can exec the enabled unit before the pending transition
-      // permits it to publish a lifecycle. Only dispatch a stop preflight
-      // for the complete, phase-appropriate managed installation.
-      const restarted =
-        !activating &&
-        canStopRestartedRollbackUnit(
+      // Older B could also publish READY before the QUIESCENT barrier.
+      // Never dispatch its graceful stop on a generic conflict.
+      const readySource =
+        before.retainedTransition.readySource === true &&
+        proof.disposition === 'authorized' &&
+        before.drainGeneration?.residentHealth === 'healthy' &&
+        canStopReadyRollbackSource(
+          before.activation.phase,
           before.systemd,
           before.runtime,
           source.artifact,
-        ) &&
+        );
+      const restarted =
+        !activating &&
+        (readySource ||
+          canStopRestartedRollbackUnit(
+            before.systemd,
+            before.runtime,
+            source.artifact,
+          )) &&
         hasRestartedRollbackProjection(before, source, target);
       if (
         paused ||

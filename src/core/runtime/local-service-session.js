@@ -702,7 +702,7 @@ export async function probeLocalServiceSession(options) {
  * listener is already gone. Do not send any command or unlink a socket.
  * @param {{serviceId: string, sessionId: string, sessionRoot?: string}} options - Retained owner.
  * @param {(input: Parameters<typeof probeLocalServiceSession>[0]) => Promise<{endpoint: string, status: 'active'|'absent'|'unknown'}>} [probeSession] - Liveness reader.
- * @returns {Promise<Array<{endpoint: string, status: 'active'|'absent'|'unknown'}>>} - Liveness and command observations.
+ * @returns {Promise<Array<{endpoint: string, status: 'active'|'absent'|'unknown', processId?: number}>>} - Liveness and command observations.
  */
 export async function probeLocalServiceSessionEndpoints(
   options,

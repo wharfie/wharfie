@@ -48,7 +48,13 @@ import {
   inspectArtifactBytes,
 } from '../packaged-artifact.js';
 import { LEGACY_PACKAGED_STORAGE_ENVIRONMENT_VARIABLES } from '../packaged-app-storage.js';
-import { probeLocalServiceSession } from '../local-service-session.js';
+import {
+  getLocalServiceSessionPrincipalId,
+  getLocalServiceSessionScopeId,
+  localSessionEndpointsAbsent,
+  probeLocalServiceSession,
+  probeLocalServiceSessionEndpoints,
+} from '../local-service-session.js';
 import {
   LinuxAbstractOperationLockBusyError,
   acquireLinuxAbstractOperationLock,
@@ -57,6 +63,7 @@ import { readEmbeddedRevisionRuntimePair } from '../../resources/builds/lib/revi
 import { getBuildTargetId } from '../build-target.js';
 import {
   canResumeRollbackActivation,
+  canStopReadyRollbackSource,
   canStopRestartedRollbackUnit,
   createSystemdUserServiceInstallation,
   createSystemdUserServiceLayout,
@@ -2323,6 +2330,7 @@ async function readRuntimeState(options) {
   let db;
   let observation;
   let abandoned;
+  let stoppedSession;
   try {
     db = await createDB('lmdb', {
       path: options.layout.controlPath,
@@ -2387,6 +2395,17 @@ async function readRuntimeState(options) {
           ownership,
           options.layout.sessionPath,
         );
+    } else if (
+      options.checkResidentOwner &&
+      lifecycle?.status === LedgerServiceLifecycleStatus.STOPPED
+    ) {
+      // A graceful stop releases the claim before closing the session.
+      // The lifecycle retains its exact ID even after a lost stop reply.
+      stoppedSession = {
+        serviceId,
+        sessionId: lifecycle.sessionId,
+        sessionRoot: options.layout.sessionPath,
+      };
     }
     if (options.rollbackBoundary) {
       // The activation driver dropped its store access before this read.
@@ -2422,8 +2441,9 @@ async function readRuntimeState(options) {
   // Closing access can itself wait on a store host. This last veto uses the
   // exact claim checked above, without exposing its session ID in status.
   if (
-    abandoned &&
-    !(await localOwnerAbsent(abandoned, options.layout.sessionPath))
+    (abandoned &&
+      !(await localOwnerAbsent(abandoned, options.layout.sessionPath))) ||
+    (stoppedSession && !(await localSessionEndpointsAbsent(stoppedSession)))
   )
     throw new Error('Cannot confirm both resident endpoints are absent.');
   return observation;
@@ -4533,6 +4553,119 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * A pin is compatible only when both artifacts share that revision.
+   * @param {Readonly<Record<string, any>>} admission - Current admission.
+   * @param {Readonly<Record<string, any>>} source - Original B.
+   * @param {Readonly<Record<string, any>>} target - Retained A.
+   * @returns {boolean} - Whether rollback may proceed.
+   */
+  function rollbackAdmissionOpen(admission, source, target) {
+    return (
+      admission.state === 'OPEN' &&
+      admission.drain === null &&
+      (admission.revisionId === null ||
+        (admission.revisionId === source.revisionId &&
+          admission.revisionId === target.revisionId))
+    );
+  }
+
+  /** @typedef {Readonly<{sessionId:string, authorityId:string, admissionVersion:number, generation:number}>} ReadyRollbackResident */
+
+  /**
+   * A legacy B may have reached READY during QUIESCING. Verify the actual
+   * owner, not just its redacted status. Only the original ACQUIRE can
+   * identify the resident's epoch; a takeover can reuse its coordinator ID.
+   * @param {Readonly<Record<string, string>>} layout - Service namespace.
+   * @param {Readonly<Record<string, any>>} pending - Target-only rollback.
+   * @param {Readonly<Record<string, any>>} systemd - Running unit.
+   * @param {Readonly<Record<string, any>> | null} runtime - Observed lifecycle.
+   * @returns {Promise<ReadyRollbackResident | null>} - Private stop evidence.
+   */
+  async function readyRollbackResident(layout, pending, systemd, runtime) {
+    if (
+      !pending.transition?.retryTarget ||
+      !runtime ||
+      !canStopReadyRollbackSource(
+        pending.phase,
+        systemd,
+        runtime,
+        pending.transition.source,
+      )
+    )
+      return null;
+    const { source, target, transitionId } = pending.transition;
+    const { appId, sessionPath: sessionRoot } = layout;
+    const serviceId = createLedgerServiceId({ appId });
+    const db = await createControlDB('lmdb', {
+      path: layout.controlPath,
+      readOnly: true,
+    });
+    const proof = await withOpenControlDB(db, async () => {
+      const control = { db, tableName: layout.executionLedgerTable };
+      const coordinator = createCoordinatorAuthority(control);
+      const owner = await createLedgerServiceOwnership(control).getOwnership({
+        serviceId,
+      });
+      const lifecycle = await createLedgerServiceLifecycle(control).get({
+        serviceId,
+      });
+      const authority = await coordinator.get({ appId });
+      if (
+        owner?.ownerKind !== LedgerServiceOwnerKind.RESIDENT ||
+        owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
+        owner.principalId !== getLocalServiceSessionPrincipalId() ||
+        owner.generation !== runtime.ownerGeneration ||
+        lifecycle?.status !== LedgerServiceLifecycleStatus.READY ||
+        lifecycle.sessionId !== owner.sessionId ||
+        lifecycle.generation !== runtime.generation ||
+        !hasSameReleaseReference(lifecycle, source) ||
+        authority?.status !== CoordinatorAuthorityStatus.ACTIVE ||
+        authority.coordinatorId !== owner.sessionId
+      )
+        return null;
+      // Replay the resident's original request on the read-only handle,
+      // not a successor's acquisitionRequestId (even for the same ID).
+      const acquired = await coordinator.acquire({
+        appId,
+        coordinatorId: owner.sessionId,
+        requestId: `coordinator-authority:acquire:${owner.sessionId}`,
+      });
+      const activation = await createActivationStore(control).get({ appId });
+      const admission = await readAdmission(control, appId);
+      if (
+        acquired.applied ||
+        acquired.authority.authorityId !== authority.authorityId ||
+        activation?.phase !== LocalApplicationActivationPhase.QUIESCING ||
+        !activation.transition?.retryTarget ||
+        activation.transition.transitionId !== transitionId ||
+        activation.recordVersion !== pending.recordVersion ||
+        !hasSameReleaseReference(activation.selected, source) ||
+        !hasSameReleaseReference(activation.desired, target) ||
+        !rollbackAdmissionOpen(admission, source, target)
+      )
+        return null;
+      return {
+        sessionId: owner.sessionId,
+        authorityId: authority.authorityId,
+        admissionVersion: admission.version,
+        generation: lifecycle.generation,
+      };
+    });
+    if (!proof) return null;
+    // The store host can take time to disconnect. Probe again afterwards.
+    const [session, command] = await probeLocalServiceSessionEndpoints({
+      serviceId,
+      sessionRoot,
+      sessionId: proof.sessionId,
+    });
+    return session.status === 'active' &&
+      session.processId === systemd.mainPid &&
+      command.status === 'active'
+      ? proof
+      : null;
+  }
+
+  /**
    * Read both durable activation state and the app-scoped admission barrier
    * from one read-only control-store handle.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
@@ -4717,14 +4850,14 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {Readonly<Record<string, any>>} projection - Desired projection.
-   * @param {LockedActivationRuntime['ledger']} ledger - Same locked work directory.
+   * @param {(source:Readonly<Record<string,any>>, target:Readonly<Record<string,any>>) => Promise<void>} assertRollbackIdle - Locked work, admission and authority proof.
    * @returns {Promise<void>} - Resolves after exact persistent selection.
    */
   async function convergePhysicalSelection(
     context,
     activation,
     projection,
-    ledger,
+    assertRollbackIdle,
   ) {
     const releases = await readProjectionReleases(context, projection);
     const durable = await activation.get({
@@ -4870,9 +5003,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       // The earlier stop and controller status may predate a crash or a
       // long release verification. Recheck at the actual publication point.
       const { appId } = durable;
-      assertLocalApplicationQuiescent(
-        await inspectLocalApplicationQuiescence({ ledger, appId }),
-      );
+      await assertRollbackIdle(source, target);
       await requireStoppedRollbackSource(context, source);
       await activation.assertCanSelect({ appId, transitionId });
     }
@@ -5122,11 +5253,13 @@ export function createSystemdUserServiceOperator(options = {}) {
     }
 
     /**
-     * A pin is compatible only when both artifacts share that revision.
+     * No active authority may survive the stop. For a graceful stop require
+     * release of the exact observed epoch and the same STOPPED generation.
      * @param {Readonly<Record<string, any>>} source - Original release.
      * @param {Readonly<Record<string, any>>} target - Requested release.
+     * @param {ReadyRollbackResident | null} [stopped] - Previously live B.
      */
-    async function assertRollbackIdle(source, target) {
+    async function assertRollbackIdle(source, target, stopped) {
       assertLocalApplicationQuiescent(
         await inspectLocalApplicationQuiescence({ ledger, appId }),
       );
@@ -5136,16 +5269,39 @@ export function createSystemdUserServiceOperator(options = {}) {
         appId,
       });
       if (
-        admission.state !== 'OPEN' ||
-        (admission.revisionId !== null &&
-          (admission.revisionId !== source.revisionId ||
-            admission.revisionId !== target.revisionId)) ||
-        admission.drain !== null ||
+        !rollbackAdmissionOpen(admission, source, target) ||
         authority?.status === CoordinatorAuthorityStatus.ACTIVE
       )
         throw new Error(
           'Rollback requires compatible open admission and released coordinator authority.',
         );
+      if (stopped) {
+        const serviceId = createLedgerServiceId({ appId });
+        const lifecycle = await createLedgerServiceLifecycle(control).get({
+          serviceId,
+        });
+        const owner = await createLedgerServiceOwnership(control).getOwnership({
+          serviceId,
+        });
+        if (
+          authority?.status !== CoordinatorAuthorityStatus.RELEASED ||
+          authority.authorityId !== stopped.authorityId ||
+          admission.version !== stopped.admissionVersion ||
+          owner !== null ||
+          lifecycle?.status !== LedgerServiceLifecycleStatus.STOPPED ||
+          lifecycle.generation !== stopped.generation ||
+          lifecycle.sessionId !== stopped.sessionId ||
+          !hasSameReleaseReference(lifecycle, source) ||
+          !(await localSessionEndpointsAbsent({
+            serviceId,
+            sessionRoot: context.layout.sessionPath,
+            sessionId: stopped.sessionId,
+          }))
+        )
+          throw new Error(
+            'Cannot confirm graceful release by the rollback source.',
+          );
+      }
     }
 
     /**
@@ -5257,26 +5413,57 @@ export function createSystemdUserServiceOperator(options = {}) {
       const runtime = await observeRuntime(layout, {
         checkResidentOwner: true,
       });
+      const ready = await readyRollbackResident(
+        layout,
+        pending,
+        observed,
+        runtime,
+      );
       if (
         !hasExpectedEffectiveUnit(observed, layout) ||
-        !canStopRestartedRollbackUnit(observed, runtime, source)
+        (!ready && !canStopRestartedRollbackUnit(observed, runtime, source))
       )
         throw new Error('Cannot verify a restarted rollback unit.');
-      await assertRollbackIdle(source, target);
+      if (ready) {
+        assertLocalApplicationQuiescent(
+          await inspectLocalApplicationQuiescence({ ledger, appId }),
+        );
+      } else await assertRollbackIdle(source, target);
       const { systemd: verified, publication } = await verifyRestart();
       if (
         observed.mainPid !== verified.mainPid ||
         observed.activeState !== verified.activeState ||
-        !canStopRestartedRollbackUnit(verified, runtime, source)
+        !(ready
+          ? canStopReadyRollbackSource(pending.phase, verified, runtime, source)
+          : canStopRestartedRollbackUnit(verified, runtime, source))
       )
         throw new Error('The managed unit changed during rollback recovery.');
       await suspendControl();
-      await confirmRollbackUnitBoundary(source, verified, runtime);
+      if (ready) {
+        const latest = await verifyPhysicalSelection(context, projection);
+        if (await readUninstallMarker(context, latest.installation))
+          throw new Error('Cannot stop a unit pending uninstall.');
+        const current = await readyRollbackResident(
+          layout,
+          pending,
+          latest.systemd,
+          runtime,
+        );
+        const unit = await readSystemd(layout);
+        if (
+          current?.sessionId !== ready.sessionId ||
+          current.authorityId !== ready.authorityId ||
+          current.admissionVersion !== ready.admissionVersion ||
+          !hasExpectedEffectiveUnit(unit, layout) ||
+          !canStopReadyRollbackSource(pending.phase, unit, runtime, source)
+        )
+          throw new Error('The ready rollback source changed before stop.');
+      } else await confirmRollbackUnitBoundary(source, verified, runtime);
       await systemctl(['stop', layout.unitName]);
       await waitForSystemdInactive({ layout }, stopTimeoutMs, true);
       if ((await verifyRestart()).publication !== publication)
         throw new Error('The rollback publication changed during stop.');
-      await assertRollbackIdle(source, target);
+      await assertRollbackIdle(source, target, ready);
       // ensureStopped repeats the independent PID-zero and owner proof.
     }
 
@@ -5414,7 +5601,12 @@ export function createSystemdUserServiceOperator(options = {}) {
        */
       async selectRelease(input) {
         assertApp(input);
-        await convergePhysicalSelection(context, activation, input, ledger);
+        await convergePhysicalSelection(
+          context,
+          activation,
+          input,
+          assertRollbackIdle,
+        );
       },
 
       /**
@@ -7893,6 +8085,17 @@ export function createSystemdUserServiceOperator(options = {}) {
         rollbackSource || (request.retainedTransition && retryTarget),
       );
       const observed = createObservedStatusFromSnapshot(context, snapshot);
+      const readySource =
+        request.retainedTransition &&
+        retryTarget &&
+        observed.health === 'healthy' &&
+        hasSameReleaseReference(activation.transition.target, desired) &&
+        !!(await readyRollbackResident(
+          context.layout,
+          activation,
+          snapshot.systemd,
+          snapshot.runtime,
+        ).catch(() => null));
       const publication =
         request.retainedTransition && retryTarget
           ? quiescentRollbackPublication(snapshot)
@@ -7957,6 +8160,7 @@ export function createSystemdUserServiceOperator(options = {}) {
               retainedTransition: {
                 ...(awaitingStart ? { awaitingStart: true } : {}),
                 ...(retryTarget ? { retryTarget: true } : {}),
+                ...(readySource ? { readySource: true } : {}),
                 ...(publication ? { publication } : {}),
                 next: retainedTransitionId(activation),
                 pending: activation?.transition?.transitionId ?? null,

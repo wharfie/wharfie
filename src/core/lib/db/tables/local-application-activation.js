@@ -1608,7 +1608,11 @@ export async function getLocalApplicationWriterFence(input) {
   const record = await readStored(input.db, input.tableName, input.appId);
   if (
     record &&
-    (record.phase === LocalApplicationActivationPhase.QUIESCENT ||
+    // Target-only rollback already stopped its source before intent. Do
+    // not replace an abandoned claim while waiting for the stop barrier.
+    ((record.phase === LocalApplicationActivationPhase.QUIESCING &&
+      record.unhealthy_rollback_id) ||
+      record.phase === LocalApplicationActivationPhase.QUIESCENT ||
       record.phase === LocalApplicationActivationPhase.SELECTED ||
       (!input.resident &&
         record.phase === LocalApplicationActivationPhase.ACTIVATING))
@@ -1692,6 +1696,7 @@ export async function getLocalApplicationServiceStartFence(input) {
   );
   const drainingSource =
     record.phase === LocalApplicationActivationPhase.QUIESCING &&
+    !record.unhealthy_rollback_id &&
     record.transition_action !== LocalApplicationActivationAction.INSTALL &&
     source !== null &&
     target !== null &&

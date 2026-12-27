@@ -267,6 +267,14 @@ admission, work and coordinator authority before stopping that unit. It checks
 again after the stop. A changed PID, conflicting unit or uncertain owner
 blocks the stop. Investigate on the host and retry the same pending request.
 
+If rollback began because B could not start, new versions of B refuse to
+start again at `QUIESCING`. An older B may already have returned to `READY`.
+In that phase only, recovery can gracefully stop B after matching its live
+session, command listener, PID and coordinator acquisition to the installed
+release. Before selecting A, recovery checks that B released ownership and
+coordinator authority, both listeners are gone and no work remains. If the
+stop reply is lost, retry `deployment recover` with the same data root.
+
 At `QUIESCENT`, the `current` link may already point to A while the durable
 selection still names B. The installation receipt can still list B with A
 retained, or already list A with B retained. Recovery verifies both releases

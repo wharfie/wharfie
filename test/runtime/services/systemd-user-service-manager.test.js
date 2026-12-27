@@ -23,16 +23,20 @@ import {
   createSingleNodeStatusUpdateTarget,
 } from '../fixtures/single-node-status-fixture.js';
 import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
+import { createCoordinatorQuiescenceBarrier } from '../../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
 import {
+  LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
   createLedgerServiceId,
   createLedgerServiceLifecycle,
   createLedgerServiceOwnership,
   createLedgerServiceSessionId,
+  getLedgerServiceLifecyclePartitionKey,
 } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import {
   LOCAL_APPLICATION_ACTIVATION_SORT_KEY,
   createLocalApplicationActivation,
   getLocalApplicationActivationPartitionKey,
+  getLocalApplicationServiceStartFence,
 } from '../../../src/core/lib/db/tables/local-application-activation.js';
 import {
   CoordinatorAuthorityStatus,
@@ -60,6 +64,7 @@ import {
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
 } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
+import { createLocalOwnerCommandServer } from '../../../src/core/runtime/operator/local-owner-command.js';
 import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
 import { createLedgerService } from '../../../src/core/runtime/services/ledger-service.js';
 import {
@@ -1843,6 +1848,12 @@ describe('systemd user service manager', () => {
   }, 30_000);
 
   describe('rollback from a release that cannot become healthy', () => {
+    /** @type {Array<() => Promise<void>>} */
+    const socketCleanups = [];
+    afterEach(async () => {
+      for (const close of socketCleanups.splice(0).reverse()) await close();
+    });
+
     /**
      * Close the isolated adapter to persist the change before the next
      * manager invocation opens its own view.
@@ -1897,6 +1908,7 @@ describe('systemd user service manager', () => {
       };
       let dispatches = 0;
       const h = await createHarness({
+        useProductionControlDB: history === 'native',
         artifactBytes: Buffer.from('status Linux SEA payload'),
         listRuns: async () => {
           if (faults.duringScan) {
@@ -2016,6 +2028,103 @@ describe('systemd user service manager', () => {
         ...identity,
         sessionId: newId,
       });
+      const bootId = createLedgerServiceSessionId();
+      const native = history === 'native';
+      const boot = { serviceId, sessionRoot, sessionId: bootId };
+      const bootSession = getLocalServiceSessionEndpoint(boot);
+      const bootCommand = getLocalServiceSessionOwnerCommandEndpoint(boot);
+      /** @type {(() => Promise<void>) | undefined} */
+      let stopBoot;
+      async function bootSource(legacy = true) {
+        const open = () =>
+          h.controlDBClient('lmdb', { path: h.layout.controlPath });
+        let db = await open();
+        // An already-installed B can still admit the selected source while
+        // QUIESCING. Model that old reader only for B's startup, leaving the
+        // real pending record and every transaction condition in place.
+        const reader = {
+          ...db,
+          get: async (/** @type {Record<string, any>} */ input) => {
+            const row = await db.get(input);
+            if (
+              legacy &&
+              row &&
+              input.sortKeyValue === LOCAL_APPLICATION_ACTIVATION_SORT_KEY
+            )
+              delete row.unhealthy_rollback_id;
+            return row;
+          },
+          transactionWrite: (/** @type {Record<string, any>} */ input) =>
+            db.transactionWrite(input),
+        };
+        const stores = { tableName: h.layout.executionLedgerTable, db: reader };
+        const resident = createLedgerService({
+          ...boot,
+          appId: APP_ID,
+          artifactId: b.artifactRecord.artifactId,
+          revisionId: b.revision.revisionId,
+          lifecycle: createLedgerServiceLifecycle(stores),
+          ownership: createLedgerServiceOwnership(stores),
+          acquireSession: native
+            ? undefined
+            : async () => ({
+                ...boot,
+                endpoint: bootSession,
+                ownerCommandEndpoint: bootCommand,
+                release: async () => {},
+              }),
+        });
+        try {
+          await resident.start({ deferReady: true });
+          const session = resident.getLocalOwner()?.commandSession;
+          if (native && session) socketCleanups.push(session.release);
+          const acquisitionFence = await getLocalApplicationServiceStartFence({
+            ...stores,
+            appId: APP_ID,
+            artifactId: b.artifactRecord.artifactId,
+            revisionId: b.revision.revisionId,
+          });
+          const coordinator = createCoordinatorAuthority({
+            ...stores,
+            acquisitionFence,
+          });
+          const { authority } = await coordinator.acquire({
+            appId: APP_ID,
+            coordinatorId: bootId,
+            requestId: `coordinator-authority:acquire:${bootId}`,
+          });
+          const server = native
+            ? await createLocalOwnerCommandServer({
+                session,
+                handleCommand: async () => {
+                  throw new Error('Recovery must not submit a command to B.');
+                },
+              })
+            : undefined;
+          if (server) socketCleanups.push(server.close);
+          await resident.markReady();
+          h.state.active = true;
+          stopBoot = async () => {
+            db = await open();
+            try {
+              await resident.beginStopping();
+              await server?.close();
+              if (faults.duringStop !== 'held')
+                await coordinator.release({
+                  authority,
+                  requestId: `coordinator-authority:release:${bootId}`,
+                });
+              await resident.stop();
+              stopBoot = undefined;
+            } finally {
+              await db.close();
+            }
+          };
+          return authority;
+        } finally {
+          await db.close();
+        }
+      }
       async function publishResident(
         /** @type {typeof a | typeof b} */ release,
       ) {
@@ -2105,7 +2214,7 @@ describe('systemd user service manager', () => {
           });
           if (killedDuring !== 'STARTING') await lifecycle.markReady(token);
           if (killedDuring === 'STOPPING') await lifecycle.markStopping(token);
-          if (history === 'stopped') {
+          if (history === 'stopped' || history === 'native') {
             await lifecycle.markStopping(token);
             await coordinator.release({
               authority: createCoordinatorAuthorityToken(acquired.authority),
@@ -2146,15 +2255,35 @@ describe('systemd user service manager', () => {
       h.execute.mockImplementation(
         async (/** @type {string} */ program, /** @type {string[]} */ args) => {
           if (args[1] === 'stop') h.state.restartPending = false;
+          if (args[1] === 'stop' && stopBoot) {
+            if (faults.crash === 'BEFORE STOP') {
+              faults.crash = '';
+              throw new Error('interrupted before stopping B');
+            }
+            await stopBoot();
+          }
           const result = await run(program, args);
+          if (native && stopBoot && args.includes('--property=MainPID'))
+            return {
+              ...result,
+              stdout: result.stdout.replace(
+                'MainPID=4321',
+                `MainPID=${process.pid}`,
+              ),
+            };
           if (faults.pidDrift && args.includes('--property=MainPID'))
             return {
               ...result,
               stdout: result.stdout.replace('MainPID=4321', 'MainPID=5678'),
             };
           if (args[1] === 'stop' && faults.duringStop) {
+            if (faults.duringStop === 'busy') faults.busy = true;
             faults.endpoint = faults.duringStop;
             faults.duringStop = '';
+          }
+          if (args[1] === 'stop' && faults.crash === 'AFTER STOP') {
+            faults.crash = '';
+            throw new Error('lost stop response');
           }
           if (
             args[1] === 'start' &&
@@ -2171,15 +2300,21 @@ describe('systemd user service manager', () => {
           return result;
         },
       );
-      // Exercise both endpoint probes without connecting to local services.
+      // Only the two sockets owned by the isolated native B are real.
+      const connect = net.createConnection;
       const connections = jest
         .spyOn(net, 'createConnection')
         .mockImplementation((endpoint) => {
+          if (native && (endpoint === bootSession || endpoint === bootCommand))
+            return connect(endpoint);
           const socket = new net.Socket();
           const fault = faults.endpoint;
           queueMicrotask(() => {
             if (
               endpoint === newSession ||
+              (endpoint === bootSession &&
+                ((stopBoot && fault !== 'no liveness') ||
+                  fault === 'boot session')) ||
               (fault === 'live PID' && endpoint === session)
             ) {
               socket.emit('connect');
@@ -2189,12 +2324,15 @@ describe('systemd user service manager', () => {
                   JSON.stringify({
                     schemaVersion: 1,
                     kind: 'wharfie.local-service-session.identity',
-                    processId: 4321,
+                    processId: fault === 'wrong PID' ? 5432 : 4321,
                   }),
                 ),
               );
               socket.emit('end');
             } else if (
+              (endpoint === bootCommand &&
+                ((stopBoot && fault !== 'unknown command') ||
+                  fault === 'boot command')) ||
               (fault === 'session' && endpoint === session) ||
               (fault === 'command' && endpoint === command) ||
               (fault === 'after stop' &&
@@ -2209,6 +2347,7 @@ describe('systemd user service manager', () => {
                 Object.assign(new Error('probe'), {
                   code:
                     (fault === 'unknown' && endpoint === command) ||
+                    (fault === 'unknown command' && endpoint === bootCommand) ||
                     (fault === 'unknown session' && endpoint === session)
                       ? 'EACCES'
                       : 'ECONNREFUSED',
@@ -2306,6 +2445,7 @@ describe('systemd user service manager', () => {
         connections,
         session,
         command,
+        bootSource,
         other,
         autoStart: () => publishResident(a),
         dispatches: () => dispatches,
@@ -2313,6 +2453,345 @@ describe('systemd user service manager', () => {
         elapsed: () => clock,
       };
     }
+
+    async function readySourceRollback(history = 'stopped') {
+      const fixture = await preLifecycleRollback(history);
+      const { h, b, invoke, faults, inspect, release, bootSource } = fixture;
+      faults.crash = 'QUIESCING';
+      await expect(invoke('rollback')).rejects.toThrow();
+      const requestId = release().rollbackRequestId;
+      const pending = await readActivationRecord(h);
+      expect(pending).toMatchObject({
+        phase: 'QUIESCING',
+        transition: { transitionId: requestId, retryTarget: true },
+      });
+      const authority = await bootSource();
+      const boot = await inspect();
+      expect(boot).toMatchObject({
+        activation: { phase: 'QUIESCING' },
+        drainGeneration: { residentHealth: 'healthy' },
+        retainedTransition: { readySource: true },
+        runtime: {
+          artifactId: b.artifactRecord.artifactId,
+          status: 'READY',
+          currentOwner: true,
+          ownerKind: 'resident',
+          session: 'active',
+          processId: history === 'native' ? process.pid : 4321,
+        },
+      });
+      expect(JSON.stringify(boot)).not.toContain(authority.coordinatorId);
+      expect(JSON.stringify(boot)).not.toContain(authority.authorityId);
+      h.calls.length = 0;
+      return { ...fixture, authority, pending, requestId };
+    }
+
+    it.each(['remote', 'direct'])(
+      'gracefully stops exact READY B at QUIESCING (%s)',
+      async (entry) => {
+        const { h, a, invoke, retained, release, requestId, inspect } =
+          await readySourceRollback('native');
+        expect(
+          (
+            await fsp.stat(path.join(h.layout.controlPath, 'lmdb', 'data.mdb'))
+          ).isFile(),
+        ).toBe(true);
+        if (entry === 'direct')
+          await expect(
+            retained.converge({ retainedTransition: requestId }),
+          ).resolves.toMatchObject({
+            outcome: 'target-active',
+            activeArtifactId: a.artifactRecord.artifactId,
+          });
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+        expect(
+          systemdMutations(h.calls)
+            .map(({ args }) => args[1])
+            .filter((op) => ['stop', 'start'].includes(op)),
+        ).toEqual(['stop', 'start']);
+        expect(await inspect()).toMatchObject({
+          activation: { phase: 'ACTIVE' },
+          health: 'healthy',
+        });
+        expect(release().transition).toBeNull();
+      },
+      30_000,
+    );
+
+    it('blocks a new B owner, start and coordinator fence at target-only QUIESCING', async () => {
+      const { h, a, b, invoke, faults, release, bootSource, inspect } =
+        await preLifecycleRollback('stopped');
+      faults.crash = 'QUIESCING';
+      await expect(invoke('rollback')).rejects.toThrow();
+      const requestId = release().rollbackRequestId;
+      await expect(bootSource(false)).rejects.toThrow(
+        /local writer acquisition is closed/,
+      );
+      const db = await h.controlDBClient('lmdb', {
+        path: h.layout.controlPath,
+        readOnly: true,
+      });
+      try {
+        await expect(
+          getLocalApplicationServiceStartFence({
+            db,
+            tableName: h.layout.executionLedgerTable,
+            appId: APP_ID,
+            artifactId: b.artifactRecord.artifactId,
+            revisionId: b.revision.revisionId,
+          }),
+        ).rejects.toThrow(/closed for service-start/);
+      } finally {
+        await db.close();
+      }
+      expect(await inspect()).toMatchObject({
+        activation: { phase: 'QUIESCING' },
+        runtime: { status: 'STOPPED', currentOwner: false },
+      });
+      await expect(invoke('recover')).resolves.toMatchObject({
+        requestId,
+        status: 'active',
+        artifactId: a.artifactRecord.artifactId,
+      });
+    }, 30_000);
+
+    it.each(['BEFORE STOP', 'AFTER STOP'])(
+      'retries interrupted READY B shutdown at QUIESCING (%s)',
+      async (point) => {
+        const { h, a, invoke, faults, release, requestId, pending, inspect } =
+          await readySourceRollback();
+        faults.crash = point;
+        await expect(invoke('recover')).rejects.toThrow();
+        expect(faults.crash).toBe('');
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect(release().rollbackRequestId).toBe(requestId);
+        expect((await inspect()).runtime.status).toBe(
+          point === 'BEFORE STOP' ? 'READY' : 'STOPPED',
+        );
+        h.calls.length = 0;
+        await expect(invoke('recover')).resolves.toMatchObject({
+          requestId,
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+        });
+        expect(
+          systemdMutations(h.calls)
+            .map(({ args }) => args[1])
+            .filter((op) => ['stop', 'start'].includes(op)),
+        ).toEqual(point === 'BEFORE STOP' ? ['stop', 'start'] : ['start']);
+      },
+      30_000,
+    );
+
+    it.each([
+      'wrong PID',
+      'no liveness',
+      'unknown command',
+      'busy',
+      'scope',
+      'principal',
+      'manual',
+      'session mismatch',
+      'competing authority',
+      'same-ID takeover',
+      'same-ID reacquisition',
+      'released authority',
+      'closed admission',
+      'unit drift',
+      'release drift',
+    ])(
+      'refuses unsafe READY B at QUIESCING (%s)',
+      async (fault) => {
+        const {
+          h,
+          a,
+          b,
+          invoke,
+          faults,
+          requestId,
+          pending,
+          authority,
+          retained,
+          dispatches,
+        } = await readySourceRollback();
+        faults.endpoint = fault;
+        faults.busy = fault === 'busy';
+        if (fault === 'unit drift') h.state.dropInPaths = '/unknown.conf';
+        if (fault === 'release drift')
+          await fsp.unlink(
+            path.join(
+              h.layout.releasesRoot,
+              a.artifactRecord.artifactId,
+              'app',
+            ),
+          );
+        if (fault === 'competing authority' || fault === 'same-ID takeover')
+          await withAuthority(h, (store) =>
+            store.takeover({
+              appId: APP_ID,
+              observedAuthority: authority,
+              coordinatorId:
+                fault === 'same-ID takeover'
+                  ? authority.coordinatorId
+                  : 'another',
+              requestId: 'replace-boot',
+              confirmAuthorityReplacement: true,
+            }),
+          );
+        if (fault === 'same-ID reacquisition' || fault === 'released authority')
+          await withAuthority(h, async (store) => {
+            await store.release({ authority, requestId: 'release-boot' });
+            if (fault === 'same-ID reacquisition')
+              await store.acquire({
+                appId: APP_ID,
+                coordinatorId: authority.coordinatorId,
+                requestId: 'acquire-another-epoch',
+              });
+          });
+        if (
+          [
+            'scope',
+            'principal',
+            'manual',
+            'session mismatch',
+            'closed admission',
+          ].includes(fault)
+        ) {
+          const db = await h.controlDBClient('lmdb', {
+            path: h.layout.controlPath,
+          });
+          const tableName = h.layout.executionLedgerTable;
+          try {
+            if (fault === 'closed admission')
+              await createCoordinatorQuiescenceBarrier({ db, tableName }).close(
+                {
+                  authority,
+                  requestId: 'close-during-recovery',
+                  predecessor: null,
+                },
+              );
+            else {
+              const serviceId = createLedgerServiceId({ appId: APP_ID });
+              const key = {
+                tableName,
+                keyName: 'run_id',
+                keyValue: getLedgerServiceLifecyclePartitionKey(serviceId),
+                sortKeyName: 'sort_key',
+                sortKeyValue: LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
+              };
+              const record = await db.get(key);
+              if (fault === 'scope') record.scope_id = 'another-root';
+              if (fault === 'principal') record.principal_id = 'other-user';
+              if (fault === 'manual') record.owner_kind = 'manual';
+              if (fault === 'session mismatch')
+                record.session_id = createLedgerServiceSessionId();
+              await db.put({
+                tableName,
+                keyName: key.keyName,
+                sortKeyName: key.sortKeyName,
+                record,
+              });
+            }
+          } finally {
+            await db.close();
+          }
+        }
+        await expect(invoke('recover')).rejects.toThrow();
+        if (fault !== 'busy') expect(dispatches()).toBe(1);
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow();
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+          b.artifactRecord.artifactId,
+        );
+      },
+      30_000,
+    );
+
+    it.each(['pid', 'unknown command'])(
+      'revalidates READY B after the locked work scan (%s)',
+      async (fault) => {
+        const { h, retained, requestId, pending, faults } =
+          await readySourceRollback();
+        const run = h.execute.getMockImplementation();
+        h.execute.mockImplementation(
+          async (
+            /** @type {string} */ program,
+            /** @type {string[]} */ args,
+          ) => {
+            const result = await run(program, args);
+            if (args.includes('--property=UnitPath')) {
+              if (fault === 'pid') faults.pidDrift = true;
+              else faults.endpoint = fault;
+            }
+            return result;
+          },
+        );
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow(/changed/);
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(await readActivationRecord(h)).toEqual(pending);
+      },
+      30_000,
+    );
+
+    it.each([
+      'boot session',
+      'boot command',
+      'unknown command',
+      'held',
+      'busy',
+    ])(
+      'rechecks graceful READY B release and blocks retries at QUIESCING (%s)',
+      async (fault) => {
+        const {
+          h,
+          a,
+          b,
+          invoke,
+          faults,
+          retained,
+          requestId,
+          pending,
+          authority,
+        } = await readySourceRollback();
+        faults.duringStop = fault;
+        await expect(invoke('recover')).rejects.toThrow();
+        expect(systemdMutations(h.calls).map(({ args }) => args[1])).toEqual([
+          'stop',
+        ]);
+        await expect(invoke('recover')).rejects.toThrow();
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow();
+        expect(systemdMutations(h.calls).map(({ args }) => args[1])).toEqual([
+          'stop',
+        ]);
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+          b.artifactRecord.artifactId,
+        );
+        faults.endpoint = '';
+        faults.busy = false;
+        if (fault === 'held')
+          await withAuthority(h, (store) =>
+            store.release({ authority, requestId: 'release-after-stop' }),
+          );
+        await expect(invoke('recover')).resolves.toMatchObject({
+          requestId,
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+        });
+      },
+      30_000,
+    );
 
     it.each([
       ['QUIESCING', 'READY', 'session'],
