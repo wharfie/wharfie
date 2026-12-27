@@ -250,20 +250,28 @@ requesting rollback. Even after release, a `STARTING`, `READY` or `STOPPING`
 record and resident claim can remain. Wharfie checks that both belong to B
 and the same session, and that neither its liveness nor command endpoint is
 listening under the original account and session root. A live listener or
-inconclusive probe blocks this path. The next resident reclaims the stale
-claim normally.
+inconclusive probe blocks this path. The next resident checks both endpoints
+before and after binding its own session, immediately before replacing the
+old claim. This also applies to automatic restarts and stale manual claims.
 
 Wharfie checks again after stopping B and immediately before selecting A,
 including when `deployment recover` resumes at `QUIESCING` or `QUIESCENT`.
 B must still be stopped with PID zero, no unfinished work and no held
-authority. If B restarts or the checks fail, investigate on the host and
-retry `deployment recover` with the same data root. Recovery keeps the
-pending request and does not stop a replacement process.
+authority.
+
+If the host reboots at `QUIESCING`, `QUIESCENT` or `SELECTED`, systemd may
+start the enabled unit before a new resident can register. Run
+`deployment recover` with the same data root. Under the service lock, Wharfie verifies
+the selected and retained releases, unit wiring, PID, ownership, admission,
+work and coordinator authority before stopping that unit. It checks again
+after the stop. A changed PID, conflicting unit or uncertain owner blocks the
+stop. Investigate on the host and retry the same pending request.
 
 After selection (`SELECTED` or `ACTIVATING`), a surviving B listener still
-blocks starting A. If A already started and only the reply was lost, Wharfie
-verifies A's release, resident ownership, PID and health and finishes the
-same request without starting it again.
+blocks starting A. Wharfie probes again after the final work scan and store
+handoff, immediately before startup. If A already started and only the reply
+was lost, Wharfie verifies A's release, resident ownership, PID and health
+and finishes the same request without starting it again.
 
 A pinned revision switch still needs B to run so that it can close admission
 and capture the schedule cursors.

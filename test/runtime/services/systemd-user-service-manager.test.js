@@ -61,6 +61,7 @@ import {
   takeoverCoordinatorAuthority,
 } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
 import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
+import { createLedgerService } from '../../../src/core/runtime/services/ledger-service.js';
 import {
   absentManualOwner,
   identifyDrain,
@@ -1888,28 +1889,38 @@ describe('systemd user service manager', () => {
         interrupt: false,
         crash: '',
         race: '',
+        duringScan: '',
+        duringStop: '',
+        pidDrift: false,
         busy: false,
       };
       let dispatches = 0;
       const h = await createHarness({
         artifactBytes: Buffer.from('status Linux SEA payload'),
-        listRuns: async () => ({
-          items: faults.busy
-            ? [
-                {
-                  appId: APP_ID,
-                  revisionId: b.revision.revisionId,
-                  runId: 'new-work',
-                  kind: 'workflow',
-                  status: 'RUNNING',
-                  version: 1,
-                  lastSequence: 1,
-                  createdAt: 1,
-                  updatedAt: 1,
-                },
-              ]
-            : [],
-        }),
+        listRuns: async () => {
+          if (faults.duringScan) {
+            if (faults.duringScan === 'pid') faults.pidDrift = true;
+            else faults.endpoint = faults.duringScan;
+            faults.duringScan = '';
+          }
+          return {
+            items: faults.busy
+              ? [
+                  {
+                    appId: APP_ID,
+                    revisionId: b.revision.revisionId,
+                    runId: 'new-work',
+                    kind: 'workflow',
+                    status: 'RUNNING',
+                    version: 1,
+                    lastSequence: 1,
+                    createdAt: 1,
+                    updatedAt: 1,
+                  },
+                ]
+              : [],
+          };
+        },
       });
       let clock = 0;
       const operator = (/** @type {typeof a.revision} */ revision) =>
@@ -2005,6 +2016,40 @@ describe('systemd user service manager', () => {
               sessionId: oldId,
               ownerKind: 'resident',
             });
+          if (release === a) {
+            // Run the resident's actual ownership and lifecycle path. Only
+            // the candidate socket binding and transport are simulated.
+            const resident = createLedgerService({
+              appId: APP_ID,
+              artifactId: a.artifactRecord.artifactId,
+              revisionId: a.revision.revisionId,
+              lifecycle,
+              ownership,
+              sessionId,
+              sessionRoot,
+              acquireSession: async () => ({
+                serviceId,
+                sessionId,
+                sessionRoot,
+                endpoint: newSession,
+                ownerCommandEndpoint:
+                  getLocalServiceSessionOwnerCommandEndpoint({
+                    serviceId,
+                    sessionId,
+                    sessionRoot,
+                  }),
+                release: async () => {},
+              }),
+            });
+            await resident.start({ deferReady: true });
+            await coordinator.acquire({
+              appId: APP_ID,
+              coordinatorId: sessionId,
+              requestId: `acquire-${sessionId}`,
+            });
+            await resident.markReady();
+            return;
+          }
           const claimed = await ownership.claimOwnership({
             ...owner,
             appId: APP_ID,
@@ -2028,9 +2073,7 @@ describe('systemd user service manager', () => {
             coordinatorId: sessionId,
             requestId: `acquire-${sessionId}`,
           });
-          if (release === a || killedDuring !== 'STARTING')
-            await lifecycle.markReady(token);
-          if (release === a) return;
+          if (killedDuring !== 'STARTING') await lifecycle.markReady(token);
           if (killedDuring === 'STOPPING') await lifecycle.markStopping(token);
           if (history === 'stopped') {
             await lifecycle.markStopping(token);
@@ -2074,6 +2117,15 @@ describe('systemd user service manager', () => {
         async (/** @type {string} */ program, /** @type {string[]} */ args) => {
           if (args[1] === 'stop') h.state.restartPending = false;
           const result = await run(program, args);
+          if (faults.pidDrift && args.includes('--property=MainPID'))
+            return {
+              ...result,
+              stdout: result.stdout.replace('MainPID=4321', 'MainPID=5678'),
+            };
+          if (args[1] === 'stop' && faults.duringStop) {
+            faults.endpoint = faults.duringStop;
+            faults.duringStop = '';
+          }
           if (
             args[1] === 'start' &&
             (await fsp.readlink(h.layout.currentLink)).endsWith(
@@ -2224,6 +2276,7 @@ describe('systemd user service manager', () => {
         connections,
         session,
         command,
+        autoStart: () => publishResident(a),
         dispatches: () => dispatches,
         release: () => journal.release,
         elapsed: () => clock,
@@ -2237,7 +2290,7 @@ describe('systemd user service manager', () => {
       ['QUIESCENT', 'STOPPING', 'command'],
       ['QUIESCENT', 'STARTING', 'busy'],
       ['QUIESCING', 'STOPPING', 'busy'],
-      ['QUIESCENT', 'READY', 'running'],
+      ['QUIESCENT', 'READY', 'live PID'],
       ['SELECTED', 'READY', 'session'],
       ['SELECTED', 'STOPPING', 'unknown session'],
       ['ACTIVATING', 'READY', 'command'],
@@ -2277,7 +2330,7 @@ describe('systemd user service manager', () => {
         connections.mockClear();
         faults.endpoint = fault;
         faults.busy = fault === 'busy';
-        h.state.active = fault === 'running' || fault === 'live PID';
+        h.state.active = fault === 'live PID';
         await expect(invoke('recover')).rejects.toThrow();
         if (fault !== 'busy') expect(dispatches()).toBe(1);
         if (fault === 'unknown' || fault === 'command')
@@ -2302,6 +2355,196 @@ describe('systemd user service manager', () => {
       },
       30_000,
     );
+
+    it.each(['command', 'unknown', 'session'])(
+      'vetoes a late %s endpoint during the last ACTIVATING work scan',
+      async (fault) => {
+        const { h, a, b, invoke, faults, release, inspect, autoStart } =
+          await preLifecycleRollback();
+        faults.crash = 'ACTIVATING';
+        await expect(invoke('rollback')).rejects.toThrow();
+        const pending = await readActivationRecord(h);
+        const requestId = release().rollbackRequestId;
+        h.calls.length = 0;
+        faults.duringScan = fault;
+        await expect(invoke('recover')).rejects.toThrow();
+        expect(faults.endpoint).toBe(fault);
+        expect(systemdMutations(h.calls)).toEqual([]);
+        // A systemd restart can bypass the driver but not the resident's
+        // own claim fence. It must leave B's old generation untouched.
+        await expect(autoStart()).rejects.toThrow();
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect((await inspect()).runtime).toMatchObject({
+          artifactId: b.artifactRecord.artifactId,
+          ownerGeneration: 1,
+        });
+        faults.endpoint = '';
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+      },
+      30_000,
+    );
+
+    it.each([
+      ['QUIESCING', 'killed'],
+      ['QUIESCENT', 'killed'],
+      ['SELECTED', 'killed'],
+      ['QUIESCING', 'stopped'],
+      ['QUIESCENT', 'empty'],
+      ['SELECTED', 'stopped'],
+    ])(
+      'stops the exact enabled unit after a reboot at %s (%s)',
+      async (phase, history) => {
+        const { h, a, b, invoke, faults, release, inspect } =
+          await preLifecycleRollback(history);
+        faults.crash = phase;
+        await expect(invoke('rollback')).rejects.toThrow();
+        const requestId = release().rollbackRequestId;
+        h.state.active = true;
+        const boot = await inspect();
+        expect(boot).toMatchObject({
+          activation: { phase },
+          retainedTransition: { pending: requestId, retryTarget: true },
+          systemd: {
+            unitFileState: 'enabled',
+            activeState: 'active',
+            subState: 'running',
+            mainPid: 4321,
+          },
+          installation: {
+            activeArtifactId: (phase === 'SELECTED' ? a : b).artifactRecord
+              .artifactId,
+          },
+        });
+        h.calls.length = 0;
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+        expect(
+          systemdMutations(h.calls)
+            .map(({ args }) => args[1])
+            .filter((operation) => ['stop', 'start'].includes(operation)),
+        ).toEqual(['stop', 'start']);
+        expect(release().transition).toBeNull();
+      },
+      30_000,
+    );
+
+    it.each(['QUIESCENT', 'SELECTED'])(
+      'refuses to stop a PID that changes during the %s reboot preflight',
+      async (phase) => {
+        const { h, invoke, faults, release } = await preLifecycleRollback();
+        faults.crash = phase;
+        await expect(invoke('rollback')).rejects.toThrow();
+        const pending = await readActivationRecord(h);
+        const link = await fsp.readlink(h.layout.currentLink);
+        h.state.active = true;
+        h.calls.length = 0;
+        faults.duringScan = 'pid';
+        await expect(invoke('recover')).rejects.toThrow();
+        expect(faults.pidDrift).toBe(true);
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(await fsp.readlink(h.layout.currentLink)).toBe(link);
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect(release().rollbackRequestId).toBe(
+          pending?.transition.transitionId,
+        );
+      },
+      30_000,
+    );
+
+    it.each([
+      ['QUIESCING', 'session'],
+      ['QUIESCENT', 'unknown'],
+      ['SELECTED', 'command'],
+      ['QUIESCENT', 'foreign unit'],
+      ['SELECTED', 'drop-in'],
+      ['QUIESCENT', 'disabled'],
+      ['QUIESCENT', 'damaged release'],
+      ['SELECTED', 'busy'],
+      ['QUIESCENT', 'unknown manager'],
+      ['SELECTED', 'damaged source'],
+      ['QUIESCING', 'stale manager'],
+      ['QUIESCENT', 'edited unit'],
+      ['SELECTED', 'selector drift'],
+    ])(
+      'leaves an unverified reboot at %s alone (%s)',
+      async (phase, fault) => {
+        const { h, a, b, retained, invoke, faults, release } =
+          await preLifecycleRollback();
+        faults.crash = phase;
+        await expect(invoke('rollback')).rejects.toThrow();
+        const pending = await readActivationRecord(h);
+        const requestId = release().rollbackRequestId;
+        h.calls.length = 0;
+        h.state.active = true;
+        faults.endpoint = fault;
+        faults.busy = fault === 'busy';
+        if (fault === 'foreign unit')
+          h.state.fragmentPath = '/etc/systemd/user/foreign.service';
+        if (fault === 'drop-in') h.state.dropInPaths = '/foreign.conf';
+        if (fault === 'disabled') h.state.enabled = false;
+        if (fault === 'unknown manager') h.state.failUnitPath = true;
+        if (fault === 'stale manager') h.state.needDaemonReload = true;
+        if (fault === 'edited unit')
+          await fsp.appendFile(h.layout.unitPath, '# drift\n');
+        if (fault === 'damaged source')
+          await fsp.unlink(
+            path.join(
+              h.layout.releasesRoot,
+              b.artifactRecord.artifactId,
+              'app',
+            ),
+          );
+        if (fault === 'damaged release')
+          await fsp.unlink(
+            path.join(
+              h.layout.releasesRoot,
+              a.artifactRecord.artifactId,
+              'app',
+            ),
+          );
+        if (fault === 'selector drift') {
+          await fsp.unlink(h.layout.currentLink);
+          await fsp.symlink(
+            path.join('releases', b.artifactRecord.artifactId),
+            h.layout.currentLink,
+          );
+        }
+        const link = await fsp.readlink(h.layout.currentLink);
+        await expect(invoke('recover')).rejects.toThrow();
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow();
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(await fsp.readlink(h.layout.currentLink)).toBe(link);
+        expect(await readActivationRecord(h)).toEqual(pending);
+      },
+      30_000,
+    );
+
+    it('rechecks the command listener after stopping a verified reboot', async () => {
+      const { h, b, invoke, faults } = await preLifecycleRollback();
+      faults.crash = 'QUIESCENT';
+      await expect(invoke('rollback')).rejects.toThrow();
+      const pending = await readActivationRecord(h);
+      h.calls.length = 0;
+      h.state.active = true;
+      faults.duringStop = 'command';
+      await expect(invoke('recover')).rejects.toThrow();
+      expect(systemdMutations(h.calls).map(({ args }) => args[1])).toEqual([
+        'stop',
+      ]);
+      expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+        b.artifactRecord.artifactId,
+      );
+      expect(await readActivationRecord(h)).toEqual(pending);
+    }, 30_000);
 
     it.each(['remote', 'direct'])(
       'settles an already running exact A after a lost start response (%s)',
@@ -2345,41 +2588,46 @@ describe('systemd user service manager', () => {
       30_000,
     );
 
-    it('refuses new coordinator authority after QUIESCING until it is released', async () => {
-      const { h, a, b, invoke, faults, release } =
-        await preLifecycleRollback('stopped');
-      faults.crash = 'QUIESCING';
-      await expect(invoke('rollback')).rejects.toThrow();
-      const requestId = release().rollbackRequestId;
-      const { authority } = await withAuthority(h, (store) =>
-        store.acquire({
-          appId: APP_ID,
-          coordinatorId: 'later-writer',
-          requestId: 'acquire-later',
-        }),
-      );
-      h.calls.length = 0;
-      await expect(invoke('recover')).rejects.toThrow();
-      expect(await readActivationRecord(h)).toMatchObject({
-        phase: 'QUIESCING',
-        transition: { transitionId: requestId, retryTarget: true },
-      });
-      expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
-        b.artifactRecord.artifactId,
-      );
-      expect(systemdMutations(h.calls)).toEqual([]);
-      await withAuthority(h, (store) =>
-        store.release({
-          authority: createCoordinatorAuthorityToken(authority),
-          requestId: 'release-later',
-        }),
-      );
-      await expect(invoke('recover')).resolves.toMatchObject({
-        status: 'active',
-        artifactId: a.artifactRecord.artifactId,
-        requestId,
-      });
-    }, 30_000);
+    it.each([false, true])(
+      'refuses new coordinator authority after QUIESCING until it is released (reboot: %s)',
+      async (reboot) => {
+        const { h, a, b, invoke, faults, release } =
+          await preLifecycleRollback('stopped');
+        faults.crash = 'QUIESCING';
+        await expect(invoke('rollback')).rejects.toThrow();
+        const requestId = release().rollbackRequestId;
+        const { authority } = await withAuthority(h, (store) =>
+          store.acquire({
+            appId: APP_ID,
+            coordinatorId: 'later-writer',
+            requestId: 'acquire-later',
+          }),
+        );
+        h.state.active = reboot;
+        h.calls.length = 0;
+        await expect(invoke('recover')).rejects.toThrow();
+        expect(await readActivationRecord(h)).toMatchObject({
+          phase: 'QUIESCING',
+          transition: { transitionId: requestId, retryTarget: true },
+        });
+        expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+          b.artifactRecord.artifactId,
+        );
+        expect(systemdMutations(h.calls)).toEqual([]);
+        await withAuthority(h, (store) =>
+          store.release({
+            authority: createCoordinatorAuthorityToken(authority),
+            requestId: 'release-later',
+          }),
+        );
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+      },
+      30_000,
+    );
 
     it.each(['unknown', 'session'])(
       'rejects a late %s listener after the selection precheck',

@@ -515,13 +515,16 @@ export function createLocalApplicationSystemdActivation(options) {
   }
 
   /**
-   * Target-only intent cannot authorize stopping a later process. Require
-   * the exact original source to remain stopped on both sides of selection.
+   * Target-only intent cannot authorize a generic stop. The locked driver
+   * may stop a verified reboot of this projection before proving inactivity.
    * @param {Readonly<Record<string, any>>} current - Durable transition.
    */
   async function ensureStopped(current) {
     const { appId, transition } = current;
     if (transition.retryTarget) {
+      await options.stopService(
+        Object.freeze({ appId, unhealthyRollback: current }),
+      );
       await options.proveServiceInactive(
         Object.freeze({ appId, unhealthySource: transition.source }),
       );

@@ -2,6 +2,7 @@ import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/l
 import { cloneBoundedJsonObject } from './json-value.js';
 import {
   canResumeRollbackActivation,
+  canStopRestartedRollbackUnit,
   isStoppedRollbackSource,
 } from './services/systemd-user-service.js';
 import {
@@ -335,8 +336,31 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
       const activating = before.activation.phase === 'ACTIVATING';
       const selected =
         activating || before.activation.phase === 'SELECTED' ? target : source;
+      const previous = selected === target ? source : target;
+      // A reboot can exec the enabled unit before the pending transition
+      // permits it to publish a lifecycle. Only dispatch a stop preflight
+      // for the complete, phase-appropriate managed installation.
+      const restarted =
+        !activating &&
+        canStopRestartedRollbackUnit(
+          before.systemd,
+          before.runtime,
+          source.artifact,
+        ) &&
+        before.wiring?.state === 'managed' &&
+        before.persistence?.bootEnabled === true &&
+        before.integrity?.status === 'verified' &&
+        matches(before.integrity, selected) &&
+        before.installation?.state === 'installed' &&
+        before.installation.activeArtifactId === selected.artifact.artifactId &&
+        before.installation.activeRevisionId === selected.artifact.revisionId &&
+        before.installation.previousArtifactId ===
+          previous.artifact.artifactId &&
+        before.installation.previousRevisionId === previous.artifact.revisionId;
       if (
         paused ||
+        (before.admission.revisionId !== null &&
+          before.admission.revisionId !== target.artifact.revisionId) ||
         !matches(before.activation.desired, target) ||
         !matches(before.activation.selected, selected) ||
         !(activating
@@ -346,15 +370,14 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
               source.artifact,
               target.artifact,
             )
-          : isStoppedRollbackSource(
+          : restarted ||
+            isStoppedRollbackSource(
               before.systemd,
               before.runtime,
               source.artifact,
             ))
       )
-        throw new Error(
-          'Cannot verify the stopped source of the pending rollback.',
-        );
+        throw new Error('Cannot verify the source of the pending rollback.');
     }
   } else if (
     before.retainedTransition?.awaitingStart === true &&

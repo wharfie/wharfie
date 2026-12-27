@@ -136,8 +136,28 @@ export function isPreLifecycleSource(systemd, runtime, source) {
 }
 
 /**
+ * An enabled unit can run again after reboot while the rollback still
+ * fences startup. This only permits a locked stop preflight: a live or
+ * uncertain owner is never evidence of a pre-lifecycle restart.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
+ * @param {Readonly<Record<string, any>>} source - Durable transition source.
+ * @returns {boolean} - Whether the manager and owner allow stop preflight.
+ */
+export function canStopRestartedRollbackUnit(systemd, runtime, source) {
+  return (
+    ['active', 'activating', 'failed'].includes(systemd?.activeState) &&
+    systemd.loadState === 'loaded' &&
+    systemd.unitFileState === 'enabled' &&
+    systemd.needDaemonReload === false &&
+    systemd.dropInPaths === '' &&
+    isPreLifecycleSource(systemd, runtime, source)
+  );
+}
+
+/**
  * Target-only rollback intent records a previously stopped source. A replay
- * must prove the unit and that source's session are still stopped.
+ * must prove the unit and that source's session are stopped before selection.
  * @param {Readonly<Record<string, any>>} systemd - Unit observation.
  * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
  * @param {Readonly<Record<string, any>>} source - Durable transition source.

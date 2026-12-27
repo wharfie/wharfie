@@ -57,6 +57,7 @@ import { readEmbeddedRevisionRuntimePair } from '../../resources/builds/lib/revi
 import { getBuildTargetId } from '../build-target.js';
 import {
   canResumeRollbackActivation,
+  canStopRestartedRollbackUnit,
   createSystemdUserServiceInstallation,
   createSystemdUserServiceLayout,
   createSystemdUserServiceRelease,
@@ -2303,7 +2304,7 @@ function assertSameLayout(expected, actual) {
 /**
  * Build a redacted runtime observation from lifecycle, ownership, and the
  * process-held liveness endpoint.
- * @param {{layout: Readonly<Record<string, string>>, appId: string, createDB?: typeof createControlDBClient, probeSession?: typeof probeLocalServiceSession, fsOps?: typeof fsp, checkManualOwner?: boolean, checkResidentOwner?: boolean}} options - Observation inputs.
+ * @param {{layout: Readonly<Record<string, string>>, appId: string, createDB?: typeof createControlDBClient, probeSession?: typeof probeLocalServiceSession, fsOps?: typeof fsp, checkManualOwner?: boolean, checkResidentOwner?: boolean, rollbackBoundary?: boolean}} options - Observation inputs.
  * @returns {Promise<Readonly<Record<string, any>> | null>} - Runtime state when durable control state exists.
  */
 async function readRuntimeState(options) {
@@ -2314,12 +2315,14 @@ async function readRuntimeState(options) {
       return Object.freeze({ status: 'UNAVAILABLE', session: 'unknown' });
     }
   } catch (error) {
-    if (hasCode(error, 'ENOENT')) return null;
+    if (!options.rollbackBoundary && hasCode(error, 'ENOENT')) return null;
     throw error;
   }
   const createDB = options.createDB || createControlDBClient;
   const probeSession = options.probeSession || probeLocalServiceSession;
   let db;
+  let observation;
+  let abandoned;
   try {
     db = await createDB('lmdb', {
       path: options.layout.controlPath,
@@ -2385,8 +2388,20 @@ async function readRuntimeState(options) {
           options.layout.sessionPath,
         );
     }
+    if (options.rollbackBoundary) {
+      // The activation driver dropped its store access before this read.
+      // Recheck authority even for a clean shutdown or an empty lifecycle.
+      if (!ownership) {
+        const authority = await createCoordinatorAuthority({
+          db,
+          tableName: options.layout.executionLedgerTable,
+        }).get({ appId: options.appId });
+        if (authority?.status === CoordinatorAuthorityStatus.ACTIVE)
+          throw new Error('Coordinator authority changed during rollback.');
+      } else if (absentResidentOwner) abandoned = ownership;
+    }
     if (!lifecycle && !ownership) return null;
-    return Object.freeze({
+    observation = Object.freeze({
       status: lifecycle?.status || 'UNKNOWN',
       artifactId: lifecycle?.artifactId,
       revisionId: lifecycle?.revisionId,
@@ -2404,6 +2419,14 @@ async function readRuntimeState(options) {
   } finally {
     await db?.close?.();
   }
+  // Closing access can itself wait on a store host. This last veto uses the
+  // exact claim checked above, without exposing its session ID in status.
+  if (
+    abandoned &&
+    !(await localOwnerAbsent(abandoned, options.layout.sessionPath))
+  )
+    throw new Error('Cannot confirm both resident endpoints are absent.');
+  return observation;
 }
 
 /**
@@ -3087,7 +3110,7 @@ export function createSystemdUserServiceOperator(options = {}) {
 
   /**
    * @param {Readonly<Record<string, string>>} layout - Original local namespace.
-   * @param {{checkResidentOwner?: boolean, checkManualOwner?: boolean}} checks - Additional endpoint proofs.
+   * @param {{checkResidentOwner?: boolean, checkManualOwner?: boolean, rollbackBoundary?: boolean}} checks - Additional endpoint proofs.
    * @returns {ReturnType<typeof readRuntimeState>} - Redacted local observation.
    */
   function observeRuntime(layout, checks) {
@@ -5013,6 +5036,140 @@ export function createSystemdUserServiceOperator(options = {}) {
       );
     }
 
+    /**
+     * A pin is compatible only when both artifacts share that revision.
+     * @param {Readonly<Record<string, any>>} source - Original release.
+     * @param {Readonly<Record<string, any>>} target - Requested release.
+     */
+    async function assertRollbackIdle(source, target) {
+      assertLocalApplicationQuiescent(
+        await inspectLocalApplicationQuiescence({ ledger, appId }),
+      );
+      const control = { db, tableName };
+      const admission = await readAdmission(control, appId);
+      const authority = await createCoordinatorAuthority(control).get({
+        appId,
+      });
+      if (
+        admission.state !== 'OPEN' ||
+        (admission.revisionId !== null &&
+          (admission.revisionId !== source.revisionId ||
+            admission.revisionId !== target.revisionId)) ||
+        admission.drain !== null ||
+        authority?.status === CoordinatorAuthorityStatus.ACTIVE
+      )
+        throw new Error(
+          'Rollback requires compatible open admission and released coordinator authority.',
+        );
+    }
+
+    /**
+     * The work scan, store handoff and any reset can all outlive a negative
+     * probe. Re-read the unit and runtime after those awaits.
+     * @param {Readonly<Record<string, any>>} source - Original unhealthy release.
+     * @param {Readonly<Record<string, any>>} observed - Previously verified unit.
+     * @param {Readonly<Record<string, any>> | null} prior - Previously verified lifecycle and claim.
+     * @param {Readonly<Record<string, any>>} [target] - Present only for startup.
+     */
+    async function confirmRollbackUnitBoundary(
+      source,
+      observed,
+      prior,
+      target,
+    ) {
+      const { layout } = context;
+      const unit = await inspectFixedUnitFile({
+        fsOps,
+        layout,
+        uid: context.filesystemUid,
+      });
+      const systemd = await readSystemd(layout);
+      const runtime = await observeRuntime(layout, {
+        checkResidentOwner: true,
+        rollbackBoundary: true,
+      });
+      if (
+        unit.state !== 'managed' ||
+        !hasExpectedEffectiveUnit(systemd, layout) ||
+        systemd.unitFileState !== 'enabled' ||
+        systemd.mainPid !== observed.mainPid ||
+        systemd.activeState !== observed.activeState ||
+        runtime?.generation !== prior?.generation ||
+        runtime?.ownerGeneration !== prior?.ownerGeneration ||
+        !(target
+          ? systemd.mainPid === 0 &&
+            canResumeRollbackActivation(systemd, runtime, source, target)
+          : canStopRestartedRollbackUnit(systemd, runtime, source))
+      )
+        throw new Error(
+          'Cannot verify the unit or resident at the rollback boundary.',
+        );
+    }
+
+    /**
+     * An enabled unit may have been started by systemd after an interrupted
+     * rollback. Never apply the ordinary stop/repair path to an unknown PID.
+     * @param {Readonly<Record<string, any>>} pending - Locked retry snapshot.
+     */
+    async function stopRestartedRollbackUnit(pending) {
+      const { layout } = context;
+      const observed = await readSystemd(layout);
+      if (observed.activeState === 'inactive') return;
+      const { source, target, transitionId } = pending.transition;
+      const selected =
+        pending.phase === LocalApplicationActivationPhase.SELECTED;
+      const projection = {
+        appId,
+        current: selected ? target : source,
+        previous: selected ? source : target,
+      };
+      const verifyRestart = async () => {
+        const durable = await activation.get({ appId });
+        const manager = await inspectStatusManagerPaths(context);
+        if (
+          !['QUIESCING', 'QUIESCENT', 'SELECTED'].includes(pending.phase) ||
+          durable?.phase !== pending.phase ||
+          durable?.transition?.transitionId !== transitionId ||
+          !durable.transition.retryTarget ||
+          !hasSameReleaseReference(durable.selected, projection.current) ||
+          !hasSameReleaseReference(durable.transition.source, source) ||
+          !hasSameReleaseReference(durable.transition.target, target) ||
+          manager.state !== 'available' ||
+          !manager.includesFixedPath
+        )
+          throw new Error(
+            'Cannot verify the pending rollback or managed unit.',
+          );
+        const verified = await verifyPhysicalSelection(context, projection);
+        if (await readUninstallMarker(context, verified.installation))
+          throw new Error('Cannot stop a unit pending uninstall.');
+        return verified.systemd;
+      };
+      const runtime = await observeRuntime(layout, {
+        checkResidentOwner: true,
+      });
+      if (
+        !hasExpectedEffectiveUnit(observed, layout) ||
+        !canStopRestartedRollbackUnit(observed, runtime, source)
+      )
+        throw new Error('Cannot verify a restarted rollback unit.');
+      await assertRollbackIdle(source, target);
+      const verified = await verifyRestart();
+      if (
+        observed.mainPid !== verified.mainPid ||
+        observed.activeState !== verified.activeState ||
+        !canStopRestartedRollbackUnit(verified, runtime, source)
+      )
+        throw new Error('The managed unit changed during rollback recovery.');
+      await suspendControl();
+      await confirmRollbackUnitBoundary(source, verified, runtime);
+      await systemctl(['stop', layout.unitName]);
+      await waitForSystemdInactive({ layout }, stopTimeoutMs, true);
+      await verifyRestart();
+      await assertRollbackIdle(source, target);
+      // ensureStopped repeats the independent PID-zero and owner proof.
+    }
+
     return Object.freeze({
       /** @param {Readonly<Record<string, any>>} input - Staging request. @returns {Promise<void>} - Resolves after staging. */
       async stageRelease(input) {
@@ -5064,6 +5221,10 @@ export function createSystemdUserServiceOperator(options = {}) {
       /** @param {Readonly<Record<string, any>>} input - Stop request. @returns {Promise<void>} - Resolves after stop. */
       async stopService(input) {
         assertApp(input);
+        if (input.unhealthyRollback) {
+          await stopRestartedRollbackUnit(input.unhealthyRollback);
+          return;
+        }
         const systemd = await refreshExactStaleUnit(
           await readSystemd(context.layout),
         );
@@ -5226,17 +5387,7 @@ export function createSystemdUserServiceOperator(options = {}) {
               ),
             };
           }
-          const authority = await createCoordinatorAuthority({
-            db,
-            tableName,
-          }).get({ appId });
-          if (authority?.status === CoordinatorAuthorityStatus.ACTIVE)
-            throw new Error(
-              'Cannot start the rollback target with held coordinator authority.',
-            );
-          assertLocalApplicationQuiescent(
-            await inspectLocalApplicationQuiescence({ ledger, appId }),
-          );
+          await assertRollbackIdle(input.unhealthySource, input.release);
         }
         if (
           input.guardedRollback &&
@@ -5253,6 +5404,15 @@ export function createSystemdUserServiceOperator(options = {}) {
           before.systemd.result === 'failed'
         ) {
           await systemctl(['reset-failed', context.layout.unitName]);
+        }
+        if (input.unhealthySource) {
+          const latest = await verifyPhysicalSelection(context, projection);
+          await confirmRollbackUnitBoundary(
+            input.unhealthySource,
+            latest.systemd,
+            before.runtime,
+            input.release,
+          );
         }
         try {
           await systemctl(['start', context.layout.unitName]);
