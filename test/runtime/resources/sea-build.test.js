@@ -45,6 +45,15 @@ const emptySeaEvidence = () => ({
   functionAssetEvidence: {},
 });
 
+/** @param {string} bundle - Generated SEA bundle. */
+function readInlineSourceMap(bundle) {
+  const prefix = '//# sourceMappingURL=data:application/json;base64,';
+  const start = bundle.lastIndexOf(prefix);
+  if (start === -1) throw new Error('Expected one inline SEA source map.');
+  const encoded = bundle.slice(start + prefix.length).trimEnd();
+  return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+}
+
 describe('SeaBuild', () => {
   afterEach(() => {
     jest.unstable_unmockModule('../../../src/core/lib/esbuild.js');
@@ -215,10 +224,8 @@ describe('SeaBuild', () => {
       path.join(os.tmpdir(), 'wharfie-large-source-map-'),
     );
     try {
-      await fsp.writeFile(
-        path.join(root, 'large.js'),
-        `export default 'built'; // ${'x'.repeat(5_000_000)}\n`,
-      );
+      const source = `export default 'built'; // ${'x'.repeat(5_000_000)}\n`;
+      await fsp.writeFile(path.join(root, 'large.js'), source);
       const seaBuildUrl = pathToFileURL(
         path.resolve('src/core/resources/builds/sea-build.js'),
       ).href;
@@ -253,6 +260,13 @@ describe('SeaBuild', () => {
       );
       expect(built.stderr).toBe('');
       expect(built.status).toBe(0);
+      // Returning the original bundle on stack overflow would also run, but
+      // would expose the synthetic entry source in the inspector map.
+      const { sourcesContent } = readInlineSourceMap(
+        await fsp.readFile(path.join(root, 'esbundle.js'), 'utf8'),
+      );
+      expect(sourcesContent.includes(null)).toBe(true);
+      expect(sourcesContent.includes(source)).toBe(true);
       expect(node('esbundle.js').stdout).toBe('built\n');
     } finally {
       await fsp.rm(root, { force: true, recursive: true });
@@ -324,14 +338,7 @@ describe('SeaBuild', () => {
         path.join(buildDir, 'esbundle.js'),
         'utf8',
       );
-      const prefix = '//# sourceMappingURL=data:application/json;base64,';
-      const start = bundle.lastIndexOf(prefix);
-      if (start === -1) throw new Error('Expected one inline SEA source map.');
-      const encoded = bundle.slice(start + prefix.length).trimEnd();
-      return {
-        bundle,
-        sourceMap: JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')),
-      };
+      return { bundle, sourceMap: readInlineSourceMap(bundle) };
     };
 
     try {
