@@ -122,8 +122,8 @@ class CampaignInputTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('npm-ci-reached', result.stdout)
         calls = log.read_text().splitlines()
-        self.assertIn('-C ' + str(root / 'harness') + ' fetch --depth=1 origin ' + self.commit, calls)
-        self.assertIn('-C ' + str(root / 'harness') + ' checkout --detach ' + self.commit, calls)
+        self.assertIn('-C ' + str(root / 'harness.install') + ' fetch --depth=1 origin ' + self.commit, calls)
+        self.assertIn('-C ' + str(root / 'harness.install') + ' checkout --detach ' + self.commit, calls)
         self.assertNotIn(self.controller, log.read_text())
         # A checkout that landed on the controller commit is refused.
         environment['TEST_FETCHED'] = self.controller

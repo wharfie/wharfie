@@ -233,30 +233,44 @@ chmod -R a+rX,go-w /opt/wharfie-soak/node
 # (file, executable, symlink) and SHA-256. Only node_modules/ may be added.
 harness_manifest() {
   python3 - "$@" <<'MANIFEST'
-import hashlib, json, os, stat, subprocess, sys
+import hashlib, json, os, stat, subprocess, sys, tempfile
 action, root, manifest = sys.argv[1:4]
 GENERATED = 'node_modules'
+READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
-def describe(path):
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode):
-        return ['link', hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()]
-    if not stat.S_ISREG(info.st_mode):
-        return ['other', '']
-    # One no-follow, non-blocking descriptor, so the bytes hashed belong to
-    # the regular file checked. A hard link could share them with a path the
-    # installer still controls, so a tracked file has exactly one link.
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def link_description(target):
+    return ['link', hashlib.sha256(os.fsencode(target)).hexdigest()]
+
+def regular(name, parent, info, destination=None):
+    # Hash the very bytes copied. A swap to a FIFO cannot block open, and a
+    # change of inode, kind, size or contents during a read fails closed.
+    descriptor = os.open(name, READ, dir_fd=parent)
     try:
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
-            return ['other', '']
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, info):
+            sys.exit('harness file replaced during read')
+        executable = opened.st_mode & 0o111
         digest = hashlib.sha256()
-        for chunk in iter(lambda: os.read(descriptor, 1048576), b''):
-            digest.update(chunk)
+        total = 0
+        output = open(destination, 'xb') if destination else None
+        try:
+            for chunk in iter(lambda: os.read(descriptor, 1048576), b''):
+                total += len(chunk)
+                if total > opened.st_size:
+                    sys.exit('harness file grew during read')
+                digest.update(chunk)
+                if output:
+                    output.write(chunk)
+            if output:
+                os.fchmod(output.fileno(), 0o755 if executable else 0o644)
+        finally:
+            if output:
+                output.close()
+        if total != opened.st_size or os.fstat(descriptor).st_ctime_ns != opened.st_ctime_ns:
+            sys.exit('harness file changed during read')
+        return ['exec' if executable else 'file', digest.hexdigest()]
     finally:
         os.close(descriptor)
-    return ['exec' if opened.st_mode & 0o111 else 'file', digest.hexdigest()]
 
 if action == 'record':
     # Root runs git once, on its own fresh clone, before the installer owns anything.
@@ -267,7 +281,14 @@ if action == 'record':
     for entry in filter(None, listing.split(b'\0')):
         meta, name = entry.split(b'\t', 1)
         name = name.decode()
-        actual = describe(os.path.join(root, name))
+        path = os.path.join(root, name)
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            actual = link_description(os.readlink(path))
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            actual = regular(path, None, info)
+        else:
+            sys.exit('invalid tracked harness file: ' + name)
         if actual[0] != kinds.get(meta.split()[0]):
             sys.exit('harness entry does not match its commit: ' + name)
         files[name] = actual
@@ -282,56 +303,109 @@ for name in list(directories):
     while name:
         name = os.path.dirname(name)
         directories.add(name)
-seen = set()
-for base, dirnames, filenames in os.walk(root):
-    relative = os.path.relpath(base, root)
-    relative = '' if relative == '.' else relative
-    for name in list(dirnames):
-        path = os.path.join(relative, name)
-        if os.path.islink(os.path.join(base, name)):
-            filenames.append(name)
-            dirnames.remove(name)
-        elif path == GENERATED:
-            dirnames.remove(name)
-        elif path not in directories:
-            sys.exit('harness directory added during npm ci: ' + path)
-    for name in filenames:
-        path = os.path.join(relative, name)
-        if path not in files:
-            sys.exit('harness file added during npm ci: ' + path)
-        if describe(os.path.join(base, name)) != files[path]:
-            sys.exit('harness file changed during npm ci: ' + path)
-        seen.add(path)
-missing = sorted(set(files) - seen)
-if missing:
-    sys.exit('harness file removed during npm ci: ' + missing[0])
+
+def snapshot(destination=None):
+    entries, links, hardlinks = {}, {}, {}
+    def visit(parent, relative):
+        # Every untrusted lookup is a single component under an open directory.
+        for name in sorted(os.listdir(parent)):
+            path = os.path.join(relative, name)
+            target = os.path.join(destination, path) if destination else None
+            generated = path.startswith(GENERATED + '/')
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                if not generated and path != GENERATED and path not in directories:
+                    sys.exit('harness directory added during npm ci: ' + path)
+                child = os.open(name, READ | os.O_DIRECTORY, dir_fd=parent)
+                try:
+                    if not os.path.samestat(info, os.fstat(child)):
+                        sys.exit('harness directory replaced during read')
+                    if target:
+                        os.mkdir(target, 0o755)
+                    entries[path] = ['directory']
+                    visit(child, path)
+                finally:
+                    os.close(child)
+                continue
+            if not generated and path not in files:
+                sys.exit('harness file added during npm ci: ' + path)
+            if stat.S_ISLNK(info.st_mode):
+                links[path] = os.readlink(name, dir_fd=parent)
+                actual = link_description(links[path])
+            elif stat.S_ISREG(info.st_mode) and (info.st_nlink == 1 or generated):
+                # npm can hard-link native binaries within node_modules.
+                # Account for every link and publish independent files.
+                if info.st_nlink != 1:
+                    key = (info.st_dev, info.st_ino, info.st_nlink)
+                    hardlinks[key] = hardlinks.get(key, 0) + 1
+                actual = regular(name, parent, info, target)
+            else:
+                sys.exit('harness file changed during npm ci: ' + path)
+            if not generated and actual != files[path]:
+                sys.exit('harness file changed during npm ci: ' + path)
+            entries[path] = actual
+
+    descriptor = os.open(root, READ | os.O_DIRECTORY)
+    try:
+        visit(descriptor, '')
+    finally:
+        os.close(descriptor)
+    missing = sorted(set(files) - entries.keys())
+    if missing:
+        sys.exit('harness file removed during npm ci: ' + missing[0])
+    if any(count != expected for (_, _, expected), count in hardlinks.items()):
+        sys.exit('external harness hard link')
+    # npm's .bin and workspace links are relative. Only direct links to
+    # real entries in this snapshot are allowed. No chains or link/../ tricks.
+    for path, link in links.items():
+        resolved = os.path.normpath(os.path.join(os.path.dirname(path), link))
+        if (os.path.isabs(link) or os.path.normpath(link) != link or resolved not in entries
+                or resolved in links or path.startswith(resolved + '/')):
+            sys.exit('unsafe harness symlink: ' + path)
+    if destination:
+        # Create links last, so no output path ever traverses one.
+        for path, link in links.items():
+            os.symlink(link, os.path.join(destination, path))
+    return entries
+
+# Keep the first verified snapshot, including installed dependencies. Copy
+# into fresh inodes behind a private parent on the publication filesystem.
+# No installer-owned directory, descriptor or permission is carried over.
+published = sys.argv[4]
+verified = snapshot()
+with tempfile.TemporaryDirectory(dir=os.path.dirname(published), prefix='.publish-') as private:
+    staged = os.path.join(private, 'harness')
+    os.mkdir(staged, 0o755)
+    if snapshot(staged) != verified:
+        sys.exit('harness changed between verification and publication')
+    os.rename(staged, published)
 MANIFEST
 }
 
 # Every attempt installs a fresh disposable checkout, so no edit, file or
 # ownership left by an earlier attempt can reach the installed harness.
-rm -rf /opt/wharfie-soak/harness /opt/wharfie-soak/harness-manifest.json
+checkout=/opt/wharfie-soak/harness.install
+rm -rf /opt/wharfie-soak/harness "$checkout" /opt/wharfie-soak/harness-manifest.json
 timeout 300 git clone --no-checkout --filter=blob:none \
-  https://github.com/wharfie/wharfie.git /opt/wharfie-soak/harness
-timeout 300 git -C /opt/wharfie-soak/harness fetch --depth=1 origin \
+  https://github.com/wharfie/wharfie.git "$checkout"
+timeout 300 git -C "$checkout" fetch --depth=1 origin \
   "$harness_commit"
-git -C /opt/wharfie-soak/harness checkout --detach \
+git -C "$checkout" checkout --detach \
   "$harness_commit"
-[ "$(git -C /opt/wharfie-soak/harness rev-parse HEAD)" = "$harness_commit" ]
+[ "$(git -C "$checkout" rev-parse HEAD)" = "$harness_commit" ]
 # The manifest lives outside the checkout, in root-owned /opt/wharfie-soak.
 # The git metadata is removed before the installer owns the tree, so no
 # privileged git ever reads anything the installer could write.
-harness_manifest record /opt/wharfie-soak/harness /opt/wharfie-soak/harness-manifest.json
-rm -rf /opt/wharfie-soak/harness/.git
-chown -R wharfie-soak:wharfie-soak /opt/wharfie-soak/harness
-cd /opt/wharfie-soak/harness
+harness_manifest record "$checkout" /opt/wharfie-soak/harness-manifest.json
+rm -rf "$checkout/.git"
+chown -R wharfie-soak:wharfie-soak "$checkout"
+cd "$checkout"
 timeout 1200 /usr/sbin/runuser -u wharfie-soak -- env -i \
   HOME=/var/lib/wharfie-soak PATH="$PATH" LANG=C.UTF-8 \
   AWS_EC2_METADATA_DISABLED=true npm ci --no-audit --no-fund
 cd /
-chown -R root:root /opt/wharfie-soak/harness
-chmod -R a+rX,go-w /opt/wharfie-soak/harness
-harness_manifest verify /opt/wharfie-soak/harness /opt/wharfie-soak/harness-manifest.json
+harness_manifest publish "$checkout" /opt/wharfie-soak/harness-manifest.json /opt/wharfie-soak/harness
+rm -rf "$checkout"
 # harness: end
 timeout 900 python3 /opt/wharfie-soak/ops/download_candidate.py
 timeout 180 /usr/sbin/runuser -u wharfie-soak -- env -i \
