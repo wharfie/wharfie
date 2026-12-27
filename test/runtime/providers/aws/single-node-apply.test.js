@@ -382,7 +382,7 @@ function activationEvidence(desired, incarnationId, sshIdentity) {
 }
 
 /**
- * @typedef {'securityGroupPrepared'|'computePrepared'} CrashStage
+ * @typedef {'securityGroupPrepared'|'computePrepared'|'computeObserved'} CrashStage
  * @typedef {{crashStage?: CrashStage, operationAccountId?: string, refuseLaunch?: boolean}} HarnessOptions
  */
 
@@ -569,6 +569,7 @@ async function makeHarness(options = {}) {
       recoveries.push({
         storedResourceIds: value.storedResourceIds,
         storedMutationAttempts: value.storedMutationAttempts,
+        storedComputeObservation: value.storedComputeObservation,
       });
       const securityGroupAttempt = createAwsProvisioningMutationAttempt(
         value.intent,
@@ -618,6 +619,13 @@ async function makeHarness(options = {}) {
         ]);
         if (options.crashStage === 'computePrepared' && convergeCalls === 1) {
           throw new Error('injected crash after atomic compute prepare');
+        }
+        if (options.crashStage === 'computeObserved' && convergeCalls === 1) {
+          await value.recordComputeObservation({
+            instanceId: INSTANCE_ID,
+            rootVolumeId: VOLUME_ID,
+          });
+          throw new Error('injected interruption after first read');
         }
         if (options.refuseLaunch && convergeCalls === 1) {
           await value.recordLaunchRejection(instanceAttempt);
@@ -854,6 +862,34 @@ describe('AWS single-node apply coordinator', () => {
     expect(harness.mutationBatches).toEqual([
       ['securityGroup'],
       ['instance', 'rootVolume'],
+      ['instance', 'rootVolume'],
+    ]);
+  });
+
+  it('passes partial inventory back to apply without projecting it as owned resources', async () => {
+    const harness = await makeHarness({ crashStage: 'computeObserved' });
+    const coordinator = createAwsSingleNodeApplyCoordinator(
+      harness.dependencies,
+    );
+    await expect(
+      coordinator.apply(makeSourceRequest(harness.fixture).request),
+    ).rejects.toThrow('injected interruption after first read');
+    await expect(
+      coordinator.apply(makeSourceRequest(harness.fixture).request),
+    ).resolves.toMatchObject({ status: 'active' });
+    expect(harness.recoveries[1]).toMatchObject({
+      storedComputeObservation: {
+        instanceId: INSTANCE_ID,
+        rootVolumeId: VOLUME_ID,
+      },
+      storedResourceIds: {
+        securityGroup: SECURITY_GROUP_ID,
+        instance: null,
+        rootVolume: null,
+      },
+    });
+    expect(harness.mutationBatches).toEqual([
+      ['securityGroup'],
       ['instance', 'rootVolume'],
     ]);
   });

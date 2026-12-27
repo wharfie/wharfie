@@ -12,10 +12,12 @@ import {
   createSingleNodeDeploymentJournalStore,
   getSingleNodeDeploymentDestructionRecoveryState,
   getSingleNodeDeploymentEffectiveDesired,
+  getSingleNodeDeploymentMutationAttempt,
   getSingleNodeDeploymentProvisioningRecoveryState,
   prepareSingleNodeDeploymentDestruction,
   prepareSingleNodeDeploymentMutations,
   recordSingleNodeDeploymentAbsentAwsRootVolume,
+  recordSingleNodeDeploymentAwsComputeObservation,
   recordSingleNodeDeploymentDeletion,
   validateSingleNodeDeploymentJournal,
 } from '../../single-node-deployment-journal.js';
@@ -609,6 +611,15 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
             journal = committed;
           }
 
+          /** @param {unknown} observation */
+          async function recordComputeObservation(observation) {
+            await commit(
+              recordSingleNodeDeploymentAwsComputeObservation(
+                journal,
+                observation,
+              ),
+            );
+          }
           const prepared = journal.mutationAttempts.filter(
             (/** @type {Record<string, any>} */ attempt) =>
               attempt.state === 'prepared',
@@ -653,7 +664,11 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
               storedResourceIds: provisioningRecovery.storedResourceIds,
               storedMutationAttempts:
                 provisioningRecovery.storedMutationAttempts,
+              storedComputeObservation:
+                getSingleNodeDeploymentMutationAttempt(journal, 'rootVolume')
+                  ?.observedCompute ?? null,
               api: authority.api,
+              recordComputeObservation,
               recordMutationAttempts: async (
                 /** @type {unknown} */ attempts,
               ) => {
@@ -706,9 +721,13 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
           const destroyed = await invoke(ports.convergeDestruction, {
             intent,
             storedResourceIds: destructionRecovery.storedResourceIds,
+            observedRootVolumeId:
+              getSingleNodeDeploymentMutationAttempt(journal, 'rootVolume')
+                ?.observedCompute?.rootVolumeId ?? null,
             storedDestroyAttempts: destructionRecovery.storedDestroyAttempts,
             storedDeletionRecords: destructionRecovery.storedDeletionRecords,
             api: authority.api,
+            recordComputeObservation,
             recordDestroyAttempt: async (/** @type {unknown} */ attempt) => {
               await commit(
                 prepareSingleNodeDeploymentDestruction(journal, attempt),

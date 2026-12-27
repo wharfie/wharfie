@@ -916,6 +916,86 @@ describe('AWS single-node instance evidence', () => {
     }
   });
 
+  it.each([
+    'running',
+    'stopped',
+    'pending',
+    'shutting-down',
+    'tag value',
+    'extra tag',
+    'duplicate',
+    'token',
+    'account',
+    'ID',
+    'image',
+    'subnet',
+    'VPC',
+    'zone',
+    'live code',
+    'stripped identity',
+    'architecture',
+    'malformed',
+  ])(
+    'does not relax ownership for missing tags with %s evidence',
+    async (kind) => {
+      const [tag] = identities.instance.tags;
+      const record = reservation({
+        State: { Name: 'terminated' },
+        Tags: [tag],
+      });
+      const candidate = record.Instances[0];
+      if (kind === 'tag value') candidate.Tags = [{ ...tag, Value: 'other' }];
+      else if (kind === 'extra tag')
+        candidate.Tags = [{ Key: 'other', Value: 'other' }];
+      else if (kind === 'duplicate') candidate.Tags = [tag, tag];
+      else if (kind === 'malformed') candidate.Tags = null;
+      else if (kind === 'token') candidate.ClientToken = 'other';
+      else if (kind === 'account') record.OwnerId = '999999999999';
+      else if (kind === 'ID') candidate.InstanceId = 'i-0123456789abcdef1';
+      else if (kind === 'image') candidate.ImageId = 'ami-11111111111111111';
+      else if (kind === 'subnet')
+        candidate.SubnetId = 'subnet-11111111111111111';
+      else if (kind === 'VPC') candidate.VpcId = 'vpc-11111111111111111';
+      else if (kind === 'zone')
+        candidate.Placement = { AvailabilityZone: 'us-east-2b' };
+      else if (kind === 'live code')
+        candidate.State = { Name: 'terminated', Code: 16 };
+      else if (kind === 'architecture') candidate.Architecture = 'arm64';
+      else if (kind === 'stripped identity') {
+        delete candidate.VpcId;
+        delete candidate.SubnetId;
+        delete candidate.RootDeviceName;
+      } else candidate.State = { Name: kind };
+      const api = makeEvidenceApi({
+        describeInstances: async () => ({ Reservations: [record] }),
+      });
+      await expect(
+        inspectAwsSingleNodeInstance(instanceInput(api, INSTANCE_ID)),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    },
+  );
+
+  it('requires matching immutable launch details when termination strips both tags and network identity', async () => {
+    const record = reservation({
+      State: { Name: 'terminated', Code: 48 },
+      Tags: undefined,
+      SubnetId: undefined,
+      VpcId: undefined,
+      NetworkInterfaces: [],
+      BlockDeviceMappings: [],
+    });
+    const api = makeEvidenceApi({
+      describeInstances: async () => ({ Reservations: [record] }),
+    });
+    await expect(
+      inspectAwsSingleNodeInstance(instanceInput(api)),
+    ).resolves.toMatchObject({
+      status: 'terminal',
+      instanceId: INSTANCE_ID,
+      instanceState: 'terminated',
+    });
+  });
+
   it('accepts an exact terminated tombstone after EC2 strips subnet details', async () => {
     const tombstone = reservation({
       State: { Name: 'terminated' },
@@ -1444,8 +1524,8 @@ describe('AWS single-node root-volume evidence', () => {
       async (request) => {
         const firstFilter = request.Filters[0];
         return firstFilter.Name === 'volume-id'
-          ? { Volumes: [volume()] }
-          : { Volumes: [volume({ VolumeId: OTHER_VOLUME_ID })] };
+          ? { Volumes: [volume({ VolumeId: OTHER_VOLUME_ID })] }
+          : { Volumes: [volume()] };
       },
     );
     await expect(
@@ -1454,6 +1534,9 @@ describe('AWS single-node root-volume evidence', () => {
       ),
     ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
     expect(describeVolumes).toHaveBeenCalledTimes(2);
+    expect(describeVolumes.mock.calls[1][0].Filters).toEqual([
+      { Name: 'volume-id', Values: [VOLUME_ID] },
+    ]);
     const firstRequest = /** @type {Record<string, any>} */ (
       describeVolumes.mock.calls[0][0]
     );
@@ -1466,6 +1549,19 @@ describe('AWS single-node root-volume evidence', () => {
       'tag:wharfie:single-node-schema',
       'tag:wharfie:deployment-instance-id',
     ]);
+  });
+
+  it('stops on a contradictory disk ID before a later page can obscure it', async () => {
+    const describeVolumes = jest.fn(async () => ({
+      Volumes: [volume({ VolumeId: OTHER_VOLUME_ID })],
+      NextToken: 'more',
+    }));
+    await expect(
+      inspectAwsSingleNodeRootVolume(
+        volumeInput(makeEvidenceApi({ describeVolumes })),
+      ),
+    ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    expect(describeVolumes).toHaveBeenCalledTimes(1);
   });
 
   it('rejects wrong volume ownership and duplicate provider IDs', async () => {

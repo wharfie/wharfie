@@ -21,10 +21,12 @@ import {
   getSingleNodeDeploymentCurrentRelease,
   getSingleNodeDeploymentEffectiveDesired,
   getSingleNodeDeploymentEffectiveTargetRelease,
+  getSingleNodeDeploymentMutationAttempt,
   getSingleNodeDeploymentProvisioningRecoveryState,
   getSingleNodeDeploymentReleaseTransition,
   prepareSingleNodeDeploymentMutations,
   rejectSingleNodeDeploymentMutation,
+  recordSingleNodeDeploymentAwsComputeObservation,
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   recordSingleNodeDeploymentTransitionActivation,
@@ -947,7 +949,22 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
               cloudInitBytes: cloudInit.bytes,
               storedResourceIds: recovery.storedResourceIds,
               storedMutationAttempts: recovery.storedMutationAttempts,
+              storedComputeObservation:
+                getSingleNodeDeploymentMutationAttempt(
+                  currentJournal,
+                  'rootVolume',
+                )?.observedCompute ?? null,
               api: authority.api,
+              recordComputeObservation: async (
+                /** @type {unknown} */ observation,
+              ) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsComputeObservation(
+                    currentJournal,
+                    observation,
+                  ),
+                );
+              },
               recordMutationAttempts: async (
                 /** @type {unknown} */ attempts,
               ) => {

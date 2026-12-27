@@ -71,6 +71,7 @@ import {
   prepareSingleNodeDeploymentReleaseUpdate,
   rejectSingleNodeDeploymentMutation,
   recordSingleNodeDeploymentAbsentAwsRootVolume,
+  recordSingleNodeDeploymentAwsComputeObservation,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentDeletion,
   recordSingleNodeDeploymentResource,
@@ -1822,6 +1823,93 @@ describe('single-node deployment journal AWS v3 contract', () => {
     expect(
       validateSingleNodeDeploymentJournalSuccessor(provisioning, prepared),
     ).toEqual(prepared);
+  });
+
+  it('only strengthens partial AWS launch evidence without granting resource authority', () => {
+    const group = completeAwsRole(
+      advanceSingleNodeDeploymentJournal(
+        createSingleNodeDeploymentJournal(awsAuthority),
+        'provisioning',
+      ),
+      'securityGroup',
+      AWS_SECURITY_GROUP_ID,
+    );
+    const prepared = prepareAwsCompute(group);
+    const disk = { instanceId: null, rootVolumeId: AWS_ROOT_VOLUME_ID };
+    const pair = { ...disk, instanceId: AWS_INSTANCE_ID };
+    const partial = recordSingleNodeDeploymentAwsComputeObservation(
+      prepared,
+      disk,
+    );
+    const both = recordSingleNodeDeploymentAwsComputeObservation(partial, pair);
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(prepared, clone(partial)),
+    ).toEqual(partial);
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(partial, clone(both)),
+    ).toEqual(both);
+    expect(recordSingleNodeDeploymentAwsComputeObservation(both, pair)).toEqual(
+      both,
+    );
+    expect(
+      getSingleNodeDeploymentProvisioningRecoveryState(both).storedResourceIds,
+    ).toEqual({
+      securityGroup: AWS_SECURITY_GROUP_ID,
+      instance: null,
+      rootVolume: null,
+    });
+    expect(() =>
+      recordSingleNodeDeploymentAwsComputeObservation(group, pair),
+    ).toThrow();
+    for (const invalid of [
+      disk,
+      { ...pair, rootVolumeId: null },
+      { ...pair, instanceId: 'i-11111111111111111' },
+      { ...pair, rootVolumeId: 'vol-11111111111111111' },
+      { ...pair, extra: true },
+    ])
+      expect(() =>
+        recordSingleNodeDeploymentAwsComputeObservation(both, invalid),
+      ).toThrow();
+    expect(() =>
+      rejectSingleNodeDeploymentMutation(
+        both,
+        getSingleNodeDeploymentMutationAttempt(both, 'instance')?.evidence,
+      ),
+    ).toThrow();
+    expect(() =>
+      completeAwsRole(both, 'instance', 'i-11111111111111111'),
+    ).toThrow();
+    expect(() =>
+      completeAwsRole(both, 'rootVolume', AWS_ROOT_VOLUME_ID),
+    ).toThrow();
+    const known = completeAwsRole(both, 'instance', AWS_INSTANCE_ID);
+    expect(() =>
+      completeAwsRole(known, 'rootVolume', 'vol-11111111111111111'),
+    ).toThrow();
+    const completed = completeAwsRole(known, 'rootVolume', AWS_ROOT_VOLUME_ID);
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(known, completed),
+    ).toEqual(completed);
+    expect(
+      getSingleNodeDeploymentMutationAttempt(completed, 'rootVolume'),
+    ).not.toHaveProperty('observedCompute');
+    const destroying = advanceSingleNodeDeploymentJournal(known, 'destroying');
+    const absent = recordSingleNodeDeploymentAbsentAwsRootVolume(
+      destroying,
+      getSingleNodeDeploymentMutationAttempt(destroying, 'rootVolume')
+        ?.evidence,
+    );
+    expect(
+      getSingleNodeDeploymentMutationAttempt(
+        validateSingleNodeDeploymentJournalSuccessor(destroying, absent),
+        'rootVolume',
+      ),
+    ).toMatchObject({
+      state: 'absent',
+      providerResourceId: null,
+      observedCompute: pair,
+    });
   });
 
   it('can reject only an unresolved AWS launch as one CAS transition', () => {

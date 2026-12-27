@@ -58,7 +58,9 @@ const MUTATION_KEYS = [
   'cloudInitBytes',
   'storedResourceIds',
   'storedMutationAttempts',
+  'storedComputeObservation',
   'api',
+  'recordComputeObservation',
   'recordMutationAttempts',
   'recordResource',
 ];
@@ -72,6 +74,7 @@ const VERIFY_KEYS = new Set([
 ]);
 const FACTORY_KEYS = new Set(['now', 'sleep']);
 const RECOVERY_KEYS = new Set(RESOURCE_ROLES);
+const OBSERVATION_KEYS = new Set(['instanceId', 'rootVolumeId']);
 const READ_METHODS = Object.freeze([
   'describeSecurityGroups',
   'describeInstanceAttribute',
@@ -335,6 +338,7 @@ function snapshotCallbacks(input, mode) {
     mode === 'converge' ? 'recordLaunchRejection' : 'recordAbsentRootVolume';
   if (
     typeof input.recordMutationAttempts !== 'function' ||
+    typeof input.recordComputeObservation !== 'function' ||
     typeof input[settlement] !== 'function' ||
     typeof input.recordResource !== 'function'
   ) {
@@ -342,6 +346,7 @@ function snapshotCallbacks(input, mode) {
   }
   return Object.freeze({
     [settlement]: input[settlement],
+    recordComputeObservation: input.recordComputeObservation,
     recordMutationAttempts: input.recordMutationAttempts,
     recordResource: input.recordResource,
   });
@@ -369,6 +374,35 @@ function prepareMutationContext(value, mode) {
     intent,
   );
   assertStoredAuthority(storedResourceIds, storedMutationAttempts);
+  let storedComputeObservation = null;
+  if (input.storedComputeObservation !== null) {
+    const path = 'awsProvisioning.storedComputeObservation';
+    const observed = exactDataObject(
+      input.storedComputeObservation,
+      OBSERVATION_KEYS,
+      path,
+    );
+    const instanceId = optionalResourceId(
+      observed.instanceId,
+      'instance',
+      path,
+    );
+    const rootVolumeId = optionalResourceId(
+      observed.rootVolumeId,
+      'rootVolume',
+      path,
+    );
+    if (
+      storedMutationAttempts.instance === null ||
+      storedResourceIds.rootVolume !== null ||
+      (instanceId === null && rootVolumeId === null) ||
+      (instanceId !== null &&
+        storedResourceIds.instance !== null &&
+        instanceId !== storedResourceIds.instance)
+    )
+      throw new AwsSingleNodeProvisioningConflictError('recovery');
+    storedComputeObservation = { instanceId, rootVolumeId };
+  }
   const cloudInitBytes =
     mode === 'destroy' &&
     storedMutationAttempts.instance === null &&
@@ -381,6 +415,7 @@ function prepareMutationContext(value, mode) {
     cloudInitBytes,
     storedResourceIds,
     storedMutationAttempts,
+    storedComputeObservation,
     identities: {
       securityGroup: createAwsSingleNodeResourceIdentity(
         intent,
@@ -518,20 +553,30 @@ function classifyEvidenceFailure(error, stage) {
  * @param {Function} inspect
  * @param {Readonly<Record<string, any>>} value
  * @param {string} stage
- * @param {(stage: string) => void} [onPartialInventory]
+ * @param {(instanceId: string|null, rootVolumeId: string|null, stage: string) => Promise<void>} [remember]
  * @returns {Promise<Readonly<Record<string, any>>|null>}
  */
-async function inspectSafely(inspect, value, stage, onPartialInventory) {
-  try {
-    return await Reflect.apply(inspect, undefined, [value]);
-  } catch (error) {
-    classifyEvidenceFailure(error, stage);
-    if (
-      error instanceof AwsSingleNodeEvidenceTransientError &&
-      error.observedResource
-    ) {
-      onPartialInventory?.(stage);
+async function inspectSafely(inspect, value, stage, remember) {
+  // Provider inspectors sanitize unknown exceptions. Preserve our own
+  // journal failure separately so it stops the loop instead of retrying.
+  let observationFailure;
+  /** @param {string|null} instanceId @param {string|null} rootVolumeId */
+  async function observe(instanceId, rootVolumeId) {
+    try {
+      await remember?.(instanceId, rootVolumeId, stage);
+    } catch (error) {
+      observationFailure = error;
+      throw error;
     }
+  }
+  try {
+    return await Reflect.apply(inspect, undefined, [
+      value,
+      remember ? observe : undefined,
+    ]);
+  } catch (error) {
+    if (observationFailure) throw observationFailure;
+    classifyEvidenceFailure(error, stage);
     return null;
   }
 }
@@ -733,10 +778,12 @@ async function ensureCompute(context, budget, securityGroupId) {
   let rootVolumeAttempt = context.storedMutationAttempts.rootVolume;
   let observedInstanceId = context.storedResourceIds.instance;
   let observedVolumeId = context.storedResourceIds.rootVolume;
-  // A disk seen before its instance is a constraint, not authority to adopt,
-  // delete, or replay the launch even if a subsequent list briefly misses it.
-  let unmappedVolumeId = null;
-  let attachedInstanceId = null;
+  // Partial inventory constrains subsequent reads, including after restart.
+  // It never supplies a verified mapping, resource record or expiry authority.
+  let constrainedInstanceId =
+    context.storedComputeObservation?.instanceId ?? observedInstanceId;
+  let constrainedVolumeId =
+    context.storedComputeObservation?.rootVolumeId ?? observedVolumeId;
   // A persisted fence may have been sent before the process died. No later
   // refusal can tell us whether that request (or an earlier retry) committed.
   let priorLaunchPossible = instanceAttempt !== null;
@@ -744,24 +791,56 @@ async function ensureCompute(context, budget, securityGroupId) {
   let launchReply = null;
   let runIssued = false;
   let confirmingRootAbsence = false;
-  let partialInventory = false;
   let observedPublicIpv4 = null;
-  let sawInstance = false;
+  let sawCompute = false;
   /** @typedef {{samples: number, firstAt: number}|null} ExpiryEvidence */
   /** @type {ExpiryEvidence} */
   let expiry = null;
-  /** @param {string} stage */
-  function rememberPartialInventory(stage) {
-    // No later empty poll can erase an observed resource. A fresh refusal
-    // contradicts it; otherwise wait for complete evidence before recovery.
+  /** @param {string|null} instanceId @param {string|null} rootVolumeId @param {string} stage */
+  async function rememberCompute(instanceId, rootVolumeId, stage) {
+    sawCompute = true;
     if (
-      (launchReply instanceof Error && !priorLaunchPossible) ||
       instanceAttempt === null ||
-      rootVolumeAttempt === null
-    ) {
+      rootVolumeAttempt === null ||
+      (instanceId !== null &&
+        constrainedInstanceId !== null &&
+        instanceId !== constrainedInstanceId)
+    )
       throw new AwsSingleNodeProvisioningConflictError(stage);
+    if (
+      rootVolumeId !== null &&
+      constrainedVolumeId !== null &&
+      rootVolumeId !== constrainedVolumeId
+    )
+      throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+    if (
+      (instanceId !== null && constrainedInstanceId === null) ||
+      (rootVolumeId !== null && constrainedVolumeId === null)
+    ) {
+      constrainedInstanceId ??= instanceId;
+      constrainedVolumeId ??= rootVolumeId;
+      if (
+        context.mode !== 'verify' &&
+        context.storedResourceIds.rootVolume === null
+      ) {
+        try {
+          await Reflect.apply(
+            context.callbacks.recordComputeObservation,
+            undefined,
+            [
+              Object.freeze({
+                instanceId: constrainedInstanceId,
+                rootVolumeId: constrainedVolumeId,
+              }),
+            ],
+          );
+        } catch {
+          throw new AwsSingleNodeProvisioningTransientError(stage);
+        }
+      }
     }
-    partialInventory = true;
+    if (launchReply instanceof Error && !priorLaunchPossible)
+      throw new AwsSingleNodeProvisioningConflictError(stage);
   }
   while (true) {
     const confirmedOnce = confirmingRootAbsence;
@@ -775,11 +854,11 @@ async function ensureCompute(context, budget, securityGroupId) {
       {
         intent: context.intent,
         securityGroupId,
-        storedResourceId: observedInstanceId,
+        storedResourceId: constrainedInstanceId,
         api: context.api,
       },
       'instance',
-      rememberPartialInventory,
+      rememberCompute,
     );
     if (instance === null) {
       await budget.pause('instance');
@@ -804,27 +883,11 @@ async function ensureCompute(context, budget, securityGroupId) {
         inspectAwsSingleNodeRootVolumeSlot,
         { intent: context.intent, api: context.api },
         'rootVolume',
-        rememberPartialInventory,
+        rememberCompute,
       );
       if (slot === null) {
         await budget.pause('rootVolume');
         continue;
-      }
-      if (slot.status !== 'absent') {
-        const expectedInstanceId = observedInstanceId ?? attachedInstanceId;
-        if (
-          instanceAttempt === null ||
-          rootVolumeAttempt === null ||
-          (launchReply instanceof Error && !priorLaunchPossible) ||
-          (unmappedVolumeId !== null && unmappedVolumeId !== slot.volumeId) ||
-          (expectedInstanceId !== null &&
-            slot.attachedInstanceId !== null &&
-            expectedInstanceId !== slot.attachedInstanceId)
-        ) {
-          throw new AwsSingleNodeProvisioningConflictError('rootVolume');
-        }
-        unmappedVolumeId = slot.volumeId;
-        attachedInstanceId ??= slot.attachedInstanceId;
       }
       // A durable ID can have come from a pending instance. Empty reads
       // alone cannot establish termination, even on restart. Only an ID
@@ -834,15 +897,31 @@ async function ensureCompute(context, budget, securityGroupId) {
         context.storedResourceIds.instance !== null &&
         instanceAttempt !== null &&
         rootVolumeAttempt !== null &&
-        !sawInstance &&
-        !partialInventory &&
-        unmappedVolumeId === null
+        !sawCompute
       ) {
         if (priorExpiry === null) {
           // Let a single missed poll recover on the normal cadence first.
           expiry = { samples: 0, firstAt: 0 };
           await budget.pause('instance');
           continue;
+        }
+        if (constrainedVolumeId !== null) {
+          const disk = await inspectSafely(
+            inspectAwsSingleNodeRootVolume,
+            {
+              intent: context.intent,
+              api: context.api,
+              instanceId: observedInstanceId,
+              rootVolumeId: constrainedVolumeId,
+            },
+            'rootVolume',
+          );
+          if (disk === null) {
+            await budget.pause('rootVolume');
+            continue;
+          }
+          if (disk.status !== 'absent')
+            throw new AwsSingleNodeProvisioningConflictError('rootVolume');
         }
         const expired = await inspectSafely(
           inspectAwsSingleNodeExpiredInstance,
@@ -852,7 +931,6 @@ async function ensureCompute(context, budget, securityGroupId) {
             api: context.api,
           },
           'instance',
-          rememberPartialInventory,
         );
         if (expired?.status === 'absent') {
           const now = budget.readNow();
@@ -875,11 +953,7 @@ async function ensureCompute(context, budget, securityGroupId) {
           continue;
         }
       }
-      if (
-        observedInstanceId !== null ||
-        unmappedVolumeId !== null ||
-        partialInventory
-      ) {
+      if (constrainedInstanceId !== null || constrainedVolumeId !== null) {
         await budget.pause('instance');
         continue;
       }
@@ -945,7 +1019,6 @@ async function ensureCompute(context, budget, securityGroupId) {
     ) {
       throw new AwsSingleNodeProvisioningConflictError('instance');
     }
-    sawInstance = true;
     const instanceId = optionalResourceId(
       instance.instanceId,
       'instance',
@@ -961,7 +1034,7 @@ async function ensureCompute(context, budget, securityGroupId) {
     }
     if (
       instanceId === null ||
-      (attachedInstanceId !== null && instanceId !== attachedInstanceId)
+      (constrainedInstanceId !== null && instanceId !== constrainedInstanceId)
     ) {
       throw new AwsSingleNodeProvisioningConflictError('instance');
     }
@@ -987,8 +1060,8 @@ async function ensureCompute(context, budget, securityGroupId) {
       instance.rootVolumeId !== null &&
       ((observedVolumeId !== null &&
         instance.rootVolumeId !== observedVolumeId) ||
-        (unmappedVolumeId !== null &&
-          instance.rootVolumeId !== unmappedVolumeId))
+        (constrainedVolumeId !== null &&
+          instance.rootVolumeId !== constrainedVolumeId))
     ) {
       throw new AwsSingleNodeProvisioningConflictError('rootVolume');
     }
@@ -1006,6 +1079,7 @@ async function ensureCompute(context, budget, securityGroupId) {
         inspectAwsSingleNodeRootVolumeSlot,
         { intent: context.intent, api: context.api },
         'rootVolume',
+        rememberCompute,
       );
       if (slot === null) {
         await budget.pause('rootVolume');
@@ -1016,15 +1090,15 @@ async function ensureCompute(context, budget, securityGroupId) {
           slot.status !== 'deleting' ||
           (slot.attachedInstanceId !== null &&
             slot.attachedInstanceId !== instanceId) ||
-          (unmappedVolumeId !== null && slot.volumeId !== unmappedVolumeId)
+          (constrainedVolumeId !== null &&
+            slot.volumeId !== constrainedVolumeId)
         ) {
           throw new AwsSingleNodeProvisioningConflictError('rootVolume');
         }
-        unmappedVolumeId = slot.volumeId;
         await budget.pause('rootVolume');
         continue;
       }
-      if (unmappedVolumeId !== null) {
+      if (constrainedVolumeId !== null) {
         // Even after disappearing from the deployment listing, an unmapped
         // disk must be independently absent by ID. Never adopt it by tag.
         const prior = await inspectSafely(
@@ -1032,7 +1106,7 @@ async function ensureCompute(context, budget, securityGroupId) {
           {
             intent: context.intent,
             instanceId,
-            rootVolumeId: unmappedVolumeId,
+            rootVolumeId: constrainedVolumeId,
             api: context.api,
           },
           'rootVolume',

@@ -653,6 +653,51 @@ describe('AWS single-node deployment status', () => {
     expect(spies.inspectRootVolumeSlot).toHaveBeenCalledTimes(2);
   });
 
+  it('checks a stripped mapping against a partial journal ID without adopting the disk', async () => {
+    const { dependencies, spies } = makePorts({
+      inspectInstance: async () => ({
+        ...terminalInstance('terminated'),
+        rootVolumeId: null,
+      }),
+    });
+    const journal = makeJournal({
+      phase: 'provisioning',
+      resources: [presentResources()[0]],
+      mutationAttempts: [
+        { role: 'instance', state: 'prepared' },
+        {
+          role: 'rootVolume',
+          state: 'prepared',
+          observedCompute: {
+            instanceId: IDS.instance,
+            rootVolumeId: IDS.rootVolume,
+          },
+        },
+      ],
+    });
+    const inspect = createAwsSingleNodeStatusFactory(dependencies);
+    await expect(inspect({ journal })).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          id: null,
+          state: 'conflict',
+        }),
+      ]),
+    });
+    expect(spies.inspectInstance).toHaveBeenCalledWith(
+      expect.objectContaining({ storedResourceId: IDS.instance }),
+    );
+    expect(spies.inspectRootVolume).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instanceId: IDS.instance,
+        rootVolumeId: IDS.rootVolume,
+      }),
+    );
+    expect(spies.inspectRootVolumeSlot).not.toHaveBeenCalled();
+  });
+
   it('keeps exact effects ahead of prepared journal records exact', async () => {
     const { dependencies } = makePorts();
     const journal = makeJournal({

@@ -23,6 +23,9 @@ class AwsSingleNodeEvidenceUnknownError extends Error {}
 
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
 const inspectAwsSingleNodeInstance = jest.fn();
+const inspectAwsSingleNodeEmptyCompute = jest.fn(async () => ({
+  status: 'absent',
+}));
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
 const inspectAwsSingleNodeRootVolume = jest.fn();
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
@@ -35,6 +38,7 @@ jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeEmptyCompute,
   inspectAwsSingleNodeExpiredInstance: jest.fn(),
   inspectAwsSingleNodeRootVolumeSlot: inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeInstance,
@@ -206,6 +210,7 @@ function makeProvider(options = {}) {
   const noEffect = new Set(options.noEffect ?? []);
 
   inspectAwsSingleNodeInstance.mockClear();
+  inspectAwsSingleNodeEmptyCompute.mockClear();
   inspectAwsSingleNodeRootVolume.mockClear();
   inspectAwsSingleNodeSecurityGroup.mockClear();
   inspectAwsSingleNodeInstance.mockImplementation(
@@ -397,6 +402,8 @@ function convergenceInput(provider, overrides = {}) {
   return {
     intent: INTENT,
     storedResourceIds: IDS,
+    observedRootVolumeId: null,
+    recordComputeObservation: jest.fn(async () => {}),
     storedDestroyAttempts: EMPTY_EVIDENCE,
     storedDeletionRecords: EMPTY_EVIDENCE,
     api: provider.api,
@@ -460,7 +467,7 @@ describe('AWS single-node destruction convergence', () => {
     expect(JSON.stringify(result)).not.toMatch(/secret|credential/iu);
   });
 
-  it('does nothing for null never-created IDs and returns null deletions', async () => {
+  it('confirms empty compute for never-created IDs without recording deletions', async () => {
     const provider = makeProvider();
     const result = await provider.converge(
       convergenceInput(provider, {
@@ -480,7 +487,7 @@ describe('AWS single-node destruction convergence', () => {
     expect(provider.api.terminateInstances).not.toHaveBeenCalled();
     expect(provider.api.deleteVolume).not.toHaveBeenCalled();
     expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
-    expect(provider.now).not.toHaveBeenCalled();
+    expect(inspectAwsSingleNodeEmptyCompute).toHaveBeenCalledTimes(2);
     expect(result.resources).toEqual({
       instance: {
         providerResourceId: null,
@@ -897,7 +904,7 @@ describe('AWS single-node destruction convergence', () => {
     expect(JSON.stringify(failure)).not.toContain('unsafe unknown detail');
   });
 
-  it('times out bounded dependency retries without a real wait', async () => {
+  it('times out before deleting the group if compute absence cannot be confirmed', async () => {
     const provider = makeProvider({
       instance: instanceObservation('absent'),
       rootVolume: rootObservation('absent'),
@@ -915,7 +922,24 @@ describe('AWS single-node destruction convergence', () => {
     await expect(provider.converge(input)).rejects.toBeInstanceOf(
       AwsSingleNodeDestructionTimeoutError,
     );
-    expect(provider.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    expect(inspectAwsSingleNodeEmptyCompute).toHaveBeenCalledTimes(1);
+    expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+  });
+
+  it('bounds dependency retries when the group remains after deletion', async () => {
+    const provider = makeProvider({ noEffect: ['securityGroup'] });
+    await expect(
+      provider.converge(
+        convergenceInput(provider, {
+          storedResourceIds: {
+            ...EMPTY_EVIDENCE,
+            securityGroup: IDS.securityGroup,
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(AwsSingleNodeDestructionTimeoutError);
+    expect(provider.api.deleteSecurityGroup).toHaveBeenCalled();
     expect(provider.recordDeletion).not.toHaveBeenCalled();
   });
 

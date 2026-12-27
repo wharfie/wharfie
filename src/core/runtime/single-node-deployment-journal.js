@@ -144,6 +144,11 @@ const MUTATION_ATTEMPT_KEYS = new Set([
   'providerResourceId',
   'evidence',
 ]);
+const MUTATION_WITH_OBSERVATION_KEYS = new Set([
+  ...MUTATION_ATTEMPT_KEYS,
+  'observedCompute',
+]);
+const COMPUTE_OBSERVATION_KEYS = new Set(['instanceId', 'rootVolumeId']);
 const SSH_HOST_KEYS = new Set(['address', 'algorithm', 'fingerprint']);
 const ARTIFACT_KEYS = new Set([
   'artifactId',
@@ -439,6 +444,38 @@ function validateProviderIntent(value, valuePath) {
 }
 
 /**
+ * Partial EC2 inventory can constrain a launch, but cannot complete it.
+ * @param {unknown} value - IDs only, never a provider response.
+ * @returns {Readonly<Record<string, any>>} - Nonempty constraints.
+ */
+function validateAwsComputeObservation(value) {
+  const label = 'singleNodeDeploymentJournal.observedCompute';
+  const input = exactDataObject(value, COMPUTE_OBSERVATION_KEYS, label);
+  if (input.instanceId === null && input.rootVolumeId === null)
+    throw new Error(`${label} must contain a provider ID.`);
+  return Object.freeze({
+    instanceId:
+      input.instanceId === null
+        ? null
+        : canonicalProviderResourceId(
+            input.instanceId,
+            'aws',
+            'instance',
+            label,
+          ),
+    rootVolumeId:
+      input.rootVolumeId === null
+        ? null
+        : canonicalProviderResourceId(
+            input.rootVolumeId,
+            'aws',
+            'rootVolume',
+            label,
+          ),
+  });
+}
+
+/**
  * Canonicalize one per-role provider mutation fence.
  * @param {unknown} value - Candidate attempt.
  * @param {Readonly<Record<string, any>>} authority - Immutable authority.
@@ -446,7 +483,20 @@ function validateProviderIntent(value, valuePath) {
  * @returns {Readonly<Record<string, any>>} - Canonical attempt.
  */
 function validateMutationAttempt(value, authority, valuePath) {
-  const attempt = exactDataObject(value, MUTATION_ATTEMPT_KEYS, valuePath);
+  const attempt = exactOptionsObject(
+    value,
+    MUTATION_ATTEMPT_KEYS,
+    MUTATION_WITH_OBSERVATION_KEYS,
+    valuePath,
+  );
+  const observed = Object.hasOwn(attempt, 'observedCompute');
+  if (
+    observed &&
+    (attempt.provider !== 'aws' ||
+      attempt.role !== 'rootVolume' ||
+      attempt.state === 'succeeded')
+  )
+    throw new Error(`${valuePath} cannot hold an EC2 observation.`);
   if (
     (attempt.provider !== 'hetzner' && attempt.provider !== 'aws') ||
     attempt.provider !== authority.providerIntent.provider
@@ -512,6 +562,13 @@ function validateMutationAttempt(value, authority, valuePath) {
       state: attempt.state,
       providerResourceId,
       evidence,
+      ...(observed
+        ? {
+            observedCompute: validateAwsComputeObservation(
+              attempt.observedCompute,
+            ),
+          }
+        : {}),
     }),
   );
 }
@@ -1132,6 +1189,19 @@ function assertCoherentPayload(payload, valuePath) {
     payload.resources,
     providerAddressRole(provider),
   );
+  const observed = evidenceForRole(
+    payload.mutationAttempts,
+    'rootVolume',
+  )?.observedCompute;
+  if (
+    observed &&
+    (!resourceForRole(payload.resources, 'securityGroup') ||
+      (observed.instanceId !== null &&
+        addressResource &&
+        observed.instanceId !== addressResource.providerResourceId))
+  ) {
+    throw new Error(`${valuePath} conflicts with observed EC2 identity.`);
+  }
   if (
     provider === 'aws' &&
     (evidenceForRole(payload.mutationAttempts, 'instance') === null) !==
@@ -1865,9 +1935,10 @@ export function rejectSingleNodeDeploymentMutation(prior, value) {
     current.providerIntent.provider === 'aws' &&
     evidence.role === 'instance'
   ) {
+    const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
     if (
-      evidenceForRole(current.mutationAttempts, 'rootVolume')?.state !==
-        'prepared' ||
+      root?.state !== 'prepared' ||
+      root.observedCompute ||
       resourceForRole(current.resources, 'rootVolume') !== null
     ) {
       throw new Error(
@@ -1880,6 +1951,56 @@ export function rejectSingleNodeDeploymentMutation(prior, value) {
     mutationAttempts: current.mutationAttempts.filter(
       (/** @type {Record<string, any>} */ candidate) =>
         !roles.has(candidate.role),
+    ),
+  });
+}
+
+/**
+ * Bind the prepared launch to positive inventory before another read can fail.
+ * Keep both constraints on the root fence, the last role to resolve. Neither
+ * ID becomes a resource, deletion authority or proof of termination here.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} value - Monotonically extended ID constraints.
+ * @returns {Readonly<Record<string, any>>} - Current or successor.
+ */
+export function recordSingleNodeDeploymentAwsComputeObservation(prior, value) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
+  const observedCompute = validateAwsComputeObservation(value);
+  const before = root?.observedCompute;
+  // A previously stripped root mapping can reappear during destruction.
+  // Retain the new constraint for subsequent absence checks, never reopen
+  // the outcome or grant authority to delete the disk.
+  const lateMapping =
+    current.phase === 'destroying' &&
+    root?.state === 'absent' &&
+    observedCompute.instanceId ===
+      resourceForRole(current.resources, 'instance')?.providerResourceId &&
+    observedCompute.rootVolumeId !== null;
+  if (
+    current.providerIntent.provider !== 'aws' ||
+    !['provisioning', 'destroying'].includes(current.phase) ||
+    (!lateMapping &&
+      (root?.state !== 'prepared' ||
+        current.destroyAttempts.length ||
+        current.deletionRecords.length)) ||
+    (before?.instanceId && before.instanceId !== observedCompute.instanceId) ||
+    (before?.rootVolumeId &&
+      before.rootVolumeId !== observedCompute.rootVolumeId)
+  ) {
+    throw new Error(
+      'singleNodeDeploymentJournal cannot replace observed EC2 identity.',
+    );
+  }
+  if (
+    before?.instanceId === observedCompute.instanceId &&
+    before?.rootVolumeId === observedCompute.rootVolumeId
+  )
+    return current;
+  return successor(current, {
+    mutationAttempts: current.mutationAttempts.map(
+      (/** @type {Record<string, any>} */ attempt) =>
+        attempt === root ? { ...attempt, observedCompute } : attempt,
     ),
   });
 }
@@ -1963,12 +2084,21 @@ export function completeSingleNodeDeploymentMutation(prior, value) {
     );
   }
   const providerResourceId = providerRecord.providerResourceId;
+  const observed = attempt.observedCompute;
+  if (
+    observed &&
+    ((observed.rootVolumeId !== null &&
+      observed.rootVolumeId !== providerResourceId) ||
+      !resourceForRole(current.resources, 'instance'))
+  ) {
+    throw new Error(
+      'singleNodeDeploymentJournal cannot replace observed EC2 identity.',
+    );
+  }
+  const outcome = { ...attempt, state: 'succeeded', providerResourceId };
+  delete outcome.observedCompute;
   const completed = validateMutationAttempt(
-    {
-      ...attempt,
-      state: 'succeeded',
-      providerResourceId,
-    },
+    outcome,
     current,
     'singleNodeDeploymentJournal.mutationAttempt',
   );
@@ -2698,11 +2828,22 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
     } else if (
       !resourcesChanged &&
       changedAttempts.length === 1 &&
-      changedAttempts[0].state === 'absent'
+      changedAttempts[0].state === 'absent' &&
+      evidenceForRole(current.mutationAttempts, 'rootVolume')?.state ===
+        'prepared'
     ) {
       expected = recordSingleNodeDeploymentAbsentAwsRootVolume(
         current,
         changedAttempts[0].evidence,
+      );
+    } else if (
+      !resourcesChanged &&
+      changedAttempts.length === 1 &&
+      changedAttempts[0].observedCompute
+    ) {
+      expected = recordSingleNodeDeploymentAwsComputeObservation(
+        current,
+        changedAttempts[0].observedCompute,
       );
     } else if (!resourcesChanged) {
       expected = prepareSingleNodeDeploymentMutations(
@@ -3717,6 +3858,7 @@ export default {
   prepareSingleNodeDeploymentMutations,
   rejectSingleNodeDeploymentMutation,
   recordSingleNodeDeploymentAbsentAwsRootVolume,
+  recordSingleNodeDeploymentAwsComputeObservation,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentArtifact,
   recordSingleNodeDeploymentDeletion,

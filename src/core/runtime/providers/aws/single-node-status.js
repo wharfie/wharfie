@@ -618,6 +618,10 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
       const securityGroupDurable = durableResource(journal, 'securityGroup');
       const instanceDurable = durableResource(journal, 'instance');
       const rootVolumeDurable = durableResource(journal, 'rootVolume');
+      const rootAttempt = durableAttempt(journal, 'rootVolume');
+      const observed = rootAttempt?.observedCompute;
+      const pinnedInstanceId =
+        instanceDurable?.providerResourceId ?? observed?.instanceId ?? null;
       const securityGroup = await inspectSafely(
         ports.inspectSecurityGroup,
         {
@@ -652,21 +656,54 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
           {
             intent,
             securityGroupId,
-            storedResourceId: instanceDurable?.providerResourceId ?? null,
+            storedResourceId: pinnedInstanceId,
             api: authority.api,
           },
           normalizeInstance,
         );
       }
 
-      const instanceId =
-        instance.id ?? instanceDurable?.providerResourceId ?? null;
+      const instanceId = instance.id ?? pinnedInstanceId;
       const rootVolumeId =
         instance.rootVolumeId ?? rootVolumeDurable?.providerResourceId ?? null;
       /** @type {Readonly<Record<string, any>>} */
       let rootVolume;
-      const rootAttempt = durableAttempt(journal, 'rootVolume');
-      if (rootVolumeId === null) {
+      if (
+        rootVolumeId === null &&
+        observed?.rootVolumeId &&
+        instanceId !== null
+      ) {
+        // Check even a stripped mapping by its prior ID. A constraint alone
+        // cannot project an owned resource or a usable attachment.
+        rootVolume = await inspectSafely(
+          ports.inspectRootVolume,
+          {
+            intent,
+            instanceId,
+            rootVolumeId: observed.rootVolumeId,
+            api: authority.api,
+          },
+          (value) => {
+            const disk = normalizeRootVolume(value);
+            const blocked =
+              disk.state === 'conflict' ||
+              (instance.id !== null &&
+                instance.state === 'absent' &&
+                isPlainObject(value) &&
+                value.status !== 'deleting');
+            return Object.freeze({
+              id: null,
+              publicIpv4: null,
+              state:
+                disk.state === 'absent'
+                  ? 'absent'
+                  : blocked
+                    ? 'conflict'
+                    : 'settling',
+            });
+          },
+        );
+      } else if (rootVolumeId === null) {
         // A stripped tombstone, a refused launch or a group-only journal
         // supplies no mapping. Check independently for deployment residue.
         rootVolume = await inspectSafely(
@@ -676,6 +713,8 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
             if (!isPlainObject(slot)) throw new AwsSingleNodeStatusReadError();
             const settling =
               rootAttempt?.state === 'prepared' &&
+              (!observed?.rootVolumeId ||
+                observed.rootVolumeId === slot.volumeId) &&
               ['present', 'deleting'].includes(slot.status) &&
               (instanceId === null ||
                 slot.attachedInstanceId === null ||
@@ -716,6 +755,8 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
       if (
         instance.rootVolumeId !== null &&
         ((rootVolume.id !== null && instance.rootVolumeId !== rootVolume.id) ||
+          (observed?.rootVolumeId &&
+            observed.rootVolumeId !== instance.rootVolumeId) ||
           (rootVolumeDurable !== null &&
             instance.rootVolumeId !== rootVolumeDurable.providerResourceId))
       ) {
