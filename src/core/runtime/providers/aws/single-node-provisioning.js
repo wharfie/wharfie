@@ -6,10 +6,12 @@ import { sortCanonicalJsonValue } from '../../canonical-order.js';
 import { sha256Base64Url } from '../../content-id.js';
 import { assertManifestIsSecretFree } from '../../manifest-security.js';
 import { SINGLE_NODE_CLOUD_INIT_MAX_BYTES } from '../../single-node-cloud-init.js';
+import { classifyAwsLaunchRejection } from './launch-rejection.js';
 import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeEmptyRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,
@@ -46,7 +48,7 @@ const RESOURCE_ID_PATTERNS = Object.freeze({
   instance: /^i-[0-9a-f]{8,32}$/u,
   rootVolume: /^vol-[0-9a-f]{8,32}$/u,
 });
-const CONVERGE_KEYS = new Set([
+const MUTATION_KEYS = [
   'intent',
   'cloudInitBytes',
   'storedResourceIds',
@@ -54,7 +56,9 @@ const CONVERGE_KEYS = new Set([
   'api',
   'recordMutationAttempts',
   'recordResource',
-]);
+];
+const CONVERGE_KEYS = new Set([...MUTATION_KEYS, 'recordLaunchRejection']);
+const DESTROY_KEYS = new Set([...MUTATION_KEYS, 'recordAbsentRootVolume']);
 const VERIFY_KEYS = new Set([
   'intent',
   'storedResourceIds',
@@ -318,16 +322,21 @@ function snapshotApi(value, mutations) {
 
 /**
  * @param {Record<string, any>} input
+ * @param {'converge'|'destroy'} mode
  * @returns {Readonly<Record<string, Function>>}
  */
-function snapshotCallbacks(input) {
+function snapshotCallbacks(input, mode) {
+  const settlement =
+    mode === 'converge' ? 'recordLaunchRejection' : 'recordAbsentRootVolume';
   if (
     typeof input.recordMutationAttempts !== 'function' ||
+    typeof input[settlement] !== 'function' ||
     typeof input.recordResource !== 'function'
   ) {
     throw new TypeError('awsProvisioning callbacks must be functions.');
   }
   return Object.freeze({
+    [settlement]: input[settlement],
     recordMutationAttempts: input.recordMutationAttempts,
     recordResource: input.recordResource,
   });
@@ -340,7 +349,11 @@ function snapshotCallbacks(input) {
  * @returns {Readonly<Record<string, any>>}
  */
 function prepareMutationContext(value, mode) {
-  const input = exactDataObject(value, CONVERGE_KEYS, 'awsProvisioning');
+  const input = exactDataObject(
+    value,
+    mode === 'converge' ? CONVERGE_KEYS : DESTROY_KEYS,
+    'awsProvisioning',
+  );
   const intent = validateAwsSingleNodeProvisioningIntent(
     input.intent,
     'awsProvisioning.intent',
@@ -372,7 +385,7 @@ function prepareMutationContext(value, mode) {
       rootVolume: createAwsSingleNodeResourceIdentity(intent, 'rootVolume'),
     },
     api: snapshotApi(input.api, true),
-    callbacks: snapshotCallbacks(input),
+    callbacks: snapshotCallbacks(input, mode),
   });
 }
 
@@ -509,7 +522,8 @@ async function inspectSafely(inspect, value, stage) {
 }
 
 /**
- * Provider mutation responses and errors are hints only. Readback decides.
+ * A refusal concerns this request only. Success and ambiguous failures are
+ * hints; never adopt a response ID or expose a provider exception.
  * @param {Readonly<Record<string, Function>>} api
  * @param {string} method
  * @param {Readonly<Record<string, any>>} request
@@ -517,9 +531,11 @@ async function inspectSafely(inspect, value, stage) {
 async function issueMutationHint(api, method, request) {
   try {
     await Reflect.apply(api[method], undefined, [request]);
-  } catch {
-    // The operation may have committed before its response was lost.
+    return 'acknowledged';
+  } catch (error) {
+    if (method === 'runInstances') return classifyAwsLaunchRejection(error);
   }
+  return null;
 }
 
 /**
@@ -680,6 +696,18 @@ async function ensureSecurityGroup(context, budget) {
 }
 
 /**
+ * @param {Function} callback
+ * @param {Readonly<Record<string, any>>} attempt
+ */
+async function settleAttempt(callback, attempt) {
+  try {
+    await Reflect.apply(callback, undefined, [attempt]);
+  } catch {
+    throw new AwsSingleNodeProvisioningTransientError(attempt.role);
+  }
+}
+
+/**
  * @param {Readonly<Record<string, any>>} context
  * @param {Readonly<Record<string, Function>>} budget
  * @param {string} securityGroupId
@@ -688,6 +716,12 @@ async function ensureSecurityGroup(context, budget) {
 async function ensureCompute(context, budget, securityGroupId) {
   let instanceAttempt = context.storedMutationAttempts.instance;
   let rootVolumeAttempt = context.storedMutationAttempts.rootVolume;
+  let observedInstanceId = context.storedResourceIds.instance;
+  let observedVolumeId = context.storedResourceIds.rootVolume;
+  // A persisted fence may have been sent before the process died. No later
+  // refusal can tell us whether that request (or an earlier retry) committed.
+  let priorLaunchPossible = instanceAttempt !== null;
+  let launchReply = null;
   let runIssued = false;
   while (true) {
     budget.enter('instance');
@@ -696,7 +730,7 @@ async function ensureCompute(context, budget, securityGroupId) {
       {
         intent: context.intent,
         securityGroupId,
-        storedResourceId: context.storedResourceIds.instance,
+        storedResourceId: observedInstanceId,
         api: context.api,
       },
       'instance',
@@ -710,13 +744,50 @@ async function ensureCompute(context, budget, securityGroupId) {
         instance.status !== 'absent' ||
         instance.specStatus !== 'absent' ||
         instance.instanceId !== null ||
-        context.storedResourceIds.instance !== null ||
-        context.storedResourceIds.rootVolume !== null
+        observedVolumeId !== null
       ) {
         throw new AwsSingleNodeProvisioningConflictError('instance');
       }
-      if (context.mode === 'verify') {
+      // A previous destroy may have committed the owned instance ID just
+      // before its tombstone expired. Only a durable ID and empty exact-ID,
+      // token and deployment-volume reads qualify. Destruction checks again.
+      const expired =
+        context.mode === 'destroy' &&
+        context.storedResourceIds.instance !== null;
+      if (
+        context.mode === 'verify' ||
+        (observedInstanceId !== null && !expired)
+      ) {
         throw new AwsSingleNodeProvisioningConflictError('instance');
+      }
+      const emptySlot = await inspectSafely(
+        inspectAwsSingleNodeEmptyRootVolumeSlot,
+        { intent: context.intent, api: context.api },
+        'rootVolume',
+      );
+      if (emptySlot === null) {
+        await budget.pause('rootVolume');
+        continue;
+      }
+      if (expired) {
+        await settleAttempt(
+          context.callbacks.recordAbsentRootVolume,
+          rootVolumeAttempt,
+        );
+        return { instanceId: observedInstanceId, rootVolumeId: null };
+      }
+      if (launchReply !== null) {
+        // Acknowledgement is enough to stop issuing launches, never to
+        // establish an ID. A refused replay may still have a late first reply.
+        if (launchReply === 'acknowledged' || priorLaunchPossible) {
+          await budget.pause('instance');
+          continue;
+        }
+        await settleAttempt(
+          context.callbacks.recordLaunchRejection,
+          instanceAttempt,
+        );
+        throw launchReply;
       }
       if (instanceAttempt === null || rootVolumeAttempt === null) {
         if (instanceAttempt !== null || rootVolumeAttempt !== null) {
@@ -738,7 +809,7 @@ async function ensureCompute(context, budget, securityGroupId) {
         );
       }
       if (!runIssued) {
-        await issueMutationHint(
+        launchReply = await issueMutationHint(
           context.api,
           'runInstances',
           createAwsSingleNodeRunInstancesRequest({
@@ -750,6 +821,7 @@ async function ensureCompute(context, budget, securityGroupId) {
             cloudInitBytes: context.cloudInitBytes,
           }),
         );
+        if (launchReply === null) priorLaunchPossible = true;
         runIssued = true;
         continue;
       }
@@ -760,6 +832,7 @@ async function ensureCompute(context, budget, securityGroupId) {
     if (
       instance.ownershipStatus !== 'owned' ||
       typeof instance.instanceId !== 'string' ||
+      (launchReply instanceof Error && !priorLaunchPossible) ||
       instanceAttempt === null ||
       rootVolumeAttempt === null
     ) {
@@ -773,9 +846,10 @@ async function ensureCompute(context, budget, securityGroupId) {
     if (instanceId === null) {
       throw new AwsSingleNodeProvisioningConflictError('instance');
     }
-    if (context.mode === 'destroy') {
+    if (context.mode === 'destroy' && observedInstanceId === null) {
       await recordResource(context, 'instance', instanceId);
     }
+    observedInstanceId = instanceId;
     if (
       context.mode !== 'destroy' &&
       (instance.status === 'terminal' ||
@@ -786,25 +860,43 @@ async function ensureCompute(context, budget, securityGroupId) {
     ) {
       throw new AwsSingleNodeProvisioningConflictError('instance');
     }
+    const terminated =
+      context.mode === 'destroy' &&
+      instance.status === 'terminal' &&
+      instance.instanceState === 'terminated';
     if (
-      instance.rootVolumeId === null ||
-      (context.storedResourceIds.rootVolume !== null &&
-        instance.rootVolumeId !== context.storedResourceIds.rootVolume)
+      instance.rootVolumeId !== null &&
+      observedVolumeId !== null &&
+      instance.rootVolumeId !== observedVolumeId
     ) {
-      if (instance.rootVolumeId !== null) {
-        throw new AwsSingleNodeProvisioningConflictError('rootVolume');
-      }
+      throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+    }
+    if (instance.rootVolumeId === null && !terminated) {
       await budget.pause('rootVolume');
       continue;
     }
     const rootVolumeId = optionalResourceId(
-      instance.rootVolumeId,
+      instance.rootVolumeId ?? observedVolumeId,
       'rootVolume',
       'awsProvisioning.rootVolumeId',
     );
     if (rootVolumeId === null) {
-      throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+      const emptySlot = await inspectSafely(
+        inspectAwsSingleNodeEmptyRootVolumeSlot,
+        { intent: context.intent, api: context.api },
+        'rootVolume',
+      );
+      if (emptySlot === null) {
+        await budget.pause('rootVolume');
+        continue;
+      }
+      await settleAttempt(
+        context.callbacks.recordAbsentRootVolume,
+        rootVolumeAttempt,
+      );
+      return { instanceId, rootVolumeId: null };
     }
+    observedVolumeId = rootVolumeId;
     const rootVolume = await inspectSafely(
       inspectAwsSingleNodeRootVolume,
       {
@@ -827,6 +919,13 @@ async function ensureCompute(context, budget, securityGroupId) {
         context.storedResourceIds.rootVolume !== null
       ) {
         throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+      }
+      if (terminated) {
+        await settleAttempt(
+          context.callbacks.recordAbsentRootVolume,
+          rootVolumeAttempt,
+        );
+        return { instanceId, rootVolumeId: null };
       }
       await budget.pause('rootVolume');
       continue;

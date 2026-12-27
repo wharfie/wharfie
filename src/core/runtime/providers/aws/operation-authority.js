@@ -6,6 +6,7 @@ import {
   createAwsProviderScope,
   validateProviderScope,
 } from '../../deployment-provider-scope.js';
+import { classifyAwsLaunchRejection } from './launch-rejection.js';
 
 export const AWS_SINGLE_NODE_OPERATION_AUTHORITY_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_OPERATION_AUTHORITY_KIND =
@@ -389,7 +390,11 @@ export function createAwsSingleNodeOperationAuthorityFactory(dependencies) {
         assertOpen();
         try {
           return await Reflect.apply(ec2[method], undefined, [request]);
-        } catch {
+        } catch (error) {
+          if (method === 'runInstances') {
+            const refusal = classifyAwsLaunchRejection(error);
+            if (refusal !== null) throw refusal;
+          }
           throw new AwsSingleNodeOperationMutationError(method);
         }
       }

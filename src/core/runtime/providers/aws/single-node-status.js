@@ -517,6 +517,8 @@ function bindResource(journal, role, observed) {
       durable.publicIpv4 !== observed.publicIpv4)
   ) {
     state = 'conflict';
+  } else if (durable === null && attempt?.state === 'absent') {
+    state = observed.state === 'absent' ? 'absent' : 'conflict';
   } else if (durable === null && observed.state === 'absent') {
     state = attempt === null ? 'absent' : 'settling';
   } else if (

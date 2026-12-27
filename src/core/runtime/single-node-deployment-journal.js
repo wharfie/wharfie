@@ -457,10 +457,16 @@ function validateMutationAttempt(value, authority, valuePath) {
   if (!resourceRoles.has(attempt.role)) {
     throw new TypeError(`${valuePath}.role is unsupported.`);
   }
-  if (attempt.state !== 'prepared' && attempt.state !== 'succeeded') {
-    throw new TypeError(
-      `${valuePath}.state must be 'prepared' or 'succeeded'.`,
-    );
+  const absentRoot =
+    attempt.provider === 'aws' &&
+    attempt.role === 'rootVolume' &&
+    attempt.state === 'absent';
+  if (
+    !absentRoot &&
+    attempt.state !== 'prepared' &&
+    attempt.state !== 'succeeded'
+  ) {
+    throw new TypeError(`${valuePath}.state is invalid.`);
   }
   let providerResourceId = null;
   if (attempt.providerResourceId !== null) {
@@ -472,7 +478,7 @@ function validateMutationAttempt(value, authority, valuePath) {
     );
   }
   if (
-    (attempt.state === 'prepared' && providerResourceId !== null) ||
+    (attempt.state !== 'succeeded' && providerResourceId !== null) ||
     (attempt.state === 'succeeded' && providerResourceId === null)
   ) {
     throw new Error(`${valuePath} has inconsistent outcome evidence.`);
@@ -1135,6 +1141,17 @@ function assertCoherentPayload(payload, valuePath) {
       `${valuePath}.mutationAttempts must fence the AWS instance and root volume atomically.`,
     );
   }
+  if (
+    evidenceForRole(payload.mutationAttempts, 'rootVolume')?.state ===
+      'absent' &&
+    (!['destroying', 'destroyed'].includes(payload.phase) ||
+      !resourceForRole(payload.resources, 'instance') ||
+      !resourceForRole(payload.resources, 'securityGroup'))
+  ) {
+    throw new Error(
+      `${valuePath} absent AWS root requires destruction of a known instance.`,
+    );
+  }
   for (const resource of payload.resources) {
     const attempt =
       payload.mutationAttempts.find(
@@ -1792,7 +1809,7 @@ export function prepareSingleNodeDeploymentMutation(prior, value) {
 }
 
 /**
- * Resolve one prepared mutation as a provider-confirmed rejection. Removing
+ * Resolve one prepared request as a provider-confirmed rejection. Removing
  * the current fence is safe only when the provider returned a definite
  * non-commit response; ambiguous outcomes must remain prepared for inventory
  * recovery. The prior generation retains the rejected attempt in the durable
@@ -1841,10 +1858,67 @@ export function rejectSingleNodeDeploymentMutation(prior, value) {
       'singleNodeDeploymentJournal cannot reject a mutation with resource evidence.',
     );
   }
+  // RunInstances prepares two roles for one request. Its instance evidence
+  // identifies the request; never release half the pair or a completed role.
+  const roles = new Set([evidence.role]);
+  if (
+    current.providerIntent.provider === 'aws' &&
+    evidence.role === 'instance'
+  ) {
+    if (
+      evidenceForRole(current.mutationAttempts, 'rootVolume')?.state !==
+        'prepared' ||
+      resourceForRole(current.resources, 'rootVolume') !== null
+    ) {
+      throw new Error(
+        'singleNodeDeploymentJournal cannot reject resolved compute.',
+      );
+    }
+    roles.add('rootVolume');
+  }
   return successor(current, {
     mutationAttempts: current.mutationAttempts.filter(
       (/** @type {Record<string, any>} */ candidate) =>
-        candidate.role !== evidence.role,
+        !roles.has(candidate.role),
+    ),
+  });
+}
+
+/**
+ * Resolve an unrecorded AWS root after a terminated instance and independent
+ * volume absence were verified. Never invent an ID or grant deletion rights.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} value - Exact prepared root fence.
+ * @returns {Readonly<Record<string, any>>} - Destroy-only successor.
+ */
+export function recordSingleNodeDeploymentAbsentAwsRootVolume(prior, value) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
+  if (
+    current.providerIntent.provider !== 'aws' ||
+    current.phase !== 'destroying' ||
+    root?.state !== 'prepared' ||
+    resourceForRole(current.resources, 'instance')?.state !== 'present' ||
+    resourceForRole(current.resources, 'securityGroup')?.state !== 'present' ||
+    current.destroyAttempts.length !== 0 ||
+    current.deletionRecords.length !== 0 ||
+    JSON.stringify(root.evidence) !==
+      JSON.stringify(
+        validateAwsProvisioningMutationAttempt(
+          value,
+          current.providerIntent.intent,
+          'rootVolume',
+        ),
+      )
+  ) {
+    throw new Error(
+      'singleNodeDeploymentJournal cannot settle an unverified AWS root.',
+    );
+  }
+  return successor(current, {
+    mutationAttempts: current.mutationAttempts.map(
+      (/** @type {Record<string, any>} */ attempt) =>
+        attempt === root ? { ...attempt, state: 'absent' } : attempt,
     ),
   });
 }
@@ -1883,7 +1957,7 @@ export function completeSingleNodeDeploymentMutation(prior, value) {
       (/** @type {Record<string, any>} */ candidate) =>
         candidate.role === providerRecord.role,
     ) || null;
-  if (attempt === null) {
+  if (attempt === null || attempt.state === 'absent') {
     throw new Error(
       'singleNodeDeploymentJournal mutation was not durably prepared.',
     );
@@ -2606,7 +2680,11 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
     );
     if (
       changedAttempts.length === 0 &&
-      removedAttempts.length === 1 &&
+      (removedAttempts.length === 1 ||
+        (current.providerIntent.provider === 'aws' &&
+          removedAttempts.length === 2 &&
+          removedAttempts[0].role === 'instance' &&
+          removedAttempts[1].role === 'rootVolume')) &&
       !resourcesChanged
     ) {
       expected = rejectSingleNodeDeploymentMutation(
@@ -2616,6 +2694,15 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
     } else if (changedAttempts.length === 0 || removedAttempts.length !== 0) {
       throw new Error(
         'singleNodeDeploymentJournal successor must change a nonempty mutation batch.',
+      );
+    } else if (
+      !resourcesChanged &&
+      changedAttempts.length === 1 &&
+      changedAttempts[0].state === 'absent'
+    ) {
+      expected = recordSingleNodeDeploymentAbsentAwsRootVolume(
+        current,
+        changedAttempts[0].evidence,
       );
     } else if (!resourcesChanged) {
       expected = prepareSingleNodeDeploymentMutations(
@@ -3629,6 +3716,7 @@ export default {
   prepareSingleNodeDeploymentMutation,
   prepareSingleNodeDeploymentMutations,
   rejectSingleNodeDeploymentMutation,
+  recordSingleNodeDeploymentAbsentAwsRootVolume,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentArtifact,
   recordSingleNodeDeploymentDeletion,

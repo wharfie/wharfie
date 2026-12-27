@@ -9,6 +9,7 @@ import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeEmptyRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,
@@ -525,6 +526,7 @@ function instanceIsAbsent(observation) {
  * @param {Readonly<Record<string, any>>} intent
  * @param {string|null} id
  * @param {string|null} securityGroupId
+ * @param {boolean} unrecordedRoot
  * @param {Readonly<Record<string, any>>|null} storedAttempt
  * @param {Readonly<Record<string, any>>|null} storedDeletion
  * @param {Readonly<Record<string, Function>>} api
@@ -537,6 +539,7 @@ async function destroyInstance(
   intent,
   id,
   securityGroupId,
+  unrecordedRoot,
   storedAttempt,
   storedDeletion,
   api,
@@ -565,6 +568,46 @@ async function destroyInstance(
     budget,
     timing,
   );
+  if (unrecordedRoot) {
+    // The only valid instance without a root ID is a recovered tombstone.
+    // Recheck both slots on restart before accepting any deletion evidence.
+    if (
+      observation.status !== 'absent' &&
+      observation.instanceState !== 'terminated'
+    ) {
+      throw new AwsSingleNodeDestructionConflictError(
+        'instance',
+        'resource-reappeared',
+      );
+    }
+    const root =
+      observation.rootVolumeId === null
+        ? await inspectBounded(
+            'rootVolume',
+            inspectAwsSingleNodeEmptyRootVolumeSlot,
+            deepFreeze({ intent, api }),
+            budget,
+            timing,
+          )
+        : await inspectBounded(
+            'rootVolume',
+            inspectAwsSingleNodeRootVolume,
+            deepFreeze({
+              intent,
+              api,
+              instanceId: id,
+              rootVolumeId: observation.rootVolumeId,
+            }),
+            budget,
+            timing,
+          );
+    if (root.status !== 'absent') {
+      throw new AwsSingleNodeDestructionConflictError(
+        'rootVolume',
+        'resource-reappeared',
+      );
+    }
+  }
   if (!instanceIsAbsent(observation)) {
     assertOwnedObservation('instance', observation, id, 'instanceId');
   }
@@ -935,6 +978,7 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
       intent,
       ids.instance,
       ids.securityGroup,
+      ids.rootVolume === null,
       attempts.instance,
       deletions.instance,
       api,

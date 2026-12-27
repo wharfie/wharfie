@@ -951,6 +951,33 @@ describe('AWS single-node instance evidence', () => {
     expect(describeInstances).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { State: { Name: 'running' } },
+    { State: { Name: 'terminated' }, BlockDeviceMappings: [{}] },
+    { State: { Name: 'terminated' }, SubnetId: 'subnet-11111111111111111' },
+    { State: { Name: 'terminated' }, ClientToken: 'wrong' },
+  ])(
+    'rejects a conflicting second tombstone observation %j',
+    async (second) => {
+      const describeInstances = jest.fn(async () => ({
+        Reservations: [reservation(second)],
+      }));
+      describeInstances.mockResolvedValueOnce({
+        Reservations: [
+          reservation({
+            State: { Name: 'terminated' },
+            BlockDeviceMappings: [],
+          }),
+        ],
+      });
+      await expect(
+        inspectAwsSingleNodeInstance(
+          instanceInput(makeEvidenceApi({ describeInstances })),
+        ),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    },
+  );
+
   it('returns owned spec conflict for launch drift and nonstandard CPU credits', async () => {
     const drifted = reservation({
       KeyName: 'unexpected-key',

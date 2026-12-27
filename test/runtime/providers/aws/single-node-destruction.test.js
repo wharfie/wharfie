@@ -35,6 +35,7 @@ jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeEmptyRootVolumeSlot: inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,

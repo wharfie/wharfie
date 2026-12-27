@@ -15,6 +15,7 @@ import {
   getSingleNodeDeploymentProvisioningRecoveryState,
   prepareSingleNodeDeploymentDestruction,
   prepareSingleNodeDeploymentMutations,
+  recordSingleNodeDeploymentAbsentAwsRootVolume,
   recordSingleNodeDeploymentDeletion,
   validateSingleNodeDeploymentJournal,
 } from '../../single-node-deployment-journal.js';
@@ -659,6 +660,20 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
                 await commit(
                   prepareSingleNodeDeploymentMutations(journal, attempts),
                 );
+              },
+              recordAbsentRootVolume: async (
+                /** @type {unknown} */ attempt,
+              ) => {
+                const destroying =
+                  journal.phase === 'destroying'
+                    ? journal
+                    : advanceSingleNodeDeploymentJournal(journal, 'destroying');
+                const settled = recordSingleNodeDeploymentAbsentAwsRootVolume(
+                  destroying,
+                  attempt,
+                );
+                await commit(destroying);
+                await commit(settled);
               },
               recordResource: async (/** @type {unknown} */ resourceRecord) => {
                 await commit(

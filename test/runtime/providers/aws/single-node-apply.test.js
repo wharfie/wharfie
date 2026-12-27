@@ -383,7 +383,7 @@ function activationEvidence(desired, incarnationId, sshIdentity) {
 
 /**
  * @typedef {'securityGroupPrepared'|'computePrepared'} CrashStage
- * @typedef {{crashStage?: CrashStage, operationAccountId?: string}} HarnessOptions
+ * @typedef {{crashStage?: CrashStage, operationAccountId?: string, refuseLaunch?: boolean}} HarnessOptions
  */
 
 /**
@@ -619,6 +619,10 @@ async function makeHarness(options = {}) {
         if (options.crashStage === 'computePrepared' && convergeCalls === 1) {
           throw new Error('injected crash after atomic compute prepare');
         }
+        if (options.refuseLaunch && convergeCalls === 1) {
+          await value.recordLaunchRejection(instanceAttempt);
+          throw new Error('injected launch refusal');
+        }
       }
       if (value.storedResourceIds.instance === null) {
         events.push('resource-instance');
@@ -830,6 +834,28 @@ describe('AWS single-node apply coordinator', () => {
     expect(harness.dependencies.randomBytes).toHaveBeenCalledTimes(1);
     expect(second.close).toHaveBeenCalledTimes(1);
     expect(harness.release).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a refused launch using the same group and a new paired fence', async () => {
+    const harness = await makeHarness({ refuseLaunch: true });
+    const coordinator = createAwsSingleNodeApplyCoordinator(
+      harness.dependencies,
+    );
+    await expect(
+      coordinator.apply(makeSourceRequest(harness.fixture).request),
+    ).rejects.toThrow('injected launch refusal');
+    expect(harness.getJournal()).toMatchObject({
+      phase: 'provisioning',
+      mutationAttempts: [{ role: 'securityGroup', state: 'succeeded' }],
+    });
+    await expect(
+      coordinator.apply(makeSourceRequest(harness.fixture).request),
+    ).resolves.toMatchObject({ status: 'active' });
+    expect(harness.mutationBatches).toEqual([
+      ['securityGroup'],
+      ['instance', 'rootVolume'],
+      ['instance', 'rootVolume'],
+    ]);
   });
 
   it('resumes the atomic prepared instance and root-volume create', async () => {

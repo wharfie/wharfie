@@ -24,6 +24,7 @@ import {
   getSingleNodeDeploymentProvisioningRecoveryState,
   getSingleNodeDeploymentReleaseTransition,
   prepareSingleNodeDeploymentMutations,
+  rejectSingleNodeDeploymentMutation,
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   recordSingleNodeDeploymentTransitionActivation,
@@ -39,6 +40,7 @@ import { acquireSingleNodeDeploymentOperationLock } from '../../single-node-depl
 import { validateProviderScope } from '../../deployment-provider-scope.js';
 import { createAwsSingleNodeReadAuthority } from './authority.js';
 import { createAwsSingleNodeOperationAuthority } from './operation-authority.js';
+import { validateAwsProvisioningMutationAttempt } from './single-node-journal-evidence.js';
 import {
   convergeAwsSingleNodeProvisioning,
   verifyAwsSingleNodeProvisioning,
@@ -954,6 +956,21 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
                     currentJournal,
                     attempts,
                   ),
+                );
+              },
+              recordLaunchRejection: async (/** @type {unknown} */ attempt) => {
+                if (recovery.storedMutationAttempts.instance !== null) {
+                  throw new Error(
+                    'Cannot reject a previously fenced EC2 launch.',
+                  );
+                }
+                const launch = validateAwsProvisioningMutationAttempt(
+                  attempt,
+                  providerIntent,
+                  'instance',
+                );
+                await commit(
+                  rejectSingleNodeDeploymentMutation(currentJournal, launch),
                 );
               },
               recordResource: async (/** @type {unknown} */ resourceRecord) => {

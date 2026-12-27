@@ -209,6 +209,63 @@ describe('AWS single-node operation authority', () => {
     await authority.close();
   });
 
+  it.each([
+    ['VcpuLimitExceeded', 400],
+    ['UnauthorizedOperation', 403],
+  ])(
+    'passes only a safe %s refusal for a single launch attempt',
+    async (name, httpStatusCode) => {
+      const harness = makeHarness();
+      const authority = await harness.open({ region: REGION });
+      const error = Object.assign(new Error('provider-secret'), {
+        name,
+        $metadata: {
+          httpStatusCode,
+          attempts: 1,
+          requestId: 'provider-secret',
+        },
+      });
+      harness.ec2.runInstances.mockRejectedValue(error);
+      harness.ec2.deleteVolume.mockRejectedValue(error);
+      const rejected = await authority.api
+        .runInstances({})
+        .catch((/** @type {Error} */ failure) => failure);
+      expect(rejected).toMatchObject({
+        code: 'AWS_SINGLE_NODE_LAUNCH_REJECTED',
+        reason: name,
+      });
+      expect(rejected.message).toContain(name);
+      expect(rejected).not.toHaveProperty('cause');
+      expect(JSON.stringify(rejected)).not.toContain('provider-secret');
+      await expect(authority.api.deleteVolume({})).rejects.toBeInstanceOf(
+        AwsSingleNodeOperationMutationError,
+      );
+    },
+  );
+
+  it.each([
+    { name: 'VcpuLimitExceeded' },
+    { name: 'VcpuLimitExceeded', $metadata: { httpStatusCode: 500 } },
+    {
+      name: 'VcpuLimitExceeded',
+      $metadata: { httpStatusCode: 400 },
+      $fault: 'server',
+    },
+    {
+      name: 'UnauthorizedOperation',
+      $metadata: { httpStatusCode: 403, attempts: 2 },
+    },
+    { name: 'IdempotentParameterMismatch', $metadata: { httpStatusCode: 400 } },
+    { name: 'RequestLimitExceeded', $metadata: { httpStatusCode: 400 } },
+  ])('preserves ambiguity for %j', async (error) => {
+    const harness = makeHarness();
+    const authority = await harness.open({ region: REGION });
+    harness.ec2.runInstances.mockRejectedValue(error);
+    await expect(authority.api.runInstances({})).rejects.toBeInstanceOf(
+      AwsSingleNodeOperationMutationError,
+    );
+  });
+
   it('sanitizes read and mutation SDK failures without retaining causes', async () => {
     const sentinel = 'raw-ec2-secret-sentinel';
     const harness = makeHarness();

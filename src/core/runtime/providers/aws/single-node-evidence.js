@@ -6,6 +6,7 @@ import {
   compareCanonicalStrings,
   sortCanonicalJsonValue,
 } from '../../canonical-order.js';
+import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   createAwsSingleNodeResourceIdentity,
@@ -44,6 +45,7 @@ const ROOT_VOLUME_INPUT_KEYS = new Set([
   'rootVolumeId',
   'api',
 ]);
+const EMPTY_ROOT_SLOT_INPUT_KEYS = new Set(['intent', 'api']);
 const IP_PERMISSION_KEYS = new Set([
   'IpProtocol',
   'FromPort',
@@ -66,14 +68,6 @@ const ACTIVE_INSTANCE_STATES = new Set([
   'stopped',
 ]);
 const TERMINAL_INSTANCE_STATES = new Set(['shutting-down', 'terminated']);
-const ALL_INSTANCE_STATES = Object.freeze([
-  'pending',
-  'running',
-  'shutting-down',
-  'stopping',
-  'stopped',
-  'terminated',
-]);
 const INSTANCE_ATTRIBUTE_VALUE_KEYS = new Set(['Value']);
 const INSTANCE_ATTRIBUTE_SPECS = Object.freeze([
   Object.freeze({
@@ -1070,30 +1064,29 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
   const clientToken = createAwsSingleNodeRunInstancesClientToken(intent);
   const spec = intent.plan.providerSpec;
   const budget = createReadBudget();
+  // EC2 can strip the subnet from a terminated instance. Discover by token
+  // across the region and check subnet, account, state and tags locally.
   const natural = await readAllInstances(
     api,
     {
-      Filters: [
-        { Name: 'client-token', Values: [clientToken] },
-        { Name: 'subnet-id', Values: [spec.subnet.subnetId] },
-        { Name: 'instance-state-name', Values: ALL_INSTANCE_STATES },
-      ],
+      Filters: [{ Name: 'client-token', Values: [clientToken] }],
       MaxResults: 1000,
     },
     budget,
   );
-  const stored =
-    storedId === null
-      ? []
-      : await readAllInstances(
-          api,
-          {
-            Filters: [{ Name: 'instance-id', Values: [storedId] }],
-            MaxResults: 1000,
-          },
-          budget,
-        );
-  for (const record of [...natural, ...stored]) {
+  const stored = await readAllInstances(
+    api,
+    {
+      Filters:
+        storedId === null
+          ? ownershipFilters(identity)
+          : [{ Name: 'instance-id', Values: [storedId] }],
+      MaxResults: 1000,
+    },
+    budget,
+  );
+  const observations = [...natural, ...stored];
+  for (const record of observations) {
     assertInstanceIdentity(record, intent, identity, clientToken, storedId);
   }
   const records = unionInstances([natural, stored]);
@@ -1130,6 +1123,26 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
     terminal,
   );
   const root = inspectRootMapping(instance, spec);
+  for (const { instance: candidate } of observations) {
+    // A stripped mapping and a contradictory mapping are not interchangeable.
+    // Neither read may mask a live instance or a different mapped disk.
+    const candidateState = candidate.State?.Name;
+    if ((candidateState === 'terminated') !== (state === 'terminated')) {
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
+    if (!terminal) continue;
+    const mappings = candidate.BlockDeviceMappings;
+    if (
+      inspectRootMapping(candidate, spec).rootVolumeId !== root.rootVolumeId ||
+      (mappings !== undefined &&
+        (!Array.isArray(mappings) ||
+          (mappings.length > 0 &&
+            (root.rootVolumeId === null ||
+              mappings[0].DeviceName !== spec.image.rootDeviceName))))
+    ) {
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
+  }
   const attributes = terminal
     ? { conflict: false, incomplete: true }
     : await inspectInstanceAttributes(api, instance.InstanceId, budget);
@@ -1235,6 +1248,54 @@ function inspectVolumeAttachment(attachment, instanceId, volumeId, deviceName) {
 }
 
 /**
+ * @param {Readonly<Record<string, any>>} identity
+ */
+function ownershipFilters(identity) {
+  return identity.tags.map(
+    (/** @type {{Key: string, Value: string}} */ tag) => ({
+      Name: `tag:${tag.Key}`,
+      Values: [tag.Value],
+    }),
+  );
+}
+
+/**
+ * @param {readonly Record<string, any>[]} filters
+ * @param {Readonly<Record<string, Function>>} api
+ * @param {{pages: number, records: number}} budget
+ */
+async function readRootVolumeSlot(filters, api, budget) {
+  return await readAllFlat(
+    api,
+    'describeVolumes',
+    { Filters: filters, MaxResults: 500 },
+    'Volumes',
+    'VolumeId',
+    VOLUME_ID_PATTERN,
+    budget,
+  );
+}
+
+/**
+ * Without a mapping no volume can be adopted or deleted. Any match blocks
+ * declaring the slot empty, including one otherwise perfectly tagged volume.
+ * @param {unknown} value
+ */
+export async function inspectAwsSingleNodeEmptyRootVolumeSlot(value) {
+  const input = exactDataObject(value, EMPTY_ROOT_SLOT_INPUT_KEYS);
+  const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
+  const volumes = await readRootVolumeSlot(
+    getAwsSingleNodeDeploymentInventoryFilters(
+      intent.plan.deploymentInstanceId,
+    ),
+    snapshotReadApi(input.api),
+    createReadBudget(),
+  );
+  if (volumes.length !== 0) throw new AwsSingleNodeEvidenceConflictError();
+  return Object.freeze({ status: 'absent' });
+}
+
+/**
  * @param {Readonly<Record<string, any>>} intent
  * @param {string} instanceId
  * @param {string} volumeId
@@ -1244,21 +1305,9 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
   const identity = createAwsSingleNodeResourceIdentity(intent, 'rootVolume');
   const spec = intent.plan.providerSpec;
   const budget = createReadBudget();
-  const natural = await readAllFlat(
+  const natural = await readRootVolumeSlot(
+    ownershipFilters(identity),
     api,
-    'describeVolumes',
-    {
-      Filters: identity.tags.map(
-        (/** @type {{Key: string, Value: string}} */ tag) => ({
-          Name: `tag:${tag.Key}`,
-          Values: [tag.Value],
-        }),
-      ),
-      MaxResults: 500,
-    },
-    'Volumes',
-    'VolumeId',
-    VOLUME_ID_PATTERN,
     budget,
   );
   const mapped = await readAllFlat(
@@ -1397,6 +1446,7 @@ export default {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeEmptyRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,
