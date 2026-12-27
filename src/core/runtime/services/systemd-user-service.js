@@ -348,7 +348,22 @@ export function validateSystemdUserServiceInstallation(
   label = 'systemd user service installation',
 ) {
   const installation = cloneJsonObject(value, label);
-  assertExactKeys(installation, INSTALLATION_KEYS, label);
+  const restoring = Object.hasOwn(installation, 'pausedRestore');
+  assertExactKeys(
+    installation,
+    restoring
+      ? new Set([...INSTALLATION_KEYS, 'pausedRestore'])
+      : INSTALLATION_KEYS,
+    label,
+  );
+  if (
+    restoring &&
+    (installation.state !== 'installed' ||
+      typeof installation.pausedRestore !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(installation.pausedRestore))
+  ) {
+    throw new TypeError(`${label}.pausedRestore is invalid.`);
+  }
   if (installation.schemaVersion !== SYSTEMD_USER_SERVICE_SCHEMA_VERSION) {
     throw new TypeError(`${label}.schemaVersion must be 1.`);
   }
@@ -437,11 +452,12 @@ export function validateSystemdUserServiceInstallation(
     previous,
     installedAt,
     updatedAt,
+    ...(restoring ? { pausedRestore: installation.pausedRestore } : {}),
   });
 }
 
 /**
- * @param {{layout: unknown, uid: number, current: unknown, previous?: unknown, state?: 'installed'|'uninstalled', installedAt: number, updatedAt: number}} input - Installation fields.
+ * @param {{layout: unknown, uid: number, current: unknown, previous?: unknown, state?: 'installed'|'uninstalled', installedAt: number, updatedAt: number, pausedRestore?: string}} input - Installation fields.
  * @returns {Readonly<Record<string, any>>} - Strict installation record.
  */
 export function createSystemdUserServiceInstallation(input) {
@@ -456,6 +472,7 @@ export function createSystemdUserServiceInstallation(input) {
     layout,
     current: input.current,
     previous: input.previous ?? null,
+    ...(input.pausedRestore ? { pausedRestore: input.pausedRestore } : {}),
     installedAt: input.installedAt,
     updatedAt: input.updatedAt,
   });

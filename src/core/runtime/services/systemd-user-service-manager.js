@@ -4582,6 +4582,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       current: releases.current,
       ...(releases.previous ? { previous: releases.previous } : {}),
       state: 'installed',
+      pausedRestore: projection.pausedRestore,
       installedAt: existing?.installedAt ?? releases.current.installedAt,
       updatedAt: Math.max(
         existing?.updatedAt ?? releases.current.installedAt,
@@ -5066,6 +5067,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @property {{listRuns: Function, getRun: Function}} ledger - Verified run directory.
    * @property {{db: import('../../lib/db/base.js').DBClient, tableName: string}} control - Routed activation access.
    * @property {boolean} draining - A managed admission handoff remains closed.
+   * @property {string | undefined} pausedRestore - Exact interrupted cold installation, if any.
    * @property {string | null} pinnedRevision - Local admission pinned revision, if any.
    * @property {() => Promise<void>} suspendControl - Release the store, retaining the operation lock.
    */
@@ -5158,6 +5160,7 @@ export function createSystemdUserServiceOperator(options = {}) {
             control,
           ).get({ appId: context.pair.runtime.appId });
           const draining = hasPendingServiceDrain(admission);
+          let pausedRestore;
           if (draining && !runtimeOptions.allowDrain) {
             throw new Error(
               'A service drain is pending. Retry service update --drain from its exact target.',
@@ -5177,17 +5180,52 @@ export function createSystemdUserServiceOperator(options = {}) {
               runtimeOptions.manualHandoff || runtimeOptions.install
                 ? await activation.get({ appId: context.pair.runtime.appId })
                 : null;
-            // A cold restore has no receipt. Install may supply only the
-            // selected or retained bytes and must leave the manual pause intact.
-            const restoring =
+            // A cold restore starts without a receipt. Keep a retry fence in
+            // the receipt until health is proven, bound to this selection and
+            // pause watermark (which survives adoption by a new resident).
+            if (
               runtimeOptions.install &&
               active?.phase === LocalApplicationActivationPhase.ACTIVE &&
-              active.selected?.revisionId === pause?.revisionId &&
-              [active.selected, active.rollbackCandidate].some(
-                (release) =>
-                  release?.revisionId === context.pair.runtime.revisionId,
-              ) &&
-              !(await lstatIfPresent(fsOps, context.layout.installationPath));
+              pause &&
+              active.selected?.revisionId === pause.revisionId
+            ) {
+              const installation = await readInstallation(
+                context.layout,
+                context.uid,
+                context.filesystemUid,
+                context.pair.runtime.target,
+              );
+              const fence = createHash('sha256')
+                .update(
+                  JSON.stringify([
+                    active.appId,
+                    active.recordVersion,
+                    active.selectionGeneration,
+                    pause.watermarkId,
+                  ]),
+                )
+                .digest('hex');
+              const invoking = {
+                artifactId: (await inspectBytes(artifactPath)).artifactId,
+                revisionId: context.pair.runtime.revisionId,
+              };
+              if (
+                !installation
+                  ? hasSameReleaseReference(active.selected, invoking) ||
+                    hasSameReleaseReference(active.rollbackCandidate, invoking)
+                  : installation.pausedRestore === fence &&
+                    hasSameReleaseReference(active.selected, invoking) &&
+                    hasSameReleaseReference(
+                      active.selected,
+                      installation.current,
+                    ) &&
+                    hasSameReleaseReference(
+                      active.rollbackCandidate,
+                      installation.previous,
+                    )
+              )
+                pausedRestore = fence;
+            }
             const source =
               active?.transition?.action === 'update'
                 ? active.transition.source
@@ -5197,7 +5235,7 @@ export function createSystemdUserServiceOperator(options = {}) {
                   : null;
             if (
               !runtimeOptions.reportPausedDrain &&
-              !restoring &&
+              !pausedRestore &&
               (!source || source.revisionId !== pause?.revisionId)
             ) {
               throw new Error(
@@ -5236,6 +5274,7 @@ export function createSystemdUserServiceOperator(options = {}) {
             control,
             ledger,
             draining,
+            pausedRestore,
             pinnedRevision: pinned,
             suspendControl: suspend,
           });
@@ -5581,6 +5620,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       destination: 'target',
       action: 'install',
       transitionId: null,
+      pausedRestore: runtime.pausedRestore,
     });
     const physical = await inspectPhysicalSelectionRepair(context, projection);
     let needsRepair = physical.needsRepair;
@@ -5912,7 +5952,34 @@ export function createSystemdUserServiceOperator(options = {}) {
             target,
           });
         }
-        return await createActivationReceipt(context, result, 'install');
+        const receipt = await createActivationReceipt(
+          context,
+          result,
+          'install',
+        );
+        if (runtime.pausedRestore && receipt.health === 'healthy') {
+          const installation = await readInstallation(
+            context.layout,
+            context.uid,
+            context.filesystemUid,
+            context.pair.runtime.target,
+          );
+          if (installation?.pausedRestore !== runtime.pausedRestore)
+            throw new Error(
+              'Paused restore receipt changed before completion.',
+            );
+          const completed = { ...installation };
+          delete completed.pausedRestore;
+          await writeFileAtomic({
+            fsOps,
+            filePath: context.layout.installationPath,
+            contents: `${JSON.stringify(completed, null, 2)}\n`,
+            mode: 0o600,
+            token: createToken(),
+            uid: context.filesystemUid,
+          });
+        }
+        return receipt;
       },
       { preflightFirstInstall: true, install: true },
     );

@@ -644,19 +644,12 @@ async function drainedPair() {
     });
     try {
       const authority = createCoordinatorAuthority(control);
-      const prior = await authority.get({ appId: APP_ID });
       const acquisition = {
         appId: APP_ID,
         coordinatorId: sessionId,
         requestId: `acquire:${sessionId}`,
       };
-      const acquired = prior
-        ? await authority.takeover({
-            ...acquisition,
-            observedAuthority: prior,
-            confirmAuthorityReplacement: true,
-          })
-        : await authority.acquire(acquisition);
+      const acquired = await authority.acquire(acquisition);
       const ledger = createExecutionLedger({
         ...control,
         payloadStore: createLocalExecutionPayloadStore({
@@ -677,6 +670,10 @@ async function drainedPair() {
         request,
         requestId: admissionRequestId(request),
         now: () => harness.state.now,
+      });
+      await authority.release({
+        authority: acquired.authority,
+        requestId: `release:${sessionId}`,
       });
       if (faults.afterPause && request.action === 'pause')
         throw new Error('after pause');
@@ -3095,20 +3092,11 @@ describe('systemd user service manager', () => {
         claimedAt: harness.state.now,
       })
     ).ownership;
-    const priorAuthority = await authorityStore.get({ appId: APP_ID });
-    const acquired = priorAuthority
-      ? await authorityStore.takeover({
-          appId: APP_ID,
-          coordinatorId: sessionId,
-          requestId: `takeover:${sessionId}`,
-          observedAuthority: priorAuthority,
-          confirmAuthorityReplacement: true,
-        })
-      : await authorityStore.acquire({
-          appId: APP_ID,
-          coordinatorId: sessionId,
-          requestId: `acquire:${sessionId}`,
-        });
+    const acquired = await authorityStore.acquire({
+      appId: APP_ID,
+      coordinatorId: sessionId,
+      requestId: `acquire:${sessionId}`,
+    });
     const ledger = createExecutionLedger({
       ...control,
       payloadStore: createLocalExecutionPayloadStore({
@@ -3118,7 +3106,7 @@ describe('systemd user service manager', () => {
     }).bindCoordinatorAuthority(acquired.authority);
     const pair = pairsByRevision.get(request.revisionId);
     if (!pair) throw new Error(`Missing test pair for ${request.revisionId}`);
-    return await changeLocalAdmission({
+    const result = await changeLocalAdmission({
       ledger,
       controlContext: control,
       execution: {
@@ -3135,6 +3123,11 @@ describe('systemd user service manager', () => {
       requestId: admissionRequestId(request),
       now: () => harness.state.now,
     });
+    await authorityStore.release({
+      authority: acquired.authority,
+      requestId: `release:${sessionId}`,
+    });
+    return result;
   }
 
   it('degrades status, blocks lifecycle mutations, and preserves diagnostics while a service drain remains half closed', async () => {
@@ -6037,9 +6030,10 @@ describe('systemd user service manager', () => {
     expect(harness.state.active).toBe(false);
   });
 
-  it.each([true, false])(
-    'can stage a different rollback revision without moving the restored admission pin (paused: %s)',
-    async (paused) => {
+  it.each(['open', 'paused', 'reload', 'before-start', 'lost-start'])(
+    'stages the rollback peer and recovers cold installation without moving the admission pin (%s)',
+    async (fault) => {
+      const paused = fault !== 'open';
       const { createCoordinatorAuthority } =
         await import('../../../src/core/lib/db/tables/coordinator-authority.js');
       const { createCoordinatorQuiescenceBarrier } =
@@ -6112,11 +6106,38 @@ describe('systemd user service manager', () => {
       );
       expect(harness.state.active).toBe(false);
       await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+      if (paused && fault !== 'paused') {
+        harness.state.failDaemonReloadOnce = fault === 'reload';
+        harness.state.failStartBeforeEffectOnce = fault === 'before-start';
+        harness.state.failStartResponseOnce = fault === 'lost-start';
+        await expect(selected.install()).rejects.toMatchObject({
+          remediation:
+            'Run service install again from the exact selected SEA to resume repair.',
+        });
+        await expect(selected.converge()).rejects.toThrow(
+          /independent admission pause/i,
+        );
+        await fsp.writeFile(harness.artifactPath, 'unrelated-artifact');
+        await expect(selected.install()).rejects.toThrow(
+          /independent admission pause/i,
+        );
+        await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+        harness.calls.length = 0;
+      }
       await expect(selected.install()).resolves.toMatchObject({
         health: 'healthy',
         activeRevisionId: revisionId,
         rollbackRevisionId: REVISION_ID,
       });
+      if (fault === 'lost-start') {
+        expect(
+          harness.calls.some(({ args }) => ['stop', 'start'].includes(args[1])),
+        ).toBe(false);
+      }
+      if (paused)
+        await expect(selected.install()).rejects.toThrow(
+          /independent admission pause/i,
+        );
       await expect(readActivationRecord(harness)).resolves.toEqual(activation);
       const restored = await harness.controlDBClient('lmdb', {
         path: harness.layout.controlPath,
