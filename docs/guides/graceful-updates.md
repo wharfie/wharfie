@@ -75,6 +75,11 @@ No controller has to stay running to keep the pause in effect.
   are not evidence of restoration. Inspect and retry from B; a dead owner
   still requires the normal [coordinator recovery](remote-recovery.md)
   procedure. A timeout is never authority to take over a writer.
+- **If A is killed while the drain is pending:** neither B's retry nor A's
+  recovery can restart A until its coordinator authority is replaced. On a
+  remote deployment, follow
+  [recover a source killed during a pending drain](remote-recovery.md#recover-a-source-killed-during-a-pending-drain),
+  then continue to B or abandon the drain as above.
 
 Before stopping A, Wharfie checks B's sealed schedule policies against the
 captured inventory. A changed, added or removed schedule returns

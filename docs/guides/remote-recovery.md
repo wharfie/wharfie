@@ -6,8 +6,9 @@ application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
 The published v0.0.17 preview includes the takeover commands. The wait
-described next and [deployment rollback](#roll-back-a-settled-deployment) are
-in the development checkout only.
+described next, [recovery during a pending drain](#recover-a-source-killed-during-a-pending-drain)
+and [deployment rollback](#roll-back-a-settled-deployment) are in the
+development checkout only.
 
 If `deployment recover` finds the selected service `starting` after takeover,
 it waits up to 60 seconds for the resident to prove readiness. A process that
@@ -16,7 +17,9 @@ may stop and restart it during repair. If recovery times out, inspect the
 service and coordinator again before retrying.
 
 This procedure applies to an existing deployment with a settled release. Finish
-or restore an interrupted deployment update or rollback before using it. Keep
+or restore an interrupted deployment update or rollback before using it. The
+one exception is a source that was
+[killed during a pending drain](#recover-a-source-killed-during-a-pending-drain). Keep
 the original controller's data and SSH identity; use the same `--data-root` passed
 to apply. The commands derive the host and installed executable from that local
 deployment record.
@@ -86,6 +89,56 @@ process does not establish that the guest resident died or authorize coordinator
 takeover. With a pending update, the target executable's `deployment recover`
 continues that update; the currently committed executable's `deployment recover`
 restores the committed release and clears the pending target.
+
+## Recover a source killed during a pending drain
+
+This is in the development checkout, not the published v0.0.17 preview.
+
+While `deployment update --drain` from A to B is pending, A has to keep running
+to finish its accepted work. If A's resident is killed then, for example by the
+OOM killer, A can't restart until its old coordinator authority is replaced.
+`deployment recover` needs A to start whether you run it from A or from B, so
+replace that authority first:
+
+1. Establish that A's resident died. A `drain-timeout`, a lost controller or a
+   `degraded` status doesn't show that. Status is always `degraded` during a
+   drain.
+2. Run the `deployment coordinator inspect` and `deployment coordinator takeover`
+   commands above with the same deployment instance and data root. Use a
+   controller with this recovery support. The installed A must support
+   `service status --retained-transition` to prove which drain is pending.
+3. Choose how to finish. Takeover replaces the dead writer and nothing else: the
+   drain stays pending, admission stays closed and A's unfinished work is kept.
+   - **To keep A**, run A's `deployment recover`. It restarts A, reopens
+     admission and clears B.
+   - **To continue to B**, run B's `deployment recover`. It uses the saved
+     `--drain` request, restarts A and waits for the same unfinished work.
+     If the drain times out again, let A finish and retry from B.
+
+Both coordinator commands first check that the journal's pending update used
+`--drain`, and that the guest is still draining the committed A for that exact
+B. They also require that no resident is running on A. If any of this can't be
+proven, they refuse and change nothing.
+
+- **"running or starting"**: A has a resident. systemd retries a crashed A about
+  every five seconds, and a command that lands during an attempt is refused.
+  Repeat the same command, with the same inspection file and IDs for a takeover.
+  If A stays up, it doesn't need a takeover; use `deployment recover`.
+- **"still the source of this pending drain"**: the controller couldn't verify
+  the drain. If a status check was inconclusive, retry the same command. For
+  takeover, reuse the original inspection file and IDs. If the refusal persists,
+  check `deployment status` against the guest before choosing a recovery path.
+
+systemd can restart A as soon as takeover releases the authority, sometimes
+before the receipt arrives. Repeating that takeover with the original inspection
+and IDs is still safe. It returns the original receipt and leaves the new
+resident alone.
+
+Every other pending change still refuses these commands, including an update
+without `--drain`, a rollback or a drain that has recorded A's quiescence.
+Check `deployment status` before starting a drain. If A was already dead, or
+if A dies after reopening admission but before the controller records the
+abandonment, the controller can be [stuck with B pending](https://github.com/wharfie/wharfie/issues/258).
 
 ## Roll back a settled deployment
 
@@ -162,15 +215,22 @@ admission is pinned.
 From the pinned development checkout on macOS with Lima installed:
 
 ```sh
+# Crash with a settled deployment
 npm run verify:remote-recovery:systemd:lima -- --snapshot
+
+# Crash while B's update is pending: keep A, then try switching to B in a fresh VM
+WHARFIE_REMOTE_RECOVERY_ACTION=restore npm run verify:remote-recovery:systemd:lima -- --snapshot
+WHARFIE_REMOTE_RECOVERY_ACTION=update npm run verify:remote-recovery:systemd:lima -- --snapshot
 ```
 
 The proof creates and deletes a disposable Linux VM, packages an installed
 candidate, and uses real SSH and systemd to kill and recover a resident during a
-durable timer. It checks the original run/timer, one execution of each activity,
-and exact takeover replay after the replacement is healthy. On Apple Silicon it
-uses Rosetta to run the x64 deployment payload. Native x64 GitHub CI runs the same
-proof without emulation.
+durable timer. It checks the original run, timer deadline and committed output,
+and one execution of each activity. The drain cases first prove a timeout
+cannot evict live A. They then kill A, repeat the takeover with the same IDs
+while admission is closed, and repeat recovery from the selected release.
+On Apple Silicon the proof uses Rosetta to run the x64 deployment payload.
+Native x64 GitHub CI runs all three cases without emulation.
 
 The provider inventory and initial deployment journal are synthetic. This proves
 the shared packaged recovery path; live AWS and Hetzner provisioning and lifecycle

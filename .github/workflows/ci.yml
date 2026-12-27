@@ -14,6 +14,14 @@ env:
 
 jobs:
   remote-recovery:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: remote-recovery, recovery: repair }
+          - { name: remote-drain-restore, recovery: restore }
+          - { name: remote-drain-update, recovery: update }
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -37,6 +45,7 @@ jobs:
         env:
           WHARFIE_SYSTEMD_PROOF_DISPOSABLE: github-actions
           WHARFIE_SYSTEMD_PROOF_COMMIT: ${{ github.sha }}
+          WHARFIE_REMOTE_RECOVERY_ACTION: ${{ matrix.recovery }}
         run: node scripts/verify-single-node-remote-recovery-linux.js "$GITHUB_WORKSPACE"
       - name: collect only bounded proof receipts
         if: ${{ always() }}
@@ -72,7 +81,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: wharfie-native-remote-recovery
+          name: wharfie-native-${{ matrix.name }}
           path: ${{ runner.temp }}/wharfie-remote-recovery-receipts/*.json
           if-no-files-found: warn
           retention-days: 7

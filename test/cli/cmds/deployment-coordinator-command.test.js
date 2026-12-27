@@ -454,6 +454,54 @@ describe('packaged deployment coordinator commands', () => {
     expectProviderFree(retry);
   });
 
+  it.each(/** @type {const} */ (['inspect', 'takeover']))(
+    'allows the pending drain target executable to run coordinator %s',
+    async (operation) => {
+      const harness = createHarness();
+      const target = createSingleNodeStatusUpdateTarget(
+        fixture,
+        'pending-drain-target',
+      );
+      const pendingDrain = prepareSingleNodeDeploymentReleaseUpdate(
+        harness.journal,
+        target.desired,
+        true,
+      );
+      harness.readRevisionRuntimePair.mockResolvedValue({
+        revision: target.revision,
+        runtime: Object.freeze({
+          schemaVersion: 1,
+          kind: 'artifactRuntime',
+          appId: fixture.desired.intent.appId,
+          revisionId: target.revision.revisionId,
+          target: target.artifactRecord.target,
+        }),
+      });
+      harness.readJournal.mockResolvedValue(pendingDrain);
+
+      await harness.command.parseAsync(argv(harness, operation), {
+        from: 'user',
+      });
+      expect(harness.output.failure).not.toHaveBeenCalled();
+      if (operation === 'inspect') {
+        expect(harness.inspectRemoteCoordinator).toHaveBeenCalledWith({
+          journal: pendingDrain,
+          dataRoot: DATA_ROOT,
+        });
+      } else {
+        expect(harness.takeoverRemoteCoordinator).toHaveBeenCalledWith({
+          journal: pendingDrain,
+          dataRoot: DATA_ROOT,
+          inspection: harness.inspection,
+          coordinatorId: COORDINATOR_ID,
+          requestId: REQUEST_ID,
+          confirmAuthorityReplacement: true,
+        });
+      }
+      expectProviderFree(harness);
+    },
+  );
+
   it('rejects an embedded application mismatch before remote access', async () => {
     const harness = createHarness();
     harness.readRevisionRuntimePair.mockResolvedValueOnce({

@@ -15,6 +15,9 @@ import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import { hasOpenLmdbEnvironment } from '../../../src/core/lib/db/adapters/lmdb.js';
 import { createControlDBClient } from '../../../src/core/lib/config/db.js';
 import {
+  activationEvidence,
+  createProcessOutcome,
+  createSingleNodeStatusActiveJournal,
   createSingleNodeStatusAuthorityFixture,
   createSingleNodeStatusUpdateTarget,
 } from '../fixtures/single-node-status-fixture.js';
@@ -31,6 +34,7 @@ import {
   getLocalApplicationActivationPartitionKey,
 } from '../../../src/core/lib/db/tables/local-application-activation.js';
 import {
+  CoordinatorAuthorityStatus,
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
 } from '../../../src/core/lib/db/tables/coordinator-authority.js';
@@ -43,11 +47,22 @@ import {
   createApplicationRevision,
 } from '../../../src/core/runtime/application-revision.js';
 import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
-import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
 import {
+  createCoordinatorAuthorityInspectionDocument,
+  inspectCoordinatorAuthority,
+  takeoverCoordinatorAuthority,
+} from '../../../src/core/runtime/operator/coordinator-authority-command.js';
+import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
+import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../../src/core/runtime/single-node-cloud-init.js';
+import { prepareSingleNodeDeploymentReleaseUpdate } from '../../../src/core/runtime/single-node-deployment-journal.js';
+import { createSingleNodeDeploymentUpdateCoordinator } from '../../../src/core/runtime/single-node-deployment-update.js';
+import {
+  isSingleNodeRemoteResidentStopped,
+  validateSingleNodeRemoteDrainSource,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from '../../../src/core/runtime/single-node-remote-activation.js';
+import { createSingleNodeRemoteExecutor } from '../../../src/core/runtime/single-node-remote-exec.js';
 import {
   acquireSystemdUserServiceOperationLock,
   createSystemdUserServiceOperator,
@@ -426,7 +441,9 @@ async function createHarness(options = {}) {
       ownerKind: 'resident',
       ownerGeneration: 2,
       session: state.runtimeMode === 'stale-session' ? 'absent' : 'active',
-      processId: state.runtimeMode === 'wrong-process' ? 9876 : 4321,
+      ...(state.runtimeMode === 'stale-session'
+        ? {}
+        : { processId: state.runtimeMode === 'wrong-process' ? 9876 : 4321 }),
       currentOwner: state.runtimeMode !== 'stale-session',
     };
   });
@@ -3195,6 +3212,670 @@ describe('systemd user service manager', () => {
       },
     });
   });
+
+  it('reports the exact pending drain and the death of its source to a remote controller', async () => {
+    const pairA = createDrainPair('killed-a');
+    const pairB = createDrainPair('killed-b');
+    const pairsByRevision = new Map([
+      [pairA.runtime.revisionId, pairA],
+      [pairB.runtime.revisionId, pairB],
+    ]);
+    let currentPair = pairA;
+    const harness = await createHarness({
+      readEmbeddedRevisionRuntimePair: async () => currentPair,
+      sendResidentAdmissionChange: async (
+        control,
+        _sessionRoot,
+        request,
+        artifactId,
+      ) =>
+        await applyLocalAdmission(
+          harness,
+          pairsByRevision,
+          control,
+          request,
+          artifactId,
+        ),
+      listRuns: async () => ({
+        items: [
+          {
+            runId: 'unfinished-work',
+            appId: APP_ID,
+            revisionId: pairA.runtime.revisionId,
+            kind: 'workflow',
+            status: 'BLOCKED',
+            version: 1,
+            lastSequence: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+    });
+    const installed = await harness.operator.converge();
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v2');
+    const targetBytes = await inspectArtifactBytes(harness.artifactPath);
+    currentPair = pairB;
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: installed.activeArtifactId,
+      }),
+    ).resolves.toMatchObject({
+      requestStatus: 'pending',
+      reason: 'drain-blocked',
+      activeArtifactId: installed.activeArtifactId,
+      admission: { state: 'CLOSED' },
+    });
+    await fsp.writeFile(harness.artifactPath, 'packaged-artifact-v1');
+    currentPair = pairA;
+    const source = {
+      intent: { appId: APP_ID },
+      artifact: {
+        artifactId: installed.activeArtifactId,
+        revisionId: pairA.runtime.revisionId,
+      },
+    };
+    const target = {
+      intent: { appId: APP_ID },
+      artifact: {
+        artifactId: targetBytes.artifactId,
+        revisionId: pairB.runtime.revisionId,
+      },
+    };
+    const observe = async () =>
+      JSON.parse(
+        JSON.stringify(
+          await harness.operator.status({ retainedTransition: true }),
+        ),
+      );
+    const draining = await observe();
+    expect(
+      validateSingleNodeRemoteDrainSource(draining, source, target),
+    ).toMatchObject({ activeArtifactId: installed.activeArtifactId });
+    expect(isSingleNodeRemoteResidentStopped(draining)).toBe(false);
+    expect(() =>
+      validateSingleNodeRemoteServiceIdentity(draining, source),
+    ).toThrow(/exact installed release authority/);
+
+    harness.state.restartPending = true;
+    harness.state.runtimeMode = 'stale-session';
+    harness.calls.length = 0;
+    const killed = await observe();
+    expect(
+      validateSingleNodeRemoteDrainSource(killed, source, target),
+    ).toMatchObject({ activeArtifactId: installed.activeArtifactId });
+    expect(isSingleNodeRemoteResidentStopped(killed)).toBe(true);
+    expect(() =>
+      validateSingleNodeRemoteDrainSource(killed, target, source),
+    ).toThrow(/exact installed release authority/);
+    expect(systemdMutations(harness.calls)).toEqual([]);
+
+    // Once the drain is abandoned, no later crash can use this exception.
+    harness.state.restartPending = false;
+    harness.state.runtimeMode = 'matching';
+    await expect(
+      harness.operator.update({
+        drain: true,
+        fromArtifactId: targetBytes.artifactId,
+      }),
+    ).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      activeArtifactId: installed.activeArtifactId,
+      admission: { state: 'OPEN' },
+    });
+    const settled = await observe();
+    expect(() =>
+      validateSingleNodeRemoteDrainSource(settled, source, target),
+    ).toThrow(/exact installed release authority/);
+    expect(
+      validateSingleNodeRemoteServiceStatus(settled, source),
+    ).toMatchObject({ health: 'healthy' });
+  });
+
+  it.each(/** @type {const} */ (['restore', 'update']))(
+    'recovers a killed pending-drain source through real service status fields and controller %s',
+    async (choice) => {
+      const a = await createSingleNodeStatusAuthorityFixture({ appId: APP_ID });
+      const b = createSingleNodeStatusUpdateTarget(a, 'b');
+      const pair = (/** @type {typeof a.revision} */ revision) => ({
+        revision,
+        runtime: {
+          schemaVersion: 1,
+          kind: 'artifactRuntime',
+          appId: APP_ID,
+          revisionId: revision.revisionId,
+          target: TARGET,
+        },
+      });
+      const pairA = pair(a.revision);
+      const pairB = pair(b.revision);
+      const bytesA = Buffer.from('status Linux SEA payload');
+      const bytesB = Buffer.from('updated Linux SEA payload b');
+      const pairsByRevision = new Map([
+        [pairA.runtime.revisionId, pairA],
+        [pairB.runtime.revisionId, pairB],
+      ]);
+      let currentPair = pairA;
+      let blockedWork = true;
+      let residentAlive = false;
+      /** @type {import('../../../src/core/lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot | null} */
+      let liveAuthority = null;
+      /** @type {Readonly<Record<string, any>> | null} */
+      let liveOwner = null;
+      /** @type {Readonly<Record<string, any>> | null} */
+      let liveLifecycle = null;
+      const harness = await createHarness({
+        artifactBytes: bytesA,
+        readEmbeddedRevisionRuntimePair: async () => currentPair,
+        listRuns: async () => ({
+          items: blockedWork
+            ? [
+                {
+                  runId: 'blocked-drain-work',
+                  appId: APP_ID,
+                  revisionId: a.revision.revisionId,
+                  kind: 'workflow',
+                  status: 'BLOCKED',
+                  version: 1,
+                  lastSequence: 1,
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ]
+            : [],
+        }),
+        sendResidentAdmissionChange: async (
+          control,
+          _sessionRoot,
+          request,
+          artifactId,
+        ) => {
+          if (!liveAuthority || !liveOwner)
+            throw new Error('resident is not running');
+          const ledger = createExecutionLedger({
+            ...control,
+            payloadStore: createLocalExecutionPayloadStore({
+              path: harness.layout.payloadPath,
+              storeId: 'service-demo',
+            }),
+          }).bindCoordinatorAuthority(liveAuthority);
+          const selectedPair = pairsByRevision.get(request.revisionId);
+          if (!selectedPair) throw new Error('unexpected revision');
+          return await changeLocalAdmission({
+            ledger,
+            controlContext: control,
+            execution: {
+              kind: 'embedded',
+              manifest: selectedPair.revision.contract,
+              embeddedRevision:
+                /** @type {import('../../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} */ (
+                  /** @type {unknown} */ (selectedPair)
+                ),
+            },
+            artifactId,
+            ownership: liveOwner,
+            request,
+            requestId: admissionRequestId(request),
+            now: () => harness.state.now,
+          });
+        },
+      });
+      // Produce every runtime status field through the production reader against
+      // real lifecycle and ownership records in the control store.
+      harness.readRuntimeState.mockImplementation(
+        async (
+          /** @type {Parameters<typeof readSystemdUserServiceRuntimeState>[0]} */ readOptions,
+        ) => {
+          return await readSystemdUserServiceRuntimeState({
+            ...readOptions,
+            createDB: harness.controlDBClient,
+            probeSession: async ({ serviceId, sessionId, sessionRoot }) => ({
+              serviceId,
+              sessionId,
+              sessionRoot: sessionRoot ?? harness.layout.sessionPath,
+              endpoint: 'mock-session-endpoint',
+              status: residentAlive ? 'active' : 'absent',
+              ...(residentAlive ? { processId: 4321 } : {}),
+            }),
+          });
+        },
+      );
+      const authorityConfig = Object.freeze({
+        adapterName: 'vanilla',
+        controlPath: harness.layout.controlPath,
+        tableName: harness.layout.executionLedgerTable,
+        payloadPath: harness.layout.payloadPath,
+        payloadStoreId: 'service-demo',
+        sessionPath: harness.layout.sessionPath,
+      });
+      /** @template T @param {(control: {db: any, tableName: string}) => Promise<T>} fn */
+      const withControl = async (fn) => {
+        const db = await harness.controlDBClient('lmdb', {
+          path: harness.layout.controlPath,
+        });
+        try {
+          return await fn({
+            db,
+            tableName: harness.layout.executionLedgerTable,
+          });
+        } finally {
+          await db.close();
+        }
+      };
+      const startResident = async () => {
+        await withControl(async (control) => {
+          const serviceId = createLedgerServiceId({ appId: APP_ID });
+          const sessionId = createLedgerServiceSessionId();
+          const ownership = createLedgerServiceOwnership(control);
+          const lifecycle = createLedgerServiceLifecycle(control);
+          const activation = await createLocalApplicationActivation(
+            control,
+          ).get({ appId: APP_ID });
+          const selected = activation?.selected ?? {
+            artifactId: a.artifactRecord.artifactId,
+            revisionId: a.revision.revisionId,
+          };
+          const claimed = (
+            await ownership.claimOwnership({
+              serviceId,
+              appId: APP_ID,
+              scopeId: 'test',
+              principalId: 'local',
+              sessionId,
+              ownerKind: 'resident',
+              expected: await ownership.getOwnership({ serviceId }),
+              claimedAt: harness.state.now,
+            })
+          ).ownership;
+          const starting = (
+            await lifecycle.start({
+              serviceId,
+              appId: APP_ID,
+              revisionId: selected.revisionId,
+              artifactId: selected.artifactId,
+              sessionId,
+              observedAt: harness.state.now,
+            })
+          ).lifecycle;
+          try {
+            liveAuthority = (
+              await createCoordinatorAuthority(control).acquire({
+                appId: APP_ID,
+                coordinatorId: sessionId,
+                requestId: `acquire:${sessionId}`,
+              })
+            ).authority;
+            liveOwner = claimed;
+            liveLifecycle = (
+              await lifecycle.markReady({
+                serviceId,
+                sessionId,
+                generation: starting.generation,
+                observedAt: harness.state.now,
+              })
+            ).lifecycle;
+            residentAlive = true;
+          } catch (error) {
+            await lifecycle.markStopping({
+              serviceId,
+              sessionId,
+              generation: starting.generation,
+              observedAt: harness.state.now,
+            });
+            await lifecycle.markStopped({
+              serviceId,
+              sessionId,
+              generation: starting.generation,
+              observedAt: harness.state.now,
+            });
+            await ownership.releaseOwnership({
+              serviceId,
+              scopeId: claimed.scopeId,
+              principalId: claimed.principalId,
+              sessionId: claimed.sessionId,
+              generation: claimed.generation,
+            });
+            throw error;
+          }
+        });
+        harness.state.restartPending = false;
+      };
+      const stopResidentGracefully = async () => {
+        if (!liveAuthority || !liveOwner || !liveLifecycle) return;
+        const authority = liveAuthority;
+        const owner = liveOwner;
+        const lifecycleRecord = liveLifecycle;
+        liveAuthority = null;
+        liveOwner = null;
+        liveLifecycle = null;
+        residentAlive = false;
+        await withControl(async (control) => {
+          const lifecycle = createLedgerServiceLifecycle(control);
+          await lifecycle.markStopping({
+            serviceId: lifecycleRecord.serviceId,
+            sessionId: lifecycleRecord.sessionId,
+            generation: lifecycleRecord.generation,
+            observedAt: harness.state.now,
+          });
+          await createCoordinatorAuthority(control).release({
+            authority: createCoordinatorAuthorityToken(authority),
+            requestId: `release:${authority.coordinatorId}`,
+          });
+          await lifecycle.markStopped({
+            serviceId: lifecycleRecord.serviceId,
+            sessionId: lifecycleRecord.sessionId,
+            generation: lifecycleRecord.generation,
+            observedAt: harness.state.now,
+          });
+          await createLedgerServiceOwnership(control).releaseOwnership({
+            serviceId: owner.serviceId,
+            scopeId: owner.scopeId,
+            principalId: owner.principalId,
+            sessionId: owner.sessionId,
+            generation: owner.generation,
+          });
+        });
+      };
+      const baseExecute = harness.execute.getMockImplementation();
+      harness.execute.mockImplementation(
+        async (/** @type {string} */ command, /** @type {string[]} */ args) => {
+          const result = await baseExecute(command, args);
+          if (command === 'systemctl' && args[1] === 'stop') {
+            await stopResidentGracefully();
+          } else if (
+            command === 'systemctl' &&
+            (args[1] === 'start' || args[1] === 'restart')
+          ) {
+            await startResident();
+          }
+          return result;
+        },
+      );
+
+      // Install A, start the managed drain A -> B while work is BLOCKED.
+      await harness.operator.converge();
+      const predecessor = await withControl((control) =>
+        createCoordinatorAuthority(control).get({ appId: APP_ID }),
+      );
+      expect(predecessor?.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
+
+      await fsp.writeFile(harness.artifactPath, bytesB);
+      currentPair = pairB;
+      await expect(
+        harness.operator.update({
+          drain: true,
+          fromArtifactId: a.artifactRecord.artifactId,
+        }),
+      ).resolves.toMatchObject({
+        requestStatus: 'pending',
+        reason: 'drain-blocked',
+        activeArtifactId: a.artifactRecord.artifactId,
+        admission: { state: 'CLOSED' },
+      });
+
+      let journal = prepareSingleNodeDeploymentReleaseUpdate(
+        createSingleNodeStatusActiveJournal(a),
+        b.desired,
+        true,
+      );
+      const dataRoot = '/private/real-service-fields-controller';
+      let loseTakeoverReply = false;
+      const runRemoteArgv = jest.fn(
+        async (/** @type {Record<string, any>} */ request) => {
+          if (request.argv[0] === '/usr/bin/cat') {
+            expect(request.argv).toEqual([
+              '/usr/bin/cat',
+              '--',
+              SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
+            ]);
+            return createProcessOutcome({
+              stdout: JSON.stringify(a.bootstrapIdentity),
+            });
+          }
+          if (request.argv[2] === 'service') {
+            await fsp.writeFile(harness.artifactPath, bytesA);
+            currentPair = pairA;
+            const observed = await harness.operator.status({
+              retainedTransition: request.argv.includes(
+                '--retained-transition',
+              ),
+            });
+            return createProcessOutcome({ stdout: JSON.stringify(observed) });
+          }
+          if (request.argv[3] === 'inspect') {
+            const doc = await inspectCoordinatorAuthority({
+              appId: APP_ID,
+              configuration: authorityConfig,
+            });
+            return createProcessOutcome({ stdout: JSON.stringify(doc) });
+          }
+          const receipt = await takeoverCoordinatorAuthority({
+            appId: APP_ID,
+            configuration: authorityConfig,
+            inspection: JSON.parse(request.stdin.toString('utf8')),
+            coordinatorId: request.argv[6],
+            requestId: request.argv[8],
+            confirmAuthorityReplacement: true,
+          });
+          if (loseTakeoverReply) {
+            loseTakeoverReply = false;
+            return {
+              status: /** @type {const} */ ('ambiguous'),
+              exitCode: null,
+              signal: null,
+              timedOut: true,
+              stdout: Buffer.alloc(0),
+              stderr: Buffer.alloc(0),
+            };
+          }
+          return createProcessOutcome({ stdout: JSON.stringify(receipt) });
+        },
+      );
+      const executor = createSingleNodeRemoteExecutor({
+        readIdentity: async () => a.sshIdentity,
+        readHostKey: async () => ({
+          address: a.publicIpv4,
+          algorithm: 'ssh-ed25519',
+          fingerprint: a.hostKeyFingerprint,
+        }),
+        createTransport: () => ({ runRemoteArgv }),
+      });
+
+      // While A is alive and draining, remote coordinator commands refuse via
+      // real service status fields (and ordinary remote exec stays blocked).
+      await expect(
+        executor.inspectCoordinator({ journal, dataRoot }),
+      ).rejects.toThrow(/running or starting/);
+      await expect(
+        executor.takeoverCoordinator({
+          journal,
+          dataRoot,
+          inspection: createCoordinatorAuthorityInspectionDocument(
+            APP_ID,
+            predecessor,
+          ),
+          coordinatorId: 'live-eviction-attempt',
+          requestId: 'live-eviction-attempt',
+          confirmAuthorityReplacement: true,
+        }),
+      ).rejects.toThrow(/running or starting/);
+      await expect(
+        executor.execute({ journal, dataRoot, argv: ['wharfie', 'status'] }),
+      ).rejects.toThrow(/healthy active release/);
+
+      // Simulate SIGKILL on A: authority, ownership and READY stay durable,
+      // while the session socket disappears and systemd enters auto-restart.
+      liveAuthority = null;
+      liveOwner = null;
+      liveLifecycle = null;
+      residentAlive = false;
+      harness.state.restartPending = true;
+
+      // An ambiguous real host observation (unknown manager UnitPath ->
+      // desiredConvergence.disposition === 'unknown') must fail closed.
+      harness.state.failUnitPath = true;
+      await expect(
+        executor.inspectCoordinator({ journal, dataRoot }),
+      ).rejects.toThrow(/source of this pending drain/);
+      harness.state.failUnitPath = false;
+
+      // Immediately after SIGKILL (stale READY + resident ownership + absent
+      // session), real status fields allow inspecting the exact predecessor.
+      const inspection = await executor.inspectCoordinator({
+        journal,
+        dataRoot,
+      });
+      expect(inspection.observedAuthority).toEqual(predecessor);
+
+      // Simulate a real failed systemd restart attempt: the new resident writes
+      // STARTING, fails coordinator authority acquisition, marks STOPPED, and
+      // releases ownership. Real status fields still allow inspection.
+      await expect(startResident()).rejects.toThrow(/explicitly taken over/);
+      await expect(
+        executor.inspectCoordinator({ journal, dataRoot }),
+      ).resolves.toEqual(inspection);
+
+      // Lose the first takeover reply; systemd restarts A into a new epoch.
+      const takeoverInput = {
+        journal,
+        dataRoot,
+        inspection,
+        coordinatorId: 'operator-recovery',
+        requestId: 'operator-recovery-req',
+        confirmAuthorityReplacement: true,
+      };
+      loseTakeoverReply = true;
+      await expect(executor.takeoverCoordinator(takeoverInput)).rejects.toThrow(
+        /retry the same inspection and request IDs/i,
+      );
+      const released = await withControl((control) =>
+        createCoordinatorAuthority(control).get({ appId: APP_ID }),
+      );
+      expect(released?.status).toBe(CoordinatorAuthorityStatus.RELEASED);
+
+      await startResident();
+      const restarted = await withControl((control) =>
+        createCoordinatorAuthority(control).get({ appId: APP_ID }),
+      );
+      expect(restarted?.epoch).toBe((predecessor?.epoch ?? 0) + 2);
+
+      // Exact replay succeeds against real live status without fencing A's
+      // restarted authority; fresh inspect/takeover refuse the live source.
+      await expect(
+        executor.takeoverCoordinator(takeoverInput),
+      ).resolves.toMatchObject({
+        applied: false,
+        observedAuthority: predecessor,
+        resultAuthority: released,
+      });
+      await expect(
+        withControl((control) =>
+          createCoordinatorAuthority(control).get({ appId: APP_ID }),
+        ),
+      ).resolves.toEqual(restarted);
+      await expect(
+        executor.inspectCoordinator({ journal, dataRoot }),
+      ).rejects.toThrow(/running or starting/);
+
+      // Controller recovery runs through the real service operator and settles
+      // the journal using real service status verification.
+      const updateCoordinator = createSingleNodeDeploymentUpdateCoordinator({
+        acquireOperationLock: async () => async () => {},
+        createJournalStore: () => ({
+          read: async () => journal,
+          commit: async (/** @type {{next: typeof journal}} */ change) => {
+            journal = change.next;
+            return journal;
+          },
+        }),
+        readSshIdentity: async () => a.sshIdentity,
+        activate: async (/** @type {Record<string, any>} */ request) => {
+          const isTarget =
+            request.desired.artifact.artifactId === b.artifactRecord.artifactId;
+          await fsp.writeFile(harness.artifactPath, isTarget ? bytesB : bytesA);
+          currentPair = isTarget ? pairB : pairA;
+          const receipt = await harness.operator.update({
+            drain: true,
+            fromArtifactId: request.drainFromArtifactId,
+          });
+          if (receipt.requestStatus !== 'fulfilled') {
+            throw new Error(
+              `Remote ${receipt.reason}: ${receipt.blockingWork?.blockerCount ?? 0} nonterminal run(s)`,
+            );
+          }
+          const finalStatus = JSON.parse(
+            JSON.stringify(await harness.operator.status()),
+          );
+          validateSingleNodeRemoteServiceStatus(finalStatus, request.desired);
+          return activationEvidence(isTarget ? { ...a, ...b } : a);
+        },
+      });
+      const artifactInput = (
+        /** @type {typeof a | typeof b} */ release,
+        /** @type {Buffer} */ bytes,
+      ) => ({
+        desired: release.desired,
+        revision: release.revision,
+        artifactRecord: release.artifactRecord,
+        observation: {
+          artifactId: release.artifactRecord.artifactId,
+          byteDigest: release.artifactRecord.byteDigest,
+          size: bytes.byteLength,
+        },
+        artifactPath: harness.artifactPath,
+        dataRoot,
+      });
+
+      if (choice === 'restore') {
+        await expect(
+          updateCoordinator.recover(artifactInput(a, bytesA)),
+        ).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+        });
+        expect(journal.release.transition).toBeNull();
+        expect(journal.release.current.desired.artifact.artifactId).toBe(
+          a.artifactRecord.artifactId,
+        );
+        await expect(
+          harness.operator.status({ retainedTransition: true }),
+        ).resolves.toMatchObject({
+          health: 'healthy',
+          admission: { state: 'OPEN', revisionId: a.revision.revisionId },
+        });
+        return;
+      }
+
+      // Blocked work still prevents B from switching until it settles.
+      await expect(
+        updateCoordinator.recover(artifactInput(b, bytesB)),
+      ).rejects.toThrow(/drain-blocked/);
+      expect(journal.release.transition?.drain).toBe(true);
+
+      blockedWork = false;
+      await expect(
+        updateCoordinator.recover(artifactInput(b, bytesB)),
+      ).resolves.toMatchObject({
+        status: 'active',
+        artifactId: b.artifactRecord.artifactId,
+      });
+      expect(journal.release.transition).toBeNull();
+      expect(journal.release.current.desired.artifact.artifactId).toBe(
+        b.artifactRecord.artifactId,
+      );
+      expect(journal.release.rollback.desired.artifact.artifactId).toBe(
+        a.artifactRecord.artifactId,
+      );
+      await expect(
+        harness.operator.status({ retainedTransition: true }),
+      ).resolves.toMatchObject({
+        health: 'healthy',
+        admission: { state: 'OPEN', revisionId: b.revision.revisionId },
+      });
+    },
+    30_000,
+  );
 
   it('permits only the staged service update during a manual handoff and keeps admission closed', async () => {
     const pairA = createDrainPair('manual-a');

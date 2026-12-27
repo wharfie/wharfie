@@ -17,11 +17,13 @@ import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
+import { createLocalApplicationActivationTransitionId } from '../../src/core/lib/db/tables/local-application-activation.js';
 import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
 import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/single-node-cloud-init.js';
 import {
   getSingleNodeDeploymentCurrentRelease,
   prepareSingleNodeDeploymentReleaseUpdate,
+  recordSingleNodeDeploymentActivation,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeRemoteExecutor } from '../../src/core/runtime/single-node-remote-exec.js';
 import {
@@ -30,6 +32,7 @@ import {
   takeoverCoordinatorAuthority,
 } from '../../src/core/runtime/operator/coordinator-authority-command.js';
 import {
+  activationEvidence,
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
@@ -129,6 +132,7 @@ async function createHarness() {
   );
   const healthyStatus = createHealthySingleNodeServiceStatus(fixture);
   const state = {
+    /** @type {Record<string, any>} */
     serviceStatus: createHealthySingleNodeServiceStatus(fixture, {
       health: 'failed',
       systemd: {
@@ -147,6 +151,7 @@ async function createHarness() {
     bootstrapIdentity: fixture.bootstrapIdentity,
     hostFingerprint: fixture.hostKeyFingerprint,
     loseTakeoverReply: false,
+    managedDrain: false,
     /** @type {Record<string, any> | undefined} */
     overrideCoordinatorResult: undefined,
     /** @type {import('../../src/core/runtime/bounded-process.js').BoundedProcessOutcome | undefined} */
@@ -230,6 +235,7 @@ async function createHarness() {
           'wharfie',
           'service',
           'status',
+          ...(state.managedDrain ? ['--retained-transition'] : []),
           '--json',
         ]);
         return createProcessOutcome({
@@ -285,6 +291,97 @@ async function createHarness() {
     createTransport,
     runRemoteArgv,
     coordinatorCalls,
+  };
+}
+
+/** @param {Readonly<Record<string, any>>} desired - Release authority. */
+function reference({ artifact }) {
+  return { artifactId: artifact.artifactId, revisionId: artifact.revisionId };
+}
+
+/** @param {Awaited<ReturnType<typeof createHarness>>} harness */
+function takeoverDispatches(harness) {
+  return harness.coordinatorCalls.mock.calls.filter(
+    ([request]) => request.argv[3] === 'takeover',
+  ).length;
+}
+
+/**
+ * Leave A selected and QUIESCING with B pending, then kill A. The journal and
+ * guest both name this one managed drain, and the predecessor stays ACTIVE.
+ */
+async function createKilledDrainHarness() {
+  const harness = await createHarness();
+  const source = harness.fixture.desired;
+  const target = createSingleNodeStatusUpdateTarget(
+    harness.fixture,
+    'pending-drain',
+  ).desired;
+  const transitionId = createLocalApplicationActivationTransitionId({
+    appId: harness.appId,
+    action: 'update',
+    source: reference(source),
+    target: reference(target),
+    sourceRecordVersion: 5,
+    sourceSelectionGeneration: 1,
+  });
+  const journal = prepareSingleNodeDeploymentReleaseUpdate(
+    harness.journal,
+    target,
+    true,
+  );
+  const drainingStatus = {
+    ...harness.healthyStatus,
+    // Service status is always degraded while admission is closed.
+    health: 'degraded',
+    systemd: { ...harness.healthyStatus.systemd, mainPid: 4321 },
+    activation: {
+      phase: 'QUIESCING',
+      action: 'update',
+      desired: reference(target),
+      selected: reference(source),
+      rollback: null,
+      lastOutcome: 'target-active',
+    },
+    admission: {
+      state: 'CLOSED',
+      version: 1,
+      revisionId: source.artifact.revisionId,
+      drain: { transitionId, target: reference(target) },
+    },
+    retainedTransition: { next: null, pending: transitionId, last: null },
+    desiredConvergence: {
+      ...harness.healthyStatus.desiredConvergence,
+      disposition: 'conflict',
+      basis: null,
+    },
+  };
+  const killedStatus = {
+    ...drainingStatus,
+    systemd: {
+      ...drainingStatus.systemd,
+      activeState: 'activating',
+      subState: 'auto-restart',
+      result: 'signal',
+      mainPid: 0,
+    },
+    runtime: {
+      ...drainingStatus.runtime,
+      ownerKind: 'resident',
+      session: 'absent',
+    },
+  };
+  harness.state.managedDrain = true;
+  harness.state.serviceStatus = killedStatus;
+  return {
+    ...harness,
+    target,
+    drainingStatus,
+    killedStatus,
+    input: { ...harness.input, journal },
+    takeoverInput: { ...harness.takeoverInput, journal },
+    readAuthority: () =>
+      harness.withStore((store) => store.get({ appId: harness.appId })),
   };
 }
 
@@ -663,4 +760,781 @@ describe('remote coordinator recovery from committed release authority', () => {
     );
     expect(harness.coordinatorCalls).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('remote coordinator recovery of a source killed during its managed drain', () => {
+  it.each([
+    { state: 'waiting to restart', systemd: {}, runtime: {} },
+    {
+      state: 'queued to restart',
+      systemd: { subState: 'auto-restart-queued' },
+      runtime: {},
+    },
+    {
+      state: 'between failed restarts',
+      systemd: { result: 'exit-code' },
+      runtime: { status: 'STOPPED', ownerKind: undefined, currentOwner: false },
+    },
+    {
+      state: 'left failed',
+      systemd: { activeState: 'failed', subState: 'failed', result: 'signal' },
+      runtime: {},
+    },
+    {
+      state: 'left inactive',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: {},
+    },
+  ])(
+    'inspects and replaces the exact predecessor of a source $state',
+    async ({ systemd, runtime }) => {
+      const harness = await createKilledDrainHarness();
+      harness.state.serviceStatus = {
+        ...harness.killedStatus,
+        systemd: { ...harness.killedStatus.systemd, ...systemd },
+        runtime: { ...harness.killedStatus.runtime, ...runtime },
+      };
+      await expect(
+        harness.executor.inspectCoordinator(harness.input),
+      ).resolves.toEqual(harness.inspection);
+      expect(await harness.readAuthority()).toEqual(harness.predecessor);
+      const receipt = await harness.executor.takeoverCoordinator(
+        harness.takeoverInput,
+      );
+      expect(receipt).toMatchObject({
+        applied: true,
+        observedAuthority: harness.predecessor,
+        resultAuthority: {
+          epoch: harness.predecessor.epoch + 1,
+          status: CoordinatorAuthorityStatus.RELEASED,
+        },
+      });
+      expect(await harness.readAuthority()).toEqual(receipt.resultAuthority);
+      expect(harness.coordinatorCalls).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('keeps ordinary application execution blocked by the same pending drain', async () => {
+    const harness = await createKilledDrainHarness();
+    harness.state.managedDrain = false;
+    await expect(
+      harness.executor.execute({
+        ...harness.input,
+        argv: ['run', 'business-work'],
+      }),
+    ).rejects.toThrow(/healthy active release/);
+    expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+  });
+
+  it('replays a lost reply after the source restarts, and never replaces that new resident', async () => {
+    const harness = await createKilledDrainHarness();
+    harness.state.loseTakeoverReply = true;
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).rejects.toThrow(/retry the same inspection and request IDs/i);
+    const released = await harness.readAuthority();
+    // systemd restarts A by itself once nothing holds coordinator authority.
+    const fresh = await harness.withStore(
+      async (store) =>
+        (
+          await store.acquire({
+            appId: harness.appId,
+            coordinatorId: 'restarted-source',
+            requestId: 'restarted-source-acquire',
+          })
+        ).authority,
+    );
+    harness.state.serviceStatus = harness.drainingStatus;
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).resolves.toMatchObject({
+      applied: false,
+      observedAuthority: harness.predecessor,
+      resultAuthority: released,
+    });
+    expect(await harness.readAuthority()).toEqual(fresh);
+    const dispatched = takeoverDispatches(harness);
+    await expect(
+      harness.executor.inspectCoordinator(harness.input),
+    ).rejects.toThrow(/running or starting/);
+    await expect(
+      harness.executor.takeoverCoordinator({
+        ...harness.takeoverInput,
+        requestId: 'second-takeover',
+        inspection: createCoordinatorAuthorityInspectionDocument(
+          harness.appId,
+          fresh,
+        ),
+      }),
+    ).rejects.toThrow(/running or starting/);
+    expect(takeoverDispatches(harness)).toBe(dispatched);
+    expect(await harness.readAuthority()).toEqual(fresh);
+  });
+
+  it('completes a half-finished takeover release if systemd is mid-restart on retry', async () => {
+    const harness = await createKilledDrainHarness();
+    // Simulate a crash after store.takeover committed but before store.release.
+    const temporary = await harness.withStore(
+      async (store) =>
+        (
+          await store.takeover({
+            appId: harness.appId,
+            coordinatorId: SUCCESSOR_ID,
+            requestId: REQUEST_ID,
+            observedAuthority: harness.predecessor,
+            confirmAuthorityReplacement: true,
+          })
+        ).authority,
+    );
+    expect(temporary.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
+    harness.state.serviceStatus = {
+      ...harness.drainingStatus,
+      systemd: {
+        ...harness.drainingStatus.systemd,
+        activeState: 'activating',
+        subState: 'start',
+        mainPid: 5432,
+      },
+      runtime: { ...harness.killedStatus.runtime, status: 'STARTING' },
+    };
+    const receipt = await harness.executor.takeoverCoordinator(
+      harness.takeoverInput,
+    );
+    expect(receipt).toMatchObject({
+      applied: true,
+      observedAuthority: harness.predecessor,
+      takeoverAuthority: temporary,
+      resultAuthority: {
+        epoch: temporary.epoch,
+        status: CoordinatorAuthorityStatus.RELEASED,
+      },
+    });
+    expect(await harness.readAuthority()).toEqual(receipt.resultAuthority);
+  });
+
+  it.each(/** @type {const} */ (['equal', 'older']))(
+    'refuses a live-source comparison whose reported authority has an %s epoch',
+    async (relation) => {
+      const harness = await createKilledDrainHarness();
+      let predecessor = harness.predecessor;
+      if (relation === 'older') {
+        // Advance the real store to epoch 2 so an epoch-1 inspection is strictly older.
+        predecessor = await harness.withStore(
+          async (store) =>
+            (
+              await store.takeover({
+                appId: harness.appId,
+                coordinatorId: 'current-draining-source',
+                requestId: 'current-draining-source-takeover',
+                observedAuthority: harness.predecessor,
+                confirmAuthorityReplacement: true,
+              })
+            ).authority,
+        );
+      }
+      harness.state.serviceStatus = harness.drainingStatus;
+      const altRoot = mkdtempSync(
+        path.join(os.tmpdir(), `wharfie-coordinator-${relation}-epoch-`),
+      );
+      roots.push(altRoot);
+      const altDb = await createControlDBClient('vanilla', { path: altRoot });
+      let reported;
+      try {
+        reported = (
+          await createCoordinatorAuthority({
+            db: altDb,
+            tableName: TABLE_NAME,
+          }).acquire({
+            appId: harness.appId,
+            coordinatorId: 'reseeded-source',
+            requestId: 'reseeded-source-acquire',
+            observedAt: 10,
+          })
+        ).authority;
+      } finally {
+        await altDb.close();
+      }
+      if (relation === 'equal') expect(reported.epoch).toBe(predecessor.epoch);
+      else expect(reported.epoch).toBeLessThan(predecessor.epoch);
+      expect(reported.authorityId).not.toBe(predecessor.authorityId);
+      harness.state.overrideCoordinatorOutcome = createProcessOutcome({
+        stdout: JSON.stringify(
+          createCoordinatorAuthorityInspectionDocument(harness.appId, reported),
+        ),
+      });
+      await expect(
+        harness.executor.takeoverCoordinator({
+          ...harness.takeoverInput,
+          inspection: createCoordinatorAuthorityInspectionDocument(
+            harness.appId,
+            predecessor,
+          ),
+        }),
+      ).rejects.toThrow(/running or starting/);
+      expect(takeoverDispatches(harness)).toBe(0);
+      expect(await harness.readAuthority()).toEqual(predecessor);
+    },
+  );
+
+  it.each([
+    { state: 'running', systemd: { mainPid: 4321 }, runtime: {} },
+    {
+      state: 'starting',
+      systemd: { mainPid: 4321 },
+      runtime: { status: 'STARTING' },
+    },
+    {
+      state: 'started without a session yet',
+      systemd: { mainPid: 4321 },
+      runtime: { session: 'absent' },
+    },
+    {
+      state: 'still stopping',
+      systemd: { activeState: 'deactivating', subState: 'stop-sigterm' },
+      runtime: { session: 'absent' },
+    },
+    {
+      state: 'answering without a systemd process',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: {},
+    },
+    {
+      state: 'held by a manual writer',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: { ownerKind: 'manual', session: 'manual' },
+    },
+  ])(
+    'does not inspect or replace the coordinator of a source that is $state',
+    async ({ systemd, runtime }) => {
+      const harness = await createKilledDrainHarness();
+      harness.state.serviceStatus = {
+        ...harness.drainingStatus,
+        systemd: { ...harness.drainingStatus.systemd, mainPid: 0, ...systemd },
+        runtime: { ...harness.drainingStatus.runtime, ...runtime },
+      };
+      await expect(
+        harness.executor.inspectCoordinator(harness.input),
+      ).rejects.toThrow(/running or starting/);
+      expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow(/running or starting/);
+      expect(takeoverDispatches(harness)).toBe(0);
+      expect(await harness.readAuthority()).toEqual(harness.predecessor);
+    },
+  );
+
+  it('asks for an exact retry when the session probe is inconclusive', async () => {
+    const harness = await createKilledDrainHarness();
+    const status = clone(harness.killedStatus);
+    status.runtime.session = 'unknown';
+    status.desiredConvergence.disposition = 'unknown';
+    harness.state.serviceStatus = status;
+    await expect(
+      harness.executor.inspectCoordinator(harness.input),
+    ).rejects.toThrow(/retry the same command/);
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).rejects.toThrow(/same inspection and IDs/);
+    expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+    expect(await harness.readAuthority()).toEqual(harness.predecessor);
+    harness.state.serviceStatus = harness.killedStatus;
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).resolves.toMatchObject({ applied: true });
+  });
+
+  it('does not attempt takeover when it cannot compare a live source with the inspected predecessor', async () => {
+    const harness = await createKilledDrainHarness();
+    harness.state.serviceStatus = harness.drainingStatus;
+    for (const outcome of [
+      createProcessOutcome({ exitCode: 1, stderr: 'store unavailable' }),
+      createProcessOutcome({ stdout: '{}' }),
+    ]) {
+      harness.state.overrideCoordinatorOutcome = outcome;
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow(/not attempted/);
+    }
+    expect(takeoverDispatches(harness)).toBe(0);
+    expect(await harness.readAuthority()).toEqual(harness.predecessor);
+  });
+
+  it.each(['killed', 'live'])(
+    'rejects a stale inspection of a %s source without fencing the newer authority',
+    async (source) => {
+      const harness = await createKilledDrainHarness();
+      const replacement = await harness.withStore(
+        async (store) =>
+          (
+            await store.takeover({
+              appId: harness.appId,
+              coordinatorId: 'other-operator',
+              requestId: 'other-takeover',
+              observedAuthority: harness.predecessor,
+              confirmAuthorityReplacement: true,
+            })
+          ).authority,
+      );
+      if (source === 'live')
+        harness.state.serviceStatus = harness.drainingStatus;
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow();
+      expect(await harness.readAuthority()).toEqual(replacement);
+    },
+  );
+
+  it.each(
+    /** @type {Array<[string, (status: Record<string, any>, target: {artifactId: string, revisionId: string}, other: {artifactId: string, revisionId: string}) => void]>} */ ([
+      [
+        'open admission',
+        (status) => {
+          status.admission = { ...status.admission, state: 'OPEN' };
+        },
+      ],
+      [
+        'an independent pause',
+        (status) => {
+          status.admission.drain = null;
+        },
+      ],
+      [
+        'no admission evidence',
+        (status) => {
+          delete status.admission;
+        },
+      ],
+      [
+        'an impossible admission version',
+        (status) => {
+          status.admission.version = 0;
+        },
+      ],
+      [
+        'admission closed for another source',
+        (status, _target, other) => {
+          status.admission.revisionId = other.revisionId;
+        },
+      ],
+      [
+        'a drain to another artifact',
+        (status, _target, other) => {
+          status.admission.drain.target.artifactId = other.artifactId;
+        },
+      ],
+      [
+        'a drain to another revision',
+        (status, _target, other) => {
+          status.admission.drain.target.revisionId = other.revisionId;
+        },
+      ],
+      [
+        'a different pending transition',
+        (status) => {
+          status.retainedTransition.pending =
+            createLocalApplicationActivationTransitionId({
+              appId: status.appId,
+              action: 'update',
+              source: status.activation.selected,
+              target: status.activation.desired,
+              sourceRecordVersion: 9,
+              sourceSelectionGeneration: 3,
+            });
+        },
+      ],
+      [
+        'no pending transition',
+        (status) => {
+          status.retainedTransition.pending = null;
+        },
+      ],
+      [
+        'no transition evidence',
+        (status) => {
+          delete status.retainedTransition;
+        },
+      ],
+      [
+        'a malformed transition ID',
+        (status) => {
+          status.retainedTransition.pending = 'drain';
+          status.admission.drain.transitionId = 'drain';
+        },
+      ],
+      [
+        'a source that already settled',
+        (status) => {
+          status.activation.phase = 'ACTIVE';
+          status.activation.desired = status.activation.selected;
+        },
+      ],
+      [
+        'recorded quiescence',
+        (status) => {
+          status.activation.phase = 'QUIESCENT';
+        },
+      ],
+      [
+        'post-selection target state',
+        (status, target) => {
+          status.activation.phase = 'SELECTED';
+          status.activation.selected = target;
+        },
+      ],
+      [
+        'post-selection activating state',
+        (status, target) => {
+          status.activation.phase = 'ACTIVATING';
+          status.activation.selected = target;
+        },
+      ],
+      [
+        'source restoration quiescing',
+        (status, target) => {
+          const source = status.activation.selected;
+          status.activation.selected = target;
+          status.activation.desired = source;
+        },
+      ],
+      [
+        'contradictory healthy status during drain',
+        (status) => {
+          status.health = 'healthy';
+        },
+      ],
+      [
+        'runtime processId with an absent session',
+        (status) => {
+          status.runtime.session = 'absent';
+          status.runtime.processId = 4321;
+        },
+      ],
+      [
+        'non-positive runtime processId on an active session',
+        (status) => {
+          status.runtime.session = 'active';
+          status.runtime.processId = 0;
+        },
+      ],
+      [
+        'active systemd running state with no PID',
+        (status) => {
+          status.systemd.activeState = 'active';
+          status.systemd.subState = 'running';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'active systemd exited substate',
+        (status) => {
+          status.systemd.activeState = 'active';
+          status.systemd.subState = 'exited';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'inactive systemd state with a live PID',
+        (status) => {
+          status.systemd.activeState = 'inactive';
+          status.systemd.subState = 'dead';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'failed systemd state with a live PID',
+        (status) => {
+          status.systemd.activeState = 'failed';
+          status.systemd.subState = 'failed';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'auto-restart systemd state with a live PID',
+        (status) => {
+          status.systemd.activeState = 'activating';
+          status.systemd.subState = 'auto-restart';
+          status.systemd.mainPid = 4321;
+        },
+      ],
+      [
+        'inactive systemd state with an ambiguous substate',
+        (status) => {
+          status.systemd.activeState = 'inactive';
+          status.systemd.subState = 'unknown';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'failed systemd state with an ambiguous substate',
+        (status) => {
+          status.systemd.activeState = 'failed';
+          status.systemd.subState = 'stop-sigkill';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'missing systemd mainPid evidence',
+        (status) => {
+          status.systemd.activeState = 'inactive';
+          status.systemd.subState = 'dead';
+          status.systemd.mainPid = undefined;
+        },
+      ],
+      [
+        'manual ownership with an absent session',
+        (status) => {
+          status.runtime.ownerKind = 'manual';
+          status.runtime.session = 'absent';
+        },
+      ],
+      [
+        'manual session with resident ownership',
+        (status) => {
+          status.runtime.ownerKind = 'resident';
+          status.runtime.session = 'manual';
+        },
+      ],
+      [
+        'unknown runtime lifecycle status',
+        (status) => {
+          status.runtime.status = 'UNKNOWN';
+        },
+      ],
+      [
+        'unavailable runtime lifecycle status',
+        (status) => {
+          status.runtime.status = 'UNAVAILABLE';
+        },
+      ],
+      [
+        'unknown convergence disposition',
+        (status) => {
+          status.desiredConvergence.disposition = 'unknown';
+          status.desiredConvergence.basis = null;
+        },
+      ],
+      [
+        'a next transition while quiescing',
+        (status) => {
+          status.retainedTransition.next = status.retainedTransition.pending;
+        },
+      ],
+      [
+        'a transition already recorded as last',
+        (status) => {
+          status.retainedTransition.last = status.retainedTransition.pending;
+        },
+      ],
+      [
+        'a rollback transition',
+        (status) => {
+          status.activation.action = 'rollback';
+        },
+      ],
+      [
+        'a transition to another release',
+        (status, _target, other) => {
+          status.activation.desired = other;
+        },
+      ],
+      [
+        'the target already selected',
+        (status, target) => {
+          status.activation.selected = target;
+        },
+      ],
+      [
+        'the target already installed',
+        (status, target) => {
+          status.installation.activeArtifactId = target.artifactId;
+          status.installation.activeRevisionId = target.revisionId;
+        },
+      ],
+      [
+        'the target as the crashed resident',
+        (status, target) => {
+          Object.assign(status.runtime, target);
+        },
+      ],
+      [
+        'an observation from another executable',
+        (status, target) => {
+          status.desiredConvergence.desired = target;
+        },
+      ],
+      [
+        'authorized convergence',
+        (status) => {
+          status.desiredConvergence.disposition = 'authorized';
+          status.desiredConvergence.basis = 'durable-active';
+        },
+      ],
+      [
+        'unverified release bytes',
+        (status) => {
+          status.integrity = { status: 'invalid' };
+        },
+      ],
+      [
+        'another application',
+        (status) => {
+          status.appId = 'other-app';
+        },
+      ],
+    ]),
+  )(
+    'refuses a killed source with %s before coordinator dispatch',
+    async (_name, change) => {
+      const harness = await createKilledDrainHarness();
+      const status = clone(harness.killedStatus);
+      change(
+        status,
+        reference(harness.target),
+        reference(
+          createSingleNodeStatusUpdateTarget(harness.fixture, 'another-release')
+            .desired,
+        ),
+      );
+      harness.state.serviceStatus = status;
+      await expect(
+        harness.executor.inspectCoordinator(harness.input),
+      ).rejects.toThrow(/source of this pending drain/);
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow(/source of this pending drain/);
+      expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+      expect(await harness.readAuthority()).toEqual(harness.predecessor);
+    },
+  );
+
+  it.each(
+    /** @type {Array<[string, (status: Record<string, any>) => void]>} */ ([
+      [
+        'runtime processId with an absent session',
+        (status) => {
+          status.runtime.session = 'absent';
+          status.runtime.processId = 4321;
+        },
+      ],
+      [
+        'active systemd running state with no PID',
+        (status) => {
+          status.systemd.activeState = 'active';
+          status.systemd.subState = 'running';
+          status.systemd.mainPid = 0;
+        },
+      ],
+      [
+        'impossible healthy QUIESCING status',
+        (status) => {
+          status.health = 'healthy';
+        },
+      ],
+    ]),
+  )(
+    'refuses even a takeover replay when live status reports %s',
+    async (_name, change) => {
+      const harness = await createKilledDrainHarness();
+      await harness.executor.takeoverCoordinator(harness.takeoverInput);
+      const fresh = await harness.withStore(
+        async (store) =>
+          (
+            await store.acquire({
+              appId: harness.appId,
+              coordinatorId: 'restarted-source',
+              requestId: 'restarted-source-acquire',
+            })
+          ).authority,
+      );
+      harness.coordinatorCalls.mockClear();
+      const status = clone(harness.drainingStatus);
+      change(status);
+      harness.state.serviceStatus = status;
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow(/source of this pending drain/);
+      expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+      expect(await harness.readAuthority()).toEqual(fresh);
+    },
+  );
+
+  it('requires the guest drain to match the target in the journal', async () => {
+    const harness = await createKilledDrainHarness();
+    const journal = prepareSingleNodeDeploymentReleaseUpdate(
+      harness.journal,
+      createSingleNodeStatusUpdateTarget(harness.fixture, 'journal-target')
+        .desired,
+      true,
+    );
+    await expect(
+      harness.executor.inspectCoordinator({ ...harness.input, journal }),
+    ).rejects.toThrow(/source of this pending drain/);
+    await expect(
+      harness.executor.takeoverCoordinator({
+        ...harness.takeoverInput,
+        journal,
+      }),
+    ).rejects.toThrow(/source of this pending drain/);
+    expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+  });
+
+  it('does not let guest drain evidence stand in for a journal update without --drain', async () => {
+    const harness = await createKilledDrainHarness();
+    const journal = prepareSingleNodeDeploymentReleaseUpdate(
+      harness.journal,
+      harness.target,
+    );
+    await expect(
+      harness.executor.inspectCoordinator({ ...harness.input, journal }),
+    ).rejects.toThrow(/settled deployment release/);
+    await expect(
+      harness.executor.takeoverCoordinator({
+        ...harness.takeoverInput,
+        journal,
+      }),
+    ).rejects.toThrow(/settled deployment release/);
+    expect(harness.readIdentity).not.toHaveBeenCalled();
+  });
+
+  it('refuses a pending drain journal whose target activation is already recorded before SSH', async () => {
+    const harness = await createKilledDrainHarness();
+    const journal = recordSingleNodeDeploymentActivation(
+      harness.input.journal,
+      activationEvidence({ ...harness.fixture, desired: harness.target }),
+    );
+    await expect(
+      harness.executor.inspectCoordinator({ ...harness.input, journal }),
+    ).rejects.toThrow(/settled deployment release/);
+    await expect(
+      harness.executor.takeoverCoordinator({
+        ...harness.takeoverInput,
+        journal,
+      }),
+    ).rejects.toThrow(/settled deployment release/);
+    expect(harness.readIdentity).not.toHaveBeenCalled();
+  });
+
+  it.each(['bootstrap', 'host-key'])(
+    'rejects changed %s before reading the pending drain',
+    async (field) => {
+      const harness = await createKilledDrainHarness();
+      if (field === 'bootstrap')
+        harness.state.bootstrapIdentity = {
+          ...harness.fixture.bootstrapIdentity,
+          incarnationId: 'wrong-incarnation',
+        };
+      else
+        harness.state.hostFingerprint = `SHA256:${Buffer.alloc(32, 99).toString('base64').replace(/=+$/u, '')}`;
+      await expect(
+        harness.executor.takeoverCoordinator(harness.takeoverInput),
+      ).rejects.toThrow(/conflicts with durable authority/);
+      expect(harness.coordinatorCalls).not.toHaveBeenCalled();
+      expect(
+        harness.runRemoteArgv.mock.calls.some(
+          ([request]) => request.argv[2] === 'service',
+        ),
+      ).toBe(false);
+    },
+  );
 });
