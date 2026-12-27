@@ -3256,6 +3256,40 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Publication renames the selector first, then the receipt. Before the
+   * SELECTED commit, either rename can already be durable. Compare full
+   * immutable records, not just membership in the authorized release set.
+   * @param {Readonly<Record<string, any>> | null} installation - Validated receipt.
+   * @param {Readonly<Record<string, any>> | null} selected - Verified physical selector.
+   * @param {Readonly<Record<string, any>>} source - Verified original B.
+   * @param {Readonly<Record<string, any>>} target - Verified retained A.
+   * @returns {'source'|'selector'|'receipt'|null} - Last verified publication step.
+   */
+  function rollbackPublication(installation, selected, source, target) {
+    if (
+      installation?.state !== 'installed' ||
+      !installation.previous ||
+      !selected
+    )
+      return null;
+    const atTarget = hasSameReleaseRecord(selected, target);
+    if (
+      hasSameReleaseRecord(installation.current, source) &&
+      hasSameReleaseRecord(installation.previous, target)
+    ) {
+      if (atTarget) return 'selector';
+      if (hasSameReleaseRecord(selected, source)) return 'source';
+    }
+    if (
+      atTarget &&
+      hasSameReleaseRecord(installation.current, target) &&
+      hasSameReleaseRecord(installation.previous, source)
+    )
+      return 'receipt';
+    return null;
+  }
+
+  /**
    * Observe the three mutable runtime roots required by an installed
    * projection without creating any of them.
    * @param {{layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
@@ -3874,6 +3908,61 @@ export function createSystemdUserServiceOperator(options = {}) {
       ) &&
       snapshot.systemd.unitFileState === 'enabled' &&
       snapshot.linger === true
+    );
+  }
+
+  /**
+   * Only a target-only QUIESCENT rollback may have its physical selector
+   * ahead of the durable selection. This is stop evidence, never health or
+   * ordinary convergence authority.
+   * @param {Readonly<Record<string, any>>} snapshot - Locked observation.
+   * @returns {'source'|'selector'|'receipt'|null} - Verified publication step.
+   */
+  function quiescentRollbackPublication(snapshot) {
+    const { activation, systemd, selected } = snapshot;
+    if (
+      activation?.phase !== LocalApplicationActivationPhase.QUIESCENT ||
+      !activation.transition?.retryTarget ||
+      !hasSameReleaseReference(
+        activation.selected,
+        activation.transition.source,
+      ) ||
+      !hasSameReleaseReference(
+        snapshot.desired,
+        activation.transition.target,
+      ) ||
+      snapshot.marker !== null ||
+      selected.state !== 'verified' ||
+      snapshot.stateRoots.state !== 'managed' ||
+      snapshot.unitFile.state !== 'managed' ||
+      snapshot.manager.state !== 'available' ||
+      !snapshot.manager.includesFixedPath ||
+      !hasExpectedEffectiveUnit(systemd, snapshot.layout) ||
+      systemd.unitFileState !== 'enabled' ||
+      snapshot.linger !== true ||
+      !snapshot.runtimeAvailable ||
+      !isPreLifecycleSource(
+        systemd,
+        snapshot.runtime,
+        activation.transition.source,
+      )
+    )
+      return null;
+    const source = getReleaseObservation(
+      snapshot,
+      activation.transition.source,
+    );
+    const target = getReleaseObservation(
+      snapshot,
+      activation.transition.target,
+    );
+    if (source?.state !== 'verified' || target?.state !== 'verified')
+      return null;
+    return rollbackPublication(
+      snapshot.installation,
+      selected.release,
+      source.release,
+      target.release,
     );
   }
 
@@ -4769,16 +4858,12 @@ export function createSystemdUserServiceOperator(options = {}) {
         projection.transitionId !== transitionId ||
         !hasSameReleaseReference(projection.current, target) ||
         !hasSameReleaseReference(projection.previous, source) ||
-        !selected ||
         !releases.previous ||
-        existing?.state !== 'installed' ||
-        !existing.previous ||
-        !(
-          (hasSameReleaseRecord(existing.current, releases.previous) &&
-            hasSameReleaseRecord(existing.previous, releases.current)) ||
-          (hasSameReleaseReference(selected, target) &&
-            hasSameReleaseRecord(existing.current, releases.current) &&
-            hasSameReleaseRecord(existing.previous, releases.previous))
+        !rollbackPublication(
+          existing,
+          selected,
+          releases.previous,
+          releases.current,
         )
       )
         throw new Error('The unhealthy rollback release pair has changed.');
@@ -5125,7 +5210,6 @@ export function createSystemdUserServiceOperator(options = {}) {
       };
       const verifyRestart = async () => {
         const durable = await activation.get({ appId });
-        const manager = await inspectStatusManagerPaths(context);
         if (
           !['QUIESCING', 'QUIESCENT', 'SELECTED'].includes(pending.phase) ||
           durable?.phase !== pending.phase ||
@@ -5133,17 +5217,42 @@ export function createSystemdUserServiceOperator(options = {}) {
           !durable.transition.retryTarget ||
           !hasSameReleaseReference(durable.selected, projection.current) ||
           !hasSameReleaseReference(durable.transition.source, source) ||
-          !hasSameReleaseReference(durable.transition.target, target) ||
-          manager.state !== 'available' ||
-          !manager.includesFixedPath
+          !hasSameReleaseReference(durable.transition.target, target)
         )
           throw new Error(
             'Cannot verify the pending rollback or managed unit.',
           );
+        if (pending.phase === LocalApplicationActivationPhase.QUIESCENT) {
+          const installation = await readInstallation(
+            layout,
+            context.uid,
+            context.filesystemUid,
+            context.pair.runtime.target,
+          );
+          const snapshot = await readStatusObservationSnapshot(
+            context,
+            durable,
+            installation,
+            await readUninstallMarker(context, installation),
+            target,
+            null,
+            false,
+            true,
+          );
+          const publication = quiescentRollbackPublication(snapshot);
+          if (!publication)
+            throw new Error(
+              'Cannot verify the interrupted rollback publication.',
+            );
+          return { systemd: snapshot.systemd, publication };
+        }
+        const manager = await inspectStatusManagerPaths(context);
+        if (manager.state !== 'available' || !manager.includesFixedPath)
+          throw new Error('Cannot verify the managed unit search path.');
         const verified = await verifyPhysicalSelection(context, projection);
         if (await readUninstallMarker(context, verified.installation))
           throw new Error('Cannot stop a unit pending uninstall.');
-        return verified.systemd;
+        return { systemd: verified.systemd, publication: null };
       };
       const runtime = await observeRuntime(layout, {
         checkResidentOwner: true,
@@ -5154,7 +5263,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       )
         throw new Error('Cannot verify a restarted rollback unit.');
       await assertRollbackIdle(source, target);
-      const verified = await verifyRestart();
+      const { systemd: verified, publication } = await verifyRestart();
       if (
         observed.mainPid !== verified.mainPid ||
         observed.activeState !== verified.activeState ||
@@ -5165,7 +5274,8 @@ export function createSystemdUserServiceOperator(options = {}) {
       await confirmRollbackUnitBoundary(source, verified, runtime);
       await systemctl(['stop', layout.unitName]);
       await waitForSystemdInactive({ layout }, stopTimeoutMs, true);
-      await verifyRestart();
+      if ((await verifyRestart()).publication !== publication)
+        throw new Error('The rollback publication changed during stop.');
       await assertRollbackIdle(source, target);
       // ensureStopped repeats the independent PID-zero and owner proof.
     }
@@ -7783,6 +7893,10 @@ export function createSystemdUserServiceOperator(options = {}) {
         rollbackSource || (request.retainedTransition && retryTarget),
       );
       const observed = createObservedStatusFromSnapshot(context, snapshot);
+      const publication =
+        request.retainedTransition && retryTarget
+          ? quiescentRollbackPublication(snapshot)
+          : null;
       const blocker = classifyStatusSnapshotBlocker(
         snapshot,
         getActivationAuthority(activation),
@@ -7843,6 +7957,7 @@ export function createSystemdUserServiceOperator(options = {}) {
               retainedTransition: {
                 ...(awaitingStart ? { awaitingStart: true } : {}),
                 ...(retryTarget ? { retryTarget: true } : {}),
+                ...(publication ? { publication } : {}),
                 next: retainedTransitionId(activation),
                 pending: activation?.transition?.transitionId ?? null,
                 last: activation?.lastTransition?.transitionId ?? null,

@@ -1871,6 +1871,7 @@ describe('systemd user service manager', () => {
     async function preLifecycleRollback(
       history = 'killed',
       killedDuring = 'READY',
+      includeOther = false,
     ) {
       const a = await createSingleNodeStatusAuthorityFixture({ appId: APP_ID });
       const b = createSingleNodeStatusUpdateTarget(a, 'b');
@@ -1925,6 +1926,26 @@ describe('systemd user service manager', () => {
       let clock = 0;
       const operator = (/** @type {typeof a.revision} */ revision) =>
         h.createOperatorForTarget(TARGET, {
+          fsOps: {
+            ...fsp,
+            rename: async (
+              /** @type {string} */ from,
+              /** @type {string} */ to,
+            ) => {
+              await fsp.rename(from, to);
+              if (
+                ((faults.crash === 'LINK' && to === h.layout.currentLink) ||
+                  (faults.crash === 'RECEIPT' &&
+                    to === h.layout.installationPath)) &&
+                path.basename(await fsp.readlink(h.layout.currentLink)) ===
+                  a.artifactRecord.artifactId
+              ) {
+                const point = faults.crash;
+                faults.crash = '';
+                throw new Error(`interrupted after ${point} rename`);
+              }
+            },
+          },
           createLocalApplicationActivation: (
             /** @type {Parameters<typeof createLocalApplicationActivation>[0]} */ control,
           ) => {
@@ -1971,6 +1992,15 @@ describe('systemd user service manager', () => {
           },
         });
       const retained = operator(a.revision);
+      let other;
+      if (includeOther) {
+        await fsp.writeFile(h.artifactPath, 'unrelated Linux SEA payload');
+        await retained.converge();
+        other = JSON.parse(
+          await fsp.readFile(h.layout.installationPath, 'utf8'),
+        ).current;
+        await fsp.writeFile(h.artifactPath, 'status Linux SEA payload');
+      }
       await retained.converge();
       await fsp.writeFile(h.artifactPath, 'updated Linux SEA payload b');
       await operator(b.revision).converge();
@@ -2276,6 +2306,7 @@ describe('systemd user service manager', () => {
         connections,
         session,
         command,
+        other,
         autoStart: () => publishResident(a),
         dispatches: () => dispatches,
         release: () => journal.release,
@@ -2434,6 +2465,201 @@ describe('systemd user service manager', () => {
       },
       30_000,
     );
+
+    it.each(
+      ['LINK', 'RECEIPT'].flatMap((point) =>
+        ['running', 'auto-restart', 'failed', 'inactive'].map((state) => [
+          point,
+          state,
+        ]),
+      ),
+    )(
+      'recovers QUIESCENT after the A %s rename with a %s unit',
+      async (point, state) => {
+        const { h, a, b, invoke, faults, release, inspect } =
+          await preLifecycleRollback('stopped');
+        faults.crash = point;
+        await expect(invoke('rollback')).rejects.toThrow();
+        expect(faults.crash).toBe('');
+        const requestId = release().rollbackRequestId;
+        const selected = await fsp.lstat(h.layout.currentLink);
+        expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+          a.artifactRecord.artifactId,
+        );
+        h.state.active = state === 'running' || state === 'failed';
+        h.state.restartPending = state === 'auto-restart';
+        if (state === 'failed') h.state.systemdMode = 'failed';
+        expect(await inspect()).toMatchObject({
+          activation: {
+            phase: 'QUIESCENT',
+            selected: { artifactId: b.artifactRecord.artifactId },
+          },
+          retainedTransition: {
+            pending: requestId,
+            retryTarget: true,
+            publication: point === 'LINK' ? 'selector' : 'receipt',
+          },
+          systemd: {
+            activeState:
+              state === 'running'
+                ? 'active'
+                : state === 'auto-restart'
+                  ? 'activating'
+                  : state,
+          },
+          installation: {
+            activeArtifactId: (point === 'LINK' ? b : a).artifactRecord
+              .artifactId,
+          },
+          integrity: { status: 'invalid' },
+          runtime: {
+            status: 'STOPPED',
+            session: 'absent',
+            currentOwner: false,
+          },
+        });
+        h.calls.length = 0;
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+        const mutations = systemdMutations(h.calls).map(({ args }) => args[1]);
+        expect(
+          mutations.filter((operation) =>
+            ['stop', 'start', 'reset-failed'].includes(operation),
+          ),
+        ).toEqual(
+          state === 'inactive'
+            ? ['start']
+            : state === 'failed'
+              ? ['stop', 'reset-failed', 'start']
+              : ['stop', 'start'],
+        );
+        expect((await fsp.lstat(h.layout.currentLink)).ino).toBe(selected.ino);
+        expect(await inspect()).toMatchObject({
+          activation: { phase: 'ACTIVE' },
+          installation: {
+            activeArtifactId: a.artifactRecord.artifactId,
+            previousArtifactId: b.artifactRecord.artifactId,
+          },
+          integrity: { status: 'verified' },
+        });
+        expect(release().transition).toBeNull();
+      },
+      30_000,
+    );
+
+    it.each([
+      ['LINK', 'foreign link'],
+      ['RECEIPT', 'foreign receipt'],
+      ['RECEIPT', 'link back to B'],
+      ['LINK', 'changed record'],
+      ['LINK', 'command'],
+      ['RECEIPT', 'unknown'],
+    ])(
+      'rejects a QUIESCENT reboot after the %s rename with %s',
+      async (point, fault) => {
+        const { h, b, invoke, retained, faults, release, other, dispatches } =
+          await preLifecycleRollback(
+            'killed',
+            'READY',
+            fault.startsWith('foreign'),
+          );
+        faults.crash = point;
+        await expect(invoke('rollback')).rejects.toThrow();
+        expect(faults.crash).toBe('');
+        const pending = await readActivationRecord(h);
+        const requestId = release().rollbackRequestId;
+        expect(pending?.phase).toBe('QUIESCENT');
+        const { currentLink, installationPath } = h.layout;
+        if (fault === 'foreign link' || fault === 'link back to B') {
+          await fsp.unlink(currentLink);
+          await fsp.symlink(
+            path.join(
+              'releases',
+              fault === 'foreign link'
+                ? other.artifactId
+                : b.artifactRecord.artifactId,
+            ),
+            currentLink,
+          );
+        } else if (fault === 'foreign receipt' || fault === 'changed record') {
+          const receipt = JSON.parse(
+            await fsp.readFile(installationPath, 'utf8'),
+          );
+          if (fault === 'foreign receipt') receipt.previous = other;
+          else receipt.current.size++;
+          await fsp.writeFile(installationPath, JSON.stringify(receipt));
+        } else faults.endpoint = fault;
+        const link = await fsp.readlink(currentLink);
+        const bytes = await fsp.readFile(installationPath);
+        h.state.active = true;
+        h.calls.length = 0;
+        await expect(invoke('recover')).rejects.toThrow();
+        expect(dispatches()).toBe(1);
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow();
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect(await fsp.readlink(currentLink)).toBe(link);
+        expect(await fsp.readFile(installationPath)).toEqual(bytes);
+      },
+      30_000,
+    );
+
+    it('rechecks the same QUIESCENT publication after stop before finishing the receipt', async () => {
+      const { h, a, b, faults, invoke, release, retained } =
+        await preLifecycleRollback();
+      faults.crash = 'LINK';
+      await expect(invoke('rollback')).rejects.toThrow();
+      const pending = await readActivationRecord(h);
+      const requestId = release().rollbackRequestId;
+      const { currentLink, installationPath } = h.layout;
+      const bytes = await fsp.readFile(installationPath);
+      const run = h.execute.getMockImplementation();
+      h.execute.mockImplementation(
+        async (/** @type {string} */ program, /** @type {string[]} */ args) => {
+          const result = await run(program, args);
+          if (args[1] === 'stop') {
+            // A B link and B receipt would each be valid at the start of
+            // recovery, but the selector cannot move during the stop.
+            await fsp.unlink(currentLink);
+            await fsp.symlink(
+              path.join('releases', b.artifactRecord.artifactId),
+              currentLink,
+            );
+          }
+          return result;
+        },
+      );
+      h.state.active = true;
+      h.calls.length = 0;
+      await expect(
+        retained.converge({ retainedTransition: requestId }),
+      ).rejects.toThrow(/publication changed/);
+      expect(systemdMutations(h.calls).map(({ args }) => args[1])).toEqual([
+        'stop',
+      ]);
+      expect(await readActivationRecord(h)).toEqual(pending);
+      expect(await fsp.readFile(installationPath)).toEqual(bytes);
+      expect(path.basename(await fsp.readlink(currentLink))).toBe(
+        b.artifactRecord.artifactId,
+      );
+      h.execute.mockImplementation(run);
+      await fsp.unlink(currentLink);
+      await fsp.symlink(
+        path.join('releases', a.artifactRecord.artifactId),
+        currentLink,
+      );
+      h.state.active = true;
+      await expect(invoke('recover')).resolves.toMatchObject({
+        requestId,
+        status: 'active',
+        artifactId: a.artifactRecord.artifactId,
+      });
+    }, 30_000);
 
     it.each(['QUIESCENT', 'SELECTED'])(
       'refuses to stop a PID that changes during the %s reboot preflight',

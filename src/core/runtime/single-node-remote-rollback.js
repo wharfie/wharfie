@@ -49,6 +49,57 @@ function matches(actual, desired) {
 }
 
 /**
+ * At QUIESCENT the durable selection still names B. Its retained wrapper
+ * independently verifies the physical selector and both immutable records.
+ * Only the selector-first ordering can explain a temporary mismatch.
+ * @param {Document} status - Locked status from the retained wrapper.
+ * @param {Document} source - Original B.
+ * @param {Document} target - Retained A.
+ * @returns {boolean} - Whether to dispatch a locked stop preflight.
+ */
+function hasRestartedRollbackProjection(status, source, target) {
+  const {
+    activation,
+    retainedTransition,
+    wiring,
+    integrity,
+    installation,
+    persistence,
+  } = status;
+  const step = retainedTransition.publication;
+  const quiescent = activation.phase === 'QUIESCENT';
+  if (
+    quiescent
+      ? !['source', 'selector', 'receipt'].includes(step)
+      : step !== undefined
+  )
+    return false;
+  const partial = quiescent && step !== 'source';
+  const split = step === 'selector';
+  const reversed = activation.phase === 'SELECTED' || step === 'receipt';
+  const current = reversed ? target : source;
+  const previous = reversed ? source : target;
+  return (
+    wiring?.state === (split ? 'conflicting' : 'managed') &&
+    wiring.selection === (split ? 'conflicting' : 'managed') &&
+    wiring.unitFile === 'managed' &&
+    wiring.effectiveUnit === 'managed' &&
+    wiring.cleanupPending === false &&
+    persistence?.bootEnabled === true &&
+    persistence.linger === true &&
+    persistence.unitEnabled === true &&
+    (partial
+      ? integrity?.status === 'invalid'
+      : integrity?.status === 'verified' && matches(integrity, current)) &&
+    installation?.state === 'installed' &&
+    installation.activeArtifactId === current.artifact.artifactId &&
+    installation.activeRevisionId === current.artifact.revisionId &&
+    installation.previousArtifactId === previous.artifact.artifactId &&
+    installation.previousRevisionId === previous.artifact.revisionId
+  );
+}
+
+/**
  * Bind the observation to both releases. Liveness is separate: a killed resident
  * makes the convergence decision conflict without changing either release.
  * @param {Document} status - Pinned guest observation.
@@ -336,7 +387,6 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
       const activating = before.activation.phase === 'ACTIVATING';
       const selected =
         activating || before.activation.phase === 'SELECTED' ? target : source;
-      const previous = selected === target ? source : target;
       // A reboot can exec the enabled unit before the pending transition
       // permits it to publish a lifecycle. Only dispatch a stop preflight
       // for the complete, phase-appropriate managed installation.
@@ -347,16 +397,7 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
           before.runtime,
           source.artifact,
         ) &&
-        before.wiring?.state === 'managed' &&
-        before.persistence?.bootEnabled === true &&
-        before.integrity?.status === 'verified' &&
-        matches(before.integrity, selected) &&
-        before.installation?.state === 'installed' &&
-        before.installation.activeArtifactId === selected.artifact.artifactId &&
-        before.installation.activeRevisionId === selected.artifact.revisionId &&
-        before.installation.previousArtifactId ===
-          previous.artifact.artifactId &&
-        before.installation.previousRevisionId === previous.artifact.revisionId;
+        hasRestartedRollbackProjection(before, source, target);
       if (
         paused ||
         (before.admission.revisionId !== null &&

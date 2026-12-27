@@ -261,11 +261,17 @@ authority.
 
 If the host reboots at `QUIESCING`, `QUIESCENT` or `SELECTED`, systemd may
 start the enabled unit before a new resident can register. Run
-`deployment recover` with the same data root. Under the service lock, Wharfie verifies
-the selected and retained releases, unit wiring, PID, ownership, admission,
-work and coordinator authority before stopping that unit. It checks again
-after the stop. A changed PID, conflicting unit or uncertain owner blocks the
-stop. Investigate on the host and retry the same pending request.
+`deployment recover` with the same data root. Under the service lock, Wharfie
+verifies the selected and retained releases, unit wiring, PID, ownership,
+admission, work and coordinator authority before stopping that unit. It checks
+again after the stop. A changed PID, conflicting unit or uncertain owner
+blocks the stop. Investigate on the host and retry the same pending request.
+
+At `QUIESCENT`, the `current` link may already point to A while the durable
+selection still names B. The installation receipt can still list B with A
+retained, or already list A with B retained. Recovery verifies both releases
+and the exact order of these writes before and after stopping the unit.
+Leave the link and receipt in place; recovery finishes the same request.
 
 After selection (`SELECTED` or `ACTIVATING`), a surviving B listener still
 blocks starting A. Wharfie probes again after the final work scan and store
