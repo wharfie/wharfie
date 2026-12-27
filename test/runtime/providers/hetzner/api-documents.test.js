@@ -256,6 +256,34 @@ describe('Hetzner API response documents', () => {
     ).toBeNull();
   });
 
+  it('counts nesting depth independently of the firewall target index', () => {
+    const targets = Array.from({ length: 6 }, (_, index) => ({
+      type: 'server',
+      server: { id: index + 1 },
+    }));
+    const firewall = {
+      id: 5,
+      name: 'wharfie-demo',
+      labels: {},
+      rules: [],
+      applied_to: targets,
+    };
+    expect(
+      decodeHetznerFirewall(firewall).appliedTo.map(
+        (target) => target.serverId,
+      ),
+    ).toEqual([1, 2, 3, 4, 5, 6]);
+
+    /** @type {Record<string, any>} */
+    let nested = targets[0];
+    for (let depth = 0; depth < 5; depth += 1) {
+      nested = { ...targets[0], applied_to_resources: [nested] };
+    }
+    expect(() =>
+      decodeHetznerFirewall({ ...firewall, applied_to: [nested] }),
+    ).toThrow(/invalid/u);
+  });
+
   it('projects ownership and address evidence from mutable resources', () => {
     const firewall = decodeHetznerFirewall({
       id: 5,

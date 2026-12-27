@@ -1223,11 +1223,12 @@ function inspectVolumeAttachment(attachment, instanceId, volumeId, deviceName) {
   const expected =
     attachment.InstanceId === instanceId &&
     attachment.VolumeId === volumeId &&
-    attachment.Device === deviceName &&
-    attachment.DeleteOnTermination === true;
+    attachment.Device === deviceName;
   return {
     conflict:
-      !expected || !['attaching', 'attached', 'detaching'].includes(state),
+      !expected ||
+      attachment.DeleteOnTermination !== true ||
+      !['attaching', 'attached', 'detaching'].includes(state),
     incomplete: state === 'attaching' || state === 'detaching',
     expected,
   };

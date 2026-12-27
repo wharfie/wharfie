@@ -1182,6 +1182,25 @@ describe('AWS single-node root-volume evidence', () => {
     }
   });
 
+  it('reports retention drift without disowning the exact root attachment', async () => {
+    const candidate = volume({
+      Attachments: [{ ...volume().Attachments[0], DeleteOnTermination: false }],
+    });
+    await expect(
+      inspectAwsSingleNodeRootVolume(
+        volumeInput(
+          makeEvidenceApi({
+            describeVolumes: jest.fn(async () => ({ Volumes: [candidate] })),
+          }),
+        ),
+      ),
+    ).resolves.toMatchObject({
+      ownershipStatus: 'owned',
+      specStatus: 'conflict',
+      attachmentStatus: 'expected',
+    });
+  });
+
   it('returns owned drift and marks an unexpected attachment explicitly', async () => {
     const candidate = volume({
       Iops: 6000,

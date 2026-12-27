@@ -36,7 +36,8 @@ const SINGLE_NODE_DEPLOYMENT_ACTION_ID_PREFIX = 'wsna1';
 const OWNERSHIP_NAME_DOMAIN = 'wharfie:hetzner-resource-name:v1';
 const OWNERSHIP_INPUT_MAX_BYTES = 8 * 1024;
 const CLASSIFICATION_INPUT_MAX_BYTES = 64 * 1024;
-const LABEL_KEY_MAX_LENGTH = 63;
+const LABEL_PREFIX_MAX_LENGTH = 255;
+const LABEL_NAME_MAX_LENGTH = 63;
 const LABEL_VALUE_MAX_LENGTH = 63;
 const RESOURCE_NAME_MAX_LENGTH = 128;
 const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
@@ -241,13 +242,15 @@ function resourceName(value) {
  * @returns {boolean} - Whether the key is valid and bounded.
  */
 function isLabelKey(key) {
-  if (key.length === 0 || key.length > LABEL_KEY_MAX_LENGTH) return false;
-  const parts = key.split('/');
-  if (parts.length === 1) return LABEL_NAME_PATTERN.test(parts[0]);
+  const separator = key.indexOf('/');
+  const name = key.slice(separator + 1);
+  if (name.length > LABEL_NAME_MAX_LENGTH || !LABEL_NAME_PATTERN.test(name)) {
+    return false;
+  }
   return (
-    parts.length === 2 &&
-    LABEL_PREFIX_PATTERN.test(parts[0]) &&
-    LABEL_NAME_PATTERN.test(parts[1])
+    separator === -1 ||
+    (separator <= LABEL_PREFIX_MAX_LENGTH &&
+      LABEL_PREFIX_PATTERN.test(key.slice(0, separator)))
   );
 }
 
