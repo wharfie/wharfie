@@ -925,13 +925,17 @@ Removal has a five-second wait limit of its own and may finish later.
 `worker-termination-failed` and `worker-termination-timeout` mean the host
 could not confirm worker exit. If a different failure came first, the diagnostic
 keeps its original category and adds `termination: "failed"` or `"timeout"`.
-The host waits up to 60 seconds after an uninterrupted handler finishes, and
-five after a cancellation, an expired deadline or drain, or a failure; see
+Runner close and worker exit each get 60 seconds after an uninterrupted
+terminal, including a normal handler exception. A forced stop gets five
+seconds per step, including when the handler cooperates with cancellation,
+deadline expiry or drain expiry. A drain that expires after terminal
+acceptance does not shorten these local waits. See
 [ADR 0050](../architecture/decisions/0050-finishing-attempts-on-a-busy-host.md).
 If the exit is still unconfirmed, the local resident stops accepting work and
-reports a failure to its supervisor. The local coordinator stays `ACTIVE` even if the thread later exits. A native call
-may keep the process alive. Stop the old process and its helpers, then use
-the inspected coordinator takeover procedure before starting a replacement.
+reports a failure to its supervisor. The local coordinator stays `ACTIVE`
+even if the thread later exits. A native call may keep the process alive.
+Stop the old process and its helpers, then use the inspected coordinator
+takeover procedure before starting a replacement.
 Takeover alone does not resolve an uncertain attempt.
 
 For [supervised helpers](application-structure.md#run-a-supervised-local-helper)
