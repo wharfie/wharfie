@@ -179,21 +179,29 @@ block cleanup. Do not discard the journal to force another launch.
 
 If a root disk appears before its instance, Wharfie waits for the instance
 instead of requesting another launch. If the instance terminated before
-apply recorded its root disk, destroy needs evidence of termination and
-checks for a surviving disk separately. An instance ID alone cannot prove
-termination. If EC2 stops showing the instance before Wharfie can verify
-termination, cleanup can time out. A retained, owned root must detach before
-Wharfie deletes it. An unexpected attachment or an unmapped surviving disk
-blocks cleanup.
+apply recorded its root disk, destroy checks for a surviving disk separately.
+If EC2 has already dropped the termination record, Wharfie needs the original
+instance ID in the journal. It checks for explicit EC2 not-found responses
+over several minutes and independently checks the launch token, ownership
+tags, volumes and attachments. Empty listings alone cannot resolve the
+launch. A surviving disk without a verified mapping or an unexpected
+attachment blocks cleanup. If the checks disagree, keep the journal and
+retry destroy after the inventory settles.
+
+Wharfie verifies ownership of the live root before
+terminating the instance and waits for any retained root to detach before
+deleting it. Status checks for leftover disks even after a refused launch.
 
 On Hetzner, repeat apply with the same `HCLOUD_TOKEN` to finish publishing a
 complete private credential binding after interruption. Status and destroy
 can verify an already published binding even if its temporary hard link
 remains. Older versions could leave a separate private candidate beside
 the published binding. Wharfie leaves that file alone and checks its token
-if complete. An empty pre-write file cannot establish a binding. Malformed
-files, unrelated entries and unverified hard links block recovery. Destroy
-also stops if the firewall still has targets or the IP remains assigned.
+if complete. If only a single private, empty pre-write file remains, apply
+can create a fresh binding beside it. Status and destroy still require a
+published binding. Malformed files, unrelated entries and unverified hard
+links block recovery. Destroy also stops if the firewall still has targets
+or the IP remains assigned.
 
 See the [quickstart](quickstart.md) to package your first CLI, or the
 [CLI and runtime reference](cli-reference.md) for local and deployment commands.
