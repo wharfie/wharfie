@@ -6,6 +6,7 @@ import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from '../../src/core/runtime/providers/aws/ownership.js';
 import { createAwsSingleNodeRunInstancesClientToken } from '../../src/core/runtime/providers/aws/resource-identity.js';
+import { AWS_UNTRACKED_ID_LIMIT } from '../../src/core/runtime/providers/aws/single-node-inventory.js';
 import {
   createAwsDeletionRecord,
   createAwsProvisionedResourceRecord,
@@ -26,6 +27,7 @@ import {
   prepareSingleNodeDeploymentMutations,
   recordSingleNodeDeploymentAbsentAwsRootVolume,
   recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
   recordSingleNodeDeploymentDeletion,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import {
@@ -578,6 +580,158 @@ describe('independent live deployment cleanup audit', () => {
     absent.resources[1].id = null;
     absent.resources[1].status = 'unrecorded';
     await expect(child(input)).rejects.toThrow(/cleanup audit failed/);
+  });
+
+  it('keeps untracked instance, attachment and disk evidence separate from adopted resources', async () => {
+    const instance = 'i-11111111111111111';
+    const disk = 'vol-33333333333333333';
+    const journal = recordSingleNodeDeploymentAwsUntrackedIds(awsJournal, [
+      instance,
+      disk,
+    ]);
+    let residue = 'instance-id';
+    const { audit } = awsHarness({
+      describeInstances: async (/** @type {any} */ { Filters: [filter] }) => {
+        const stopped = { InstanceId: instance, State: { Name: 'terminated' } };
+        return {
+          Reservations:
+            filter.Name === residue && filter.Values.includes(instance)
+              ? [{ Instances: [stopped] }]
+              : [],
+        };
+      },
+      describeVolumes: async (/** @type {any} */ { Filters: [filter] }) => ({
+        Volumes:
+          filter.Name === residue &&
+          filter.Values.includes(residue === 'volume-id' ? disk : instance)
+            ? [{ VolumeId: disk }]
+            : [],
+      }),
+    });
+    for (residue of ['instance-id', 'attachment.instance-id', 'volume-id']) {
+      const result = await audit({ journal });
+      expect(result.status).toBe('present');
+      expect(result.resources).toEqual(
+        Object.entries(AWS_IDS).map(([role, id]) => ({
+          role,
+          id,
+          status: 'absent',
+        })),
+      );
+    }
+    residue = 'none';
+    expect((await audit({ journal })).status).toBe('absent');
+    const saturated = recordSingleNodeDeploymentAwsUntrackedIds(
+      awsJournal,
+      Array.from(
+        { length: AWS_UNTRACKED_ID_LIMIT },
+        (_, index) => `vol-${String(index).padStart(17, '0')}`,
+      ),
+    );
+    expect((await audit({ journal: saturated })).status).toBe('unknown');
+  });
+
+  it('follows late tombstone mappings and keeps the lookup when EC2 drops the instance', async () => {
+    const disk = 'vol-11111111111111111';
+    const device =
+      awsJournal.providerIntent.intent.plan.providerSpec.image.rootDeviceName;
+    let mapped = true;
+    let remains = true;
+    const { audit } = awsHarness({
+      describeInstances: async (/** @type {any} */ { Filters: [filter] }) => ({
+        Reservations:
+          mapped && filter.Name === 'instance-id'
+            ? [
+                {
+                  Instances: [
+                    {
+                      InstanceId: AWS_IDS.instance,
+                      State: { Name: 'terminated' },
+                      BlockDeviceMappings: [
+                        { DeviceName: device, Ebs: { VolumeId: disk } },
+                      ],
+                    },
+                  ],
+                },
+              ]
+            : [],
+      }),
+      describeVolumes: async (/** @type {any} */ { Filters: [filter] }) => {
+        if (filter.Name !== 'volume-id' || !filter.Values.includes(disk))
+          return { Volumes: [] };
+        if (mapped) throw new Error('offline');
+        return { Volumes: remains ? [{ VolumeId: disk }] : [] };
+      },
+    });
+    let omit = false;
+    const child = createLiveDeploymentCleanupChildAuditor({
+      run: async ({ stdin }) => {
+        const result = await audit(JSON.parse(stdin ?? ''));
+        if (omit) delete result.awsSearchIds;
+        return {
+          stdout: JSON.stringify(result),
+          stderr: '',
+          status: 0,
+          signal: null,
+          durationMs: 1,
+        };
+      },
+    });
+    const input = { journal: awsJournal, dataRoot: DATA_ROOT, env: {} };
+    const initial = await child(input);
+    expect(initial).toMatchObject({ status: 'unknown', awsSearchIds: [disk] });
+    mapped = false;
+    const retry = { ...input, awsSearchIds: initial.awsSearchIds };
+    expect((await child(retry)).status).toBe('present');
+    remains = false;
+    expect((await child(retry)).status).toBe('absent');
+    omit = true;
+    await expect(child(retry)).rejects.toThrow(/cleanup audit failed/);
+    await expect(
+      child({
+        ...input,
+        journal: recordSingleNodeDeploymentAwsUntrackedIds(awsJournal, [disk]),
+      }),
+    ).rejects.toThrow(/cleanup audit failed/);
+  });
+
+  it('waits for an unrelated retained data disk to detach without requiring its deletion', async () => {
+    const disk = 'vol-22222222222222222';
+    let attached = true;
+    const { audit } = awsHarness({
+      describeVolumes: async (/** @type {any} */ { Filters: [filter] }) => ({
+        Volumes:
+          (filter.Name === 'attachment.instance-id' && attached) ||
+          filter.Values.includes(disk)
+            ? [
+                {
+                  VolumeId: disk,
+                  AvailabilityZone: 'us-east-2a',
+                  State: 'in-use',
+                  Tags: [],
+                  Attachments: [
+                    {
+                      Device: '/dev/sdf',
+                      InstanceId: AWS_IDS.instance,
+                      VolumeId: disk,
+                      DeleteOnTermination: false,
+                      State: 'detaching',
+                    },
+                  ],
+                },
+              ]
+            : [],
+      }),
+    });
+    const result = await audit({ journal: awsJournal });
+    expect(result.status).toBe('present');
+    expect(result.awsSearchIds).toBeUndefined();
+    attached = false;
+    expect((await audit({ journal: awsJournal })).status).toBe('absent');
+    const journal = recordSingleNodeDeploymentAwsUntrackedIds(awsJournal, [
+      disk,
+    ]);
+    expect((await audit({ journal })).status).toBe('present');
   });
 
   it('checks attachments independently of tags and volume IDs after termination', async () => {

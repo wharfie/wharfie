@@ -5,10 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { readOperatorJsonObjectStdin } from '../src/core/runtime/operator/json-document-stdin.js';
+import { AWS_UNTRACKED_ID_LIMIT } from '../src/core/runtime/providers/aws/single-node-inventory.js';
 import { validateSingleNodeDeploymentJournal } from '../src/core/runtime/single-node-deployment-journal.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 import {
   auditLiveDeploymentCleanup,
+  checkedAwsSearchIds,
   cleanupResourceId,
 } from './live-deployment-provider-audit.js';
 
@@ -36,17 +38,36 @@ function exactObject(value, keys) {
   return /** @type {Record<string, any>} */ (value);
 }
 
-/** @param {unknown} input @returns {{journal: ReturnType<typeof validateSingleNodeDeploymentJournal>, dataRoot: string}} */
+/** @param {unknown} value */
+function searchKeys(value) {
+  return value &&
+    typeof value === 'object' &&
+    Object.hasOwn(value, 'awsSearchIds')
+    ? ['awsSearchIds']
+    : [];
+}
+
+/** @param {unknown} input */
 function checkedInput(input) {
-  const document = exactObject(input, ['journal', 'dataRoot']);
+  const document = exactObject(input, [
+    'journal',
+    'dataRoot',
+    ...searchKeys(input),
+  ]);
+  const journal = validateSingleNodeDeploymentJournal(document.journal);
+  if (searchKeys(document).length)
+    assert.equal(journal.providerIntent.provider, 'aws');
   assert.ok(
     typeof document.dataRoot === 'string' &&
       path.isAbsolute(document.dataRoot) &&
       path.normalize(document.dataRoot) === document.dataRoot,
   );
   return {
-    journal: validateSingleNodeDeploymentJournal(document.journal),
+    journal,
     dataRoot: document.dataRoot,
+    ...(searchKeys(document).length
+      ? { awsSearchIds: checkedAwsSearchIds(document.awsSearchIds) }
+      : {}),
   };
 }
 
@@ -59,8 +80,8 @@ function boundedJson(value) {
   return encoded;
 }
 
-/** @param {unknown} input @param {ReturnType<typeof validateSingleNodeDeploymentJournal>} journal @returns {Record<string, any>} */
-function checkedReport(input, journal) {
+/** @param {unknown} input @param {ReturnType<typeof checkedInput>} request @returns {Record<string, any>} */
+function checkedReport(input, { journal, awsSearchIds }) {
   const report = exactObject(input, [
     'schemaVersion',
     'kind',
@@ -70,12 +91,24 @@ function checkedReport(input, journal) {
     'resources',
     'inventory',
     'reason',
+    ...searchKeys(input),
   ]);
   assert.equal(report.schemaVersion, 1);
   assert.equal(report.kind, 'wharfie.live-deployment.cleanup');
   assert.equal(report.provider, journal.providerIntent.provider);
   assert.equal(report.deploymentInstanceId, journal.deploymentInstanceId);
   assert.ok(REASONS.has(report.reason));
+  if (searchKeys(report).length) assert.equal(report.provider, 'aws');
+  const search = searchKeys(report).length
+    ? checkedAwsSearchIds(report.awsSearchIds)
+    : [];
+  for (const id of [
+    ...(journal.awsUntrackedIds ?? []),
+    ...(awsSearchIds ?? []),
+  ])
+    assert.ok(search.includes(id));
+  if (search.length >= AWS_UNTRACKED_ID_LIMIT)
+    assert.equal(report.status, 'unknown');
   const roles =
     report.provider === 'aws'
       ? ['instance', 'rootVolume', 'securityGroup']
@@ -162,7 +195,7 @@ function auditFailure(error, started) {
  * Isolate credential providers and SDK initialization in an owned process group.
  * Even an unresolved credential subprocess or STS socket cannot outlive its deadline.
  * @param {{run?: typeof runLiveDeploymentProcess, timeoutMs?: number}} [dependencies]
- * @returns {(input: {journal: unknown, dataRoot: string, env: NodeJS.ProcessEnv}) => Promise<Record<string, any>>}
+ * @returns {(input: {journal: unknown, dataRoot: string, env: NodeJS.ProcessEnv, awsSearchIds?: string[]}) => Promise<Record<string, any>>}
  */
 export function createLiveDeploymentCleanupChildAuditor(dependencies = {}) {
   const run = dependencies.run ?? runLiveDeploymentProcess;
@@ -173,10 +206,14 @@ export function createLiveDeploymentCleanupChildAuditor(dependencies = {}) {
       timeoutMs > 0 &&
       timeoutMs <= MAX_DURATION_MS,
   );
-  return async ({ journal, dataRoot, env }) => {
+  return async ({ journal, dataRoot, env, awsSearchIds }) => {
     const started = performance.now();
     try {
-      const input = checkedInput({ journal, dataRoot });
+      const input = checkedInput({
+        journal,
+        dataRoot,
+        ...(awsSearchIds === undefined ? {} : { awsSearchIds }),
+      });
       const stdin = boundedJson(input);
       const result = await run({
         file: process.execPath,
@@ -188,7 +225,7 @@ export function createLiveDeploymentCleanupChildAuditor(dependencies = {}) {
         phase: 'cleanup-audit',
       });
       assert.ok(Buffer.byteLength(result.stdout) <= MAX_BYTES);
-      return checkedReport(JSON.parse(result.stdout), input.journal);
+      return checkedReport(JSON.parse(result.stdout), input);
     } catch (error) {
       throw auditFailure(error, started);
     }
@@ -206,7 +243,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === CHILD) {
     );
     const report = checkedReport(
       await auditLiveDeploymentCleanup(input),
-      input.journal,
+      input,
     );
     process.stdout.write(`${boundedJson(report)}\n`);
   } catch {
