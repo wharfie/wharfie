@@ -631,69 +631,80 @@ describe('independent live deployment cleanup audit', () => {
     expect((await audit({ journal: saturated })).status).toBe('unknown');
   });
 
-  it('follows late tombstone mappings and keeps the lookup when EC2 drops the instance', async () => {
-    const disk = 'vol-11111111111111111';
-    const device =
-      awsJournal.providerIntent.intent.plan.providerSpec.image.rootDeviceName;
-    let mapped = true;
-    let remains = true;
-    const { audit } = awsHarness({
-      describeInstances: async (/** @type {any} */ { Filters: [filter] }) => ({
-        Reservations:
-          mapped && filter.Name === 'instance-id'
-            ? [
-                {
-                  Instances: [
-                    {
-                      InstanceId: AWS_IDS.instance,
-                      State: { Name: 'terminated' },
-                      BlockDeviceMappings: [
-                        { DeviceName: device, Ebs: { VolumeId: disk } },
-                      ],
-                    },
-                  ],
-                },
-              ]
-            : [],
-      }),
-      describeVolumes: async (/** @type {any} */ { Filters: [filter] }) => {
-        if (filter.Name !== 'volume-id' || !filter.Values.includes(disk))
-          return { Volumes: [] };
-        if (mapped) throw new Error('offline');
-        return { Volumes: remains ? [{ VolumeId: disk }] : [] };
-      },
-    });
-    let omit = false;
-    const child = createLiveDeploymentCleanupChildAuditor({
-      run: async ({ stdin }) => {
-        const result = await audit(JSON.parse(stdin ?? ''));
-        if (omit) delete result.awsSearchIds;
-        return {
-          stdout: JSON.stringify(result),
-          stderr: '',
-          status: 0,
-          signal: null,
-          durationMs: 1,
-        };
-      },
-    });
-    const input = { journal: awsJournal, dataRoot: DATA_ROOT, env: {} };
-    const initial = await child(input);
-    expect(initial).toMatchObject({ status: 'unknown', awsSearchIds: [disk] });
-    mapped = false;
-    const retry = { ...input, awsSearchIds: initial.awsSearchIds };
-    expect((await child(retry)).status).toBe('present');
-    remains = false;
-    expect((await child(retry)).status).toBe('absent');
-    omit = true;
-    await expect(child(retry)).rejects.toThrow(/cleanup audit failed/);
-    await expect(
-      child({
-        ...input,
-        journal: recordSingleNodeDeploymentAwsUntrackedIds(awsJournal, [disk]),
-      }),
-    ).rejects.toThrow(/cleanup audit failed/);
-  });
+  it.each(['/dev/sda1', '/dev/xvda', '/dev/sda', 'malformed sibling'])(
+    'retains the late root lookup when EC2 drops a tombstone (%s)',
+    async (kind) => {
+      const disk = 'vol-11111111111111111';
+      const malformed = kind === 'malformed sibling';
+      const device = malformed ? '/dev/sda1' : kind;
+      let mapped = true;
+      let remains = true;
+      const { audit } = awsHarness({
+        describeInstances: async (
+          /** @type {any} */ { Filters: [filter] },
+        ) => ({
+          Reservations:
+            mapped && filter.Name === 'instance-id'
+              ? [
+                  {
+                    Instances: [
+                      {
+                        InstanceId: AWS_IDS.instance,
+                        State: { Name: 'terminated' },
+                        BlockDeviceMappings: [
+                          ...(malformed ? [null] : []),
+                          { DeviceName: device, Ebs: { VolumeId: disk } },
+                        ],
+                      },
+                    ],
+                  },
+                ]
+              : [],
+        }),
+        describeVolumes: async (/** @type {any} */ { Filters: [filter] }) => {
+          if (filter.Name !== 'volume-id' || !filter.Values.includes(disk))
+            return { Volumes: [] };
+          if (mapped) throw new Error('offline');
+          return { Volumes: remains ? [{ VolumeId: disk }] : [] };
+        },
+      });
+      let omit = false;
+      const child = createLiveDeploymentCleanupChildAuditor({
+        run: async ({ stdin }) => {
+          const result = await audit(JSON.parse(stdin ?? ''));
+          if (omit) delete result.awsSearchIds;
+          return {
+            stdout: JSON.stringify(result),
+            stderr: '',
+            status: 0,
+            signal: null,
+            durationMs: 1,
+          };
+        },
+      });
+      const input = { journal: awsJournal, dataRoot: DATA_ROOT, env: {} };
+      const initial = await child(input);
+      expect(initial).toMatchObject({
+        status: 'unknown',
+        awsSearchIds: [disk],
+      });
+      mapped = false;
+      const retry = { ...input, awsSearchIds: initial.awsSearchIds };
+      expect((await child(retry)).status).toBe('present');
+      remains = false;
+      expect((await child(retry)).status).toBe('absent');
+      omit = true;
+      await expect(child(retry)).rejects.toThrow(/cleanup audit failed/);
+      await expect(
+        child({
+          ...input,
+          journal: recordSingleNodeDeploymentAwsUntrackedIds(awsJournal, [
+            disk,
+          ]),
+        }),
+      ).rejects.toThrow(/cleanup audit failed/);
+    },
+  );
 
   it('waits for an unrelated retained data disk to detach without requiring its deletion', async () => {
     const disk = 'vol-22222222222222222';

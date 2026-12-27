@@ -3,6 +3,30 @@
 export const AWS_UNTRACKED_ID_LIMIT = 128;
 
 /**
+ * Only exclude a known Linux HVM data slot distinct from both root names.
+ * An alias, unknown device or malformed name is a lookup constraint, never
+ * evidence that a disk belongs to this deployment.
+ * @param {unknown} device - EC2 mapping or attachment name.
+ * @param {unknown} planned - Image root device.
+ * @param {unknown} [reported] - Instance root, sometimes missing on termination.
+ * @returns {boolean} - Whether the disk could be the root.
+ */
+export function isAwsSingleNodePossibleRoot(device, planned, reported) {
+  if (typeof device !== 'string') return true;
+  const data = /^\/dev\/(?:sd([b-z])|xvd([b-z]|[a-c][a-z]|d[a-x]))$/u.exec(
+    device,
+  );
+  if (!data) return true;
+  for (const name of reported === undefined ? [planned] : [planned, reported]) {
+    if (typeof name !== 'string') return true;
+    // Compare the whole device across sd/xvd aliases and partitions.
+    const root = /^\/dev\/(?:sd|xvd)([a-z]{1,2})(?:[1-9][0-9]*)?$/u.exec(name);
+    if (!root || root[1] === (data[1] ?? data[2])) return true;
+  }
+  return false;
+}
+
+/**
  * Only for attachment.instance-id results. A retained data disk blocks the
  * current check like any other attachment, but its mere existence after
  * detach should not block cleanup. Never discount tag or ID search hits.
@@ -40,20 +64,10 @@ export function isAwsSingleNodeUnrelatedDataDisk(volume, context) {
     attachment.VolumeId !== VolumeId ||
     attachment.DeleteOnTermination !== false ||
     !['attaching', 'attached', 'detaching'].includes(attachment.State) ||
-    typeof attachment.Device !== 'string'
+    isAwsSingleNodePossibleRoot(attachment.Device, context.rootDeviceName)
   )
     return false;
 
-  // The plan requires Linux HVM. Match its EBS data slots rather than the
-  // narrower paravirtual range. Compare the whole device across sd/xvd
-  // aliases, including a partitioned root such as /dev/sda1.
-  const root = /^\/dev\/(?:sd|xvd)([a-z]{1,2})(?:[1-9][0-9]*)?$/u.exec(
-    context.rootDeviceName,
-  );
-  const data = /^\/dev\/(?:sd([b-z])|xvd([b-z]|[a-c][a-z]|d[a-x]))$/u.exec(
-    attachment.Device,
-  );
-  if (!root || !data || root[1] === (data[1] ?? data[2])) return false;
   const keys = new Set();
   for (const tag of Tags) {
     if (

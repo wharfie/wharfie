@@ -8,6 +8,7 @@ import { getAwsSingleNodeDeploymentInventoryFilters } from '../src/core/runtime/
 import { createAwsSingleNodeRunInstancesClientToken } from '../src/core/runtime/providers/aws/resource-identity.js';
 import {
   AWS_UNTRACKED_ID_LIMIT,
+  isAwsSingleNodePossibleRoot,
   isAwsSingleNodeUnrelatedDataDisk,
 } from '../src/core/runtime/providers/aws/single-node-inventory.js';
 import {
@@ -300,9 +301,15 @@ async function auditAws(journal, report, ports) {
     if (search.size >= AWS_UNTRACKED_ID_LIMIT) throw new AuditError();
     const spec = journal.providerIntent.intent.plan.providerSpec;
     const rootDevice = spec.image.rootDeviceName;
+    let invalidId = false;
     /** @param {unknown} id @param {RegExp} pattern */
     function remember(id, pattern) {
-      if (typeof id !== 'string' || !pattern.test(id)) throw new AuditError();
+      // Finish collecting the page before rejecting it: a later mapping
+      // on this same instance may be the last observation of a root ID.
+      if (typeof id !== 'string' || !pattern.test(id)) {
+        invalidId = true;
+        return;
+      }
       if (known.has(id) || search.has(id)) return;
       if (search.size < AWS_UNTRACKED_ID_LIMIT) {
         search.add(id);
@@ -323,15 +330,19 @@ async function auditAws(journal, report, ports) {
         if (role.role === 'instance') {
           remember(item.InstanceId, role.pattern);
           if (item.BlockDeviceMappings === undefined) return;
-          for (const mapping of records(item.BlockDeviceMappings)) {
+          if (!Array.isArray(item.BlockDeviceMappings)) throw new AuditError();
+          for (const mapping of item.BlockDeviceMappings) {
             if (
-              typeof mapping?.DeviceName !== 'string' ||
-              !mapping.DeviceName ||
-              mapping.DeviceName === rootDevice ||
-              mapping.DeviceName === item.RootDeviceName
+              isAwsSingleNodePossibleRoot(
+                mapping?.DeviceName,
+                rootDevice,
+                item.RootDeviceName,
+              )
             )
               remember(mapping?.Ebs?.VolumeId, AWS_ROLES[1].pattern);
           }
+          if (item.BlockDeviceMappings.length > MAX_RECORDS)
+            throw new AuditError();
         } else if (role.role === 'rootVolume') {
           if (
             filter.Name === 'attachment.instance-id' &&
@@ -433,6 +444,7 @@ async function auditAws(journal, report, ports) {
       );
       const failed = outcomes.find((entry) => entry.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;
+      if (invalidId) throw new AuditError();
     }
   } catch (error) {
     readError = error;

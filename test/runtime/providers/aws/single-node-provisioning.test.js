@@ -21,6 +21,7 @@ import {
   getSingleNodeDeploymentProvisioningRecoveryState,
   prepareSingleNodeDeploymentMutations,
   recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
   recordSingleNodeDeploymentAwsVerifiedInstance,
   rejectSingleNodeDeploymentMutation,
   validateSingleNodeDeploymentJournalSuccessor,
@@ -1689,7 +1690,7 @@ describe('AWS single-node provisioning convergence', () => {
  * Use real provider convergers, the destroy coordinator and journal successor
  * validation. Only the EC2/SSH/clock and durable transport ports are fakes.
  * @param {ReturnType<typeof makeHarness>} harness
- * @param {'instance'|'absentRoot'|'observation'|'verified'} [crashAfter]
+ * @param {'securityGroup'|'instance'|'absentRoot'|'observation'|'verified'} [crashAfter]
  */
 function makeRecovery(harness, crashAfter) {
   const attempts = allAttempts();
@@ -1711,10 +1712,11 @@ function makeRecovery(harness, crashAfter) {
       SECURITY_GROUP_ID,
     ),
   );
-  journal = prepareSingleNodeDeploymentMutations(journal, [
-    attempts.instance,
-    attempts.rootVolume,
-  ]);
+  if (crashAfter !== 'securityGroup')
+    journal = prepareSingleNodeDeploymentMutations(journal, [
+      attempts.instance,
+      attempts.rootVolume,
+    ]);
   const providerScope = plan.providerSpec.providerScope;
   const deleteSecurityGroup = jest.fn(async () =>
     harness.removeSecurityGroup(),
@@ -1818,6 +1820,9 @@ function makeRecovery(harness, crashAfter) {
           },
           recordVerifiedInstance: async (/** @type {unknown} */ id) => {
             save(recordSingleNodeDeploymentAwsVerifiedInstance(journal, id));
+          },
+          recordUntrackedIds: async (/** @type {unknown} */ ids) => {
+            save(recordSingleNodeDeploymentAwsUntrackedIds(journal, ids));
           },
           recordResource: async (/** @type {unknown} */ record) => {
             save(completeSingleNodeDeploymentMutation(journal, record));
@@ -2083,6 +2088,9 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     'malformed mapping',
     'missing device name',
     'contradictory root device',
+    '/dev/xvda',
+    '/dev/sda',
+    '/dev/xvda1',
   ])(
     'retains IDs before rejecting %s and checks the disk after the mapping disappears',
     async (kind) => {
@@ -2093,6 +2101,11 @@ describe('AWS prepared-create reconciliation for destroy', () => {
       const recovery = makeRecovery(harness);
       const candidate = instance({ Tags: [] });
       const response = inventory(candidate);
+      if (kind.startsWith('/dev/')) {
+        candidate.State.Name = 'terminated';
+        delete candidate.RootDeviceName;
+        candidate.BlockDeviceMappings[0].DeviceName = kind;
+      }
       if (kind === 'invalid reservation') response.Reservations[0].OwnerId = '';
       if (kind === 'malformed mapping') {
         candidate.Tags = identities.instance.tags;
@@ -2351,6 +2364,61 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     });
     expect(JSON.stringify(recovery.journal())).not.toContain(dataDiskId);
     await expectSurvivorBlocked(recovery);
+  });
+
+  it('does not inventory a rescue host through an unpaired disk before launch', async () => {
+    const harness = makeHarness({ securityGroup: 'exact' });
+    const recovery = makeRecovery(harness, 'securityGroup');
+    const rescued = volume({
+      Attachments: [
+        {
+          ...volume().Attachments[0],
+          InstanceId: RESPONSE_INSTANCE_ID,
+          Device: '/dev/sdf',
+          DeleteOnTermination: false,
+        },
+      ],
+    });
+    const foreignRoot = volume({
+      VolumeId: dataDiskId,
+      Tags: [],
+      Attachments: [
+        {
+          ...volume().Attachments[0],
+          InstanceId: RESPONSE_INSTANCE_ID,
+          VolumeId: dataDiskId,
+        },
+      ],
+    });
+    let present = true;
+    harness.api.describeVolumes.mockImplementation(
+      async ({ Filters: [filter] }) => {
+        if (
+          filter.Name === 'attachment.instance-id' &&
+          filter.Values.includes(RESPONSE_INSTANCE_ID)
+        )
+          return { Volumes: present ? [rescued, foreignRoot] : [foreignRoot] };
+        if (filter.Name === 'volume-id' && filter.Values.includes(dataDiskId))
+          return { Volumes: [foreignRoot] };
+        return { Volumes: present ? [rescued] : [] };
+      },
+    );
+    await expect(recovery.apply()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+    });
+    expect(recovery.journal().awsUntrackedIds).toEqual([VOLUME_ID]);
+    expect(recovery.api.runInstances).not.toHaveBeenCalled();
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+    });
+    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    present = false;
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
   });
 
   it.each(['tag lookup', 'untracked ID lookup'])(

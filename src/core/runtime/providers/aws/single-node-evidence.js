@@ -10,6 +10,7 @@ import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
 import { isAwsInstanceNotFound } from './instance-not-found.js';
 import {
   AWS_UNTRACKED_ID_LIMIT,
+  isAwsSingleNodePossibleRoot,
   isAwsSingleNodeUnrelatedDataDisk,
 } from './single-node-inventory.js';
 import {
@@ -320,10 +321,11 @@ async function inventoryPage(response, key, budget, attachmentQuery) {
           if (!Array.isArray(instance.BlockDeviceMappings)) continue;
           for (const mapping of instance.BlockDeviceMappings) {
             if (
-              mapping?.DeviceName === budget.rootDevice ||
-              mapping?.DeviceName === instance.RootDeviceName ||
-              typeof mapping?.DeviceName !== 'string' ||
-              !mapping.DeviceName
+              isAwsSingleNodePossibleRoot(
+                mapping?.DeviceName,
+                budget.rootDevice,
+                instance.RootDeviceName,
+              )
             )
               add(mapping?.Ebs?.VolumeId, VOLUME_ID_PATTERN);
           }

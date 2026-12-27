@@ -904,6 +904,11 @@ async function ensureCompute(context, budget, securityGroupId) {
       },
       'rootVolume',
       async (ids, source) => {
+        // Before preparing a launch, persist the conflicting disk and stop.
+        // Its attachment is not a candidate instance: expanding that host's
+        // inventory could make a rescue machine's own root block destroy.
+        if (instanceAttempt === null || rootVolumeAttempt === null)
+          return rememberCompute(ids, source, 'rootVolume');
         sawCompute = true;
         if (
           (await constraints.remember(ids, source)) ||
