@@ -7,6 +7,7 @@ import {
   sortCanonicalJsonValue,
 } from '../../canonical-order.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
+import { isAwsInstanceNotFound } from './instance-not-found.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   createAwsSingleNodeResourceIdentity,
@@ -46,6 +47,7 @@ const ROOT_VOLUME_INPUT_KEYS = new Set([
   'api',
 ]);
 const ROOT_SLOT_INPUT_KEYS = new Set(['intent', 'api']);
+const EXPIRED_INSTANCE_KEYS = new Set(['intent', 'instanceId', 'api']);
 const IP_PERMISSION_KEYS = new Set([
   'IpProtocol',
   'FromPort',
@@ -98,10 +100,12 @@ export class AwsSingleNodeEvidenceConflictError extends Error {
 
 /** A provider read failed before trustworthy evidence could be collected. */
 export class AwsSingleNodeEvidenceTransientError extends Error {
-  constructor() {
+  /** @param {boolean} [observedResource] */
+  constructor(observedResource = false) {
     super('AWS single-node resource evidence read failed.');
     this.name = 'AwsSingleNodeEvidenceTransientError';
     this.code = 'AWS_SINGLE_NODE_EVIDENCE_TRANSIENT';
+    this.observedResource = observedResource;
   }
 }
 
@@ -222,13 +226,16 @@ function isProviderId(value, pattern) {
  * @param {Readonly<Record<string, Function>>} api
  * @param {string} method
  * @param {Readonly<Record<string, any>>} request
+ * @param {{records: number}} budget
  * @returns {Promise<unknown>}
  */
-async function read(api, method, request) {
+async function read(api, method, request, budget) {
   try {
     return await Reflect.apply(api[method], undefined, [request]);
   } catch {
-    throw new AwsSingleNodeEvidenceTransientError();
+    // A later page, identity cross-check or attribute read may fail after a
+    // positive inventory page. Preserve that fact without exposing SDK data.
+    throw new AwsSingleNodeEvidenceTransientError(budget.records > 0);
   }
 }
 
@@ -307,6 +314,7 @@ async function readAllFlat(
           ...request,
           ...(nextToken === null ? {} : { NextToken: nextToken }),
         }),
+        budget,
       ),
       recordsKey,
     );
@@ -356,6 +364,7 @@ async function readAllInstances(api, request, budget) {
           ...request,
           ...(nextToken === null ? {} : { NextToken: nextToken }),
         }),
+        budget,
       ),
       'Reservations',
     );
@@ -970,6 +979,7 @@ async function inspectInstanceAttributes(api, instanceId, budget) {
         InstanceId: instanceId,
         Attribute: spec.requestName,
       }),
+      budget,
     );
     consumeBudget(budget, 1);
     if (!isPlainObject(response)) {
@@ -1025,6 +1035,7 @@ async function inspectCpuCredits(api, instanceId, budget) {
       api,
       'describeInstanceCreditSpecifications',
       deepFreeze({ InstanceIds: [instanceId] }),
+      budget,
     ),
     'InstanceCreditSpecifications',
   );
@@ -1066,6 +1077,8 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
   const clientToken = createAwsSingleNodeRunInstancesClientToken(intent);
   const spec = intent.plan.providerSpec;
   const budget = createReadBudget();
+  const publicAddresses = new Set();
+  const interfaceIds = new Set();
   // EC2 can strip the subnet from a terminated instance. Discover by token
   // across the region and check subnet, account, state and tags locally.
   /** @param {string|null} id */
@@ -1090,12 +1103,54 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
       budget,
     );
     const pair = [...natural, ...stored];
-    for (const record of pair) {
+    return pair.map((record) => {
       assertInstanceIdentity(record, intent, identity, clientToken, id);
-      if (record.instance.InstanceId !== pair[0].instance.InstanceId)
+      const { instance } = record;
+      if (instance.InstanceId !== pair[0].instance.InstanceId)
         throw new AwsSingleNodeEvidenceConflictError();
-    }
-    return pair;
+      const network = inspectPrimaryNetworkInterface(
+        instance,
+        spec,
+        securityGroupId,
+        securityGroupIdentity.name,
+        TERMINAL_INSTANCE_STATES.has(instance.State?.Name),
+      );
+      // Validate both projections, including those preceding a bounded
+      // transition reread. Never select one of two different SSH endpoints.
+      const primary = instance.NetworkInterfaces?.[0];
+      for (const address of [
+        instance.PublicIpAddress,
+        primary?.Association?.PublicIp,
+      ]) {
+        if (typeof address === 'string' && isIPv4(address))
+          publicAddresses.add(address);
+      }
+      if (
+        isProviderId(primary?.NetworkInterfaceId, NETWORK_INTERFACE_ID_PATTERN)
+      )
+        interfaceIds.add(primary.NetworkInterfaceId);
+      if (publicAddresses.size > 1 || interfaceIds.size > 1)
+        throw new AwsSingleNodeEvidenceConflictError();
+      const metadata = inspectMetadata(instance);
+      const root = inspectRootMapping(instance, spec);
+      return {
+        instance,
+        network,
+        root,
+        conflict:
+          network.conflict ||
+          metadata.conflict ||
+          root.conflict ||
+          !exactInstanceFixedSpec(instance, spec) ||
+          !exactSecurityGroups(
+            instance,
+            securityGroupId,
+            securityGroupIdentity.name,
+          ),
+        incomplete:
+          network.incomplete || metadata.incomplete || root.incomplete,
+      };
+    });
   }
   let observations = await readPair(storedId);
   if (observations.length === 0) {
@@ -1118,6 +1173,16 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
     const firstState = before.instance.State?.Name;
     const secondState = after.instance.State?.Name;
     const states = [firstState, secondState];
+    if (
+      states.includes('running') &&
+      states.includes('shutting-down') &&
+      before.root.rootVolumeId !== null &&
+      before.root.rootVolumeId === after.root.rootVolumeId
+    ) {
+      // EC2 can project the accepted termination at different times. This
+      // pair is neither permission to terminate again nor proof of absence.
+      throw new AwsSingleNodeEvidenceTransientError(true);
+    }
     const shutdown = states.every((state) =>
       TERMINAL_INSTANCE_STATES.has(state),
     );
@@ -1125,8 +1190,8 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
       ['pending', 'running'].includes(state),
     );
     if (shutdown || launch) {
-      const firstId = inspectRootMapping(before.instance, spec).rootVolumeId;
-      const secondId = inspectRootMapping(after.instance, spec).rootVolumeId;
+      const firstId = before.root.rootVolumeId;
+      const secondId = after.root.rootVolumeId;
       if (firstId && secondId && firstId !== secondId)
         throw new AwsSingleNodeEvidenceConflictError();
       if (firstState !== secondState || firstId !== secondId) {
@@ -1137,7 +1202,7 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
         observations = await readPair(before.instance.InstanceId);
         if (
           !observations.length ||
-          observations.some(({ instance }) => {
+          observations.some(({ instance, root }) => {
             const state = instance.State?.Name;
             if (shutdown)
               return (
@@ -1146,8 +1211,7 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
               );
             return (
               !['pending', 'running'].includes(state) ||
-              (priorRoot !== null &&
-                inspectRootMapping(instance, spec).rootVolumeId !== priorRoot)
+              (priorRoot !== null && root.rootVolumeId !== priorRoot)
             );
           })
         ) {
@@ -1156,8 +1220,7 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
       }
     }
   }
-  const record = observations[0];
-  const instance = record.instance;
+  const { instance, network, root } = observations[0];
   const state =
     isPlainObject(instance.State) && typeof instance.State.Name === 'string'
       ? instance.State.Name
@@ -1166,23 +1229,11 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
   const knownState =
     ACTIVE_INSTANCE_STATES.has(state) || TERMINAL_INSTANCE_STATES.has(state);
   const terminal = TERMINAL_INSTANCE_STATES.has(state);
-  const metadata = inspectMetadata(instance);
-  const network = inspectPrimaryNetworkInterface(
-    instance,
-    spec,
-    securityGroupId,
-    securityGroupIdentity.name,
-    terminal,
-  );
-  const root = inspectRootMapping(instance, spec);
-  for (const { instance: candidate } of observations.slice(1)) {
+  for (const { instance: candidate, root: other } of observations.slice(1)) {
     const candidateState = candidate.State?.Name;
-    const other = inspectRootMapping(candidate, spec);
     if (candidateState !== state || root.rootVolumeId !== other.rootVolumeId) {
       throw new AwsSingleNodeEvidenceConflictError();
     }
-    root.conflict ||= other.conflict;
-    root.incomplete ||= other.incomplete;
   }
   if (priorRoot && root.rootVolumeId && priorRoot !== root.rootVolumeId) {
     throw new AwsSingleNodeEvidenceConflictError();
@@ -1196,22 +1247,12 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
   const conflict =
     !knownState ||
     ['stopping', 'stopped'].includes(state) ||
-    !exactInstanceFixedSpec(instance, spec) ||
-    !exactSecurityGroups(
-      instance,
-      securityGroupId,
-      securityGroupIdentity.name,
-    ) ||
-    metadata.conflict ||
-    network.conflict ||
-    root.conflict ||
+    observations.some((entry) => entry.conflict) ||
     attributes.conflict ||
     credit === 'conflict';
   const incomplete =
     state === 'pending' ||
-    metadata.incomplete ||
-    network.incomplete ||
-    root.incomplete ||
+    observations.some((entry) => entry.incomplete) ||
     attributes.incomplete ||
     credit === 'incomplete';
   const specStatus = conflict
@@ -1280,12 +1321,10 @@ function inspectVolumeAttachment(attachment, instanceId, volumeId, deviceName) {
   const expected =
     attachment.InstanceId === instanceId &&
     attachment.VolumeId === volumeId &&
-    attachment.Device === deviceName;
+    attachment.Device === deviceName &&
+    ['attaching', 'attached', 'detaching'].includes(state);
   return {
-    conflict:
-      !expected ||
-      attachment.DeleteOnTermination !== true ||
-      !['attaching', 'attached', 'detaching'].includes(state),
+    conflict: !expected || attachment.DeleteOnTermination !== true,
     incomplete: state === 'attaching' || state === 'detaching',
     expected,
   };
@@ -1318,6 +1357,53 @@ async function readRootVolumeSlot(filters, api, budget) {
     VOLUME_ID_PATTERN,
     budget,
   );
+}
+
+/**
+ * Additional checks for an aged-out tombstone, only after the caller has
+ * checked token, filtered ID and deployment volume inventory. Exact
+ * InvalidInstanceID.NotFound is still subject to eventual consistency; it
+ * must be corroborated over successive polls. Never infer it from an empty
+ * response or from an arbitrary client error.
+ * @param {unknown} value
+ */
+export async function inspectAwsSingleNodeExpiredInstance(value) {
+  const input = exactDataObject(value, EXPIRED_INSTANCE_KEYS);
+  const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
+  const instanceId = evidenceId(input.instanceId, INSTANCE_ID_PATTERN);
+  const api = snapshotReadApi(input.api);
+  const budget = createReadBudget();
+  const owned = await readAllInstances(
+    api,
+    {
+      Filters: getAwsSingleNodeDeploymentInventoryFilters(
+        intent.plan.deploymentInstanceId,
+      ),
+      MaxResults: 1000,
+    },
+    budget,
+  );
+  if (owned.length) throw new AwsSingleNodeEvidenceConflictError();
+  const attached = await readRootVolumeSlot(
+    [{ Name: 'attachment.instance-id', Values: [instanceId] }],
+    api,
+    budget,
+  );
+  if (attached.length) throw new AwsSingleNodeEvidenceConflictError();
+  let response;
+  try {
+    response = await Reflect.apply(api.describeInstances, undefined, [
+      deepFreeze({ InstanceIds: [instanceId] }),
+    ]);
+  } catch (error) {
+    if (isAwsInstanceNotFound(error))
+      return Object.freeze({ status: 'absent' });
+    throw new AwsSingleNodeEvidenceTransientError();
+  }
+  const page = decodePage(response, 'Reservations');
+  if (page.records.length || page.nextToken !== null)
+    throw new AwsSingleNodeEvidenceConflictError();
+  throw new AwsSingleNodeEvidenceTransientError();
 }
 
 /**
@@ -1417,7 +1503,7 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
   if (observations.length === 1 && first.attachmentStatus !== 'unexpected') {
     // A partial read must not turn a single stale 'available' projection
     // into permission to delete. Wait for the ID and inventory to agree.
-    throw new AwsSingleNodeEvidenceTransientError();
+    throw new AwsSingleNodeEvidenceTransientError(true);
   }
   for (const other of observations.slice(1)) {
     if (
@@ -1433,7 +1519,7 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
       other.specStatus !== first.specStatus
     ) {
       // Benign detach/delete transitions must settle before any mutation.
-      throw new AwsSingleNodeEvidenceTransientError();
+      throw new AwsSingleNodeEvidenceTransientError(true);
     }
   }
   return first;
@@ -1550,6 +1636,7 @@ export default {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeExpiredInstance,
   inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,

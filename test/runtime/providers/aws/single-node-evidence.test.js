@@ -1025,7 +1025,7 @@ describe('AWS single-node instance evidence', () => {
     expect(describeInstances).toHaveBeenCalledTimes(4);
   });
 
-  it('never lets a shutting-down token read mask a running instance by ID', async () => {
+  it('treats a shutting-down token read and a running ID read as unsettled, never as absence', async () => {
     const describeInstances = jest.fn(async () => ({
       Reservations: [reservation()],
     }));
@@ -1036,8 +1036,56 @@ describe('AWS single-node instance evidence', () => {
       inspectAwsSingleNodeInstance(
         instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
       ),
-    ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceTransientError);
     expect(describeInstances).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['address', 'interface', 'pending transition'])(
+    'fails closed on contradictory network %s evidence',
+    async (kind) => {
+      const second = instance();
+      if (kind === 'interface')
+        second.NetworkInterfaces[0].NetworkInterfaceId =
+          'eni-0aaaaaaaaaaaaaaa0';
+      else {
+        second.PublicIpAddress = '203.0.113.202';
+        second.NetworkInterfaces[0].Association.PublicIp =
+          second.PublicIpAddress;
+      }
+      const describeInstances = jest.fn(async () => ({
+        Reservations: [reservation(second)],
+      }));
+      describeInstances.mockResolvedValueOnce({
+        Reservations: [
+          reservation({
+            State: {
+              Name: kind === 'pending transition' ? 'pending' : 'running',
+            },
+          }),
+        ],
+      });
+      await expect(
+        inspectAwsSingleNodeInstance(
+          instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+        ),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    },
+  );
+
+  it.each([
+    { SecurityGroups: [] },
+    { MetadataOptions: { HttpTokens: 'optional' } },
+    { InstanceType: 'other' },
+  ])('never hides second-read spec drift %j', async (drift) => {
+    const describeInstances = jest.fn(async () => ({
+      Reservations: [reservation(drift)],
+    }));
+    describeInstances.mockResolvedValueOnce({ Reservations: [reservation()] });
+    await expect(
+      inspectAwsSingleNodeInstance(
+        instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+      ),
+    ).resolves.toMatchObject({ specStatus: 'conflict' });
   });
 
   it('bounds re-reads and refuses persistent mapping skew', async () => {
@@ -1360,32 +1408,35 @@ describe('AWS single-node root-volume evidence', () => {
     });
   });
 
-  it('returns owned drift and marks an unexpected attachment explicitly', async () => {
-    const candidate = volume({
-      Iops: 6000,
-      Attachments: [
-        {
-          ...volume().Attachments[0],
-          InstanceId: OTHER_INSTANCE_ID,
-        },
-      ],
-    });
-    const result = await inspectAwsSingleNodeRootVolume(
-      volumeInput(
-        makeEvidenceApi({
-          describeVolumes: jest.fn(async () => ({ Volumes: [candidate] })),
-        }),
-      ),
-    );
-    expect(result).toEqual({
-      status: 'present',
-      ownershipStatus: 'owned',
-      specStatus: 'conflict',
-      volumeId: VOLUME_ID,
-      volumeState: 'in-use',
-      attachmentStatus: 'unexpected',
-    });
-  });
+  it.each([{ InstanceId: OTHER_INSTANCE_ID }, { State: 'detached' }])(
+    'returns owned drift and marks an unexpected attachment explicitly: %j',
+    async (change) => {
+      const candidate = volume({
+        Iops: 6000,
+        Attachments: [
+          {
+            ...volume().Attachments[0],
+            ...change,
+          },
+        ],
+      });
+      const result = await inspectAwsSingleNodeRootVolume(
+        volumeInput(
+          makeEvidenceApi({
+            describeVolumes: jest.fn(async () => ({ Volumes: [candidate] })),
+          }),
+        ),
+      );
+      expect(result).toEqual({
+        status: 'present',
+        ownershipStatus: 'owned',
+        specStatus: 'conflict',
+        volumeId: VOLUME_ID,
+        volumeState: 'in-use',
+        attachmentStatus: 'unexpected',
+      });
+    },
+  );
 
   it('cross-checks deployment inventory against the mapped volume ID', async () => {
     const describeVolumes = jest.fn(

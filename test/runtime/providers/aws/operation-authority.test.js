@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { AwsInstanceNotFoundError } from '../../../../src/core/runtime/providers/aws/instance-not-found.js';
 
 import {
   AWS_SINGLE_NODE_OPERATION_MAX_ATTEMPTS,
@@ -264,6 +265,49 @@ describe('AWS single-node operation authority', () => {
     await expect(authority.api.runInstances({})).rejects.toBeInstanceOf(
       AwsSingleNodeOperationMutationError,
     );
+  });
+
+  it('preserves only scope-checked explicit single-ID instance not-found evidence', async () => {
+    const harness = makeHarness();
+    const authority = await harness.open({ region: REGION });
+    const request = { InstanceIds: ['i-0123456789abcdef0'] };
+    const missing = {
+      name: 'InvalidInstanceID.NotFound',
+      $metadata: { httpStatusCode: 400, attempts: 1 },
+      message: 'private',
+    };
+    harness.ec2.describeInstances.mockRejectedValue(missing);
+    const failure = await authority.api
+      .describeInstances(request)
+      .catch((/** @type {unknown} */ error) => error);
+    expect(failure).toBeInstanceOf(AwsInstanceNotFoundError);
+    expect(JSON.stringify(failure)).not.toContain('private');
+    expect(harness.sts.getCallerIdentity).toHaveBeenCalledTimes(2);
+    for (const input of [
+      { Filters: [] },
+      { InstanceIds: [...request.InstanceIds, 'i-0aaaaaaaaaaaaaaa0'] },
+    ]) {
+      await expect(
+        authority.api.describeInstances(input),
+      ).rejects.toBeInstanceOf(AwsSingleNodeOperationReadError);
+    }
+    for (const failure of [
+      { ...missing, name: 'UnauthorizedOperation' },
+      { ...missing, $metadata: { httpStatusCode: 500 } },
+      { ...missing, $metadata: { httpStatusCode: 400, attempts: 2 } },
+    ]) {
+      harness.ec2.describeInstances.mockRejectedValueOnce(failure);
+      await expect(
+        authority.api.describeInstances(request),
+      ).rejects.toBeInstanceOf(AwsSingleNodeOperationReadError);
+    }
+    harness.sts.getCallerIdentity.mockResolvedValueOnce(
+      identity('999999999999'),
+    );
+    await expect(
+      authority.api.describeInstances(request),
+    ).rejects.toBeInstanceOf(AwsSingleNodeOperationScopeChangedError);
+    await authority.close();
   });
 
   it('sanitizes read and mutation SDK failures without retaining causes', async () => {

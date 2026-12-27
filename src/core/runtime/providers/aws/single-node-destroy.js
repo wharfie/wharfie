@@ -664,6 +664,7 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
               recordAbsentRootVolume: async (
                 /** @type {unknown} */ attempt,
               ) => {
+                await authenticateAuthorityScope(authority, providerScope);
                 const destroying =
                   journal.phase === 'destroying'
                     ? journal

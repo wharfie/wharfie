@@ -455,6 +455,7 @@ async function inspectSafely(inspect, input, normalize) {
     if (error instanceof AwsSingleNodeEvidenceConflictError) {
       return Object.freeze({
         id: null,
+        rootVolumeId: null,
         state: /** @type {const} */ ('conflict'),
         publicIpv4: null,
       });
@@ -665,16 +666,16 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
       /** @type {Readonly<Record<string, any>>} */
       let rootVolume;
       const rootAttempt = durableAttempt(journal, 'rootVolume');
-      if (rootVolumeId === null && rootAttempt !== null) {
-        // A stripped tombstone supplies no volume ID. Missing the mapping is
-        // not evidence that the deployment inventory is still empty.
+      if (rootVolumeId === null) {
+        // A stripped tombstone, a refused launch or a group-only journal
+        // supplies no mapping. Check independently for deployment residue.
         rootVolume = await inspectSafely(
           ports.inspectRootVolumeSlot,
           { intent, api: authority.api },
           (slot) => {
             if (!isPlainObject(slot)) throw new AwsSingleNodeStatusReadError();
             const settling =
-              rootAttempt.state === 'prepared' &&
+              rootAttempt?.state === 'prepared' &&
               ['present', 'deleting'].includes(slot.status) &&
               (instanceId === null ||
                 slot.attachedInstanceId === null ||
@@ -694,19 +695,12 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
             });
           },
         );
-      } else if (instanceId === null || rootVolumeId === null) {
-        rootVolume =
-          rootVolumeDurable === null
-            ? Object.freeze({
-                id: null,
-                state: /** @type {const} */ ('absent'),
-                publicIpv4: null,
-              })
-            : Object.freeze({
-                id: rootVolumeDurable.providerResourceId,
-                state: /** @type {const} */ ('conflict'),
-                publicIpv4: null,
-              });
+      } else if (instanceId === null) {
+        rootVolume = Object.freeze({
+          id: rootVolumeId,
+          state: /** @type {const} */ ('conflict'),
+          publicIpv4: null,
+        });
       } else {
         rootVolume = await inspectSafely(
           ports.inspectRootVolume,

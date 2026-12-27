@@ -11,6 +11,7 @@ import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeExpiredInstance,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeRootVolumeSlot,
@@ -32,6 +33,10 @@ import { validateAwsSingleNodeProvisioningIntent } from './single-node-provision
 export const AWS_SINGLE_NODE_PROVISIONING_MAX_ATTEMPTS = 90;
 export const AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS = 5 * 60 * 1000;
 export const AWS_SINGLE_NODE_PROVISIONING_POLL_INTERVAL_MS = 2 * 1000;
+// Require multiple independent EC2 samples spanning three minutes. A
+// deadline expiring without that evidence never resolves a prepared root.
+const EXPIRED_INSTANCE_SAMPLES = 4;
+const EXPIRED_INSTANCE_INTERVAL_MS = 60 * 1000;
 export const AWS_SINGLE_NODE_PROVISIONING_RESULT_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_PROVISIONING_RESULT_KIND =
   'awsSingleNodeProvisioningResult';
@@ -464,8 +469,11 @@ function createBudget(clock) {
     attempts += 1;
   }
 
-  /** @param {string} stage */
-  async function pause(stage) {
+  /** @param {string} stage @param {number} [interval] */
+  async function pause(
+    stage,
+    interval = AWS_SINGLE_NODE_PROVISIONING_POLL_INTERVAL_MS,
+  ) {
     const current = readNow();
     const remaining =
       AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS - (current - started);
@@ -477,14 +485,14 @@ function createBudget(clock) {
     }
     try {
       await Reflect.apply(clock.sleep, undefined, [
-        Math.min(AWS_SINGLE_NODE_PROVISIONING_POLL_INTERVAL_MS, remaining),
+        Math.min(interval, remaining),
       ]);
     } catch {
       throw new AwsSingleNodeProvisioningTransientError(stage);
     }
   }
 
-  return Object.freeze({ enter, pause });
+  return Object.freeze({ enter, pause, readNow });
 }
 
 /**
@@ -510,13 +518,20 @@ function classifyEvidenceFailure(error, stage) {
  * @param {Function} inspect
  * @param {Readonly<Record<string, any>>} value
  * @param {string} stage
+ * @param {(stage: string) => void} [onPartialInventory]
  * @returns {Promise<Readonly<Record<string, any>>|null>}
  */
-async function inspectSafely(inspect, value, stage) {
+async function inspectSafely(inspect, value, stage, onPartialInventory) {
   try {
     return await Reflect.apply(inspect, undefined, [value]);
   } catch (error) {
     classifyEvidenceFailure(error, stage);
+    if (
+      error instanceof AwsSingleNodeEvidenceTransientError &&
+      error.observedResource
+    ) {
+      onPartialInventory?.(stage);
+    }
     return null;
   }
 }
@@ -725,12 +740,35 @@ async function ensureCompute(context, budget, securityGroupId) {
   // A persisted fence may have been sent before the process died. No later
   // refusal can tell us whether that request (or an earlier retry) committed.
   let priorLaunchPossible = instanceAttempt !== null;
+  /** @type {string|Error|null} */
   let launchReply = null;
   let runIssued = false;
   let confirmingRootAbsence = false;
+  let partialInventory = false;
+  let observedPublicIpv4 = null;
+  let sawInstance = false;
+  /** @typedef {{samples: number, firstAt: number}|null} ExpiryEvidence */
+  /** @type {ExpiryEvidence} */
+  let expiry = null;
+  /** @param {string} stage */
+  function rememberPartialInventory(stage) {
+    // No later empty poll can erase an observed resource. A fresh refusal
+    // contradicts it; otherwise wait for complete evidence before recovery.
+    if (
+      (launchReply instanceof Error && !priorLaunchPossible) ||
+      instanceAttempt === null ||
+      rootVolumeAttempt === null
+    ) {
+      throw new AwsSingleNodeProvisioningConflictError(stage);
+    }
+    partialInventory = true;
+  }
   while (true) {
     const confirmedOnce = confirmingRootAbsence;
     confirmingRootAbsence = false;
+    /** @type {ExpiryEvidence} */
+    const priorExpiry = expiry;
+    expiry = null;
     budget.enter('instance');
     const instance = await inspectSafely(
       inspectAwsSingleNodeInstance,
@@ -741,6 +779,7 @@ async function ensureCompute(context, budget, securityGroupId) {
         api: context.api,
       },
       'instance',
+      rememberPartialInventory,
     );
     if (instance === null) {
       await budget.pause('instance');
@@ -765,6 +804,7 @@ async function ensureCompute(context, budget, securityGroupId) {
         inspectAwsSingleNodeRootVolumeSlot,
         { intent: context.intent, api: context.api },
         'rootVolume',
+        rememberPartialInventory,
       );
       if (slot === null) {
         await budget.pause('rootVolume');
@@ -787,8 +827,59 @@ async function ensureCompute(context, budget, securityGroupId) {
         attachedInstanceId ??= slot.attachedInstanceId;
       }
       // A durable ID can have come from a pending instance. Empty reads
-      // cannot substitute for witnessing its termination, even on restart.
-      if (observedInstanceId !== null || unmappedVolumeId !== null) {
+      // alone cannot establish termination, even on restart. Only an ID
+      // authenticated in an earlier operation is eligible for expiry checks.
+      if (
+        context.mode === 'destroy' &&
+        context.storedResourceIds.instance !== null &&
+        instanceAttempt !== null &&
+        rootVolumeAttempt !== null &&
+        !sawInstance &&
+        !partialInventory &&
+        unmappedVolumeId === null
+      ) {
+        if (priorExpiry === null) {
+          // Let a single missed poll recover on the normal cadence first.
+          expiry = { samples: 0, firstAt: 0 };
+          await budget.pause('instance');
+          continue;
+        }
+        const expired = await inspectSafely(
+          inspectAwsSingleNodeExpiredInstance,
+          {
+            intent: context.intent,
+            instanceId: observedInstanceId,
+            api: context.api,
+          },
+          'instance',
+          rememberPartialInventory,
+        );
+        if (expired?.status === 'absent') {
+          const now = budget.readNow();
+          expiry = {
+            samples: priorExpiry.samples + 1,
+            firstAt: priorExpiry.samples === 0 ? now : priorExpiry.firstAt,
+          };
+          if (
+            expiry.samples >= EXPIRED_INSTANCE_SAMPLES &&
+            now - expiry.firstAt >=
+              (EXPIRED_INSTANCE_SAMPLES - 1) * EXPIRED_INSTANCE_INTERVAL_MS
+          ) {
+            await settleAttempt(
+              context.callbacks.recordAbsentRootVolume,
+              rootVolumeAttempt,
+            );
+            return { instanceId: observedInstanceId, rootVolumeId: null };
+          }
+          await budget.pause('instance', EXPIRED_INSTANCE_INTERVAL_MS);
+          continue;
+        }
+      }
+      if (
+        observedInstanceId !== null ||
+        unmappedVolumeId !== null ||
+        partialInventory
+      ) {
         await budget.pause('instance');
         continue;
       }
@@ -854,11 +945,20 @@ async function ensureCompute(context, budget, securityGroupId) {
     ) {
       throw new AwsSingleNodeProvisioningConflictError('instance');
     }
+    sawInstance = true;
     const instanceId = optionalResourceId(
       instance.instanceId,
       'instance',
       'awsProvisioning.instanceId',
     );
+    if (instance.publicIpv4 !== null) {
+      if (
+        observedPublicIpv4 !== null &&
+        observedPublicIpv4 !== instance.publicIpv4
+      )
+        throw new AwsSingleNodeProvisioningConflictError('instance');
+      observedPublicIpv4 = instance.publicIpv4;
+    }
     if (
       instanceId === null ||
       (attachedInstanceId !== null && instanceId !== attachedInstanceId)

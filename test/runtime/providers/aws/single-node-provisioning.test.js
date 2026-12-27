@@ -707,7 +707,7 @@ function makeHarness(options = {}) {
     ),
     describeInstances: jest.fn(
       /** @this {unknown} */
-      async function () {
+      async function (/** @type {Record<string, any>} */ _request) {
         apiReceivers.push(this);
         const observed = observedInstance();
         return {
@@ -966,6 +966,105 @@ describe('AWS single-node provisioning convergence', () => {
     expect(harness.api.runInstances).toHaveBeenCalledTimes(1);
     expect(harness.callbacks.recordLaunchRejection).not.toHaveBeenCalled();
     expect(harness.callbacks.recordResource).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['attribute', 'credit', 'second filter', 'volume page'])(
+    'a transient %s failure after positive inventory cannot release a refused launch',
+    async (kind) => {
+      const harness = makeHarness();
+      harness.api.runInstances.mockImplementation(async () => {
+        const lost = new Error('private');
+        const visible = {
+          Reservations: [
+            {
+              ReservationId: 'r-0123456789abcdef0',
+              OwnerId: ACCOUNT_ID,
+              Instances: [instance()],
+            },
+          ],
+        };
+        if (kind === 'volume page') {
+          const firstPage = { Volumes: [volume()], NextToken: 'next' };
+          harness.api.describeVolumes
+            .mockResolvedValueOnce(firstPage)
+            .mockRejectedValueOnce(lost);
+        } else {
+          harness.api.describeInstances.mockResolvedValueOnce(visible);
+          if (kind === 'second filter')
+            harness.api.describeInstances.mockRejectedValueOnce(lost);
+          else {
+            harness.api.describeInstances.mockResolvedValueOnce(visible);
+            if (kind === 'attribute')
+              harness.api.describeInstanceAttribute.mockRejectedValueOnce(lost);
+            else
+              harness.api.describeInstanceCreditSpecifications.mockRejectedValueOnce(
+                lost,
+              );
+          }
+        }
+        throw Object.assign(new Error('refused'), {
+          name: 'VcpuLimitExceeded',
+          $metadata: { httpStatusCode: 400 },
+        });
+      });
+      await expect(
+        makeTestConverger().converger.converge(convergenceInput(harness)),
+      ).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+        stage: kind === 'volume page' ? 'rootVolume' : 'instance',
+      });
+      expect(harness.callbacks.recordLaunchRejection).not.toHaveBeenCalled();
+      expect(harness.api.runInstances).toHaveBeenCalledTimes(1);
+      expect(harness.callbacks.recordResource).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not replay over a previously visible instance after losing both the launch and its attribute read', async () => {
+    const harness = makeHarness({ throwRunInstances: true });
+    harness.api.describeInstanceAttribute.mockRejectedValueOnce(
+      new Error('lost'),
+    );
+    const { converger, sleep } = makeTestConverger(() => {
+      if (sleep.mock.calls.length === 1) harness.setAbsentCompute();
+      if (sleep.mock.calls.length === 3) harness.setExactCompute();
+    });
+    await expect(
+      converger.converge(convergenceInput(harness)),
+    ).resolves.toMatchObject({ status: 'provisioned' });
+    expect(harness.api.runInstances).toHaveBeenCalledTimes(1);
+    expect(harness.callbacks.recordLaunchRejection).not.toHaveBeenCalled();
+  });
+
+  it('never provisions an SSH endpoint selected from inconsistent token and ID reads', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'exact',
+      volume: 'exact',
+    });
+    const changed = instance({ PublicIpAddress: '203.0.113.202' });
+    changed.NetworkInterfaces[0].Association.PublicIp = changed.PublicIpAddress;
+    harness.api.describeInstances.mockImplementation(async ({ Filters }) => ({
+      Reservations: [
+        {
+          ReservationId: 'r-0123456789abcdef0',
+          OwnerId: ACCOUNT_ID,
+          Instances: [Filters[0].Name === 'instance-id' ? changed : instance()],
+        },
+      ],
+    }));
+    await expect(
+      makeTestConverger().converger.converge(
+        convergenceInput(harness, {
+          storedResourceIds: allIds(),
+          storedMutationAttempts: allAttempts(),
+        }),
+      ),
+    ).rejects.toMatchObject({
+      stage: 'instance',
+      code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+    });
+    expect(harness.callbacks.recordResource).not.toHaveBeenCalled();
+    expect(harness.api.runInstances).not.toHaveBeenCalled();
   });
 
   it('stops safely when the refusal cannot be committed', async () => {
@@ -1559,7 +1658,7 @@ function makeRecovery(harness, crashAfter) {
   };
   const ensureSshIdentity = jest.fn(async () => SSH_IDENTITY);
   const clock = makeTestConverger(() => {
-    if (clock.sleep.mock.calls.length >= 4)
+    if (clock.sleep.mock.calls.length >= 6)
       clock.setTime(AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS);
   });
   const coordinator = createAwsSingleNodeDestroyCoordinator({
@@ -1608,6 +1707,7 @@ function makeRecovery(harness, crashAfter) {
   return {
     api,
     ensureSshIdentity,
+    sleep: clock.sleep,
     journal: () => journal,
     rejectLaunch() {
       journal = validateSingleNodeDeploymentJournalSuccessor(
@@ -1622,6 +1722,25 @@ function makeRecovery(harness, crashAfter) {
         dataRoot: '/fixture',
       }),
   };
+}
+
+/** @param {ReturnType<typeof makeHarness>} harness */
+function expireInstance(harness) {
+  harness.setAbsentCompute();
+  const exact = jest.fn(async () => {
+    throw Object.assign(new Error('not found'), {
+      name: 'InvalidInstanceID.NotFound',
+      $metadata: { httpStatusCode: 400, attempts: 1 },
+    });
+  });
+  harness.api.describeInstances.mockImplementation(async ({ InstanceIds }) => {
+    if (InstanceIds) {
+      expect(InstanceIds).toEqual([INSTANCE_ID]);
+      return await exact();
+    }
+    return { Reservations: [] };
+  });
+  return exact;
 }
 
 describe('AWS prepared-create reconciliation for destroy', () => {
@@ -1679,12 +1798,153 @@ describe('AWS prepared-create reconciliation for destroy', () => {
       code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
     });
     expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
-    harness.setAbsentCompute();
+    expireInstance(harness);
     await expect(recovery.destroy()).resolves.toMatchObject({
       status: 'destroyed',
     });
     expect(recovery.api.runInstances).not.toHaveBeenCalled();
     expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers an old instance-only commit after sustained explicit not-found and independent inventories', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'terminal',
+    });
+    const recovery = makeRecovery(harness, 'instance');
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+    });
+    const exact = expireInstance(harness);
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(exact).toHaveBeenCalledTimes(6);
+    expect(
+      recovery.sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0),
+    ).toBeGreaterThanOrEqual(180000);
+    for (const name of [
+      'client-token',
+      'instance-id',
+      'tag:wharfie:deployment-instance-id',
+    ]) {
+      expect(
+        harness.api.describeInstances.mock.calls.filter(([request]) =>
+          request.Filters?.some(
+            (/** @type {{Name:string}} */ filter) => filter.Name === name,
+          ),
+        ).length,
+      ).toBeGreaterThanOrEqual(6);
+    }
+    for (const name of [
+      'attachment.instance-id',
+      'tag:wharfie:deployment-instance-id',
+    ]) {
+      expect(
+        harness.api.describeVolumes.mock.calls.filter(([request]) =>
+          request.Filters.some(
+            (/** @type {{Name:string}} */ filter) => filter.Name === name,
+          ),
+        ).length,
+      ).toBeGreaterThanOrEqual(6);
+    }
+    expect(recovery.journal().mutationAttempts).toContainEqual(
+      expect.objectContaining({
+        role: 'rootVolume',
+        state: 'absent',
+        providerResourceId: null,
+      }),
+    );
+    expect(recovery.api.runInstances).not.toHaveBeenCalled();
+    expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['during confirmation', 'in destruction'])(
+    'blocks expired-instance cleanup if an untagged disk is attached %s',
+    async (when) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'terminal',
+      });
+      const recovery = makeRecovery(harness, 'instance');
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+      });
+      const exact = expireInstance(harness);
+      harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
+        Volumes:
+          Filters[0].Name === 'attachment.instance-id' &&
+          exact.mock.calls.length >= (when === 'in destruction' ? 4 : 2)
+            ? [volume({ Tags: [] })]
+            : [],
+      }));
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code:
+          when === 'in destruction'
+            ? 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT'
+            : 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+      });
+      expect(recovery.journal().deletionRecords).toHaveLength(0);
+      expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+      expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+      expect(recovery.api.runInstances).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not settle a previously pending launch from a single exact not-found', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'settling',
+    });
+    const recovery = makeRecovery(harness, 'instance');
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+    });
+    const original = harness.api.describeInstances.getMockImplementation();
+    const exact = expireInstance(harness);
+    exact.mockImplementationOnce(async () => {
+      if (original) harness.api.describeInstances.mockImplementation(original);
+      harness.setExactCompute();
+      throw Object.assign(new Error('not found'), {
+        name: 'InvalidInstanceID.NotFound',
+        $metadata: { httpStatusCode: 400 },
+      });
+    });
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(recovery.api.terminateInstances).toHaveBeenCalledTimes(1);
+    expect(recovery.journal().mutationAttempts).toContainEqual(
+      expect.objectContaining({
+        role: 'rootVolume',
+        state: 'succeeded',
+        providerResourceId: VOLUME_ID,
+      }),
+    );
+    expect(recovery.api.runInstances).not.toHaveBeenCalled();
+  });
+
+  it('requires sustained not-found evidence even when the clock has not advanced', async () => {
+    const harness = makeHarness({ securityGroup: 'exact' });
+    const exact = expireInstance(harness);
+    const { converger, sleep } = makeTestConverger();
+    sleep.mockImplementation(async () => {
+      if (exact.mock.calls.length >= 5)
+        throw new Error('stop the frozen clock');
+    });
+    await expect(
+      converger.reconcilePreparedCreatesForDestroy(
+        destroyInput(harness, {
+          storedResourceIds: { ...allIds(), rootVolume: null },
+          storedMutationAttempts: allAttempts(),
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT' });
+    expect(exact).toHaveBeenCalledTimes(5);
+    expect(harness.callbacks.recordAbsentRootVolume).not.toHaveBeenCalled();
+    expect(harness.api.runInstances).not.toHaveBeenCalled();
   });
 
   it('keeps the root recoverable if a pending instance disappears for one poll after an interrupted ID commit', async () => {
@@ -1812,6 +2072,111 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     ]);
     expect(recovery.api.runInstances).not.toHaveBeenCalled();
   });
+
+  it('checks both disk inventories immediately before termination even when the root was just recorded', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'exact',
+      volume: 'exact',
+    });
+    const recovery = makeRecovery(harness);
+    harness.api.describeVolumes.mockImplementation(async ({ Filters }) => {
+      if (!recovery.journal().destroyAttempts.length)
+        return { Volumes: [volume()] };
+      return {
+        Volumes: Filters[0].Name === 'volume-id' ? [volume({ Tags: [] })] : [],
+      };
+    });
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      role: 'rootVolume',
+    });
+    expect(recovery.journal().deletionRecords).toHaveLength(0);
+    expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+  });
+
+  it.each(['client-token', 'instance-id'])(
+    'waits for coherent shutdown when only the %s read has transitioned',
+    async (first) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'exact',
+        volume: 'exact',
+      });
+      const recovery = makeRecovery(harness);
+      let reads = 0;
+      harness.api.describeInstances.mockImplementation(async ({ Filters }) => {
+        const shutdown =
+          recovery.api.terminateInstances.mock.calls.length &&
+          (++reads > 2 || Filters[0].Name === first);
+        return {
+          Reservations: [
+            {
+              ReservationId: 'r-0123456789abcdef0',
+              OwnerId: ACCOUNT_ID,
+              Instances: [
+                instance({
+                  State: { Name: shutdown ? 'shutting-down' : 'running' },
+                }),
+              ],
+            },
+          ],
+        };
+      });
+      await expect(recovery.destroy()).resolves.toMatchObject({
+        status: 'destroyed',
+      });
+      expect(reads).toBeGreaterThanOrEqual(4);
+      expect(recovery.api.terminateInstances).toHaveBeenCalledTimes(1);
+      expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['instance', 'rootVolume'])(
+    'recovers a one-pair %s inventory gap after a durable delete fence',
+    async (role) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: role === 'instance' ? 'exact' : 'terminal',
+        volume: 'exact',
+      });
+      const recovery = makeRecovery(harness);
+      let gap = 0;
+      const inGap = () =>
+        recovery
+          .journal()
+          .destroyAttempts.some(
+            (/** @type {{role:string}} */ attempt) => attempt.role === role,
+          ) && gap++ < 2;
+      if (role === 'instance') {
+        const read = harness.api.describeInstances.getMockImplementation();
+        if (!read) throw new Error('missing instance fake');
+        harness.api.describeInstances.mockImplementation(async (request) =>
+          inGap() ? { Reservations: [] } : read(request),
+        );
+      } else {
+        harness.api.describeVolumes.mockImplementation(async () => ({
+          Volumes:
+            inGap() || recovery.api.deleteVolume.mock.calls.length
+              ? []
+              : [volume({ State: 'available', Attachments: [] })],
+        }));
+      }
+      await expect(recovery.destroy()).resolves.toMatchObject({
+        status: 'destroyed',
+      });
+      expect(gap).toBeGreaterThan(2);
+      expect(recovery.api.terminateInstances).toHaveBeenCalledTimes(
+        role === 'instance' ? 1 : 0,
+      );
+      expect(recovery.api.deleteVolume).toHaveBeenCalledTimes(
+        role === 'rootVolume' ? 1 : 0,
+      );
+      expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('blocks termination if it would auto-delete an unrelated disk', async () => {
     const harness = makeHarness({

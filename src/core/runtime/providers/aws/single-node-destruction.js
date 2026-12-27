@@ -9,6 +9,7 @@ import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeExpiredInstance,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeRootVolumeSlot,
@@ -443,14 +444,21 @@ function classifyInspectionFailure(role, error) {
  * @returns {Promise<Readonly<Record<string, any>>>}
  */
 async function inspectBounded(role, inspector, input, budget, timing) {
+  // Both filters can miss a resource during one EC2 consistency gap. Require
+  // consecutive complete empty polls before using absence, including when
+  // resuming a durable attempt or checking an existing deletion record.
+  let empty = false;
   for (;;) {
     consumeAttempt(role, budget, timing);
     try {
-      return await Reflect.apply(inspector, undefined, [input]);
+      const observation = await Reflect.apply(inspector, undefined, [input]);
+      if (observation.status !== 'absent' || empty) return observation;
+      empty = true;
     } catch (error) {
       classifyInspectionFailure(role, error);
-      await pauseBeforeRetry(role, budget, timing);
+      empty = false;
     }
+    await pauseBeforeRetry(role, budget, timing);
   }
 }
 
@@ -561,17 +569,34 @@ async function destroyInstance(
     storedResourceId: id,
     api,
   });
+  /** @param {unknown} input */
+  async function inspectMapping(input) {
+    const current = await inspectAwsSingleNodeInstance(input);
+    if (rootVolumeId === null && current.status === 'absent') {
+      // Recheck an aged-out tombstone as a single sample. A failed lookup
+      // invalidates the whole sample, including token and disk inventory.
+      const slot = await inspectAwsSingleNodeRootVolumeSlot({ intent, api });
+      if (slot.status !== 'absent')
+        throw new AwsSingleNodeEvidenceConflictError();
+      await inspectAwsSingleNodeExpiredInstance({
+        intent,
+        instanceId: id,
+        api,
+      });
+    }
+    return current;
+  }
   /** @returns {Promise<Readonly<Record<string, any>>>} - Ownership and mapping checked together. */
-  async function readInstance() {
+  async function readMapping() {
     const current = await inspectBounded(
       'instance',
-      inspectAwsSingleNodeInstance,
+      inspectMapping,
       inspectionInput,
       budget,
       timing,
     );
     const live = !instanceIsAbsent(current);
-    if (live)
+    if (current.status !== 'absent')
       assertOwnedObservation(
         'instance',
         current,
@@ -591,14 +616,43 @@ async function destroyInstance(
     }
     return current;
   }
+  /** Confirm terminal evidence without discarding a mapping stripped during shutdown. */
+  async function readInstance() {
+    const first = await readMapping();
+    if (first.status !== 'terminal') return first;
+    let next;
+    do {
+      await pauseBeforeRetry('instance', budget, timing);
+      next = await readMapping();
+      // A stale running projection can arrive in the following poll too.
+      // Do not act on it after witnessing shutdown of the same mapped root.
+    } while (
+      first.instanceState === 'shutting-down' &&
+      next.instanceState === 'running' &&
+      first.rootVolumeId !== null &&
+      first.rootVolumeId === next.rootVolumeId
+    );
+    if (
+      !instanceIsAbsent(next) ||
+      (first.instanceState === 'terminated' &&
+        next.instanceState === 'shutting-down') ||
+      (first.rootVolumeId !== null &&
+        next.rootVolumeId !== null &&
+        first.rootVolumeId !== next.rootVolumeId)
+    ) {
+      throw new AwsSingleNodeDestructionConflictError(
+        'instance',
+        'contradictory-termination',
+      );
+    }
+    if (next.status === 'absent') return first;
+    return { ...next, rootVolumeId: next.rootVolumeId ?? first.rootVolumeId };
+  }
   let observation = await readInstance();
-  if (rootVolumeId === null) {
+  if (rootVolumeId === null && observation.status !== 'absent') {
     // The only valid instance without a root ID is a recovered tombstone.
     // Recheck both slots on restart before accepting any deletion evidence.
-    if (
-      observation.status !== 'absent' &&
-      observation.instanceState !== 'terminated'
-    ) {
+    if (observation.instanceState !== 'terminated') {
       throw new AwsSingleNodeDestructionConflictError(
         'instance',
         'resource-reappeared',
@@ -665,6 +719,47 @@ async function destroyInstance(
     instanceId: id,
   });
   while (!instanceIsAbsent(observation)) {
+    // TerminateInstances can implicitly delete the mapped disk. Its journal
+    // ID and the instance mapping do not prove the disk is still ours. Check
+    // the tag and ID inventories immediately before every termination, and
+    // refresh the mapping too if a read fails or the attachment is settling.
+    if (rootVolumeId === null) {
+      throw new AwsSingleNodeDestructionConflictError(
+        'rootVolume',
+        'mapping-mismatch',
+      );
+    }
+    consumeAttempt('rootVolume', budget, timing);
+    let root;
+    try {
+      root = await inspectAwsSingleNodeRootVolume(
+        deepFreeze({ intent, instanceId: id, rootVolumeId, api }),
+      );
+    } catch (error) {
+      classifyInspectionFailure('rootVolume', error);
+    }
+    if (root && root.status !== 'absent')
+      assertRootObservation(root, rootVolumeId);
+    if (
+      !root ||
+      root.status === 'absent' ||
+      root.status === 'settling' ||
+      root.status === 'deleting'
+    ) {
+      await pauseBeforeRetry('rootVolume', budget, timing);
+      observation = await readInstance();
+      continue;
+    }
+    if (
+      root.status !== 'present' ||
+      root.volumeState !== 'in-use' ||
+      root.attachmentStatus !== 'expected'
+    ) {
+      throw new AwsSingleNodeDestructionConflictError(
+        'rootVolume',
+        'unexpected-attachment',
+      );
+    }
     try {
       await Reflect.apply(api.terminateInstances, undefined, [request]);
     } catch {
@@ -903,16 +998,26 @@ async function destroySecurityGroup(
     storedResourceId: id,
     api,
   });
-  let observation = await inspectBounded(
-    'securityGroup',
-    inspectAwsSingleNodeSecurityGroup,
-    inspectionInput,
-    budget,
-    timing,
-  );
-  if (observation.status !== 'absent') {
-    assertOwnedObservation('securityGroup', observation, id, 'securityGroupId');
+  /** Recheck group ownership after the journal write and each retry delay. */
+  async function readGroup() {
+    const current = await inspectBounded(
+      'securityGroup',
+      inspectAwsSingleNodeSecurityGroup,
+      inspectionInput,
+      budget,
+      timing,
+    );
+    if (current.status !== 'absent') {
+      assertOwnedObservation(
+        'securityGroup',
+        current,
+        inspectionInput.storedResourceId,
+        'securityGroupId',
+      );
+    }
+    return current;
   }
+  let observation = await readGroup();
   if (storedDeletion !== null) {
     if (observation.status !== 'absent') {
       throw new AwsSingleNodeDestructionConflictError(
@@ -936,6 +1041,7 @@ async function destroySecurityGroup(
     storedAttempt ?? createAwsDestructionAttempt(intent, 'securityGroup', id);
   if (storedAttempt === null) {
     await persistAttempt(attempt, recordDestroyAttempt);
+    observation = await readGroup();
   }
   const request = createAwsSingleNodeDeleteSecurityGroupRequest({
     provisioningIntent: intent,
@@ -945,31 +1051,24 @@ async function destroySecurityGroup(
     ),
     securityGroupId: id,
   });
-  for (;;) {
+  while (observation.status !== 'absent') {
     try {
       await Reflect.apply(api.deleteSecurityGroup, undefined, [request]);
     } catch {
       // Dependency and transport failures are ambiguous until exact readback.
     }
-    observation = await inspectBounded(
-      'securityGroup',
-      inspectAwsSingleNodeSecurityGroup,
-      inspectionInput,
-      budget,
-      timing,
-    );
-    if (observation.status === 'absent') {
-      return await recordAbsence(
-        intent,
-        'securityGroup',
-        id,
-        attempt,
-        recordDeletion,
-      );
-    }
-    assertOwnedObservation('securityGroup', observation, id, 'securityGroupId');
+    observation = await readGroup();
+    if (observation.status === 'absent') break;
     await pauseBeforeRetry('securityGroup', budget, timing);
+    observation = await readGroup();
   }
+  return await recordAbsence(
+    intent,
+    'securityGroup',
+    id,
+    attempt,
+    recordDeletion,
+  );
 }
 
 /**
