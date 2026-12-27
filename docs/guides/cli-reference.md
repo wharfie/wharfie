@@ -234,6 +234,15 @@ wharfie app manifest ./path/to/app
 wharfie app run <activity-id> --dir ./path/to/app --input '{"who":"cli-user"}'
 ```
 
+With `--input`, `app run` leaves stdin alone. Otherwise it reads one UTF-8
+JSON value from a pipe or redirected file until EOF. A terminal or empty
+input defaults to `{}`. If you spawn the CLI with a pipe, close the writer
+after sending the JSON or pass `--input` to run without waiting for EOF.
+
+```bash
+printf '%s\n' '{"who":"Zoë"}' | wharfie app run greet --dir ./path/to/app
+```
+
 To create one durable local manual run for an activity, use `wharfie ops` with
 an operator-chosen idempotency identity:
 
