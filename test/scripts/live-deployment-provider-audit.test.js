@@ -708,10 +708,9 @@ describe('independent live deployment cleanup audit', () => {
                   VolumeId: disk,
                   AvailabilityZone: 'us-east-2a',
                   State: 'in-use',
-                  Tags: [],
                   Attachments: [
                     {
-                      Device: '/dev/sdf',
+                      Device: '/dev/sdz',
                       InstanceId: AWS_IDS.instance,
                       VolumeId: disk,
                       DeleteOnTermination: false,

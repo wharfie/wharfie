@@ -2267,6 +2267,10 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     'stripped mapping',
     'expired instance',
     'group-only retry',
+    'untagged volume',
+    '/dev/sdb',
+    '/dev/sdz',
+    '/dev/xvdbz',
   ])('holds an unrelated data disk only while attached (%s)', async (kind) => {
     const live = kind === 'auto-deleted root';
     const harness = makeHarness({
@@ -2291,6 +2295,9 @@ describe('AWS prepared-create reconciliation for destroy', () => {
       });
       harness.setAbsentCompute();
     }
+    const retained = dataDisk();
+    if (kind === 'untagged volume') delete retained.Tags;
+    if (kind.startsWith('/dev/')) retained.Attachments[0].Device = kind;
     let attached = true;
     const read = harness.api.describeVolumes.getMockImplementation();
     if (!read) throw new Error('missing volume fake');
@@ -2303,10 +2310,10 @@ describe('AWS prepared-create reconciliation for destroy', () => {
         filter.Values.includes(INSTANCE_ID) &&
         attached
       )
-        return { Volumes: [dataDisk()] };
+        return { Volumes: [retained] };
       if (filter.Name === 'volume-id' && filter.Values.includes(dataDiskId))
         return {
-          Volumes: [{ ...dataDisk(), State: 'available', Attachments: [] }],
+          Volumes: [{ ...retained, State: 'available', Attachments: [] }],
         };
       return { Volumes: [] };
     });

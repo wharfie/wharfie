@@ -1474,6 +1474,7 @@ describe('AWS single-node root-volume evidence', () => {
 
   it.each([
     'root',
+    'root alias without tags',
     'unknown device',
     'retention unknown',
     'auto-delete',
@@ -1484,6 +1485,7 @@ describe('AWS single-node root-volume evidence', () => {
     'ownership',
     'partial tag',
     'malformed tags',
+    'null tags',
     'wrong zone',
     'pinned',
   ])(
@@ -1499,6 +1501,10 @@ describe('AWS single-node root-volume evidence', () => {
         State: 'detaching',
       });
       if (kind === 'root') attachment.Device = '/dev/sda1';
+      if (kind === 'root alias without tags') {
+        attachment.Device = '/dev/xvda';
+        delete candidate.Tags;
+      }
       if (kind === 'unknown device') attachment.Device = 'unknown';
       if (kind === 'retention unknown') delete attachment.DeleteOnTermination;
       if (kind === 'auto-delete') attachment.DeleteOnTermination = true;
@@ -1512,6 +1518,7 @@ describe('AWS single-node root-volume evidence', () => {
           { Key: 'wharfie:resource-role', Value: 'root-volume' },
         ];
       if (kind === 'malformed tags') candidate.Tags = [null];
+      if (kind === 'null tags') candidate.Tags = null;
       if (kind === 'wrong zone') candidate.AvailabilityZone = 'us-east-2b';
       const api = makeEvidenceApi({
         describeVolumes: async (

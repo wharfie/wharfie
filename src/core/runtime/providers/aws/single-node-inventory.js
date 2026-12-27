@@ -15,7 +15,9 @@ export const AWS_UNTRACKED_ID_LIMIT = 128;
  */
 export function isAwsSingleNodeUnrelatedDataDisk(volume, context) {
   if (!isRecord(volume)) return false;
-  const { VolumeId, Attachments, Tags } = volume;
+  // EC2 can omit the tag set on an untagged volume. Malformed sets and
+  // even partial ownership tags must still keep the ID under investigation.
+  const { VolumeId, Attachments, Tags = [] } = volume;
   if (
     typeof VolumeId !== 'string' ||
     !/^vol-[0-9a-f]{8,32}$/u.test(VolumeId) ||
@@ -42,13 +44,16 @@ export function isAwsSingleNodeUnrelatedDataDisk(volume, context) {
   )
     return false;
 
-  // Only ordinary EBS data slots qualify. Treat sd/xvd aliases and the
-  // partitioned and whole-device forms of the root as the same device.
-  const root = /^\/dev\/(?:sd|xvd)([a-z])(?:[1-9][0-9]*)?$/u.exec(
+  // The plan requires Linux HVM. Match its EBS data slots rather than the
+  // narrower paravirtual range. Compare the whole device across sd/xvd
+  // aliases, including a partitioned root such as /dev/sda1.
+  const root = /^\/dev\/(?:sd|xvd)([a-z]{1,2})(?:[1-9][0-9]*)?$/u.exec(
     context.rootDeviceName,
   );
-  const data = /^\/dev\/(?:sd|xvd)([f-p])$/u.exec(attachment.Device);
-  if (!root || !data || root[1] === data[1]) return false;
+  const data = /^\/dev\/(?:sd([b-z])|xvd([b-z]|[a-c][a-z]|d[a-x]))$/u.exec(
+    attachment.Device,
+  );
+  if (!root || !data || root[1] === (data[1] ?? data[2])) return false;
   const keys = new Set();
   for (const tag of Tags) {
     if (
