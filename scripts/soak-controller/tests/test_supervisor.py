@@ -1959,6 +1959,26 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result['settlementAttempts'], 0)
         self.assertTrue((run_dir / 'workspace').is_dir())
 
+    def test_only_explicit_post_stop_repair_can_spawn_after_the_scheduled_stop(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        self.saved_outcome(campaign, label)
+        campaign.state['status'] = 'failed'
+        campaign.save()
+        with patch.object(supervisor.subprocess, 'Popen', side_effect=OSError('spawn attempted')) as popen:
+            self.config['stopAt'] = time.time() + 1800
+            with self.assertRaises(supervisor.CleanupDeferred):
+                campaign.repair_cleanup(label)
+            self.assertNotIn('manualCleanupAttempts', campaign.state['runs'][label])
+            self.config['stopAt'] = time.time() - 1800
+            with self.assertRaises(supervisor.CleanupDeferred):
+                campaign.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+            popen.assert_not_called()
+            with self.assertRaisesRegex(OSError, 'spawn attempted'):
+                campaign.repair_cleanup(label)
+            popen.assert_called_once()
+
     def test_manual_cleanup_repairs_evidence_without_changing_failed_work_or_automatic_budget(self):
         label = 'soak-hetzner'
         run_dir = self.run_fixture(label)
@@ -1970,8 +1990,8 @@ class SupervisorTests(unittest.TestCase):
         campaign.save()
         persisted_export_flags = []
 
-        def clean(request_label, arguments, cleanup=False, *, manual_repair=False):
-            self.assertTrue(manual_repair)
+        def clean(request_label, arguments, cleanup=False, *, post_stop_repair=False):
+            self.assertFalse(post_stop_repair)
             self.assertEqual(request_label, label)
             self.assertEqual(arguments, ['--cleanup', str(run_dir)])
             self.assertTrue(cleanup)
@@ -2031,8 +2051,8 @@ class SupervisorTests(unittest.TestCase):
         campaign.save()
         self.client.fail_once_suffix = '/export.json'
 
-        def clean(request_label, arguments, cleanup=False, *, manual_repair=False):
-            self.assertTrue(manual_repair)
+        def clean(request_label, arguments, cleanup=False, *, post_stop_repair=False):
+            self.assertFalse(post_stop_repair)
             self.assertEqual(request_label, label)
             self.assertEqual(arguments, ['--cleanup', str(run_dir)])
             self.assertTrue(cleanup)

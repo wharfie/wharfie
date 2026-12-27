@@ -985,7 +985,7 @@ class Campaign:
                 if not stop_observed() and not self.deadline_reached():
                     atomic_json(approval_path, approval)
 
-    def invoke(self, label, arguments, cleanup=False, *, manual_repair=False):
+    def invoke(self, label, arguments, cleanup=False, *, post_stop_repair=False):
         provider = label.split('-')[-1]
         logger = logging.getLogger(label)
         logger.propagate = False
@@ -1014,7 +1014,7 @@ class Campaign:
             # explicit operator repair can run after the one-shot stop has
             # passed and the controller has been restarted for recovery.
             remaining = self.config['stopAt'] - time.time()
-            if remaining < CLEANUP_RESERVE and not (manual_repair and remaining < 0):
+            if remaining < CLEANUP_RESERVE and not (post_stop_repair and remaining < 0):
                 raise CleanupDeferred('external-stop-close-preserve-authority')
         child = subprocess.Popen([NODE, RUNNER, *arguments], cwd=HARNESS, env=environment,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1490,6 +1490,11 @@ class Campaign:
             raise RuntimeError('repair-requires-launched-run')
         if outcome.get('manualCleanupAttempts', 0) >= 32:
             raise RuntimeError('manual-cleanup-report-limit')
+        # A repair started before the scheduled stop cannot turn into a
+        # post-stop recovery just because its credential lookup was slow.
+        remaining = self.config['stopAt'] - time.time()
+        if 0 <= remaining < CLEANUP_RESERVE:
+            raise CleanupDeferred('external-stop-close-preserve-authority')
         outcome['manualCleanupAttempts'] = outcome.get('manualCleanupAttempts', 0) + 1
         outcome['proofExported'] = False
         self.state['runs'][label] = dict(outcome)
@@ -1497,7 +1502,7 @@ class Campaign:
         record_cleanup(run_dir, outcome)
         if not cleanup_settled(outcome):
             outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)],
-                                                           cleanup=True, manual_repair=True)
+                                                           cleanup=True, post_stop_repair=remaining < 0)
             cause = self.terminations.pop(label, None)
             if outcome['manualCleanupExitCode'] == 124 and cause is not None:
                 outcome['cleanupStopReason'] = cause
