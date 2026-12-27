@@ -504,18 +504,26 @@ describeOnUnix('local store host', () => {
     await client?.close();
   }, 30_000);
 
-  test('refuses to write through a host from before writable connections, without sending the write', async () => {
-    const storePath = join(createRoot(), 'control');
+  /**
+   * @param {string} storePath
+   * @param {(request: Record<string, any>, reply: (response: Record<string, any>) => void, socket: net.Socket) => void} handle
+   */
+  async function serveTestTransport(storePath, handle) {
     const real = await startHostChild(storePath);
     const endpoint = real.endpoint;
     await real.stop();
-    // A #181-era host: it ignores `writable` and opens a read-only facade.
-    /** @type {Record<string, any>[]} */
-    const received = [];
     /** @type {Set<import('node:net').Socket>} */
     const accepted = new Set();
-    const legacy = net.createServer((socket) => {
+    const server = net.createServer((socket) => {
       accepted.add(socket);
+      socket.on('close', () => accepted.delete(socket));
+      /** @param {Record<string, any>} response */
+      const reply = (response) => {
+        const body = v8.serialize({ version: 1, ...response });
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(body.byteLength, 0);
+        socket.write(Buffer.concat([header, body]));
+      };
       let buffered = Buffer.alloc(0);
       socket.on('data', (chunk) => {
         buffered = Buffer.concat([buffered, chunk]);
@@ -526,28 +534,164 @@ describeOnUnix('local store host', () => {
             buffered.subarray(4, 4 + length).toString('utf8'),
           );
           buffered = buffered.subarray(4 + length);
-          received.push(request);
-          if (request.kind === 'open') {
-            const body = v8.serialize({
-              version: 1,
-              kind: 'opened',
-              processId: 4242,
-            });
-            const header = Buffer.alloc(4);
-            header.writeUInt32BE(body.byteLength, 0);
-            socket.write(Buffer.concat([header, body]));
-          } else {
-            socket.destroy();
-          }
+          handle(request, reply, socket);
         }
       });
     });
     await new Promise((resolve) =>
-      legacy.listen(endpoint, () => resolve(undefined)),
+      server.listen(endpoint, () => resolve(undefined)),
     );
     cleanups.push(async () => {
       for (const socket of accepted) socket.destroy();
-      await new Promise((resolve) => legacy.close(() => resolve(undefined)));
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+    });
+  }
+
+  test('a control reader has three reroutes total across replacement sockets; writes are never replayed', async () => {
+    const storePath = join(createRoot(), 'control');
+    /** @type {string[]} */
+    const calls = [];
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      if (request.kind === 'open') {
+        reply({ kind: 'opened', processId: 4242, writable: request.writable });
+      } else {
+        calls.push(request.method);
+        if (calls.length <= 5) socket.destroy();
+        else reply({ kind: 'result', id: request.id, value: { sk: 's-a' } });
+      }
+    });
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    try {
+      await expect(reader.get(recordKey('s-a'))).rejects.toBeInstanceOf(
+        LocalStoreHostReadError,
+      );
+      expect(calls).toEqual(['get', 'get', 'get', 'get']);
+    } finally {
+      await reader.close();
+    }
+    const writer = await createControlDBClient('lmdb', {
+      path: storePath,
+      routeWrites: true,
+    });
+    try {
+      await expect(
+        writer.put({
+          tableName: 'records',
+          keyName: 'pk',
+          record: { pk: 'item' },
+        }),
+      ).rejects.toThrow(/may or may not have been applied/);
+      expect(calls.slice(4)).toEqual(['put']);
+    } finally {
+      await writer.close();
+    }
+  }, 15_000);
+
+  test('a replacement handshake can serve a later waiter without dispatching the expired control read', async () => {
+    const storePath = join(createRoot(), 'control');
+    const opening = gate();
+    const release = gate();
+    let time = Date.now();
+    const start = time;
+    let opens = 0;
+    /** @type {string[]} */
+    const calls = [];
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      if (request.kind === 'open') {
+        opens += 1;
+        const answer = () => reply({ kind: 'opened', processId: 4242 });
+        if (opens === 2) time = start + 15_000;
+        if (opens === 3) {
+          opening.release();
+          release.promise.then(answer);
+        } else answer();
+      } else {
+        calls.push(request.params.sortKeyValue);
+        if (opens < 3) socket.destroy();
+        else
+          reply({
+            kind: 'result',
+            id: request.id,
+            value: { sk: request.params.sortKeyValue },
+          });
+      }
+    });
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const first = reader.get(recordKey('s-a'));
+      await opening.promise;
+      const second = reader.get(recordKey('s-b'));
+      time = start + 35_000;
+      release.release();
+      const results = await Promise.allSettled([first, second]);
+      expect(calls).toEqual(['s-a', 's-a', 's-b']);
+      expect(results).toMatchObject([
+        { status: 'rejected', reason: { timedOut: true } },
+        { status: 'fulfilled', value: { sk: 's-b' } },
+      ]);
+    } finally {
+      now.mockRestore();
+      release.release();
+      await reader.close();
+    }
+  }, 15_000);
+
+  test('close drains a second control reopen on the original deadline even if the handshake stalls', async () => {
+    const storePath = join(createRoot(), 'control');
+    const stalled = gate();
+    const disconnected = gate();
+    const release = gate();
+    const start = Date.now();
+    let time = start;
+    let opens = 0;
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      if (request.kind !== 'open') return socket.destroy();
+      opens += 1;
+      if (opens === 2) time = start + 29_750;
+      if (opens < 3) return reply({ kind: 'opened', processId: 4242 });
+      socket.once('close', disconnected.release);
+      stalled.release();
+      // Answer only after the caller has drained the read and closed.
+      release.promise.then(() => reply({ kind: 'opened', processId: 4242 }));
+    });
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const read = reader.get(recordKey('s-a'));
+      await stalled.promise;
+      await Promise.all([
+        expect(read).rejects.toMatchObject({ timedOut: true }),
+        reader.close(),
+      ]);
+      expect(opens).toBe(3);
+      release.release();
+      await disconnected.promise;
+    } finally {
+      now.mockRestore();
+      release.release();
+      await reader.close();
+    }
+  }, 8_000);
+
+  test('refuses to write through a host from before writable connections, without sending the write', async () => {
+    const storePath = join(createRoot(), 'control');
+    // A #181-era host: it ignores `writable` and opens a read-only facade.
+    /** @type {Record<string, any>[]} */
+    const received = [];
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      received.push(request);
+      if (request.kind === 'open') reply({ kind: 'opened', processId: 4242 });
+      else socket.destroy();
     });
     await expect(
       connectLocalStoreHost({ storePath, writable: true }),

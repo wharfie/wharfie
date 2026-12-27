@@ -81,8 +81,8 @@ const WRITE_METHODS = new Set([
 
 /** @type {Map<string, LocalStoreHost>} */
 const hostsInProcess = new Map();
-/** @type {WeakSet<object>} */
-const hostClients = new WeakSet();
+/** @type {WeakMap<object, Extract<HostConnection, {kind: 'opened'}>>} */
+const hostClients = new WeakMap();
 
 /**
  * @typedef {{storeRoot: string, endpoint: string, serve: (openFacade: () => Promise<import('../lib/db/base.js').DBClient>, openWritableFacade?: () => Promise<import('../lib/db/base.js').DBClient>) => void, stopServing: () => Promise<void>, release: () => Promise<void>}} LocalStoreHost
@@ -1202,12 +1202,13 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
       if (remaining <= 0) throw expired();
       const current = rerouted;
       try {
-        if (current) {
-          return await withinDeadline(
-            /** @type {any} */ (current)[method](params),
-          );
-        }
-        return await connection.call(method, params, remaining);
+        // Use the same remaining call timeout on every socket. Going through
+        // another facade's read loop would start a second deadline.
+        const socket = current ? hostClients.get(current) : connection;
+        if (socket) return await socket.call(method, params, remaining);
+        return await withinDeadline(
+          /** @type {any} */ (current)[method](params),
+        );
       } catch (error) {
         // Only a lost transport is rerouted. An error the host answered is
         // the read's own result, and a host that stopped answering is still
@@ -1287,7 +1288,7 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
     },
     DB_ADAPTER_NAMES.LMDB,
   );
-  hostClients.add(client);
+  hostClients.set(client, connection);
   return /** @type {import('../lib/db/base.js').DBClient} */ (client);
 }
 

@@ -618,37 +618,39 @@ export async function createControlDBClient(
     // live host instead; open natively only when no other process hosts it,
     // or when this process already holds the environment.
     const readOnly = options.readOnly === true;
-    const route =
-      (readOnly || options.routeWrites === true) &&
-      !hasOpenLmdbEnvironment(controlPath)
-        ? async () => {
-            const { connectLocalStoreHost } =
-              await import('../../runtime/local-store-host.js');
-            return await connectLocalStoreHost({
-              storePath: controlPath,
-              ...(readOnly
-                ? {
-                    reopen: async () =>
-                      await createControlDBClient(adapterName, {
-                        path: controlPath,
-                        readOnly: true,
-                      }),
-                  }
-                : { writable: true }),
-            });
-          }
-        : undefined;
-    const hosted = await route?.();
-    if (hosted) return hosted;
-    return await openHeldLmdb(
-      createLMDB,
-      { path: controlPath, readOnly },
-      {
-        lockWaitMs: options.lockWaitMs ?? LOCAL_STORE_LOCK_WAIT_MS,
-        ...(options.signal ? { signal: options.signal } : {}),
-        ...(route ? { route } : {}),
-      },
-    );
+    const writable = !readOnly && options.routeWrites === true;
+    // Only the initial reader owns rerouting. A replacement must not start
+    // another retry loop with a fresh budget when its own host disappears.
+    /**
+     * @param {boolean} reroute - Install the single read router.
+     * @returns {Promise<import('../db/base.js').DBClient>} - Hosted or native.
+     */
+    async function open(reroute) {
+      const route =
+        (readOnly || writable) && !hasOpenLmdbEnvironment(controlPath)
+          ? async () => {
+              const { connectLocalStoreHost } =
+                await import('../../runtime/local-store-host.js');
+              return await connectLocalStoreHost({
+                storePath: controlPath,
+                writable,
+                ...(reroute ? { reopen: () => open(false) } : {}),
+              });
+            }
+          : undefined;
+      const hosted = await route?.();
+      if (hosted) return hosted;
+      return await openHeldLmdb(
+        createLMDB,
+        { path: controlPath, readOnly },
+        {
+          lockWaitMs: options.lockWaitMs ?? LOCAL_STORE_LOCK_WAIT_MS,
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(route ? { route } : {}),
+        },
+      );
+    }
+    return await open(readOnly);
   }
 
   // Explicit vanilla is useful for tests and diagnostics, but is not crash
