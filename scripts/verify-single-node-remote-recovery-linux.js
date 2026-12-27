@@ -207,7 +207,7 @@ function syntheticProviderApi() {
 }
 
 /** Build through the installed candidate, retaining a real x64 guest artifact. */
-async function buildArtifacts(repoRoot, drain) {
+async function buildArtifacts(repoRoot, drain, timerDelayMs) {
   const consumer = path.join(ROOT, 'consumer');
   mkdirSync(consumer, { mode: 0o700 });
   writeFileSync(
@@ -242,8 +242,7 @@ async function buildArtifacts(repoRoot, drain) {
   let manifest = readFileSync(manifestPath, 'utf8')
     .replace('../../../../src/app.js', '@wharfie/wharfie/app')
     .replace('systemd-service-proof', APP_ID)
-    // Leave room for staging and the full 60s drain timeout before SIGKILL.
-    .replace('delayMs: 180_000', `delayMs: ${drain ? 180_000 : 60_000}`);
+    .replace('delayMs: 180_000', `delayMs: ${timerDelayMs}`);
   manifest = manifest
     .replace(
       "        {\n          id: 'resume-after-reboot',\n          kind: 'signal',\n        },\n",
@@ -415,9 +414,15 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     ]).stdout.trim();
     assert.equal(guestExecutionProbe, 'x64:v24.13.1');
     announce('real-x64-node-execution-ready');
+    // Staging two x64 artifacts and observing the full drain timeout can
+    // take over three minutes under emulation. Keep the timer pending until
+    // SIGKILL, then allow it to fire as soon as the source restarts.
+    const drain = action !== 'repair';
+    const drainTimerMs = process.arch === 'x64' ? 180_000 : 300_000;
     const { guest, outer, next } = await buildArtifacts(
       repoRoot,
-      action !== 'repair',
+      drain,
+      drain ? drainTimerMs : 60_000,
     );
     const artifact = guest.artifacts[0];
     let outerPath = outer.artifacts[0].path;
@@ -874,6 +879,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       takeover.takeoverAuthority.epoch,
       predecessor.observedAuthority.epoch + 1,
     );
+    let replayMarkers = beforeMarkers;
     if (pending) {
       // Retry as if the SSH reply was lost, before repairing either release.
       const repeated = await afterKill(takeoverArgs);
@@ -881,7 +887,11 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       assert.deepEqual(repeated.resultAuthority, takeover.resultAuthority);
       assert.equal((await store.read()).journalId, pending.journalId);
       assert.deepEqual(service().admission, pending.admission);
-      assert.deepEqual(markers(), beforeMarkers);
+      // Admission is still closed, but systemd can already have restarted A
+      // and completed the accepted run. Check this append-only prefix against
+      // the exact final [0, 1] sequence rather than assuming the timer is idle.
+      replayMarkers = markers();
+      assert.deepEqual(replayMarkers[0], beforeMarkers[0]);
       announce('takeover-replayed-drain-still-closed');
     }
     recoveryUnit = {
@@ -906,7 +916,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
           () => inspectRun(started.runId),
           (view) => view.workflowCursor?.disposition === 'COMPLETED',
           'original timer completion on the recovering source',
-          180_000,
+          drainTimerMs,
         );
         result = app(recover, { timeout: 180_000 });
       }
@@ -971,7 +981,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       () => inspectRun(started.runId),
       (view) => view.workflowCursor?.disposition === 'COMPLETED',
       'workflow completion',
-      210_000,
+      drainTimerMs + 30_000,
     );
     assert.equal(completed.run.status, 'COMPLETED');
     assert.equal(completed.timers.length, 1);
@@ -983,7 +993,10 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       afterMarkers.map((entry) => entry.stepIndex),
       [0, 1],
     );
-    assert.deepEqual(afterMarkers[0], beforeMarkers[0]);
+    assert.deepEqual(
+      afterMarkers.slice(0, replayMarkers.length),
+      replayMarkers,
+    );
     assert.equal(afterMarkers[1].release, 'remote-recovery');
     const output = json(exec(outputArgs));
     assert.equal(output.scope.revisionId, guest.revision.revisionId);
