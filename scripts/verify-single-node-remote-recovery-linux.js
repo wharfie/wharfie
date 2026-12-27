@@ -621,10 +621,35 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     ];
     const exec = (argv, options = /** @type {Record<string, any>} */ ({})) =>
       app(['deployment', 'exec', ...selectors, '--', ...argv], options);
-    const inspectCoordinator = () =>
-      json(
-        app(['deployment', 'coordinator', 'inspect', ...selectors, '--json']),
+    const inspectArgs = [
+      'deployment',
+      'coordinator',
+      'inspect',
+      ...selectors,
+      '--json',
+    ];
+    const inspectCoordinator = () => json(app(inspectArgs));
+    // systemd retries every five seconds. A controller observation may catch
+    // the failed start rather than the gap between attempts. Repeat only an
+    // explicit preflight refusal, always with the exact same request.
+    const afterKill = async (args) => {
+      if (!next) return json(app(args));
+      const result = await waitFor(
+        () => app(args, { allowFailure: true }),
+        (attempt) => {
+          if (attempt.status === 0) return true;
+          assert.equal(attempt.status, 1);
+          assert.match(
+            attempt.stderr,
+            /was not attempted: .*running or starting/,
+          );
+          return false;
+        },
+        'coordinator command between automatic restarts',
+        60_000,
       );
+      return json(result);
+    };
     const takeoverRequest = (inspectionFile) => [
       'deployment',
       'coordinator',
@@ -746,6 +771,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         },
       );
       assert.equal(live.status, 1);
+      assert.match(live.stderr, /running or starting/);
       assert.equal(service().systemd.mainPid, pid);
       assert.equal(
         exec(['wharfie', 'service', 'status', '--json'], { allowFailure: true })
@@ -790,7 +816,10 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     );
     const failed = await waitFor(
       service,
-      (status) => status.health !== 'healthy' && status.systemd.mainPid !== pid,
+      (status) =>
+        status.health !== 'healthy' &&
+        status.systemd.mainPid === 0 &&
+        status.runtime.session === 'absent',
       'killed resident failure',
     );
     announce('resident-unhealthy-after-kill');
@@ -812,7 +841,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     assert.equal(interrupted.timers[0].dueAt, waiting.timers[0].dueAt);
     assert.equal(interrupted.timers[0].status, waiting.timers[0].status);
     assert.deepEqual(markers(), beforeMarkers);
-    const inspection = inspectCoordinator();
+    const inspection = await afterKill(inspectArgs);
     announce('retained-predecessor-inspected');
     assert.deepEqual(
       inspection.observedAuthority,
@@ -827,7 +856,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       'guest must not be able to read controller-local inspection file',
     );
     const takeoverArgs = takeoverRequest(inspectionFile);
-    const takeover = json(app(takeoverArgs));
+    const takeover = await afterKill(takeoverArgs);
     announce('predecessor-taken-over-and-released');
     assert.equal(takeover.resultAuthority.status, 'RELEASED');
     assert.equal(
@@ -836,7 +865,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     );
     if (pending) {
       // Retry as if the SSH reply was lost, before repairing either release.
-      const repeated = json(app(takeoverArgs));
+      const repeated = await afterKill(takeoverArgs);
       assert.equal(repeated.applied, false);
       assert.deepEqual(repeated.resultAuthority, takeover.resultAuthority);
       assert.equal((await store.read()).journalId, pending.journalId);

@@ -210,15 +210,22 @@ admission is pinned.
 From the pinned development checkout on macOS with Lima installed:
 
 ```sh
+# Crash with a settled deployment
 npm run verify:remote-recovery:systemd:lima -- --snapshot
+
+# Crash while B's update is pending: keep A, then try switching to B in a fresh VM
+WHARFIE_REMOTE_RECOVERY_ACTION=restore npm run verify:remote-recovery:systemd:lima -- --snapshot
+WHARFIE_REMOTE_RECOVERY_ACTION=update npm run verify:remote-recovery:systemd:lima -- --snapshot
 ```
 
 The proof creates and deletes a disposable Linux VM, packages an installed
 candidate, and uses real SSH and systemd to kill and recover a resident during a
-durable timer. It checks the original run/timer, one execution of each activity,
-and exact takeover replay after the replacement is healthy. On Apple Silicon it
-uses Rosetta to run the x64 deployment payload. Native x64 GitHub CI runs the same
-proof without emulation.
+durable timer. It checks the original run, timer deadline and committed output,
+and one execution of each activity. The drain cases first prove a timeout
+cannot evict live A. They then kill A, repeat the takeover with the same IDs
+while admission is closed, and repeat recovery from the selected release.
+On Apple Silicon the proof uses Rosetta to run the x64 deployment payload.
+Native x64 GitHub CI runs all three cases without emulation.
 
 The provider inventory and initial deployment journal are synthetic. This proves
 the shared packaged recovery path; live AWS and Hetzner provisioning and lifecycle
