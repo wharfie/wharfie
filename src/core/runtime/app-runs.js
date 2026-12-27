@@ -578,12 +578,8 @@ async function invokePreparedSourceExternalActivity(options) {
   // Match packaging: a compile failure must not leave an install running.
   const inputs = resource.captureBuildInputs();
   const codeString = await resource.esbuild(inputs);
-  if (options.signal?.aborted) {
-    throw (
-      options.signal.reason ||
-      new DOMException('Activity aborted', 'AbortError')
-    );
-  }
+  // A durable attempt may already be STARTED. Let the worker acknowledge a
+  // pending cancellation; throwing here would leave no terminal evidence.
   const bundledExternals = await resource.bundleExternals(inputs);
   if (!bundledExternals.receipt) {
     throw new Error(
