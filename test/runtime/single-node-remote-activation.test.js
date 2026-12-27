@@ -632,6 +632,7 @@ describe('single-node remote activation', () => {
   it.each([
     'manual-pause',
     'resumed',
+    'resumed-wrong-pid',
     'lost-reopen',
     'not-retired',
     'dead',
@@ -652,7 +653,7 @@ describe('single-node remote activation', () => {
         source,
         target,
       );
-      const open = fault === 'resumed';
+      const open = fault.startsWith('resumed');
       const state = open ? 'OPEN' : 'CLOSED';
       const version = open ? 2 : fault === 'lost-reopen' ? 3 : 1;
       const remote = makeRemote(fixture, {
@@ -690,7 +691,7 @@ describe('single-node remote activation', () => {
             ownerKind: 'resident',
             status: 'READY',
             session: 'active',
-            processId: 42,
+            processId: fault === 'resumed-wrong-pid' ? 43 : 42,
             currentOwner: true,
           },
           systemd: {

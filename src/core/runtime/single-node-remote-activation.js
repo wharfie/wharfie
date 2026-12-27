@@ -1223,6 +1223,22 @@ function hasReadyResident(status) {
 }
 
 /**
+ * A manual pause can mask a healthy resident, and a manual resume can
+ * supersede a lost reply. In both cases require the actual owner and PID.
+ * @param {Record<string, any>} status - Identity-checked source status.
+ */
+function assertSupersededSourceHealthy(status) {
+  if (
+    status.drainGeneration.residentHealth !== 'healthy' ||
+    !hasReadyResident(status) ||
+    status.runtime.ownerKind !== 'resident' ||
+    !hasConsistentDrainSystemdState(status.systemd) ||
+    status.runtime.processId !== status.systemd.mainPid
+  )
+    throw new Error('Independent admission did not prove a healthy source.');
+}
+
+/**
  * @param {Buffer} output - sha256sum output.
  * @param {string} path - Exact hashed remote path.
  * @param {string} expectedHex - Expected lowercase hex SHA-256.
@@ -2091,15 +2107,10 @@ export function createSingleNodeRemoteActivator(options) {
                 );
                 if (
                   observed.health !== 'degraded' ||
-                  observed.desiredConvergence.disposition !== 'conflict' ||
-                  observed.drainGeneration.residentHealth !== 'healthy' ||
-                  !hasReadyResident(observed) ||
-                  observed.runtime.ownerKind !== 'resident' ||
-                  !hasConsistentDrainSystemdState(observed.systemd) ||
-                  observed.runtime.processId !== observed.systemd.mainPid
+                  observed.desiredConvergence.disposition !== 'conflict'
                 )
                   throw new Error(
-                    'Independent pause did not prove a healthy source.',
+                    'Independent pause conflicts with service status.',
                   );
               } else
                 validateSingleNodeRemoteServiceStatus(
@@ -2107,6 +2118,8 @@ export function createSingleNodeRemoteActivator(options) {
                   source,
                   input.desired,
                 );
+              if (error.independentAdmission)
+                assertSupersededSourceHealthy(observed);
               if (
                 (error.independentAdmission
                   ? state !== 'superseded' ||
@@ -2135,12 +2148,17 @@ export function createSingleNodeRemoteActivator(options) {
           );
           if (input.drainGuard) {
             const settled = identifyDrain(observed, input.drainGuard);
+            if (settled === 'superseded')
+              assertSupersededSourceHealthy(observed);
+            const keepingSource = isDesiredRelease(
+              input.drainGuard.source,
+              input.desired,
+            );
             if (
               convergeResult.drainTransitionId !==
                 input.drainGuard.transitionId ||
               convergeResult.admission.version !== observed.admission.version ||
-              !(input.desired.artifact.artifactId ===
-              input.drainGuard.source.artifactId
+              !(keepingSource
                 ? ['retired', 'reopened', 'superseded'].includes(settled)
                 : settled === 'selected')
             )
