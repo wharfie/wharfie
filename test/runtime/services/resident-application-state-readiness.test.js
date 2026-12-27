@@ -540,7 +540,9 @@ describe('production resident application-state readiness', () => {
       const harness = await createHarness('resident-readiness-reconstruct');
       const shutdown = new AbortController();
       reconstructResidentExecutionHistory.mockImplementationOnce(
-        async (options) => {
+        async (
+          /** @type {Parameters<typeof history.reconstructResidentExecutionHistory>[0]} */ options,
+        ) => {
           shutdown.abort(new Error('drain requested'));
           if (fails) throw new Error('history unavailable');
           return await history.reconstructResidentExecutionHistory(options);

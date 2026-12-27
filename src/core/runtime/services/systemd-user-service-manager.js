@@ -5891,6 +5891,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       action: LocalApplicationActivationAction.UPDATE,
       source: current.selected,
       target: current.rollbackCandidate,
+      unhealthyRollbackId: retainedTransitionId(current),
     });
   }
 

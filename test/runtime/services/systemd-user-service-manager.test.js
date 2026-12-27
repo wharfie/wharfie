@@ -1848,6 +1848,59 @@ describe('systemd user service manager', () => {
       30_000,
     );
 
+    it('keeps a transiently failing rollback target selected across repeated restarts and lost replies', async () => {
+      const { harness, a, b, inspect, guard } =
+        await createBrokenRelease('failed');
+      harness.state.cleanExitArtifactId = a.activeArtifactId;
+      const pending = { requestStatus: 'pending', outcome: 'in-flight' };
+      await expect(harness.operator.converge(guard)).resolves.toMatchObject(
+        pending,
+      );
+      const selected = await readActivationRecord(harness);
+      if (!selected) throw new Error('Missing pending rollback');
+      await expect(inspect()).resolves.toMatchObject({
+        activation: {
+          phase: 'ACTIVATING',
+          selected: { artifactId: a.activeArtifactId },
+          desired: { artifactId: a.activeArtifactId },
+        },
+        retainedTransition: { pending: guard.retainedTransition },
+      });
+      harness.calls.length = 0;
+      const restart = () => harness.createOperatorForTarget(TARGET);
+      await expect(
+        restart().converge({
+          retainedTransition: selected.lastTransition.transitionId,
+        }),
+      ).rejects.toThrow();
+      expect(
+        harness.calls.some(
+          (/** @type {{args:string[]}} */ { args }) => args[1] === 'start',
+        ),
+      ).toBe(false);
+      await expect(restart().converge(guard)).resolves.toMatchObject(pending);
+      expect(await readActivationRecord(harness)).toEqual(selected);
+      harness.state.cleanExitArtifactId = null;
+      harness.state.failStartResponseOnce = true;
+      await expect(restart().converge(guard)).rejects.toThrow();
+      expect(await readActivationRecord(harness)).toEqual(selected);
+      harness.calls.length = 0;
+      await expect(restart().converge(guard)).resolves.toMatchObject({
+        requestStatus: 'fulfilled',
+        outcome: 'target-active',
+        activeArtifactId: a.activeArtifactId,
+        rollbackArtifactId: b.activeArtifactId,
+      });
+      expect(
+        harness.calls.some((/** @type {{args:string[]}} */ { args }) =>
+          ['stop', 'start'].includes(args[1]),
+        ),
+      ).toBe(false);
+      await expect(inspect()).resolves.toMatchObject({
+        retainedTransition: { last: guard.retainedTransition, pending: null },
+      });
+    }, 30_000);
+
     it('refuses unfinished work without beginning a change', async () => {
       let blocked = false;
       const { harness, b, inspect, guard } = await createBrokenRelease(
@@ -5541,7 +5594,10 @@ describe('systemd user service manager', () => {
         expect(h.state.active).toBe(false);
         await h.operator[action]();
         expect(
-          h.calls.filter(({ args }) => args[1] === 'reset-failed'),
+          h.calls.filter(
+            (/** @type {{args:string[]}} */ { args }) =>
+              args[1] === 'reset-failed',
+          ),
         ).toEqual([
           {
             command: 'systemctl',
@@ -5558,15 +5614,21 @@ describe('systemd user service manager', () => {
     await h.operator.install();
     h.state.systemdMode = 'failed';
     const execute = h.execute.getMockImplementation();
-    h.execute.mockImplementation(async (command, args) => {
-      const result = await execute(command, args);
-      if (args[1] === 'disable') h.state.dropInPaths = '/foreign.conf';
-      return result;
-    });
+    h.execute.mockImplementation(
+      async (/** @type {string} */ command, /** @type {string[]} */ args) => {
+        const result = await execute(command, args);
+        if (args[1] === 'disable') h.state.dropInPaths = '/foreign.conf';
+        return result;
+      },
+    );
     await expect(h.operator.uninstall()).rejects.toThrow(
       /Cannot reset failure/,
     );
-    expect(h.calls.some(({ args }) => args[1] === 'reset-failed')).toBe(false);
+    expect(
+      h.calls.some(
+        (/** @type {{args:string[]}} */ { args }) => args[1] === 'reset-failed',
+      ),
+    ).toBe(false);
     await expect(fsp.stat(h.layout.unitPath)).resolves.toBeDefined();
   });
 
@@ -6131,7 +6193,9 @@ describe('systemd user service manager', () => {
       });
       if (fault === 'lost-start') {
         expect(
-          harness.calls.some(({ args }) => ['stop', 'start'].includes(args[1])),
+          harness.calls.some((/** @type {{args:string[]}} */ { args }) =>
+            ['stop', 'start'].includes(args[1]),
+          ),
         ).toBe(false);
       }
       if (paused)

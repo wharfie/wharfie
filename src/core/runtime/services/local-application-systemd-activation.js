@@ -679,7 +679,8 @@ export function createLocalApplicationSystemdActivation(options) {
         }
         if (
           destination === LocalApplicationActivationDestination.TARGET &&
-          current.transition.source !== null
+          current.transition.source !== null &&
+          !current.transition.retryTarget
         ) {
           await activationStore.beginSourceRestore({
             appId,

@@ -361,6 +361,7 @@ function toSnapshot(record) {
       : Object.freeze({
           transitionId: record.transition_id,
           action: record.transition_action,
+          ...(record.unhealthy_rollback_id ? { retryTarget: true } : {}),
           sourceRecordVersion: record.transition_source_record_version,
           sourceSelectionGeneration:
             record.transition_source_selection_generation,
@@ -399,9 +400,12 @@ function normalizeStorageRecord(raw, appId) {
       LOCAL_APPLICATION_ACTIVATION_MAX_RECORD_BYTES,
       'local application activation record',
     );
+    const unhealthyRollback = Object.hasOwn(record, 'unhealthy_rollback_id');
     assertExactKeys(
       record,
-      STORAGE_RECORD_KEYS,
+      unhealthyRollback
+        ? new Set([...STORAGE_RECORD_KEYS, 'unhealthy_rollback_id'])
+        : STORAGE_RECORD_KEYS,
       'local application activation record',
     );
     if (record[KEY_NAME] !== getLocalApplicationActivationPartitionKey(appId)) {
@@ -470,6 +474,15 @@ function normalizeStorageRecord(raw, appId) {
       }
     }
 
+    if (
+      unhealthyRollback &&
+      (record.transition_action !== LocalApplicationActivationAction.UPDATE ||
+        record.unhealthy_rollback_id !== record.transition_id ||
+        !target ||
+        !sameRelease(rollbackCandidate, target) ||
+        !sameRelease(desired, target))
+    )
+      throw new TypeError('unhealthy rollback');
     if (record.phase === LocalApplicationActivationPhase.ACTIVE) {
       if (
         selected === null ||
@@ -617,9 +630,15 @@ function normalizeStorageRecord(raw, appId) {
 
 /** @param {Record<string, any>} record - Observed record. @returns {import('../base.js').KeyCondition[]} - Exact CAS conditions. */
 function replacementConditions(record) {
-  return [...STORAGE_RECORD_KEYS]
+  const conditions = [...STORAGE_RECORD_KEYS]
     .filter((key) => key !== KEY_NAME && key !== SORT_KEY_NAME)
     .map((key) => eq(key, record[key]));
+  conditions.push(
+    record.unhealthy_rollback_id
+      ? eq('unhealthy_rollback_id', record.unhealthy_rollback_id)
+      : notExists('unhealthy_rollback_id'),
+  );
+  return conditions;
 }
 
 /** @param {import('../base.js').DBClient} db - DB client. @param {string} tableName - Table. @param {string} appId - Application. @returns {Promise<Record<string, any> | null>} - Strict record. */
@@ -637,7 +656,8 @@ async function readStored(db, tableName, appId) {
 
 /** @param {Record<string, any>} current - Current record. @param {Record<string, any>} changes - Replacement fields. @param {number} observedAt - Observation timestamp. @returns {Record<string, any>} - Next record. */
 function replaceRecord(current, changes, observedAt) {
-  return {
+  /** @type {Record<string, any>} */
+  const next = {
     ...current,
     ...changes,
     record_version: positiveInteger(
@@ -646,6 +666,9 @@ function replaceRecord(current, changes, observedAt) {
     ),
     updated_at: Math.max(current.updated_at, observedAt),
   };
+  if (changes.phase === LocalApplicationActivationPhase.ACTIVE)
+    delete next.unhealthy_rollback_id;
+  return next;
 }
 
 /** @param {unknown} value - Candidate timestamp. @param {() => number} now - Clock. @param {string} label - Boundary label. @returns {number} - Timestamp. */
@@ -804,8 +827,11 @@ export function createLocalApplicationActivation({
   async function write(appId, current, record) {
     normalizeStorageRecord(record, appId);
     const stopFence =
-      record.phase === LocalApplicationActivationPhase.QUIESCENT &&
-      record.transition_action !== LocalApplicationActivationAction.INSTALL;
+      (record.phase === LocalApplicationActivationPhase.QUIESCENT &&
+        record.transition_action !==
+          LocalApplicationActivationAction.INSTALL) ||
+      (record.unhealthy_rollback_id &&
+        current?.phase === LocalApplicationActivationPhase.ACTIVE);
     try {
       await db.transactionWrite({
         tableName: resolvedTableName,
@@ -1000,17 +1026,26 @@ export function createLocalApplicationActivation({
     );
   }
 
-  /** @param {{appId: string, action: 'update'|'rollback', source: {artifactId: string, revisionId: string}, target: {artifactId: string, revisionId: string}, observedAt?: number}} input - Update or rollback. @returns {Promise<Record<string, any>>} - Activation result. */
+  /** @param {{appId: string, action: 'update'|'rollback', source: {artifactId: string, revisionId: string}, target: {artifactId: string, revisionId: string}, observedAt?: number, unhealthyRollbackId?: string}} input - Update or rollback. @returns {Promise<Record<string, any>>} - Activation result. */
   async function beginChange(input) {
     const options = normalizeInput(
       input,
-      new Set(['appId', 'action', 'source', 'target', 'observedAt']),
+      new Set([
+        'appId',
+        'action',
+        'source',
+        'target',
+        'observedAt',
+        'unhealthyRollbackId',
+      ]),
       'activation beginChange',
     );
     assertLogicalId(options.appId, 'beginChange.appId');
     const action = normalizeAction(options.action, false);
     const source = normalizeRelease(options.source, 'beginChange.source');
     const target = normalizeRelease(options.target, 'beginChange.target');
+    if (options.unhealthyRollbackId !== undefined)
+      assertLocalApplicationActivationTransitionId(options.unhealthyRollbackId);
     if (sameRelease(source, target)) {
       throw new TypeError('beginChange source and target must differ.');
     }
@@ -1023,6 +1058,8 @@ export function createLocalApplicationActivation({
       snapshot.transition.action === action &&
       sameRelease(snapshot.transition.source, source) &&
       sameRelease(snapshot.transition.target, target) &&
+      (options.unhealthyRollbackId === undefined ||
+        current.unhealthy_rollback_id === options.unhealthyRollbackId) &&
       sameRelease(snapshot.desired, target)
     ) {
       return { applied: false, activation: snapshot };
@@ -1050,6 +1087,22 @@ export function createLocalApplicationActivation({
       observedAt(options.observedAt, now, 'beginChange.observedAt'),
     );
     const record = changeRecord(current, action, target, timestamp);
+    // Only a guarded change from an unstartable source to its exact retained
+    // peer may opt out of default source restoration. Persist this choice in
+    // the same CAS as intent so recovery cannot lose it on process death.
+    if (options.unhealthyRollbackId !== undefined) {
+      if (
+        action !== LocalApplicationActivationAction.UPDATE ||
+        !sameRelease(snapshot.rollbackCandidate, target) ||
+        options.unhealthyRollbackId !== record.transition_id
+      ) {
+        throw new LocalApplicationActivationConflictError(
+          options.appId,
+          'stale unhealthy rollback',
+        );
+      }
+      record.unhealthy_rollback_id = options.unhealthyRollbackId;
+    }
     return await write(options.appId, current, record);
   }
 
@@ -1235,6 +1288,12 @@ export function createLocalApplicationActivation({
       );
     }
     const source = context.snapshot.transition.source;
+    if (context.snapshot.transition.retryTarget) {
+      throw new LocalApplicationActivationConflictError(
+        context.options.appId,
+        'cannot restore an unhealthy rollback source',
+      );
+    }
     if (source === null) {
       throw new LocalApplicationActivationConflictError(
         context.options.appId,
