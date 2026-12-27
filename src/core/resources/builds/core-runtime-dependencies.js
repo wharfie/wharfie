@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -141,14 +141,19 @@ class CoreRuntimeDependenciesResource extends BuildResource {
       this.get('buildTarget'),
       'core runtime dependency build target',
     );
-    const assetDirectory = join(
-      CoreRuntimeDependenciesResource.BUILD_DIR,
-      `core-runtime-dependencies-${randomUUID()}`,
+    await fsp.mkdir(CoreRuntimeDependenciesResource.BUILD_DIR, {
+      recursive: true,
+      mode: 0o700,
+    });
+    const assetDirectory = await fsp.mkdtemp(
+      join(
+        CoreRuntimeDependenciesResource.BUILD_DIR,
+        'core-runtime-dependencies-',
+      ),
     );
-    await fsp.mkdir(assetDirectory, { recursive: true, mode: 0o700 });
-    await fsp.chmod(assetDirectory, 0o700);
 
     try {
+      await fsp.chmod(assetDirectory, 0o700);
       const dependencyLock = await getCoreLmdbDependencyLock();
       const closureDirectory = join(assetDirectory, 'closure');
       await fsp.mkdir(closureDirectory, { mode: 0o700 });

@@ -4,6 +4,7 @@ import BuildResource from './build-resource.js';
 import paths from '../../lib/paths.js';
 import { build, isSourceError } from '../../lib/esbuild.js';
 import { installForTarget } from './lib/install-deps.js';
+import { writePrivateBuildFile } from './lib/private-build-file.js';
 import { assertNoActivityEnvironmentVariables } from './lib/activity-environment.js';
 import {
   FUNCTION_ASSET_SCHEMA_VERSION,
@@ -348,13 +349,15 @@ class FunctionResource extends BuildResource {
     if (externals.length === 0) {
       return { externalsTar: '', receipt: null };
     }
-    const tmpBuildDir = join(
-      FunctionResource.BUILD_DIR,
-      `externals-${randomUUID()}`,
+    await promises.mkdir(FunctionResource.BUILD_DIR, {
+      mode: 0o700,
+      recursive: true,
+    });
+    const tmpBuildDir = await promises.mkdtemp(
+      join(FunctionResource.BUILD_DIR, 'externals-'),
     );
-    await promises.mkdir(tmpBuildDir, { mode: 0o700, recursive: true });
-    await promises.chmod(tmpBuildDir, 0o700);
     try {
+      await promises.chmod(tmpBuildDir, 0o700);
       const receipt = await installForTarget({
         activity: inputs.functionName,
         buildTarget: inputs.buildTarget,
@@ -511,11 +514,7 @@ class FunctionResource extends BuildResource {
       FunctionResource.TEMP_ASSET_PATH,
       randomUUID(),
     );
-    await promises.writeFile(singleExecutableAssetPath, assetBytes, {
-      flag: 'wx',
-      mode: 0o600,
-    });
-    await promises.chmod(singleExecutableAssetPath, 0o400);
+    await writePrivateBuildFile(singleExecutableAssetPath, assetBytes, 0o400);
     this._setUNSAFE('singleExecutableAssetPath', singleExecutableAssetPath);
     this._setUNSAFE('singleExecutableAssetDigest', singleExecutableAssetDigest);
     if (hasDeclaredExternals && bundledExternals.receipt) {
