@@ -1133,7 +1133,8 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
   let closing;
   /** @type {Client | undefined} */
   let rerouted;
-  /** @type {{client: Promise<Client>, waiters: Set<Promise<Client>>} | undefined} */
+  /** @typedef {{client: Promise<Client>, waiters: Set<Promise<Client>>, latestDeadline: number}} Reopen */
+  /** @type {Reopen | undefined} */
   let reopening;
   /**
    * @param {'get'|'query'|'queryPage'} method - Read method.
@@ -1172,10 +1173,11 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
     };
     for (let attempt = 0; ; attempt += 1) {
       if (closing) throw new Error('LMDB client is closed.');
-      if (reopening) {
-        // Share the open, not the deadline. A slow reader must neither
-        // replace a newer route nor close a client another reader still needs.
+      while (reopening) {
+        // Another waiter may have already lost this replacement synchronously.
+        // Follow its next open without spending a retry on the dead original.
         const pending = reopening;
+        pending.latestDeadline = Math.max(pending.latestDeadline, deadline);
         const wait = withinDeadline(pending.client);
         pending.waiters.add(wait);
         try {
@@ -1194,6 +1196,7 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
           }
         }
         if (closing) throw new Error('LMDB client is closed.');
+        if (Date.now() >= deadline) throw expired();
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw expired();
@@ -1218,17 +1221,25 @@ function createHostClient(connection, reopen, writable, readDeadlineMs) {
         ) {
           throw error;
         }
+        if (Date.now() >= deadline) throw expired();
         if (current === rerouted && !reopening) {
           rerouted = undefined;
-          reopening = {
+          /** @type {Reopen} */
+          const pending = {
             waiters: new Set(),
+            latestDeadline: deadline,
             client: Promise.resolve().then(async () => {
               if (current) await current.close();
               else connection.close();
               if (closing) throw new Error('LMDB client is closed.');
+              // Closing the old route can outlast the initiating read. Only
+              // open if at least one waiter still has time to use the result.
+              if (!pending.waiters.size || Date.now() >= pending.latestDeadline)
+                throw expired();
               return await reopen();
             }),
           };
+          reopening = pending;
         }
       }
     }

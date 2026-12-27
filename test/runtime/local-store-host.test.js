@@ -698,6 +698,146 @@ describeOnUnix('local store host', () => {
     await expect(client.get(recordKey('s-a'))).rejects.toThrow(/closed/);
   }, 15_000);
 
+  test('a waiter skips synchronously lost replacements without spending its own retries', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const lost = [1, 2, 3].map((n) => ({
+      get: jest.fn(() => {
+        throw new LocalStoreHostReadError(`lost replacement ${n}`);
+      }),
+      close: jest.fn(async () => undefined),
+    }));
+    const live = {
+      get: jest.fn(async (/** @type {ReturnType<typeof recordKey>} */ key) => ({
+        sk: key.sortKeyValue,
+      })),
+      close: jest.fn(async () => undefined),
+    };
+    const routes = [...lost, live];
+    const reopen = jest.fn(async () => /** @type {any} */ (routes.shift()));
+    const client = await connectLocalStoreHost({ storePath, reopen });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    try {
+      // The first reader spends its three reroutes. The second only observes
+      // those rotations while waiting, so it can still open the live route.
+      const results = await Promise.allSettled([
+        client.get(recordKey('s-a')),
+        client.get(recordKey('s-b')),
+      ]);
+      expect(results).toMatchObject([
+        { status: 'rejected', reason: { message: 'lost replacement 3' } },
+        { status: 'fulfilled', value: { sk: 's-b' } },
+      ]);
+      expect(reopen).toHaveBeenCalledTimes(4);
+      expect(live.get).toHaveBeenCalledWith(recordKey('s-b'));
+    } finally {
+      await client.close();
+    }
+    for (const route of [...lost, live])
+      expect(route.close).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
+  test('a disconnect observed at the read deadline never starts a reopen', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const reopen = jest.fn(async () => {
+      throw new Error('Unexpected reopen');
+    });
+    const client = await connectLocalStoreHost({
+      storePath,
+      reopen,
+      readDeadlineMs: 1000,
+    });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      const read = client.get(recordKey('s-a'));
+      now.mockReturnValue(2000);
+      await expect(read).rejects.toMatchObject({ timedOut: true });
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+      await client.close();
+    }
+  }, 15_000);
+
+  test.each([false, true])(
+    'after a slow close, reopen only for a later live waiter (joined: %s)',
+    async (joined) => {
+      const storePath = join(createRoot(), 'control');
+      const host = await startHostChild(storePath);
+      const retiring = gate();
+      const release = gate();
+      const lost = {
+        get: async () => {
+          throw new LocalStoreHostReadError('lost replacement');
+        },
+        close: async () => {
+          retiring.release();
+          await release.promise;
+        },
+      };
+      const live = {
+        get: jest.fn(async () => ({ sk: 's-b' })),
+        close: jest.fn(async () => undefined),
+      };
+      const reopen = jest
+        .fn(async () => /** @type {any} */ (live))
+        .mockResolvedValueOnce(lost);
+      const client = await connectLocalStoreHost({
+        storePath,
+        reopen,
+        readDeadlineMs: 1000,
+      });
+      if (!client) throw new Error('Expected hosted client.');
+      await host.stop();
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+      try {
+        const first = client.get(recordKey('s-a'));
+        await retiring.promise;
+        now.mockReturnValue(1500);
+        const second = joined ? client.get(recordKey('s-b')) : undefined;
+        now.mockReturnValue(2000);
+        release.release();
+        await expect(first).rejects.toMatchObject({ timedOut: true });
+        if (second) await expect(second).resolves.toEqual({ sk: 's-b' });
+        expect(reopen).toHaveBeenCalledTimes(joined ? 2 : 1);
+        expect(live.get).toHaveBeenCalledTimes(joined ? 1 : 0);
+      } finally {
+        now.mockRestore();
+        release.release();
+        await client.close();
+      }
+    },
+    15_000,
+  );
+
+  test('a failed close of the lost route rejects the read before another open', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const failure = new Error('Cannot release the lost route');
+    const route = {
+      get: async () => {
+        throw new LocalStoreHostReadError('lost replacement');
+      },
+      close: async () => {
+        throw failure;
+      },
+    };
+    const reopen = jest.fn(async () => /** @type {any} */ (route));
+    const client = await connectLocalStoreHost({ storePath, reopen });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    try {
+      await expect(client.get(recordKey('s-a'))).rejects.toBe(failure);
+      expect(reopen).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
   test('a stale read failure cannot retire the newer socket', async () => {
     const storePath = join(createRoot(), 'control');
     const host = await startHostChild(storePath);
