@@ -46,6 +46,7 @@ const PACKAGED_DEPLOYMENT_ID = 'provider-boundary';
 const ENTRYPOINTS = Object.freeze({
   source: 'src/cli/entry.js',
   packaged: 'src/core/resources/builds/actor-system-cli/index.js',
+  packagedMcp: 'src/core/resources/builds/actor-system-cli/with-mcp.js',
 });
 const GENERATED_ENTRY_FIXTURE = `
 import runtimeOperatorCli from './operator.js';
@@ -138,13 +139,25 @@ async function verifyProviderFreeGraphs() {
     });
     const inputs = Object.keys(result.metafile.inputs);
     const providerInputs = inputs.filter((input) =>
-      /[/\\]node_modules[/\\](?:@aws-sdk|@smithy)[/\\]/u.test(input),
+      /(?:^|[/\\])node_modules[/\\](?:@aws-sdk|@smithy)[/\\]/u.test(input),
     );
     assert.deepEqual(
       providerInputs,
       [],
       `${label} application graph absorbed provider SDK files`,
     );
+    if (label === 'packaged' || label === 'packagedMcp') {
+      const includesMcp = inputs.some((input) =>
+        /(?:^|[/\\])node_modules[/\\]@modelcontextprotocol[/\\]server[/\\]/u.test(
+          input,
+        ),
+      );
+      assert.equal(
+        includesMcp,
+        label === 'packagedMcp',
+        `${label} MCP SDK inclusion`,
+      );
+    }
     inputCounts[label] = inputs.length;
   }
   return inputCounts;

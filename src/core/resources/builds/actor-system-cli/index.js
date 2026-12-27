@@ -274,7 +274,7 @@ export function createProgram(options = {}) {
  * Runtime service bootstrap is selected through hidden environment state and
  * does not share this public argv namespace.
  * @param {string[]} [argv] - Node-style argv.
- * @param {{loadDeveloperCliModule?: () => Promise<Record<string, any> | null> | Record<string, any> | null}} [options] - Packaged application seams.
+ * @param {{loadDeveloperCliModule?: () => Promise<Record<string, any> | null> | Record<string, any> | null, mcpCommand?: Command}} [options] - Packaged application seams.
  * @returns {Promise<void>} - Resolves when the command completes.
  */
 async function entrypoint(argv = process.argv, options = {}) {
@@ -284,6 +284,7 @@ async function entrypoint(argv = process.argv, options = {}) {
       : { loadDeveloperCliModule: options.loadDeveloperCliModule }),
   });
 
+  if (options.mcpCommand) program.addCommand(options.mcpCommand);
   if (!argv.slice(2).length) {
     program.outputHelp();
     return;

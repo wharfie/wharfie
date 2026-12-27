@@ -36,6 +36,8 @@ const REQUIRED_PREVIEW_FILES = Object.freeze([
   'examples/hello-world/showcase/resumable-hello/app/wharfie.app.js',
   'examples/hello-world/showcase/resumable-hello/test/hello.test.js',
   'examples/hello-world/test/hello.test.js',
+  'examples/mcp-greetings/greetings.js',
+  'examples/mcp-greetings/wharfie.app.js',
   'examples/steady-file/README.md',
   'examples/steady-file/activities.js',
   'examples/steady-file/cli.js',

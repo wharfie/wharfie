@@ -21,6 +21,7 @@ const APP_SHORTHAND_KEYS = new Set([
   'workflows',
   'schedules',
   'webhooks',
+  'mcp',
 ]);
 const APP_SHORTHAND_ACTIVITY_KEYS = new Set([
   'path',
@@ -209,7 +210,7 @@ export function defineApp(definition) {
     }
   }
 
-  for (const key of ['workflows', 'schedules', 'webhooks']) {
+  for (const key of ['workflows', 'schedules', 'webhooks', 'mcp']) {
     if (Object.prototype.hasOwnProperty.call(definition, key)) {
       expanded[key] = definition[key];
     }

@@ -108,6 +108,7 @@ describe('packaged application dispatch', () => {
     expect(help).toContain('retry-effect');
     expect(help).toContain('cancel');
     expect(help).toContain('deployment');
+    expect(help).not.toMatch(/\bmcp\b/);
     expect(help).not.toMatch(/\bfunc\b/);
     expect(help).not.toMatch(/\binfra\b/);
     expect(help).not.toMatch(/\bctl\b/);
