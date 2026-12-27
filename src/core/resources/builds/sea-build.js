@@ -1694,7 +1694,9 @@ class SeaBuild extends BaseResource {
    * @returns {boolean} - Whether to try again.
    */
   _retriesReconcile(error) {
-    return !isSourceError(error);
+    // If cleanup failed too, build() lists the build's own error first.
+    const failure = error instanceof AggregateError ? error.errors[0] : error;
+    return !isSourceError(failure);
   }
 
   async _reconcile() {

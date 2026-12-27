@@ -227,6 +227,15 @@ describe('which build errors are retried', () => {
     jest.restoreAllMocks();
   });
 
+  // Fixed, so these tests do the same on every machine. Nothing here runs it.
+  /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+  const target = {
+    nodeVersion: process.versions.node,
+    platform: 'linux',
+    architecture: 'x64',
+    libc: 'glibc',
+  };
+
   /** @type {[string, (source: string) => FunctionResource | SeaBuild][]} */
   const compilers = [
     [
@@ -237,11 +246,7 @@ describe('which build errors are retried', () => {
           properties: {
             functionName: 'work',
             entrypoint: { path: source, export: 'work' },
-            buildTarget: {
-              nodeVersion: process.versions.node,
-              platform: process.platform,
-              architecture: process.arch,
-            },
+            buildTarget: target,
           },
         }),
     ],
@@ -251,12 +256,10 @@ describe('which build errors are retried', () => {
         new SeaBuild({
           name: 'app',
           properties: {
+            ...target,
             entryCode: `import ${JSON.stringify(source)};`,
             resolveDir: path.dirname(source),
             nodeBinaryPath: process.execPath,
-            nodeVersion: process.versions.node,
-            platform: process.platform,
-            architecture: process.arch,
           },
         }),
     ],
@@ -282,6 +285,80 @@ describe('which build errors are retried', () => {
 
         await expect(resource.reconcile()).rejects.toThrow('Top-level await');
         expect(compile).toHaveBeenCalledTimes(1);
+      } finally {
+        await fsp.rm(root, { force: true, recursive: true });
+      }
+    },
+  );
+
+  it('compiles an executable once even if its cleanup fails too', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
+    try {
+      const source = path.join(root, 'source.js');
+      await fsp.writeFile(source, 'await 1;\n');
+      const [, [, createExecutable]] = compilers;
+      const resource = retryQuickly(createExecutable(source));
+      const compile = jest.spyOn(resource, 'esbuild');
+      const cleanupFailure = new Error('cannot remove the build directory');
+      const remove = fsp.rm;
+      jest.spyOn(fsp, 'rm').mockImplementationOnce(async (...args) => {
+        await remove(...args);
+        throw cleanupFailure;
+      });
+
+      await expect(resource.reconcile()).rejects.toMatchObject({
+        errors: [
+          { message: expect.stringContaining('Top-level await') },
+          cleanupFailure,
+        ],
+      });
+      expect(compile).toHaveBeenCalledTimes(1);
+    } finally {
+      await fsp.rm(root, { force: true, recursive: true });
+    }
+  });
+
+  /** @type {[string, (source: string) => Promise<void>][]} */
+  const unreadable = [
+    // A link to itself can't be followed, even by root.
+    ['directory', async (source) => await fsp.symlink(source, source)],
+  ];
+  // File permissions don't stop root.
+  if (process.getuid?.() !== 0) {
+    unreadable.push([
+      'file',
+      async (source) => await fsp.writeFile(source, '', { mode: 0 }),
+    ]);
+  }
+
+  // These use esbuild's own errors, because the check depends on their wording.
+  it.each(
+    compilers.flatMap(([kind, create]) =>
+      unreadable.map(
+        ([entry, block]) => /** @type {const} */ ([kind, entry, create, block]),
+      ),
+    ),
+  )(
+    'retries an %s when esbuild cannot read a %s',
+    async (_kind, entry, create, block) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'wharfie-source-'));
+      try {
+        const source = path.join(root, 'source.js');
+        await block(source);
+        const resource = retryQuickly(create(source));
+        const attempt = jest
+          .spyOn(resource, '_reconcile')
+          .mockImplementationOnce(async () => {
+            if (resource instanceof SeaBuild) await resource.esbuild(root);
+            else await resource.esbuild();
+          })
+          .mockResolvedValueOnce(undefined);
+
+        await resource.reconcile();
+        expect(attempt).toHaveBeenCalledTimes(2);
+        await expect(attempt.mock.results[0].value).rejects.toThrow(
+          `Cannot read ${entry}`,
+        );
       } finally {
         await fsp.rm(root, { force: true, recursive: true });
       }
