@@ -237,14 +237,24 @@ do not replace the pin or manually swap guest files. If the guest refuses the
 change because work is unfinished and confirms B is still healthy, let that
 work finish before retrying.
 
-When no managed handoff is needed, B does not need to be healthy. Wharfie
-first tries to recover it. B can hang before recording `STARTING` or cycle
-between `degraded` and `starting` as systemd retries. After a readiness
-timeout, Wharfie checks the installed releases and probes B again. Rollback
-requires proof that B stopped, with no remaining owner, unfinished work or
-held coordinator authority.
-Recover the coordinator as above if necessary. A pinned revision switch still
-needs B to run so that it can close admission and capture the schedule cursors.
+With open, unpinned admission, B can already be running but stuck before
+recording `STARTING`. It may also exit or cycle between `degraded` and
+`starting` as systemd retries. The retained A must support checking this
+startup window. Wharfie waits for B or tries to restart it. After a readiness
+timeout it verifies the installed pair and probes B again. A timeout alone
+does not authorize the switch.
+
+If `SIGKILL` left B's coordinator `ACTIVE`, recover it as above **before**
+requesting rollback. Even after release, the old `READY` record and resident
+claim can remain. Wharfie checks that both belong to B and the same session,
+and that neither its liveness nor command endpoint is listening under the
+original account and session root. A live listener or inconclusive probe
+blocks this path. Wharfie checks again after stopping the unit and leaves
+the stale claim for the next resident to reclaim normally. Rollback still
+requires a stopped unit, no unfinished work and no held authority.
+
+A pinned revision switch still needs B to run so that it can close admission
+and capture the schedule cursors.
 If rollback began because B could not start and A also fails, fix A and run
 `deployment recover` again. The same request keeps trying A. A rollback
 from a healthy B still permits restoration of B.

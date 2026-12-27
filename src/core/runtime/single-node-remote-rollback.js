@@ -5,6 +5,7 @@ import {
   assertRemoteDigest,
   decodeRemoteArtifactEntry,
   getSingleNodeRemoteArtifactPaths,
+  validateSingleNodeRemoteRollbackStart,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from './single-node-remote-activation.js';
@@ -49,21 +50,18 @@ function matches(actual, desired) {
  * @param {Document} current - Expected active release.
  * @param {Document} previous - Expected rollback candidate.
  * @param {Document} invocation - Verified wrapper used for the observation.
- * @param {boolean} [repairDisabled] - Preflight only, before guarded repair.
+ * @param {'disabled'|'await-start'} [repair] - Preflight only, before guarded repair.
  */
-function assertPair(
-  status,
-  current,
-  previous,
-  invocation,
-  repairDisabled = false,
-) {
-  validateSingleNodeRemoteServiceIdentity(
-    status,
-    current,
-    invocation,
-    repairDisabled,
-  );
+function assertPair(status, current, previous, invocation, repair) {
+  if (repair === 'await-start')
+    validateSingleNodeRemoteRollbackStart(status, current, invocation);
+  else
+    validateSingleNodeRemoteServiceIdentity(
+      status,
+      current,
+      invocation,
+      repair === 'disabled',
+    );
   if (
     status.activation.action !== null ||
     status.retainedTransition?.pending !== null ||
@@ -242,7 +240,13 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
       );
       return;
     }
-    assertPair(status, target, source, target, repairDisabled);
+    assertPair(
+      status,
+      target,
+      source,
+      target,
+      repairDisabled ? 'disabled' : undefined,
+    );
     if (
       status.retainedTransition?.last !== requestId ||
       status.activation.lastOutcome !== 'target-active'
@@ -321,6 +325,15 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
     ) {
       throw new Error('Remote transition conflicts with pending rollback.');
     }
+  } else if (
+    before.retainedTransition?.awaitingStart === true &&
+    before.retainedTransition.last !== requestId
+  ) {
+    // The guest verified both immutable releases and isolated this single
+    // conflict. A controller crash before dispatch leaves the same next ID.
+    if (!neverBegan(before))
+      throw new Error('Guest selection changed since rollback was requested.');
+    assertPair(before, source, target, target, 'await-start');
   } else if (
     transition &&
     neverBegan(before) &&

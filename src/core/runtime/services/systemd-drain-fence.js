@@ -24,6 +24,25 @@ import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordina
 /** @typedef {Readonly<Record<string,any>>} Document */
 
 /**
+ * Only the original principal in the original session namespace can prove
+ * both listeners of a local claim absent.
+ * @param {Document} owner - Validated ownership for this app.
+ * @param {string} sessionRoot - Packaged session namespace.
+ * @returns {Promise<boolean>} - Whether both probes conclusively failed to connect.
+ */
+export async function localOwnerAbsent(owner, sessionRoot) {
+  return (
+    owner.scopeId === getLocalServiceSessionScopeId({ sessionRoot }) &&
+    owner.principalId === getLocalServiceSessionPrincipalId() &&
+    (await localSessionEndpointsAbsent({
+      serviceId: owner.serviceId,
+      sessionId: owner.sessionId,
+      sessionRoot,
+    }))
+  );
+}
+
+/**
  * A legacy manual writer could survive the stop barrier. Only probe its
  * original local namespace. Bind both negative endpoint observations to
  * the entire claim without publishing session IDs or paths in status.
@@ -34,13 +53,7 @@ import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordina
 export async function absentManualOwner(owner, sessionRoot) {
   if (
     owner.ownerKind !== 'manual' ||
-    owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
-    owner.principalId !== getLocalServiceSessionPrincipalId() ||
-    !(await localSessionEndpointsAbsent({
-      serviceId: owner.serviceId,
-      sessionId: owner.sessionId,
-      sessionRoot,
-    }))
+    !(await localOwnerAbsent(owner, sessionRoot))
   )
     return null;
   return createCanonicalJsonSha256Id({

@@ -5,6 +5,7 @@ import { isAbsolute, normalize, posix } from 'node:path';
 import { setTimeout as sleepWithTimer } from 'node:timers/promises';
 
 import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
+import { isPreLifecycleSource } from './services/systemd-user-service.js';
 import {
   drainRelease,
   identifyDrain,
@@ -843,7 +844,7 @@ function isDesiredRelease(value, desired) {
  * @param {Readonly<Record<string, any>>} desired - Exact selected release.
  * @param {Readonly<Record<string, any>>} invocation - Verified wrapper used to inspect the selected release.
  * @param {Readonly<Record<string, any>> | null} pendingDesired - Desired release during a drain, or null when settled.
- * @param {boolean} [repairDisabled] - Preflight for a guarded repair of the already selected release.
+ * @param {'disabled'|'await-start'} [repair] - Narrow retained rollback preflight only.
  * @param {'QUIESCING'|'QUIESCENT'|'ACTIVATING'} [pendingPhase] - Exact guarded phase with the source still selected.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact installed release projection.
  */
@@ -852,7 +853,7 @@ function proveInstalledRelease(
   desired,
   invocation,
   pendingDesired,
-  repairDisabled = false,
+  repair,
   pendingPhase = 'QUIESCING',
 ) {
   const unit = `wharfie-${desired.intent.appId}.service`;
@@ -865,7 +866,7 @@ function proveInstalledRelease(
   const persistence = status.persistence;
   const convergence = status.desiredConvergence;
   const disabled =
-    repairDisabled &&
+    repair === 'disabled' &&
     systemd?.unitFileState === 'disabled' &&
     status.health !== 'healthy';
   if (
@@ -889,9 +890,9 @@ function proveInstalledRelease(
     !isObject(systemd) ||
     systemd.loadState !== 'loaded' ||
     (!disabled && systemd.unitFileState !== 'enabled') ||
-    !isObject(runtime) ||
-    runtime.artifactId !== desired.artifact.artifactId ||
-    runtime.revisionId !== desired.artifact.revisionId ||
+    (repair === 'await-start'
+      ? !isPreLifecycleSource(systemd, runtime, desired.artifact)
+      : !isDesiredRelease(runtime, desired)) ||
     !isObject(activation) ||
     (pendingDesired === null
       ? activation.phase !== 'ACTIVE'
@@ -953,8 +954,46 @@ export function validateSingleNodeRemoteServiceIdentity(
     desired,
     invocation,
     null,
-    repairDisabled,
+    repairDisabled ? 'disabled' : undefined,
   );
+}
+
+/**
+ * A retained wrapper may wait for startup or retry a stopped attempt that
+ * never replaced the previous resident's lifecycle.
+ * Never substitute this proof for resident identity, health or takeover.
+ * @param {Record<string, any>} status - Locked retained status.
+ * @param {Readonly<Record<string, any>>} source - Installed selection.
+ * @param {Readonly<Record<string, any>>} target - Retained invoking wrapper.
+ * @returns {void} - Throws unless this is the specific pre-start conflict.
+ */
+export function validateSingleNodeRemoteRollbackStart(status, source, target) {
+  proveInstalledRelease(status, source, target, null, 'await-start');
+  const { activeState } = status.systemd;
+  const expectedHealth =
+    activeState === 'failed'
+      ? 'failed'
+      : activeState === 'activating'
+        ? 'starting'
+        : activeState === 'inactive' && status.runtime === null
+          ? 'stopped'
+          : 'degraded';
+  const missingLifecycle = activeState !== 'active' && status.runtime === null;
+  if (
+    status.retainedTransition?.awaitingStart !== true ||
+    status.desiredConvergence.disposition !==
+      (missingLifecycle ? 'authorized' : 'conflict') ||
+    (activeState !== 'active' &&
+      status.runtime !== null &&
+      status.runtime.status !== 'READY') ||
+    status.health !== expectedHealth ||
+    status.admission?.state !== 'OPEN' ||
+    status.admission.revisionId !== null ||
+    status.admission.drain !== null ||
+    status.systemd.needDaemonReload !== false ||
+    status.systemd.dropInPaths !== ''
+  )
+    throw new Error('Cannot verify the retained rollback startup window.');
 }
 
 /**
@@ -1122,7 +1161,7 @@ export function validateSingleNodeRemoteDrainSource(
     source,
     source,
     settledSource ? null : restoring ? source : target,
-    false,
+    undefined,
     restoring
       ? 'ACTIVATING'
       : guard && status.activation?.phase === 'QUIESCENT'

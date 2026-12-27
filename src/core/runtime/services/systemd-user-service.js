@@ -83,6 +83,59 @@ const SYSTEMD_STATUS_PROPERTIES = Object.freeze({
 });
 
 /**
+ * A Type=exec process may be running before it publishes its first STARTING
+ * record. A killed predecessor can also leave READY and its resident claim
+ * behind. The guest must prove that exact claim abandoned independently of
+ * the unit's current PID. This is permission to try recovery, not to switch.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Local ownership observation.
+ * @param {Readonly<Record<string, any>>} source - Selected source identity.
+ * @returns {boolean} - Whether a guarded rollback can await startup.
+ */
+export function isPreLifecycleSource(systemd, runtime, source) {
+  if (runtime !== null) {
+    if (
+      runtime?.artifactId !== source.artifactId ||
+      runtime.revisionId !== source.revisionId ||
+      !Number.isSafeInteger(runtime.generation) ||
+      runtime.generation < 1 ||
+      runtime.session !== 'absent' ||
+      runtime.processId !== undefined
+    )
+      return false;
+    const clean =
+      runtime.status === 'STOPPED' &&
+      runtime.currentOwner === false &&
+      runtime.ownerKind === undefined &&
+      runtime.ownerGeneration === undefined &&
+      runtime.absentResidentOwner === undefined;
+    const abandoned =
+      runtime.status === 'READY' &&
+      runtime.currentOwner === true &&
+      runtime.ownerKind === 'resident' &&
+      Number.isSafeInteger(runtime.ownerGeneration) &&
+      runtime.ownerGeneration > 0 &&
+      runtime.absentResidentOwner === true;
+    if (!clean && !abandoned) return false;
+  }
+  if (systemd?.activeState === 'active')
+    return (
+      systemd.subState === 'running' &&
+      systemd.result === 'success' &&
+      systemd.execMainStatus === 0 &&
+      Number.isSafeInteger(systemd.mainPid) &&
+      systemd.mainPid > 0
+    );
+  return (
+    systemd?.mainPid === 0 &&
+    ((systemd.activeState === 'activating' &&
+      ['auto-restart', 'auto-restart-queued'].includes(systemd.subState)) ||
+      (systemd.activeState === 'inactive' && systemd.subState === 'dead') ||
+      (systemd.activeState === 'failed' && systemd.subState === 'failed'))
+  );
+}
+
+/**
  * @param {Record<string, any>} value - Object to inspect.
  * @param {Set<string>} keys - Exact supported keys.
  * @param {string} label - Boundary label.

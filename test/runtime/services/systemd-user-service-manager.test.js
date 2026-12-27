@@ -66,7 +66,14 @@ import {
   identifyDrain,
 } from '../../../src/core/runtime/services/systemd-drain-fence.js';
 import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../../src/core/runtime/single-node-cloud-init.js';
-import { validateSingleNodeDeploymentJournalSuccessor } from '../../../src/core/runtime/single-node-deployment-journal.js';
+import {
+  prepareSingleNodeDeploymentReleaseUpdate,
+  recordSingleNodeDeploymentActivation,
+  settleSingleNodeDeploymentReleaseTransition,
+  validateSingleNodeDeploymentJournalSuccessor,
+} from '../../../src/core/runtime/single-node-deployment-journal.js';
+import { rollbackSingleNodeDeployment } from '../../../src/core/runtime/single-node-deployment-rollback.js';
+import { SINGLE_NODE_RUNTIME_ACCOUNT } from '../../../src/core/runtime/single-node-runtime-account.js';
 import { createSingleNodeDeploymentUpdateCoordinator } from '../../../src/core/runtime/single-node-deployment-update.js';
 import {
   isSingleNodeRemoteResidentStopped,
@@ -1835,6 +1842,439 @@ describe('systemd user service manager', () => {
   }, 30_000);
 
   describe('rollback from a release that cannot become healthy', () => {
+    // Persist the actual lifecycle, claim and authority left by B. Run the
+    // controller against serialized guest observations, including the first
+    // preflight and an optional interruption after journaling, before dispatch.
+    async function preLifecycleRollback(history = 'killed') {
+      const a = await createSingleNodeStatusAuthorityFixture({ appId: APP_ID });
+      const b = createSingleNodeStatusUpdateTarget(a, 'b');
+      let journal = settleSingleNodeDeploymentReleaseTransition(
+        recordSingleNodeDeploymentActivation(
+          prepareSingleNodeDeploymentReleaseUpdate(
+            createSingleNodeStatusActiveJournal(a),
+            b.desired,
+            true,
+          ),
+          activationEvidence({ ...a, ...b }),
+        ),
+      );
+      const h = await createHarness({
+        artifactBytes: Buffer.from('status Linux SEA payload'),
+      });
+      let clock = 0;
+      const operator = (/** @type {typeof a.revision} */ revision) =>
+        h.createOperatorForTarget(TARGET, {
+          readEmbeddedRevisionRuntimePair: async () => ({
+            revision,
+            runtime: {
+              appId: APP_ID,
+              revisionId: revision.revisionId,
+              target: TARGET,
+            },
+          }),
+          monotonicNow: () => clock,
+          wait: async (/** @type {number} */ ms) => {
+            clock += ms;
+          },
+        });
+      const retained = operator(a.revision);
+      await retained.converge();
+      await fsp.writeFile(h.artifactPath, 'updated Linux SEA payload b');
+      await operator(b.revision).converge();
+      await fsp.writeFile(h.artifactPath, 'status Linux SEA payload');
+      const serviceId = createLedgerServiceId({ appId: APP_ID });
+      const sessionRoot = h.layout.sessionPath;
+      const oldId = createLedgerServiceSessionId();
+      const newId = createLedgerServiceSessionId();
+      const identity = { serviceId, sessionRoot, sessionId: oldId };
+      const command = getLocalServiceSessionOwnerCommandEndpoint(identity);
+      const session = getLocalServiceSessionEndpoint(identity);
+      const newSession = getLocalServiceSessionEndpoint({
+        ...identity,
+        sessionId: newId,
+      });
+      const faults = { endpoint: '', interrupt: false };
+      async function publishResident(
+        /** @type {typeof a | typeof b} */ release,
+      ) {
+        const db = await h.controlDBClient('lmdb', {
+          path: h.layout.controlPath,
+        });
+        try {
+          const control = { db, tableName: h.layout.executionLedgerTable };
+          const lifecycle = createLedgerServiceLifecycle(control);
+          const ownership = createLedgerServiceOwnership(control);
+          const coordinator = createCoordinatorAuthority(control);
+          const sessionId = release === b ? oldId : newId;
+          const owner = {
+            serviceId,
+            sessionId,
+            scopeId:
+              history === 'foreign'
+                ? 'another-root'
+                : getLocalServiceSessionScopeId({ sessionRoot }),
+            principalId:
+              history === 'principal'
+                ? 'other-user'
+                : getLocalServiceSessionPrincipalId(),
+          };
+          const expected = await ownership.getOwnership({ serviceId });
+          if (release === a && history === 'killed')
+            expect(expected).toMatchObject({
+              sessionId: oldId,
+              ownerKind: 'resident',
+            });
+          const claimed = await ownership.claimOwnership({
+            ...owner,
+            appId: APP_ID,
+            ownerKind: 'resident',
+            expected,
+          });
+          const started = await lifecycle.start({
+            appId: APP_ID,
+            serviceId,
+            sessionId,
+            artifactId: release.artifactRecord.artifactId,
+            revisionId: release.revision.revisionId,
+          });
+          const token = {
+            serviceId,
+            sessionId,
+            generation: started.lifecycle.generation,
+          };
+          const acquired = await coordinator.acquire({
+            appId: APP_ID,
+            coordinatorId: sessionId,
+            requestId: `acquire-${sessionId}`,
+          });
+          await lifecycle.markReady(token);
+          if (release === a) return;
+          if (history === 'stopped') {
+            await lifecycle.markStopping(token);
+            await coordinator.release({
+              authority: createCoordinatorAuthorityToken(acquired.authority),
+              requestId: 'resident-release',
+            });
+            await lifecycle.markStopped(token);
+            await ownership.releaseOwnership({
+              ...owner,
+              generation: claimed.ownership.generation,
+            });
+          } else if (history !== 'held') {
+            const successor = await coordinator.takeover({
+              appId: APP_ID,
+              observedAuthority: acquired.authority,
+              coordinatorId: 'temporary',
+              requestId: 'takeover',
+              confirmAuthorityReplacement: true,
+            });
+            await coordinator.release({
+              authority: createCoordinatorAuthorityToken(successor.authority),
+              requestId: 'temporary-release',
+            });
+            if (history === 'mismatched claim')
+              await ownership.claimOwnership({
+                ...owner,
+                sessionId: createLedgerServiceSessionId(),
+                appId: APP_ID,
+                ownerKind: 'resident',
+                expected: claimed.ownership,
+              });
+          }
+        } finally {
+          await db.close();
+        }
+      }
+      if (history !== 'empty') await publishResident(b);
+      const run = h.execute.getMockImplementation();
+      h.execute.mockImplementation(
+        async (/** @type {string} */ program, /** @type {string[]} */ args) => {
+          if (args[1] === 'stop') h.state.restartPending = false;
+          const result = await run(program, args);
+          if (
+            args[1] === 'start' &&
+            (await fsp.readlink(h.layout.currentLink)).endsWith(
+              a.artifactRecord.artifactId,
+            )
+          )
+            await publishResident(a);
+          return result;
+        },
+      );
+      // Exercise both endpoint probes without connecting to local services.
+      const connections = jest
+        .spyOn(net, 'createConnection')
+        .mockImplementation((endpoint) => {
+          const socket = new net.Socket();
+          const fault = faults.endpoint;
+          queueMicrotask(() => {
+            if (endpoint === newSession) {
+              socket.emit('connect');
+              socket.emit(
+                'data',
+                Buffer.from(
+                  JSON.stringify({
+                    schemaVersion: 1,
+                    kind: 'wharfie.local-service-session.identity',
+                    processId: 4321,
+                  }),
+                ),
+              );
+              socket.emit('end');
+            } else if (
+              (fault === 'session' && endpoint === session) ||
+              (fault === 'command' && endpoint === command) ||
+              (fault === 'after stop' &&
+                !h.state.active &&
+                endpoint === command)
+            ) {
+              socket.emit('connect');
+              socket.emit('end');
+            } else {
+              socket.emit(
+                'error',
+                Object.assign(new Error('probe'), {
+                  code:
+                    fault === 'unknown' && endpoint === command
+                      ? 'EACCES'
+                      : 'ECONNREFUSED',
+                }),
+              );
+            }
+          });
+          return socket;
+        });
+      h.readRuntimeState.mockImplementation(readSystemdUserServiceRuntimeState);
+      const inspect = () => retained.status({ retainedTransition: true });
+      const pathA = journal.release.rollback.artifact.remotePath;
+      const uid = SINGLE_NODE_RUNTIME_ACCOUNT.uid;
+      const runRemoteArgv = async (/** @type {{argv:string[]}} */ { argv }) => {
+        const ok = (/** @type {string} */ stdout) =>
+          createProcessOutcome({ stdout });
+        switch (argv[0]) {
+          case '/usr/bin/cat':
+            return ok(JSON.stringify(a.bootstrapIdentity));
+          case '/usr/bin/realpath':
+            return ok(`${pathA}\n`);
+          case '/usr/bin/find':
+            return ok(
+              argv.includes('-mindepth')
+                ? [
+                    'app-sea',
+                    'f',
+                    a.artifactRecord.size,
+                    '500',
+                    uid,
+                    '1',
+                    '',
+                  ].join('\0')
+                : `d:700:${uid}`,
+            );
+          case '/usr/bin/sha256sum':
+            return ok(
+              `${Buffer.from(a.artifactRecord.byteDigest.value, 'base64url').toString('hex')}  ${pathA}\n`,
+            );
+          case '/usr/bin/test':
+            return ok('');
+          default:
+            expect(argv[0]).toBe(pathA);
+            expect(argv[4]).toBe('--retained-transition');
+            if (argv[3] === 'status')
+              return ok(JSON.stringify(await inspect()));
+            expect(argv[3]).toBe('converge');
+            expect(argv[5]).toBe(journal.release.rollbackRequestId);
+            return ok(
+              JSON.stringify(
+                await retained.converge({ retainedTransition: argv[5] }),
+              ),
+            );
+        }
+      };
+      const invoke = (/** @type {'rollback'|'recover'} */ operation) =>
+        rollbackSingleNodeDeployment(
+          { journal, appId: APP_ID, dataRoot: h.dataRoot },
+          operation,
+          {
+            acquireOperationLock: async () => async () => {},
+            createJournalStore: () => ({
+              read: async () => journal,
+              commit: async (
+                /** @type {{next: typeof journal}} */ { next },
+              ) => {
+                journal = validateSingleNodeDeploymentJournalSuccessor(
+                  journal,
+                  next,
+                );
+                if (faults.interrupt) {
+                  faults.interrupt = false;
+                  throw new Error('controller interrupted');
+                }
+                return journal;
+              },
+            }),
+            prepareRemoteRollback: createSingleNodeRemoteExecutor({
+              readIdentity: async () => a.sshIdentity,
+              readHostKey: async () => journal.sshHost,
+              createTransport: () => ({ runRemoteArgv }),
+            }).prepareRollback,
+          },
+        );
+      h.calls.length = 0;
+      return {
+        a,
+        b,
+        h,
+        inspect,
+        retained,
+        faults,
+        invoke,
+        connections,
+        session,
+        command,
+        release: () => journal.release,
+        elapsed: () => clock,
+      };
+    }
+
+    it.each([
+      ['stopped', 'running', 'fresh'],
+      ['stopped', 'running', 'retry'],
+      ['empty', 'running', 'fresh'],
+      ['empty', 'running', 'retry'],
+      ['empty', 'inactive then hung', 'retry'],
+      ['killed', 'running', 'fresh'],
+      ['killed', 'running', 'retry'],
+      ['killed', 'inactive then hung', 'retry'],
+      ['killed', 'clean exit', 'fresh'],
+      ['killed', 'failed', 'retry'],
+      ['killed', 'auto-restart', 'fresh'],
+    ])(
+      'uses the retained wrapper after %s B (%s, %s)',
+      async (history, state, attempt) => {
+        const {
+          h,
+          a,
+          b,
+          inspect,
+          invoke,
+          faults,
+          release,
+          connections,
+          session,
+          command,
+          elapsed,
+        } = await preLifecycleRollback(history);
+        if (state === 'clean exit' || state === 'inactive then hung')
+          h.state.active = false;
+        if (state === 'clean exit')
+          h.state.cleanExitArtifactId = b.artifactRecord.artifactId;
+        if (state === 'failed')
+          h.state.failedArtifactId = b.artifactRecord.artifactId;
+        if (state === 'auto-restart') h.state.restartPending = true;
+        const before = await inspect();
+        expect(before).toMatchObject({
+          desiredConvergence: {
+            disposition:
+              history === 'empty' && !h.state.active
+                ? 'authorized'
+                : 'conflict',
+          },
+          admission: { state: 'OPEN', revisionId: null },
+          retainedTransition: { awaitingStart: true, pending: null },
+          installation: { activeArtifactId: b.artifactRecord.artifactId },
+        });
+        if (history === 'killed') {
+          expect(before.runtime).toMatchObject({
+            status: 'READY',
+            ownerKind: 'resident',
+            currentOwner: true,
+            session: 'absent',
+            absentResidentOwner: true,
+          });
+          expect(connections).toHaveBeenCalledWith(session);
+          expect(connections).toHaveBeenCalledWith(command);
+        } else if (history === 'empty') expect(before.runtime).toBeNull();
+        else expect(before.runtime.status).toBe('STOPPED');
+        const requestId = before.retainedTransition.next;
+        if (attempt === 'retry') {
+          faults.interrupt = true;
+          await expect(invoke('rollback')).rejects.toThrow(
+            /controller interrupted/,
+          );
+          expect(release().rollbackRequestId).toBe(requestId);
+          expect(systemdMutations(h.calls)).toEqual([]);
+        }
+        await expect(
+          invoke(attempt === 'retry' ? 'recover' : 'rollback'),
+        ).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+        expect(release().transition).toBeNull();
+        expect((await inspect()).runtime).toMatchObject({
+          status: 'READY',
+          currentOwner: true,
+          session: 'active',
+          processId: 4321,
+          artifactId: a.artifactRecord.artifactId,
+          ownerGeneration: history === 'killed' ? 2 : 1,
+        });
+        if (state === 'running' || state === 'auto-restart') {
+          expect(elapsed()).toBe(2);
+          expect(
+            systemdMutations(h.calls)
+              .map(({ args }) => args[1])
+              .filter((action) => ['stop', 'start'].includes(action)),
+          ).toEqual(['stop', 'start']);
+        }
+      },
+      30_000,
+    );
+
+    it.each([
+      'held',
+      'foreign',
+      'principal',
+      'mismatched claim',
+      'session',
+      'command',
+      'unknown',
+      'after stop',
+      'drift',
+    ])(
+      'rejects conflicting pre-lifecycle rollback evidence (%s)',
+      async (fault) => {
+        const { h, inspect, retained, invoke, faults, release } =
+          await preLifecycleRollback(
+            ['held', 'foreign', 'principal', 'mismatched claim'].includes(fault)
+              ? fault
+              : 'killed',
+          );
+        const before = await inspect();
+        const prior = await readActivationRecord(h);
+        faults.endpoint = fault;
+        if (fault === 'drift') h.state.needDaemonReload = true;
+        if (fault !== 'after stop') {
+          expect(
+            (await inspect()).retainedTransition.awaitingStart,
+          ).toBeUndefined();
+          await expect(invoke('rollback')).rejects.toThrow();
+          expect(release().transition).toBeNull();
+        }
+        await expect(
+          retained.converge({
+            retainedTransition: before.retainedTransition.next,
+          }),
+        ).rejects.toThrow();
+        expect(await readActivationRecord(h)).toEqual(prior);
+        expect(systemdMutations(h.calls).map(({ args }) => args[1])).toEqual(
+          fault === 'after stop' ? ['stop'] : [],
+        );
+      },
+      30_000,
+    );
+
     it('keeps healthy-source restoration after an inconclusive UnitPath query', async () => {
       const h = await createHarness();
       const a = await h.operator.converge();
