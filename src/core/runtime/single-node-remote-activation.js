@@ -1076,7 +1076,7 @@ export function prepareRemoteDrainFence(status, desired, target) {
  * @param {Record<string, any>} status - Status from the source's executable, with `--retained-transition`.
  * @param {Readonly<Record<string, any>>} source - Committed release.
  * @param {Readonly<Record<string, any>>} target - Pending `--drain` update target.
- * @param {import('./services/systemd-drain-fence.js').DrainGuard} [guard] - Durable preflight, absent for legacy closed-only recovery.
+ * @param {import('./services/systemd-drain-fence.js').TakeoverGuard} [guard] - Journal fence or an exact CLOSED-only takeover guard. Absent for legacy inspection.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact draining source projection.
  */
 export function validateSingleNodeRemoteDrainSource(
@@ -1092,6 +1092,13 @@ export function validateSingleNodeRemoteDrainSource(
   )
     throw new Error('Conflicting drain guard releases.');
   const state = guard ? identifyDrain(status, guard) : 'closed';
+  if (
+    guard?.closedVersion !== undefined &&
+    (state !== 'closed' ||
+      status.activation?.phase !== 'QUIESCING' ||
+      status.admission?.version !== guard.closedVersion)
+  )
+    throw new Error('The legacy closed drain changed before takeover.');
   if (state === 'unstarted' || state === 'retired' || state === 'reopened') {
     const identity = proveInstalledRelease(status, source, source, null);
     if (

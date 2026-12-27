@@ -20,6 +20,7 @@ import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordina
 /** @typedef {{artifactId: string, revisionId: string}} Release */
 /** @typedef {{transitionId:string, admissionVersion:number}} DrainFence */
 /** @typedef {{source:Release,target:Release} & DrainFence} DrainGuard */
+/** @typedef {DrainGuard & {closedVersion?: number}} TakeoverGuard */
 /** @typedef {Readonly<Record<string,any>>} Document */
 
 /**
@@ -101,6 +102,26 @@ export function validateDrainGuard(value) {
     source: drainRelease(source),
     target: drainRelease(target),
   };
+}
+
+/**
+ * A journal predating drain fences can only pin the currently observed
+ * CLOSED QUIESCING request, never a future state of the same transition.
+ * Keep that extra restriction out of the service update protocol.
+ * @param {unknown} value - Internal coordinator argument.
+ * @returns {TakeoverGuard} - Exact pinned intent.
+ */
+export function validateTakeoverGuard(value) {
+  const input = cloneBoundedJsonObject(value, 2048, 'takeover guard');
+  if (!Object.hasOwn(input, 'closedVersion')) return validateDrainGuard(input);
+  const { closedVersion, ...intent } = input;
+  const guard = validateDrainGuard(intent);
+  if (
+    !Number.isSafeInteger(closedVersion) ||
+    closedVersion <= guard.admissionVersion
+  )
+    throw new Error('Invalid closed drain generation.');
+  return { ...guard, closedVersion };
 }
 
 /**

@@ -1541,6 +1541,11 @@ inspect an older journal-bound deployment.
 
 For a busy guest, see [graceful updates](graceful-updates.md) for
 `deployment update --drain` and the recovery commands.
+During a pending drain, `deployment coordinator takeover` requires a
+guard-capable installed source, including for legacy journals.
+`service status --retained-transition` alone is insufficient. If the source
+rejects the guard, preserve the journal and follow the
+[pending-drain recovery procedure](remote-recovery.md#recover-a-source-killed-during-a-pending-drain).
 
 Invoke `deployment update` through the new SEA. Its authenticated embedded
 Linux payload is the only new release authority; provider, placement, machine,

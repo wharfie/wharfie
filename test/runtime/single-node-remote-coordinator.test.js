@@ -27,6 +27,7 @@ import {
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeRemoteExecutor } from '../../src/core/runtime/single-node-remote-exec.js';
 import {
+  createCoordinatorAuthorityCommand,
   createCoordinatorAuthorityInspectionDocument,
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
@@ -153,10 +154,26 @@ async function createHarness() {
     loseTakeoverReply: false,
     managedDrain: false,
     /** @type {Record<string, any> | undefined} */
+    lockedStatus: undefined,
+    /** @type {Record<string, any> | undefined} */
     overrideCoordinatorResult: undefined,
     /** @type {import('../../src/core/runtime/bounded-process.js').BoundedProcessOutcome | undefined} */
     overrideCoordinatorOutcome: undefined,
   };
+  const withLockedStatus = jest.fn(
+    async (
+      /** @type {{retainedTransition?: boolean}} */ request,
+      /** @type {(status:Record<string,any>)=>Promise<Record<string,any>>} */ handler,
+    ) => {
+      expect(request.retainedTransition).toBe(true);
+      return await handler(state.lockedStatus ?? state.serviceStatus);
+    },
+  );
+  const takeover = jest.fn(
+    async (
+      /** @type {Parameters<typeof takeoverCoordinatorAuthority>[0]} */ input,
+    ) => await takeoverCoordinatorAuthority({ ...input, configuration }),
+  );
   const coordinatorCalls = jest.fn(
     async (/** @type {Record<string, any>} */ request) => {
       if (state.overrideCoordinatorOutcome)
@@ -185,6 +202,7 @@ async function createHarness() {
           REQUEST_ID,
           '--confirm-authority-replacement',
           '--json',
+          ...(state.managedDrain ? ['--drain-guard', expect.any(String)] : []),
         ]);
         expect(Buffer.isBuffer(request.stdin)).toBe(true);
         const transported = JSON.parse(request.stdin.toString('utf8'));
@@ -192,14 +210,28 @@ async function createHarness() {
         expect(request.stdin.toString('utf8').trim()).toBe(
           JSON.stringify(sortCanonicalJsonValue(inspection)),
         );
-        result = await takeoverCoordinatorAuthority({
-          appId,
-          configuration,
-          inspection: transported,
-          coordinatorId: SUCCESSOR_ID,
-          requestId: REQUEST_ID,
-          confirmAuthorityReplacement: true,
-        });
+        const processRef = { exitCode: undefined };
+        const json = jest.fn();
+        let diagnostic = '';
+        await createCoordinatorAuthorityCommand({
+          allowInspectionStdin: true,
+          resolveIdentity: () => ({ appId }),
+          readJsonObjectStdin: async () => transported,
+          withLockedStatus,
+          inspectAuthority: async () =>
+            await inspectCoordinatorAuthority({ appId, configuration }),
+          takeoverAuthority: takeover,
+          output: {
+            json,
+            failure: (error) => {
+              diagnostic = error.message;
+            },
+          },
+          processRef,
+        }).parseAsync(request.argv.slice(3), { from: 'user' });
+        if (processRef.exitCode)
+          return createProcessOutcome({ exitCode: 1, stderr: diagnostic });
+        result = json.mock.calls[0][0];
         if (state.loseTakeoverReply) {
           state.loseTakeoverReply = false;
           return {
@@ -291,6 +323,8 @@ async function createHarness() {
     createTransport,
     runRemoteArgv,
     coordinatorCalls,
+    withLockedStatus,
+    takeover,
   };
 }
 
@@ -350,6 +384,16 @@ async function createKilledDrainHarness() {
       drain: { transitionId, target: reference(target) },
     },
     retainedTransition: { next: null, pending: transitionId, last: null },
+    drainGeneration: {
+      recordVersion: 6,
+      selectionGeneration: 1,
+      managedClose: {
+        transitionId,
+        admissionVersion: 0,
+        revisionId: source.artifact.revisionId,
+        target: reference(target),
+      },
+    },
     desiredConvergence: {
       ...harness.healthyStatus.desiredConvergence,
       disposition: 'conflict',
@@ -811,6 +855,8 @@ describe('remote coordinator recovery of a source killed during its managed drai
       });
       expect(await harness.readAuthority()).toEqual(receipt.resultAuthority);
       expect(harness.coordinatorCalls).toHaveBeenCalledTimes(2);
+      expect(harness.withLockedStatus).toHaveBeenCalledTimes(1);
+      expect(harness.takeover.mock.calls[0][0].access).toBe('exclusive');
     },
   );
 
@@ -871,7 +917,65 @@ describe('remote coordinator recovery of a source killed during its managed drai
     expect(await harness.readAuthority()).toEqual(fresh);
   });
 
-  it('completes a half-finished takeover release if systemd is mid-restart on retry', async () => {
+  it('requires a guard-capable source even when legacy status can identify the CLOSED drain', async () => {
+    const h = await createKilledDrainHarness();
+    delete h.state.serviceStatus.drainGeneration;
+    await expect(h.executor.inspectCoordinator(h.input)).resolves.toEqual(
+      h.inspection,
+    );
+    await expect(
+      h.executor.takeoverCoordinator(h.takeoverInput),
+    ).rejects.toThrow(/guard-capable/);
+    expect(takeoverDispatches(h)).toBe(0);
+    expect(await h.readAuthority()).toEqual(h.predecessor);
+  });
+
+  it('never retries without the guard when the installed parser rejects it', async () => {
+    const h = await createKilledDrainHarness();
+    h.state.overrideCoordinatorOutcome = createProcessOutcome({
+      exitCode: 1,
+      stderr: 'unknown option --drain-guard',
+    });
+    await expect(
+      h.executor.takeoverCoordinator(h.takeoverInput),
+    ).rejects.toThrow(/unknown option --drain-guard/);
+    expect(takeoverDispatches(h)).toBe(1);
+    expect(h.coordinatorCalls.mock.calls[0][0].argv.at(-2)).toBe(
+      '--drain-guard',
+    );
+    expect(await h.readAuthority()).toEqual(h.predecessor);
+  });
+
+  it.each(['live-pid', 'adopted', 'quiescent', 'generation'])(
+    'rechecks an unfenced CLOSED drain under the guest lock before takeover (%s)',
+    async (fault) => {
+      const h = await createKilledDrainHarness();
+      const locked = clone(h.killedStatus);
+      if (fault === 'live-pid') {
+        Object.assign(locked.systemd, { subState: 'start', mainPid: 5432 });
+      } else if (fault === 'adopted') {
+        locked.admission.version++;
+      } else if (fault === 'quiescent') {
+        locked.activation.phase = 'QUIESCENT';
+        locked.drainGeneration.recordVersion++;
+      } else {
+        locked.drainGeneration.selectionGeneration++;
+      }
+      h.state.lockedStatus = locked;
+      await expect(
+        h.executor.takeoverCoordinator(h.takeoverInput),
+      ).rejects.toThrow(
+        fault === 'live-pid'
+          ? /running or starting/
+          : /drain (changed|generation)/,
+      );
+      expect(h.withLockedStatus).toHaveBeenCalledTimes(1);
+      expect(h.takeover).not.toHaveBeenCalled();
+      expect(await h.readAuthority()).toEqual(h.predecessor);
+    },
+  );
+
+  it('only completes a half-finished legacy takeover after a restart attempt has stopped', async () => {
     const harness = await createKilledDrainHarness();
     // Simulate a crash after store.takeover committed but before store.release.
     const temporary = await harness.withStore(
@@ -887,7 +991,7 @@ describe('remote coordinator recovery of a source killed during its managed drai
         ).authority,
     );
     expect(temporary.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
-    harness.state.serviceStatus = {
+    harness.state.lockedStatus = {
       ...harness.drainingStatus,
       systemd: {
         ...harness.drainingStatus.systemd,
@@ -897,9 +1001,22 @@ describe('remote coordinator recovery of a source killed during its managed drai
       },
       runtime: { ...harness.killedStatus.runtime, status: 'STARTING' },
     };
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).rejects.toThrow(/read-only/);
+    expect(harness.takeover.mock.calls[0][0].access).toBe('replay');
+    expect(await harness.readAuthority()).toEqual(temporary);
+    harness.state.serviceStatus = harness.state.lockedStatus;
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).rejects.toThrow(/read-only/);
+    expect(await harness.readAuthority()).toEqual(temporary);
+    harness.state.lockedStatus = undefined;
+    harness.state.serviceStatus = harness.killedStatus;
     const receipt = await harness.executor.takeoverCoordinator(
       harness.takeoverInput,
     );
+    expect(harness.takeover.mock.calls.at(-1)?.[0].access).toBe('exclusive');
     expect(receipt).toMatchObject({
       applied: true,
       observedAuthority: harness.predecessor,

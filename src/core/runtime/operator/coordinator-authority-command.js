@@ -1067,9 +1067,9 @@ async function guardedTakeover(
   inspect,
   readLocked,
 ) {
-  const { validateDrainGuard } =
+  const { validateTakeoverGuard } =
     await import('../services/systemd-drain-fence.js');
-  const guard = validateDrainGuard(value);
+  const guard = validateTakeoverGuard(value);
   const { createSystemdUserServiceOperator } =
     await import('../services/systemd-user-service-manager.js');
   const {

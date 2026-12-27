@@ -31,7 +31,11 @@ import {
   validateSingleNodeRemoteServiceStatus,
 } from './single-node-remote-activation.js';
 import { inspectRetainedRollback } from './single-node-remote-rollback.js';
-import { drainRelease, identifyDrain } from './services/systemd-drain-fence.js';
+import {
+  drainRelease,
+  identifyDrain,
+  validateTakeoverGuard,
+} from './services/systemd-drain-fence.js';
 import {
   COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
   COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
@@ -702,16 +706,35 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       remoteArtifactPath,
       drainTarget !== null,
     );
-    const guard = transition?.drainFence
+    /** @type {import('./services/systemd-drain-fence.js').TakeoverGuard | undefined} */
+    let guard = transition?.drainFence
       ? {
           ...transition.drainFence,
           source: drainRelease(currentRelease.desired.artifact),
           target: drainRelease(drainTarget.artifact),
         }
       : undefined;
+    const legacyTakeover =
+      drainTarget !== null && predecessor !== null && !guard;
+    if (legacyTakeover && !status.drainGeneration)
+      throw new Error(
+        'Pending drain takeover requires a guard-capable installed source with managed close evidence. Preserve the journal and inspect the host.',
+      );
     let stopped = false;
     try {
       if (drainTarget !== null) {
+        // Legacy journals have no OPEN preflight. Pin only this exact managed
+        // close for a second check under A's service lock.
+        if (legacyTakeover) {
+          const close = status.drainGeneration.managedClose;
+          guard = validateTakeoverGuard({
+            source: drainRelease(currentRelease.desired.artifact),
+            target: drainRelease(drainTarget.artifact),
+            transitionId: close.transitionId,
+            admissionVersion: close.admissionVersion,
+            closedVersion: status.admission.version,
+          });
+        }
         validateSingleNodeRemoteDrainSource(
           status,
           currentRelease.desired,

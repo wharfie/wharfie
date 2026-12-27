@@ -111,8 +111,10 @@ writer held. New local writers are fenced through selection.
    `degraded` status doesn't show that. Neither does `OPEN` admission.
 2. Run the `deployment coordinator inspect` and `deployment coordinator takeover`
    commands above with the same deployment instance and data root. Use a
-   controller with this recovery support. The installed A must support
-   `service status --retained-transition` to prove which drain is pending.
+   controller with this recovery support. **The installed A must also support
+   guarded coordinator takeover**, even for a legacy pending drain.
+   `service status --retained-transition` can allow read-only inspection but
+   does not establish that A can enforce `--drain-guard`.
    If inspection shows no active authority, skip takeover.
 3. Choose how to finish. Takeover replaces the dead writer and nothing else: the
    controller intent, admission state and unfinished work are preserved.
@@ -148,8 +150,19 @@ For `OPEN`, the original selection and admission generations must still match,
 or the guest must prove retirement or a completed return to A for that exact
 request. A reopen needs the stored receipt tracing it back to the managed
 pause. A manual pause/resume cannot substitute. To continue after a return to
-A, B journals a fresh request before pausing again. Older pending journals
-without this proof still require a matching `QUIESCING` closed drain.
+A, B journals a fresh request before pausing again.
+
+Older pending journals without a saved generation require a matching
+`CLOSED` drain in `QUIESCING`. The controller pins the observed managed close
+and current admission version. A rechecks them, the selection and source
+liveness under its service lock. If A lacks the generation evidence or
+rejects `--drain-guard`, stop. Preserve the journal, inspection and request
+IDs. Check the selected release, service and ownership on the original
+host. If A has recovered, use normal `deployment recover`; if a dead writer
+still holds authority, escalate for host-level recovery with the evidence
+intact. Do not substitute another executable, edit the journal or retry an
+unguarded takeover. For future drains, upgrade a settled, idle deployment
+to a guard-capable release first, without `--drain`.
 
 If someone paused admission independently after preflight or after A reopened,
 run A's `deployment recover`. Wharfie can clear the superseded request only
@@ -172,6 +185,10 @@ systemd can restart A as soon as takeover releases the authority, sometimes
 before the receipt arrives. Repeating that takeover with the original inspection
 and IDs is still safe. It returns the original receipt and leaves the new
 resident alone.
+If only the temporary takeover committed, a live or starting A cannot
+complete its release. Keep the original inspection and IDs; retry only
+after confirming the writer has stopped. A live replay is read-only and
+requires both completed receipts.
 
 The pending-drain exception only covers the exact selected A. If B is already
 open, use B's `deployment recover` to settle it. If B dies holding authority
