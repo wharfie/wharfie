@@ -314,6 +314,157 @@ const SECOND_STEP = Object.freeze({
 
 for (const adapter of getAdapterMatrix()) {
   describe(`${adapter.name} execution-ledger workflow lifecycle`, () => {
+    test('consumes an admitted timer once when its selected output and metadata cannot fit', async () => {
+      const { db, cleanup } = await adapter.create();
+      const runId = workflowRunId(`${adapter.name}-large-timer-successor`);
+      const tableName = 'execution-ledger-workflow-large-timer-successor';
+      try {
+        const ledger = createExecutionLedger({ db, tableName });
+        const request = {
+          ...workflowRun(runId, [
+            FIRST_STEP,
+            { id: 'pause', kind: 'timer', delayMs: 10 },
+            SECOND_STEP,
+          ]),
+          callerMetadata: { note: 'm'.repeat(100 * 1024) },
+        };
+        const created = await ledger.createWorkflowRun(request);
+        const { started } = await claimAndStartWorkflowActivity(
+          ledger,
+          created,
+          'large-timer-successor',
+          CREATED_AT + 1,
+        );
+        const success = await ledger.commitVerifiedWorkflowActivityTerminal({
+          runId,
+          invocationId: started.invocation.invocationId,
+          cursor: cursorGuard(started.workflowCursor),
+          attemptId: started.attempt.attemptId,
+          fencingToken: started.attempt.fencingToken,
+          generation: started.attempt.generation,
+          expectedVersion: started.run.version,
+          transitionId: 'large-timer-successor-success',
+          evidence: completedEvidence(started.startFrame, {
+            // Six bytes per escaped NUL: 900 KiB on the wire.
+            blob: '\u0000'.repeat(150 * 1024),
+          }),
+          actor: ACTOR,
+          observedAt: CREATED_AT + 3,
+        });
+        const { timerId, dueAt } = success.nextTimer;
+        const fire = { runId, timerId, actor: ACTOR, observedAt: dueAt };
+        const resumed = createExecutionLedger({ db, tableName });
+        await expect(
+          resumed.fireWorkflowTimer({ ...fire, observedAt: dueAt - 1 }),
+        ).resolves.toMatchObject({ outcome: 'not-due' });
+        const fired = await resumed.fireWorkflowTimer(fire);
+        expect(fired).toMatchObject({
+          applied: true,
+          outcome: 'fired',
+          run: { status: RunStatus.FAILED, version: 5 },
+          timer: { status: 'FIRED', timerId, firedAt: dueAt },
+          workflowCursor: { disposition: 'TIMER_SUCCESSOR_FAILED', timerId },
+        });
+        expect(fired.nextInvocation).toBeUndefined();
+        await expect(
+          ledger.fireWorkflowTimer({ ...fire, observedAt: dueAt + 10 }),
+        ).resolves.toMatchObject({ ...fired, applied: false });
+        await expect(
+          ledger.fireWorkflowTimer({
+            ...fire,
+            actor: { ...ACTOR, id: 'other' },
+          }),
+        ).rejects.toBeInstanceOf(ExecutionLedgerTransitionConflictError);
+        await expect(ledger.createWorkflowRun(request)).resolves.toMatchObject({
+          applied: false,
+          run: fired.run,
+          timer: fired.timer,
+        });
+        await expect(
+          ledger.requestWorkflowRunCancellation({
+            ...fire,
+            cursor: cursorGuard(success.workflowCursor),
+            expectedVersion: success.run.version,
+            expectedTimerVersion: success.nextTimer.version,
+            transitionId: 'late-cancel',
+            requestId: 'late-cancel',
+            reason: {
+              code: 'cancel',
+              name: 'Cancel',
+              message: 'Cancel',
+              details: {},
+            },
+          }),
+        ).resolves.toMatchObject({
+          applied: false,
+          outcome: 'terminal-authoritative',
+          run: fired.run,
+        });
+        const view = await ledger.rebuildRun(runId);
+        expect(view?.invocations).toHaveLength(1);
+        expect(view?.attempts).toHaveLength(1);
+        expect(view?.events).toHaveLength(5);
+        await expect(listReadyWork(ledger)).resolves.toEqual({ items: [] });
+        await expect(
+          ledger.readRunOutput({ appId: APP_ID, runId }),
+        ).resolves.toMatchObject({
+          snapshot: { status: RunStatus.FAILED },
+          outputs: [
+            { stepId: 'produce' },
+            { stepId: 'pause', value: { firedAt: dueAt } },
+          ],
+          terminal: {
+            type: 'failed',
+            error: {
+              code: 'workflow-timer-successor-failed',
+              details: { stepId: 'consume' },
+            },
+          },
+        });
+      } finally {
+        await cleanup();
+      }
+    }, 30_000);
+
+    test('a successor timer beyond safe time cannot strand its predecessor', async () => {
+      const { db, cleanup } = await adapter.create();
+      const runId = workflowRunId(`${adapter.name}-overflow-timer-successor`);
+      try {
+        const ledger = createExecutionLedger({
+          db,
+          tableName: 'timer-overflow',
+        });
+        const created = await ledger.createWorkflowRun(
+          workflowRun(runId, [
+            { id: 'pause', kind: 'timer', delayMs: 1 },
+            { id: 'later', kind: 'timer', delayMs: Number.MAX_SAFE_INTEGER },
+          ]),
+        );
+        await expect(
+          ledger.fireWorkflowTimer({
+            runId,
+            timerId: created.timer.timerId,
+            actor: ACTOR,
+            observedAt: created.timer.dueAt,
+          }),
+        ).resolves.toMatchObject({
+          applied: true,
+          run: { status: RunStatus.FAILED },
+        });
+        await expect(
+          ledger.readRunOutput({ appId: APP_ID, runId }),
+        ).resolves.toMatchObject({
+          terminal: {
+            type: 'failed',
+            error: { message: expect.stringContaining('due time') },
+          },
+        });
+        await expect(listReadyWork(ledger)).resolves.toEqual({ items: [] });
+      } finally {
+        await cleanup();
+      }
+    });
+
     test.each([
       {
         label: 'reserved-activity',

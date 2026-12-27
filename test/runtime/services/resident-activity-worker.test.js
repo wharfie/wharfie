@@ -3,7 +3,12 @@
 
 import { describe, expect, it, jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
+import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
+import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
 import {
   localActivityWorkerGuard,
   WorkerTerminationUnconfirmed,
@@ -14,8 +19,10 @@ import {
   ExecutionLedgerConflictError,
   InvocationStatus,
   RunStatus,
+  createExecutionLedger,
 } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import {
+  WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES,
   WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
   WORKFLOW_PLAN_PAYLOAD_KIND,
   WorkflowCursorDisposition,
@@ -1415,6 +1422,93 @@ describe('resident activity worker', () => {
     expect(runActivity).not.toHaveBeenCalled();
     expect(runWorkflowActivity).not.toHaveBeenCalled();
   });
+
+  it('fires past an oversized timer successor and dispatches the next run at the exact request limit', async () => {
+    const literal = 'é'.repeat(1024);
+    const steps = [
+      { id: 'pause', kind: 'timer', delayMs: 1 },
+      {
+        id: 'send',
+        kind: 'activity',
+        activity: WORKFLOW_ACTIVITY_ID,
+        input: { kind: 'literal', value: literal },
+      },
+    ];
+    const execution = makeEmbeddedExecution(steps);
+    const harness = makeHarness(execution);
+    const { appId, revisionId } = harness;
+    const root = mkdtempSync(join(tmpdir(), 'wharfie-timer-isolation-'));
+    const db = createVanillaDB({ path: join(root, 'control') });
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName: 'resident-timer',
+        payloadStore: createLocalExecutionPayloadStore({
+          path: join(root, 'payloads'),
+          storeId: 'resident-timer',
+        }),
+      });
+      const room =
+        WORKFLOW_ACTIVITY_REQUEST_MAX_BYTES -
+        Buffer.byteLength(
+          JSON.stringify({ input: literal, callerMetadata: { note: '' } }),
+        );
+      /** @param {number} excess */
+      const start = async (excess) => {
+        const runId = createWorkflowRunId({
+          appId,
+          idempotencyKey: `timer-${excess}`,
+        });
+        await ledger.createWorkflowRun({
+          appId,
+          runId,
+          revisionId,
+          workflowId: WORKFLOW_ID,
+          definition: { steps },
+          input: null,
+          callerMetadata: {
+            note:
+              '\u0000'.repeat(Math.floor(room / 6)) +
+              'x'.repeat((room % 6) + excess),
+          },
+          transitionId: `create-${runId}`,
+          observedAt: 100 - excess,
+        });
+        return runId;
+      };
+      const invalid = await start(1);
+      const valid = await start(0);
+      const controller = new AbortController();
+      const dispatch = jest.fn(
+        async (/** @type {RunWorkflowActivityOptions} */ _options) =>
+          controller.abort(),
+      );
+      await expect(
+        runResidentActivityWorker({
+          ledger,
+          execution,
+          controlContext: harness.controlContext,
+          owner: harness.owner,
+          createCommandServer: harness.createCommandServer,
+          signal: controller.signal,
+          runWorkflowActivity: asRunWorkflowActivity(dispatch),
+        }),
+      ).resolves.toEqual({ processed: 3 });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch).toHaveBeenCalledWith(
+        expect.objectContaining({ runId: valid }),
+      );
+      await expect(ledger.rebuildRun(invalid)).resolves.toMatchObject({
+        run: { status: RunStatus.FAILED },
+        invocations: [],
+        attempts: [],
+        timers: [{ status: 'FIRED' }],
+      });
+    } finally {
+      await db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('reloads ready work after a concurrent timer authority conflict', async () => {
     const stepId = 'pause';

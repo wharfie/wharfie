@@ -55,6 +55,11 @@ const SIGNAL_CURSOR_CONTRACTS = Object.freeze({
     activationKey: 'invocationId',
     activationKind: 'terminal',
   }),
+  [WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED]: Object.freeze({
+    runStatus: RunStatus.FAILED,
+    activationKey: 'timerId',
+    activationKind: 'terminal',
+  }),
   [WorkflowCursorDisposition.PROTOCOL_FAILED]: Object.freeze({
     runStatus: RunStatus.FAILED,
     activationKey: 'invocationId',

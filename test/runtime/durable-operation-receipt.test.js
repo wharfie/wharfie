@@ -214,7 +214,7 @@ function waitingWorkflowStartResult(kind) {
 
 /**
  * @param {'activity'|'timer'|'signal'} kind - Retained terminal activation.
- * @param {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'} disposition - Terminal cursor state.
+ * @param {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'|'TIMER_SUCCESSOR_FAILED'} disposition - Terminal cursor state.
  * @param {string} activationStatus - Retained activation lifecycle state.
  * @returns {Record<string, any>} - Complete terminal workflow replay result.
  */
@@ -616,6 +616,7 @@ describe('durable operation receipt contract', () => {
   it.each([
     ['activity', 'COMPLETED', 'COMPLETED'],
     ['timer', 'COMPLETED', 'FIRED'],
+    ['timer', 'TIMER_SUCCESSOR_FAILED', 'FIRED'],
     ['signal', 'COMPLETED', 'CONSUMED'],
     ['activity', 'FAILED', 'FAILED'],
     ['activity', 'PROTOCOL_FAILED', 'FAILED'],
@@ -629,7 +630,7 @@ describe('durable operation receipt contract', () => {
       const receipt = createDurableWorkflowStartReceipt(
         terminalWorkflowStartResult(
           /** @type {'activity'|'timer'|'signal'} */ (kind),
-          /** @type {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'} */ (
+          /** @type {'CANCELLED'|'COMPLETED'|'FAILED'|'PROTOCOL_FAILED'|'TIMER_SUCCESSOR_FAILED'} */ (
             disposition
           ),
           activationStatus,
