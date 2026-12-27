@@ -588,7 +588,12 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         );
       }
     }
-    if (current === null || current.authorityId === predecessor?.authorityId) {
+    if (
+      predecessor === null ||
+      current === null ||
+      current.authorityId === predecessor.authorityId ||
+      current.epoch <= predecessor.epoch
+    ) {
       throw new Error(
         'Remote coordinator operation was not attempted: the source of the pending drain is running or starting. If systemd keeps restarting a crashed source, repeat the same command.',
       );
@@ -624,7 +629,9 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       ? getSingleNodeDeploymentReleaseTransition(journal)
       : null;
     const drainTarget =
-      transition?.kind === 'update' && transition.drain === true
+      transition?.kind === 'update' &&
+      transition.drain === true &&
+      transition.target.activation === null
         ? transition.target.desired
         : null;
     if (transition !== null && drainTarget === null) {
@@ -670,7 +677,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         'Remote application execution could not verify durable service status.',
       );
     }
-    let stopped;
+    let stopped = false;
     try {
       const status = decodeJsonObject(
         serviceOutcome.stdout,
@@ -683,13 +690,13 @@ export function createSingleNodeRemoteExecutor(dependencies) {
           currentRelease.desired,
           drainTarget,
         );
+        stopped = isSingleNodeRemoteResidentStopped(status);
       } else {
         const validateStatus = coordinator
           ? validateSingleNodeRemoteServiceIdentity
           : validateSingleNodeRemoteServiceStatus;
         validateStatus(status, currentRelease.desired);
       }
-      stopped = isSingleNodeRemoteResidentStopped(status);
     } catch {
       throw new Error(
         drainTarget !== null

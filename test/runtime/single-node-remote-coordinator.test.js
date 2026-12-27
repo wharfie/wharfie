@@ -23,6 +23,7 @@ import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../src/core/runtime/sing
 import {
   getSingleNodeDeploymentCurrentRelease,
   prepareSingleNodeDeploymentReleaseUpdate,
+  recordSingleNodeDeploymentActivation,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeRemoteExecutor } from '../../src/core/runtime/single-node-remote-exec.js';
 import {
@@ -31,6 +32,7 @@ import {
   takeoverCoordinatorAuthority,
 } from '../../src/core/runtime/operator/coordinator-authority-command.js';
 import {
+  activationEvidence,
   createHealthySingleNodeServiceStatus,
   createProcessOutcome,
   createSingleNodeStatusActiveJournal,
@@ -764,6 +766,11 @@ describe('remote coordinator recovery of a source killed during its managed drai
   it.each([
     { state: 'waiting to restart', systemd: {}, runtime: {} },
     {
+      state: 'queued to restart',
+      systemd: { subState: 'auto-restart-queued' },
+      runtime: {},
+    },
+    {
       state: 'between failed restarts',
       systemd: { result: 'exit-code' },
       runtime: { status: 'STOPPED', ownerKind: undefined, currentOwner: false },
@@ -864,6 +871,85 @@ describe('remote coordinator recovery of a source killed during its managed drai
     expect(await harness.readAuthority()).toEqual(fresh);
   });
 
+  it('completes a half-finished takeover release if systemd is mid-restart on retry', async () => {
+    const harness = await createKilledDrainHarness();
+    // Simulate a crash after store.takeover committed but before store.release.
+    const temporary = await harness.withStore(
+      async (store) =>
+        (
+          await store.takeover({
+            appId: harness.appId,
+            coordinatorId: SUCCESSOR_ID,
+            requestId: REQUEST_ID,
+            observedAuthority: harness.predecessor,
+            confirmAuthorityReplacement: true,
+          })
+        ).authority,
+    );
+    expect(temporary.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
+    harness.state.serviceStatus = {
+      ...harness.drainingStatus,
+      systemd: {
+        ...harness.drainingStatus.systemd,
+        activeState: 'activating',
+        subState: 'start',
+        mainPid: 5432,
+      },
+      runtime: { ...harness.killedStatus.runtime, status: 'STARTING' },
+    };
+    const receipt = await harness.executor.takeoverCoordinator(
+      harness.takeoverInput,
+    );
+    expect(receipt).toMatchObject({
+      applied: true,
+      observedAuthority: harness.predecessor,
+      takeoverAuthority: temporary,
+      resultAuthority: {
+        epoch: temporary.epoch,
+        status: CoordinatorAuthorityStatus.RELEASED,
+      },
+    });
+    expect(await harness.readAuthority()).toEqual(receipt.resultAuthority);
+  });
+
+  it('refuses a live-source comparison whose reported epoch did not advance past the predecessor', async () => {
+    const harness = await createKilledDrainHarness();
+    harness.state.serviceStatus = harness.drainingStatus;
+    const altRoot = mkdtempSync(
+      path.join(os.tmpdir(), 'wharfie-coordinator-same-epoch-'),
+    );
+    roots.push(altRoot);
+    const altDb = await createControlDBClient('vanilla', { path: altRoot });
+    let sameEpoch;
+    try {
+      sameEpoch = (
+        await createCoordinatorAuthority({
+          db: altDb,
+          tableName: TABLE_NAME,
+        }).acquire({
+          appId: harness.appId,
+          coordinatorId: 'reseeded-source',
+          requestId: 'reseeded-source-acquire',
+          observedAt: 10,
+        })
+      ).authority;
+    } finally {
+      await altDb.close();
+    }
+    expect(sameEpoch.epoch).toBe(harness.predecessor.epoch);
+    expect(sameEpoch.authorityId).not.toBe(harness.predecessor.authorityId);
+    harness.state.overrideCoordinatorOutcome = createProcessOutcome({
+      stdout: JSON.stringify(
+        createCoordinatorAuthorityInspectionDocument(harness.appId, sameEpoch),
+      ),
+    });
+    await expect(
+      harness.executor.takeoverCoordinator(harness.takeoverInput),
+    ).rejects.toThrow(/running or starting/);
+    expect(takeoverDispatches(harness)).toBe(0);
+    expect(await harness.readAuthority()).toEqual(harness.predecessor);
+  });
+
   it.each([
     { state: 'running', systemd: { mainPid: 4321 }, runtime: {} },
     {
@@ -882,6 +968,16 @@ describe('remote coordinator recovery of a source killed during its managed drai
       runtime: { session: 'absent' },
     },
     {
+      state: 'inactive with an ambiguous substate',
+      systemd: { activeState: 'inactive', subState: 'unknown' },
+      runtime: { session: 'absent' },
+    },
+    {
+      state: 'failed with an ambiguous substate',
+      systemd: { activeState: 'failed', subState: 'stop-sigkill' },
+      runtime: { session: 'absent' },
+    },
+    {
       state: 'answering without a systemd process',
       systemd: { activeState: 'inactive', subState: 'dead' },
       runtime: {},
@@ -890,6 +986,31 @@ describe('remote coordinator recovery of a source killed during its managed drai
       state: 'in an unknown session',
       systemd: { activeState: 'inactive', subState: 'dead' },
       runtime: { session: 'unknown' },
+    },
+    {
+      state: 'held by a manual writer',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: { ownerKind: 'manual', session: 'manual' },
+    },
+    {
+      state: 'claiming manual ownership with an absent session',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: { ownerKind: 'manual', session: 'absent' },
+    },
+    {
+      state: 'reporting an unknown lifecycle status',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: { status: 'UNKNOWN', session: 'absent' },
+    },
+    {
+      state: 'reporting an unavailable lifecycle status',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: { status: 'UNAVAILABLE', session: 'absent' },
+    },
+    {
+      state: 'reporting a live process ID with an absent session',
+      systemd: { activeState: 'inactive', subState: 'dead' },
+      runtime: { session: 'absent', processId: 4321 },
     },
     {
       state: 'missing its process evidence',
@@ -1053,6 +1174,53 @@ describe('remote coordinator recovery of a source killed during its managed drai
         },
       ],
       [
+        'post-selection target state',
+        (status, target) => {
+          status.activation.phase = 'SELECTED';
+          status.activation.selected = target;
+        },
+      ],
+      [
+        'post-selection activating state',
+        (status, target) => {
+          status.activation.phase = 'ACTIVATING';
+          status.activation.selected = target;
+        },
+      ],
+      [
+        'source restoration quiescing',
+        (status, target) => {
+          const source = status.activation.selected;
+          status.activation.selected = target;
+          status.activation.desired = source;
+        },
+      ],
+      [
+        'contradictory healthy status during drain',
+        (status) => {
+          status.health = 'healthy';
+        },
+      ],
+      [
+        'unknown convergence disposition',
+        (status) => {
+          status.desiredConvergence.disposition = 'unknown';
+          status.desiredConvergence.basis = null;
+        },
+      ],
+      [
+        'a next transition while quiescing',
+        (status) => {
+          status.retainedTransition.next = status.retainedTransition.pending;
+        },
+      ],
+      [
+        'a transition already recorded as last',
+        (status) => {
+          status.retainedTransition.last = status.retainedTransition.pending;
+        },
+      ],
+      [
         'a rollback transition',
         (status) => {
           status.activation.action = 'rollback';
@@ -1159,6 +1327,24 @@ describe('remote coordinator recovery of a source killed during its managed drai
     const journal = prepareSingleNodeDeploymentReleaseUpdate(
       harness.journal,
       harness.target,
+    );
+    await expect(
+      harness.executor.inspectCoordinator({ ...harness.input, journal }),
+    ).rejects.toThrow(/settled deployment release/);
+    await expect(
+      harness.executor.takeoverCoordinator({
+        ...harness.takeoverInput,
+        journal,
+      }),
+    ).rejects.toThrow(/settled deployment release/);
+    expect(harness.readIdentity).not.toHaveBeenCalled();
+  });
+
+  it('refuses a pending drain journal whose target activation is already recorded before SSH', async () => {
+    const harness = await createKilledDrainHarness();
+    const journal = recordSingleNodeDeploymentActivation(
+      harness.input.journal,
+      activationEvidence({ ...harness.fixture, desired: harness.target }),
     );
     await expect(
       harness.executor.inspectCoordinator({ ...harness.input, journal }),

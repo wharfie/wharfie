@@ -891,6 +891,7 @@ export function validateSingleNodeRemoteDrainSource(status, source, target) {
   const identity = proveInstalledRelease(status, source, source, target);
   const { admission, retainedTransition } = status;
   if (
+    status.health !== 'degraded' ||
     !isObject(admission) ||
     admission.state !== 'CLOSED' ||
     !Number.isSafeInteger(admission.version) ||
@@ -899,8 +900,10 @@ export function validateSingleNodeRemoteDrainSource(status, source, target) {
     !isObject(admission.drain) ||
     !isDesiredRelease(admission.drain.target, target) ||
     !isObject(retainedTransition) ||
+    retainedTransition.next !== null ||
     retainedTransition.pending !== admission.drain.transitionId ||
-    status.desiredConvergence.disposition === 'authorized'
+    retainedTransition.last === admission.drain.transitionId ||
+    status.desiredConvergence.disposition !== 'conflict'
   ) {
     throw new Error(
       'Remote service status did not prove the exact pending managed drain.',
@@ -922,11 +925,17 @@ export function validateSingleNodeRemoteDrainSource(status, source, target) {
  */
 export function isSingleNodeRemoteResidentStopped({ systemd, runtime }) {
   return (
+    isObject(systemd) &&
+    isObject(runtime) &&
     systemd.mainPid === 0 &&
-    (['inactive', 'failed'].includes(systemd.activeState) ||
+    ((systemd.activeState === 'inactive' && systemd.subState === 'dead') ||
+      (systemd.activeState === 'failed' && systemd.subState === 'failed') ||
       (systemd.activeState === 'activating' &&
         ['auto-restart', 'auto-restart-queued'].includes(systemd.subState))) &&
-    runtime.session === 'absent'
+    runtime.session === 'absent' &&
+    ['STARTING', 'READY', 'STOPPING', 'STOPPED'].includes(runtime.status) &&
+    (runtime.ownerKind === undefined || runtime.ownerKind === 'resident') &&
+    runtime.processId === undefined
   );
 }
 
