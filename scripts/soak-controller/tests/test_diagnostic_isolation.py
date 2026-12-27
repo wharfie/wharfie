@@ -174,6 +174,105 @@ class DiagnosticIsolationTests(unittest.TestCase):
         operator.remote_json, operator.aws = remote, Mock(side_effect=aws)
         return operator
 
+    def campaign_operator(self):
+        operator = self.operator_fixture(None)
+        def remote(suffix, optional=False):
+            data = self.client.objects.get('fixture-campaign/' + suffix)
+            if data is None:
+                if optional:
+                    return None
+                raise ops.AwsError('s3api', 'get-object', 254)
+            return json.loads(data)
+        def download(service, action, request, **options):
+            self.assertEqual((service, action), ('s3api', 'get-object'))
+            Path(options['extra'][0]).write_bytes(self.client.objects[request['Key']])
+            return {}
+        operator.remote_json, operator.aws = remote, download
+        return operator
+
+    def refused_soak(self):
+        self.campaign.deadline = time.time() + 72 * 3600
+        with patch.object(self.campaign, 'invoke') as invoke:
+            result = self.campaign.run_one(self.label)
+        invoke.assert_not_called()
+        self.assertIs(result['neverLaunched'], True)
+        self.assertEqual(result['status'], 'failed')
+        self.assertNotIn('proofExported', result)
+        self.assertEqual(self.campaign.finish(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        return self.campaign_operator()
+
+    def test_prelaunch_refusal_survives_replay_and_allows_audited_teardown(self):
+        operator = self.refused_soak()
+        replay = supervisor.Campaign(self.config, self.campaign.evidence, None, creator=False)
+        with patch.object(replay, 'invoke') as invoke:
+            self.assertEqual(replay.run(), 0)
+            with self.assertRaisesRegex(RuntimeError, 'repair-requires-launched-run'):
+                replay.repair_cleanup(self.label)
+        replay.diagnostic_thread.join(2)
+        invoke.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        self.assertEqual(ops.read_json(self.root / 'collection.json')['files'], [])
+        self.assertEqual(replay.state['status'], 'failed')
+        operator.delete_controller.assert_called_once_with()
+
+    def test_credential_refusal_still_collects_and_audits_the_launched_rehearsal(self):
+        self.config.update(controllerIpv4='192.0.2.15', sourceCommit='b' * 40)
+        label = 'rehearsal-aws'
+        run_dir = supervisor.safe_relative_run(label)
+        run_dir.mkdir(parents=True)
+        for name, value in absence_files('aws').items():
+            supervisor.atomic_json(run_dir / name, value)
+        supervisor.atomic_json(run_dir / 'soak-progress.json', {'complete': True})
+        self.campaign.token_source = Mock(side_effect=TimeoutError('private failure'))
+        with patch.object(supervisor.subprocess, 'Popen') as popen:
+            self.assertEqual(self.campaign.run(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        popen.assert_not_called()
+        summary = self.campaign.state
+        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['runs'][label]['status'], 'passed')
+        self.assertIs(summary['runs']['rehearsal-hetzner']['neverLaunched'], True)
+        self.assertNotIn('private failure', json.dumps(summary))
+        operator = self.campaign_operator()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        operator.delete_controller.assert_called_once_with()
+        (self.root / 'collected' / label / 'retirement.json').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'independent-guest-audit-not-absent'):
+            operator.teardown()
+        operator.delete_controller.assert_called_once_with()
+
+    def test_missing_export_needs_exact_uncontradicted_prelaunch_evidence(self):
+        operator = self.refused_soak()
+        key = 'fixture-campaign/supervisor.json'
+        original = self.client.objects[key]
+        for change in (None, {'neverLaunched': 1}, {'provider': 'hetzner'}, {'label': 'rehearsal-aws'},
+                       {'status': 'passed'}, {'proofExported': True}, {'observerExitCode': 1},
+                       {'manualInventoryRequired': True}, {'failureReason': 'outcome-not-saved'}):
+            with self.subTest(change=change):
+                summary = json.loads(original)
+                outcome = summary['runs'][self.label]
+                if change is None:
+                    outcome.pop('neverLaunched')
+                else:
+                    outcome.update(change)
+                self.client.objects[key] = json.dumps(summary).encode()
+                with self.assertRaises((ops.Refusal, ops.AwsError)):
+                    operator.collect()
+                self.assertFalse((self.root / 'collection.json').exists())
+        self.client.objects[key] = original
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        self.client.objects['fixture-campaign/runs/soak-aws/run.json'] = b'{}'
+        for action in (operator.collect, operator.teardown):
+            with self.assertRaisesRegex(RuntimeError, 'conflicting-never-launched-evidence'):
+                action()
+        operator.delete_controller.assert_not_called()
+
     def test_missing_failed_or_foreign_optional_diagnostics_do_not_block_collect_or_teardown(self):
         for diagnostics in (None, OSError('fixture-download-failure'), {'campaignId': 'foreign'}):
             with self.subTest(diagnostics=type(diagnostics).__name__):

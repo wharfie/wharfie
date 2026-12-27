@@ -323,9 +323,14 @@ def install_signal_handlers():
 
 class CampaignStopped(RuntimeError):
     """A campaign stop or deadline ended a run; `cause` is a fixed string."""
-    def __init__(self, message, cause):
+    def __init__(self, message, cause, before_spawn=False):
         super().__init__(message)
         self.cause = cause
+        self.before_spawn = before_spawn
+
+
+class LaunchCredentialsUnavailable(RuntimeError):
+    """A Hetzner lookup failed before the initial Popen was attempted."""
 
 
 class CampaignTimeRefused(RuntimeError):
@@ -545,6 +550,28 @@ def cleanup_settled(outcome):
     """Guest cleanup is finished: verified absent, or proven never created."""
     return (not outcome.get('manualInventoryRequired')
             and (outcome.get('cleanupVerifiedAbsent') is True or outcome.get('neverCreated') is True))
+
+
+def never_launched_evidence(label, outcome):
+    """Exact supervisor refusal, not a conclusion drawn from missing files.
+
+    No observer, cleanup or export fields can coexist with this disposition.
+    Only the initial launch path can write it, never replay or repair.
+    """
+    if (label not in LABELS or outcome.get('neverLaunched') is not True
+            or outcome.get('label') != label or outcome.get('provider') != label.split('-')[-1]
+            or outcome.get('status') != 'failed'):
+        return False
+    fields = {'label', 'provider', 'status', 'neverLaunched', 'failureType'}
+    if outcome.get('failureType') == 'CampaignStopped':
+        return (set(outcome) == fields | {'stopReason'}
+                and outcome['stopReason'] in (*SIGNAL_CAUSES.values(), 'full-build-start-deadline',
+                                              'campaign-deadline', 'campaign-stop'))
+    if outcome.get('failureType') == 'CampaignTimeRefused':
+        return (set(outcome) == fields | {'failureReason'} and label.startswith('soak-')
+                and outcome['failureReason'] == 'insufficient-campaign-time-for-full-soak-and-final-teardown')
+    return (set(outcome) == fields and label.endswith('-hetzner')
+            and outcome['failureType'] == 'LaunchCredentialsUnavailable')
 
 
 def recovery_archive(run_dir, destination):
@@ -960,11 +987,18 @@ class Campaign:
                 logger.addHandler(handler)
         except Exception:
             logger = None
-        environment = provider_environment(provider, self.token_for(provider))
+        try:
+            token = self.token_for(provider)
+        except Exception:
+            if provider == 'hetzner' and '--output-dir' in arguments and not cleanup:
+                raise LaunchCredentialsUnavailable('launch-token-unavailable') from None
+            raise
+        environment = provider_environment(provider, token)
         # The only gate on new work, checked after any blocking lookup and
         # immediately before the spawn: only the creator, with no stop seen.
         if not cleanup and (not self.creator or stop_observed()):
-            raise CampaignStopped('run-launch-refused', stop_cause() if stop_observed() else 'supervisor-restarted')
+            raise CampaignStopped('run-launch-refused', stop_cause() if stop_observed() else 'supervisor-restarted',
+                                  before_spawn=True)
         if cleanup:
             # State fsync, logger setup and credentials can all block. Only
             # explicit operator repair can run after the one-shot stop has
@@ -1099,18 +1133,25 @@ class Campaign:
                 return self.settle(label, dict(previous))
             return previous
         outcome = {'provider': provider, 'label': label, 'status': 'failed'}
+        fresh = False
         try:
+            existing = path_present(run_dir)
+            fresh = self.creator and not existing
             if stop_observed() or time.time() >= self.deadline:
-                raise CampaignStopped('campaign-stop-before-run', self.campaign_cause())
-            if not run_dir.exists():
+                raise CampaignStopped('campaign-stop-before-run', self.campaign_cause(), before_spawn=True)
+            if not existing:
                 if label.startswith('soak-') and time.time() + self.soak_hours * 3600 + FINAL_OBSERVATION_MARGIN > self.deadline:
                     raise CampaignTimeRefused('insufficient-campaign-time-for-full-soak-and-final-teardown')
                 placement = ['--region', 'us-east-2'] if provider == 'aws' else ['--location', 'fsn1']
+                # A crash around Popen must leave an uncertain outcome even
+                # if the runner never managed to write its first receipt.
+                self.put_outcome(label, dict(outcome, failureReason='launch-outcome-unknown'))
                 code = self.invoke(label, ['--provider', provider, *placement,
                     '--allow-ssh-from', self.config['controllerIpv4'] + '/32',
                     '--soak-hours', '0.25' if label.startswith('rehearsal-') else str(self.soak_hours),
                     '--artifact-dir', CANDIDATE, '--expected-commit', self.config['sourceCommit'],
                     '--output-dir', str(run_dir), '--step'])
+                fresh = False
                 self.note_termination(label, code, outcome)
             else:
                 # Never create a replacement when a response or process was lost.
@@ -1146,6 +1187,10 @@ class Campaign:
                 # A fixed reason, never a raw exception string.
                 outcome['failureReason'] = str(error)
                 self.event(label, 'campaign-time-refused', reason=str(error), deadline=self.deadline)
+            refused = (isinstance(error, (CampaignTimeRefused, LaunchCredentialsUnavailable))
+                       or isinstance(error, CampaignStopped) and error.before_spawn)
+            if fresh and refused and not path_present(run_dir):
+                outcome['neverLaunched'] = True
         finally:
             outcome = self.settle(label, outcome)
         return outcome
@@ -1162,17 +1207,20 @@ class Campaign:
             self.save()
 
     def unsettled(self, label):
-        # The runner creates the run directory before any provider work, so a
-        # run without one has nothing to clean up or export.
-        if not safe_relative_run(label).exists():
-            return False
         outcome = self.state['runs'][label]
+        if 'neverLaunched' in outcome:
+            return not never_launched_evidence(label, outcome) or path_present(safe_relative_run(label))
         return not (cleanup_settled(outcome) and outcome.get('proofExported'))
 
     def cleanup_attempt(self, label):
         """One cleanup attempt, counted against the cap and saved locally first."""
         outcome = dict(self.state['runs'][label])
         run_dir = safe_relative_run(label)
+        if 'neverLaunched' in outcome and path_present(run_dir):
+            # A directory contradicts the refusal. Require normal settlement.
+            outcome.pop('neverLaunched')
+            outcome.update(status='failed', proofExported=False)
+            self.put_outcome(label, outcome)
         if not run_dir.exists() or cleanup_settled(outcome):
             return
         try:
@@ -1375,7 +1423,7 @@ class Campaign:
         pending = []
         for label in LABELS:
             if label not in self.state['runs']:
-                if not safe_relative_run(label).exists():
+                if not path_present(safe_relative_run(label)):
                     continue
                 outcome = {'provider': label.split('-')[-1], 'label': label, 'status': 'failed',
                            'failureReason': 'outcome-not-saved'}
@@ -1400,7 +1448,8 @@ class Campaign:
         required = set(LABELS)
         passed = set(self.state['runs']) == required and all(
             x.get('status') == 'passed' and x.get('complete') and x.get('cleanupVerifiedAbsent')
-            and not x.get('manualInventoryRequired') and x.get('proofExported') for x in self.state['runs'].values())
+            and 'neverLaunched' not in x and not x.get('manualInventoryRequired') and x.get('proofExported')
+            for x in self.state['runs'].values())
         if 'finishedAt' in self.state:
             # A restarted supervisor keeps the first terminal time, status and
             # stopReason, even a null one; its own signals go to diagnostics.
@@ -1427,6 +1476,8 @@ class Campaign:
         outcome = dict(self.state['runs'][label])
         if outcome.get('status') != 'failed' or self.state.get('status') != 'failed':
             raise RuntimeError('repair-requires-terminal-failed-proof')
+        if 'neverLaunched' in outcome or not path_present(run_dir):
+            raise RuntimeError('repair-requires-launched-run')
         if outcome.get('manualCleanupAttempts', 0) >= 32:
             raise RuntimeError('manual-cleanup-report-limit')
         outcome['manualCleanupAttempts'] = outcome.get('manualCleanupAttempts', 0) + 1

@@ -19,7 +19,8 @@ import time
 from datetime import datetime, timezone
 
 from template import render, runtime_bundle, RUNTIME_FILES
-from supervisor import (atomic_json, read_json, LABELS, MAX_JSON, never_created_evidence, soak_hours,
+from supervisor import (atomic_json, read_json, LABELS, MAX_JSON, never_created_evidence, never_launched_evidence,
+                        path_present, soak_hours,
                         latest_start, MAX_POLL_FAILURES, MAX_POLL_FAILURE_SECONDS, SETUP_BUDGET, verified_absence)
 
 HERE = Path(__file__).resolve().parent
@@ -497,7 +498,10 @@ class Operator:
                     'Range': 'bytes=0-' + str(MAX_JSON)}, extra=(str(target),))
                 if result.get('ContentLength', 0) > MAX_JSON or target.stat().st_size > MAX_JSON:
                     raise RuntimeError('remote-proof-limit')
-                return read_json(target)
+                value = read_json(target)
+                if value is None:
+                    raise RuntimeError('invalid-null-proof')
+                return value
             except AwsError:
                 if not optional:
                     raise
@@ -709,6 +713,25 @@ class Operator:
                               'at': datetime.now(timezone.utc).isoformat()}), file=sys.stderr, flush=True)
             return None, False
 
+    def refused_before_launch(self, summary, label):
+        outcome = summary['runs'][label]
+        if 'neverLaunched' not in outcome:
+            return False
+        if (summary.get('format') != 'wharfie.soak.supervisor.v1' or summary.get('status') != 'failed'
+                or summary.get('campaignId') != self.config['campaignId']
+                or summary.get('specSha256') != self.config['specSha256']
+                or not never_launched_evidence(label, outcome)
+                or path_present(self.root / 'collected' / label)):
+            raise Refusal('invalid-never-launched-evidence')
+        # The summary is the positive evidence. Conflicting runner or gate
+        # authority (or an unreadable object) must still block the exemption.
+        conflicts = ['runs/' + label + '/' + name for name in ('export.json', 'run.json')]
+        if label.endswith('-aws'):
+            conflicts.extend('gates/' + label + '/' + name for name in ('request.json', 'approved.json'))
+        if any(self.remote_json(key, optional=True) is not None for key in conflicts):
+            raise Refusal('conflicting-never-launched-evidence')
+        return True
+
     def collect(self):
         self.verify_operations_files()
         self.identity()
@@ -722,8 +745,10 @@ class Operator:
         collected = []
         optional_diagnostics_unavailable = []
         for label in summary['runs']:
-            if label not in ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner'):
+            if label not in LABELS:
                 raise RuntimeError('foreign-export-label')
+            if self.refused_before_launch(summary, label):
+                continue
             export = self.remote_json('runs/' + label + '/export.json')
             assert export['label'] == label and export['campaignId'] == self.config['campaignId']
             if len(export['files']) > 20:
@@ -790,7 +815,11 @@ class Operator:
                 raise RuntimeError('foreign-export-label')
             if outcome.get('manualInventoryRequired'):
                 raise RuntimeError('manual-inventory-required-before-controller-deletion')
-            if not outcome.get('proofExported'):
+            if self.refused_before_launch(summary, label):
+                if any(owner == label for owner, _ in listed):
+                    raise Refusal('conflicting-never-launched-evidence')
+                continue
+            if outcome.get('proofExported') is not True:
                 raise RuntimeError('recover-guest-authority-before-controller-deletion')
             directory = self.root / 'collected' / label
             cleanup_file = directory / 'cleanup-report.json'

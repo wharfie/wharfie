@@ -702,6 +702,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertFalse(supervisor.safe_relative_run('rehearsal-hetzner').exists())
         hetzner = supervisor.read_json(campaign.state_path)['runs']['rehearsal-hetzner']
         self.assertEqual((hetzner['failureType'], hetzner['stopReason']), ('CampaignStopped', 'signal-SIGINT'))
+        self.assertIs(hetzner['neverLaunched'], True)
 
     def test_signal_before_the_campaign_exists_still_prevents_a_launch(self):
         # SIGTERM arrived during startup, before Campaign existed. The stop
@@ -732,9 +733,42 @@ class SupervisorTests(unittest.TestCase):
         def runner(label, arguments, cleanup=False):
             calls.append((label, arguments[0], cleanup, '--output-dir' in arguments))
             return 1
-        with patch.object(campaign, 'invoke', side_effect=runner), patch.object(supervisor.time, 'sleep'):
+        # This child returned without leaving *any* evidence. It launched,
+        # so the missing directory cannot by itself authorize settlement.
+        with patch.object(campaign, 'invoke', side_effect=runner), patch.object(supervisor.time, 'sleep'), \
+             self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
             campaign.run()
         self.assertEqual(calls[0], ('rehearsal-aws', '--provider', False, True))
+        self.assertNotIn('neverLaunched', campaign.state['runs']['rehearsal-aws'])
+
+    def test_spawn_exception_and_lost_outcome_do_not_prove_no_child_started(self):
+        label = 'rehearsal-aws'
+        campaign = self.campaign()
+        with patch.object(supervisor.subprocess, 'Popen', side_effect=OSError('uncertain spawn')), \
+             patch.object(supervisor.time, 'sleep'), patch.object(campaign, 'settle', side_effect=SystemExit), \
+             self.assertRaises(SystemExit):
+            campaign.run_one(label)
+        restarted = self.campaign(creator=False)
+        with patch.object(supervisor.time, 'sleep'), self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+            restarted.run()
+        outcome = restarted.state['runs'][label]
+        self.assertNotIn('neverLaunched', outcome)
+        self.assertEqual(outcome['failureReason'], 'launch-outcome-unknown')
+        self.assertEqual(restarted.state['status'], 'failed')
+
+    def test_prior_directory_cannot_be_exempted_by_a_stop_or_later_disappearance(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign()
+        def stopped():
+            shutil.rmtree(run_dir)
+            return 'campaign-stop'
+        with patch.object(supervisor, 'stop_observed', return_value=True), \
+             patch.object(campaign, 'campaign_cause', side_effect=stopped), \
+             patch.object(supervisor.time, 'sleep'):
+            result = campaign.run_one(label)
+        self.assertNotIn('neverLaunched', result)
+        self.assertTrue(campaign.unsettled(label))
 
     def test_only_the_first_start_claims_the_campaign(self):
         spec = self.config['specSha256']
