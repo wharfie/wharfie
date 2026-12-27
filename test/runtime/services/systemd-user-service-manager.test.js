@@ -3522,6 +3522,7 @@ describe('systemd user service manager', () => {
       'reopened',
       'quiescent',
       'quiescent-manual',
+      'quiescent-reused-id',
       'quiescent-mismatched-owner',
     ].flatMap((window) =>
       (window.startsWith('quiescent') ? ['update'] : ['restore', 'update']).map(
@@ -3828,8 +3829,11 @@ describe('systemd user service manager', () => {
       const dataRoot = '/private/real-service-fields-controller';
       let loseTakeoverReply = false;
       let raceLiveSource = false;
+      const reusedId = window === 'quiescent-reused-id';
       let loseHost =
-        window === 'retained-closed' || window === 'quiescent-manual';
+        window === 'retained-closed' ||
+        window === 'quiescent-manual' ||
+        reusedId;
       const takeover = jest.fn(
         async (
           /** @type {Parameters<typeof takeoverCoordinatorAuthority>[0]} */ input,
@@ -4097,7 +4101,9 @@ describe('systemd user service manager', () => {
             await createCoordinatorAuthority(control).acquire({
               appId: APP_ID,
               coordinatorId:
-                window === 'quiescent-manual' ? manualId : 'legacy-dead-writer',
+                window === 'quiescent-manual' || reusedId
+                  ? manualId
+                  : 'legacy-dead-writer',
               requestId: 'legacy-after-quiescence',
             })
           ).authority;
@@ -4158,7 +4164,7 @@ describe('systemd user service manager', () => {
           journal,
           dataRoot,
           inspection,
-          coordinatorId: 'recover-stopped',
+          coordinatorId: reusedId ? manualId : 'recover-stopped',
           requestId: 'recover-after-quiescence',
           confirmAuthorityReplacement: true,
         };
@@ -4194,6 +4200,23 @@ describe('systemd user service manager', () => {
             expect(journal).toBe(pending);
             return;
           }
+          if (reusedId) {
+            // New guests must reject this before any write. Then simulate a
+            // previous binary committing that same-ID takeover and dying.
+            takeover.mockImplementationOnce(
+              async (input) =>
+                await takeoverCoordinatorAuthority({
+                  ...input,
+                  configuration: authorityConfig,
+                }),
+            );
+            await expect(executor.takeoverCoordinator(request)).rejects.toThrow(
+              /fresh coordinator ID/,
+            );
+            expect(
+              await executor.inspectCoordinator({ journal, dataRoot }),
+            ).toEqual(inspection);
+          }
           await expect(executor.takeoverCoordinator(request)).rejects.toThrow(
             /local store host failed/,
           );
@@ -4204,6 +4227,8 @@ describe('systemd user service manager', () => {
           expect(temporary.observedAuthority).toMatchObject({
             status: 'ACTIVE',
             coordinatorId: request.coordinatorId,
+            epoch: legacy.epoch + 1,
+            acquisitionRequestId: request.requestId,
           });
           // The temporary coordinator is not the absent manual session.
           // Only the original request can finish its release.
@@ -4215,10 +4240,17 @@ describe('systemd user service manager', () => {
               requestId: 'other',
             }),
           ).rejects.toThrow(/exact inspected manual writer/);
+          expect(
+            await executor.inspectCoordinator({ journal, dataRoot }),
+          ).toEqual(temporary);
           expect(await readOwner()).toEqual(retainedOwner);
         }
         const receipt = await executor.takeoverCoordinator(request);
-        expect(receipt.resultAuthority.status).toBe('RELEASED');
+        expect(receipt.resultAuthority).toMatchObject({
+          status: 'RELEASED',
+          epoch: legacy.epoch + 1,
+          acquisitionRequestId: request.requestId,
+        });
         await expect(
           executor.takeoverCoordinator(request),
         ).resolves.toMatchObject({

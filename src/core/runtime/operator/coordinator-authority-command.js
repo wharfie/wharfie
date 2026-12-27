@@ -473,6 +473,33 @@ export async function takeoverCoordinatorAuthority(input) {
     coordinatorId,
     requestId,
   });
+  if (input.access === 'exclusive' && input.manualClaim !== undefined) {
+    // A temporary successor can have the same coordinator ID as the dead
+    // manual session. Only its original ACQUIRE receipt proves which epoch
+    // belonged to that session. Replay on a read-only client so missing
+    // evidence can never create authority, even after a completed release.
+    try {
+      const acquisition = await withCoordinatorAuthorityStore(
+        (store) =>
+          store.acquire({
+            appId,
+            coordinatorId: observedAuthority.coordinatorId,
+            requestId: observedAuthority.acquisitionRequestId,
+          }),
+        { configuration: input.configuration, readOnly: true },
+      );
+      if (
+        acquisition.applied ||
+        !sameAuthorityToken(acquisition.authority, observedAuthority)
+      )
+        throw new Error('Manual acquisition receipt mismatch.');
+    } catch (cause) {
+      throw new Error(
+        'Cannot verify acquisition by the exact inspected manual writer. Retry with the original inspection and request IDs.',
+        { cause },
+      );
+    }
+  }
   const transitions = await withCoordinatorAuthorityStore(
     async (store, control) => {
       if (input.access === 'exclusive') {
@@ -495,6 +522,16 @@ export async function takeoverCoordinatorAuthority(input) {
             throw new Error(
               'Cannot prove absence of the exact inspected manual writer.',
             );
+          if (coordinatorId === owner.sessionId) {
+            // Never create a same-ID successor. A previous binary may have
+            // committed one: past the inspected epoch the exact predecessor
+            // CAS cannot win, so only a retained takeover receipt can pass.
+            const current = await store.get({ appId });
+            if (!current || current.epoch <= observedAuthority.epoch)
+              throw new Error(
+                'Choose a fresh coordinator ID distinct from the manual writer.',
+              );
+          }
         }
       }
       const takeover = await store.takeover({

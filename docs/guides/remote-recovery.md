@@ -136,8 +136,12 @@ An older writer may have died there holding both manual ownership and
 `ACTIVE` authority. For a drain with a saved generation, Wharfie requires
 the stopped A lifecycle, an inactive unit and proof that **both** the manual
 session and its command listener are absent in the original local scope
-and OS account. Under exclusive store access it verifies the same ownership
-claim again and checks that its session is the inspected coordinator. A
+and OS account. It checks the original acquisition receipt and, under
+exclusive store access, verifies the same claim and coordinator session
+again. Choose a fresh temporary coordinator ID. If an older guest reused
+the manual writer's ID and stopped before release, retry the original
+inspection and IDs. A new inspection of that successor cannot authorize
+another replacement using the stale ownership record. A
 live listener, a timeout, a different owner or an unverifiable scope blocks
 replacement. Takeover leaves the ownership record intact; B reclaims it
 at startup. Do not delete the record or sockets to force progress.
