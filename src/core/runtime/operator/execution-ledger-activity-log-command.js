@@ -25,7 +25,10 @@ import {
   assertPositiveSafeInteger,
 } from '../../lib/ledger/execution-ledger-contract.js';
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
-import { withExecutionLedger } from './execution-ledger-store.js';
+import {
+  isMissingReadOnlyStore,
+  withExecutionLedger,
+} from './execution-ledger-store.js';
 import { renderTerminalSafeJson } from './terminal-safe-json.js';
 
 export const EXECUTION_LEDGER_ACTIVITY_LOG_PAGE_SCHEMA_VERSION = 1;
@@ -161,14 +164,6 @@ function normalizeReadRequest(value) {
         ...request,
         cursor: normalizeCursor(value.cursor, 'activity-log request.cursor'),
       };
-}
-
-/**
- * @param {unknown} error - Candidate adapter error.
- * @returns {boolean} - Whether the read-only local store is absent.
- */
-function isMissingReadOnlyStore(error) {
-  return isObject(error) && error.code === 'WHARFIE_READ_ONLY_STORE_NOT_FOUND';
 }
 
 /**

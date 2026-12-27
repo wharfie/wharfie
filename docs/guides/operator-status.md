@@ -103,6 +103,11 @@ claims no work and consumes no schedules. This is a scan, not an atomic
 snapshot: runs can change between reads. Use the dedicated admission, service and
 deployment checks for their respective operations.
 
+Only a missing control volume counts as empty history. If the volume is
+unreachable, has a broken path, or lacks a usable data file or ledger table,
+`status`, `list`, `inspect`, `logs`, `output` and `coordinator inspect` fail.
+Check the configured store and its permissions before resubmitting work.
+
 ## Check an unattended worker
 
 ```sh

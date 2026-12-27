@@ -4,8 +4,9 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  statSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import paths from '../../paths.js';
 import { getLmdbModule } from '../../lmdb-module.js';
 import {
@@ -66,11 +67,46 @@ export const LMDB_MAP_SIZE_BYTES = 0x40000000; // 1 GiB
 
 /** A read-only lookup cannot find an existing LMDB volume or named table. */
 export class LMDBReadOnlyStoreNotFoundError extends Error {
-  /** @param {string} message - Safe operator-facing diagnostic. */
-  constructor(message) {
+  /**
+   * @param {string} message - Safe operator-facing diagnostic.
+   * @param {boolean} [volumeAbsent] - Only true for a missing volume under a reachable directory.
+   */
+  constructor(message, volumeAbsent = false) {
     super(message);
     this.name = 'LMDBReadOnlyStoreNotFoundError';
     this.code = 'WHARFIE_READ_ONLY_STORE_NOT_FOUND';
+    this.volumeAbsent = volumeAbsent;
+  }
+}
+
+/**
+ * ENOENT at the volume can also mean a broken symlink higher in its path.
+ * Walk back through missing components and require a reachable directory.
+ * @param {string} volume - Absolute LMDB volume path.
+ * @returns {boolean} - Whether an absent volume has a valid ancestor.
+ */
+function hasReachableParent(volume) {
+  let path = dirname(volume);
+  for (;;) {
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch (error) {
+      const parent = dirname(path);
+      if (
+        /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT' ||
+        parent === path
+      )
+        return false;
+      path = parent;
+      continue;
+    }
+    if (!entry.isSymbolicLink()) return entry.isDirectory();
+    try {
+      return statSync(path).isDirectory();
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -306,6 +342,8 @@ export default function createLMDB(options = {}) {
       const detail = error instanceof Error ? ` ${error.message}` : '';
       throw new LMDBReadOnlyStoreNotFoundError(
         `LMDB read-only local volume does not exist at '${dbRoot}'.${detail}`,
+        /** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT' &&
+          hasReachableParent(dbRoot),
       );
     }
     if (stats.isSymbolicLink() || !stats.isDirectory()) {

@@ -59,6 +59,7 @@ import {
   recoverStoppedManagedEffectsAtOperatorBoundary,
 } from '../operator/execution-ledger-operator.js';
 import {
+  isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
@@ -2042,12 +2043,7 @@ export async function routeLocalResidentMutation(options) {
         { readOnly: true, configuration: options.configuration },
       );
     } catch (error) {
-      if (
-        error &&
-        typeof error === 'object' &&
-        /** @type {{code?: unknown}} */ (error).code ===
-          'WHARFIE_READ_ONLY_STORE_NOT_FOUND'
-      ) {
+      if (isMissingReadOnlyStore(error)) {
         return { observed: undefined, hosted: false };
       }
       throw error;

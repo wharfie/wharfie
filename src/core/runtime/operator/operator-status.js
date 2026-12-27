@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, stat } from 'node:fs/promises';
-import { join } from 'node:path';
 
 import { yieldToLocalStoreHost } from '../../lib/config/db.js';
 import { createCoordinatorAuthority } from '../../lib/db/tables/coordinator-authority.js';
@@ -32,6 +30,7 @@ import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js
 import { SCHEDULE_MINUTE_MS } from '../schedule-definition.js';
 import { RESIDENT_STATUS_COMMAND } from '../services/resident-activity-worker.js';
 import {
+  isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
 } from './execution-ledger-store.js';
@@ -100,37 +99,6 @@ function isValidId(validator, value) {
     return true;
   } catch {
     return false;
-  }
-}
-
-/**
- * Confirm that the local control volume itself is absent rather than damaged,
- * inaccessible, missing its table, or pointing through a broken symbolic link.
- * @param {string} controlPath - Resolved LMDB control root.
- * @returns {Promise<boolean>} - Whether the volume is cleanly absent.
- */
-async function isControlVolumeAbsent(controlPath) {
-  let root;
-  try {
-    root = await lstat(controlPath);
-  } catch (cause) {
-    return /** @type {NodeJS.ErrnoException} */ (cause).code === 'ENOENT';
-  }
-  if (root.isSymbolicLink()) {
-    try {
-      const target = await stat(controlPath);
-      if (!target.isDirectory()) return false;
-    } catch {
-      return false;
-    }
-  } else if (!root.isDirectory()) {
-    return false;
-  }
-  try {
-    await lstat(join(controlPath, 'lmdb'));
-    return false;
-  } catch (cause) {
-    return /** @type {NodeJS.ErrnoException} */ (cause).code === 'ENOENT';
   }
 }
 
@@ -418,14 +386,7 @@ export async function readOperatorStatus(execution) {
       { configuration, readOnly: true },
     );
   } catch (error) {
-    if (
-      /** @type {NodeJS.ErrnoException} */ (error).code !==
-      'WHARFIE_READ_ONLY_STORE_NOT_FOUND'
-    )
-      throw error;
-    // The adapter also uses this code for malformed data files, inaccessible
-    // paths and missing tables. Only a missing volume is an empty history.
-    if (await isControlVolumeAbsent(configuration.controlPath))
+    if (isMissingReadOnlyStore(error))
       return await observe(execution, null, null);
     throw error;
   }
