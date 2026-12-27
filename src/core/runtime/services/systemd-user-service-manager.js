@@ -72,7 +72,11 @@ import {
   parseSystemdUserServiceReleasePruneTombstoneName,
 } from './systemd-user-service-release-prune.js';
 import { createLocalApplicationSystemdActivation } from './local-application-systemd-activation.js';
-import { managedClose, validateDrainGuard } from './systemd-drain-fence.js';
+import {
+  absentManualOwner,
+  managedClose,
+  validateDrainGuard,
+} from './systemd-drain-fence.js';
 import {
   ServiceDrainRefusedError,
   drainSystemdService,
@@ -2295,7 +2299,7 @@ function assertSameLayout(expected, actual) {
 /**
  * Build a redacted runtime observation from lifecycle, ownership, and the
  * process-held liveness endpoint.
- * @param {{layout: Readonly<Record<string, string>>, appId: string, createDB?: typeof createControlDBClient, probeSession?: typeof probeLocalServiceSession, fsOps?: typeof fsp}} options - Observation inputs.
+ * @param {{layout: Readonly<Record<string, string>>, appId: string, createDB?: typeof createControlDBClient, probeSession?: typeof probeLocalServiceSession, fsOps?: typeof fsp, checkManualOwner?: boolean}} options - Observation inputs.
  * @returns {Promise<Readonly<Record<string, any>> | null>} - Runtime state when durable control state exists.
  */
 async function readRuntimeState(options) {
@@ -2332,6 +2336,7 @@ async function readRuntimeState(options) {
     ]);
     let session = 'absent';
     let processId;
+    let absentClaim;
     if (ownership?.ownerKind === LedgerServiceOwnerKind.RESIDENT) {
       const observed = await probeSession({
         serviceId,
@@ -2342,6 +2347,15 @@ async function readRuntimeState(options) {
       processId = observed.processId;
     } else if (ownership) {
       session = 'manual';
+      if (
+        options.checkManualOwner &&
+        lifecycle?.status === LedgerServiceLifecycleStatus.STOPPED &&
+        lifecycle.sessionId !== ownership.sessionId
+      )
+        absentClaim = await absentManualOwner(
+          ownership,
+          options.layout.sessionPath,
+        );
     }
     if (!lifecycle && !ownership) return null;
     return Object.freeze({
@@ -2352,6 +2366,7 @@ async function readRuntimeState(options) {
       ownerKind: ownership?.ownerKind,
       ownerGeneration: ownership?.generation,
       session,
+      ...(absentClaim ? { absentManualOwner: absentClaim } : {}),
       ...(processId === undefined ? {} : { processId }),
       currentOwner:
         lifecycle?.sessionId !== undefined &&
@@ -3273,6 +3288,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {Readonly<Record<string, any>> | null} marker - Uninstall marker.
    * @param {Readonly<{artifactId: string, revisionId: string}>} desired - Invoking SEA identity.
    * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} [admission] - Durable admission barrier.
+   * @param {boolean} [checkManualOwner] - Include local owner proof for a retained managed drain.
    * @returns {Promise<Readonly<Record<string, any>>>} - Coherent read-only snapshot.
    */
   async function readStatusObservationSnapshot(
@@ -3282,6 +3298,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     marker,
     desired,
     admission = null,
+    checkManualOwner = false,
   ) {
     const unitFile = await inspectFixedUnitFile({
       fsOps,
@@ -3317,6 +3334,13 @@ export function createSystemdUserServiceOperator(options = {}) {
         runtime = await (options.readRuntimeState || readRuntimeState)({
           layout: context.layout,
           appId: context.pair.runtime.appId,
+          checkManualOwner:
+            checkManualOwner &&
+            activation?.phase === LocalApplicationActivationPhase.QUIESCENT &&
+            admission?.state === 'CLOSED' &&
+            systemd.activeState === 'inactive' &&
+            systemd.subState === 'dead' &&
+            systemd.mainPid === 0,
           fsOps,
           ...(options.createControlDBClient
             ? { createDB: options.createControlDBClient }
@@ -7329,6 +7353,8 @@ export function createSystemdUserServiceOperator(options = {}) {
         marker,
         desired,
         admission,
+        close?.transitionId !== undefined &&
+          close.transitionId === activation?.transition?.transitionId,
       );
       const observed = createObservedStatusFromSnapshot(context, snapshot);
       const expectedPrevious = activation

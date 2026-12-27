@@ -4,7 +4,13 @@ import {
 } from '../../lib/db/tables/local-application-activation.js';
 import { assertApplicationRevisionId } from '../application-revision.js';
 import { assertArtifactId } from '../artifact-record.js';
+import { createCanonicalJsonSha256Id } from '../content-id.js';
 import { cloneBoundedJsonObject } from '../json-value.js';
+import {
+  getLocalServiceSessionPrincipalId,
+  getLocalServiceSessionScopeId,
+  localSessionEndpointsAbsent,
+} from '../local-service-session.js';
 import {
   isLocalAdmission,
   localPause,
@@ -15,6 +21,33 @@ import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordina
 /** @typedef {{transitionId:string, admissionVersion:number}} DrainFence */
 /** @typedef {{source:Release,target:Release} & DrainFence} DrainGuard */
 /** @typedef {Readonly<Record<string,any>>} Document */
+
+/**
+ * A legacy manual writer could survive the stop barrier. Only probe its
+ * original local namespace. Bind both negative endpoint observations to
+ * the entire claim without publishing session IDs or paths in status.
+ * @param {Document} owner - Validated ownership for this app.
+ * @param {string} sessionRoot - Packaged session namespace.
+ * @returns {Promise<string | null>} - Exact absent claim, or no proof.
+ */
+export async function absentManualOwner(owner, sessionRoot) {
+  if (
+    owner.ownerKind !== 'manual' ||
+    owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
+    owner.principalId !== getLocalServiceSessionPrincipalId() ||
+    !(await localSessionEndpointsAbsent({
+      serviceId: owner.serviceId,
+      sessionId: owner.sessionId,
+      sessionRoot,
+    }))
+  )
+    return null;
+  return createCanonicalJsonSha256Id({
+    domain: 'wharfie:drain-manual-owner:v1',
+    prefix: 'wdmo',
+    value: owner,
+  });
+}
 
 /**
  * One controller intent names one guest activation and one OPEN generation.

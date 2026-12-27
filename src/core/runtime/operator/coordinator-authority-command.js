@@ -8,6 +8,10 @@ import {
   createCoordinatorAuthority,
   createCoordinatorAuthorityToken,
 } from '../../lib/db/tables/coordinator-authority.js';
+import {
+  createLedgerServiceId,
+  createLedgerServiceOwnership,
+} from '../../lib/db/tables/ledger-service-lifecycle.js';
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
 import { createCanonicalJsonSha256Id } from '../content-id.js';
 import { cloneBoundedJsonObject } from '../json-value.js';
@@ -332,7 +336,7 @@ export function validateCoordinatorAuthorityInspectionDocument(
  * Open the coordinator authority namespace in the exact execution-ledger
  * table, run one operation, and close the command-local DB client.
  * @template T
- * @param {(store: ReturnType<typeof createCoordinatorAuthority>) => Promise<T>} handler - Authority operation.
+ * @param {(store: ReturnType<typeof createCoordinatorAuthority>, control: {db: import('../../lib/db/base.js').DBClient, tableName:string, sessionPath:string}) => Promise<T>} handler - Authority operation.
  * @param {{readOnly?: boolean, exclusive?:boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>}} [options] - Store routing.
  * @returns {Promise<T>} - Operation result.
  */
@@ -364,6 +368,11 @@ async function withCoordinatorAuthorityStore(handler, options = {}) {
         db,
         tableName: configuration.tableName,
       }),
+      {
+        db,
+        tableName: configuration.tableName,
+        sessionPath: configuration.sessionPath,
+      },
     );
   } catch (error) {
     operationError = error;
@@ -427,7 +436,7 @@ export async function inspectCoordinatorAuthority(input) {
  * takeover intent, making both legs safe to retry after an ambiguous response.
  * `resultAuthority` deliberately does not claim that a later resident has not
  * already acquired after the retained release receipt was replayed.
- * @param {{appId: string, coordinatorId: string, requestId: string, inspection: unknown, confirmAuthorityReplacement: boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, access?:'exclusive'|'replay'}} input - Exact takeover request.
+ * @param {{appId: string, coordinatorId: string, requestId: string, inspection: unknown, confirmAuthorityReplacement: boolean, configuration?: ReturnType<typeof resolveExecutionLedgerStoreConfiguration>, access?:'exclusive'|'replay', manualClaim?:string}} input - Exact takeover request.
  * @returns {Promise<Readonly<Record<string, any>>>} - Stable takeover receipt.
  */
 export async function takeoverCoordinatorAuthority(input) {
@@ -465,7 +474,29 @@ export async function takeoverCoordinatorAuthority(input) {
     requestId,
   });
   const transitions = await withCoordinatorAuthorityStore(
-    async (store) => {
+    async (store, control) => {
+      if (input.access === 'exclusive') {
+        // No intervening native writer can change the claim between this
+        // check and either CAS. Never reclaim it here: the selected service
+        // takes ownership normally after the stop barrier.
+        const owner = await createLedgerServiceOwnership(control).getOwnership({
+          serviceId: createLedgerServiceId({ appId }),
+        });
+        if (owner?.ownerKind === 'manual' || input.manualClaim !== undefined) {
+          const { absentManualOwner } =
+            await import('../services/systemd-drain-fence.js');
+          if (
+            !owner ||
+            !input.manualClaim ||
+            owner.sessionId !== observedAuthority.coordinatorId ||
+            (await absentManualOwner(owner, control.sessionPath)) !==
+              input.manualClaim
+          )
+            throw new Error(
+              'Cannot prove absence of the exact inspected manual writer.',
+            );
+        }
+      }
       const takeover = await store.takeover({
         appId,
         coordinatorId,
@@ -966,6 +997,7 @@ export function createCoordinatorAuthorityCommand(options) {
       );
       const apply = async (
         /** @type {'exclusive'|'replay'|undefined} */ access = undefined,
+        /** @type {string|undefined} */ manualClaim = undefined,
       ) =>
         await takeoverAuthority({
           appId: identity.appId,
@@ -974,6 +1006,7 @@ export function createCoordinatorAuthorityCommand(options) {
           inspection,
           confirmAuthorityReplacement: true,
           ...(access ? { access } : {}),
+          ...(manualClaim ? { manualClaim } : {}),
         });
       const receipt = validateCoordinatorAuthorityTakeoverReceipt(
         commandOptions.drainGuard === undefined
@@ -1021,7 +1054,7 @@ export function createCoordinatorAuthorityCommand(options) {
  * @param {string} appId - Embedded application.
  * @param {unknown} value - Exact controller guard.
  * @param {Readonly<Record<string,any>>} inspection - Confirmed predecessor.
- * @param {(access:'exclusive'|'replay')=>ReturnType<typeof takeoverCoordinatorAuthority>} apply - Fenced takeover.
+ * @param {(access:'exclusive'|'replay',manualClaim?:string)=>ReturnType<typeof takeoverCoordinatorAuthority>} apply - Fenced takeover.
  * @param {typeof inspectCoordinatorAuthority} inspect - Current authority reader.
  * @param {LockedStatus} [readLocked] - Host service operator.
  * @returns {ReturnType<typeof takeoverCoordinatorAuthority>} - Exact receipt.
@@ -1070,7 +1103,7 @@ async function guardedTakeover(
         // particular, never finish a partial release through that process.
         return await apply('replay');
       }
-      return await apply('exclusive');
+      return await apply('exclusive', status.runtime.absentManualOwner);
     },
   );
 }

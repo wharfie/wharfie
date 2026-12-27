@@ -1022,6 +1022,8 @@ function hasConsistentDrainRuntimeState(runtime) {
   if ((runtime.ownerKind === 'manual') !== (runtime.session === 'manual')) {
     return false;
   }
+  if (runtime.absentManualOwner !== undefined && runtime.ownerKind !== 'manual')
+    return false;
   if (
     runtime.processId !== undefined &&
     (runtime.session !== 'active' ||
@@ -1159,7 +1161,33 @@ export function validateSingleNodeRemoteDrainSource(
  * @param {Record<string, any>} status - Status with proven release identity.
  * @returns {boolean} - Whether systemd has no process and no session answers.
  */
-export function isSingleNodeRemoteResidentStopped({ systemd, runtime }) {
+export function isSingleNodeRemoteResidentStopped({
+  systemd,
+  runtime,
+  activation,
+  admission,
+}) {
+  // The stopped A lifecycle and a later manual ownership row describe
+  // different sessions. Only the exact managed stop barrier admits this
+  // exception; the guest must re-probe the claim under exclusive access.
+  if (runtime?.ownerKind === 'manual')
+    return (
+      activation?.phase === 'QUIESCENT' &&
+      activation.action === 'update' &&
+      admission?.state === 'CLOSED' &&
+      admission.drain != null &&
+      systemd?.activeState === 'inactive' &&
+      systemd.subState === 'dead' &&
+      systemd.mainPid === 0 &&
+      runtime.status === 'STOPPED' &&
+      runtime.currentOwner === false &&
+      runtime.session === 'manual' &&
+      runtime.processId === undefined &&
+      Number.isSafeInteger(runtime.ownerGeneration) &&
+      runtime.ownerGeneration > 0 &&
+      typeof runtime.absentManualOwner === 'string' &&
+      /^wdmo_[A-Za-z0-9_-]{43}$/.test(runtime.absentManualOwner)
+    );
   return (
     isObject(systemd) &&
     isObject(runtime) &&

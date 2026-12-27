@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { promises as fsp } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -48,13 +49,22 @@ import {
 } from '../../../src/core/runtime/application-revision.js';
 import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
 import {
+  getLocalServiceSessionEndpoint,
+  getLocalServiceSessionOwnerCommandEndpoint,
+  getLocalServiceSessionPrincipalId,
+  getLocalServiceSessionScopeId,
+} from '../../../src/core/runtime/local-service-session.js';
+import {
   createCoordinatorAuthorityCommand,
   createCoordinatorAuthorityInspectionDocument,
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
 } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
 import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
-import { identifyDrain } from '../../../src/core/runtime/services/systemd-drain-fence.js';
+import {
+  absentManualOwner,
+  identifyDrain,
+} from '../../../src/core/runtime/services/systemd-drain-fence.js';
 import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../../src/core/runtime/single-node-cloud-init.js';
 import { validateSingleNodeDeploymentJournalSuccessor } from '../../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeDeploymentUpdateCoordinator } from '../../../src/core/runtime/single-node-deployment-update.js';
@@ -3511,8 +3521,10 @@ describe('systemd user service manager', () => {
       'restored-closed',
       'reopened',
       'quiescent',
+      'quiescent-manual',
+      'quiescent-mismatched-owner',
     ].flatMap((window) =>
-      (window === 'quiescent' ? ['update'] : ['restore', 'update']).map(
+      (window.startsWith('quiescent') ? ['update'] : ['restore', 'update']).map(
         (choice) => [window, choice],
       ),
     ),
@@ -3641,6 +3653,10 @@ describe('systemd user service manager', () => {
         payloadStoreId: 'service-demo',
         sessionPath: harness.layout.sessionPath,
       });
+      const scopeId = getLocalServiceSessionScopeId({
+        sessionRoot: harness.layout.sessionPath,
+      });
+      const principalId = getLocalServiceSessionPrincipalId();
       /** @template T @param {(control: {db: any, tableName: string}) => Promise<T>} fn */
       const withControl = async (fn) => {
         const db = await harness.controlDBClient('lmdb', {
@@ -3672,8 +3688,8 @@ describe('systemd user service manager', () => {
             await ownership.claimOwnership({
               serviceId,
               appId: APP_ID,
-              scopeId: 'test',
-              principalId: 'local',
+              scopeId,
+              principalId,
               sessionId,
               ownerKind: 'resident',
               expected: await ownership.getOwnership({ serviceId }),
@@ -3812,7 +3828,8 @@ describe('systemd user service manager', () => {
       const dataRoot = '/private/real-service-fields-controller';
       let loseTakeoverReply = false;
       let raceLiveSource = false;
-      let loseHost = window === 'retained-closed';
+      let loseHost =
+        window === 'retained-closed' || window === 'quiescent-manual';
       const takeover = jest.fn(
         async (
           /** @type {Parameters<typeof takeoverCoordinatorAuthority>[0]} */ input,
@@ -4010,14 +4027,68 @@ describe('systemd user service manager', () => {
       );
       const pending = journal;
       expect(pending.release.transition.drainFence.admissionVersion).toBe(0);
-      if (window === 'quiescent') {
+      if (window.startsWith('quiescent')) {
         // A previous binary could leave an acquired writer after the stop
         // barrier. A must remain physically selected until inspected recovery.
         blockedWork = false;
         await stopResidentGracefully();
         harness.state.active = false;
         const { transitionId } = pending.release.transition.drainFence;
+        const serviceId = createLedgerServiceId({ appId: APP_ID });
+        const manualId = createLedgerServiceSessionId();
+        const manual = window !== 'quiescent';
+        const identity = {
+          serviceId,
+          sessionId: manualId,
+          sessionRoot: harness.layout.sessionPath,
+        };
+        const sessionEndpoint = getLocalServiceSessionEndpoint(identity);
+        const commandEndpoint =
+          getLocalServiceSessionOwnerCommandEndpoint(identity);
+        // Model a killed writer's unlinked socket and stale socket inode.
+        // Neither listener is real; a connect without a PID is still live.
+        let fault = '';
+        const connections = jest
+          .spyOn(net, 'createConnection')
+          .mockImplementation((endpoint) => {
+            const socket = new net.Socket();
+            if (fault === 'timeout') return socket;
+            queueMicrotask(() => {
+              if (
+                (fault === 'session' && endpoint === sessionEndpoint) ||
+                (fault === 'command' && endpoint === commandEndpoint)
+              ) {
+                socket.emit('connect');
+                socket.emit('end');
+              } else {
+                socket.emit(
+                  'error',
+                  Object.assign(new Error('probe'), {
+                    code:
+                      fault === 'unknown'
+                        ? 'EACCES'
+                        : endpoint === sessionEndpoint
+                          ? 'ENOENT'
+                          : 'ECONNREFUSED',
+                  }),
+                );
+              }
+            });
+            return socket;
+          });
         const legacy = await withControl(async (control) => {
+          // Claim just before the stop barrier. The old writer then acquired
+          // authority without today's activation CAS and died holding both.
+          if (manual)
+            await createLedgerServiceOwnership(control).claimOwnership({
+              serviceId,
+              appId: APP_ID,
+              scopeId,
+              principalId,
+              sessionId: manualId,
+              ownerKind: 'manual',
+              expected: null,
+            });
           await createLocalApplicationActivation(control).markQuiescent({
             appId: APP_ID,
             transitionId,
@@ -4025,11 +4096,34 @@ describe('systemd user service manager', () => {
           return (
             await createCoordinatorAuthority(control).acquire({
               appId: APP_ID,
-              coordinatorId: 'legacy-dead-writer',
+              coordinatorId:
+                window === 'quiescent-manual' ? manualId : 'legacy-dead-writer',
               requestId: 'legacy-after-quiescence',
             })
           ).authority;
         });
+        const readOwner = async () =>
+          await withControl((control) =>
+            createLedgerServiceOwnership(control).getOwnership({ serviceId }),
+          );
+        const retainedOwner = await readOwner();
+        if (manual) {
+          expect(retainedOwner).toMatchObject({
+            sessionId: manualId,
+            ownerKind: 'manual',
+          });
+          for (const mismatch of [
+            { scopeId: 'another-root' },
+            { principalId: 'another-principal' },
+          ])
+            await expect(
+              absentManualOwner(
+                { ...retainedOwner, ...mismatch },
+                identity.sessionRoot,
+              ),
+            ).resolves.toBeNull();
+          expect(connections).not.toHaveBeenCalled();
+        }
         await expect(
           updateCoordinator.recover(artifactInput(b, bytesB)),
         ).rejects.toThrow(/still holds coordinator authority/);
@@ -4045,6 +4139,16 @@ describe('systemd user service manager', () => {
           admission: { state: 'CLOSED', drain: { transitionId } },
         });
         await expect(startResident()).rejects.toThrow(/writer acquisition/);
+        if (manual) {
+          for (fault of ['session', 'command', 'unknown', 'timeout']) {
+            await expect(
+              executor.inspectCoordinator({ journal, dataRoot }),
+            ).rejects.toThrow(/running or starting/);
+          }
+          fault = '';
+          expect(connections).toHaveBeenCalledWith(sessionEndpoint);
+          expect(connections).toHaveBeenCalledWith(commandEndpoint);
+        }
         const inspection = await executor.inspectCoordinator({
           journal,
           dataRoot,
@@ -4058,6 +4162,61 @@ describe('systemd user service manager', () => {
           requestId: 'recover-after-quiescence',
           confirmAuthorityReplacement: true,
         };
+        if (manual) {
+          // The controller and service-locked status both saw absence. A
+          // listener found by the exclusive store check must still veto it.
+          takeover.mockImplementationOnce(async (input) => {
+            fault = 'command';
+            return await takeoverCoordinatorAuthority({
+              ...input,
+              configuration: authorityConfig,
+            });
+          });
+          await expect(executor.takeoverCoordinator(request)).rejects.toThrow(
+            /exact inspected manual writer/,
+          );
+          fault = '';
+          expect(await readOwner()).toEqual(retainedOwner);
+          expect(
+            await withControl((control) =>
+              createCoordinatorAuthority(control).get({ appId: APP_ID }),
+            ),
+          ).toEqual(legacy);
+          if (window === 'quiescent-mismatched-owner') {
+            await expect(executor.takeoverCoordinator(request)).rejects.toThrow(
+              /exact inspected manual writer/,
+            );
+            expect(
+              await withControl((control) =>
+                createCoordinatorAuthority(control).get({ appId: APP_ID }),
+              ),
+            ).toEqual(legacy);
+            expect(journal).toBe(pending);
+            return;
+          }
+          await expect(executor.takeoverCoordinator(request)).rejects.toThrow(
+            /local store host failed/,
+          );
+          const temporary = await executor.inspectCoordinator({
+            journal,
+            dataRoot,
+          });
+          expect(temporary.observedAuthority).toMatchObject({
+            status: 'ACTIVE',
+            coordinatorId: request.coordinatorId,
+          });
+          // The temporary coordinator is not the absent manual session.
+          // Only the original request can finish its release.
+          await expect(
+            executor.takeoverCoordinator({
+              ...request,
+              inspection: temporary,
+              coordinatorId: 'other',
+              requestId: 'other',
+            }),
+          ).rejects.toThrow(/exact inspected manual writer/);
+          expect(await readOwner()).toEqual(retainedOwner);
+        }
         const receipt = await executor.takeoverCoordinator(request);
         expect(receipt.resultAuthority.status).toBe('RELEASED');
         await expect(
@@ -4066,6 +4225,7 @@ describe('systemd user service manager', () => {
           applied: false,
           resultAuthority: receipt.resultAuthority,
         });
+        expect(await readOwner()).toEqual(retainedOwner);
         await expect(
           updateCoordinator.recover(artifactInput(b, bytesB)),
         ).resolves.toMatchObject({
@@ -4073,6 +4233,10 @@ describe('systemd user service manager', () => {
           artifactId: b.artifactRecord.artifactId,
         });
         expect(journal.release.transition).toBeNull();
+        expect(await readOwner()).toMatchObject({
+          ownerKind: 'resident',
+          generation: (retainedOwner?.generation ?? 0) + 1,
+        });
         return;
       }
       if (window === 'reopened' || window === 'retained-closed') {

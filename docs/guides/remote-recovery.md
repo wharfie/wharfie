@@ -130,6 +130,16 @@ If A is still selected but the guest already recorded `QUIESCENT` on the
 way to B, only the second direction applies. After inspected recovery,
 finish the switch from B. A cannot restart behind the stop barrier.
 
+An older writer may have died there holding both manual ownership and
+`ACTIVE` authority. For a drain with a saved generation, Wharfie requires
+the stopped A lifecycle, an inactive unit and proof that **both** the manual
+session and its command listener are absent in the original local scope
+and OS account. Under exclusive store access it verifies the same ownership
+claim again and checks that its session is the inspected coordinator. A
+live listener, a timeout, a different owner or an unverifiable scope blocks
+replacement. Takeover leaves the ownership record intact; B reclaims it
+at startup. Do not delete the record or sockets to force progress.
+
 Before a new remote drain, a read-only check on the pinned guest identifies
 the next A → B transition and admission version. Both are saved before the
 first remote change. A fresh takeover requires the same installed A, PID zero in a
@@ -148,7 +158,8 @@ still closed, the command reports a refusal and says the pending update was
 cleared. The pause remains in force. Resume it separately before starting
 a fresh drain. This case never authorizes a takeover.
 
-- **"running or starting"**: A has a resident. systemd retries a crashed A about
+- **"running or starting"**: Wharfie could not prove the writer is absent.
+  Check for a manual owner as well as A. systemd retries a crashed A about
   every five seconds, and a command that lands during an attempt is refused.
   Repeat the same command, with the same inspection file and IDs for a takeover.
   If A stays up, it doesn't need a takeover; use `deployment recover`.
