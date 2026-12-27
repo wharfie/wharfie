@@ -8,6 +8,7 @@ import {
 } from '../../canonical-order.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
 import { isAwsInstanceNotFound } from './instance-not-found.js';
+import { AWS_UNTRACKED_ID_LIMIT } from './single-node-inventory.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   createAwsSingleNodeResourceIdentity,
@@ -47,6 +48,7 @@ const ROOT_VOLUME_INPUT_KEYS = new Set([
   'api',
 ]);
 const ROOT_SLOT_INPUT_KEYS = new Set(['intent', 'api']);
+const UNTRACKED_INPUT_KEYS = new Set(['intent', 'api', 'ids']);
 const EXPIRED_INSTANCE_KEYS = new Set(['intent', 'instanceId', 'api']);
 const IP_PERMISSION_KEYS = new Set([
   'IpProtocol',
@@ -257,15 +259,85 @@ function decodePage(value, recordsKey) {
   return { records: value[recordsKey], nextToken };
 }
 
+/** @typedef {(ids: readonly string[], source: string) => Promise<void>} ObserveCompute */
+/** @typedef {{pages: number, records: number, rootDevice?: string, observe?: ObserveCompute}} ReadBudget */
+
 /**
- * @returns {{pages: number, records: number}}
+ * @param {Readonly<Record<string, any>>} [intent]
+ * @param {ObserveCompute} [observe]
+ * @returns {ReadBudget}
  */
-function createReadBudget() {
-  return { pages: 0, records: 0 };
+function createReadBudget(intent, observe) {
+  return {
+    pages: 0,
+    records: 0,
+    rootDevice: intent?.plan.providerSpec.image.rootDeviceName,
+    observe,
+  };
 }
 
 /**
- * @param {{pages: number, records: number}} budget
+ * Capture search constraints before decoding pagination, reservation, ownership
+ * or attachment evidence. Even a rejected page may be the last place EC2
+ * exposes a root ID. Only the normal, independent validators can prove ownership.
+ * @param {unknown} response
+ * @param {string} key
+ * @param {ReadBudget} budget
+ */
+async function inventoryPage(response, key, budget) {
+  if (
+    budget.observe &&
+    isPlainObject(response) &&
+    Array.isArray(response[key])
+  ) {
+    // At most one ID of each kind can fill the launch pair. Keep enough
+    // of each to trip the durable overflow stop even on an oversized page.
+    const instances = new Set();
+    const volumes = new Set();
+    /** @param {unknown} id @param {RegExp} pattern */
+    function add(id, pattern) {
+      const ids = pattern === INSTANCE_ID_PATTERN ? instances : volumes;
+      if (
+        ids.size <= AWS_UNTRACKED_ID_LIMIT &&
+        typeof id === 'string' &&
+        pattern.test(id)
+      )
+        ids.add(id);
+    }
+    for (const entry of response[key]) {
+      if (!isPlainObject(entry)) continue;
+      if (key === 'Reservations' && Array.isArray(entry.Instances)) {
+        for (const instance of entry.Instances) {
+          if (!isPlainObject(instance)) continue;
+          add(instance.InstanceId, INSTANCE_ID_PATTERN);
+          if (!Array.isArray(instance.BlockDeviceMappings)) continue;
+          for (const mapping of instance.BlockDeviceMappings) {
+            if (
+              mapping?.DeviceName === budget.rootDevice ||
+              typeof mapping?.DeviceName !== 'string' ||
+              !mapping.DeviceName
+            )
+              add(mapping?.Ebs?.VolumeId, VOLUME_ID_PATTERN);
+          }
+        }
+      } else if (key === 'Volumes') {
+        add(entry.VolumeId, VOLUME_ID_PATTERN);
+        if (Array.isArray(entry.Attachments)) {
+          for (const attachment of entry.Attachments) {
+            add(attachment?.InstanceId, INSTANCE_ID_PATTERN);
+            add(attachment?.VolumeId, VOLUME_ID_PATTERN);
+          }
+        }
+      }
+    }
+    if (instances.size || volumes.size)
+      await budget.observe(Object.freeze([...instances, ...volumes]), key);
+  }
+  return decodePage(response, key);
+}
+
+/**
+ * @param {ReadBudget} budget
  * @param {number} recordCount
  */
 function consumeBudget(budget, recordCount) {
@@ -283,7 +355,7 @@ function consumeBudget(budget, recordCount) {
  * @param {string} recordsKey
  * @param {string} idKey
  * @param {RegExp} idPattern
- * @param {{pages: number, records: number}} budget
+ * @param {ReadBudget} budget
  * @param {(record: Record<string, any>) => Promise<void>} [onRecord]
  * @returns {Promise<Readonly<Record<string, any>[]>>}
  */
@@ -303,7 +375,7 @@ async function readAllFlat(
   const seenTokens = new Set();
   let nextToken = null;
   while (budget.pages < MAX_PAGES) {
-    const page = decodePage(
+    const page = await inventoryPage(
       await read(
         api,
         method,
@@ -313,6 +385,7 @@ async function readAllFlat(
         }),
       ),
       recordsKey,
+      budget,
     );
     consumeBudget(budget, page.records.length);
     for (const record of page.records) {
@@ -342,7 +415,7 @@ async function readAllFlat(
 /**
  * @param {Readonly<Record<string, Function>>} api
  * @param {Readonly<Record<string, any>>} request
- * @param {{pages: number, records: number}} budget
+ * @param {ReadBudget} budget
  * @param {(record: {reservation: Record<string, any>, instance: Record<string, any>}) => Promise<void>} [onRecord]
  * @returns {Promise<Readonly<Array<Readonly<{reservation: Record<string, any>, instance: Record<string, any>}>>>>}
  */
@@ -354,7 +427,7 @@ async function readAllInstances(api, request, budget, onRecord) {
   const seenTokens = new Set();
   let nextToken = null;
   while (budget.pages < MAX_PAGES) {
-    const page = decodePage(
+    const page = await inventoryPage(
       await read(
         api,
         'describeInstances',
@@ -364,6 +437,7 @@ async function readAllInstances(api, request, budget, onRecord) {
         }),
       ),
       'Reservations',
+      budget,
     );
     let instanceCount = 0;
     for (const reservation of page.records) {
@@ -734,6 +808,41 @@ function exactSecurityGroups(instance, expectedGroupId, expectedGroupName) {
 }
 
 /**
+ * EC2 may strip network and device fields only after termination. With
+ * neither network ID left, require the full immutable device identity.
+ * @param {Record<string, any>} instance
+ * @param {Readonly<Record<string, any>>} spec
+ */
+function matchesLaunchIdentity(instance, spec) {
+  if (!isPlainObject(instance.State)) return false;
+  const { Name: state, Code: code } = instance.State;
+  const terminated = state === 'terminated';
+  const canOmitDevice =
+    terminated &&
+    (instance.SubnetId !== undefined || instance.VpcId !== undefined);
+  return (
+    (ACTIVE_INSTANCE_STATES.has(state) ||
+      TERMINAL_INSTANCE_STATES.has(state)) &&
+    (!terminated ||
+      code === undefined ||
+      (Number.isSafeInteger(code) &&
+        code >= 0 &&
+        code <= 65535 &&
+        code % 256 === 48)) &&
+    instance.ImageId === spec.image.imageId &&
+    instance.Placement?.AvailabilityZone === spec.subnet.availabilityZone &&
+    (instance.VpcId === spec.vpc.vpcId ||
+      (terminated && instance.VpcId === undefined)) &&
+    (instance.Architecture === 'x86_64' ||
+      (canOmitDevice && instance.Architecture === undefined)) &&
+    (instance.RootDeviceType === 'ebs' ||
+      (canOmitDevice && instance.RootDeviceType === undefined)) &&
+    (instance.RootDeviceName === spec.image.rootDeviceName ||
+      (canOmitDevice && instance.RootDeviceName === undefined))
+  );
+}
+
+/**
  * @param {Record<string, any>} record
  * @param {Readonly<Record<string, any>>} intent
  * @param {Readonly<Record<string, any>>} identity
@@ -771,28 +880,7 @@ function assertInstanceIdentity(
     // EC2 sheds tags on terminated instances. Accept only an exact subset
     // with independent launch identity; never extend this exception to a
     // live instance, a shutting-down instance or the volume it once mapped.
-    const code = instance.State.Code;
-    if (
-      (code !== undefined &&
-        (!Number.isSafeInteger(code) ||
-          code < 0 ||
-          code > 65535 ||
-          code % 256 !== 48)) ||
-      instance.ImageId !== spec.image.imageId ||
-      instance.Placement?.AvailabilityZone !== spec.subnet.availabilityZone ||
-      (instance.VpcId !== undefined && instance.VpcId !== spec.vpc.vpcId) ||
-      (instance.Architecture !== undefined &&
-        instance.Architecture !== 'x86_64') ||
-      (instance.RootDeviceType !== undefined &&
-        instance.RootDeviceType !== 'ebs') ||
-      (instance.SubnetId === undefined &&
-        instance.VpcId === undefined &&
-        (instance.Architecture !== 'x86_64' ||
-          instance.RootDeviceName !== spec.image.rootDeviceName ||
-          instance.RootDeviceType !== 'ebs')) ||
-      (instance.RootDeviceName !== undefined &&
-        instance.RootDeviceName !== spec.image.rootDeviceName)
-    ) {
+    if (!matchesLaunchIdentity(instance, spec)) {
       throw new AwsSingleNodeEvidenceConflictError();
     }
     const keys = new Set(tags.map((tag) => tag?.Key));
@@ -1101,14 +1189,13 @@ async function inspectCpuCredits(api, instanceId, budget) {
   return records[0].CpuCredits === 'standard' ? 'exact' : 'conflict';
 }
 
-/** @typedef {(instanceId: string|null, rootVolumeId: string|null) => Promise<void>} ObserveCompute */
-
 /**
  * @param {Readonly<Record<string, any>>} intent
  * @param {string} securityGroupId
  * @param {string|null} storedId
  * @param {Readonly<Record<string, Function>>} api
  * @param {ObserveCompute} [observe]
+ * @param {(id:string) => Promise<void>} [verified]
  */
 async function inspectInstanceInternal(
   intent,
@@ -1116,6 +1203,7 @@ async function inspectInstanceInternal(
   storedId,
   api,
   observe,
+  verified,
 ) {
   const identity = createAwsSingleNodeResourceIdentity(intent, 'instance');
   const securityGroupIdentity = createAwsSingleNodeResourceIdentity(
@@ -1124,20 +1212,22 @@ async function inspectInstanceInternal(
   );
   const clientToken = createAwsSingleNodeRunInstancesClientToken(intent);
   const spec = intent.plan.providerSpec;
-  const budget = createReadBudget();
+  const budget = createReadBudget(intent, observe);
   const publicAddresses = new Set();
   const interfaceIds = new Set();
   // EC2 can strip the subnet from a terminated instance. Discover by token
   // across the region and check subnet, account, state and tags locally.
   /** @param {string|null} id */
   async function readPair(id) {
-    // Bind an identity before a later page, filter or attribute can fail.
-    // This callback cannot establish ownership or authorize a mutation.
     /** @param {{instance: Record<string, any>, reservation: Record<string, any>}} record */
-    async function remember(record) {
+    async function validate(record) {
       assertInstanceIdentity(record, intent, identity, clientToken, id);
-      const root = inspectRootMapping(record.instance, spec);
-      await observe?.(record.instance.InstanceId, root.rootVolumeId);
+      const { instance } = record;
+      inspectRootMapping(instance, spec);
+      // A later page, filter or attribute may fail. Only a checked launch
+      // identity, never the raw inventory callback, is eligible for expiry.
+      if (matchesLaunchIdentity(instance, spec))
+        await verified?.(instance.InstanceId);
     }
     const natural = await readAllInstances(
       api,
@@ -1146,7 +1236,7 @@ async function inspectInstanceInternal(
         MaxResults: 1000,
       },
       budget,
-      remember,
+      validate,
     );
     const stored = await readAllInstances(
       api,
@@ -1158,7 +1248,7 @@ async function inspectInstanceInternal(
         MaxResults: 1000,
       },
       budget,
-      remember,
+      validate,
     );
     const pair = [...natural, ...stored];
     return pair.map((record) => {
@@ -1340,9 +1430,10 @@ async function inspectInstanceInternal(
  * credit setting.
  * @param {unknown} value
  * @param {ObserveCompute} [observe]
+ * @param {(id:string) => Promise<void>} [verified]
  * @returns {Promise<Readonly<Record<string, any>>>}
  */
-export async function inspectAwsSingleNodeInstance(value, observe) {
+export async function inspectAwsSingleNodeInstance(value, observe, verified) {
   try {
     const input = exactDataObject(value, INSTANCE_INPUT_KEYS);
     const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
@@ -1352,6 +1443,7 @@ export async function inspectAwsSingleNodeInstance(value, observe) {
       optionalStoredId(input.storedResourceId, INSTANCE_ID_PATTERN),
       snapshotReadApi(input.api),
       observe,
+      verified,
     );
   } catch (error) {
     if (
@@ -1404,7 +1496,7 @@ function ownershipFilters(identity) {
 /**
  * @param {readonly Record<string, any>[]} filters
  * @param {Readonly<Record<string, Function>>} api
- * @param {{pages: number, records: number}} budget
+ * @param {ReadBudget} budget
  * @param {(record: Record<string, any>) => Promise<void>} [onRecord]
  */
 async function readRootVolumeSlot(filters, api, budget, onRecord) {
@@ -1426,15 +1518,66 @@ async function rejectInventoryRecord() {
 }
 
 /**
+ * IDs outside the launch pair are search-only. Check for attachments too:
+ * by the next invocation the instance or its tags may have disappeared.
+ * @param {unknown} value
+ * @param {ObserveCompute} [observe]
+ */
+export async function inspectAwsSingleNodeUntrackedCompute(value, observe) {
+  const input = exactDataObject(value, UNTRACKED_INPUT_KEYS);
+  const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
+  const api = snapshotReadApi(input.api);
+  const budget = createReadBudget(intent, observe);
+  if (
+    !Array.isArray(input.ids) ||
+    !input.ids.length ||
+    input.ids.length >= AWS_UNTRACKED_ID_LIMIT
+  )
+    throw new AwsSingleNodeEvidenceConflictError();
+  const instances = [];
+  const disks = [];
+  for (const id of input.ids) {
+    if (isProviderId(id, INSTANCE_ID_PATTERN)) instances.push(id);
+    else disks.push(evidenceId(id, VOLUME_ID_PATTERN));
+  }
+  if (instances.length) {
+    await readAllInstances(
+      api,
+      {
+        Filters: [{ Name: 'instance-id', Values: instances }],
+        MaxResults: 1000,
+      },
+      budget,
+      rejectInventoryRecord,
+    );
+    await readRootVolumeSlot(
+      [{ Name: 'attachment.instance-id', Values: instances }],
+      api,
+      budget,
+      rejectInventoryRecord,
+    );
+  }
+  if (disks.length)
+    await readRootVolumeSlot(
+      [{ Name: 'volume-id', Values: disks }],
+      api,
+      budget,
+      rejectInventoryRecord,
+    );
+  return Object.freeze({ status: 'absent' });
+}
+
+/**
  * A rejected launch or group-only journal gives us no right to adopt or
  * delete compute. Any positive record, even on an early page, blocks cleanup.
  * @param {unknown} value
+ * @param {ObserveCompute} [observe]
  */
-export async function inspectAwsSingleNodeEmptyCompute(value) {
+export async function inspectAwsSingleNodeEmptyCompute(value, observe) {
   const input = exactDataObject(value, ROOT_SLOT_INPUT_KEYS);
   const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
   const api = snapshotReadApi(input.api);
-  const budget = createReadBudget();
+  const budget = createReadBudget(intent, observe);
   const filters = getAwsSingleNodeDeploymentInventoryFilters(
     intent.plan.deploymentInstanceId,
   );
@@ -1461,13 +1604,14 @@ export async function inspectAwsSingleNodeEmptyCompute(value) {
  * must be corroborated over successive polls. Never infer it from an empty
  * response or from an arbitrary client error.
  * @param {unknown} value
+ * @param {ObserveCompute} [observe]
  */
-export async function inspectAwsSingleNodeExpiredInstance(value) {
+export async function inspectAwsSingleNodeExpiredInstance(value, observe) {
   const input = exactDataObject(value, EXPIRED_INSTANCE_KEYS);
   const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
   const instanceId = evidenceId(input.instanceId, INSTANCE_ID_PATTERN);
   const api = snapshotReadApi(input.api);
-  const budget = createReadBudget();
+  const budget = createReadBudget(intent, observe);
   await readAllInstances(
     api,
     {
@@ -1495,7 +1639,7 @@ export async function inspectAwsSingleNodeExpiredInstance(value) {
       return Object.freeze({ status: 'absent' });
     throw new AwsSingleNodeEvidenceTransientError();
   }
-  const page = decodePage(response, 'Reservations');
+  const page = await inventoryPage(response, 'Reservations', budget);
   if (page.records.length || page.nextToken !== null)
     throw new AwsSingleNodeEvidenceConflictError();
   throw new AwsSingleNodeEvidenceTransientError();
@@ -1509,22 +1653,42 @@ export async function inspectAwsSingleNodeExpiredInstance(value) {
  * @param {ObserveCompute} [observe]
  */
 export async function inspectAwsSingleNodeRootVolumeSlot(value, observe) {
-  const input = exactDataObject(value, ROOT_SLOT_INPUT_KEYS);
+  const input = exactDataObject(value, ROOT_VOLUME_INPUT_KEYS);
   const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
-  const volumes = await readRootVolumeSlot(
+  const instanceId = optionalStoredId(input.instanceId, INSTANCE_ID_PATTERN);
+  const diskId = optionalStoredId(input.rootVolumeId, VOLUME_ID_PATTERN);
+  const api = snapshotReadApi(input.api);
+  const budget = createReadBudget(intent, observe);
+  // A disk can lead its instance during launch. Any positive index defeats
+  // absence, but even a fully tagged hit does not supply a root mapping.
+  const searches = [
     getAwsSingleNodeDeploymentInventoryFilters(
       intent.plan.deploymentInstanceId,
     ),
-    snapshotReadApi(input.api),
-    createReadBudget(),
-    async (volume) => {
-      const slot = describeVolumeSlot(intent, volume);
-      await observe?.(slot.attachedInstanceId, slot.volumeId);
-    },
-  );
-  if (volumes.length === 0) return Object.freeze({ status: 'absent' });
-  if (volumes.length !== 1) throw new AwsSingleNodeEvidenceConflictError();
-  return describeVolumeSlot(intent, volumes[0]);
+  ];
+  if (diskId !== null) searches.push([{ Name: 'volume-id', Values: [diskId] }]);
+  if (instanceId !== null)
+    searches.push([{ Name: 'attachment.instance-id', Values: [instanceId] }]);
+  for (const filters of searches) {
+    const volumes = await readRootVolumeSlot(
+      filters,
+      api,
+      budget,
+      async (volume) => {
+        const slot = describeVolumeSlot(intent, volume);
+        if (
+          (diskId !== null && diskId !== slot.volumeId) ||
+          (instanceId !== null &&
+            slot.attachedInstanceId !== null &&
+            slot.attachedInstanceId !== instanceId)
+        )
+          throw new AwsSingleNodeEvidenceConflictError();
+      },
+    );
+    if (volumes.length > 1) throw new AwsSingleNodeEvidenceConflictError();
+    if (volumes.length === 1) return describeVolumeSlot(intent, volumes[0]);
+  }
+  return Object.freeze({ status: 'absent' });
 }
 
 /** @param {Readonly<Record<string, any>>} intent @param {Record<string, any>} volume */
@@ -1558,11 +1722,18 @@ function describeVolumeSlot(intent, volume) {
  * @param {string} instanceId
  * @param {string} volumeId
  * @param {Readonly<Record<string, Function>>} api
+ * @param {ObserveCompute} [observe]
  */
-async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
+async function inspectRootVolumeInternal(
+  intent,
+  instanceId,
+  volumeId,
+  api,
+  observe,
+) {
   const identity = createAwsSingleNodeResourceIdentity(intent, 'rootVolume');
   const spec = intent.plan.providerSpec;
-  const budget = createReadBudget();
+  const budget = createReadBudget(intent, observe);
   /** @param {Record<string, any>} volume */
   async function checkVolume(volume) {
     assertExactOwnershipTags(volume.Tags, identity.tags);
@@ -1592,6 +1763,12 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
   );
   const volumes = [...natural, ...mapped];
   if (volumes.length === 0) {
+    await readRootVolumeSlot(
+      [{ Name: 'attachment.instance-id', Values: [instanceId] }],
+      api,
+      budget,
+      rejectInventoryRecord,
+    );
     return deepFreeze(
       sortCanonicalJsonValue({
         status: 'absent',
@@ -1715,9 +1892,10 @@ function describeRootVolume(volume, instanceId, volumeId, spec) {
 /**
  * Inspect one exact root-volume identifier and its ownership/spec state.
  * @param {unknown} value
+ * @param {ObserveCompute} [observe]
  * @returns {Promise<Readonly<Record<string, any>>>}
  */
-export async function inspectAwsSingleNodeRootVolume(value) {
+export async function inspectAwsSingleNodeRootVolume(value, observe) {
   try {
     const input = exactDataObject(value, ROOT_VOLUME_INPUT_KEYS);
     const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
@@ -1726,6 +1904,7 @@ export async function inspectAwsSingleNodeRootVolume(value) {
       evidenceId(input.instanceId, INSTANCE_ID_PATTERN),
       evidenceId(input.rootVolumeId, VOLUME_ID_PATTERN),
       snapshotReadApi(input.api),
+      observe,
     );
   } catch (error) {
     if (
@@ -1746,6 +1925,7 @@ export default {
   inspectAwsSingleNodeExpiredInstance,
   inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeEmptyCompute,
+  inspectAwsSingleNodeUntrackedCompute,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,

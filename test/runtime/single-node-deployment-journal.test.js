@@ -72,6 +72,8 @@ import {
   rejectSingleNodeDeploymentMutation,
   recordSingleNodeDeploymentAbsentAwsRootVolume,
   recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
+  recordSingleNodeDeploymentAwsVerifiedInstance,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentDeletion,
   recordSingleNodeDeploymentResource,
@@ -1823,6 +1825,165 @@ describe('single-node deployment journal AWS v3 contract', () => {
     expect(
       validateSingleNodeDeploymentJournalSuccessor(provisioning, prepared),
     ).toEqual(prepared);
+  });
+
+  it('keeps unpaired EC2 IDs monotone without granting create or delete authority', () => {
+    const group = completeAwsRole(
+      advanceSingleNodeDeploymentJournal(
+        createSingleNodeDeploymentJournal(awsAuthority),
+        'provisioning',
+      ),
+      'securityGroup',
+      AWS_SECURITY_GROUP_ID,
+    );
+    const first = recordSingleNodeDeploymentAwsUntrackedIds(group, [
+      AWS_ROOT_VOLUME_ID,
+    ]);
+    const both = recordSingleNodeDeploymentAwsUntrackedIds(first, [
+      AWS_INSTANCE_ID,
+    ]);
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(group, clone(first)),
+    ).toEqual(first);
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(first, clone(both)),
+    ).toEqual(both);
+    expect(both.awsUntrackedIds).toEqual([AWS_INSTANCE_ID, AWS_ROOT_VOLUME_ID]);
+    expect(both.mutationAttempts).toEqual(group.mutationAttempts);
+    expect(both.resources).toEqual(group.resources);
+    expect(() => prepareAwsCompute(both)).toThrow();
+    const ids = Array.from(
+      { length: 129 },
+      (_, index) => `i-${index.toString(16).padStart(17, '0')}`,
+    );
+    expect(() =>
+      recordSingleNodeDeploymentAwsUntrackedIds(group, ids),
+    ).toThrow();
+    const saturated = recordSingleNodeDeploymentAwsUntrackedIds(
+      first,
+      ids.slice(0, 128),
+    );
+    expect(saturated.awsUntrackedIds).toHaveLength(128);
+    expect(saturated.awsUntrackedIds).toContain(AWS_ROOT_VOLUME_ID);
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(first, clone(saturated)),
+    ).toEqual(saturated);
+    expect(() =>
+      recordSingleNodeDeploymentAwsUntrackedIds(
+        createSingleNodeDeploymentJournal(awsAuthority),
+        [AWS_INSTANCE_ID],
+      ),
+    ).toThrow();
+    expect(
+      recordSingleNodeDeploymentAwsUntrackedIds(both, [AWS_ROOT_VOLUME_ID]),
+    ).toEqual(both);
+    const destroying = advanceSingleNodeDeploymentJournal(both, 'destroying');
+    expect(
+      getSingleNodeDeploymentDestructionRecoveryState(destroying)
+        .storedResourceIds,
+    ).toEqual({
+      instance: null,
+      rootVolume: null,
+      securityGroup: AWS_SECURITY_GROUP_ID,
+    });
+    expect(() =>
+      validateSingleNodeDeploymentJournalSuccessor(
+        both,
+        resealJournal({ ...destroying, awsUntrackedIds: [AWS_INSTANCE_ID] }),
+      ),
+    ).toThrow();
+    for (const invalid of [
+      [],
+      [AWS_SECURITY_GROUP_ID],
+      [AWS_INSTANCE_ID, AWS_INSTANCE_ID],
+      [AWS_ROOT_VOLUME_ID, AWS_INSTANCE_ID],
+      ['untrusted'],
+      [null],
+    ])
+      expect(() =>
+        recordSingleNodeDeploymentAwsUntrackedIds(group, invalid),
+      ).toThrow();
+    expect(() =>
+      recordSingleNodeDeploymentAwsUntrackedIds(
+        advanceSingleNodeDeploymentJournal(
+          createSingleNodeDeploymentJournal(authority),
+          'provisioning',
+        ),
+        [AWS_INSTANCE_ID],
+      ),
+    ).toThrow();
+  });
+
+  it('binds verification to the already observed instance and keeps legacy observations unverified', () => {
+    const group = completeAwsRole(
+      advanceSingleNodeDeploymentJournal(
+        createSingleNodeDeploymentJournal(awsAuthority),
+        'provisioning',
+      ),
+      'securityGroup',
+      AWS_SECURITY_GROUP_ID,
+    );
+    const prepared = prepareAwsCompute(group);
+    const partial = recordSingleNodeDeploymentAwsComputeObservation(prepared, {
+      instanceId: AWS_INSTANCE_ID,
+      rootVolumeId: null,
+    });
+    const legacy = validateSingleNodeDeploymentJournalSuccessor(
+      prepared,
+      clone(partial),
+    );
+    expect(
+      getSingleNodeDeploymentMutationAttempt(legacy, 'instance'),
+    ).not.toHaveProperty('verifiedInstanceId');
+    expect(() =>
+      recordSingleNodeDeploymentAwsVerifiedInstance(prepared, AWS_INSTANCE_ID),
+    ).toThrow();
+    expect(() =>
+      recordSingleNodeDeploymentAwsVerifiedInstance(
+        legacy,
+        'i-11111111111111111',
+      ),
+    ).toThrow();
+    const verified = recordSingleNodeDeploymentAwsVerifiedInstance(
+      legacy,
+      AWS_INSTANCE_ID,
+    );
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(legacy, clone(verified)),
+    ).toEqual(verified);
+    expect(
+      recordSingleNodeDeploymentAwsVerifiedInstance(verified, AWS_INSTANCE_ID),
+    ).toEqual(verified);
+    expect(
+      getSingleNodeDeploymentProvisioningRecoveryState(verified)
+        .storedResourceIds.instance,
+    ).toBeNull();
+    expect(() =>
+      completeAwsRole(verified, 'instance', 'i-11111111111111111'),
+    ).toThrow();
+    const destroying = advanceSingleNodeDeploymentJournal(
+      verified,
+      'destroying',
+    );
+    expect(() =>
+      validateSingleNodeDeploymentJournalSuccessor(
+        verified,
+        resealJournal({
+          ...destroying,
+          mutationAttempts: legacy.mutationAttempts,
+        }),
+      ),
+    ).toThrow();
+    const known = completeAwsRole(verified, 'instance', AWS_INSTANCE_ID);
+    expect(
+      getSingleNodeDeploymentMutationAttempt(
+        validateSingleNodeDeploymentJournalSuccessor(verified, known),
+        'instance',
+      ),
+    ).not.toHaveProperty('verifiedInstanceId');
+    expect(() =>
+      recordSingleNodeDeploymentAwsVerifiedInstance(known, AWS_INSTANCE_ID),
+    ).toThrow();
   });
 
   it('only strengthens partial AWS launch evidence without granting resource authority', () => {

@@ -382,7 +382,7 @@ function activationEvidence(desired, incarnationId, sshIdentity) {
 }
 
 /**
- * @typedef {'securityGroupPrepared'|'computePrepared'|'computeObserved'} CrashStage
+ * @typedef {'securityGroupPrepared'|'computePrepared'|'computeObserved'|'verified'|'untracked'} CrashStage
  * @typedef {{crashStage?: CrashStage, operationAccountId?: string, refuseLaunch?: boolean}} HarnessOptions
  */
 
@@ -570,6 +570,7 @@ async function makeHarness(options = {}) {
         storedResourceIds: value.storedResourceIds,
         storedMutationAttempts: value.storedMutationAttempts,
         storedComputeObservation: value.storedComputeObservation,
+        verifiedInstanceId: value.verifiedInstanceId,
       });
       const securityGroupAttempt = createAwsProvisioningMutationAttempt(
         value.intent,
@@ -611,6 +612,10 @@ async function makeHarness(options = {}) {
         throw new Error('test observed a non-atomic compute fence');
       }
       if (!instancePrepared) {
+        if (options.crashStage === 'untracked' && convergeCalls === 1) {
+          await value.recordUntrackedIds([VOLUME_ID]);
+          throw new Error('unexpected pre-launch inventory');
+        }
         mutationBatches.push(['instance', 'rootVolume']);
         events.push('fence-instance+rootVolume');
         await value.recordMutationAttempts([
@@ -620,11 +625,17 @@ async function makeHarness(options = {}) {
         if (options.crashStage === 'computePrepared' && convergeCalls === 1) {
           throw new Error('injected crash after atomic compute prepare');
         }
-        if (options.crashStage === 'computeObserved' && convergeCalls === 1) {
+        if (
+          (options.crashStage === 'computeObserved' ||
+            options.crashStage === 'verified') &&
+          convergeCalls === 1
+        ) {
           await value.recordComputeObservation({
             instanceId: INSTANCE_ID,
             rootVolumeId: VOLUME_ID,
           });
+          if (options.crashStage === 'verified')
+            await value.recordVerifiedInstance(INSTANCE_ID);
           throw new Error('injected interruption after first read');
         }
         if (options.refuseLaunch && convergeCalls === 1) {
@@ -866,33 +877,57 @@ describe('AWS single-node apply coordinator', () => {
     ]);
   });
 
-  it('passes partial inventory back to apply without projecting it as owned resources', async () => {
-    const harness = await makeHarness({ crashStage: 'computeObserved' });
+  it('never launches over positive pre-fence evidence on the next apply', async () => {
+    const harness = await makeHarness({ crashStage: 'untracked' });
     const coordinator = createAwsSingleNodeApplyCoordinator(
       harness.dependencies,
     );
     await expect(
       coordinator.apply(makeSourceRequest(harness.fixture).request),
-    ).rejects.toThrow('injected interruption after first read');
+    ).rejects.toThrow('unexpected pre-launch inventory');
     await expect(
       coordinator.apply(makeSourceRequest(harness.fixture).request),
-    ).resolves.toMatchObject({ status: 'active' });
-    expect(harness.recoveries[1]).toMatchObject({
-      storedComputeObservation: {
-        instanceId: INSTANCE_ID,
-        rootVolumeId: VOLUME_ID,
-      },
-      storedResourceIds: {
-        securityGroup: SECURITY_GROUP_ID,
-        instance: null,
-        rootVolume: null,
-      },
+    ).rejects.toThrow(/conflicting EC2 inventory/u);
+    expect(harness.getJournal()).toMatchObject({
+      awsUntrackedIds: [VOLUME_ID],
+      mutationAttempts: [{ role: 'securityGroup' }],
     });
-    expect(harness.mutationBatches).toEqual([
-      ['securityGroup'],
-      ['instance', 'rootVolume'],
-    ]);
+    expect(harness.mutationBatches).toEqual([['securityGroup']]);
   });
+
+  it.each(['computeObserved', 'verified'])(
+    'passes %s evidence back to apply without projecting it as owned resources',
+    async (stage) => {
+      const harness = await makeHarness({
+        crashStage: stage === 'verified' ? 'verified' : 'computeObserved',
+      });
+      const coordinator = createAwsSingleNodeApplyCoordinator(
+        harness.dependencies,
+      );
+      await expect(
+        coordinator.apply(makeSourceRequest(harness.fixture).request),
+      ).rejects.toThrow('injected interruption after first read');
+      await expect(
+        coordinator.apply(makeSourceRequest(harness.fixture).request),
+      ).resolves.toMatchObject({ status: 'active' });
+      expect(harness.recoveries[1]).toMatchObject({
+        verifiedInstanceId: stage === 'verified' ? INSTANCE_ID : null,
+        storedComputeObservation: {
+          instanceId: INSTANCE_ID,
+          rootVolumeId: VOLUME_ID,
+        },
+        storedResourceIds: {
+          securityGroup: SECURITY_GROUP_ID,
+          instance: null,
+          rootVolume: null,
+        },
+      });
+      expect(harness.mutationBatches).toEqual([
+        ['securityGroup'],
+        ['instance', 'rootVolume'],
+      ]);
+    },
+  );
 
   it('resumes the atomic prepared instance and root-volume create', async () => {
     const harness = await makeHarness({ crashStage: 'computePrepared' });

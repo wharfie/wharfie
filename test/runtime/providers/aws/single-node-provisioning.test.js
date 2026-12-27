@@ -17,7 +17,11 @@ import {
   advanceSingleNodeDeploymentJournal,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournal,
+  getSingleNodeDeploymentMutationAttempt,
+  getSingleNodeDeploymentProvisioningRecoveryState,
   prepareSingleNodeDeploymentMutations,
+  recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsVerifiedInstance,
   rejectSingleNodeDeploymentMutation,
   validateSingleNodeDeploymentJournalSuccessor,
 } from '../../../../src/core/runtime/single-node-deployment-journal.js';
@@ -885,8 +889,11 @@ function mutationInput(harness, overrides = {}) {
     storedResourceIds: emptyRecoveryIds(),
     storedMutationAttempts: emptyRecoveryAttempts(),
     storedComputeObservation: null,
+    verifiedInstanceId: null,
+    recordVerifiedInstance: jest.fn(async () => {}),
     api: harness.api,
     recordComputeObservation: harness.callbacks.recordComputeObservation,
+    recordUntrackedIds: jest.fn(async () => {}),
     recordMutationAttempts: harness.callbacks.recordMutationAttempts,
     recordResource: harness.callbacks.recordResource,
     ...overrides,
@@ -904,6 +911,7 @@ function convergenceInput(harness, overrides = {}) {
 /** @param {ReturnType<typeof makeHarness>} harness @param {Record<string, any>} [overrides] */
 function destroyInput(harness, overrides = {}) {
   return mutationInput(harness, {
+    untrackedIds: [],
     recordAbsentRootVolume: harness.callbacks.recordAbsentRootVolume,
     ...overrides,
   });
@@ -1681,7 +1689,7 @@ describe('AWS single-node provisioning convergence', () => {
  * Use real provider convergers, the destroy coordinator and journal successor
  * validation. Only the EC2/SSH/clock and durable transport ports are fakes.
  * @param {ReturnType<typeof makeHarness>} harness
- * @param {'instance'|'absentRoot'|'observation'} [crashAfter]
+ * @param {'instance'|'absentRoot'|'observation'|'verified'} [crashAfter]
  */
 function makeRecovery(harness, crashAfter) {
   const attempts = allAttempts();
@@ -1728,6 +1736,29 @@ function makeRecovery(harness, crashAfter) {
     if (clock.sleep.mock.calls.length >= 6)
       clock.setTime(AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS);
   });
+  /** @param {Readonly<Record<string,any>>} next */
+  function save(next) {
+    if (next.journalId === journal.journalId) return journal;
+    journal = validateSingleNodeDeploymentJournalSuccessor(journal, next);
+    const instanceAttempt = getSingleNodeDeploymentMutationAttempt(
+      journal,
+      'instance',
+    );
+    const rootAttempt = getSingleNodeDeploymentMutationAttempt(
+      journal,
+      'rootVolume',
+    );
+    if (
+      (crashAfter === 'instance' && instanceAttempt?.state === 'succeeded') ||
+      (crashAfter === 'observation' && rootAttempt?.observedCompute) ||
+      (crashAfter === 'verified' && instanceAttempt?.verifiedInstanceId) ||
+      (crashAfter === 'absentRoot' && rootAttempt?.state === 'absent')
+    ) {
+      crashAfter = undefined;
+      throw new Error('lost journal reply');
+    }
+    return journal;
+  }
   const coordinator = createAwsSingleNodeDestroyCoordinator({
     acquireOperationLock: async () => async () => {},
     createOperationAuthority: async () => ({
@@ -1744,25 +1775,7 @@ function makeRecovery(harness, crashAfter) {
       commit: async (/** @type {Record<string, any>} */ request) => {
         expect(request.expectedGeneration).toBe(journal.generation);
         expect(request.expectedJournalId).toBe(journal.journalId);
-        journal = validateSingleNodeDeploymentJournalSuccessor(
-          journal,
-          request.next,
-        );
-        if (
-          crashAfter &&
-          journal.mutationAttempts.some(
-            (/** @type {Record<string, any>} */ attempt) =>
-              crashAfter === 'instance'
-                ? attempt.role === 'instance' && attempt.state === 'succeeded'
-                : crashAfter === 'observation'
-                  ? attempt.observedCompute !== undefined
-                  : attempt.state === 'absent',
-          )
-        ) {
-          crashAfter = undefined;
-          throw new Error('lost journal reply');
-        }
-        return journal;
+        return save(request.next);
       },
     }),
     ensureSshIdentity,
@@ -1778,18 +1791,55 @@ function makeRecovery(harness, crashAfter) {
     ensureSshIdentity,
     sleep: clock.sleep,
     journal: () => journal,
+    apply: () => {
+      const applyClock = makeTestConverger(() =>
+        applyClock.setTime(AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS),
+      );
+      return applyClock.converger.converge(
+        convergenceInput(harness, {
+          ...getSingleNodeDeploymentProvisioningRecoveryState(journal),
+          storedComputeObservation:
+            getSingleNodeDeploymentMutationAttempt(journal, 'rootVolume')
+              ?.observedCompute ?? null,
+          verifiedInstanceId:
+            getSingleNodeDeploymentMutationAttempt(journal, 'instance')
+              ?.verifiedInstanceId ?? null,
+          recordComputeObservation: async (
+            /** @type {unknown} */ observation,
+            /** @type {unknown} */ extra,
+          ) => {
+            save(
+              recordSingleNodeDeploymentAwsComputeObservation(
+                journal,
+                observation,
+                extra,
+              ),
+            );
+          },
+          recordVerifiedInstance: async (/** @type {unknown} */ id) => {
+            save(recordSingleNodeDeploymentAwsVerifiedInstance(journal, id));
+          },
+          recordResource: async (/** @type {unknown} */ record) => {
+            save(completeSingleNodeDeploymentMutation(journal, record));
+          },
+        }),
+      );
+    },
     rejectLaunch() {
       journal = validateSingleNodeDeploymentJournalSuccessor(
         journal,
         rejectSingleNodeDeploymentMutation(journal, attempts.instance),
       );
     },
-    destroy: () =>
-      coordinator.destroy({
+    destroy: () => {
+      clock.setTime(0);
+      clock.sleep.mockClear();
+      return coordinator.destroy({
         appId: plan.desired.intent.appId,
         deploymentInstanceId: plan.deploymentInstanceId,
         dataRoot: '/fixture',
-      }),
+      });
+    },
   };
 }
 
@@ -1813,6 +1863,525 @@ function expireInstance(harness) {
 }
 
 describe('AWS prepared-create reconciliation for destroy', () => {
+  it.each(['volume', 'attribute', 'second filter', 'terminated'])(
+    'corroborates expiry after apply verified the instance but stopped at %s before first destroy',
+    async (failure) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: failure === 'terminated' ? 'terminal' : 'exact',
+      });
+      const recovery = makeRecovery(harness);
+      const lost = new Error('lost read');
+      if (failure === 'volume')
+        harness.api.describeVolumes.mockRejectedValueOnce(lost);
+      if (failure === 'attribute')
+        harness.api.describeInstanceAttribute.mockRejectedValueOnce(lost);
+      if (failure === 'second filter')
+        harness.api.describeInstances
+          .mockResolvedValueOnce(inventory(instance()))
+          .mockRejectedValueOnce(lost);
+      await expect(recovery.apply()).rejects.toMatchObject({
+        code:
+          failure === 'terminated'
+            ? 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT'
+            : 'AWS_SINGLE_NODE_PROVISIONING_TIMEOUT',
+      });
+      expect(recovery.journal().resources).toHaveLength(1);
+      expect(
+        getSingleNodeDeploymentMutationAttempt(recovery.journal(), 'instance'),
+      ).toMatchObject({
+        state: 'prepared',
+        providerResourceId: null,
+        verifiedInstanceId: INSTANCE_ID,
+      });
+      const exact = expireInstance(harness);
+      await expect(recovery.destroy()).resolves.toMatchObject({
+        status: 'destroyed',
+      });
+      expect(exact.mock.calls.length).toBeGreaterThanOrEqual(6);
+      expect(
+        recovery.sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0),
+      ).toBeGreaterThanOrEqual(180000);
+      expect(recovery.api.runInstances).not.toHaveBeenCalled();
+      expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+      expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+      expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['observation', 'verified'])(
+    'resumes only a committed launch verification after losing the %s reply during apply',
+    async (point) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'exact',
+      });
+      const recovery = makeRecovery(
+        harness,
+        point === 'verified' ? 'verified' : 'observation',
+      );
+      await expect(recovery.apply()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+      });
+      expect(recovery.journal().resources).toHaveLength(1);
+      const exact = expireInstance(harness);
+      if (point === 'verified') {
+        await expect(recovery.destroy()).resolves.toMatchObject({
+          status: 'destroyed',
+        });
+        expect(exact).toHaveBeenCalledTimes(6);
+      } else {
+        // This is also the complete pre-verification journal schema.
+        await expect(recovery.destroy()).rejects.toBeInstanceOf(
+          AwsSingleNodeProvisioningTimeoutError,
+        );
+        expect(exact).not.toHaveBeenCalled();
+        expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+      }
+      expect(recovery.api.runInstances).not.toHaveBeenCalled();
+      expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+      expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['attachment', 'tags', 'account', 'token', 'immutable identity'])(
+    'never infers expiry authority from a partial apply read (%s)',
+    async (kind) => {
+      const harness = makeHarness({ securityGroup: 'exact', volume: 'exact' });
+      const recovery = makeRecovery(harness);
+      if (kind !== 'attachment') {
+        const candidate = instance();
+        if (kind === 'tags') candidate.Tags = [];
+        if (kind === 'token') candidate.ClientToken = 'unrelated-token';
+        if (kind === 'immutable identity')
+          candidate.ImageId = 'ami-11111111111111111';
+        const response = inventory(candidate);
+        if (kind === 'account')
+          response.Reservations[0].OwnerId = '999999999999';
+        harness.api.describeInstances.mockResolvedValue(response);
+      }
+      await expect(recovery.apply()).rejects.toMatchObject({
+        code:
+          kind === 'attachment'
+            ? 'AWS_SINGLE_NODE_PROVISIONING_TIMEOUT'
+            : 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+      });
+      expect(
+        getSingleNodeDeploymentMutationAttempt(recovery.journal(), 'instance'),
+      ).not.toHaveProperty('verifiedInstanceId');
+      expect(
+        getSingleNodeDeploymentMutationAttempt(recovery.journal(), 'rootVolume')
+          ?.observedCompute,
+      ).toEqual({
+        instanceId: INSTANCE_ID,
+        rootVolumeId: VOLUME_ID,
+      });
+      const exact = expireInstance(harness);
+      await expect(recovery.destroy()).rejects.toBeInstanceOf(
+        AwsSingleNodeProvisioningTimeoutError,
+      );
+      expect(exact).not.toHaveBeenCalled();
+      expect(recovery.journal().resources).toHaveLength(1);
+      expect(recovery.api.runInstances).not.toHaveBeenCalled();
+      expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+      expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+      expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    },
+  );
+
+  it('restarts expiry from zero after a late disk and a lost instance commit reply', async () => {
+    const harness = makeHarness({ securityGroup: 'exact', instance: 'exact' });
+    const recovery = makeRecovery(harness, 'instance');
+    await expect(recovery.apply()).rejects.toBeInstanceOf(
+      AwsSingleNodeProvisioningTimeoutError,
+    );
+    const exact = expireInstance(harness);
+    harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
+      Volumes:
+        exact.mock.calls.length === 2 && Filters[0].Name === 'volume-id'
+          ? [volume({ Tags: [] })]
+          : [],
+    }));
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+    });
+    expect(exact).toHaveBeenCalledTimes(2);
+    expect(recovery.journal().resources).toHaveLength(1);
+    harness.api.describeVolumes.mockResolvedValue({ Volumes: [] });
+    exact.mockClear();
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+    });
+    expect(exact).toHaveBeenCalledTimes(4);
+    expect(recovery.journal().resources).toHaveLength(2);
+    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    exact.mockClear();
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(exact).toHaveBeenCalledTimes(6);
+    expect(recovery.api.runInstances).not.toHaveBeenCalled();
+    expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+  });
+
+  /** @param {Record<string, any>} candidate */
+  function inventory(candidate) {
+    return {
+      Reservations: [
+        {
+          ReservationId: 'r-0123456789abcdef0',
+          OwnerId: ACCOUNT_ID,
+          Instances: [candidate],
+        },
+      ],
+    };
+  }
+
+  /**
+   * A detached, untagged survivor is now visible only through its ID.
+   * @param {ReturnType<typeof makeRecovery>} recovery
+   * @param {string} [id]
+   */
+  async function expectSurvivorBlocked(recovery, id = VOLUME_ID) {
+    const { api } = recovery;
+    api.describeVolumes.mockClear().mockImplementation(async ({ Filters }) => ({
+      Volumes:
+        Filters[0].Name === 'volume-id' && Filters[0].Values.includes(id)
+          ? [
+              volume({
+                VolumeId: id,
+                Tags: [],
+                State: 'available',
+                Attachments: [],
+              }),
+            ]
+          : [],
+    }));
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: expect.stringMatching(
+        /^AWS_SINGLE_NODE_(PROVISIONING|DESTRUCTION)_CONFLICT$/u,
+      ),
+    });
+    expect(api.describeVolumes).toHaveBeenCalledWith(
+      expect.objectContaining({
+        Filters: [{ Name: 'volume-id', Values: [id] }],
+      }),
+    );
+    expect(recovery.journal().phase).not.toBe('destroyed');
+    expect(api.runInstances).not.toHaveBeenCalled();
+    expect(api.terminateInstances).not.toHaveBeenCalled();
+    expect(api.deleteVolume).not.toHaveBeenCalled();
+    expect(api.deleteSecurityGroup).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    'untagged live instance',
+    'invalid reservation',
+    'invalid page',
+    'unowned volume',
+    'malformed mapping',
+    'missing device name',
+  ])(
+    'retains IDs before rejecting %s and checks the disk after the mapping disappears',
+    async (kind) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'stripped',
+      });
+      const recovery = makeRecovery(harness);
+      const candidate = instance({ Tags: [] });
+      const response = inventory(candidate);
+      if (kind === 'invalid reservation') response.Reservations[0].OwnerId = '';
+      if (kind === 'malformed mapping') {
+        candidate.Tags = identities.instance.tags;
+        candidate.BlockDeviceMappings.unshift(null);
+      }
+      if (kind === 'missing device name') {
+        candidate.Tags = identities.instance.tags;
+        delete candidate.BlockDeviceMappings[0].DeviceName;
+      }
+      if (kind === 'unowned volume') {
+        harness.api.describeInstances
+          .mockResolvedValueOnce({ Reservations: [] })
+          .mockResolvedValueOnce({ Reservations: [] });
+        harness.api.describeVolumes.mockResolvedValueOnce({
+          Volumes: [volume({ Tags: [] })],
+        });
+      } else {
+        const page =
+          kind === 'invalid page' ? { ...response, NextToken: '' } : response;
+        harness.api.describeInstances.mockResolvedValueOnce(page);
+      }
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+      });
+      expect(recovery.journal().resources).toHaveLength(1);
+      await expectSurvivorBlocked(recovery);
+      expect(recovery.journal().mutationAttempts).toContainEqual(
+        expect.objectContaining({
+          role: 'rootVolume',
+          state: 'prepared',
+          providerResourceId: null,
+          observedCompute: { instanceId: INSTANCE_ID, rootVolumeId: VOLUME_ID },
+        }),
+      );
+    },
+  );
+
+  it.each(
+    ['deployment', 'exact ID', 'attachment', 'volume tags'].flatMap((source) =>
+      ['instance', 'absentRoot'].map((crash) => [source, crash]),
+    ),
+  )(
+    'retains a disk found by %s during expiry after the %s commit',
+    async (source, crash) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'stripped',
+      });
+      const recovery = makeRecovery(
+        harness,
+        crash === 'instance' ? 'instance' : 'absentRoot',
+      );
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+      });
+      const exact = expireInstance(harness);
+      harness.api.describeInstances.mockImplementation(
+        async ({ Filters, InstanceIds }) => {
+          if (InstanceIds)
+            return source === 'exact ID'
+              ? inventory(instance({ Tags: [] }))
+              : await exact();
+          return source === 'deployment' && Filters[0].Name.startsWith('tag:')
+            ? inventory(instance({ Tags: [] }))
+            : { Reservations: [] };
+        },
+      );
+      harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
+        Volumes:
+          (source === 'attachment' &&
+            Filters[0].Name === 'attachment.instance-id') ||
+          (source === 'volume tags' && Filters[0].Name.startsWith('tag:'))
+            ? [volume({ Tags: [] })]
+            : [],
+      }));
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code:
+          crash === 'instance'
+            ? 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT'
+            : 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      expireInstance(harness);
+      await expectSurvivorBlocked(recovery);
+      expect(recovery.journal().mutationAttempts).toContainEqual(
+        expect.objectContaining({
+          role: 'rootVolume',
+          state: crash === 'instance' ? 'prepared' : 'absent',
+          providerResourceId: null,
+          observedCompute: { instanceId: INSTANCE_ID, rootVolumeId: VOLUME_ID },
+        }),
+      );
+      expect(recovery.journal().deletionRecords).toHaveLength(0);
+    },
+  );
+
+  it.each(['provisioning', 'destruction', 'group fence'])(
+    'finds an untagged detaching disk by attachment during %s and by ID after detachment',
+    async (when) => {
+      const harness = makeHarness({ securityGroup: 'exact' });
+      const recovery = makeRecovery(harness);
+      harness.api.describeInstances.mockResolvedValue(
+        inventory(
+          instance({
+            Tags: [],
+            State: { Name: 'terminated' },
+            BlockDeviceMappings: [],
+          }),
+        ),
+      );
+      const disk = volume({
+        Tags: [],
+        Attachments: [{ ...volume().Attachments[0], State: 'detaching' }],
+      });
+      harness.api.describeVolumes.mockImplementation(async ({ Filters }) => {
+        const journal = recovery.journal();
+        const visible =
+          when === 'provisioning' ||
+          (when === 'destruction'
+            ? journal.phase === 'destroying'
+            : journal.destroyAttempts.length > 0);
+        return {
+          Volumes:
+            visible &&
+            Filters[0].Name === 'attachment.instance-id' &&
+            Filters[0].Values[0] === INSTANCE_ID
+              ? [disk]
+              : [],
+        };
+      });
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code:
+          when === 'provisioning'
+            ? 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT'
+            : 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      await expectSurvivorBlocked(recovery);
+      expect(recovery.journal().mutationAttempts).toContainEqual(
+        expect.objectContaining({
+          role: 'rootVolume',
+          state: when === 'provisioning' ? 'prepared' : 'absent',
+          providerResourceId: null,
+          observedCompute: { instanceId: INSTANCE_ID, rootVolumeId: VOLUME_ID },
+        }),
+      );
+    },
+  );
+
+  it.each(['tagged volume', 'token mapping'])(
+    'rechecks a %s by ID on a group-only retry',
+    async (kind) => {
+      const harness = makeHarness({ securityGroup: 'exact' });
+      const recovery = makeRecovery(harness);
+      recovery.rejectLaunch();
+      if (kind === 'token mapping')
+        harness.api.describeInstances.mockResolvedValueOnce(
+          inventory(instance({ Tags: [] })),
+        );
+      else
+        harness.api.describeVolumes.mockResolvedValueOnce({
+          Volumes: [volume({ Attachments: [] })],
+        });
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      await expectSurvivorBlocked(recovery);
+      expect(recovery.journal().mutationAttempts).toHaveLength(1);
+    },
+  );
+
+  it('checks a competing disk before settling a prepared launch after a lost page commit', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'stripped',
+    });
+    const recovery = makeRecovery(harness, 'observation');
+    const other = 'vol-11111111111111111';
+    const record = instance();
+    record.BlockDeviceMappings.push({
+      DeviceName: '/dev/sda1',
+      Ebs: { VolumeId: other },
+    });
+    harness.api.describeInstances.mockResolvedValueOnce(inventory(record));
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+    });
+    expect(recovery.journal().awsUntrackedIds).toEqual([other]);
+    expect(
+      getSingleNodeDeploymentMutationAttempt(recovery.journal(), 'rootVolume')
+        ?.observedCompute,
+    ).toEqual({
+      instanceId: INSTANCE_ID,
+      rootVolumeId: VOLUME_ID,
+    });
+    await expectSurvivorBlocked(recovery, other);
+    expect(recovery.journal().resources).toHaveLength(1);
+    expect(recovery.journal().deletionRecords).toHaveLength(0);
+    harness.api.describeVolumes.mockResolvedValue({ Volumes: [] });
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+  });
+
+  it('never treats a saturated conflict inventory as exhaustive on retry', async () => {
+    const harness = makeHarness({ securityGroup: 'exact' });
+    const recovery = makeRecovery(harness);
+    recovery.rejectLaunch();
+    harness.api.describeVolumes.mockResolvedValueOnce({
+      Volumes: Array.from({ length: 130 }, (_, i) =>
+        volume({
+          VolumeId: `vol-${i.toString(16).padStart(17, '0')}`,
+          Attachments: [],
+        }),
+      ),
+    });
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+    });
+    expect(recovery.journal().awsUntrackedIds).toHaveLength(128);
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+    });
+    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+  });
+
+  it('keeps both IDs on a contradictory page without overwriting an earlier mapping', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'stripped',
+    });
+    const recovery = makeRecovery(harness, 'absentRoot');
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+    });
+    const other = 'vol-11111111111111111';
+    harness.api.describeVolumes.mockResolvedValueOnce({
+      Volumes: [
+        volume({ Tags: [] }),
+        volume({ VolumeId: other, Attachments: [] }),
+      ],
+    });
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+    });
+    expect(recovery.journal().awsUntrackedIds).toEqual([other]);
+    expect(recovery.journal().mutationAttempts).toContainEqual(
+      expect.objectContaining({
+        role: 'rootVolume',
+        state: 'absent',
+        providerResourceId: null,
+        observedCompute: { instanceId: INSTANCE_ID, rootVolumeId: VOLUME_ID },
+      }),
+    );
+    await expectSurvivorBlocked(recovery, other);
+    await expectSurvivorBlocked(recovery);
+    harness.api.describeVolumes.mockResolvedValue({ Volumes: [] });
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+  });
+
+  it('retains an instance and then a disk on successive group-only retries', async () => {
+    const harness = makeHarness({ securityGroup: 'exact' });
+    const recovery = makeRecovery(harness);
+    recovery.rejectLaunch();
+    harness.api.describeInstances.mockResolvedValueOnce(
+      inventory(instance({ BlockDeviceMappings: [] })),
+    );
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+    });
+    expect(recovery.journal().awsUntrackedIds).toEqual([INSTANCE_ID]);
+    harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
+      Volumes:
+        Filters[0].Name === 'attachment.instance-id'
+          ? [volume({ Tags: [] })]
+          : [],
+    }));
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+    });
+    expect(recovery.journal().awsUntrackedIds).toEqual([
+      INSTANCE_ID,
+      VOLUME_ID,
+    ]);
+    await expectSurvivorBlocked(recovery);
+  });
+
   it.each(['instance', 'volume'])(
     'keeps a partial %s read fenced after a lost observation commit reply',
     async (kind) => {
@@ -2355,8 +2924,9 @@ describe('AWS prepared-create reconciliation for destroy', () => {
       instance: 'terminal',
     });
     const recovery = makeRecovery(harness);
-    harness.api.describeVolumes.mockImplementation(async () => ({
+    harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
       Volumes:
+        Filters[0].Name === 'attachment.instance-id' ||
         harness.api.describeVolumes.mock.calls.length <= 2 ||
         recovery.api.deleteVolume.mock.calls.length
           ? []
@@ -2461,9 +3031,11 @@ describe('AWS prepared-create reconciliation for destroy', () => {
           inGap() ? { Reservations: [] } : read(request),
         );
       } else {
-        harness.api.describeVolumes.mockImplementation(async () => ({
+        harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
           Volumes:
-            inGap() || recovery.api.deleteVolume.mock.calls.length
+            Filters[0].Name === 'attachment.instance-id' ||
+            inGap() ||
+            recovery.api.deleteVolume.mock.calls.length
               ? []
               : [volume({ State: 'available', Attachments: [] })],
         }));

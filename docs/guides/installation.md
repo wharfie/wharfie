@@ -182,25 +182,34 @@ launch.
 
 If a root disk appears before its instance, Wharfie waits for the instance
 instead of requesting another launch. If the instance terminated before
-apply recorded its root disk, destroy checks for a surviving disk separately,
-including by any previously observed disk ID. EC2 can remove tags from a
-terminated instance. Wharfie accepts missing tags only on that termination
-record, with matching launch token, account and launch identity. Conflicting
-tags still block recovery. Live instances and disks require full ownership
-evidence.
+apply recorded its root disk, destroy checks for a surviving disk by deployment
+tags, instance attachment and any previously observed disk ID. A disk seen
+only while detaching is still checked by ID on later retries, even if its
+tags are gone.
 
-If EC2 has already dropped the termination record, Wharfie needs the original
-instance ID recorded as an owned resource in the journal. It requires four
-explicit EC2 not-found responses over at least three minutes and independently
-checks the launch token, ownership tags, volumes and attachments. Empty
-listings alone cannot resolve the launch. A surviving disk without a verified
-mapping or an unexpected attachment blocks cleanup. If the checks disagree,
-keep the journal and retry destroy after the inventory settles.
+EC2 can remove tags from a terminated instance. Wharfie accepts missing tags
+only on that termination record, with matching launch token, account and
+launch identity. Conflicting tags still block recovery. Live instances and
+disks require full ownership evidence.
+
+If EC2 has already dropped the termination record, destroy needs a journal
+that recorded the instance as owned or separately saved its verified launch
+identity before apply was interrupted. An ID alone, including one from a disk
+attachment or an older journal’s partial observation, cannot qualify. Destroy
+requires four explicit EC2 not-found responses for that instance over at
+least three minutes, with independent inventory checks. If interrupted before
+settlement, retry destroy to repeat those checks. Empty listings alone cannot
+resolve the launch.
 
 Wharfie verifies ownership of the live root before terminating the instance
 and waits for any retained root to detach before deleting it. Even if the
 journal lists only a security group, destroy checks for a leftover instance
-or disk before deleting the group and confirming cleanup.
+or disk before deleting the group and confirming cleanup. Unexpected IDs
+remain in the journal for independent lookups. A surviving disk without a
+verified mapping, an unexpected attachment or conflicting inventory blocks
+cleanup. Keep the journal and retry destroy after the inventory settles.
+If the journal reaches its limit of 128 unexpected IDs, automatic cleanup
+stops because the inventory may be incomplete.
 
 On Hetzner, repeat apply with the same `HCLOUD_TOKEN` to finish publishing a
 complete private credential binding after interruption. Status and destroy

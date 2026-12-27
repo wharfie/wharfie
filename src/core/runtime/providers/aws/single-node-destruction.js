@@ -15,7 +15,9 @@ import {
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
+  inspectAwsSingleNodeUntrackedCompute,
 } from './single-node-evidence.js';
+import { createAwsSingleNodeInventoryGuard } from './single-node-inventory.js';
 import {
   createAwsDeletionRecord,
   createAwsDestructionAttempt,
@@ -50,6 +52,8 @@ const CONVERGE_KEYS = new Set([
   'storedResourceIds',
   'observedRootVolumeId',
   'recordComputeObservation',
+  'untrackedIds',
+  'recordUntrackedIds',
   'storedDestroyAttempts',
   'storedDeletionRecords',
   'api',
@@ -534,12 +538,90 @@ function instanceIsAbsent(observation) {
 }
 
 /**
+ * Share the same durable constraints across instance, disk and group reads.
+ * A late positive can add a lookup obligation, never a deletion target.
+ * @param {Readonly<Record<string, any>>} input
+ * @param {Readonly<Record<string, any>>} intent
+ * @param {Readonly<Record<string, string|null>>} ids
+ * @param {string|null} observedRootVolumeId
+ * @param {Readonly<Record<string, Function>>} api
+ */
+function destructionInventory(input, intent, ids, observedRootVolumeId, api) {
+  const guard = createAwsSingleNodeInventoryGuard({
+    instanceId: ids.instance,
+    rootVolumeId: ids.rootVolume ?? observedRootVolumeId,
+    paired: ids.instance !== null,
+    recordComputeObservation: input.recordComputeObservation,
+    recordUntrackedIds: input.recordUntrackedIds,
+  });
+  /** @param {readonly string[]} found @param {string} source */
+  async function remember(found, source) {
+    if (await guard.remember(found, source))
+      throw new AwsSingleNodeEvidenceConflictError();
+  }
+  /** @param {unknown} request */
+  async function inspectRoot(request) {
+    return await inspectAwsSingleNodeRootVolume(request, remember);
+  }
+  /** No disk is permitted after absence, even on the first page. */
+  async function checkEmptySlot() {
+    return await inspectAwsSingleNodeRootVolumeSlot(
+      {
+        intent,
+        api,
+        instanceId: ids.instance,
+        rootVolumeId: guard.rootVolumeId,
+      },
+      async (found, source) => {
+        await remember(found, source);
+        throw new AwsSingleNodeEvidenceConflictError();
+      },
+    );
+  }
+  if (!Array.isArray(input.untrackedIds))
+    throw new TypeError(INVALID_DEPENDENCIES);
+  const untracked = Object.freeze([...input.untrackedIds]);
+  /** Never promote unpaired IDs into the primary observation. */
+  async function checkUntracked() {
+    return await inspectAwsSingleNodeUntrackedCompute(
+      { intent, api, ids: untracked },
+      guard.rememberUntracked,
+    );
+  }
+  /** @returns {Promise<Readonly<Record<string, any>>>} */
+  async function checkBeforeGroup() {
+    if (untracked.length) await checkUntracked();
+    if (ids.instance === null)
+      return await inspectAwsSingleNodeEmptyCompute({ intent, api }, remember);
+    const current = await inspectAwsSingleNodeInstance(
+      {
+        intent,
+        api,
+        securityGroupId: ids.securityGroup,
+        storedResourceId: ids.instance,
+      },
+      remember,
+    );
+    if (current.status !== 'absent' && current.instanceState !== 'terminated')
+      throw new AwsSingleNodeEvidenceConflictError();
+    return await checkEmptySlot();
+  }
+  return {
+    remember,
+    inspectRoot,
+    checkEmptySlot,
+    checkUntracked,
+    checkBeforeGroup,
+    hasUntracked: untracked.length > 0,
+  };
+}
+
+/**
  * @param {Readonly<Record<string, any>>} intent
  * @param {string|null} id
  * @param {string|null} securityGroupId
  * @param {string|null} rootVolumeId
- * @param {string|null} observedRootVolumeId
- * @param {Function} recordComputeObservation
+ * @param {ReturnType<typeof destructionInventory>} inventory
  * @param {Readonly<Record<string, any>>|null} storedAttempt
  * @param {Readonly<Record<string, any>>|null} storedDeletion
  * @param {Readonly<Record<string, Function>>} api
@@ -553,8 +635,7 @@ async function destroyInstance(
   id,
   securityGroupId,
   rootVolumeId,
-  observedRootVolumeId,
-  recordComputeObservation,
+  inventory,
   storedAttempt,
   storedDeletion,
   api,
@@ -576,53 +657,26 @@ async function destroyInstance(
     storedResourceId: id,
     api,
   });
-  /** @param {string|null} instanceId @param {string|null} mapping */
-  async function rememberMapping(instanceId, mapping) {
-    const expected = rootVolumeId ?? observedRootVolumeId;
-    if (
-      (instanceId !== null && instanceId !== id) ||
-      (mapping !== null && expected !== null && mapping !== expected)
-    )
-      throw new AwsSingleNodeEvidenceConflictError();
-    if (expected === null && mapping !== null) {
-      await Reflect.apply(recordComputeObservation, undefined, [
-        Object.freeze({ instanceId: id, rootVolumeId: mapping }),
-      ]);
-      observedRootVolumeId = mapping;
-    }
-  }
-  /** Any disk seen after a durable absence blocks this destroy, even on page one. */
-  async function checkEmptySlot() {
-    return await inspectAwsSingleNodeRootVolumeSlot(
-      { intent, api },
-      async (instanceId, volumeId) => {
-        await rememberMapping(instanceId, volumeId);
-        throw new AwsSingleNodeEvidenceConflictError();
-      },
-    );
-  }
   /** @param {unknown} input */
   async function inspectMapping(input) {
-    const current = await inspectAwsSingleNodeInstance(input, rememberMapping);
+    const current = await inspectAwsSingleNodeInstance(
+      input,
+      inventory.remember,
+    );
     if (rootVolumeId === null && current.status === 'absent') {
       // Recheck an aged-out tombstone as a single sample. A failed lookup
       // invalidates the whole sample, including token and disk inventory.
-      const slot =
-        observedRootVolumeId === null
-          ? await checkEmptySlot()
-          : await inspectAwsSingleNodeRootVolume({
-              intent,
-              api,
-              instanceId: id,
-              rootVolumeId: observedRootVolumeId,
-            });
+      const slot = await inventory.checkEmptySlot();
       if (slot.status !== 'absent')
         throw new AwsSingleNodeEvidenceConflictError();
-      await inspectAwsSingleNodeExpiredInstance({
-        intent,
-        instanceId: id,
-        api,
-      });
+      await inspectAwsSingleNodeExpiredInstance(
+        {
+          intent,
+          instanceId: id,
+          api,
+        },
+        inventory.remember,
+      );
     }
     return current;
   }
@@ -699,28 +753,13 @@ async function destroyInstance(
         'resource-reappeared',
       );
     }
-    const checkId = observation.rootVolumeId ?? observedRootVolumeId;
-    const root =
-      checkId === null
-        ? await inspectBounded(
-            'rootVolume',
-            checkEmptySlot,
-            deepFreeze({ intent, api }),
-            budget,
-            timing,
-          )
-        : await inspectBounded(
-            'rootVolume',
-            inspectAwsSingleNodeRootVolume,
-            deepFreeze({
-              intent,
-              api,
-              instanceId: id,
-              rootVolumeId: checkId,
-            }),
-            budget,
-            timing,
-          );
+    const root = await inspectBounded(
+      'rootVolume',
+      inventory.checkEmptySlot,
+      inspectionInput,
+      budget,
+      timing,
+    );
     if (root.status !== 'absent') {
       throw new AwsSingleNodeDestructionConflictError(
         'rootVolume',
@@ -774,7 +813,7 @@ async function destroyInstance(
     consumeAttempt('rootVolume', budget, timing);
     let root;
     try {
-      root = await inspectAwsSingleNodeRootVolume(
+      root = await inventory.inspectRoot(
         deepFreeze({ intent, instanceId: id, rootVolumeId, api }),
       );
     } catch (error) {
@@ -872,6 +911,7 @@ async function waitForRootDisposition(
  * @param {Readonly<Record<string, any>>} intent
  * @param {string|null} id
  * @param {string|null} instanceId
+ * @param {Function} inspectRoot
  * @param {Readonly<Record<string, any>>|null} storedAttempt
  * @param {Readonly<Record<string, any>>|null} storedDeletion
  * @param {Readonly<Record<string, Function>>} api
@@ -884,6 +924,7 @@ async function destroyRootVolume(
   intent,
   id,
   instanceId,
+  inspectRoot,
   storedAttempt,
   storedDeletion,
   api,
@@ -907,7 +948,7 @@ async function destroyRootVolume(
   });
   let observation = await inspectBounded(
     'rootVolume',
-    inspectAwsSingleNodeRootVolume,
+    inspectRoot,
     inspectionInput,
     budget,
     timing,
@@ -924,7 +965,7 @@ async function destroyRootVolume(
   observation = await waitForRootDisposition(
     observation,
     id,
-    inspectAwsSingleNodeRootVolume,
+    inspectRoot,
     inspectionInput,
     budget,
     timing,
@@ -957,7 +998,7 @@ async function destroyRootVolume(
     // Verify again before DELETE, including both attachment projections.
     observation = await inspectBounded(
       'rootVolume',
-      inspectAwsSingleNodeRootVolume,
+      inspectRoot,
       inspectionInput,
       budget,
       timing,
@@ -965,7 +1006,7 @@ async function destroyRootVolume(
     observation = await waitForRootDisposition(
       observation,
       id,
-      inspectAwsSingleNodeRootVolume,
+      inspectRoot,
       inspectionInput,
       budget,
       timing,
@@ -986,7 +1027,7 @@ async function destroyRootVolume(
     }
     observation = await inspectBounded(
       'rootVolume',
-      inspectAwsSingleNodeRootVolume,
+      inspectRoot,
       inspectionInput,
       budget,
       timing,
@@ -994,7 +1035,7 @@ async function destroyRootVolume(
     observation = await waitForRootDisposition(
       observation,
       id,
-      inspectAwsSingleNodeRootVolume,
+      inspectRoot,
       inspectionInput,
       budget,
       timing,
@@ -1021,7 +1062,7 @@ async function destroyRootVolume(
  * @param {Function} recordDestroyAttempt
  * @param {Function} recordDeletion
  * @param {Readonly<Record<string, Function>>} timing
- * @param {boolean} groupOnly
+ * @param {Function|null} checkCompute
  * @returns {Promise<Readonly<Record<string, any>>|null>}
  */
 async function destroySecurityGroup(
@@ -1033,7 +1074,7 @@ async function destroySecurityGroup(
   recordDestroyAttempt,
   recordDeletion,
   timing,
-  groupOnly,
+  checkCompute,
 ) {
   const budget = createBudget(timing);
   /**
@@ -1041,10 +1082,10 @@ async function destroySecurityGroup(
    * the group fence, after it, and again before settlement.
    */
   async function confirmEmptyCompute() {
-    if (!groupOnly) return;
+    if (!checkCompute) return;
     const compute = await inspectBounded(
       'instance',
-      inspectAwsSingleNodeEmptyCompute,
+      checkCompute,
       deepFreeze({ intent, api }),
       budget,
       timing,
@@ -1181,6 +1222,7 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
     if (
       typeof input.recordDestroyAttempt !== 'function' ||
       typeof input.recordComputeObservation !== 'function' ||
+      typeof input.recordUntrackedIds !== 'function' ||
       typeof input.recordDeletion !== 'function'
     ) {
       throw new TypeError(
@@ -1188,6 +1230,21 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
       );
     }
     const timing = createTiming(now, sleep);
+    const inventory = destructionInventory(
+      input,
+      intent,
+      ids,
+      observedRootVolumeId,
+      api,
+    );
+    if (inventory.hasUntracked && ids.instance !== null)
+      await inspectBounded(
+        'instance',
+        inventory.checkUntracked,
+        {},
+        createBudget(timing),
+        timing,
+      );
     /** @type {Record<string, Readonly<Record<string, any>>|null>} */
     const finalDeletions = {};
     finalDeletions.instance = await destroyInstance(
@@ -1195,8 +1252,7 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
       ids.instance,
       ids.securityGroup,
       ids.rootVolume,
-      observedRootVolumeId,
-      input.recordComputeObservation,
+      inventory,
       attempts.instance,
       deletions.instance,
       api,
@@ -1208,6 +1264,7 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
       intent,
       ids.rootVolume,
       ids.instance,
+      inventory.inspectRoot,
       attempts.rootVolume,
       deletions.rootVolume,
       api,
@@ -1224,7 +1281,11 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
       input.recordDestroyAttempt,
       input.recordDeletion,
       timing,
-      ids.instance === null && ids.rootVolume === null,
+      ids.rootVolume === null
+        ? inventory.checkBeforeGroup
+        : inventory.hasUntracked
+          ? inventory.checkUntracked
+          : null,
     );
 
     const result = deepFreeze(

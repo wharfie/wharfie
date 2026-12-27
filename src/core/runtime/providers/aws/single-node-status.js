@@ -14,6 +14,7 @@ import {
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
+  inspectAwsSingleNodeUntrackedCompute,
 } from './single-node-evidence.js';
 
 const INPUT_KEYS = new Set(['journal']);
@@ -23,6 +24,7 @@ const DEPENDENCY_KEYS = new Set([
   'inspectInstance',
   'inspectRootVolume',
   'inspectRootVolumeSlot',
+  'inspectUntrackedCompute',
 ]);
 const AUTHORITY_KEYS = new Set([
   'schemaVersion',
@@ -708,7 +710,12 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
         // supplies no mapping. Check independently for deployment residue.
         rootVolume = await inspectSafely(
           ports.inspectRootVolumeSlot,
-          { intent, api: authority.api },
+          {
+            intent,
+            api: authority.api,
+            instanceId,
+            rootVolumeId: observed?.rootVolumeId ?? null,
+          },
           (slot) => {
             if (!isPlainObject(slot)) throw new AwsSingleNodeStatusReadError();
             const settling =
@@ -763,6 +770,34 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
         instance = Object.freeze({ ...instance, state: 'conflict' });
         rootVolume = Object.freeze({ ...rootVolume, state: 'conflict' });
       }
+      if (journal.awsUntrackedIds) {
+        // IDs outside the launch pair are lookup obligations only. Report
+        // residue without exposing any of those IDs as the owned resource.
+        const extra = await inspectSafely(
+          ports.inspectUntrackedCompute,
+          { intent, api: authority.api, ids: journal.awsUntrackedIds },
+          (value) => ({
+            state:
+              isPlainObject(value) && value.status === 'absent'
+                ? 'absent'
+                : 'conflict',
+          }),
+        );
+        if (extra.state === 'conflict') {
+          if (
+            journal.awsUntrackedIds.some((/** @type {string} */ id) =>
+              id.startsWith('i-'),
+            )
+          )
+            instance = Object.freeze({ ...instance, state: 'conflict' });
+          if (
+            journal.awsUntrackedIds.some((/** @type {string} */ id) =>
+              id.startsWith('vol-'),
+            )
+          )
+            rootVolume = Object.freeze({ ...rootVolume, state: 'conflict' });
+        }
+      }
       result = createResult(
         journal,
         Object.freeze({ instance, rootVolume, securityGroup }),
@@ -802,6 +837,7 @@ const productionStatus = createAwsSingleNodeStatusFactory({
   inspectInstance: inspectAwsSingleNodeInstance,
   inspectRootVolume: inspectAwsSingleNodeRootVolume,
   inspectRootVolumeSlot: inspectAwsSingleNodeRootVolumeSlot,
+  inspectUntrackedCompute: inspectAwsSingleNodeUntrackedCompute,
 });
 
 /**

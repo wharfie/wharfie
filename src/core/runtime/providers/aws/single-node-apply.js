@@ -27,6 +27,8 @@ import {
   prepareSingleNodeDeploymentMutations,
   rejectSingleNodeDeploymentMutation,
   recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
+  recordSingleNodeDeploymentAwsVerifiedInstance,
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   recordSingleNodeDeploymentTransitionActivation,
@@ -941,6 +943,10 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
         /** @type {Readonly<Record<string, any>>} */
         let provisioned;
         if (currentJournal.phase === 'provisioning') {
+          if (currentJournal.awsUntrackedIds)
+            throw new Error(
+              'awsSingleNodeApply cannot launch over conflicting EC2 inventory.',
+            );
           const recovery =
             getSingleNodeDeploymentProvisioningRecoveryState(currentJournal);
           provisioned = validateProvisioningResult(
@@ -954,14 +960,37 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
                   currentJournal,
                   'rootVolume',
                 )?.observedCompute ?? null,
+              verifiedInstanceId:
+                getSingleNodeDeploymentMutationAttempt(
+                  currentJournal,
+                  'instance',
+                )?.verifiedInstanceId ?? null,
+              recordVerifiedInstance: async (/** @type {unknown} */ id) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsVerifiedInstance(
+                    currentJournal,
+                    id,
+                  ),
+                );
+              },
               api: authority.api,
+              recordUntrackedIds: async (/** @type {unknown} */ ids) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsUntrackedIds(
+                    currentJournal,
+                    ids,
+                  ),
+                );
+              },
               recordComputeObservation: async (
                 /** @type {unknown} */ observation,
+                /** @type {unknown} */ extra,
               ) => {
                 await commit(
                   recordSingleNodeDeploymentAwsComputeObservation(
                     currentJournal,
                     observation,
+                    extra,
                   ),
                 );
               },
