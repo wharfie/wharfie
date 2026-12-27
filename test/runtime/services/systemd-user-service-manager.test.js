@@ -299,7 +299,8 @@ async function createHarness(options = {}) {
         if (state.cleanExitArtifactId === selectedIdentity.artifactId) {
           state.active = false;
         }
-      } else if (operation === 'stop') {
+      } else if (operation === 'stop' || operation === 'disable') {
+        if (operation === 'disable') state.enabled = false;
         // Stopping an already failed unit does not clear its failed state.
         if (state.exitFailedOnStopOnce) {
           state.exitFailedOnStopOnce = false;
@@ -310,9 +311,6 @@ async function createHarness(options = {}) {
       } else if (operation === 'reset-failed') {
         if (await isFailed()) state.active = false;
         state.systemdMode = 'normal';
-      } else if (operation === 'disable') {
-        state.enabled = false;
-        state.active = false;
       }
       if (operation === 'show' && args.includes('--property=UnitPath')) {
         return { stdout: `${state.unitPaths.join(' ')}\n`, stderr: '' };
@@ -5535,6 +5533,90 @@ describe('systemd user service manager', () => {
       /different unit or additional drop-ins/,
     );
   });
+
+  it.each(/** @type {const} */ (['stop', 'uninstall']))(
+    '%s clears an existing or newly failed unit, then independently proves inactivity',
+    async (action) => {
+      for (const alreadyFailed of [true, false]) {
+        const h = await createHarness();
+        await h.operator.install();
+        if (alreadyFailed) h.state.systemdMode = 'failed';
+        else h.state.exitFailedOnStopOnce = true;
+        await expect(h.operator[action]()).resolves.toMatchObject({
+          outcome: action === 'stop' ? 'stopped' : 'uninstalled',
+        });
+        expect(h.state.active).toBe(false);
+        await h.operator[action]();
+        expect(
+          h.calls.filter(({ args }) => args[1] === 'reset-failed'),
+        ).toEqual([
+          {
+            command: 'systemctl',
+            args: ['--user', 'reset-failed', h.layout.unitName],
+          },
+        ]);
+      }
+    },
+    15_000,
+  );
+
+  it('refuses reset-failed when the effective unit changes during disable', async () => {
+    const h = await createHarness();
+    await h.operator.install();
+    h.state.systemdMode = 'failed';
+    const execute = h.execute.getMockImplementation();
+    h.execute.mockImplementation(async (command, args) => {
+      const result = await execute(command, args);
+      if (args[1] === 'disable') h.state.dropInPaths = '/foreign.conf';
+      return result;
+    });
+    await expect(h.operator.uninstall()).rejects.toThrow(
+      /Cannot reset failure/,
+    );
+    expect(h.calls.some(({ args }) => args[1] === 'reset-failed')).toBe(false);
+    await expect(fsp.stat(h.layout.unitPath)).resolves.toBeDefined();
+  });
+
+  it.each(/** @type {const} */ (['start', 'converge', 'stop']))(
+    '%s reports the last observation without polling past its deadline',
+    async (action) => {
+      const h = await createHarness();
+      await h.operator.converge();
+      h.state.runtimeMode = 'starting';
+      let clock = 0;
+      const execute = h.execute.getMockImplementation();
+      const operator = h.createOperatorForTarget(TARGET, {
+        execute: async (
+          /** @type {string} */ command,
+          /** @type {string[]} */ args,
+          /** @type {{timeoutMs: number}} */ limit,
+        ) => {
+          clock += 5;
+          if (limit?.timeoutMs < 5) throw new Error(`${command} timed out.`);
+          if (args[1] === 'stop') return { stdout: '', stderr: '' };
+          return await execute(command, args);
+        },
+        monotonicNow: () => clock,
+        wait: async (/** @type {number} */ ms) => {
+          clock += ms;
+        },
+        pollIntervalMs: 200,
+        startTimeoutMs: 600,
+        stopTimeoutMs: 600,
+      });
+      await expect(operator[action]()).rejects.toMatchObject(
+        action === 'stop'
+          ? {
+              code: 'systemd-user-service-stop-timeout',
+              status: { activeState: 'active' },
+            }
+          : {
+              code: 'systemd-user-service-health-timeout',
+              status: { health: 'starting' },
+            },
+      );
+    },
+  );
 
   it('never stops or uninstalls a foreign effective unit with the same name', async () => {
     const harness = await createHarness();

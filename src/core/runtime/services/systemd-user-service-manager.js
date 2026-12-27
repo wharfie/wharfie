@@ -3920,6 +3920,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const deadline = monotonicNow() + timeoutMs;
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (last && monotonicNow() >= deadline) break;
       last = await observeInstallation(installation, { integrity, deadline });
       if (last.health === expected) return last;
       const remaining = deadline - monotonicNow();
@@ -3946,17 +3947,44 @@ export function createSystemdUserServiceOperator(options = {}) {
    * must not prevent a data-preserving stop or uninstall from converging.
    * @param {Readonly<Record<string, any>>} installation - Installed state.
    * @param {number} timeoutMs - Bound.
+   * @param {boolean} [resetFailure] - Stop/disable can leave a failed unit failed.
    * @returns {Promise<Readonly<Record<string, any>>>} - Inactive manager state.
    */
-  async function waitForSystemdInactive(installation, timeoutMs) {
+  async function waitForSystemdInactive(
+    installation,
+    timeoutMs,
+    resetFailure = false,
+  ) {
     const attempts = Math.ceil(timeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + timeoutMs;
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (last && monotonicNow() >= deadline) break;
       last = await readSystemd(
         installation.layout,
         remainingCommandTime(deadline),
       );
+      if (resetFailure && last.activeState === 'failed') {
+        const { layout } = installation;
+        if (
+          !hasExpectedEffectiveUnit(last, layout) ||
+          last.mainPid !== 0 ||
+          (
+            await inspectFixedUnitFile({
+              fsOps,
+              layout,
+              uid: Number(getFilesystemUid()),
+            })
+          ).state !== 'managed'
+        ) {
+          throw new Error(
+            'Cannot reset failure without the exact stopped managed unit.',
+          );
+        }
+        resetFailure = false;
+        await systemctl(['reset-failed', layout.unitName]);
+        last = await readSystemd(layout, remainingCommandTime(deadline));
+      }
       if (last.activeState === 'inactive') return last;
       const remaining = deadline - monotonicNow();
       if (remaining <= 0) break;
@@ -4674,6 +4702,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const deadline = monotonicNow() + startTimeoutMs;
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (last && monotonicNow() >= deadline) break;
       last = await observeInstallation(installation, { integrity, deadline });
       if (last.health === 'healthy') return 'healthy';
       // A killed resident cannot clear its durable READY. That can leave a
@@ -7217,7 +7246,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       await requireManagedActivation(context, locked.installation, true);
       await assertExpectedEffectiveUnit(locked.installation);
       await systemctl(['stop', context.layout.unitName]);
-      await waitForSystemdInactive(locked.installation, stopTimeoutMs);
+      await waitForSystemdInactive(locked.installation, stopTimeoutMs, true);
       const observed = await observeInstallation(locked.installation, {
         tolerateSystemdFailure: true,
       });
@@ -7446,7 +7475,11 @@ export function createSystemdUserServiceOperator(options = {}) {
           );
         }
         await systemctl(['disable', '--now', context.layout.unitName]);
-        await waitForSystemdInactive({ layout: context.layout }, stopTimeoutMs);
+        await waitForSystemdInactive(
+          { layout: context.layout },
+          stopTimeoutMs,
+          true,
+        );
       } else if (systemd.loadState !== 'not-found') {
         throw new Error(
           'Systemd user-service state is not safe for orphan cleanup.',
