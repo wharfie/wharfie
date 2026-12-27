@@ -168,11 +168,19 @@ async function awsRecords(api, role, filters) {
 
 /** @param {Record<string, any>} journal @param {string} role @returns {string|number|null} */
 function resourceId(journal, role) {
-  return (
-    journal.resources.find(
-      (/** @type {Record<string, any>} */ entry) => entry.role === role,
-    )?.providerResourceId ?? null
+  const resource = journal.resources.find(
+    (/** @type {Record<string, any>} */ entry) => entry.role === role,
   );
+  if (resource) return resource.providerResourceId;
+  if (journal.providerIntent.provider !== 'aws') return null;
+  // A partial launch observation is not deletion authority, but its ID
+  // still needs an independent read even if the tags have disappeared.
+  const observed = journal.mutationAttempts.find(
+    (/** @type {Record<string, any>} */ entry) => entry.role === 'rootVolume',
+  )?.observedCompute;
+  if (role === 'instance') return observed?.instanceId ?? null;
+  if (role === 'rootVolume') return observed?.rootVolumeId ?? null;
+  return null;
 }
 
 /** @param {Record<string, any>} report @returns {Record<string, any>} */

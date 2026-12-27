@@ -5,6 +5,7 @@ import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from '../../src/core/runtime/providers/aws/ownership.js';
 import {
+  createAwsDeletionRecord,
   createAwsProvisionedResourceRecord,
   createAwsProvisioningMutationAttempt,
 } from '../../src/core/runtime/providers/aws/single-node-journal-evidence.js';
@@ -21,6 +22,9 @@ import {
   createSingleNodeDeploymentJournal,
   prepareSingleNodeDeploymentMutation,
   prepareSingleNodeDeploymentMutations,
+  recordSingleNodeDeploymentAbsentAwsRootVolume,
+  recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentDeletion,
 } from '../../src/core/runtime/single-node-deployment-journal.js';
 import {
   createSingleNodeStatusActiveJournal,
@@ -49,8 +53,11 @@ beforeAll(async () => {
   awsJournal = await createAwsJournal();
 });
 
-/** Build real canonical journal authority through the production validators. */
-async function createAwsJournal() {
+/**
+ * Build real canonical journal authority through the production validators.
+ * @param {{partialLaunch?: boolean}} [options] - Stop after observing compute IDs.
+ */
+async function createAwsJournal(options = {}) {
   const desired = createSingleNodeDeploymentDesired({
     intent: createSingleNodeDeploymentIntent({
       deployment: fixture.desired.intent.deployment,
@@ -229,6 +236,12 @@ async function createAwsJournal() {
     ),
   );
   for (const role of ['securityGroup', 'instance', 'rootVolume']) {
+    if (options.partialLaunch && role === 'instance') {
+      return recordSingleNodeDeploymentAwsComputeObservation(journal, {
+        instanceId: AWS_IDS.instance,
+        rootVolumeId: AWS_IDS.rootVolume,
+      });
+    }
     journal = completeSingleNodeDeploymentMutation(
       journal,
       createAwsProvisionedResourceRecord(
@@ -491,6 +504,61 @@ describe('independent live deployment cleanup audit', () => {
       MaxResults: 500,
     });
     expect(authority.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks observed IDs even after destroy settled an unrecorded root and tags disappeared', async () => {
+    let journal = await createAwsJournal({ partialLaunch: true });
+    const intent = journal.providerIntent.intent;
+    const { audit, api } = awsHarness({
+      describeVolumes: jest.fn(async (/** @type {any} */ request) => ({
+        Volumes:
+          request.Filters[0].Name === 'volume-id'
+            ? [{ VolumeId: AWS_IDS.rootVolume }]
+            : [],
+      })),
+    });
+    expect((await audit({ journal })).status).toBe('present');
+    expect(api.describeInstances).toHaveBeenCalledWith({
+      Filters: [{ Name: 'instance-id', Values: [AWS_IDS.instance] }],
+      MaxResults: 500,
+    });
+    journal = completeSingleNodeDeploymentMutation(
+      journal,
+      createAwsProvisionedResourceRecord(intent, 'instance', AWS_IDS.instance),
+    );
+    journal = advanceSingleNodeDeploymentJournal(journal, 'destroying');
+    journal = recordSingleNodeDeploymentAbsentAwsRootVolume(
+      journal,
+      createAwsProvisioningMutationAttempt(intent, 'rootVolume'),
+    );
+    for (const role of /** @type {const} */ (['instance', 'securityGroup'])) {
+      journal = recordSingleNodeDeploymentDeletion(
+        journal,
+        createAwsDeletionRecord(intent, role, AWS_IDS[role], null),
+      );
+    }
+    journal = advanceSingleNodeDeploymentJournal(journal, 'destroyed');
+    const result = await audit({ journal });
+    expect(result.status).toBe('present');
+    expect(result.resources).toContainEqual({
+      role: 'rootVolume',
+      id: AWS_IDS.rootVolume,
+      status: 'present',
+    });
+    expect(result.inventory).toContainEqual({
+      role: 'rootVolume',
+      count: 0,
+      status: 'absent',
+    });
+    api.describeVolumes.mockImplementation(
+      async (/** @type {any} */ request) => {
+        if (request.Filters[0].Name === 'volume-id') throw new Error('offline');
+        return { Volumes: [] };
+      },
+    );
+    expect((await audit({ journal })).status).toBe('unknown');
+    api.describeVolumes.mockResolvedValue({ Volumes: [] });
+    expect((await audit({ journal })).status).toBe('absent');
   });
 
   it.each(['running', 'shutting-down'])(
