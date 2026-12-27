@@ -977,7 +977,7 @@ async function inspectPublication(
  * @param {number} expectedUid - Local owner.
  */
 async function assertSameFile(filePath, stats, expectedUid) {
-  const current = await lstat(filePath);
+  const current = await fs.lstat(filePath);
   assertPrivateStats(
     current,
     'file',
@@ -988,11 +988,16 @@ async function assertSameFile(filePath, stats, expectedUid) {
   if (
     current.dev !== stats.dev ||
     current.ino !== stats.ino ||
-    current.nlink !== stats.nlink ||
     current.size !== stats.size ||
-    current.mtimeMs !== stats.mtimeMs ||
-    current.ctimeMs !== stats.ctimeMs
+    current.mtimeMs !== stats.mtimeMs
   ) {
+    throw new HetznerCredentialBindingInvalidError();
+  }
+  if (current.nlink !== stats.nlink || current.ctimeMs !== stats.ctimeMs) {
+    // A stat can resolve the alias before a concurrent unlink, yet report
+    // the one remaining link. Propagate ENOENT only if the name is now gone.
+    // A surviving or replaced name never authorizes unlink on this snapshot.
+    if (stats.nlink === 2 && current.nlink === 1) await fs.lstat(filePath);
     throw new HetznerCredentialBindingInvalidError();
   }
 }
@@ -1000,7 +1005,7 @@ async function assertSameFile(filePath, stats, expectedUid) {
 /**
  * Drop only the authenticated alias, after the winner is durable.
  * @param {{directory: string, bindingPath: string}} paths - Verified paths.
- * @param {{temporary: string|null, published: boolean, stored: {stats: import('node:fs').Stats}}} publication - Verified publication.
+ * @param {{temporary: string|null, published: boolean, stored: {stats: import('node:fs').Stats, evidence: ReturnType<typeof bindingEvidence>}}} publication - Verified publication.
  * @param {number} expectedUid - Local owner.
  */
 async function finishPublication(paths, publication, expectedUid) {
@@ -1022,16 +1027,26 @@ async function finishPublication(paths, publication, expectedUid) {
     if (!hasCode(error, 'ENOENT')) throw error;
   }
   await syncDirectory(paths.directory, expectedUid);
-  const cleaned = await lstat(paths.bindingPath);
-  assertPrivateStats(cleaned, 'file', expectedUid, PRIVATE_FILE_MODE);
+  // Whether this caller or a peer removed the alias, authenticate the sole
+  // remaining link against the original canonical binding and inode.
+  const { evidence } = publication.stored;
+  const cleaned = await readBinding({
+    filePath: paths.bindingPath,
+    deploymentInstanceId: evidence.deploymentInstanceId,
+    expectedUid,
+    maximumFileLinks: 1,
+  });
   if (
-    cleaned.dev !== stats.dev ||
-    cleaned.ino !== stats.ino ||
-    cleaned.size !== stats.size ||
-    cleaned.mtimeMs !== stats.mtimeMs
+    !cleaned ||
+    cleaned.evidence.bindingId !== evidence.bindingId ||
+    cleaned.stats.dev !== stats.dev ||
+    cleaned.stats.ino !== stats.ino ||
+    cleaned.stats.size !== stats.size ||
+    cleaned.stats.mtimeMs !== stats.mtimeMs
   ) {
     throw new HetznerCredentialBindingInvalidError();
   }
+  await assertSameFile(paths.bindingPath, cleaned.stats, expectedUid);
 }
 
 /**

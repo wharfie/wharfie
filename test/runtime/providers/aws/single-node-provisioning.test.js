@@ -2082,6 +2082,7 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     'unowned volume',
     'malformed mapping',
     'missing device name',
+    'contradictory root device',
   ])(
     'retains IDs before rejecting %s and checks the disk after the mapping disappears',
     async (kind) => {
@@ -2100,6 +2101,11 @@ describe('AWS prepared-create reconciliation for destroy', () => {
       if (kind === 'missing device name') {
         candidate.Tags = identities.instance.tags;
         delete candidate.BlockDeviceMappings[0].DeviceName;
+      }
+      if (kind === 'contradictory root device') {
+        candidate.RootDeviceName = '/dev/sdf';
+        candidate.BlockDeviceMappings[0].DeviceName = '/dev/sdf';
+        candidate.BlockDeviceMappings[0].Ebs.DeleteOnTermination = false;
       }
       if (kind === 'unowned volume') {
         harness.api.describeInstances
@@ -2236,6 +2242,235 @@ describe('AWS prepared-create reconciliation for destroy', () => {
           observedCompute: { instanceId: INSTANCE_ID, rootVolumeId: VOLUME_ID },
         }),
       );
+    },
+  );
+
+  const dataDiskId = 'vol-0aaaaaaaaaaaaaaa0';
+  function dataDisk() {
+    return volume({
+      VolumeId: dataDiskId,
+      Tags: [],
+      Attachments: [
+        {
+          ...volume().Attachments[0],
+          VolumeId: dataDiskId,
+          Device: '/dev/sdf',
+          State: 'detaching',
+          DeleteOnTermination: false,
+        },
+      ],
+    });
+  }
+
+  it.each([
+    'auto-deleted root',
+    'stripped mapping',
+    'expired instance',
+    'group-only retry',
+  ])('holds an unrelated data disk only while attached (%s)', async (kind) => {
+    const live = kind === 'auto-deleted root';
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: live ? 'exact' : 'stripped',
+      volume: live ? 'exact' : 'absent',
+    });
+    const recovery = makeRecovery(
+      harness,
+      kind === 'expired instance' ? 'instance' : undefined,
+    );
+    if (kind === 'expired instance') {
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+      });
+      expireInstance(harness);
+    }
+    if (kind === 'group-only retry') {
+      recovery.rejectLaunch();
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      harness.setAbsentCompute();
+    }
+    let attached = true;
+    const read = harness.api.describeVolumes.getMockImplementation();
+    if (!read) throw new Error('missing volume fake');
+    harness.api.describeVolumes.mockImplementation(async (request) => {
+      if (live && !recovery.api.terminateInstances.mock.calls.length)
+        return read(request);
+      const [filter] = request.Filters;
+      if (
+        filter.Name === 'attachment.instance-id' &&
+        filter.Values.includes(INSTANCE_ID) &&
+        attached
+      )
+        return { Volumes: [dataDisk()] };
+      if (filter.Name === 'volume-id' && filter.Values.includes(dataDiskId))
+        return {
+          Volumes: [{ ...dataDisk(), State: 'available', Attachments: [] }],
+        };
+      return { Volumes: [] };
+    });
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: expect.stringMatching(
+        /^AWS_SINGLE_NODE_(PROVISIONING|DESTRUCTION)_CONFLICT$/u,
+      ),
+    });
+    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    attached = false;
+    await expect(recovery.destroy()).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expect(JSON.stringify(recovery.journal())).not.toContain(dataDiskId);
+    expect(recovery.api.terminateInstances).toHaveBeenCalledTimes(live ? 1 : 0);
+    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+    expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains only the ambiguous root from a mixed attachment page', async () => {
+    const harness = makeHarness({
+      securityGroup: 'exact',
+      instance: 'stripped',
+    });
+    const recovery = makeRecovery(harness);
+    harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
+      Volumes:
+        Filters[0].Name === 'attachment.instance-id'
+          ? [dataDisk(), volume({ Tags: [] })]
+          : [],
+    }));
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+    });
+    expect(JSON.stringify(recovery.journal())).not.toContain(dataDiskId);
+    await expectSurvivorBlocked(recovery);
+  });
+
+  it.each(['tag lookup', 'untracked ID lookup'])(
+    'does not require a rescue host to disappear after an untracked disk is removed (%s)',
+    async (kind) => {
+      const harness = makeHarness({ securityGroup: 'exact' });
+      const recovery = makeRecovery(harness);
+      recovery.rejectLaunch();
+      if (kind === 'untracked ID lookup') {
+        harness.api.describeVolumes.mockResolvedValueOnce({
+          Volumes: [volume({ State: 'available', Attachments: [] })],
+        });
+        await expect(recovery.destroy()).rejects.toMatchObject({
+          code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+        });
+      }
+      const rescued = volume({
+        Tags: kind === 'tag lookup' ? volume().Tags : [],
+        Attachments: [
+          { ...volume().Attachments[0], InstanceId: RESPONSE_INSTANCE_ID },
+        ],
+      });
+      harness.api.describeVolumes.mockImplementation(async ({ Filters }) => ({
+        Volumes: (
+          kind === 'tag lookup'
+            ? Filters[0].Name.startsWith('tag:')
+            : Filters[0].Name === 'volume-id'
+        )
+          ? [rescued]
+          : [],
+      }));
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+      harness.api.describeVolumes.mockResolvedValue({ Volumes: [] });
+      harness.api.describeInstances.mockImplementation(async ({ Filters }) =>
+        Filters[0].Name === 'instance-id' &&
+        Filters[0].Values.includes(RESPONSE_INSTANCE_ID)
+          ? inventory(instance({ InstanceId: RESPONSE_INSTANCE_ID, Tags: [] }))
+          : { Reservations: [] },
+      );
+      await expect(recovery.destroy()).resolves.toMatchObject({
+        status: 'destroyed',
+      });
+      expect(recovery.journal().awsUntrackedIds).toEqual([VOLUME_ID]);
+      expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+      expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+      expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    'prepared',
+    'absent root',
+    'malformed tag hit',
+    'ID after invalid tags',
+    'interrupted ID page',
+  ])(
+    'remembers a second root from independent disk indexes after a tag hit (%s)',
+    async (kind) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'stripped',
+      });
+      const settled = kind === 'absent root' || kind === 'interrupted ID page';
+      const recovery = makeRecovery(
+        harness,
+        settled ? 'absentRoot' : undefined,
+      );
+      if (settled)
+        await expect(recovery.destroy()).rejects.toMatchObject({
+          code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+        });
+      const tagged = volume({ State: 'deleting', Attachments: [] });
+      if (kind === 'malformed tag hit' || kind === 'ID after invalid tags')
+        tagged.Tags = [];
+      const second = volume({
+        VolumeId: dataDiskId,
+        Tags: [],
+        Attachments: [
+          {
+            ...volume().Attachments[0],
+            VolumeId: dataDiskId,
+            State: 'detaching',
+          },
+        ],
+      });
+      let first = true;
+      harness.api.describeVolumes.mockImplementation(
+        async ({ Filters, NextToken }) => {
+          if (NextToken) throw new Error('lost page');
+          if (
+            kind === 'interrupted ID page' ||
+            kind === 'ID after invalid tags'
+          ) {
+            if (first && Filters[0].Name.startsWith('tag:'))
+              return { Volumes: [tagged] };
+            if (first && Filters[0].Name === 'volume-id') {
+              first = false;
+              return kind === 'interrupted ID page'
+                ? { Volumes: [second], NextToken: 'another-page' }
+                : { Volumes: [second] };
+            }
+            return {
+              Volumes: Filters[0].Values.includes(dataDiskId) ? [second] : [],
+            };
+          }
+          return {
+            Volumes:
+              Filters[0].Name === 'attachment.instance-id'
+                ? [second]
+                : [tagged],
+          };
+        },
+      );
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: expect.stringMatching(
+          /^AWS_SINGLE_NODE_(PROVISIONING|DESTRUCTION)_CONFLICT$/u,
+        ),
+      });
+      expect(recovery.journal().awsUntrackedIds).toEqual([dataDiskId]);
+      expect(
+        getSingleNodeDeploymentMutationAttempt(recovery.journal(), 'rootVolume')
+          ?.observedCompute?.rootVolumeId,
+      ).toEqual(VOLUME_ID);
+      await expectSurvivorBlocked(recovery, dataDiskId);
     },
   );
 

@@ -563,20 +563,31 @@ function destructionInventory(input, intent, ids, observedRootVolumeId, api) {
   async function inspectRoot(request) {
     return await inspectAwsSingleNodeRootVolume(request, remember);
   }
-  /** No disk is permitted after absence, even on the first page. */
+  /** Check every index before rejecting a disk that reappeared after absence. */
   async function checkEmptySlot() {
-    return await inspectAwsSingleNodeRootVolumeSlot(
-      {
-        intent,
-        api,
-        instanceId: ids.instance,
-        rootVolumeId: guard.rootVolumeId,
-      },
-      async (found, source) => {
-        await remember(found, source);
+    let positive = false;
+    try {
+      const slot = await inspectAwsSingleNodeRootVolumeSlot(
+        {
+          intent,
+          api,
+          instanceId: ids.instance,
+          rootVolumeId: guard.rootVolumeId,
+        },
+        async (found, source) => {
+          await guard.remember(found, source);
+          positive = true;
+        },
+      );
+      if (positive || slot.status !== 'absent')
         throw new AwsSingleNodeEvidenceConflictError();
-      },
-    );
+      return slot;
+    } catch (error) {
+      // A later page failure must not retry with the old set of IDs.
+      if (positive && error instanceof AwsSingleNodeEvidenceTransientError)
+        throw new AwsSingleNodeEvidenceConflictError();
+      throw error;
+    }
   }
   if (!Array.isArray(input.untrackedIds))
     throw new TypeError(INVALID_DEPENDENCIES);

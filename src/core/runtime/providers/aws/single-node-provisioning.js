@@ -888,6 +888,34 @@ async function ensureCompute(context, budget, securityGroupId) {
     if (launchReply instanceof Error && !priorLaunchPossible)
       throw new AwsSingleNodeProvisioningConflictError(stage);
   }
+  /**
+   * Keep scanning independent disk indexes after a conflict, never after
+   * a failed journal write. A positive read still prevents launch replay.
+   */
+  async function inspectSlot() {
+    let conflict = false;
+    const slot = await inspectSafely(
+      inspectAwsSingleNodeRootVolumeSlot,
+      {
+        intent: context.intent,
+        instanceId: constraints.instanceId,
+        rootVolumeId: constraints.rootVolumeId,
+        api: context.api,
+      },
+      'rootVolume',
+      async (ids, source) => {
+        sawCompute = true;
+        if (
+          (await constraints.remember(ids, source)) ||
+          (launchReply instanceof Error && !priorLaunchPossible)
+        )
+          conflict = true;
+      },
+    );
+    if (conflict)
+      throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+    return slot;
+  }
   while (true) {
     const confirmedOnce = confirmingRootAbsence;
     confirmingRootAbsence = false;
@@ -926,17 +954,7 @@ async function ensureCompute(context, budget, securityGroupId) {
       ) {
         throw new AwsSingleNodeProvisioningConflictError('instance');
       }
-      const slot = await inspectSafely(
-        inspectAwsSingleNodeRootVolumeSlot,
-        {
-          intent: context.intent,
-          instanceId: constraints.instanceId,
-          rootVolumeId: constraints.rootVolumeId,
-          api: context.api,
-        },
-        'rootVolume',
-        rememberCompute,
-      );
+      const slot = await inspectSlot();
       if (slot === null) {
         await budget.pause('rootVolume');
         continue;
@@ -1119,17 +1137,7 @@ async function ensureCompute(context, budget, securityGroupId) {
       'awsProvisioning.rootVolumeId',
     );
     if (rootVolumeId === null) {
-      const slot = await inspectSafely(
-        inspectAwsSingleNodeRootVolumeSlot,
-        {
-          intent: context.intent,
-          instanceId,
-          rootVolumeId: constraints.rootVolumeId,
-          api: context.api,
-        },
-        'rootVolume',
-        rememberCompute,
-      );
+      const slot = await inspectSlot();
       if (slot === null) {
         await budget.pause('rootVolume');
         continue;

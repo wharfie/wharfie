@@ -175,7 +175,7 @@ An earlier request whose reply was lost is different: even a later refusal
 cannot prove that the first request failed. Wharfie keeps the paired create
 records and checks inventory. Recovery can replay the same fenced request
 with the original client token only while no instance or disk has been seen.
-Even if a later read fails, Wharfie saves the IDs it saw in the journal.
+Even if a later read fails, Wharfie saves possible launch IDs in the journal.
 These IDs rule out a different instance or disk on retry. They do not prove
 ownership or authorize deletion. Do not discard the journal to force another
 launch.
@@ -183,9 +183,16 @@ launch.
 If a root disk appears before its instance, Wharfie waits for the instance
 instead of requesting another launch. If the instance terminated before
 apply recorded its root disk, destroy checks for a surviving disk by deployment
-tags, instance attachment and any previously observed disk ID. A disk seen
-only while detaching is still checked by ID on later retries, even if its
-tags are gone.
+tags, instance attachment and any previously observed disk ID. A tag match
+does not end the search. A possible root seen only while detaching is still
+checked by ID on later retries, even if its tags are gone.
+
+An unrelated data disk seen only through its attachment can block cleanup
+until it detaches. If the disk is clearly separate from the root, has no
+Wharfie ownership tags and has `DeleteOnTermination` set to `false`, retry
+destroy after detachment. The disk can remain in the account. Likewise, a
+rescue host can remain after a disk under investigation is removed. Previously
+recorded IDs still require independent checks.
 
 EC2 can remove tags from a terminated instance. Wharfie accepts missing tags
 only on that termination record, with matching launch token, account and

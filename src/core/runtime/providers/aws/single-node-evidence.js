@@ -8,7 +8,10 @@ import {
 } from '../../canonical-order.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
 import { isAwsInstanceNotFound } from './instance-not-found.js';
-import { AWS_UNTRACKED_ID_LIMIT } from './single-node-inventory.js';
+import {
+  AWS_UNTRACKED_ID_LIMIT,
+  isAwsSingleNodeUnrelatedDataDisk,
+} from './single-node-inventory.js';
 import {
   AWS_SINGLE_NODE_SECURITY_GROUP_DESCRIPTION,
   createAwsSingleNodeResourceIdentity,
@@ -260,18 +263,21 @@ function decodePage(value, recordsKey) {
 }
 
 /** @typedef {(ids: readonly string[], source: string) => Promise<void>} ObserveCompute */
-/** @typedef {{pages: number, records: number, rootDevice?: string, observe?: ObserveCompute}} ReadBudget */
+/** @typedef {{pages: number, records: number, rootDevice?: string, availabilityZone?: string, pinnedVolumeIds?: readonly string[], observe?: ObserveCompute}} ReadBudget */
 
 /**
  * @param {Readonly<Record<string, any>>} [intent]
  * @param {ObserveCompute} [observe]
+ * @param {readonly string[]} [pinnedVolumeIds]
  * @returns {ReadBudget}
  */
-function createReadBudget(intent, observe) {
+function createReadBudget(intent, observe, pinnedVolumeIds) {
   return {
     pages: 0,
     records: 0,
     rootDevice: intent?.plan.providerSpec.image.rootDeviceName,
+    availabilityZone: intent?.plan.providerSpec.subnet.availabilityZone,
+    pinnedVolumeIds,
     observe,
   };
 }
@@ -283,8 +289,9 @@ function createReadBudget(intent, observe) {
  * @param {unknown} response
  * @param {string} key
  * @param {ReadBudget} budget
+ * @param {readonly string[]} [attachmentQuery]
  */
-async function inventoryPage(response, key, budget) {
+async function inventoryPage(response, key, budget, attachmentQuery) {
   if (
     budget.observe &&
     isPlainObject(response) &&
@@ -314,6 +321,7 @@ async function inventoryPage(response, key, budget) {
           for (const mapping of instance.BlockDeviceMappings) {
             if (
               mapping?.DeviceName === budget.rootDevice ||
+              mapping?.DeviceName === instance.RootDeviceName ||
               typeof mapping?.DeviceName !== 'string' ||
               !mapping.DeviceName
             )
@@ -321,6 +329,20 @@ async function inventoryPage(response, key, budget) {
           }
         }
       } else if (key === 'Volumes') {
+        // Exclude only from persistence. The original record still reaches
+        // validation and blocks cleanup until the attachment disappears.
+        if (
+          attachmentQuery &&
+          budget.rootDevice &&
+          budget.availabilityZone &&
+          isAwsSingleNodeUnrelatedDataDisk(entry, {
+            instanceIds: attachmentQuery,
+            rootDeviceName: budget.rootDevice,
+            availabilityZone: budget.availabilityZone,
+            pinnedVolumeIds: budget.pinnedVolumeIds ?? [],
+          })
+        )
+          continue;
         add(entry.VolumeId, VOLUME_ID_PATTERN);
         if (Array.isArray(entry.Attachments)) {
           for (const attachment of entry.Attachments) {
@@ -386,6 +408,9 @@ async function readAllFlat(
       ),
       recordsKey,
       budget,
+      request.Filters?.[0]?.Name === 'attachment.instance-id'
+        ? request.Filters[0].Values
+        : undefined,
     );
     consumeBudget(budget, page.records.length);
     for (const record of page.records) {
@@ -1527,7 +1552,6 @@ export async function inspectAwsSingleNodeUntrackedCompute(value, observe) {
   const input = exactDataObject(value, UNTRACKED_INPUT_KEYS);
   const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
   const api = snapshotReadApi(input.api);
-  const budget = createReadBudget(intent, observe);
   if (
     !Array.isArray(input.ids) ||
     !input.ids.length ||
@@ -1540,6 +1564,7 @@ export async function inspectAwsSingleNodeUntrackedCompute(value, observe) {
     if (isProviderId(id, INSTANCE_ID_PATTERN)) instances.push(id);
     else disks.push(evidenceId(id, VOLUME_ID_PATTERN));
   }
+  const budget = createReadBudget(intent, observe, disks);
   if (instances.length) {
     await readAllInstances(
       api,
@@ -1655,40 +1680,72 @@ export async function inspectAwsSingleNodeExpiredInstance(value, observe) {
 export async function inspectAwsSingleNodeRootVolumeSlot(value, observe) {
   const input = exactDataObject(value, ROOT_VOLUME_INPUT_KEYS);
   const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
-  const instanceId = optionalStoredId(input.instanceId, INSTANCE_ID_PATTERN);
-  const diskId = optionalStoredId(input.rootVolumeId, VOLUME_ID_PATTERN);
+  let instanceId = optionalStoredId(input.instanceId, INSTANCE_ID_PATTERN);
+  let diskId = optionalStoredId(input.rootVolumeId, VOLUME_ID_PATTERN);
   const api = snapshotReadApi(input.api);
-  const budget = createReadBudget(intent, observe);
-  // A disk can lead its instance during launch. Any positive index defeats
-  // absence, but even a fully tagged hit does not supply a root mapping.
-  const searches = [
+  // Even a rejected tag page can supply the only ID for an independent
+  // lookup. These hints never replace a pin or establish a valid slot.
+  const budget = createReadBudget(intent, async (ids, source) => {
+    await observe?.(ids, source);
+    diskId ??= ids.find((id) => id.startsWith('vol-')) ?? null;
+    instanceId ??= ids.find((id) => id.startsWith('i-')) ?? null;
+  });
+  /** @type {ReturnType<typeof describeVolumeSlot>|undefined} */
+  let observed;
+  /** @type {boolean|undefined} */
+  let deleteOnTermination;
+  let failure;
+  /** @param {readonly Record<string, any>[]} filters */
+  async function search(filters) {
+    try {
+      const volumes = await readRootVolumeSlot(filters, api, budget);
+      if (volumes.length === 0) return;
+      if (volumes.length !== 1) throw new AwsSingleNodeEvidenceConflictError();
+      const slot = describeVolumeSlot(intent, volumes[0]);
+      const retention = volumes[0].Attachments[0]?.DeleteOnTermination;
+      if (
+        (diskId !== null && diskId !== slot.volumeId) ||
+        (instanceId !== null &&
+          slot.attachedInstanceId !== null &&
+          slot.attachedInstanceId !== instanceId) ||
+        (filters[0].Name === 'attachment.instance-id' &&
+          slot.attachedInstanceId !== instanceId) ||
+        (observed &&
+          (observed.attachedInstanceId !== slot.attachedInstanceId ||
+            deleteOnTermination !== retention ||
+            observed.status !== slot.status))
+      )
+        throw new AwsSingleNodeEvidenceConflictError();
+      observed = slot;
+      deleteOnTermination = retention;
+    } catch (error) {
+      // A journal failure must stop immediately. A provider read failure
+      // must not displace stronger conflict evidence from another index.
+      if (error instanceof AwsSingleNodeEvidenceTransientError)
+        failure ??= error;
+      else if (
+        error instanceof AwsSingleNodeEvidenceConflictError ||
+        error instanceof AwsSingleNodeEvidenceUnknownError
+      )
+        failure = error;
+      else throw error;
+    }
+  }
+  await search(
     getAwsSingleNodeDeploymentInventoryFilters(
       intent.plan.deploymentInstanceId,
     ),
-  ];
-  if (diskId !== null) searches.push([{ Name: 'volume-id', Values: [diskId] }]);
-  if (instanceId !== null)
-    searches.push([{ Name: 'attachment.instance-id', Values: [instanceId] }]);
-  for (const filters of searches) {
-    const volumes = await readRootVolumeSlot(
-      filters,
-      api,
-      budget,
-      async (volume) => {
-        const slot = describeVolumeSlot(intent, volume);
-        if (
-          (diskId !== null && diskId !== slot.volumeId) ||
-          (instanceId !== null &&
-            slot.attachedInstanceId !== null &&
-            slot.attachedInstanceId !== instanceId)
-        )
-          throw new AwsSingleNodeEvidenceConflictError();
-      },
-    );
-    if (volumes.length > 1) throw new AwsSingleNodeEvidenceConflictError();
-    if (volumes.length === 1) return describeVolumeSlot(intent, volumes[0]);
+  );
+  const searchedDisk = diskId;
+  if (diskId !== null) await search([{ Name: 'volume-id', Values: [diskId] }]);
+  if (instanceId !== null) {
+    if (diskId !== null) budget.pinnedVolumeIds = [diskId];
+    await search([{ Name: 'attachment.instance-id', Values: [instanceId] }]);
   }
-  return Object.freeze({ status: 'absent' });
+  if (searchedDisk === null && diskId !== null)
+    await search([{ Name: 'volume-id', Values: [diskId] }]);
+  if (failure) throw failure;
+  return observed ?? Object.freeze({ status: 'absent' });
 }
 
 /** @param {Readonly<Record<string, any>>} intent @param {Record<string, any>} volume */
@@ -1705,6 +1762,10 @@ function describeVolumeSlot(intent, volume) {
     (attachments.length === 1 &&
       (!isPlainObject(attachments[0]) ||
         !isProviderId(attachments[0].InstanceId, INSTANCE_ID_PATTERN) ||
+        !['attaching', 'attached', 'detaching'].includes(
+          attachments[0].State,
+        ) ||
+        typeof attachments[0].DeleteOnTermination !== 'boolean' ||
         attachments[0].VolumeId !== volume.VolumeId ||
         attachments[0].Device !== spec.image.rootDeviceName))
   ) {
@@ -1733,7 +1794,7 @@ async function inspectRootVolumeInternal(
 ) {
   const identity = createAwsSingleNodeResourceIdentity(intent, 'rootVolume');
   const spec = intent.plan.providerSpec;
-  const budget = createReadBudget(intent, observe);
+  const budget = createReadBudget(intent, observe, [volumeId]);
   /** @param {Record<string, any>} volume */
   async function checkVolume(volume) {
     assertExactOwnershipTags(volume.Tags, identity.tags);

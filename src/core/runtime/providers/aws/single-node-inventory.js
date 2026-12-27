@@ -3,6 +3,83 @@
 export const AWS_UNTRACKED_ID_LIMIT = 128;
 
 /**
+ * Only for attachment.instance-id results. A retained data disk blocks the
+ * current check like any other attachment, but its mere existence after
+ * detach should not block cleanup. Never discount tag or ID search hits.
+ * @param {unknown} volume - Raw EC2 volume.
+ * @param {{
+ *   instanceIds: Readonly<string[]>, rootDeviceName: string,
+ *   availabilityZone: string, pinnedVolumeIds: Readonly<string[]>
+ * }} context - Exact attachment query, planned root and protected disk IDs.
+ * @returns {boolean} - Whether the attachment is unambiguously unrelated.
+ */
+export function isAwsSingleNodeUnrelatedDataDisk(volume, context) {
+  if (!isRecord(volume)) return false;
+  const { VolumeId, Attachments, Tags } = volume;
+  if (
+    typeof VolumeId !== 'string' ||
+    !/^vol-[0-9a-f]{8,32}$/u.test(VolumeId) ||
+    context.pinnedVolumeIds.includes(VolumeId) ||
+    volume.AvailabilityZone !== context.availabilityZone ||
+    volume.State !== 'in-use' ||
+    (volume.MultiAttachEnabled !== undefined &&
+      volume.MultiAttachEnabled !== false) ||
+    !Array.isArray(Attachments) ||
+    Attachments.length !== 1 ||
+    !Array.isArray(Tags)
+  )
+    return false;
+  const attachment = Attachments[0];
+  if (
+    !isRecord(attachment) ||
+    typeof attachment.InstanceId !== 'string' ||
+    !/^i-[0-9a-f]{8,32}$/u.test(attachment.InstanceId) ||
+    !context.instanceIds.includes(attachment.InstanceId) ||
+    attachment.VolumeId !== VolumeId ||
+    attachment.DeleteOnTermination !== false ||
+    !['attaching', 'attached', 'detaching'].includes(attachment.State) ||
+    typeof attachment.Device !== 'string'
+  )
+    return false;
+
+  // Only ordinary EBS data slots qualify. Treat sd/xvd aliases and the
+  // partitioned and whole-device forms of the root as the same device.
+  const root = /^\/dev\/(?:sd|xvd)([a-z])(?:[1-9][0-9]*)?$/u.exec(
+    context.rootDeviceName,
+  );
+  const data = /^\/dev\/(?:sd|xvd)([f-p])$/u.exec(attachment.Device);
+  if (!root || !data || root[1] === data[1]) return false;
+  const keys = new Set();
+  for (const tag of Tags) {
+    if (
+      !isRecord(tag) ||
+      typeof tag.Key !== 'string' ||
+      !tag.Key ||
+      typeof tag.Value !== 'string' ||
+      keys.has(tag.Key) ||
+      /^wharfie:/iu.test(tag.Key) ||
+      (tag.Key === 'Name' && /^wharfie-/iu.test(tag.Value))
+    )
+      return false;
+    keys.add(tag.Key);
+  }
+  return true;
+}
+
+/**
+ * @param {unknown} value - EC2 record candidate.
+ * @returns {value is Record<string, any>} - Plain data record.
+ */
+function isRecord(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    (Object.getPrototypeOf(value) === Object.prototype ||
+      Object.getPrototypeOf(value) === null)
+  );
+}
+
+/**
  * Keep search constraints separate from authenticated resources. A page can
  * fill an empty slot, but never replace an ID. Competing IDs (or any ID if
  * there is no launch fence) require independent negative reads on retry.
@@ -13,7 +90,7 @@ export const AWS_UNTRACKED_ID_LIMIT = 128;
  * @returns {{
  *   readonly instanceId: string|null, readonly rootVolumeId: string|null,
  *   remember: (ids: Readonly<string[]>, source: string) => Promise<'instance'|'rootVolume'|null>,
- *   rememberUntracked: (ids: Readonly<string[]>) => Promise<void>
+ *   rememberUntracked: (ids: Readonly<string[]>, source: string) => Promise<void>
  * }} - Monotone constraints for this operation.
  */
 export function createAwsSingleNodeInventoryGuard(options) {
@@ -29,11 +106,17 @@ export function createAwsSingleNodeInventoryGuard(options) {
      * A conflicting ID may lead to another ID. Never fill a launch slot
      * from this search, even if the original observation had no mapping.
      * @param {Readonly<string[]>} ids - Validated provider IDs.
+     * @param {string} source - EC2 collection name.
      * @returns {Promise<void>} - Recorded constraints.
      */
-    async rememberUntracked(ids) {
+    async rememberUntracked(ids, source) {
+      // An untracked disk can move to a rescue host. The volume hit still
+      // blocks this read, but its host is not a candidate launch instance.
       const extra = ids.filter(
-        (id) => id !== instanceId && id !== rootVolumeId,
+        (id) =>
+          id !== instanceId &&
+          id !== rootVolumeId &&
+          !(source === 'Volumes' && id.startsWith('i-')),
       );
       if (extra.length && options.recordUntrackedIds)
         await Reflect.apply(options.recordUntrackedIds, undefined, [
@@ -60,7 +143,11 @@ export function createAwsSingleNodeInventoryGuard(options) {
           id !== nextDisk &&
           // An unexpected attachment blocks the disk, but a foreign host
           // need not be destroyed for that disk to become safely detached.
-          !(source === 'Volumes' && instanceId !== null && id.startsWith('i-')),
+          !(
+            source === 'Volumes' &&
+            (!options.paired || instanceId !== null) &&
+            id.startsWith('i-')
+          ),
       );
       const untracked = Object.freeze(
         extra.sort().slice(0, AWS_UNTRACKED_ID_LIMIT),

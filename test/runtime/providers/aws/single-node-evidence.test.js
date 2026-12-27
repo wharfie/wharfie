@@ -10,6 +10,7 @@ import {
   AwsSingleNodeEvidenceUnknownError,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
+  inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
 } from '../../../../src/core/runtime/providers/aws/single-node-evidence.js';
 import {
@@ -1382,6 +1383,160 @@ describe('AWS single-node instance evidence', () => {
 });
 
 describe('AWS single-node root-volume evidence', () => {
+  it.each([
+    'consistent',
+    'foreign attachment',
+    'other disk',
+    'attachment disagreement',
+    'retention disagreement',
+    'invalid attachment state',
+    'volume-first',
+    'late error',
+  ])(
+    'cross-checks positive tag, ID and attachment projections in an unmapped slot (%s)',
+    async (kind) => {
+      const describeVolumes = jest.fn(
+        async (/** @type {Record<string,any>} */ { Filters }) => {
+          if (Filters[0].Name === 'volume-id') {
+            if (kind === 'late error') throw new Error('lost reply');
+            if (kind === 'foreign attachment')
+              return {
+                Volumes: [
+                  volume({
+                    Attachments: [
+                      {
+                        ...volume().Attachments[0],
+                        InstanceId: OTHER_INSTANCE_ID,
+                      },
+                    ],
+                  }),
+                ],
+              };
+            if (kind === 'attachment disagreement')
+              return {
+                Volumes: [volume({ State: 'available', Attachments: [] })],
+              };
+            if (
+              kind === 'retention disagreement' ||
+              kind === 'invalid attachment state'
+            ) {
+              const candidate = volume();
+              if (kind === 'retention disagreement')
+                candidate.Attachments[0].DeleteOnTermination = false;
+              else candidate.Attachments[0].State = 'unknown';
+              return { Volumes: [candidate] };
+            }
+          }
+          if (
+            Filters[0].Name === 'attachment.instance-id' &&
+            kind === 'other disk'
+          )
+            return {
+              Volumes: [
+                volume({
+                  VolumeId: OTHER_VOLUME_ID,
+                  Attachments: [
+                    { ...volume().Attachments[0], VolumeId: OTHER_VOLUME_ID },
+                  ],
+                }),
+              ],
+            };
+          return { Volumes: [volume()] };
+        },
+      );
+      const input = volumeInput(makeEvidenceApi({ describeVolumes }));
+      const result = inspectAwsSingleNodeRootVolumeSlot(
+        kind === 'volume-first'
+          ? { ...input, rootVolumeId: null, instanceId: null }
+          : input,
+      );
+      if (kind === 'consistent' || kind === 'volume-first')
+        await expect(result).resolves.toEqual({
+          status: 'present',
+          volumeId: VOLUME_ID,
+          attachedInstanceId: INSTANCE_ID,
+        });
+      else
+        await expect(result).rejects.toBeInstanceOf(
+          kind === 'late error'
+            ? AwsSingleNodeEvidenceTransientError
+            : AwsSingleNodeEvidenceConflictError,
+        );
+      expect(
+        describeVolumes.mock.calls.map(([request]) => request.Filters[0].Name),
+      ).toEqual([
+        'tag:wharfie:managed-by',
+        'volume-id',
+        'attachment.instance-id',
+      ]);
+    },
+  );
+
+  it.each([
+    'root',
+    'unknown device',
+    'retention unknown',
+    'auto-delete',
+    'other host',
+    'mismatched ID',
+    'multiple',
+    'unknown state',
+    'ownership',
+    'partial tag',
+    'malformed tags',
+    'wrong zone',
+    'pinned',
+  ])(
+    'retains ambiguous or protected attachment evidence (%s)',
+    async (kind) => {
+      const id = kind === 'pinned' ? VOLUME_ID : OTHER_VOLUME_ID;
+      const candidate = volume({ VolumeId: id, Tags: [] });
+      const attachment = candidate.Attachments[0];
+      Object.assign(attachment, {
+        VolumeId: id,
+        Device: '/dev/sdf',
+        DeleteOnTermination: false,
+        State: 'detaching',
+      });
+      if (kind === 'root') attachment.Device = '/dev/sda1';
+      if (kind === 'unknown device') attachment.Device = 'unknown';
+      if (kind === 'retention unknown') delete attachment.DeleteOnTermination;
+      if (kind === 'auto-delete') attachment.DeleteOnTermination = true;
+      if (kind === 'other host') attachment.InstanceId = OTHER_INSTANCE_ID;
+      if (kind === 'mismatched ID') attachment.VolumeId = VOLUME_ID;
+      if (kind === 'multiple') candidate.Attachments.push({ ...attachment });
+      if (kind === 'unknown state') attachment.State = 'unknown';
+      if (kind === 'ownership') candidate.Tags = identities.rootVolume.tags;
+      if (kind === 'partial tag')
+        candidate.Tags = [
+          { Key: 'wharfie:resource-role', Value: 'root-volume' },
+        ];
+      if (kind === 'malformed tags') candidate.Tags = [null];
+      if (kind === 'wrong zone') candidate.AvailabilityZone = 'us-east-2b';
+      const api = makeEvidenceApi({
+        describeVolumes: async (
+          /** @type {Record<string,any>} */ { Filters },
+        ) => ({
+          Volumes:
+            Filters[0].Name === 'attachment.instance-id' ? [candidate] : [],
+        }),
+      });
+      const remember = jest.fn(
+        async (
+          /** @type {Readonly<string[]>} */ _ids,
+          /** @type {string} */ _source,
+        ) => {},
+      );
+      await expect(
+        inspectAwsSingleNodeRootVolume(volumeInput(api), remember),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+      expect(remember).toHaveBeenCalledWith(
+        expect.arrayContaining([id]),
+        'Volumes',
+      );
+    },
+  );
+
   it('normalizes absent and exact attached volumes', async () => {
     const absent = await inspectAwsSingleNodeRootVolume(
       volumeInput(makeEvidenceApi()),

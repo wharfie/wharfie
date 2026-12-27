@@ -927,6 +927,54 @@ describe('Hetzner credential binding concurrency and removal', () => {
     ).resolves.toEqual(evidence);
   });
 
+  it.each(['removed', 'replaced alias', 'replaced winner'])(
+    'checks the exact winner when a temporary stat races unlink (%s)',
+    async (kind) => {
+      const { root, parent, store } = await makeFixture();
+      const instanceId = deploymentInstanceId();
+      const paths = bindingPaths(root, instanceId);
+      const request = ensureRequest(instanceId);
+      const evidence = await store.ensureBinding(request);
+      const temporary = join(
+        paths.directory,
+        `.binding.1.1.${evidence.bindingId}.tmp`,
+      );
+      const replacement = join(parent, 'replacement');
+      await writeFile(replacement, await readFile(paths.bindingPath), {
+        mode: 0o600,
+      });
+      await link(paths.bindingPath, temporary);
+      let reads = 0;
+      const stat = jest
+        .spyOn(fs, 'lstat')
+        .mockImplementation(async (file, options) => {
+          if (file !== temporary || ++reads !== 2) return lstat(file, options);
+          // The name was resolved before another caller removed the alias.
+          // Return the kernel's updated metadata for that same inode.
+          await unlink(temporary);
+          const result = await lstat(paths.bindingPath, options);
+          if (kind === 'replaced alias') await rename(replacement, temporary);
+          if (kind === 'replaced winner')
+            await rename(replacement, paths.bindingPath);
+          return result;
+        });
+      try {
+        if (kind === 'removed')
+          await expect(store.ensureBinding(request)).resolves.toEqual(evidence);
+        else
+          await expect(store.ensureBinding(request)).rejects.toBeInstanceOf(
+            HetznerCredentialBindingInvalidError,
+          );
+      } finally {
+        stat.mockRestore();
+      }
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect((await lstat(paths.bindingPath)).nlink).toBe(1);
+      if (kind === 'replaced alias')
+        expect((await lstat(temporary)).nlink).toBe(1);
+    },
+  );
+
   it('reads a spent publication link without writes and tolerates concurrent exact cleanup', async () => {
     const { root, store } = await makeFixture();
     const instanceId = deploymentInstanceId();
