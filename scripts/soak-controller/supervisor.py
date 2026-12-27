@@ -348,15 +348,23 @@ class CleanupDeferred(RuntimeError):
     """The external stop reserve was reached before a cleanup spawn."""
 
 
-class GateReadFailed(RuntimeError):
-    """A transport fault while polling for approval, never a validation error."""
+class GateTransferFailed(RuntimeError):
+    """A transient S3 fault during request publication or approval polling."""
 
 
-def read_json(path):
+def evidence_bytes(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON:
         raise RuntimeError('invalid-evidence-file')
-    return json.loads(path.read_bytes())
+    with path.open('rb') as source:
+        data = source.read(MAX_JSON + 1)
+    if len(data) > MAX_JSON:
+        raise RuntimeError('invalid-evidence-file')
+    return data
+
+
+def read_json(path):
+    return json.loads(evidence_bytes(path))
 
 
 def atomic_json(path, value):
@@ -671,7 +679,7 @@ class Evidence:
         self.config, self.client = config, client
         self.transport_errors = (TimeoutError, ConnectionError, *transport_errors)
 
-    def transient_read_error(self, error):
+    def transient_error(self, error):
         if isinstance(error, self.transport_errors):
             return True
         # S3 may still return a transient service error after SDK retries.
@@ -695,24 +703,26 @@ class Evidence:
                 digest.update(chunk)
         expected = digest.hexdigest()
         with path.open('rb') as source:
-            self.client.put_object(Bucket=self.config['bucket'], Key=self.key(suffix),
-                                   Body=source, ContentLength=info.st_size,
-                                   ServerSideEncryption='AES256',
-                                   Metadata={'sha256': expected})
+            return self.put_verified(suffix, source, info.st_size, expected, limit)
+
+    def put_verified(self, suffix, source, size, expected, limit=MAX_JSON):
+        self.client.put_object(Bucket=self.config['bucket'], Key=self.key(suffix),
+                               Body=source, ContentLength=size, ServerSideEncryption='AES256',
+                               Metadata={'sha256': expected})
         # A success response alone is insufficient for retirement authority.
         received = self.client.get_object(Bucket=self.config['bucket'], Key=self.key(suffix))
         digest = hashlib.sha256()
-        size = 0
+        received_size = 0
         deadline = time.monotonic() + 600
         try:
             for chunk in received['Body'].iter_chunks(1048576):
-                size += len(chunk)
-                if size > limit or time.monotonic() > deadline:
+                received_size += len(chunk)
+                if received_size > limit or time.monotonic() > deadline:
                     raise RuntimeError('proof-readback-limit')
                 digest.update(chunk)
         finally:
             received['Body'].close()
-        if size != info.st_size or digest.hexdigest() != expected:
+        if received_size != size or received.get('ContentLength', size) != size or digest.hexdigest() != expected:
             raise RuntimeError('proof-readback-mismatch')
         return {'key': self.key(suffix), 'sha256': expected, 'size': size}
 
@@ -789,6 +799,8 @@ class Campaign:
         self.terminations = {}
         # Per label, what to run once a cleanup child has started.
         self.spawn_hooks = {}
+        # One immutable request per AWS run, including across an ambiguous PUT.
+        self.gate_requests = {}
 
     def deadline_reached(self):
         return time.time() >= self.deadline or time.monotonic() >= self.monotonic_deadline
@@ -1004,24 +1016,52 @@ class Campaign:
         run_dir = safe_relative_run(label)
         request = run_dir / 'gate-request.json'
         approval_path = run_dir / 'gate-approved.json'
-        if request.exists() and not approval_path.exists():
-            gate = read_json(request)
-            if not (run_dir / 'gate-exported.json').exists():
-                self.evidence.put_file('gates/' + label + '/request.json', request)
-                atomic_json(run_dir / 'gate-exported.json', {'runId': gate['runId']})
-            try:
-                approval = self.evidence.get_optional('gates/' + label + '/approved.json')
-            except Exception as error:
-                if not self.evidence.transient_read_error(error):
-                    raise
-                raise GateReadFailed('gate-read-failed') from error
+        if path_present(approval_path):
+            return
+        if not path_present(request):
+            if label in self.gate_requests:
+                raise RuntimeError('gate-request-disappeared')
+            return
+        data = evidence_bytes(request)
+        if self.gate_requests.setdefault(label, data) != data:
+            raise RuntimeError('gate-request-changed')
+        gate = json.loads(data, object_pairs_hook=unique_approval_fields)
+        if (not label.endswith('-aws') or not isinstance(gate, dict)
+                or gate.get('campaignId') != self.config['campaignId']
+                or not all(isinstance(gate.get(key), str) and gate[key] for key in
+                           ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId'))):
+            raise RuntimeError('invalid-gate-request')
+
+        def transfer(operation, *args):
+            # Only the network operations are retryable. Local file failures,
+            # changed evidence, readback mismatches and denials fail immediately.
             if retry_deadline is not None and time.monotonic() >= retry_deadline:
-                raise RuntimeError('gate-read-failures')
-            if approval is not None:
-                if not valid_approval(self.config['campaignId'], gate, approval):
-                    raise RuntimeError('gate-approval-mismatch')
-                if not stop_observed() and not self.deadline_reached():
-                    atomic_json(approval_path, approval)
+                raise RuntimeError('gate-transfer-failures')
+            try:
+                result = operation(*args)
+            except Exception as error:
+                if not self.evidence.transient_error(error):
+                    raise
+                raise GateTransferFailed('gate-transfer-failed') from error
+            if retry_deadline is not None and time.monotonic() >= retry_deadline:
+                raise RuntimeError('gate-transfer-failures')
+            return result
+
+        exported = run_dir / 'gate-exported.json'
+        if not path_present(exported):
+            # Always send the bytes we validated, never reopen a mutable path
+            # between hashing and PUT. Mark only a verified round trip.
+            transfer(self.evidence.put_verified, 'gates/' + label + '/request.json',
+                     io.BytesIO(data), len(data), hashlib.sha256(data).hexdigest())
+            atomic_json(exported, {'runId': gate['runId']})
+        if stop_observed() or self.deadline_reached():
+            return
+        approval = transfer(self.evidence.get_optional, 'gates/' + label + '/approved.json')
+        if approval is not None:
+            if not valid_approval(self.config['campaignId'], gate, approval):
+                raise RuntimeError('gate-approval-mismatch')
+            if not stop_observed() and not self.deadline_reached():
+                atomic_json(approval_path, approval)
 
     def invoke(self, label, arguments, cleanup=False, *, post_stop_repair=False):
         provider = label.split('-')[-1]
@@ -1097,17 +1137,17 @@ class Campaign:
                 if (not cleanup and term_at is None and not stop_observed()
                         and next_gate <= now < mono_limit and time.time() < wall_limit):
                     if retry_deadline is not None and now >= retry_deadline:
-                        raise RuntimeError('gate-read-failures')
+                        raise RuntimeError('gate-transfer-failures')
                     try:
-                        self.transfer_gate(label, retry_deadline)
-                    except GateReadFailed as error:
+                        self.transfer_gate(label, retry_deadline or now + MAX_POLL_FAILURE_SECONDS)
+                    except GateTransferFailed as error:
                         gate_failures += 1
                         if retry_deadline is None:
                             retry_deadline = now + MAX_POLL_FAILURE_SECONDS
-                        self.event(label, 'gate-read-failed', attempt=gate_failures,
+                        self.event(label, 'gate-transfer-failed', attempt=gate_failures,
                                    failureType=type(error.__cause__).__name__)
                         if gate_failures >= MAX_POLL_FAILURES or time.monotonic() >= retry_deadline:
-                            raise RuntimeError('gate-read-failures') from None
+                            raise RuntimeError('gate-transfer-failures') from None
                     else:
                         gate_failures = 0
                         retry_deadline = None

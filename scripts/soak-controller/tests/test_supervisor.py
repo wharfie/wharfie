@@ -1591,6 +1591,120 @@ class SupervisorTests(unittest.TestCase):
         kill.assert_not_called()
         child.wait.assert_not_called()
 
+    def test_gate_retries_the_identical_request_after_put_and_readback_timeouts(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        marker = path.with_name('gate-exported.json')
+        marker.unlink()
+        data = path.with_name('gate-request.json').read_bytes()
+        key = self.evidence.key('gates/rehearsal-aws/request.json')
+        attempts = []
+        original_put, original_get = self.client.put_object, self.client.get_object
+
+        def upload(**request):
+            self.assertFalse(path.exists() or marker.exists())
+            original_put(**request)
+            attempts.append((time.monotonic(), request['Key'], self.client.objects[request['Key']]))
+            if len(attempts) == 1:
+                raise TimeoutError('ambiguous PUT')
+
+        def readback(**request):
+            self.assertFalse(path.exists() or marker.exists())
+            if len(attempts) == 2:
+                raise TimeoutError('readback timeout')
+            return original_get(**request)
+
+        def poll(_key):
+            self.assertEqual(supervisor.read_json(marker), {'runId': approval['runId']})
+            return approval
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(self.client, 'put_object', side_effect=upload), \
+             patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(self.evidence, 'get_optional', side_effect=poll) as reads:
+            self.assertEqual(campaign.invoke('rehearsal-aws', ['--provider', 'aws']), 0)
+        self.assertEqual(attempts, [(t, key, data) for t in (100, 105, 110)])
+        reads.assert_called_once()
+        kill.assert_not_called()
+        child.wait.assert_not_called()
+        self.assertEqual(supervisor.read_json(path), approval)
+
+    def test_gate_upload_and_approval_share_one_failure_budget(self):
+        campaign = self.campaign()
+        path, _ = self.waiting_gate()
+        marker = path.with_name('gate-exported.json')
+        marker.unlink()
+        original = self.client.get_object
+        def readback(**request):
+            if len(self.client.puts) == 1:
+                raise TimeoutError()
+            return original(**request)
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(supervisor, 'MAX_POLL_FAILURES', 2), \
+             patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(self.evidence, 'get_optional', side_effect=ConnectionError()) as poll, \
+             self.assertRaisesRegex(RuntimeError, 'gate-transfer-failures'):
+            campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+        self.assertEqual(len(self.client.puts), 2)
+        self.assertTrue(marker.exists())
+        self.assertFalse(path.exists())
+        poll.assert_called_once()
+        kill.assert_called_once_with(child.pid, signal.SIGTERM)
+        child.wait.assert_called_once_with(timeout=900)
+
+    def test_late_verified_gate_readback_does_not_admit_an_approval_poll(self):
+        campaign = self.campaign()
+        path, _ = self.waiting_gate()
+        marker = path.with_name('gate-exported.json')
+        marker.unlink()
+        original = self.client.get_object
+        def readback(**request):
+            if len(self.client.puts) == 1:
+                raise TimeoutError()
+            supervisor.time.sleep(896)  # already waited five seconds before this retry
+            return original(**request)
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(self.evidence, 'get_optional') as poll, \
+             self.assertRaisesRegex(RuntimeError, 'gate-transfer-failures'):
+            campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+        self.assertEqual(len(self.client.puts), 2)
+        poll.assert_not_called()
+        self.assertFalse(marker.exists() or path.exists())
+        kill.assert_called_once_with(child.pid, signal.SIGTERM)
+
+    def test_gate_does_not_retry_denied_or_corrupt_writes_or_publish_a_changed_request(self):
+        for case, message in (('deny', 'denied'), ('mismatch', 'proof-readback-mismatch'),
+                              ('changed', 'gate-request-changed')):
+            campaign = self.campaign()
+            path, _ = self.waiting_gate()
+            marker = path.with_name('gate-exported.json')
+            marker.unlink()
+            def readback(**request):
+                if case == 'deny':
+                    denied = RuntimeError('denied')
+                    denied.response = {'ResponseMetadata': {'HTTPStatusCode': 403}}
+                    raise denied
+                if case == 'changed':
+                    # Semantically identical JSON still isn't the same request.
+                    local = path.with_name('gate-request.json')
+                    local.write_bytes(local.read_bytes() + b'\n')
+                    raise TimeoutError()
+                return {'Body': MemoryBody(b'wrong')}
+            with self.subTest(case=case), self.polling_child(campaign, path) as (child, kill), \
+                 patch.object(self.client, 'put_object', wraps=self.client.put_object) as put, \
+                 patch.object(self.client, 'get_object', side_effect=readback), \
+                 patch.object(self.evidence, 'get_optional') as poll, \
+                 self.assertRaisesRegex(RuntimeError, message):
+                campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+            put.assert_called_once()
+            poll.assert_not_called()
+            self.assertFalse(marker.exists() or path.exists())
+            kill.assert_called_once_with(child.pid, signal.SIGTERM)
+            child.wait.assert_called_once_with(timeout=900)
+
     def test_gate_transport_failures_exhaust_count_or_time_and_reap_the_child(self):
         campaign = self.campaign()
         path, _ = self.waiting_gate()
@@ -1598,7 +1712,7 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(seconds=seconds), self.polling_child(campaign, path) as (child, kill), \
                  patch.object(supervisor, 'MAX_POLL_FAILURE_SECONDS', seconds), \
                  patch.object(self.evidence, 'get_optional', side_effect=ConnectionError()) as poll:
-                with self.assertRaisesRegex(RuntimeError, 'gate-read-failures'):
+                with self.assertRaisesRegex(RuntimeError, 'gate-transfer-failures'):
                     campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
                 self.assertEqual(poll.call_count, expected)
                 self.assertFalse(path.exists())
