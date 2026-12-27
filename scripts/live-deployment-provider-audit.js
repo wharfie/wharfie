@@ -5,6 +5,7 @@ import path from 'node:path';
 import { validateProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
 import { createAwsSingleNodeReadAuthority } from '../src/core/runtime/providers/aws/authority.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from '../src/core/runtime/providers/aws/ownership.js';
+import { createAwsSingleNodeRunInstancesClientToken } from '../src/core/runtime/providers/aws/resource-identity.js';
 import {
   HetznerApiError,
   createHetznerStatusApiClient,
@@ -241,19 +242,48 @@ async function auditAws(journal, report, ports) {
     const filters = getAwsSingleNodeDeploymentInventoryFilters(
       journal.deploymentInstanceId,
     );
+    const instanceId = resourceId(journal, 'instance');
+    const token = createAwsSingleNodeRunInstancesClientToken(
+      journal.providerIntent.intent,
+    );
     const checks = AWS_ROLES.flatMap((role, index) => {
       const id = resourceId(journal, role.role);
       return [
         async () => {
           const found = await awsRecords(authority.api, role, filters);
-          const present = found.filter(
-            (entry) =>
-              role.role !== 'instance' || entry.State.Name !== 'terminated',
-          );
+          // Tags and root mappings can disappear before an instance's disk
+          // detaches. Neither an empty tag query nor a tombstone covers it.
+          if (role.role === 'instance') {
+            found.push(
+              ...(await awsRecords(authority.api, role, [
+                { Name: 'client-token', Values: [token] },
+              ])),
+            );
+          } else if (role.role === 'rootVolume' && instanceId !== null) {
+            found.push(
+              ...(await awsRecords(authority.api, role, [
+                {
+                  Name: 'attachment.instance-id',
+                  Values: [String(instanceId)],
+                },
+              ])),
+            );
+          }
+          const present = new Set();
+          for (const entry of found) {
+            // Only the pinned tombstone is covered by the attachment check.
+            if (
+              role.role === 'instance' &&
+              entry.State.Name === 'terminated' &&
+              entry.InstanceId === instanceId
+            )
+              continue;
+            present.add(entry[role.id]);
+          }
           report.inventory[index] = {
             role: role.role,
-            status: present.length === 0 ? 'absent' : 'present',
-            count: present.length,
+            status: present.size === 0 ? 'absent' : 'present',
+            count: present.size,
           };
         },
         async () => {

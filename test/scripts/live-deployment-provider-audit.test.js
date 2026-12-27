@@ -4,6 +4,7 @@ import { createLiveDeploymentCleanupAuditor } from '../../scripts/live-deploymen
 import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from '../../src/core/runtime/providers/aws/ownership.js';
+import { createAwsSingleNodeRunInstancesClientToken } from '../../src/core/runtime/providers/aws/resource-identity.js';
 import {
   createAwsDeletionRecord,
   createAwsProvisionedResourceRecord,
@@ -560,6 +561,73 @@ describe('independent live deployment cleanup audit', () => {
     api.describeVolumes.mockResolvedValue({ Volumes: [] });
     expect((await audit({ journal })).status).toBe('absent');
   });
+
+  it('checks attachments independently of tags and volume IDs after termination', async () => {
+    const { audit, api } = awsHarness({
+      describeInstances: async () => ({
+        Reservations: [
+          {
+            Instances: [
+              { InstanceId: AWS_IDS.instance, State: { Name: 'terminated' } },
+            ],
+          },
+        ],
+      }),
+      describeVolumes: jest.fn(async (/** @type {any} */ request) => {
+        const [filter] = request.Filters;
+        if (filter.Name !== 'attachment.instance-id') return { Volumes: [] };
+        if (request.NextToken === undefined)
+          return { Volumes: [], NextToken: 'second' };
+        return { Volumes: [{ VolumeId: AWS_IDS.rootVolume }] };
+      }),
+    });
+    const result = await audit({ journal: awsJournal });
+    expect(api.describeVolumes).toHaveBeenCalledWith({
+      Filters: [{ Name: 'attachment.instance-id', Values: [AWS_IDS.instance] }],
+      MaxResults: 500,
+      NextToken: 'second',
+    });
+    expect(result.status).toBe('present');
+    expect(result.inventory).toContainEqual({
+      role: 'rootVolume',
+      count: 1,
+      status: 'present',
+    });
+    api.describeVolumes.mockImplementation(
+      async (/** @type {any} */ request) => {
+        if (request.Filters[0].Name === 'attachment.instance-id')
+          throw new Error('offline');
+        return { Volumes: [] };
+      },
+    );
+    expect((await audit({ journal: awsJournal })).status).toBe('unknown');
+  });
+
+  it.each(['running', 'terminated'])(
+    'retains an unexpected %s instance found only by launch token',
+    async (state) => {
+      const instance = {
+        InstanceId: 'i-11111111111111111',
+        State: { Name: state },
+      };
+      const { audit, api } = awsHarness({
+        describeInstances: jest.fn(async (/** @type {any} */ request) => ({
+          Reservations:
+            request.Filters[0].Name === 'client-token'
+              ? [{ Instances: [instance] }]
+              : [],
+        })),
+      });
+      expect((await audit({ journal: awsJournal })).status).toBe('present');
+      const token = createAwsSingleNodeRunInstancesClientToken(
+        awsJournal.providerIntent.intent,
+      );
+      expect(api.describeInstances).toHaveBeenCalledWith({
+        Filters: [{ Name: 'client-token', Values: [token] }],
+        MaxResults: 500,
+      });
+    },
+  );
 
   it.each(['running', 'shutting-down'])(
     'keeps an EC2 %s instance classified present',
