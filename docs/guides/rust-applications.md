@@ -148,7 +148,9 @@ fn reserve(key: String, ctx: &Context) -> Result<bool, ActivityError> {
 Invoke it directly with `wharfie run --name first --activity reserve --input
 '"order-42"'`. The first insertion returns `true`. Replaying `first` returns
 the same decision. A different run trying the same key gets `false`. This is
-a managed write; a later handler failure does not undo it.
+a managed write; a later handler failure or cancellation does not undo it.
+If cancellation reaches the resident before it starts the write, the SDK
+can report cancellation without a write taking place.
 
 Choose a distinct effect ID per call. Each direct attempt allows 16 writes.
 Keys and effect IDs are 1–512 UTF-8 bytes; `{key, value}` must fit in 256 KiB

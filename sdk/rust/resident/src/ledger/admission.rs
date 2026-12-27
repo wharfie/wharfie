@@ -128,23 +128,24 @@ pub(crate) fn read_admission(
     db: &Connection,
     authority: &AuthoritySnapshot,
 ) -> Result<AdmissionSnapshot> {
-    let handoff_count = handoff_count(db)?;
+    // The first pause creates both tables and its row atomically. Losing
+    // either must not reopen admission, even before the first handoff.
+    let has_history = table_exists(db, "revision_handoffs")?;
     if !table_exists(db, "admission")? {
-        ensure!(
-            handoff_count == 0,
-            "admission table is missing after revision handoff"
-        );
+        ensure!(!has_history, "admission table is missing");
         return Ok(AdmissionSnapshot {
             state: "OPEN".into(),
             version: 0,
             selected_revision: Some(authority.revision.clone()),
             paused_revision: None,
             previous_revision: None,
-            handoff_count,
+            handoff_count: 0,
             updated_ms: 0,
         });
     }
-    let row: Option<AdmissionSnapshot> = db
+    ensure!(has_history, "admission handoff history is missing");
+    let handoff_count = handoff_count(db)?;
+    let snapshot = db
         .query_row(
             "SELECT state, version, selected_revision, paused_revision, previous_revision, updated_ms
              FROM admission WHERE slot=1",
@@ -161,22 +162,8 @@ pub(crate) fn read_admission(
                 })
             },
         )
-        .optional()?;
-    let Some(snapshot) = row else {
-        ensure!(
-            handoff_count == 0,
-            "admission row is missing after revision handoff"
-        );
-        return Ok(AdmissionSnapshot {
-            state: "OPEN".into(),
-            version: 0,
-            selected_revision: Some(authority.revision.clone()),
-            paused_revision: None,
-            previous_revision: None,
-            handoff_count,
-            updated_ms: 0,
-        });
-    };
+        .optional()?
+        .context("admission row is missing")?;
     match snapshot.state.as_str() {
         "OPEN" => {
             ensure!(
@@ -835,6 +822,31 @@ mod tests {
         let switched = candidate.handoff_revision("rev-1", 1, &[], &[])?;
         assert_eq!(switched["state"], "OPEN");
         assert!(switched["epoch"].as_i64().unwrap() > initial_epoch);
+        Ok(())
+    }
+
+    #[test]
+    fn losing_a_first_pause_does_not_reopen_admission() -> Result<()> {
+        for change in [
+            "DROP TABLE admission",
+            "DELETE FROM admission",
+            "DROP TABLE revision_handoffs",
+        ] {
+            let root = tempfile::tempdir()?;
+            let id = Identity {
+                app_id: "first-pause".into(),
+                revision_id: "one".into(),
+            };
+            let mut db = Ledger::open_with_identity(root.path(), true, id.clone(), true)?;
+            db.pause_admission(0)?;
+            db.0.execute_batch(change)?;
+            assert!(is_paused(&db.0).is_err(), "{change}");
+            assert!(db.pause_admission(0).is_err(), "{change}");
+            assert!(
+                admission_status(root.path(), &id, &[], 30).is_err(),
+                "{change}"
+            );
+        }
         Ok(())
     }
 

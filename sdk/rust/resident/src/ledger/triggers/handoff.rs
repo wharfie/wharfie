@@ -20,6 +20,18 @@ pub(crate) fn progress(db: &Connection, app_id: &str, revision: &str) -> Result<
     if !has_tables(db)? {
         return Ok(Progress::new());
     }
+    // A development build recorded only the revision. Its surviving cursors
+    // cannot establish which declarations, if any, have since been lost.
+    let has_declarations: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedule_binding') WHERE name='schedules')",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        has_declarations,
+        "incomplete schedule binding: use the original executable and store; \
+         the declared schedules cannot be recovered from cursors alone"
+    );
     let (bound, declared): (String, String) = db
         .query_row(
             "SELECT revision, schedules FROM schedule_binding",
@@ -477,6 +489,12 @@ mod tests {
             ("DELETE FROM schedule_cursors", "schedule gone"),
             ("DELETE FROM schedule_binding", "is missing"),
             ("DROP TABLE schedule_binding", "is missing"),
+            ("DROP TABLE schedule_occurrences", "is missing"),
+            ("DROP TABLE webhook_starts", "is missing"),
+            (
+                "ALTER TABLE schedule_binding DROP COLUMN schedules",
+                "incomplete schedule binding",
+            ),
             (
                 "UPDATE schedule_binding SET schedules='{}'",
                 "missing from its binding",

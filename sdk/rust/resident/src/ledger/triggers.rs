@@ -98,11 +98,13 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
 fn has_tables(db: &Connection) -> Result<bool> {
     let bound = has_table(db, "schedule_binding")?;
     ensure!(
-        bound
-            || (!has_table(db, "schedule_cursors")?
-                && !has_table(db, "schedule_logins")?
-                && !has_table(db, "schedule_login_receipts")?
-                && admission::handoff_count(db)? == 0),
+        has_table(db, "schedule_cursors")? == bound
+            && has_table(db, "schedule_occurrences")? == bound
+            && has_table(db, "webhook_starts")? == bound
+            && (bound
+                || (!has_table(db, "schedule_logins")?
+                    && !has_table(db, "schedule_login_receipts")?
+                    && admission::handoff_count(db)? == 0)),
         "the progress of the schedules is missing"
     );
     Ok(bound)
@@ -169,13 +171,9 @@ struct Login {
     created: u64,
 }
 
-fn login(db: &Connection, filter: &str, values: impl rusqlite::Params) -> Result<Option<Login>> {
-    let sql = format!(
-        "SELECT name, session_id, revision, mode, scheduled_ms, created_ms FROM schedule_logins
-         WHERE {filter} ORDER BY rowid DESC LIMIT 1"
-    );
-    let login = db.query_row(&sql, values, |row| {
-        Ok(Login {
+impl Login {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
             name: row.get(0)?,
             session: row.get(1)?,
             revision: row.get(2)?,
@@ -183,8 +181,15 @@ fn login(db: &Connection, filter: &str, values: impl rusqlite::Params) -> Result
             scheduled: row.get(4)?,
             created: row.get(5)?,
         })
-    });
-    Ok(login.optional()?)
+    }
+}
+
+fn login(db: &Connection, filter: &str, values: impl rusqlite::Params) -> Result<Option<Login>> {
+    let sql = format!(
+        "SELECT name, session_id, revision, mode, scheduled_ms, created_ms FROM schedule_logins
+         WHERE {filter} ORDER BY rowid DESC LIMIT 1"
+    );
+    Ok(db.query_row(&sql, values, Login::read).optional()?)
 }
 
 fn last_login(db: &Connection, id: &str) -> Result<Option<Login>> {
@@ -235,67 +240,43 @@ fn verify_login(db: &Connection, id: &str, login: &Login, app_id: &str) -> Resul
     Ok(())
 }
 
-/// Check the login proof of one schedule. The receipt table is independent of
-/// `schedule_logins`, so any dropped or altered login row is noticed.
-fn verify_last_login(db: &Connection, id: &str, app_id: &str) -> Result<()> {
-    let has_logins = has_table(db, "schedule_logins")?;
-    let has_receipts = has_table(db, "schedule_login_receipts")?;
-    if !has_logins && !has_receipts {
-        return Ok(());
-    }
-    ensure!(
-        has_logins && has_receipts,
-        "schedule {id}: its login is missing"
-    );
-    let logins: usize = db.query_row(
-        "SELECT count(*) FROM schedule_logins WHERE schedule_id=?1",
-        [id],
-        |row| row.get(0),
-    )?;
-    let receipts: usize = db.query_row(
-        "SELECT count(*) FROM schedule_login_receipts WHERE schedule_id=?1",
-        [id],
-        |row| row.get(0),
-    )?;
-    ensure!(logins == receipts, "schedule {id}: its login is missing");
-    let remembered: Option<String> = db
-        .query_row(
-            "SELECT name FROM schedule_login_receipts WHERE schedule_id=?1 ORDER BY rowid DESC LIMIT 1",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let last = last_login(db, id)?;
-    ensure!(
-        last.as_ref().map(|login| &login.name) == remembered.as_ref(),
-        "schedule {id}: its last login is missing"
-    );
-    last.map_or(Ok(()), |login| verify_login(db, id, &login, app_id))
-}
-
-/// Check login proofs for every schedule that ever recorded a login, including
-/// schedules that were removed in an earlier revision and may later return.
+/// Even a removed schedule can come back in a still-active login. Check every
+/// session against its independent receipt, not just the most recent one.
 fn verify_all_logins(db: &Connection, app_id: &str) -> Result<()> {
     let has_logins = has_table(db, "schedule_logins")?;
     let has_receipts = has_table(db, "schedule_login_receipts")?;
     if !has_logins && !has_receipts {
+        // Only a store that never had a schedule can safely add both tables.
+        // A calendar occurrence alone cannot tell us if it consumed a login.
+        let unused: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM schedule_cursors)
+                AND NOT EXISTS(SELECT 1 FROM schedule_occurrences)",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(unused, "the login records of the schedules are missing");
         return Ok(());
     }
     ensure!(
         has_logins && has_receipts,
         "the login records of the schedules are missing"
     );
+    // Each verified login has a distinct receipt (both have unique names).
+    let mut receipts: usize =
+        db.query_row("SELECT count(*) FROM schedule_login_receipts", [], |r| {
+            r.get(0)
+        })?;
     let mut stmt = db.prepare(
-        "SELECT schedule_id FROM schedule_logins
-         UNION
-         SELECT schedule_id FROM schedule_login_receipts",
+        "SELECT name, session_id, revision, mode, scheduled_ms, created_ms, schedule_id
+         FROM schedule_logins",
     )?;
-    let ids = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        verify_last_login(db, &id, app_id)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(6)?;
+        verify_login(db, &id, &Login::read(row)?, app_id)?;
+        receipts = receipts.checked_sub(1).context("missing login receipt")?;
     }
+    ensure!(receipts == 0, "a schedule's login is missing");
     Ok(())
 }
 
@@ -376,7 +357,6 @@ impl Ledger {
         if !known && admission::is_paused(&tx)? {
             return Ok(Bind::Paused);
         }
-        tx.execute_batch(SCHEMA)?;
         if known {
             ensure!(
                 handoff::review(&tx, &self.1.app_id, revision, schedules)?.is_empty(),
@@ -385,7 +365,10 @@ impl Ledger {
             for schedule in schedules {
                 cursor(&tx, schedule, revision)?;
             }
-        } else {
+        }
+        // Do not recreate missing tables before checking retained evidence.
+        tx.execute_batch(SCHEMA)?;
+        if !known {
             for schedule in schedules {
                 handoff::begin(&tx, schedule, (revision, epoch), now)?;
             }
@@ -1379,6 +1362,9 @@ mod tests {
             // The next missed minute would have another name than this one.
             "DELETE FROM schedule_logins WHERE mode='catch-up'",
             "DELETE FROM schedule_login_receipts",
+            "DROP TABLE schedule_login_receipts; DROP TABLE schedule_logins",
+            "UPDATE schedule_login_receipts SET login_id='wrong' WHERE name=(
+                SELECT name FROM schedule_logins WHERE session_id='wls1_a')",
             "UPDATE schedule_logins SET session_id='wls1_other' WHERE mode='catch-up'",
             "DELETE FROM schedule_logins",
             "UPDATE schedule_logins SET mode='only' WHERE mode='catch-up'",

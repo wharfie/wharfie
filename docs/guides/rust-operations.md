@@ -75,8 +75,10 @@ Use `wharfie trigger-status` to see each schedule's last decided minute
 with `inspect`, `cancel` or `output`. The prefixes `wso_` and `whd1_` are
 reserved for these runs.
 
-**Schedules.** The first revision starts its schedules when the first worker
-binds them. Later revisions receive their progress at handoff. Cron has five
+**Schedules.** The first revision starts its schedules when a worker first
+sees open admission. A worker started during a pause can drain queued runs
+without starting the calendar. Later revisions receive their progress at
+handoff. Cron has five
 fields separated by single spaces. Use `*` or ascending comma-separated
 numbers; Sunday is `0`. The default is UTC. In a named zone a repeated minute
 runs at its first instant. Missing minutes count at the first real minute
@@ -150,8 +152,14 @@ page through entries. Each entry includes its step and attempt ID. An
 unfinished or uncertain attempt has no committed terminal logs. A successful
 reconciliation makes its verified logs available once.
 
-`doctor` checks SQLite integrity, the bound application-state store, disk
-space and the running executable. Exit 0 means healthy, 2 means inspect
+`doctor` checks SQLite integrity, schedule progress and login receipts, the
+bound application-state store, disk space and the running executable. For
+`schedule-progress-error`, read `scheduleError` in `wharfie admission status`.
+An incomplete schedule binding from an earlier development build cannot
+establish which schedules were present. Use the original executable and
+store rather than guessing from the remaining cursors.
+
+Exit 0 means healthy, 2 means inspect
 `issues`, and 1 means the check itself failed. `--require-worker` also
 requires a live `RUNNING` worker. `recorded.workerAlive` checks for a local
 process holding this epoch's lock; it cannot tell whether work is making
