@@ -10,6 +10,7 @@ import process from 'node:process';
 import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
 import { validateSha256Digest } from './application-revision.js';
 import { assertArtifactId } from './artifact-record.js';
+import { validateDrainFence } from './services/systemd-drain-fence.js';
 import { sortCanonicalJsonValue } from './canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
@@ -958,10 +959,15 @@ function validateReleaseState(value, context, valuePath) {
   let transition = null;
   if (state.transition !== null) {
     const drain = Object.hasOwn(state.transition, 'drain');
+    const fenced = drain && Object.hasOwn(state.transition, 'drainFence');
     const candidate = exactDataObject(
       state.transition,
       drain
-        ? new Set([...RELEASE_TRANSITION_KEYS, 'drain'])
+        ? new Set([
+            ...RELEASE_TRANSITION_KEYS,
+            'drain',
+            ...(fenced ? ['drainFence'] : []),
+          ])
         : RELEASE_TRANSITION_KEYS,
       `${valuePath}.transition`,
     );
@@ -985,6 +991,9 @@ function validateReleaseState(value, context, valuePath) {
         kind: candidate.kind,
         target,
         ...(drain ? { drain: true } : {}),
+        ...(fenced
+          ? { drainFence: validateDrainFence(candidate.drainFence) }
+          : {}),
       }),
     );
   }
@@ -2290,14 +2299,18 @@ export function recordSingleNodeDeploymentActivation(prior, value) {
  * authority until the new release is fully proven and settled.
  * @param {unknown} prior - Current record.
  * @param {unknown} value - New desired release.
- * @param {boolean} [drain] - Persist the guest admission policy before SSH.
+ * @param {boolean} [drain] - Persist the guest admission policy before mutation.
+ * @param {unknown} [drainFence] - Read-only guest preflight for a new managed handoff.
  * @returns {Readonly<Record<string, any>>} - Current or successor.
  */
 export function prepareSingleNodeDeploymentReleaseUpdate(
   prior,
   value,
   drain = false,
+  drainFence,
 ) {
+  if (drainFence !== undefined && !drain)
+    throw new TypeError('A drain fence requires --drain.');
   if (typeof drain !== 'boolean')
     throw new TypeError('Expected a boolean drain policy.');
   const current = validateSingleNodeDeploymentJournal(prior);
@@ -2345,8 +2358,38 @@ export function prepareSingleNodeDeploymentReleaseUpdate(
       transition: {
         kind: 'update',
         ...(drain ? { drain: true } : {}),
+        ...(drainFence !== undefined
+          ? { drainFence: validateDrainFence(drainFence) }
+          : {}),
         target: { desired, artifact: null, activation: null },
       },
+    },
+  });
+}
+
+/**
+ * An explicit retry from B after A retired or reopened the exact prior
+ * request needs a fresh intent before it can issue another pause.
+ * @param {unknown} prior - Still-pending controller record.
+ * @param {unknown} value - New guest preflight.
+ */
+export function renewSingleNodeDeploymentDrain(prior, value) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const pending = current.release.transition;
+  const fence = validateDrainFence(value);
+  if (
+    current.phase !== 'active' ||
+    !pending?.drainFence ||
+    pending.target.activation ||
+    pending.drainFence.transitionId === fence.transitionId ||
+    pending.drainFence.admissionVersion > fence.admissionVersion
+  )
+    throw new Error('Invalid drain renewal.');
+  assertReleaseChangeCapacity(current);
+  return successor(current, {
+    release: {
+      ...current.release,
+      transition: { ...pending, drainFence: fence },
     },
   });
 }
@@ -2706,7 +2749,14 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
         current,
         after.target.desired,
         after.drain === true,
+        after.drainFence,
       );
+    } else if (
+      before?.drainFence &&
+      after?.drainFence &&
+      before.drainFence.transitionId !== after.drainFence.transitionId
+    ) {
+      expected = renewSingleNodeDeploymentDrain(current, after.drainFence);
     } else if (before !== null && after === null) {
       const preservesCommittedReleases =
         JSON.stringify(candidate.release.current) ===

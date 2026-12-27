@@ -233,9 +233,29 @@ describe('packaged systemd user service command', () => {
   it('passes the retained transition fence through only the guarded deployment operations', async () => {
     const operator = makeOperator();
     const requestId = `wlat_${Buffer.alloc(32, 4).toString('base64url')}`;
+    const drainGuard = {
+      transitionId: requestId,
+      admissionVersion: 0,
+      source: {
+        artifactId: REMOVED_ARTIFACT_ID,
+        revisionId: STATUS_REVISION_ID,
+      },
+      target: {
+        artifactId: STATUS_ARTIFACT_ID,
+        revisionId: STATUS_REVISION_ID,
+      },
+    };
     for (const args of [
       ['status', '--retained-transition'],
       ['converge', '--retained-transition', requestId],
+      [
+        'update',
+        '--drain',
+        '--drain-from',
+        REMOVED_ARTIFACT_ID,
+        '--drain-guard',
+        JSON.stringify(drainGuard),
+      ],
     ]) {
       const command = createSystemdUserServiceCommand({
         loadOperator: () => operator,
@@ -246,6 +266,11 @@ describe('packaged systemd user service command', () => {
     expect(operator.status).toHaveBeenCalledWith({ retainedTransition: true });
     expect(operator.converge).toHaveBeenCalledWith({
       retainedTransition: requestId,
+    });
+    expect(operator.update).toHaveBeenCalledWith({
+      drain: true,
+      fromArtifactId: REMOVED_ARTIFACT_ID,
+      drainGuard,
     });
   });
 

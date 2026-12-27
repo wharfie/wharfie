@@ -72,6 +72,7 @@ import {
   parseSystemdUserServiceReleasePruneTombstoneName,
 } from './systemd-user-service-release-prune.js';
 import { createLocalApplicationSystemdActivation } from './local-application-systemd-activation.js';
+import { managedClose, validateDrainGuard } from './systemd-drain-fence.js';
 import {
   ServiceDrainRefusedError,
   drainSystemdService,
@@ -2464,7 +2465,7 @@ function assertSharedPackagedStorage(layout, packagedStorage, environment) {
  * Create the packaged Linux systemd user-service operator. Construction is
  * side-effect free; every method resolves embedded identity lazily.
  * @param {Record<string, any>} [options] - Testable host adapters and roots.
- * @returns {Readonly<{install: () => Promise<Record<string, any>>, converge: (guard?: {retainedTransition?: string}) => Promise<Record<string, any>>, update: (input?: {drain?: boolean, fromArtifactId?: string}) => Promise<Record<string, any>>, rollback: () => Promise<Record<string, any>>, recover: () => Promise<Record<string, any>>, prune: () => Promise<Record<string, any>>, purge: (input?: {confirmation?: string}) => Promise<Record<string, any>>, start: () => Promise<Record<string, any>>, stop: () => Promise<Record<string, any>>, restart: () => Promise<Record<string, any>>, status: (options?: {retainedTransition?: boolean}) => Promise<Record<string, any>>, uninstall: () => Promise<Record<string, any>>}>} - Service operations.
+ * @returns {Readonly<{install: () => Promise<Record<string, any>>, converge: (guard?: {retainedTransition?: string}) => Promise<Record<string, any>>, update: (input?: {drain?: boolean, fromArtifactId?: string, drainGuard?:unknown}) => Promise<Record<string, any>>, rollback: () => Promise<Record<string, any>>, recover: () => Promise<Record<string, any>>, prune: () => Promise<Record<string, any>>, purge: (input?: {confirmation?: string}) => Promise<Record<string, any>>, start: () => Promise<Record<string, any>>, stop: () => Promise<Record<string, any>>, restart: () => Promise<Record<string, any>>, status: (options?: {retainedTransition?: boolean}) => Promise<Record<string, any>>, withLockedStatus:(request:{retainedTransition?:boolean},handler:(status:Record<string,any>)=>Promise<Record<string,any>>)=>Promise<Record<string,any>>, uninstall: () => Promise<Record<string, any>>}>} - Service operations.
  */
 export function createSystemdUserServiceOperator(options = {}) {
   const platform = options.platform || process.platform;
@@ -4293,9 +4294,10 @@ export function createSystemdUserServiceOperator(options = {}) {
    * Read both durable activation state and the app-scoped admission barrier
    * from one read-only control-store handle.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
-   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null}>>} Control snapshot.
+   * @param {boolean} [includeDrain] - Prove the prior managed watermark.
+   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null, close?:Readonly<Record<string,any>>|null}>>} Control snapshot.
    */
-  async function readControlStateSnapshot(context) {
+  async function readControlStateSnapshot(context, includeDrain = false) {
     try {
       await assertRealPath(
         fsOps,
@@ -4321,7 +4323,13 @@ export function createSystemdUserServiceOperator(options = {}) {
         createActivationStore({ ...control, now }).get({ appId }),
         createCoordinatorQuiescenceBarrier(control).get({ appId }),
       ]);
-      return Object.freeze({ activation, admission });
+      return Object.freeze({
+        activation,
+        admission,
+        ...(includeDrain
+          ? { close: await managedClose(control, admission) }
+          : {}),
+      });
     });
   }
 
@@ -6251,7 +6259,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Packaged app.
    * @param {LockedActivationRuntime} runtime - Operation lock and routed store.
    * @param {{artifactId: string, revisionId: string}} target - Verified invoking release.
-   * @param {{recovering?: boolean, fromArtifactId?: string, retainedTransition?: string}} request - Exact operation fences.
+   * @param {{recovering?: boolean, fromArtifactId?: string, retainedTransition?: string, drainGuard?:import('./systemd-drain-fence.js').DrainGuard}} request - Exact operation fences.
    * @returns {Promise<Readonly<Record<string, any>>>} - Activation and handoff result.
    */
   async function drainActivation(context, runtime, target, request) {
@@ -6266,6 +6274,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       target,
       fromArtifactId: request.fromArtifactId,
       retainedTransition: request.retainedTransition,
+      drainGuard: request.drainGuard,
       recover: request.recovering === true,
       timeoutMs: positiveDuration(
         options.drainTimeoutMs,
@@ -6284,14 +6293,21 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {LockedActivationRuntime} runtime - Operation lock and routed store.
    * @param {boolean} recovering - Recover an interrupted managed pause.
    * @param {string} [fromArtifactId] - Journal-pinned remote source.
+   * @param {import('./systemd-drain-fence.js').DrainGuard} [drainGuard] - Journal-pinned selection and admission.
    * @returns {Promise<Record<string, any>>} - Independently verified receipt.
    */
-  async function runDrain(context, runtime, recovering, fromArtifactId) {
+  async function runDrain(
+    context,
+    runtime,
+    recovering,
+    fromArtifactId,
+    drainGuard,
+  ) {
     const target = {
       artifactId: (await inspectBytes(artifactPath)).artifactId,
       revisionId: context.pair.runtime.revisionId,
     };
-    if (!recovering && !runtime.draining) {
+    if (!recovering && !runtime.draining && !drainGuard) {
       // A controller needs a definitive refusal for an independent pause.
       // Let the drain driver certify it before any physical reprojection.
       const admission = await createCoordinatorQuiescenceBarrier(
@@ -6328,6 +6344,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const result = await drainActivation(context, runtime, target, {
       recovering,
       fromArtifactId,
+      drainGuard,
     }).catch((error) => {
       if (recovering || !(error instanceof ServiceDrainRefusedError))
         throw error;
@@ -6361,15 +6378,28 @@ export function createSystemdUserServiceOperator(options = {}) {
     }
     return {
       ...receipt,
+      ...(drainGuard
+        ? {
+            drainTransitionId:
+              result.activation.transition?.transitionId ??
+              result.activation.lastTransition?.transitionId,
+          }
+        : {}),
       admission: { state, version: admission?.version ?? 0 },
     };
   }
 
   /**
-   * @param {{drain?: boolean, fromArtifactId?: string}} [input] - Opt-in service drain.
+   * @param {{drain?: boolean, fromArtifactId?: string,drainGuard?:unknown}} [input] - Opt-in service drain.
    * @returns {Promise<Record<string, any>>} - Update receipt.
    */
   async function update(input = {}) {
+    const guard =
+      input.drainGuard === undefined
+        ? undefined
+        : validateDrainGuard(input.drainGuard);
+    if (guard && !input.fromArtifactId)
+      throw new Error('Missing pinned drain source.');
     if (input.fromArtifactId !== undefined) {
       assertArtifactId(input.fromArtifactId);
       if (input.drain !== true)
@@ -6381,7 +6411,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       return await withLockedActivation(
         context,
         async (runtime) =>
-          await runDrain(context, runtime, false, input.fromArtifactId),
+          await runDrain(context, runtime, false, input.fromArtifactId, guard),
         {
           allowDrain: true,
           reportPausedDrain: input.fromArtifactId !== undefined,
@@ -7196,6 +7226,18 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @returns {Promise<Record<string, any>>} - Current service status.
    */
   async function status(request = {}) {
+    return await withLockedStatus(request, async (observed) => observed);
+  }
+
+  /**
+   * Keep the service lock through a confirmed coordinator CAS. A status
+   * response from a previous SSH command cannot authorize a later mutation.
+   * @template T
+   * @param {{retainedTransition?:boolean}} request - Include generation evidence.
+   * @param {(status:Record<string,any>)=>Promise<T>} handler - Locked operation.
+   * @returns {Promise<T>} - Result before unlocking.
+   */
+  async function withLockedStatus(request, handler) {
     const context = await resolveContext();
     const releaseLock = await acquireLock({
       serviceRoot: context.layout.serviceRoot,
@@ -7207,7 +7249,10 @@ export function createSystemdUserServiceOperator(options = {}) {
         artifactId: artifact.artifactId,
         revisionId: context.pair.runtime.revisionId,
       });
-      const { activation, admission } = await readControlStateSnapshot(context);
+      const { activation, admission, close } = await readControlStateSnapshot(
+        context,
+        request.retainedTransition,
+      );
       const installation = await readInstallation(
         context.layout,
         context.uid,
@@ -7251,12 +7296,17 @@ export function createSystemdUserServiceOperator(options = {}) {
         (activation !== null &&
           activation.phase !== LocalApplicationActivationPhase.ACTIVE) ||
         admission?.state === 'CLOSED';
-      return {
+      return await handler({
         ...observed,
         activation: createActivationStatusView(activation),
         ...(request.retainedTransition
           ? {
               admission: projectAdmission(admission),
+              drainGeneration: {
+                recordVersion: activation?.recordVersion ?? null,
+                selectionGeneration: activation?.selectionGeneration ?? null,
+                managedClose: close ?? null,
+              },
               retainedTransition: {
                 next: retainedTransitionId(activation),
                 pending: activation?.transition?.transitionId ?? null,
@@ -7273,7 +7323,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         ...(activationMismatch || activationUnsettled
           ? { health: 'degraded' }
           : {}),
-      };
+      });
     } finally {
       await releaseLock();
     }
@@ -7697,6 +7747,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     stop,
     restart,
     status,
+    withLockedStatus,
     uninstall,
   });
 }

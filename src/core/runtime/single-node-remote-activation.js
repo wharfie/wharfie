@@ -5,6 +5,13 @@ import { isAbsolute, normalize, posix } from 'node:path';
 import { setTimeout as sleepWithTimer } from 'node:timers/promises';
 
 import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
+import {
+  drainRelease,
+  identifyDrain,
+  nextDrainId,
+  validateDrainFence,
+  validateDrainGuard,
+} from './services/systemd-drain-fence.js';
 import { createBoundedProcessRunner } from './bounded-process.js';
 import { assertArtifactId } from './artifact-record.js';
 import { sortCanonicalJsonValue } from './canonical-order.js';
@@ -345,9 +352,16 @@ function validateActivationInput(value) {
   }
   const keys = hasArtifactPath ? ACTIVATION_PATH_KEYS : ACTIVATION_SOURCE_KEYS;
   const drain = Object.hasOwn(object, 'drainFromArtifactId');
+  const guarded = drain && Object.hasOwn(object, 'drainGuard');
   const input = snapshotExactObject(
     value,
-    drain ? new Set([...keys, 'drainFromArtifactId']) : keys,
+    drain
+      ? new Set([
+          ...keys,
+          'drainFromArtifactId',
+          ...(guarded ? ['drainGuard'] : []),
+        ])
+      : keys,
     'singleNodeRemoteActivation',
   );
   if (drain)
@@ -359,6 +373,16 @@ function validateActivationInput(value) {
     input.desired,
     'singleNodeRemoteActivation.desired',
   );
+  const guard = guarded ? validateDrainGuard(input.drainGuard) : undefined;
+  if (guard) {
+    const forward = isDesiredRelease(guard.target, desired);
+    if (
+      (!forward && !isDesiredRelease(guard.source, desired)) ||
+      input.drainFromArtifactId !==
+        (forward ? guard.source : guard.target).artifactId
+    )
+      throw new Error('Conflicting remote drain releases.');
+  }
   assertSingleNodeDeploymentIncarnationId(
     input.incarnationId,
     'singleNodeRemoteActivation.incarnationId',
@@ -376,6 +400,7 @@ function validateActivationInput(value) {
   return Object.freeze({
     desired,
     ...(drain ? { drainFromArtifactId: input.drainFromArtifactId } : {}),
+    ...(guard ? { drainGuard: guard } : {}),
     incarnationId: input.incarnationId,
     providerAddress: providerAddressValue(input.providerAddress),
     retainedArtifactIds: validateRetainedArtifactIds(
@@ -564,6 +589,8 @@ function succeeded(outcome) {
     outcome !== null &&
     typeof outcome === 'object' &&
     /** @type {Record<string, any>} */ (outcome).status === 'exited' &&
+    /** @type {Record<string, any>} */ (outcome).signal === null &&
+    /** @type {Record<string, any>} */ (outcome).timedOut === false &&
     /** @type {Record<string, any>} */ (outcome).exitCode === 0
   );
 }
@@ -677,11 +704,15 @@ const DRAIN_REFUSALS = Object.freeze({
 
 /** The authenticated guest proved that a drain left its source in place. */
 export class SingleNodeRemoteDrainRefusedError extends Error {
-  /** @param {string} message - Static operator guidance. */
-  constructor(message) {
+  /**
+   * @param {string} message - Static operator guidance.
+   * @param {number} [admissionVersion] - Guest refusal generation.
+   */
+  constructor(message, admissionVersion) {
     super(message);
     this.name = 'SingleNodeRemoteDrainRefusedError';
     this.code = 'single-node-remote-drain-refused';
+    this.admissionVersion = admissionVersion;
   }
 }
 
@@ -691,12 +722,18 @@ export class SingleNodeRemoteDrainRefusedError extends Error {
  * @param {Record<string, any> | undefined} outcome - Bounded SSH result, if delivered.
  * @param {string} appId - Expected application.
  * @param {string} source - Journal-pinned guest source.
+ * @param {import('./services/systemd-drain-fence.js').DrainGuard} [guard] - Exact controller intent.
  * @returns {Error} - Static guidance with a validated count if available.
  */
-function drainFailure(outcome, appId, source) {
+function drainFailure(outcome, appId, source, guard) {
   const retry =
     'Retry deployment update --drain from the same target or use deployment recover.';
-  if (outcome?.status === 'exited' && outcome.exitCode === 1) {
+  if (
+    outcome?.status === 'exited' &&
+    outcome.exitCode === 1 &&
+    outcome.signal === null &&
+    outcome.timedOut === false
+  ) {
     try {
       const result = decodeJsonObject(
         outcome.stdout,
@@ -709,6 +746,9 @@ function drainFailure(outcome, appId, source) {
         result.action === 'update' &&
         result.appId === appId &&
         result.activeArtifactId === source &&
+        (!guard ||
+          (result.drainTransitionId === guard.transitionId &&
+            result.activeRevisionId === guard.source.revisionId)) &&
         result.health === 'healthy' &&
         Number.isSafeInteger(result.admission?.version) &&
         result.admission.version >= 0
@@ -732,10 +772,16 @@ function drainFailure(outcome, appId, source) {
           result.requestStatus === 'refused' &&
           result.outcome === 'source-retained' &&
           Object.hasOwn(DRAIN_REFUSALS, result.reason) &&
+          (!guard ||
+            (result.admission.state === 'OPEN' &&
+              (result.reason === 'source-rejected-drain'
+                ? result.admission.version === guard.admissionVersion
+                : result.admission.version >= guard.admissionVersion + 2))) &&
           DRAIN_REFUSALS[result.reason].admission === result.admission.state
         ) {
           return new SingleNodeRemoteDrainRefusedError(
             DRAIN_REFUSALS[result.reason].message,
+            result.admission.version,
           );
         }
         if (
@@ -973,16 +1019,72 @@ function hasConsistentDrainRuntimeState(runtime) {
 }
 
 /**
- * Verify that the guest is still draining the committed source for the
- * journal's exact target, before any change of selection. The closed admission
- * and the activation must name one transition. This proves which release is
- * draining, not that its resident died.
+ * Pin the exact prospective change before asking the guest to pause.
+ * @param {Record<string,any>} status - Observation using the committed wrapper.
+ * @param {Readonly<Record<string,any>>} desired - Committed desired state.
+ * @param {import('./services/systemd-drain-fence.js').Release} target - Requested peer.
+ * @returns {import('./services/systemd-drain-fence.js').DrainFence} - Initial OPEN proof.
+ */
+export function prepareRemoteDrainFence(status, desired, target) {
+  if (status.admission?.state !== 'OPEN')
+    throw new Error(
+      'Drain requires open admission without an independent pause.',
+    );
+  if (!status.drainGeneration)
+    throw new Error(
+      'The installed source lacks drain generation support. Update once without --drain.',
+    );
+  const source = drainRelease(desired.artifact);
+  const fence = validateDrainFence({
+    admissionVersion: status.admission.version,
+    transitionId: nextDrainId(
+      status.appId,
+      status.drainGeneration,
+      source,
+      target,
+    ),
+  });
+  validateSingleNodeRemoteDrainSource(
+    status,
+    desired,
+    { artifact: target },
+    { ...fence, source, target },
+  );
+  return fence;
+}
+
+/**
+ * Verify that the pinned release is still the exact drain source. Death is
+ * a separate proof. A legacy request can only identify a CLOSED transition.
  * @param {Record<string, any>} status - Status from the source's executable, with `--retained-transition`.
  * @param {Readonly<Record<string, any>>} source - Committed release.
  * @param {Readonly<Record<string, any>>} target - Pending `--drain` update target.
+ * @param {import('./services/systemd-drain-fence.js').DrainGuard} [guard] - Durable preflight, absent for legacy closed-only recovery.
  * @returns {{appId: string, unit: string, activeArtifactId: string, activeRevisionId: string}} - Exact draining source projection.
  */
-export function validateSingleNodeRemoteDrainSource(status, source, target) {
+export function validateSingleNodeRemoteDrainSource(
+  status,
+  source,
+  target,
+  guard,
+) {
+  if (
+    guard &&
+    (!isDesiredRelease(guard.source, source) ||
+      !isDesiredRelease(guard.target, target))
+  )
+    throw new Error('Conflicting drain guard releases.');
+  if (guard && identifyDrain(status, guard) !== 'closed') {
+    const identity = proveInstalledRelease(status, source, source, null);
+    if (
+      !hasConsistentDrainSystemdState(status.systemd) ||
+      !hasConsistentDrainRuntimeState(status.runtime) ||
+      status.desiredConvergence.disposition === 'unknown' ||
+      (isSingleNodeRemoteResidentStopped(status) && status.health === 'healthy')
+    )
+      throw new Error('Inconclusive pending drain source.');
+    return identity;
+  }
   const identity = proveInstalledRelease(status, source, source, target);
   const { admission, retainedTransition } = status;
   if (
@@ -1871,6 +1973,28 @@ export function createSingleNodeRemoteActivator(options) {
           }
 
           const drain = input.drainFromArtifactId !== undefined;
+          const guard = input.drainGuard;
+          const readStatus = async () => {
+            const statusOutcome = await runRequired(
+              [
+                remoteArtifactPath,
+                'wharfie',
+                'service',
+                'status',
+                ...(guard ? ['--retained-transition'] : []),
+                '--json',
+              ],
+              null,
+              2 * 60 * 1000,
+              MAX_SERVICE_STATUS_BYTES,
+              'Remote service status could not be read successfully.',
+            );
+            return decodeJsonObject(
+              statusOutcome.stdout,
+              MAX_SERVICE_STATUS_BYTES,
+              'remote service status',
+            );
+          };
           const convergeOutcome = await runRequired(
             [
               remoteArtifactPath,
@@ -1882,6 +2006,9 @@ export function createSingleNodeRemoteActivator(options) {
                     '--drain',
                     '--drain-from',
                     input.drainFromArtifactId,
+                    ...(input.drainGuard
+                      ? ['--drain-guard', JSON.stringify(input.drainGuard)]
+                      : []),
                   ]
                 : ['converge']),
               '--json',
@@ -1896,9 +2023,32 @@ export function createSingleNodeRemoteActivator(options) {
                     outcome,
                     input.desired.intent.appId,
                     input.drainFromArtifactId,
+                    input.drainGuard,
                   )
               : undefined,
-          );
+          ).catch(async (error) => {
+            // A definitive refusal clears controller intent. Re-prove the
+            // source through the verified wrapper before allowing that write.
+            if (guard && error instanceof SingleNodeRemoteDrainRefusedError) {
+              const observed = await readStatus();
+              validateSingleNodeRemoteServiceStatus(
+                observed,
+                { intent: input.desired.intent, artifact: guard.source },
+                input.desired,
+              );
+              if (
+                !['retired', 'reopened'].includes(
+                  identifyDrain(observed, guard),
+                ) ||
+                observed.activation.lastOutcome !== 'source-retained' ||
+                observed.admission.version !== error.admissionVersion
+              )
+                throw new Error(
+                  'Remote refusal did not prove the guarded source.',
+                );
+            }
+            throw error;
+          });
           const convergeResult = decodeJsonObject(
             convergeOutcome.stdout,
             MAX_SERVICE_RESULT_BYTES,
@@ -1906,21 +2056,23 @@ export function createSingleNodeRemoteActivator(options) {
           );
           assertConvergeResult(convergeResult, input.desired, drain);
 
-          const statusOutcome = await runRequired(
-            [remoteArtifactPath, 'wharfie', 'service', 'status', '--json'],
-            null,
-            2 * 60 * 1000,
-            MAX_SERVICE_STATUS_BYTES,
-            'Remote service status could not be read successfully.',
-          );
+          const observed = await readStatus();
           const service = validateSingleNodeRemoteServiceStatus(
-            decodeJsonObject(
-              statusOutcome.stdout,
-              MAX_SERVICE_STATUS_BYTES,
-              'remote service status',
-            ),
+            observed,
             input.desired,
           );
+          if (input.drainGuard) {
+            const settled = identifyDrain(observed, input.drainGuard);
+            if (
+              convergeResult.drainTransitionId !==
+                input.drainGuard.transitionId ||
+              convergeResult.admission.version !== observed.admission.version ||
+              !['retired', 'reopened', 'selected'].includes(settled)
+            )
+              throw new Error(
+                'Remote drain did not settle the exact guarded transition.',
+              );
+          }
           await enforceArtifactRetention();
           return createActivationEvidence(
             input,

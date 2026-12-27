@@ -18,6 +18,7 @@ import {
   createLedgerServiceSessionId,
 } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../../../src/core/lib/db/tables/local-application-activation.js';
+import { nextDrainId } from '../../../src/core/runtime/services/systemd-drain-fence.js';
 import {
   createScheduleControl,
   scheduleCursorFence,
@@ -324,12 +325,13 @@ async function fixture(changed = false, initialTick = true) {
       });
     return receipt;
   }
-  /** @param {typeof b} [target] @param {boolean} [recover] @param {() => Promise<void>} [onWait] @param {string} [fromArtifactId] */
+  /** @param {typeof b} [target] @param {boolean} [recover] @param {() => Promise<void>} [onWait] @param {string} [fromArtifactId] @param {import('../../../src/core/runtime/services/systemd-drain-fence.js').DrainGuard} [drainGuard] */
   const run = (
     target = b,
     recover = false,
     onWait = async () => {},
     fromArtifactId,
+    drainGuard,
   ) =>
     drainSystemdService({
       runtime: {
@@ -345,6 +347,7 @@ async function fixture(changed = false, initialTick = true) {
       target: target.release,
       recover,
       fromArtifactId,
+      drainGuard,
       timeoutMs: 3,
       pollIntervalMs: 1,
       now: () => clock,
@@ -510,6 +513,38 @@ it.each(['initial', 'retry', 'stop'])(
     });
   },
 );
+
+it('fences a new acquisition between the authority read and the quiescence transaction', async () => {
+  const h = await fixture();
+  const commit = h.db.transactionWrite.bind(h.db);
+  let injected = false;
+  jest.spyOn(h.db, 'transactionWrite').mockImplementation(async (request) => {
+    if (
+      !injected &&
+      request.putRequests?.some((put) => put.record.phase === 'QUIESCENT')
+    ) {
+      injected = true;
+      await h.authority.acquire({
+        appId,
+        coordinatorId: 'racing-owner',
+        requestId: 'race-acquire',
+      });
+    }
+    return await commit(request);
+  });
+  await expect(h.run()).rejects.toThrow(/concurrent activation/);
+  expect(injected).toBe(true);
+  const retained = await h.authority.get({ appId });
+  expect(retained?.coordinatorId).toBe('racing-owner');
+  expect(await h.activation.get({ appId })).toMatchObject({
+    phase: 'QUIESCING',
+    selected: h.a.release,
+  });
+  await h.takeover(retained);
+  await expect(h.run(h.b, true)).resolves.toMatchObject({
+    settledOutcome: 'target-active',
+  });
+});
 
 it('activates uninitialized schedule cursors on a first drain immediately after install, while keeping missing cursors fatal once pinned', async () => {
   const h = await fixture(false, false);
@@ -852,6 +887,83 @@ it.each(['timeout', 'committed'])(
   },
 );
 
+it.each(['retire-first', 'pause-first', 'manual-resume'])(
+  'fences a delayed resident pause against explicit source recovery (%s)',
+  async (window) => {
+    const h = await fixture();
+    const before = await h.activation.get({ appId });
+    if (!before) throw new Error('missing active release');
+    const source = h.a.release;
+    const target = h.b.release;
+    const transitionId = nextDrainId(appId, before, source, target);
+    const guard = { source, target, transitionId, admissionVersion: 0 };
+    const keep = () => h.run(h.a, false, undefined, target.artifactId, guard);
+    const pause = () =>
+      h.change({
+        action: 'pause',
+        appId,
+        revisionId: source.revisionId,
+        expectedVersion: 0,
+        drain: { transitionId, target },
+      });
+    h.faults.refusePause = 'local-owner-command-timeout';
+    await expect(
+      h.run(h.b, false, undefined, source.artifactId, guard),
+    ).rejects.toThrow();
+    h.faults.refusePause = '';
+    expect(await h.activation.get({ appId })).toEqual(before);
+    if (window === 'retire-first') {
+      await expect(keep()).resolves.toMatchObject({
+        requestStatus: 'fulfilled',
+      });
+      await expect(pause()).rejects.toThrow();
+      expect(await h.barrier.get({ appId })).toBeNull();
+    } else {
+      if (window === 'pause-first') {
+        // Let the timed-out resident request win immediately before the
+        // controller's retirement transaction, after its last read.
+        const write = h.db.transactionWrite.bind(h.db);
+        let raced = false;
+        jest
+          .spyOn(h.db, 'transactionWrite')
+          .mockImplementation(async (request) => {
+            if (
+              !raced &&
+              request.putRequests?.some(
+                (p) => p.record.last_transition_id === transitionId,
+              )
+            ) {
+              raced = true;
+              await pause();
+            }
+            return await write(request);
+          });
+        await expect(keep()).rejects.toThrow(/concurrent activation/);
+        expect(raced).toBe(true);
+        expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
+      } else await pause();
+      await expect(keep()).resolves.toMatchObject({
+        requestStatus: 'fulfilled',
+      });
+    }
+    const retained = await h.activation.get({ appId });
+    expect(retained).toMatchObject({
+      selected: source,
+      lastTransition: { transitionId, outcome: 'source-retained' },
+    });
+    await expect(keep()).resolves.toMatchObject({ requestStatus: 'fulfilled' });
+    if (window === 'manual-resume') {
+      const manual = { appId, revisionId: source.revisionId };
+      await h.change({ ...manual, action: 'pause', expectedVersion: 2 });
+      await expect(keep()).rejects.toThrow(/generation/);
+      await h.change({ ...manual, action: 'resume', expectedVersion: 3 });
+      await expect(keep()).rejects.toThrow(/generation/);
+    }
+    expect(await h.activation.get({ appId })).toEqual(retained);
+    expect(h.stopService).not.toHaveBeenCalled();
+  },
+);
+
 it('never claims an independent manual pause, even on a quiescent service', async () => {
   const h = await fixture();
   await h.change({
@@ -1119,15 +1231,36 @@ it.each([false, true])(
     const h = await fixture();
     h.faults.failTarget = failed;
     h.faults.beforeOpen = true;
-    await expect(h.run()).rejects.toThrow(/crash before reopen/);
+    const initial = await h.activation.get({ appId });
+    if (!initial) throw new Error('missing active release');
+    const source = h.a.release;
+    const target = h.b.release;
+    const guard = {
+      source,
+      target,
+      transitionId: nextDrainId(appId, initial, source, target),
+      admissionVersion: 0,
+    };
+    const forward = () =>
+      h.run(h.b, false, undefined, source.artifactId, guard);
+    await expect(forward()).rejects.toThrow(/crash before reopen/);
     expect((await h.barrier.get({ appId }))?.state).toBe('CLOSED');
     await expect(h.signalWait('too-early')).rejects.toThrow(/closed/i);
     await h.restart();
     h.faults.beforeOpen = false;
-    await expect(h.run()).resolves.toMatchObject({
+    await expect(forward()).resolves.toMatchObject({
       requestStatus: failed ? 'failed' : 'fulfilled',
       settledOutcome: failed ? 'source-restored' : 'target-active',
     });
+    // The OPEN proof must survive lost settlement for both the ordinary
+    // switch and its longer source-restoration transition.
+    const settled = await h.activation.get({ appId });
+    await expect(
+      failed
+        ? h.run(h.a, false, undefined, target.artifactId, guard)
+        : forward(),
+    ).resolves.toMatchObject({ requestStatus: 'fulfilled' });
+    expect(await h.activation.get({ appId })).toEqual(settled);
     expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
       (failed ? h.a : h.b).release.revisionId,
     );

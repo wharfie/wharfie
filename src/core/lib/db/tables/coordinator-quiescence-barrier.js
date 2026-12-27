@@ -897,6 +897,7 @@ function createSuccessor(
  * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number, localAdmission?: {requestId: string, conditionChecks: import('../base.js').TransactionConditionCheck[], putRequests: import('../base.js').TransactionPutRequest[]}}} options - Exact table dependencies and optional trusted local schedule transaction.
  * @returns {Readonly<{
  *   get: (input: {appId: string}) => Promise<CoordinatorQuiescenceBarrierSnapshot | null>,
+ *   predecessorOf: (barrier:CoordinatorQuiescenceBarrierSnapshot) => Promise<CoordinatorQuiescenceBarrierSnapshot|null>,
  *   prepareFreshAdmission: (input: {appId: string}) => Promise<Readonly<{barrier: CoordinatorQuiescenceBarrierSnapshot | null, conditionCheck: import('../base.js').TransactionConditionCheck}>>,
  *   close: (input: {authority: unknown, requestId: string, predecessor: CoordinatorQuiescenceBarrierSnapshot | null, observedAt?: number}) => Promise<CoordinatorQuiescenceBarrierTransitionResult>,
  *   adopt: (input: {authority: unknown, requestId: string, predecessor: CoordinatorQuiescenceBarrierSnapshot, observedAt?: number}) => Promise<CoordinatorQuiescenceBarrierTransitionResult>,
@@ -1289,6 +1290,23 @@ export function createCoordinatorQuiescenceBarrier(options) {
 
   return Object.freeze({
     get,
+    // Read-only evidence for an interrupted service handoff. An OPEN
+    // generation alone cannot identify the pause which it superseded.
+    async predecessorOf(
+      /** @type {CoordinatorQuiescenceBarrierSnapshot} */ barrier,
+    ) {
+      const receipt = await readRequest(barrier.appId, barrier.lastRequestId);
+      if (
+        !receipt ||
+        receipt.action !== barrier.lastAction ||
+        JSON.stringify(receipt.barrier) !== JSON.stringify(barrier)
+      ) {
+        throw new Error(
+          'Cannot verify the exact admission transition receipt.',
+        );
+      }
+      return receipt.predecessor;
+    },
     prepareFreshAdmission,
     close: async (input) =>
       await transition(CoordinatorQuiescenceBarrierAction.CLOSE, input),

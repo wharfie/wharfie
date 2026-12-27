@@ -48,13 +48,15 @@ import {
 } from '../../../src/core/runtime/application-revision.js';
 import { inspectArtifactBytes } from '../../../src/core/runtime/packaged-artifact.js';
 import {
+  createCoordinatorAuthorityCommand,
   createCoordinatorAuthorityInspectionDocument,
   inspectCoordinatorAuthority,
   takeoverCoordinatorAuthority,
 } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
 import { changeLocalAdmission } from '../../../src/core/runtime/services/local-admission.js';
+import { identifyDrain } from '../../../src/core/runtime/services/systemd-drain-fence.js';
 import { SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH } from '../../../src/core/runtime/single-node-cloud-init.js';
-import { prepareSingleNodeDeploymentReleaseUpdate } from '../../../src/core/runtime/single-node-deployment-journal.js';
+import { validateSingleNodeDeploymentJournalSuccessor } from '../../../src/core/runtime/single-node-deployment-journal.js';
 import { createSingleNodeDeploymentUpdateCoordinator } from '../../../src/core/runtime/single-node-deployment-update.js';
 import {
   isSingleNodeRemoteResidentStopped,
@@ -3411,9 +3413,13 @@ describe('systemd user service manager', () => {
     ).toMatchObject({ health: 'healthy' });
   });
 
-  it.each(/** @type {const} */ (['restore', 'update']))(
-    'recovers a killed pending-drain source through real service status fields and controller %s',
-    async (choice) => {
+  it.each(
+    ['closed', 'before-update', 'before-pause', 'reopened'].flatMap((window) =>
+      ['restore', 'update'].map((choice) => [window, choice]),
+    ),
+  )(
+    'recovers a killed pending-drain source (%s) through real service status fields and controller %s',
+    async (window, choice) => {
       const a = await createSingleNodeStatusAuthorityFixture({ appId: APP_ID });
       const b = createSingleNodeStatusUpdateTarget(a, 'b');
       const pair = (/** @type {typeof a.revision} */ revision) => ({
@@ -3678,27 +3684,26 @@ describe('systemd user service manager', () => {
       );
       expect(predecessor?.status).toBe(CoordinatorAuthorityStatus.ACTIVE);
 
-      await fsp.writeFile(harness.artifactPath, bytesB);
-      currentPair = pairB;
-      await expect(
-        harness.operator.update({
-          drain: true,
-          fromArtifactId: a.artifactRecord.artifactId,
-        }),
-      ).resolves.toMatchObject({
-        requestStatus: 'pending',
-        reason: 'drain-blocked',
-        activeArtifactId: a.artifactRecord.artifactId,
-        admission: { state: 'CLOSED' },
-      });
-
-      let journal = prepareSingleNodeDeploymentReleaseUpdate(
-        createSingleNodeStatusActiveJournal(a),
-        b.desired,
-        true,
-      );
+      let journal = createSingleNodeStatusActiveJournal(a);
+      const kill = () => {
+        liveAuthority = null;
+        liveOwner = null;
+        liveLifecycle = null;
+        residentAlive = false;
+        harness.state.restartPending = true;
+      };
       const dataRoot = '/private/real-service-fields-controller';
       let loseTakeoverReply = false;
+      let raceLiveSource = false;
+      const takeover = jest.fn(
+        async (
+          /** @type {Parameters<typeof takeoverCoordinatorAuthority>[0]} */ input,
+        ) =>
+          await takeoverCoordinatorAuthority({
+            ...input,
+            configuration: authorityConfig,
+          }),
+      );
       const runRemoteArgv = jest.fn(
         async (/** @type {Record<string, any>} */ request) => {
           if (request.argv[0] === '/usr/bin/cat') {
@@ -3728,14 +3733,41 @@ describe('systemd user service manager', () => {
             });
             return createProcessOutcome({ stdout: JSON.stringify(doc) });
           }
-          const receipt = await takeoverCoordinatorAuthority({
-            appId: APP_ID,
-            configuration: authorityConfig,
-            inspection: JSON.parse(request.stdin.toString('utf8')),
-            coordinatorId: request.argv[6],
-            requestId: request.argv[8],
-            confirmAuthorityReplacement: true,
-          });
+          // Deliver the actual SSH argv to the guest command. A systemd
+          // restart may already have a PID but no ownership or session yet.
+          if (raceLiveSource) {
+            harness.state.active = true;
+            harness.state.restartPending = false;
+          }
+          const json = jest.fn();
+          let diagnostic = '';
+          const processRef = { exitCode: undefined };
+          await createCoordinatorAuthorityCommand({
+            allowInspectionStdin: true,
+            resolveIdentity: () => ({ appId: APP_ID }),
+            withLockedStatus: harness.operator.withLockedStatus,
+            readJsonObjectStdin: async () =>
+              JSON.parse(request.stdin.toString('utf8')),
+            inspectAuthority: async () =>
+              await inspectCoordinatorAuthority({
+                appId: APP_ID,
+                configuration: authorityConfig,
+              }),
+            takeoverAuthority: takeover,
+            output: {
+              json,
+              failure: (error) => {
+                diagnostic = error.message;
+              },
+            },
+            processRef,
+          }).parseAsync(request.argv.slice(3), { from: 'user' });
+          if (processRef.exitCode)
+            return createProcessOutcome({
+              exitCode: 1,
+              stderr: diagnostic,
+            });
+          const receipt = json.mock.calls[0][0];
           if (loseTakeoverReply) {
             loseTakeoverReply = false;
             return {
@@ -3760,35 +3792,136 @@ describe('systemd user service manager', () => {
         createTransport: () => ({ runRemoteArgv }),
       });
 
-      // While A is alive and draining, remote coordinator commands refuse via
-      // real service status fields (and ordinary remote exec stays blocked).
-      await expect(
-        executor.inspectCoordinator({ journal, dataRoot }),
-      ).rejects.toThrow(/running or starting/);
-      await expect(
-        executor.takeoverCoordinator({
-          journal,
-          dataRoot,
-          inspection: createCoordinatorAuthorityInspectionDocument(
-            APP_ID,
-            predecessor,
-          ),
-          coordinatorId: 'live-eviction-attempt',
-          requestId: 'live-eviction-attempt',
-          confirmAuthorityReplacement: true,
+      let loseRestoreReply = window === 'reopened';
+      let beforePause = window === 'before-pause';
+      const updateCoordinator = createSingleNodeDeploymentUpdateCoordinator({
+        acquireOperationLock: async () => async () => {},
+        createJournalStore: () => ({
+          read: async () => journal,
+          commit: async (/** @type {{next: typeof journal}} */ change) => {
+            journal = validateSingleNodeDeploymentJournalSuccessor(
+              journal,
+              change.next,
+            );
+            return journal;
+          },
         }),
-      ).rejects.toThrow(/running or starting/);
+        readSshIdentity: async () => a.sshIdentity,
+        prepareDrain: executor.prepareDrain,
+        activate: async (/** @type {Record<string, any>} */ request) => {
+          if (beforePause) {
+            beforePause = false;
+            kill();
+          }
+          const isTarget =
+            request.desired.artifact.artifactId === b.artifactRecord.artifactId;
+          await fsp.writeFile(harness.artifactPath, isTarget ? bytesB : bytesA);
+          currentPair = isTarget ? pairB : pairA;
+          const receipt = await harness.operator.update({
+            drain: true,
+            fromArtifactId: request.drainFromArtifactId,
+            drainGuard: request.drainGuard,
+          });
+          if (receipt.requestStatus !== 'fulfilled') {
+            throw new Error(
+              `Remote ${receipt.reason}: ${receipt.blockingWork?.blockerCount ?? 0} nonterminal run(s)`,
+            );
+          }
+          if (loseRestoreReply) {
+            loseRestoreReply = false;
+            throw new Error('lost restore reply');
+          }
+          const finalStatus = JSON.parse(
+            JSON.stringify(
+              await harness.operator.status({ retainedTransition: true }),
+            ),
+          );
+          expect(receipt.drainTransitionId).toBe(
+            request.drainGuard.transitionId,
+          );
+          expect(identifyDrain(finalStatus, request.drainGuard)).toBe(
+            isTarget
+              ? 'selected'
+              : window.startsWith('before')
+                ? 'retired'
+                : 'reopened',
+          );
+          validateSingleNodeRemoteServiceStatus(finalStatus, request.desired);
+          return activationEvidence(isTarget ? { ...a, ...b } : a);
+        },
+      });
+      const artifactInput = (
+        /** @type {typeof a | typeof b} */ release,
+        /** @type {Buffer} */ bytes,
+      ) => ({
+        desired: release.desired,
+        revision: release.revision,
+        artifactRecord: release.artifactRecord,
+        observation: {
+          artifactId: release.artifactRecord.artifactId,
+          byteDigest: release.artifactRecord.byteDigest,
+          size: bytes.byteLength,
+        },
+        artifactPath: harness.artifactPath,
+        dataRoot,
+      });
+      if (window === 'before-update') kill();
+      const early = window.startsWith('before');
       await expect(
-        executor.execute({ journal, dataRoot, argv: ['wharfie', 'status'] }),
-      ).rejects.toThrow(/healthy active release/);
+        updateCoordinator.update({ ...artifactInput(b, bytesB), drain: true }),
+      ).rejects.toThrow(
+        early ? /explicitly taken over|start|resident/ : /drain-blocked/,
+      );
+      const pending = journal;
+      expect(pending.release.transition.drainFence.admissionVersion).toBe(0);
+      if (window === 'reopened') {
+        await expect(
+          updateCoordinator.recover(artifactInput(a, bytesA)),
+        ).rejects.toThrow(/lost restore reply/);
+        expect(journal).toBe(pending);
+      }
+      const boundary = await harness.operator.status({
+        retainedTransition: true,
+      });
+      expect(boundary.admission.state).toBe(
+        window === 'closed' ? 'CLOSED' : 'OPEN',
+      );
+      if (early) expect(boundary.admission.version).toBe(0);
+      if (window === 'reopened') {
+        expect(boundary.admission.version).toBeGreaterThan(1);
+        expect(boundary.drainGeneration.managedClose.transitionId).toBe(
+          pending.release.transition.drainFence.transitionId,
+        );
+      }
+      if (!early) {
+        await expect(
+          executor.inspectCoordinator({ journal, dataRoot }),
+        ).rejects.toThrow(/running or starting/);
+        await expect(
+          executor.takeoverCoordinator({
+            journal,
+            dataRoot,
+            inspection: createCoordinatorAuthorityInspectionDocument(
+              APP_ID,
+              predecessor,
+            ),
+            coordinatorId: 'live-eviction-attempt',
+            requestId: 'live-eviction-attempt',
+            confirmAuthorityReplacement: true,
+          }),
+        ).rejects.toThrow(/running or starting/);
+        await expect(
+          executor.execute({
+            journal,
+            dataRoot,
+            argv: ['wharfie', 'status'],
+          }),
+        ).rejects.toThrow(/healthy active release/);
 
-      // Simulate SIGKILL on A: authority, ownership and READY stay durable,
-      // while the session socket disappears and systemd enters auto-restart.
-      liveAuthority = null;
-      liveOwner = null;
-      liveLifecycle = null;
-      residentAlive = false;
-      harness.state.restartPending = true;
+        // Simulate SIGKILL on A: authority, ownership and READY stay durable,
+        // while the session socket disappears and systemd enters auto-restart.
+        kill();
+      }
 
       // An ambiguous real host observation (unknown manager UnitPath ->
       // desiredConvergence.disposition === 'unknown') must fail closed.
@@ -3805,6 +3938,85 @@ describe('systemd user service manager', () => {
         dataRoot,
       });
       expect(inspection.observedAuthority).toEqual(predecessor);
+      raceLiveSource = true;
+      await expect(
+        executor.takeoverCoordinator({
+          journal,
+          dataRoot,
+          inspection,
+          coordinatorId: 'race',
+          requestId: 'race',
+          confirmAuthorityReplacement: true,
+        }),
+      ).rejects.toThrow(/running or starting/);
+      expect(takeover).not.toHaveBeenCalled();
+      raceLiveSource = false;
+      harness.state.restartPending = true;
+
+      if (window !== 'closed' && choice === 'restore') {
+        const status = await harness.operator.status({
+          retainedTransition: true,
+        });
+        const guard = {
+          ...pending.release.transition.drainFence,
+          source: boundary.activation.selected,
+          target: {
+            artifactId: b.artifactRecord.artifactId,
+            revisionId: b.revision.revisionId,
+          },
+        };
+        for (const conflicting of [
+          { drainGeneration: null },
+          {
+            drainGeneration: {
+              ...status.drainGeneration,
+              selectionGeneration:
+                status.drainGeneration.selectionGeneration + 1,
+            },
+          },
+          {
+            admission: {
+              ...status.admission,
+              version: status.admission.version + 2,
+              revisionId: a.revision.revisionId,
+            },
+            drainGeneration: { ...status.drainGeneration, managedClose: null },
+          },
+          { admission: { ...status.admission, state: 'CLOSED', drain: null } },
+          {
+            retainedTransition: {
+              ...status.retainedTransition,
+              pending: guard.transitionId,
+            },
+          },
+          { activation: { ...status.activation, selected: guard.target } },
+          { systemd: { ...status.systemd, mainPid: 123 } },
+          { runtime: { ...status.runtime, session: 'manual' } },
+        ]) {
+          expect(() =>
+            validateSingleNodeRemoteDrainSource(
+              { ...status, ...conflicting },
+              a.desired,
+              b.desired,
+              guard,
+            ),
+          ).toThrow();
+        }
+        expect(() =>
+          validateSingleNodeRemoteDrainSource(status, a.desired, b.desired),
+        ).toThrow();
+        expect(() =>
+          validateSingleNodeRemoteDrainSource(status, a.desired, b.desired, {
+            ...guard,
+            admissionVersion: 1,
+          }),
+        ).toThrow();
+        expect(
+          await withControl((control) =>
+            createCoordinatorAuthority(control).get({ appId: APP_ID }),
+          ),
+        ).toEqual(predecessor);
+      }
 
       // Simulate a real failed systemd restart attempt: the new resident writes
       // STARTING, fails coordinator authority acquisition, marks STOPPED, and
@@ -3858,53 +4070,6 @@ describe('systemd user service manager', () => {
 
       // Controller recovery runs through the real service operator and settles
       // the journal using real service status verification.
-      const updateCoordinator = createSingleNodeDeploymentUpdateCoordinator({
-        acquireOperationLock: async () => async () => {},
-        createJournalStore: () => ({
-          read: async () => journal,
-          commit: async (/** @type {{next: typeof journal}} */ change) => {
-            journal = change.next;
-            return journal;
-          },
-        }),
-        readSshIdentity: async () => a.sshIdentity,
-        activate: async (/** @type {Record<string, any>} */ request) => {
-          const isTarget =
-            request.desired.artifact.artifactId === b.artifactRecord.artifactId;
-          await fsp.writeFile(harness.artifactPath, isTarget ? bytesB : bytesA);
-          currentPair = isTarget ? pairB : pairA;
-          const receipt = await harness.operator.update({
-            drain: true,
-            fromArtifactId: request.drainFromArtifactId,
-          });
-          if (receipt.requestStatus !== 'fulfilled') {
-            throw new Error(
-              `Remote ${receipt.reason}: ${receipt.blockingWork?.blockerCount ?? 0} nonterminal run(s)`,
-            );
-          }
-          const finalStatus = JSON.parse(
-            JSON.stringify(await harness.operator.status()),
-          );
-          validateSingleNodeRemoteServiceStatus(finalStatus, request.desired);
-          return activationEvidence(isTarget ? { ...a, ...b } : a);
-        },
-      });
-      const artifactInput = (
-        /** @type {typeof a | typeof b} */ release,
-        /** @type {Buffer} */ bytes,
-      ) => ({
-        desired: release.desired,
-        revision: release.revision,
-        artifactRecord: release.artifactRecord,
-        observation: {
-          artifactId: release.artifactRecord.artifactId,
-          byteDigest: release.artifactRecord.byteDigest,
-          size: bytes.byteLength,
-        },
-        artifactPath: harness.artifactPath,
-        dataRoot,
-      });
-
       if (choice === 'restore') {
         await expect(
           updateCoordinator.recover(artifactInput(a, bytesA)),
@@ -3920,8 +4085,27 @@ describe('systemd user service manager', () => {
           harness.operator.status({ retainedTransition: true }),
         ).resolves.toMatchObject({
           health: 'healthy',
-          admission: { state: 'OPEN', revisionId: a.revision.revisionId },
+          admission: {
+            state: 'OPEN',
+            revisionId: early ? null : a.revision.revisionId,
+          },
         });
+        await fsp.writeFile(harness.artifactPath, bytesB);
+        currentPair = pairB;
+        await expect(
+          harness.operator.update({
+            drain: true,
+            fromArtifactId: a.artifactRecord.artifactId,
+            drainGuard: {
+              ...pending.release.transition.drainFence,
+              source: boundary.activation.selected,
+              target: {
+                artifactId: b.artifactRecord.artifactId,
+                revisionId: b.revision.revisionId,
+              },
+            },
+          }),
+        ).rejects.toThrow(/stale/i);
         return;
       }
 

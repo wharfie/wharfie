@@ -9,6 +9,7 @@ import {
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
 import { CONDITION_TYPE } from '../base.js';
+import { createCoordinatorQuiescenceAdmissionFence } from './coordinator-quiescence-barrier.js';
 import {
   COORDINATOR_AUTHORITY_SORT_KEY,
   CoordinatorAuthorityStatus,
@@ -823,8 +824,8 @@ export function createLocalApplicationActivation({
     };
   }
 
-  /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
-  async function write(appId, current, record) {
+  /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @param {import('../base.js').TransactionConditionCheck[]} [checks] - Additional fences. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
+  async function write(appId, current, record, checks = []) {
     normalizeStorageRecord(record, appId);
     const stopFence =
       (record.phase === LocalApplicationActivationPhase.QUIESCENT &&
@@ -836,8 +837,15 @@ export function createLocalApplicationActivation({
       await db.transactionWrite({
         tableName: resolvedTableName,
         ...(stopFence
-          ? { conditionChecks: [await stoppedCoordinatorFence(appId)] }
-          : {}),
+          ? {
+              conditionChecks: [
+                await stoppedCoordinatorFence(appId),
+                ...checks,
+              ],
+            }
+          : checks.length
+            ? { conditionChecks: checks }
+            : {}),
         putRequests: [
           {
             keyName: KEY_NAME,
@@ -1478,8 +1486,48 @@ export function createLocalApplicationActivation({
     return await write(context.options.appId, context.current, record);
   }
 
+  /**
+   * Explicitly retire a never-accepted pause after verifying the source.
+   * Race the resident's atomic pause+beginChange on both records: either it
+   * wins and we must recover CLOSED, or its old request can never commit.
+   * @param {{appId:string, transitionId:string, target:{artifactId:string,revisionId:string}, barrier:import('./coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null}} input - Exact observed request.
+   * @returns {Promise<Record<string,any>>} - Fenced retention.
+   */
+  async function retireDrain({ appId, transitionId, target, barrier }) {
+    const current = await read(appId);
+    if (
+      !current ||
+      current.phase !== LocalApplicationActivationPhase.ACTIVE ||
+      changeRecord(
+        current,
+        LocalApplicationActivationAction.UPDATE,
+        target,
+        now(),
+      ).transition_id !== transitionId
+    )
+      throw new LocalApplicationActivationConflictError(
+        appId,
+        'stale pre-pause drain',
+      );
+    return await write(
+      appId,
+      current,
+      replaceRecord(
+        current,
+        {
+          last_transition_id: transitionId,
+          last_transition_outcome:
+            LocalApplicationActivationOutcome.SOURCE_RETAINED,
+        },
+        now(),
+      ),
+      [createCoordinatorQuiescenceAdmissionFence({ appId, barrier })],
+    );
+  }
+
   return Object.freeze({
     get,
+    retireDrain,
     beginInstall,
     replaceInstall,
     beginChange,

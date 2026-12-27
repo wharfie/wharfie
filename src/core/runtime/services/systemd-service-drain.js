@@ -10,6 +10,7 @@ import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { sendResidentAdmissionChange } from '../operator/local-admission-command.js';
 import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
+import { identifyDrain, managedClose } from './systemd-drain-fence.js';
 
 /**
  * @typedef {{artifactId: string, revisionId: string}} Release
@@ -93,7 +94,7 @@ async function followBlockers(options, blockers, remaining) {
  * ordinary QUIESCING transition *with* the pause. The ordinary activation
  * coordinator owns every stop, selection, start and restoration thereafter.
  * ACTIVE alone is insufficient: a crash can leave the admission half closed.
- * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, retainedTransition?: string, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
+ * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, retainedTransition?: string, drainGuard?:import('./systemd-drain-fence.js').DrainGuard, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
  * @returns {Promise<Activation>} - Activation result, including pending blockers.
  */
 export async function drainSystemdService(options) {
@@ -105,6 +106,7 @@ export async function drainSystemdService(options) {
     fromArtifactId,
     recover,
     retainedTransition,
+    drainGuard,
   } = options;
   const { control, activation, driver, coordinator, ledger } = runtime;
   const { appId } = pair.runtime;
@@ -115,6 +117,45 @@ export async function drainSystemdService(options) {
   let generation = await barrier.get({ appId });
   let pause = localPause(generation);
   const resuming = !!pause;
+  let retire = false;
+  if (drainGuard) {
+    const forward = same(target, drainGuard.target);
+    const state = identifyDrain(
+      {
+        appId,
+        activation: {
+          ...current,
+          action: current?.transition?.action ?? null,
+          lastOutcome: current?.lastTransition?.outcome,
+        },
+        retainedTransition: {
+          pending: current?.transition?.transitionId ?? null,
+          last: current?.lastTransition?.transitionId ?? null,
+        },
+        admission: {
+          state: generation?.state ?? 'OPEN',
+          version: generation?.version ?? 0,
+          revisionId: pause?.revisionId ?? selectedLocalRevision(generation),
+          drain: pause?.drain ?? null,
+        },
+        drainGeneration: {
+          recordVersion: current?.recordVersion,
+          selectionGeneration: current?.selectionGeneration,
+          managedClose: await managedClose(control, generation),
+        },
+      },
+      drainGuard,
+    );
+    if (
+      (!forward && !same(target, drainGuard.source)) ||
+      fromArtifactId !==
+        (forward ? drainGuard.source : drainGuard.target).artifactId ||
+      (forward && (state === 'reopened' || state === 'retired')) ||
+      (!forward && state === 'selected')
+    )
+      throw new Error('Stale or mismatched deployment drain request.');
+    retire = !forward && state === 'unstarted';
+  }
   if (!current || (pause && !pause.drain)) {
     const message =
       'Drain requires an installed service without an independent admission pause.';
@@ -169,6 +210,16 @@ export async function drainSystemdService(options) {
         throw new Error('Retained drain no longer has its exact source.');
       }
       await ensureHealthy(source);
+      if (retire && drainGuard) {
+        current = (
+          await activation.retireDrain({
+            appId,
+            transitionId: drainGuard.transitionId,
+            target: drainGuard.target,
+            barrier: generation,
+          })
+        ).activation;
+      }
       return {
         operation,
         activation: current,
@@ -228,9 +279,19 @@ export async function drainSystemdService(options) {
         retained.recordVersion !== current.recordVersion
       )
         throw error;
+      const refused = drainGuard
+        ? (
+            await activation.retireDrain({
+              appId,
+              transitionId,
+              target,
+              barrier: before,
+            })
+          ).activation
+        : retained;
       throw new ServiceDrainRefusedError(
         'source-rejected-drain',
-        retained,
+        refused,
         'The installed release rejected a managed drain. It may predate managed drains.',
         { cause: error },
       );

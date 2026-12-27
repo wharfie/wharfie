@@ -1,4 +1,4 @@
-import { Command, InvalidArgumentError } from 'commander';
+import { Command, InvalidArgumentError, Option } from 'commander';
 
 import { createControlDBClient } from '../../lib/config/db.js';
 import {
@@ -776,11 +776,13 @@ function takeoverRows(receipt) {
   ];
 }
 
+/** @typedef {ReturnType<typeof import('../services/systemd-user-service-manager.js').createSystemdUserServiceOperator>['withLockedStatus']} LockedStatus */
+
 /**
  * Create the shared source or packaged coordinator-authority command tree.
  * The source wrapper enables an explicit app ID; packaged callers resolve app
  * identity from immutable embedded metadata.
- * @param {{resolveIdentity: (selection: {appId?: string}) => unknown|Promise<unknown>, includeAppIdOption?: boolean, allowInspectionStdin?: boolean, inspectAuthority?: typeof inspectCoordinatorAuthority, takeoverAuthority?: typeof takeoverCoordinatorAuthority, readJsonObjectFile?: typeof readOperatorJsonObjectFile, readJsonObjectStdin?: typeof readOperatorJsonObjectStdin, output?: Partial<CoordinatorAuthorityCommandOutput>, processRef?: CoordinatorAuthorityCommandProcess}} options - Host behavior and test seams.
+ * @param {{resolveIdentity: (selection: {appId?: string}) => unknown|Promise<unknown>, includeAppIdOption?: boolean, allowInspectionStdin?: boolean, withLockedStatus?:LockedStatus, inspectAuthority?: typeof inspectCoordinatorAuthority, takeoverAuthority?: typeof takeoverCoordinatorAuthority, readJsonObjectFile?: typeof readOperatorJsonObjectFile, readJsonObjectStdin?: typeof readOperatorJsonObjectStdin, output?: Partial<CoordinatorAuthorityCommandOutput>, processRef?: CoordinatorAuthorityCommandProcess}} options - Host behavior and test seams.
  * @returns {Command} - Fresh `coordinator` parent command.
  */
 export function createCoordinatorAuthorityCommand(options) {
@@ -883,6 +885,11 @@ export function createCoordinatorAuthorityCommand(options) {
   }
   if (allowInspectionStdin) {
     takeover
+      .addOption(
+        new Option('--drain-guard <json>')
+          .argParser(parseSingleOption('--drain-guard'))
+          .hideHelp(),
+      )
       .option(
         '--inspection-file <path>',
         'Complete JSON emitted by coordinator inspect --json',
@@ -956,14 +963,25 @@ export function createCoordinatorAuthorityCommand(options) {
         identity.appId,
         { requireActive: true },
       );
-      const receipt = validateCoordinatorAuthorityTakeoverReceipt(
+      const apply = async () =>
         await takeoverAuthority({
           appId: identity.appId,
           coordinatorId,
           requestId,
           inspection,
           confirmAuthorityReplacement: true,
-        }),
+        });
+      const receipt = validateCoordinatorAuthorityTakeoverReceipt(
+        commandOptions.drainGuard === undefined
+          ? await apply()
+          : await guardedTakeover(
+              identity.appId,
+              JSON.parse(commandOptions.drainGuard),
+              inspection,
+              apply,
+              inspectAuthority,
+              options.withLockedStatus,
+            ),
         {
           appId: identity.appId,
           coordinatorId,
@@ -990,6 +1008,64 @@ export function createCoordinatorAuthorityCommand(options) {
     )
     .addCommand(inspect)
     .addCommand(takeover);
+}
+
+/**
+ * Recheck the source in the guest, under the same kernel lock as selection.
+ * The takeover itself compares the complete predecessor. If a new resident
+ * already acquired, only a retained replay can satisfy that comparison.
+ * @param {string} appId - Embedded application.
+ * @param {unknown} value - Exact controller guard.
+ * @param {Readonly<Record<string,any>>} inspection - Confirmed predecessor.
+ * @param {()=>ReturnType<typeof takeoverCoordinatorAuthority>} apply - Fenced takeover.
+ * @param {typeof inspectCoordinatorAuthority} inspect - Current authority reader.
+ * @param {LockedStatus} [readLocked] - Host service operator.
+ * @returns {ReturnType<typeof takeoverCoordinatorAuthority>} - Exact receipt.
+ */
+async function guardedTakeover(
+  appId,
+  value,
+  inspection,
+  apply,
+  inspect,
+  readLocked,
+) {
+  const { validateDrainGuard } =
+    await import('../services/systemd-drain-fence.js');
+  const guard = validateDrainGuard(value);
+  const { createSystemdUserServiceOperator } =
+    await import('../services/systemd-user-service-manager.js');
+  const {
+    validateSingleNodeRemoteDrainSource,
+    isSingleNodeRemoteResidentStopped,
+  } = await import('../single-node-remote-activation.js');
+  const withLockedStatus =
+    readLocked ?? createSystemdUserServiceOperator().withLockedStatus;
+  return await withLockedStatus(
+    { retainedTransition: true },
+    async (status) => {
+      validateSingleNodeRemoteDrainSource(
+        status,
+        { intent: { appId }, artifact: guard.source },
+        { artifact: guard.target },
+        guard,
+      );
+      if (!isSingleNodeRemoteResidentStopped(status)) {
+        const current = (await inspect({ appId })).observedAuthority;
+        const predecessor = inspection.observedAuthority;
+        if (
+          !current ||
+          current.authorityId === predecessor.authorityId ||
+          current.epoch <= predecessor.epoch ||
+          current.recordVersion <= predecessor.recordVersion
+        )
+          throw new Error(
+            'Takeover was not attempted: the source of the pending drain is running or starting.',
+          );
+      }
+      return await apply();
+    },
+  );
 }
 
 export default createCoordinatorAuthorityCommand;

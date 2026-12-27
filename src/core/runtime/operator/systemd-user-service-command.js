@@ -209,7 +209,9 @@ const AUTHORIZED_DESIRED_CONVERGENCE_BASES = new Set([
 async function loadDefaultOperator() {
   const { createSystemdUserServiceOperator } =
     await import('../services/systemd-user-service-manager.js');
-  return await createSystemdUserServiceOperator();
+  const { withLockedStatus: _withLockedStatus, ...commands } =
+    createSystemdUserServiceOperator();
+  return commands;
 }
 
 /**
@@ -730,7 +732,8 @@ export function createSystemdUserServiceCommand(options = {}) {
           '--drain',
           'Pause admission and wait up to 60 seconds for accepted work',
         )
-        .addOption(new Option('--drain-from <artifact-id>').hideHelp());
+        .addOption(new Option('--drain-from <artifact-id>').hideHelp())
+        .addOption(new Option('--drain-guard <json>').hideHelp());
     }
     if (action.name === 'purge') {
       actionCommand.option(
@@ -761,10 +764,18 @@ export function createSystemdUserServiceCommand(options = {}) {
                   ? [{ retainedTransition: commandOptions.retainedTransition }]
                   : action.name === 'update' &&
                       (commandOptions.drain ||
-                        commandOptions.drainFrom !== undefined)
+                        commandOptions.drainFrom !== undefined ||
+                        commandOptions.drainGuard !== undefined)
                     ? [
                         {
                           drain: commandOptions.drain === true,
+                          ...(commandOptions.drainGuard !== undefined
+                            ? {
+                                drainGuard: JSON.parse(
+                                  commandOptions.drainGuard,
+                                ),
+                              }
+                            : {}),
                           ...(commandOptions.drainFrom !== undefined
                             ? { fromArtifactId: commandOptions.drainFrom }
                             : {}),
