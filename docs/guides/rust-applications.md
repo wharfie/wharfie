@@ -4,24 +4,42 @@ The Rust SDK in [`sdk/rust`](../../sdk/rust) turns one ordinary program into a
 Wharfie application. The program is the CLI, it maps CLI arguments to workflow
 input, and it runs the workflow's activities. You write no JavaScript.
 
-The SDK is in the development checkout. It isn't on crates.io or in the npm
-package. Packaging `wharfie.app.json` also needs a Wharfie builder with native
-application support. Without one you can still build, run and test the program.
+Use a development checkout. The SDK isn't on crates.io or in the npm package,
+and the published v0.0.17 preview can't package Rust apps. Build on the target
+platform: macOS on Apple silicon or glibc Linux on x64 or arm64. CI uses
+Rust 1.100.1.
 
-It targets macOS on Apple silicon and glibc Linux on x64 or arm64, and is
-tested with Rust 1.100.1. Build on the platform that will run the program.
+## Choose a host
+
+- **[Build and run without Node](#run-it-without-node).** For an all-Rust app,
+  link `wharfie-resident`. Cargo builds one executable containing your program,
+  the workflow engine, SQLite, time zone data and TLS. You need Rust and a
+  C toolchain for the build.
+  Neither the build nor the resulting executable uses Node or npm.
+- **Package with Node.** This is the default for `wharfie app package`. The
+  [native application builder](native-applications.md) bundles it with Node
+  in one executable. The recipient needs neither Node nor Cargo installed.
+  Choose this path to mix Rust and JS/TS activities. Native
+  packaging doesn't support `--self-deployable`.
+
+Both hosts are supported. They use `wharfie-app`, the same workflow steps and
+[Activity Protocol v1](native-activity-protocol.md). Choose before you start
+durable work: each host has its own store and recovery commands. Use separate
+data roots. You can't resume a run on the other host.
 
 ## Write the program
 
-Depend on the crate in your checkout, and on Serde for your own types:
+Create a Cargo binary project. Add both crates from the same checkout and
+Serde for your own types to `Cargo.toml`:
 
 ```toml
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 wharfie-app = { path = "/path/to/wharfie/sdk/rust" }
+wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident" }
 ```
 
-Build an `App` and return `run()` from `main`:
+In `src/main.rs`, register a CLI, an argument mapper and an activity:
 
 ```rust
 use std::process::ExitCode;
@@ -42,7 +60,7 @@ fn count(input: Input, ctx: &Context) -> Result<usize, ActivityError> {
 }
 
 fn main() -> ExitCode {
-    App::new()
+    let app = App::new()
         .cli(|args| println!("{}", args.len()))
         .mapper(|args| {
             let words = args.into_iter().map(|word| word.into_string());
@@ -51,10 +69,52 @@ fn main() -> ExitCode {
                 .map(|words| Input { words })
                 .map_err(|_| ActivityError::new("invalid-arguments", "Expected UTF-8."))
         })
-        .activity("count", count)
-        .run()
+        .activity("count", count);
+    wharfie_resident::run(app, include_str!("app.json"))
 }
 ```
+
+Save this manifest beside it as `src/app.json`. The program is its own
+entrypoint, so you can omit `target` and `entrypoint`. Register exactly the
+declared activities.
+
+```json
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "count-words" },
+  "cli": { "durable": { "workflow": "words" } },
+  "activities": { "count": { "uncertainty": "read-only" } },
+  "workflows": {
+    "words": {
+      "steps": [
+        {
+          "kind": "activity",
+          "id": "total",
+          "activity": "count",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    }
+  }
+}
+```
+
+```sh
+cargo run --release -- one two
+export WHARFIE_DATA_ROOT="$(mktemp -d)"
+cargo run --release -- wharfie run --name example -- one two
+cargo run --release -- wharfie inspect --name example
+```
+
+The CLI prints `2`. The durable run prints JSON with `"output":2`. Repeat the
+same run command to read the recorded result. `inspect` shows one completed
+activity and omits its result. Copy the executable from `target/release` to run
+it elsewhere on the same target.
+
+For the Node builder, use `app.run()` as the final expression instead, omit
+`wharfie-resident`, and supply the target and entrypoints in an external
+[package manifest](native-applications.md).
 
 - **`cli`** gets the arguments after the program name, unchanged. Parse them
   with any library, but check whether it expects the program name first, as
@@ -70,6 +130,66 @@ fn main() -> ExitCode {
 Register only what a program needs. A program that only runs activities has no
 `cli` or `mapper`. `cargo doc --open` in `sdk/rust` shows the whole API.
 
+## Write application state
+
+The Node-free resident can commit a value once per key in the application's
+local store. For example, register this handler with
+`.activity_with_effects("reserve", reserve)` and declare `reserve` in the
+manifest:
+
+```rust
+fn reserve(key: String, ctx: &Context) -> Result<bool, ActivityError> {
+    let decision = ctx.effects()
+        .application_state_put_if_absent("reserve-key", &key, true)?;
+    Ok(decision.inserted)
+}
+```
+
+Invoke it directly with `wharfie run --name first --activity reserve --input
+'"order-42"'`. The first insertion returns `true`. Replaying `first` returns
+the same decision. A different run trying the same key gets `false`. This is
+a managed write; a later handler failure or cancellation does not undo it.
+If cancellation reaches the resident before it starts the write, the SDK
+can report cancellation without a write taking place.
+
+Choose a distinct effect ID per call. Each direct attempt allows 16 writes.
+Keys and effect IDs are 1–512 UTF-8 bytes; `{key, value}` must fit in 256 KiB
+of JSON. Workflow steps, ordinary `.activity` handlers and the Node package
+host return `effect-handler-unavailable` on a managed-write request.
+`ctx.effects().is_available()` reports support for the current attempt.
+For recovery see [settle unknown outcomes](rust-operations.md#protect-writers-and-settle-unknown-outcomes).
+Writes through your own database or HTTP client are outside this guarantee.
+
+## Start a workflow on a schedule or webhook
+
+Add these top-level fields to the `count-words` manifest before building:
+
+```json
+{
+  "schedules": {
+    "morning": {
+      "cron": "30 8 * * 1,2,3,4,5",
+      "timeZone": "Europe/Berlin",
+      "workflow": "words",
+      "input": { "words": ["daily", "check"] },
+      "missed": "latest",
+      "overlap": "coalesce"
+    }
+  },
+  "webhooks": { "count": { "workflow": "words" } }
+}
+```
+
+The schedule passes its `input` directly to `words`. The webhook passes the
+JSON request body. Neither calls the CLI mapper. A worker or service must
+be running to observe schedules or receive requests. See
+[operate triggers](rust-operations.md#operate-schedules-and-webhooks) for
+credentials, delivery IDs and recovery.
+
+On macOS, add `"runAtLogin": true` to the `morning` schedule to also
+[run once per GUI login](rust-operations.md#run-at-login-on-macos).
+Keep `overlap` set to `coalesce`. Omit `runAtLogin` for a portable calendar.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.
@@ -77,9 +197,15 @@ Handlers are synchronous and nothing stops them from inside, so call
 `ctx.checkpoint()?` before work and between bounded pieces of it. It never
 waits. Use `ctx.interruption()` to see the reason.
 
-After an interruption the SDK reports it as the outcome, whatever the handler
-returns. If it was already interrupted at the start, the handler doesn't run.
-A handler that doesn't return within the host's grace period is killed.
+Set `timeoutMs` on an activity step to limit the attempt from the moment it
+is claimed. Without it, a Node-free activity has no execution deadline.
+Direct activities can be cancelled but have no step timeout.
+
+Once the SDK observes an interruption it reports it instead of the handler's
+return value. If it was already interrupted at the start, the handler doesn't
+run. Aim to return within 250 ms for either host. The Node-free resident allows
+five seconds before forcing the group to stop. Without a verified outcome,
+the attempt stays [uncertain](rust-operations.md#cancel-a-run).
 
 `Context` stays on the handler's thread. If you start other threads or an async
 runtime, check from that thread and pass the news on yourself.
@@ -150,7 +276,7 @@ empty one. A mapper's stdin isn't, so don't read it there.
 - An encoded frame holds at most 1 MiB. Pass larger data as a file path.
 - One attempt can log 256 entries and 8 MiB. After that `ctx.log` returns an
   error, and the handler can still finish.
-- There are no managed effects, such as `runtime.effects` in JavaScript.
+- The Node host doesn't offer `runtime.effects` to native activities.
 - Pass everything through the input. Don't rely on environment variables or on
   the working directory in an activity.
 - `main` runs again for each attempt, and a host may also run it without one.
@@ -170,7 +296,8 @@ One difference is deliberate: it keeps `..` and a trailing `/` in `path`, which
 JavaScript's `path.resolve` removes. After a symbolic link to a directory, `..`
 leads elsewhere, so removing it could check another file.
 
-From `sdk/rust`:
+For the Node-free executable, [build the resident example](#run-it-without-node).
+For the Node package, from `sdk/rust`:
 
 ```sh
 cargo build --release --locked --workspace
@@ -226,16 +353,77 @@ built for, so you can also write the file by hand. This one is for macOS:
 ```
 
 On Linux the target is `linux`, with `x64` or `arm64`, and also has
-`"libc": "glibc"`. With a builder that supports native applications, run
-`wharfie app package dist/steady-file --output-dir <new-directory> --json`.
+`"libc": "glibc"`.
+
+### Package and resume the example
+
+Use Node 24.13.1 and npm 11.12.0. Run `npm ci` at the repository root once.
+Then, from `sdk/rust`, use the builder in that checkout:
+
+```sh
+out="$(mktemp -d)"
+node ../../bin/wharfie app package dist/steady-file --output-dir "$out/package" --json > "$out/receipt.json"
+app="$(node -p 'require(process.argv[1]).artifacts[0].path' "$out/receipt.json")"
+export WHARFIE_DATA_ROOT="$out/state"
+echo before > "$out/sample"
+"$app" wharfie run --name check -- "$out/sample"
+```
+
+When you see `durable timer`, press Ctrl-C and wait for the command to exit.
+Change the file, then repeat the same command:
+
+```sh
+echo changed > "$out/sample"
+"$app" wharfie run --name check -- "$out/sample"
+```
+
+The first observation is retained. The second runs at the original deadline,
+and the result reports `"stable":false`. Repeating the command again returns
+the recorded result. For an abrupt kill, follow the
+[coordinator recovery procedure](../../src/cli/README.md#recover-a-local-coordinator)
+before resuming.
 
 ## Run it without Node
 
-A packaged application contains Node, which runs its workflows. An experiment
-replaces that with a [resident written in Rust](../../experiments/rust-runtime/README.md#run-a-rust-application-without-node).
-Return `wharfie_resident::run(app, manifest)` from `main` instead of
-`app.run()`, and Cargo builds one executable that contains the CLI, the durable
-workflows and their SQLite store. It needs neither the builder nor Node.
+From `sdk/rust`, build the same handlers and manifest with the Rust resident:
+
+```sh
+cargo build --locked --release -p steady-file-example --features resident --bin steady-file
+app="$PWD/target/release/steady-file"
+export WHARFIE_DATA_ROOT="$(mktemp -d)"
+sample="$WHARFIE_DATA_ROOT/sample"
+echo before > "$sample"
+"$app" wharfie start --name check -- "$sample"
+"$app" wharfie worker &
+pid=$!
+"$app" wharfie inspect --name check
+```
+
+Repeat `inspect` until the status is `WAITING`. Note `dueAtUnixMs` and the
+worker epoch. In this new root the first worker has epoch 1. Kill it during
+the minute-long timer:
+
+```sh
+kill -KILL "$pid"
+wait "$pid" || true
+echo changed > "$sample"
+"$app" wharfie worker --takeover 1 &
+pid=$!
+"$app" wharfie inspect --name check
+```
+
+The deadline is unchanged. Once `inspect` reports `COMPLETED`, read the result
+and drain the replacement:
+
+```sh
+"$app" wharfie output --name check
+"$app" wharfie worker-stop --epoch 2
+wait "$pid"
+```
+
+The result reports `"stable":false` because the baseline was retained.
+For a persistent service, updates and recovery during an activity, see
+[Operate a Node-free Rust application](rust-operations.md).
 
 ## Add Rust to a JavaScript application
 
@@ -279,4 +467,12 @@ run from `sdk/rust` with Node 24.13.1, after `npm ci` at the repository root:
 cargo test --locked --workspace
 cargo build --locked --workspace
 node --test tests/*.test.mjs
+```
+
+To check the complete Node-hosted package, including the one-minute timer,
+resume and replay, run:
+
+```sh
+cargo build --locked --release --package steady-file-example
+node --test --test-timeout=240000 tests/packaged.mjs
 ```

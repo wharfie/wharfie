@@ -10,7 +10,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 steady-file-example = { path = "../../../sdk/rust/examples/steady-file" }
 wharfie-app = { path = "../../../sdk/rust" }
-wharfie-resident = { path = "../resident" }
+wharfie-resident = { path = "../../../sdk/rust/resident" }
 
 [dev-dependencies]
 anyhow = "1"

@@ -2,6 +2,11 @@
 
 **Status:** Accepted · **Date:** 2026-07-16
 
+**Amended 2026-12-26 by [0051](0051-rust-application-authoring.md):** Rust
+joins TypeScript/JavaScript for application authoring. Native activities can
+run as one subprocess per attempt. The Rust resident supports Node-free
+orchestration. Node remains the package builder's default host.
+
 ## Context
 
 TypeScript and Node provide the shortest authoring path for the intended CLI-first experience and for software produced in coding sessions. Some Wharfie internals and user activities will eventually need faster execution, stronger isolation, or libraries written in Rust, Go, Zig, or another language. Supporting several equal application models now would multiply packaging, schema, debugging, and runtime complexity.

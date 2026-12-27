@@ -8,6 +8,9 @@ These applications are test inputs. Supported application starters live in
 - `native-kitchen-sink` exercises multiple package targets and an exact LMDB
   native dependency closure. Its lockfile and `config.js` dependency pin travel
   with the application when tests copy it into temporary storage.
+- `native-program` is one C source file. The native application tests compile
+  it with `cc` as a CLI, a durable argument mapper and named activities. Tests
+  that need a compiler are skipped without one, but fail if CI lacks it.
 - `workflow-crash`, `resident-authored-crash`, and `systemd-service` exercise
   workflow recovery, resident recovery, and service supervision.
 - `checkpoint-worker` runs a bounded self-exec helper and publishes synthetic

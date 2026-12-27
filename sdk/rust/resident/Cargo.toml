@@ -1,0 +1,30 @@
+[package]
+name = "wharfie-resident"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Durable workflows for a Wharfie application, embedded in its executable"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+httparse = "1"
+# Only the calendar rules. Their data is jiff-tzdb, never the host's.
+jiff = { version = "1", default-features = false, features = ["std"] }
+jiff-tzdb = "1"
+rusqlite = { version = "0.37", features = ["backup", "bundled"] }
+rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+signal-hook = { version = "0.3", default-features = false }
+subtle = "2"
+tempfile = "3"
+wharfie-app = { path = ".." }
+
+# A program hashes itself for every operator command. Without this, sha2 uses
+# the CPU's SHA-256 instructions on x86 only.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }

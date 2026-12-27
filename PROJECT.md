@@ -1,10 +1,10 @@
 # Wharfie project charter
 
-**Status:** active project reset · **Last updated:** 2026-11-18
+**Status:** active project reset · **Last updated:** 2026-12-26
 
 ## One sentence
 
-Wharfie is a local-first TypeScript application runtime that turns an ordinary CLI into a portable executable, then lets that same application become a durable, observable service across trusted machines without an architectural rewrite.
+Wharfie turns an ordinary TypeScript, JavaScript or Rust CLI into a portable executable that can run locally or become a durable, observable service on trusted machines.
 
 ## Why Wharfie exists
 
@@ -25,7 +25,7 @@ Wharfie does not preserve an abstract "will" or a chat transcript. It preserves 
 
 A developer should be able to:
 
-1. Write a normal TypeScript CLI and run it locally with ordinary argv, stdio, and exit semantics.
+1. Write a normal CLI in TypeScript, JavaScript or Rust and run it locally with ordinary argv, stdio, and exit semantics.
 2. Mark named operations as durable activities and compose them into workflows or schedules.
 3. Package the application as one approachable executable that does not require Node, a container runtime, Kubernetes, or a hosted orchestration service on the target machine.
 4. Give that executable credentials through a provider's normal credential chain and preview the narrow runtime substrate it needs.
@@ -57,10 +57,10 @@ These are the public concepts. Existing build-resource abstractions and provider
 
 Wharfie should provide:
 
-- a TypeScript/Node authoring and control-plane model;
+- TypeScript/JavaScript and Rust authoring with one workflow model and a shared operator interface;
 - a normal local CLI experience before any deployment is required;
-- portable application executables, currently built by the npm-distributed Node
-  toolchain with Node SEA; a standalone self-hosting builder remains future work;
+- portable application executables built with Cargo for Node-free Rust applications
+  or the Node SEA toolchain for Node-hosted applications;
 - durable single-node execution with an inspectable run, invocation, attempt, and effect ledger;
 - schedules, workflows, retries, cancellation, intervention, and recovery;
 - a trusted-node mesh with explicit enrollment, capability-aware placement, and fenced leases;
@@ -123,7 +123,9 @@ Provisioning must use normal credential chains, preview mutations, distinguish m
 
 ### Language boundary
 
-TypeScript/Node is the only initial authoring and orchestration model. Activity handlers default to in-process JavaScript, which may use target-specific Node-API dependencies. A versioned serializable boundary leaves room for WASI/WASM and persistent subprocess workers. Component effects are host-mediated; components do not receive coordinator or provider credentials. Wharfie packages validated outputs; it does not compile arbitrary language ecosystems.
+TypeScript/JavaScript and [Rust](docs/guides/rust-applications.md) are first-class ways to write an application. Rust authors can implement the CLI, durable argument mapper and typed activities without writing JavaScript. Both paths use the same workflow definitions, revision pinning, fencing and rules for uncertain outcomes.
+
+The [Node-free Rust resident](sdk/rust/resident) is a fully supported orchestration host. Cargo links the application, resident and SQLite into one executable without Node at build time or runtime. Node remains the default host for the package builder and supports mixed-language applications. Each host starts a fresh process for each native activity attempt over the versioned activity protocol. [ADR 0051](docs/architecture/decisions/0051-rust-application-authoring.md) defines host responsibilities and release criteria.
 
 ## Design principles
 

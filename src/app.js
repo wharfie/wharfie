@@ -241,10 +241,7 @@ async function loadRuntimeManifest(dir) {
     import(SOURCE_REVISION_COMPILER_PATH),
   ]);
   const loaded = await loadApp({ dir });
-  const prepared = await prepareApplicationRevision({
-    appDir: loaded.appDir,
-    manifest: loaded.manifest,
-  });
+  const prepared = await prepareApplicationRevision(loaded);
   return {
     execution: { kind: 'prepared-source', prepared },
     cleanup: prepared.cleanup,
@@ -254,7 +251,7 @@ async function loadRuntimeManifest(dir) {
 /**
  * Invoke a named Wharfie activity through one API in source and packaged
  * execution. Inside a SEA the immutable embedded revision wins; from source,
- * Wharfie loads `wharfie.app.js` from `dir` or the current working directory.
+ * Wharfie loads `wharfie.app.js` or `wharfie.app.json` from `dir` or the current working directory.
  * Inputs must be JSON-serializable because activities are durable boundaries.
  * @param {string} activityName - Declared activity name.
  * @param {object} [options] - Invocation options.

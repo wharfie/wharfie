@@ -24,14 +24,14 @@ const assets = {
   build: resolve('build.rs'),
   lock: resolve('Cargo.lock'),
   cargo: resolve('Cargo.toml'),
-  'resident-cargo': resolve('resident/Cargo.toml'),
+  'resident-cargo': resolve('../../sdk/rust/resident/Cargo.toml'),
   'sdk-cargo': resolve('../../sdk/rust/Cargo.toml'),
   node: resolve('../../.nvmrc'),
 };
 // The resident takes its protocol rules from the Rust SDK.
 for (const [name, dir] of [
   ['main', 'src'],
-  ['resident', 'resident/src'],
+  ['resident', '../../sdk/rust/resident/src'],
   ['sdk', '../../sdk/rust/src'],
 ]) {
   for (const file of await readdir(dir, { recursive: true })) {

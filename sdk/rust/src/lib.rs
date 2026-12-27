@@ -1,8 +1,10 @@
 //! Write a Wharfie application in Rust: an ordinary command-line program whose
 //! named activities can also run in a durable workflow.
 //!
-//! Build an [`App`] and return [`App::run`] from `main`. The same executable is
-//! the CLI, the argument mapper and every activity you register.
+//! Build an [`App`]. The same executable is the CLI, the argument mapper
+//! and every activity you register. To run without Node, return
+//! `wharfie_resident::run(app, include_str!("app.json"))` from `main`.
+//! For a native program in a Node-hosted package, use [`App::run`] as below.
 //!
 //! ```no_run
 //! use std::process::ExitCode;
@@ -56,7 +58,9 @@ use std::process::{ExitCode, Termination};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-pub use context::{ActivityError, Context, Interruption, Invocation, LogLevel};
+pub use context::{
+    ActivityError, Context, Effects, Interruption, Invocation, LogLevel, PutIfAbsentResult,
+};
 use protocol::Outcome;
 
 /// What a host written in Rust shares with this crate. Not a stable API.
@@ -67,11 +71,20 @@ pub mod host {
 
     /// Selects a role other than the CLI.
     pub const MODE: &str = "WHARFIE_NATIVE_MODE";
+
+    /// Activity role when the host supports managed effects for direct
+    /// (`manual`) invocations on the Activity Protocol v1 streams.
+    pub const ACTIVITY_EFFECTS_MODE: &str = "activity-effects";
 }
 
 type Handler = Box<dyn FnOnce(Value, &Context) -> Outcome>;
 type Cli = Box<dyn FnOnce(Vec<OsString>) -> ExitCode>;
 type Mapper = Box<dyn FnOnce(Vec<OsString>) -> Result<Value, ActivityError>>;
+
+pub(crate) struct Registered {
+    pub(crate) handler: Handler,
+    pub(crate) effects: bool,
+}
 
 /// Tell whoever runs this program by hand. A host discards stderr, and it may
 /// already be closed.
@@ -85,7 +98,7 @@ fn report(message: impl Display) {
 pub struct App {
     cli: Option<Cli>,
     mapper: Option<Mapper>,
-    activities: HashMap<String, Handler>,
+    activities: HashMap<String, Registered>,
 }
 
 impl App {
@@ -138,15 +151,51 @@ impl App {
     /// `invalid-input` before the handler runs. Serde ignores unknown fields
     /// unless `I` has `#[serde(deny_unknown_fields)]`.
     ///
+    /// Activities registered with this method do not opt into managed effects:
+    /// calls on [`Context::effects`] fail closed with
+    /// `effect-handler-unavailable`. Use [`App::activity_with_effects`] to opt
+    /// an activity into direct managed writes.
+    ///
     /// # Panics
     ///
     /// If the ID is already registered, or isn't 1–63 lowercase letters and
     /// digits in words separated by single hyphens, starting with a letter.
     #[track_caller]
     pub fn activity<I: DeserializeOwned, O: Serialize, E: Into<ActivityError>>(
+        self,
+        id: &str,
+        handler: impl FnOnce(I, &Context) -> Result<O, E> + 'static,
+    ) -> Self {
+        self.register_activity(id, handler, false)
+    }
+
+    /// Register a typed handler that opts into host-mediated managed effects
+    /// when invoked directly (`manual`) on a host that advertises support.
+    ///
+    /// Inside a workflow step or on a host that does not advertise managed
+    /// effect support (such as the Node native-activity host), calls on
+    /// [`Context::effects`] still fail closed with
+    /// `effect-handler-unavailable` without emitting any wire output.
+    ///
+    /// # Panics
+    ///
+    /// If the ID is already registered, or isn't 1–63 lowercase letters and
+    /// digits in words separated by single hyphens, starting with a letter.
+    #[track_caller]
+    pub fn activity_with_effects<I: DeserializeOwned, O: Serialize, E: Into<ActivityError>>(
+        self,
+        id: &str,
+        handler: impl FnOnce(I, &Context) -> Result<O, E> + 'static,
+    ) -> Self {
+        self.register_activity(id, handler, true)
+    }
+
+    #[track_caller]
+    fn register_activity<I: DeserializeOwned, O: Serialize, E: Into<ActivityError>>(
         mut self,
         id: &str,
         handler: impl FnOnce(I, &Context) -> Result<O, E> + 'static,
+        effects: bool,
     ) -> Self {
         assert!(protocol::logical_id(id), "invalid activity ID");
         let dispatch: Handler = Box::new(move |input, ctx| {
@@ -168,7 +217,15 @@ impl App {
             }
         });
         assert!(
-            self.activities.insert(id.to_owned(), dispatch).is_none(),
+            self.activities
+                .insert(
+                    id.to_owned(),
+                    Registered {
+                        handler: dispatch,
+                        effects,
+                    },
+                )
+                .is_none(),
             "duplicate activity ID"
         );
         self
@@ -177,6 +234,12 @@ impl App {
     /// The registered activity IDs, in no particular order.
     pub fn activities(&self) -> impl Iterator<Item = &str> {
         self.activities.keys().map(String::as_str)
+    }
+
+    /// Whether any registered activity opted into managed effects.
+    #[doc(hidden)]
+    pub fn has_managed_effects(&self) -> bool {
+        self.activities.values().any(|entry| entry.effects)
     }
 
     /// Take the role that the host selected, or run the CLI. Return the result
@@ -203,10 +266,17 @@ impl App {
         }));
         let result = match mode.to_str() {
             Some("map") => map(self.mapper, args),
-            Some("activity") if args.is_empty() => protocol::run(self.activities)
-                .map(|()| ExitCode::SUCCESS)
-                .map_err(|error| error.to_string()),
-            Some("activity") => Err("an activity takes no arguments".into()),
+            Some(kind)
+                if (kind == "activity" || kind == host::ACTIVITY_EFFECTS_MODE)
+                    && args.is_empty() =>
+            {
+                protocol::run(self.activities, kind == host::ACTIVITY_EFFECTS_MODE)
+                    .map(|()| ExitCode::SUCCESS)
+                    .map_err(|error| error.to_string())
+            }
+            Some(kind) if kind == "activity" || kind == host::ACTIVITY_EFFECTS_MODE => {
+                Err("an activity takes no arguments".into())
+            }
             _ => Err(format!("unknown {}", host::MODE)),
         };
         result.unwrap_or_else(|message| {

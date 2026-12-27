@@ -1,0 +1,67 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": {
+    "id": "triggered"
+  },
+  "activities": {
+    "echo": {},
+    "pause": {}
+  },
+  "workflows": {
+    "approval": {
+      "steps": [
+        {
+          "id": "approve",
+          "kind": "signal"
+        }
+      ]
+    },
+    "report": {
+      "steps": [
+        {
+          "id": "echo",
+          "kind": "activity",
+          "activity": "echo",
+          "input": {
+            "kind": "workflow-input"
+          }
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "added": {
+      "cron": "0 0 * * *",
+      "workflow": "approval",
+      "input": null,
+      "missed": "latest",
+      "overlap": "coalesce"
+    },
+    "every-minute": {
+      "cron": "* * * * *",
+      "workflow": "report",
+      "input": {
+        "from": "v2"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "one-approval": {
+      "cron": "0 0 * * *",
+      "workflow": "approval",
+      "input": null,
+      "missed": "latest",
+      "overlap": "coalesce"
+    }
+  },
+  "webhooks": {
+    "alerts": {
+      "workflow": "report",
+      "deliveryIdField": "event_id"
+    },
+    "approvals": {
+      "workflow": "approval"
+    }
+  }
+}
