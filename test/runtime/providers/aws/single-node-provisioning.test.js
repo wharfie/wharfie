@@ -2206,6 +2206,49 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     },
   );
 
+  it.each(['instance', 'absentRoot'])(
+    'keeps a root identified across token and ID projections after the %s commit',
+    async (crash) => {
+      const harness = makeHarness({
+        securityGroup: 'exact',
+        instance: 'stripped',
+      });
+      const recovery = makeRecovery(
+        harness,
+        crash === 'instance' ? 'instance' : 'absentRoot',
+      );
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_TRANSIENT',
+      });
+      const disk = 'vol-11111111111111111';
+      const token = instance({ State: { Name: 'terminated' } });
+      token.BlockDeviceMappings.push({
+        DeviceName: 'xvdh',
+        Ebs: {
+          VolumeId: disk,
+          DeleteOnTermination: false,
+          Status: 'detaching',
+        },
+      });
+      const byId = instance({
+        State: { Name: 'terminated' },
+        RootDeviceName: '/dev/sdh1',
+        BlockDeviceMappings: [],
+      });
+      harness.api.describeInstances
+        .mockResolvedValueOnce(inventory(token))
+        .mockResolvedValueOnce(inventory(byId));
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code:
+          crash === 'instance'
+            ? 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT'
+            : 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      expect(recovery.journal().awsUntrackedIds).toContain(disk);
+      await expectSurvivorBlocked(recovery, disk);
+    },
+  );
+
   it('refuses to settle a stripped mapping with a contradictory reported root', async () => {
     const harness = makeHarness({ securityGroup: 'exact' });
     const recovery = makeRecovery(harness);

@@ -30,6 +30,57 @@ export function isAwsSingleNodePossibleRoot(device, planned, reported) {
 }
 
 /**
+ * Join root hints within one EC2 inventory read. A later projection may
+ * identify an earlier data slot as the root even if its own mappings have
+ * disappeared. Emit that disk before validating or rejecting the new page.
+ * @param {unknown} planned - Image root device.
+ * @param {number} limit - Maximum number of deferred mappings.
+ * @returns {{reportedRoots: Map<string, unknown>, observe: (instance: Record<string, any>, remember: (id: unknown) => void) => void}} - Search-only observations.
+ */
+export function createAwsSingleNodeRootInventory(planned, limit) {
+  /** @type {Map<string, unknown>} */
+  const reportedRoots = new Map();
+  /** @type {Map<string, {device: string, id: unknown}[]>} */
+  const deferred = new Map();
+  let count = 0;
+  return {
+    reportedRoots,
+    observe(instance, remember) {
+      const {
+        InstanceId: host,
+        RootDeviceName: reported,
+        BlockDeviceMappings: mappings,
+      } = instance;
+      const prior = reportedRoots.get(host);
+      if (reported !== undefined && prior !== reported && prior !== null) {
+        // Once projections disagree, no slot is unambiguously unrelated.
+        const current = prior === undefined ? reported : null;
+        reportedRoots.set(host, current);
+        for (const { device, id } of deferred.get(host) ?? [])
+          if (isAwsSingleNodePossibleRoot(device, planned, current))
+            remember(id);
+      }
+      if (!Array.isArray(mappings)) return;
+      for (const mapping of mappings) {
+        const device = mapping?.DeviceName;
+        const id = mapping?.Ebs?.VolumeId;
+        if (
+          count >= limit ||
+          isAwsSingleNodePossibleRoot(device, planned, reportedRoots.get(host))
+        ) {
+          remember(id);
+          continue;
+        }
+        const pending = deferred.get(host) ?? [];
+        pending.push({ device, id });
+        deferred.set(host, pending);
+        count++;
+      }
+    },
+  };
+}
+
+/**
  * Only for attachment.instance-id results. A retained data disk blocks the
  * current check like any other attachment, but its mere existence after
  * detach should not block cleanup. Never discount tag or ID search hits.

@@ -10,6 +10,7 @@ import { getAwsSingleNodeDeploymentInventoryFilters } from './ownership.js';
 import { isAwsInstanceNotFound } from './instance-not-found.js';
 import {
   AWS_UNTRACKED_ID_LIMIT,
+  createAwsSingleNodeRootInventory,
   isAwsSingleNodePossibleRoot,
   isAwsSingleNodeUnrelatedDataDisk,
 } from './single-node-inventory.js';
@@ -264,7 +265,7 @@ function decodePage(value, recordsKey) {
 }
 
 /** @typedef {(ids: readonly string[], source: string) => Promise<void>} ObserveCompute */
-/** @typedef {{pages: number, records: number, rootDevice?: string, availabilityZone?: string, pinnedVolumeIds?: readonly string[], observe?: ObserveCompute}} ReadBudget */
+/** @typedef {{pages: number, records: number, roots: ReturnType<typeof createAwsSingleNodeRootInventory>, rootDevice?: string, availabilityZone?: string, pinnedVolumeIds?: readonly string[], observe?: ObserveCompute}} ReadBudget */
 
 /**
  * @param {Readonly<Record<string, any>>} [intent]
@@ -273,10 +274,12 @@ function decodePage(value, recordsKey) {
  * @returns {ReadBudget}
  */
 function createReadBudget(intent, observe, pinnedVolumeIds) {
+  const rootDevice = intent?.plan.providerSpec.image.rootDeviceName;
   return {
     pages: 0,
     records: 0,
-    rootDevice: intent?.plan.providerSpec.image.rootDeviceName,
+    rootDevice,
+    roots: createAwsSingleNodeRootInventory(rootDevice, MAX_RECORDS),
     availabilityZone: intent?.plan.providerSpec.subnet.availabilityZone,
     pinnedVolumeIds,
     observe,
@@ -318,17 +321,7 @@ async function inventoryPage(response, key, budget, attachmentQuery) {
         for (const instance of entry.Instances) {
           if (!isPlainObject(instance)) continue;
           add(instance.InstanceId, INSTANCE_ID_PATTERN);
-          if (!Array.isArray(instance.BlockDeviceMappings)) continue;
-          for (const mapping of instance.BlockDeviceMappings) {
-            if (
-              isAwsSingleNodePossibleRoot(
-                mapping?.DeviceName,
-                budget.rootDevice,
-                instance.RootDeviceName,
-              )
-            )
-              add(mapping?.Ebs?.VolumeId, VOLUME_ID_PATTERN);
-          }
+          budget.roots.observe(instance, (id) => add(id, VOLUME_ID_PATTERN));
         }
       } else if (key === 'Volumes') {
         // Exclude only from persistence. The original record still reaches
@@ -340,6 +333,7 @@ async function inventoryPage(response, key, budget, attachmentQuery) {
           isAwsSingleNodeUnrelatedDataDisk(entry, {
             instanceIds: attachmentQuery,
             rootDeviceName: budget.rootDevice,
+            reportedRoots: budget.roots.reportedRoots,
             availabilityZone: budget.availabilityZone,
             pinnedVolumeIds: budget.pinnedVolumeIds ?? [],
           })
@@ -1127,7 +1121,7 @@ function exactInstanceFixedSpec(instance, spec) {
  * the instance ID, and optional Smithy metadata.
  * @param {Readonly<Record<string, Function>>} api
  * @param {string} instanceId
- * @param {{pages: number, records: number}} budget
+ * @param {ReadBudget} budget
  * @returns {Promise<{conflict: boolean, incomplete: boolean}>}
  */
 async function inspectInstanceAttributes(api, instanceId, budget) {
@@ -1186,7 +1180,7 @@ async function inspectInstanceAttributes(api, instanceId, budget) {
 /**
  * @param {Readonly<Record<string, Function>>} api
  * @param {string} instanceId
- * @param {{pages: number, records: number}} budget
+ * @param {ReadBudget} budget
  * @returns {Promise<'exact'|'incomplete'|'conflict'>}
  */
 async function inspectCpuCredits(api, instanceId, budget) {
