@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Finite, restartable campaign supervisor. No IAM or controller-delete calls."""
 import concurrent.futures
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import io
@@ -38,6 +39,7 @@ STOP_RECORD = None
 STOP_RECORD_FAILED = False
 # Cleanup attempts per run across all activations; proof exports are separate.
 CLEANUP_ATTEMPTS = 3
+CLEANUP_RESERVE = 2400
 REPORT_NAMES = (
     'run.json', 'report.json', 'cleanup-report.json', 'retirement.json',
     'failure.json', 'soak-progress.json', 'soak.json', 'preview.json',
@@ -159,6 +161,21 @@ def consume_creator_token(spec):
     except OSError:
         pass
     return True
+
+
+@contextmanager
+def service_lock():
+    """Serialize the entire claim and campaign, including cleanup-only starts.
+
+    Lock the existing state directory itself: a full disk must not prevent
+    reaching the in-boot latch and consuming the creator token.
+    """
+    descriptor = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def startup_creator(spec):
@@ -309,6 +326,10 @@ class CampaignStopped(RuntimeError):
 
 class CampaignTimeRefused(RuntimeError):
     """The remaining campaign time cannot hold a full soak and its final teardown."""
+
+
+class CleanupDeferred(RuntimeError):
+    """The external stop reserve was reached before a cleanup spawn."""
 
 
 def read_json(path):
@@ -879,7 +900,7 @@ class Campaign:
                         raise RuntimeError('gate-approval-mismatch')
                 atomic_json(approval_path, approval)
 
-    def invoke(self, label, arguments, cleanup=False):
+    def invoke(self, label, arguments, cleanup=False, *, manual_repair=False):
         provider = label.split('-')[-1]
         logger = logging.getLogger(label)
         logger.propagate = False
@@ -896,6 +917,13 @@ class Campaign:
         # immediately before the spawn: only the creator, with no stop seen.
         if not cleanup and (not self.creator or stop_observed()):
             raise CampaignStopped('run-launch-refused', stop_cause() if stop_observed() else 'supervisor-restarted')
+        if cleanup:
+            # State fsync, logger setup and credentials can all block. Only
+            # explicit operator repair can run after the one-shot stop has
+            # passed and the controller has been restarted for recovery.
+            remaining = self.config['stopAt'] - time.time()
+            if remaining < CLEANUP_RESERVE and not (manual_repair and remaining < 0):
+                raise CleanupDeferred('external-stop-close-preserve-authority')
         child = subprocess.Popen([NODE, RUNNER, *arguments], cwd=HARNESS, env=environment,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, start_new_session=True)
@@ -1094,7 +1122,7 @@ class Campaign:
             if outcome.get('settlementAttempts', 0) >= CLEANUP_ATTEMPTS:
                 self.put_outcome(label, outcome)
                 return
-            if self.config['stopAt'] - time.time() < 2400:
+            if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
                 outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                 self.put_outcome(label, outcome)
                 return
@@ -1122,7 +1150,7 @@ class Campaign:
         backoff = 5
         while True:
             # Rechecked after every wait, immediately before any dispatch.
-            if self.config['stopAt'] - time.time() < 2400:
+            if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
                 outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                 self.put_outcome(label, outcome)
                 return False
@@ -1141,7 +1169,7 @@ class Campaign:
                 outcome['credentialFailures'] = outcome.get('credentialFailures', 0) + 1
             else:
                 # A slow lookup may have used the reserve; recheck before spawning.
-                if self.config['stopAt'] - time.time() < 2400:
+                if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
                     outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                     self.put_outcome(label, outcome)
                     return False
@@ -1151,6 +1179,10 @@ class Campaign:
                 self.spawn_hooks[label] = counted
                 try:
                     outcome['cleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+                except CleanupDeferred:
+                    outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
+                    self.put_outcome(label, outcome)
+                    return False
                 except Exception as error:
                     if started:
                         raise
@@ -1164,7 +1196,7 @@ class Campaign:
                     return True
                 finally:
                     self.spawn_hooks.pop(label, None)
-            if self.config['stopAt'] - time.time() - backoff < 2400 or backoff > 60:
+            if self.config['stopAt'] - time.time() - backoff < CLEANUP_RESERVE or backoff > 60:
                 self.put_outcome(label, outcome)
                 return False
             time.sleep(backoff)
@@ -1176,7 +1208,7 @@ class Campaign:
         run_dir = safe_relative_run(label)
         if outcome.get('proofExported') or not (run_dir / 'run.json').exists():
             return
-        if self.config['stopAt'] - time.time() < 2400:
+        if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
             return
         outcome['exportAttempts'] = outcome.get('exportAttempts', 0) + 1
         try:
@@ -1325,7 +1357,8 @@ class Campaign:
         self.save()
         record_cleanup(run_dir, outcome)
         if not cleanup_settled(outcome):
-            outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+            outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)],
+                                                           cleanup=True, manual_repair=True)
             cause = self.terminations.pop(label, None)
             if outcome['manualCleanupExitCode'] == 124 and cause is not None:
                 outcome['cleanupStopReason'] = cause
@@ -1345,8 +1378,6 @@ class Campaign:
 
 def main():
     import argparse
-    import boto3
-    from botocore.config import Config
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument('--repair-cleanup', choices=[
@@ -1354,16 +1385,18 @@ def main():
     options = parser.parse_args()
     ROOT.mkdir(mode=0o700, exist_ok=True)
     config = read_json(Path('/etc/wharfie-soak/campaign.json'))
-    # Before anything else: is this the first process ever started for this
-    # campaign? Only that process may create runs. A manual cleanup repair
-    # never claims either latch.
-    creator = not options.repair_cleanup and startup_creator(config['specSha256'])
-    # The stop record is bound, then signals are handled, before any lock,
-    # network or credential work, so a stop during startup is never lost.
-    bind_stop_record(config['specSha256'])
-    install_signal_handlers()
-    lock = open(ROOT / 'supervisor.lock', 'a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with service_lock():
+        # A competing start cannot race the claim to a cleanup-only finish.
+        # Manual repair shares the lock but never claims either latch.
+        creator = not options.repair_cleanup and startup_creator(config['specSha256'])
+        bind_stop_record(config['specSha256'])
+        install_signal_handlers()
+        return run_service(config, creator=creator, repair=options.repair_cleanup)
+
+
+def run_service(config, creator, repair):
+    import boto3
+    from botocore.config import Config
     sdk_config = Config(connect_timeout=10, read_timeout=30, retries={'max_attempts': 2})
     ssm = boto3.client('ssm', region_name=config['region'], config=sdk_config)
 
@@ -1374,8 +1407,8 @@ def main():
 
     client = boto3.client('s3', region_name=config['region'], config=sdk_config)
     campaign = Campaign(config, Evidence(config, client), fetch_token, creator=creator)
-    if options.repair_cleanup:
-        return campaign.repair_cleanup(options.repair_cleanup)
+    if repair:
+        return campaign.repair_cleanup(repair)
     return campaign.run()
 
 

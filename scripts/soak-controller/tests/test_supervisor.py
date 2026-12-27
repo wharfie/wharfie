@@ -946,6 +946,62 @@ class SupervisorTests(unittest.TestCase):
         results = [process.communicate(timeout=60)[0].strip() for process in processes]
         self.assertEqual(sorted(results), ['False'] * 7 + ['True'])
 
+    def test_competing_start_cannot_finish_between_token_unlink_and_creator_claim(self):
+        self.runtime_latch()
+        self.creator_token()
+        consume = supervisor.consume_creator_token
+
+        def pause_after_unlink(spec):
+            self.assertTrue(consume(spec))
+            # A second entry to main opens a separate file description and
+            # competes for the real nonblocking lock at exactly this point.
+            with self.assertRaises(BlockingIOError):
+                supervisor.main()
+            self.assertFalse((self.root / 'supervisor.json').exists())
+            return True
+
+        def run_service(config, creator, repair):
+            self.assertTrue(creator)
+            self.assertIsNone(repair)
+            with self.assertRaises(BlockingIOError), supervisor.service_lock():
+                self.fail('lock released before campaign exit')
+            return 0
+
+        with patch.object(sys, 'argv', ['supervisor.py']), patch.object(os, 'umask'), \
+             patch.object(supervisor, 'read_json', return_value=self.config), \
+             patch.object(supervisor, 'consume_creator_token', side_effect=pause_after_unlink), \
+             patch.object(supervisor, 'install_signal_handlers'), \
+             patch.object(supervisor, 'run_service', side_effect=run_service) as service:
+            self.assertEqual(supervisor.main(), 0)
+        service.assert_called_once()
+        with supervisor.service_lock():
+            self.assertFalse(supervisor.startup_creator(self.config['specSha256']))
+
+    def test_reserve_is_checked_after_the_last_state_save_at_spawn(self):
+        clock = [1900000000.0]
+        self.config['stopAt'] = clock[0] + 2407
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        outcome = self.saved_outcome(campaign, label)
+        save = campaign.save
+
+        def slow_save():
+            save()
+            clock[0] += 10
+
+        with patch.object(supervisor.time, 'time', side_effect=lambda: clock[0]), \
+             patch.object(campaign, 'save', side_effect=slow_save), \
+             patch.object(supervisor.subprocess, 'Popen') as popen:
+            self.assertFalse(campaign.start_cleanup(label, outcome))
+        popen.assert_not_called()
+        result = supervisor.read_json(campaign.state_path)['runs'][label]
+        self.assertEqual(result['settlementDeferred'], 'external-stop-close-preserve-authority')
+        self.assertEqual(result['settlementAttempts'], 0)
+        self.assertNotIn('spawnFailures', result)
+        self.assertTrue((run_dir / 'workspace').is_dir())
+        self.assertFalse(campaign.spawn_hooks)
+
     def test_reserve_is_rechecked_after_a_slow_credential_lookup(self):
         clock = [1900000000.0]
         self.config['stopAt'] = clock[0] + 2407
@@ -1732,7 +1788,8 @@ class SupervisorTests(unittest.TestCase):
         campaign.save()
         persisted_export_flags = []
 
-        def clean(request_label, arguments, cleanup=False):
+        def clean(request_label, arguments, cleanup=False, *, manual_repair=False):
+            self.assertTrue(manual_repair)
             self.assertEqual(request_label, label)
             self.assertEqual(arguments, ['--cleanup', str(run_dir)])
             self.assertTrue(cleanup)
@@ -1792,7 +1849,8 @@ class SupervisorTests(unittest.TestCase):
         campaign.save()
         self.client.fail_once_suffix = '/export.json'
 
-        def clean(request_label, arguments, cleanup=False):
+        def clean(request_label, arguments, cleanup=False, *, manual_repair=False):
+            self.assertTrue(manual_repair)
             self.assertEqual(request_label, label)
             self.assertEqual(arguments, ['--cleanup', str(run_dir)])
             self.assertTrue(cleanup)
