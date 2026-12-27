@@ -177,17 +177,23 @@ records and checks inventory. Recovery can replay the same fenced request
 with the original client token; unresolved or conflicting evidence can still
 block cleanup. Do not discard the journal to force another launch.
 
-If an owned instance terminated before apply recorded its root disk, destroy
-checks the instance and disk independently. An absent disk gets no invented
-volume ID. A retained, owned root still attached to its own instance must
-detach before Wharfie deletes it. An unexpected attachment or an unmapped
-disk blocks cleanup.
+If a root disk appears before its instance, Wharfie waits for the instance
+instead of requesting another launch. If the instance terminated before
+apply recorded its root disk, destroy needs evidence of termination and
+checks for a surviving disk separately. An instance ID alone cannot prove
+termination. If EC2 stops showing the instance before Wharfie can verify
+termination, cleanup can time out. A retained, owned root must detach before
+Wharfie deletes it. An unexpected attachment or an unmapped surviving disk
+blocks cleanup.
 
 On Hetzner, repeat apply with the same `HCLOUD_TOKEN` to finish publishing a
 complete private credential binding after interruption. Status and destroy
 can verify an already published binding even if its temporary hard link
-remains. They cannot establish a binding from a temporary file. Malformed
-files, unrelated directory entries and unverified hard links block recovery.
+remains. Older versions could leave a separate private candidate beside
+the published binding. Wharfie leaves that file alone and checks its token
+if complete. An empty pre-write file cannot establish a binding. Malformed
+files, unrelated entries and unverified hard links block recovery. Destroy
+also stops if the firewall still has targets or the IP remains assigned.
 
 See the [quickstart](quickstart.md) to package your first CLI, or the
 [CLI and runtime reference](cli-reference.md) for local and deployment commands.

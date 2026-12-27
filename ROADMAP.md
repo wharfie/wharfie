@@ -193,6 +193,11 @@ and close #183 only once recipients can obtain the fix.
   can accept only a finite number of updates. Delete or quarantine legacy AWS
   abstractions that don't serve this lifecycle before adding another provider
   or topology.
+- **Report a rejected AWS launch.** [Provisioning](src/core/runtime/providers/aws/single-node-provisioning.js)
+  treats every EC2 launch error as a possible lost reply. A definite refusal,
+  such as a quota or permission error, therefore ends as a timeout, and
+  `destroy` can request the launch again. Surface the refusal without
+  weakening recovery from a real lost reply.
 - **Let data outlive a cloud host.** A destroyed or lost host takes its root
   disk with it, and `deployment exec` can't run the [cold backup](docs/guides/backup-restore.md)
   because it requires a running service. Design and prove a retained-data
