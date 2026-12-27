@@ -284,7 +284,10 @@ async function createHarness(appId) {
     storePath: join(root, 'application-state'),
     tableName: APPLICATION_STATE_TABLE_NAME,
   });
-  const db = await createControlDBClient('lmdb', { path: controlPath });
+  const db = await createControlDBClient('lmdb', {
+    path: controlPath,
+    ledgerTable: configuration.tableName,
+  });
   cleanups.push(async () => {
     for (const destination of openedDestinations) await destination.cleanup();
     try {
