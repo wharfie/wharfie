@@ -9,6 +9,12 @@ import {
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
 import { CONDITION_TYPE } from '../base.js';
+import {
+  COORDINATOR_AUTHORITY_SORT_KEY,
+  CoordinatorAuthorityStatus,
+  createCoordinatorAuthority,
+  getCoordinatorAuthorityPartitionKey,
+} from './coordinator-authority.js';
 
 const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
@@ -760,12 +766,52 @@ export function createLocalApplicationActivation({
     return await readStored(db, resolvedTableName, appId);
   }
 
+  /**
+   * A stopped resident can still hold authority after SIGKILL. Leaving
+   * QUIESCING would disable both source restart and remote fenced recovery.
+   * Compare the observed release (or absence) in the selection barrier write:
+   * even an acquisition racing the final scan must prevent the switch.
+   * @param {string} appId - Application.
+   * @returns {Promise<import('../base.js').TransactionConditionCheck>}
+   */
+  async function stoppedCoordinatorFence(appId) {
+    const authority = await createCoordinatorAuthority({
+      db,
+      tableName: resolvedTableName,
+    }).get({ appId });
+    if (authority?.status === CoordinatorAuthorityStatus.ACTIVE) {
+      throw new LocalApplicationActivationConflictError(
+        appId,
+        'the stopped release still holds coordinator authority; inspect and recover the coordinator before retrying',
+      );
+    }
+    return {
+      keyName: KEY_NAME,
+      keyValue: getCoordinatorAuthorityPartitionKey(appId),
+      sortKeyName: SORT_KEY_NAME,
+      sortKeyValue: COORDINATOR_AUTHORITY_SORT_KEY,
+      conditions: authority
+        ? [
+            eq('status', CoordinatorAuthorityStatus.RELEASED),
+            eq('authority_id', authority.authorityId),
+            eq('record_version', authority.recordVersion),
+          ]
+        : [notExists(SORT_KEY_NAME)],
+    };
+  }
+
   /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
   async function write(appId, current, record) {
     normalizeStorageRecord(record, appId);
+    const stopFence =
+      record.phase === LocalApplicationActivationPhase.QUIESCENT &&
+      record.transition_action !== LocalApplicationActivationAction.INSTALL;
     try {
       await db.transactionWrite({
         tableName: resolvedTableName,
+        ...(stopFence
+          ? { conditionChecks: [await stoppedCoordinatorFence(appId)] }
+          : {}),
         putRequests: [
           {
             keyName: KEY_NAME,

@@ -458,6 +458,59 @@ async function fixture(changed = false, initialTick = true) {
   };
 }
 
+it.each(['initial', 'retry', 'stop'])(
+  'keeps the exact closed drain recoverable when A dies after its last work (%s)',
+  async (window) => {
+    const h = await fixture();
+    const { run } = await h.signalWait('accepted');
+    const predecessor = await h.authority.get({ appId });
+    const finish = async () => {
+      await deliverWorkflowLedgerSignal({
+        ledger: h.writer(),
+        appId,
+        runId: run.runId,
+        signalId: 'resume',
+        deliveryId: 'yes',
+        payload: {},
+      });
+      if (window === 'stop')
+        h.stopService.mockImplementationOnce(async () => h.kill());
+      else h.kill();
+    };
+    if (window !== 'initial') {
+      await expect(h.run()).resolves.toMatchObject({ reason: 'drain-timeout' });
+      await finish();
+    }
+    await expect(h.run(h.b, window !== 'initial', finish)).rejects.toThrow(
+      /still holds coordinator authority/,
+    );
+    const activation = await h.activation.get({ appId });
+    expect(activation).toMatchObject({
+      phase: 'QUIESCING',
+      selected: h.a.release,
+      desired: h.b.release,
+    });
+    const barrier = await h.barrier.get({ appId });
+    expect(localPause(barrier)?.drain?.transitionId).toBe(
+      activation?.transition.transitionId,
+    );
+    await expect(h.run(h.b, true)).rejects.toThrow(
+      /still holds coordinator authority/,
+    );
+    expect(await h.activation.get({ appId })).toEqual(activation);
+    expect(await h.barrier.get({ appId })).toEqual(barrier);
+    await h.takeover(predecessor);
+    await expect(h.run(h.b, true)).resolves.toMatchObject({
+      requestStatus: 'fulfilled',
+      settledOutcome: 'target-active',
+      activation: {
+        selected: h.b.release,
+        lastTransition: { transitionId: activation?.transition.transitionId },
+      },
+    });
+  },
+);
+
 it('activates uninitialized schedule cursors on a first drain immediately after install, while keeping missing cursors fatal once pinned', async () => {
   const h = await fixture(false, false);
   expect(await h.schedules.getCursor(schedule)).toBeNull();
