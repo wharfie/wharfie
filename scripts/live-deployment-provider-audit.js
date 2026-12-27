@@ -301,6 +301,12 @@ async function auditAws(journal, report, ports) {
     if (search.size >= AWS_UNTRACKED_ID_LIMIT) throw new AuditError();
     const spec = journal.providerIntent.intent.plan.providerSpec;
     const rootDevice = spec.image.rootDeviceName;
+    // The token, ID and tag projections can each omit different fields.
+    // Join root names by instance before excluding any EBS data slots.
+    /** @type {Map<string, unknown>} */
+    const reportedRoots = new Map();
+    /** @type {{instanceId: string, device: string, id: unknown}[]} */
+    const otherMappings = [];
     let invalidId = false;
     /** @param {unknown} id @param {RegExp} pattern */
     function remember(id, pattern) {
@@ -329,6 +335,16 @@ async function auditAws(journal, report, ports) {
       function observe(item, filter) {
         if (role.role === 'instance') {
           remember(item.InstanceId, role.pattern);
+          if (item.RootDeviceName !== undefined) {
+            const prior = reportedRoots.get(item.InstanceId);
+            // Inconsistent projections make every slot ambiguous.
+            reportedRoots.set(
+              item.InstanceId,
+              prior === undefined || prior === item.RootDeviceName
+                ? item.RootDeviceName
+                : null,
+            );
+          }
           if (item.BlockDeviceMappings === undefined) return;
           if (!Array.isArray(item.BlockDeviceMappings)) throw new AuditError();
           for (const mapping of item.BlockDeviceMappings) {
@@ -336,10 +352,17 @@ async function auditAws(journal, report, ports) {
               isAwsSingleNodePossibleRoot(
                 mapping?.DeviceName,
                 rootDevice,
-                item.RootDeviceName,
+                reportedRoots.get(item.InstanceId),
               )
             )
               remember(mapping?.Ebs?.VolumeId, AWS_ROLES[1].pattern);
+            else if (otherMappings.length < MAX_RECORDS)
+              otherMappings.push({
+                instanceId: item.InstanceId,
+                device: mapping.DeviceName,
+                id: mapping.Ebs?.VolumeId,
+              });
+            else remember(mapping.Ebs?.VolumeId, AWS_ROLES[1].pattern);
           }
           if (item.BlockDeviceMappings.length > MAX_RECORDS)
             throw new AuditError();
@@ -349,6 +372,7 @@ async function auditAws(journal, report, ports) {
             isAwsSingleNodeUnrelatedDataDisk(item, {
               instanceIds: filter.Values,
               rootDeviceName: rootDevice,
+              reportedRoots,
               availabilityZone: spec.subnet.availabilityZone,
               pinnedVolumeIds:
                 rootId === null ? disks : [...disks, String(rootId)],
@@ -438,10 +462,25 @@ async function auditAws(journal, report, ports) {
       const reads = wave.flatMap((index) => checks(AWS_ROLES[index], index));
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw new AuditError('provider-read-timeout');
-      const outcomes = await bounded(
-        Promise.allSettled(reads.map((read) => read())),
-        remaining,
-      );
+      let outcomes;
+      try {
+        outcomes = await bounded(
+          Promise.allSettled(reads.map((read) => read())),
+          remaining,
+        );
+      } finally {
+        // Preserve cross-projection discoveries even if a sibling read failed.
+        for (const mapping of otherMappings)
+          if (
+            isAwsSingleNodePossibleRoot(
+              mapping.device,
+              rootDevice,
+              reportedRoots.get(mapping.instanceId),
+            )
+          )
+            remember(mapping.id, AWS_ROLES[1].pattern);
+        otherMappings.length = 0;
+      }
       const failed = outcomes.find((entry) => entry.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;
       if (invalidId) throw new AuditError();

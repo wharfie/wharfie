@@ -2206,6 +2206,26 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     },
   );
 
+  it('refuses to settle a stripped mapping with a contradictory reported root', async () => {
+    const harness = makeHarness({ securityGroup: 'exact' });
+    const recovery = makeRecovery(harness);
+    harness.api.describeInstances.mockResolvedValue(
+      inventory(
+        instance({
+          State: { Name: 'terminated' },
+          RootDeviceName: '/dev/sdf',
+          BlockDeviceMappings: [],
+        }),
+      ),
+    );
+    await expect(recovery.destroy()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+    });
+    expect(recovery.journal().resources).toHaveLength(1);
+    expect(recovery.api.runInstances).not.toHaveBeenCalled();
+    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+  });
+
   it.each(['provisioning', 'destruction', 'group fence'])(
     'finds an untagged detaching disk by attachment during %s and by ID after detachment',
     async (when) => {
@@ -2368,60 +2388,90 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     await expectSurvivorBlocked(recovery);
   });
 
-  it('does not inventory a rescue host through an unpaired disk before launch', async () => {
-    const harness = makeHarness({ securityGroup: 'exact' });
-    const recovery = makeRecovery(harness, 'securityGroup');
-    const rescued = volume({
-      Attachments: [
-        {
-          ...volume().Attachments[0],
-          InstanceId: RESPONSE_INSTANCE_ID,
-          Device: '/dev/sdf',
-          DeleteOnTermination: false,
+  it.each(['before launch', 'prepared launch'])(
+    'does not inventory a rescue host through a tagged disk (%s)',
+    async (kind) => {
+      const harness = makeHarness({ securityGroup: 'exact' });
+      const prepared = kind === 'prepared launch';
+      const recovery = makeRecovery(
+        harness,
+        prepared ? undefined : 'securityGroup',
+      );
+      const rescued = volume({
+        Attachments: [
+          {
+            ...volume().Attachments[0],
+            InstanceId: RESPONSE_INSTANCE_ID,
+            Device: '/dev/sdf',
+            DeleteOnTermination: false,
+          },
+        ],
+      });
+      const foreignRoot = volume({
+        VolumeId: dataDiskId,
+        Tags: [],
+        Attachments: [
+          {
+            ...volume().Attachments[0],
+            InstanceId: RESPONSE_INSTANCE_ID,
+            VolumeId: dataDiskId,
+          },
+        ],
+      });
+      let present = true;
+      harness.api.describeVolumes.mockImplementation(
+        async ({ Filters: [filter] }) => {
+          if (
+            filter.Name === 'attachment.instance-id' &&
+            filter.Values.includes(RESPONSE_INSTANCE_ID)
+          )
+            return {
+              Volumes: present ? [rescued, foreignRoot] : [foreignRoot],
+            };
+          if (filter.Name === 'volume-id' && filter.Values.includes(dataDiskId))
+            return { Volumes: [foreignRoot] };
+          return { Volumes: present ? [rescued] : [] };
         },
-      ],
-    });
-    const foreignRoot = volume({
-      VolumeId: dataDiskId,
-      Tags: [],
-      Attachments: [
-        {
-          ...volume().Attachments[0],
-          InstanceId: RESPONSE_INSTANCE_ID,
-          VolumeId: dataDiskId,
-        },
-      ],
-    });
-    let present = true;
-    harness.api.describeVolumes.mockImplementation(
-      async ({ Filters: [filter] }) => {
-        if (
-          filter.Name === 'attachment.instance-id' &&
-          filter.Values.includes(RESPONSE_INSTANCE_ID)
-        )
-          return { Volumes: present ? [rescued, foreignRoot] : [foreignRoot] };
-        if (filter.Name === 'volume-id' && filter.Values.includes(dataDiskId))
-          return { Volumes: [foreignRoot] };
-        return { Volumes: present ? [rescued] : [] };
-      },
-    );
-    await expect(recovery.apply()).rejects.toMatchObject({
-      code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
-    });
-    expect(recovery.journal().awsUntrackedIds).toEqual([VOLUME_ID]);
-    expect(recovery.api.runInstances).not.toHaveBeenCalled();
-    await expect(recovery.destroy()).rejects.toMatchObject({
-      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
-    });
-    expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
-    present = false;
-    await expect(recovery.destroy()).resolves.toMatchObject({
-      status: 'destroyed',
-    });
-    expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
-    expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
-    expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
-  });
+      );
+      await expect(recovery.apply()).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT',
+      });
+      if (prepared) {
+        expect(
+          getSingleNodeDeploymentMutationAttempt(
+            recovery.journal(),
+            'rootVolume',
+          )?.observedCompute,
+        ).toEqual({
+          instanceId: null,
+          rootVolumeId: VOLUME_ID,
+        });
+        expect(recovery.journal().awsUntrackedIds).toBeUndefined();
+      } else expect(recovery.journal().awsUntrackedIds).toEqual([VOLUME_ID]);
+      expect(recovery.api.runInstances).not.toHaveBeenCalled();
+      await expect(recovery.destroy()).rejects.toMatchObject({
+        code: prepared
+          ? 'AWS_SINGLE_NODE_PROVISIONING_CONFLICT'
+          : 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      });
+      expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
+      present = false;
+      if (prepared)
+        harness.api.describeInstances.mockResolvedValue(
+          inventory(instance({ State: { Name: 'terminated' } })),
+        );
+      await expect(recovery.destroy()).resolves.toMatchObject({
+        status: 'destroyed',
+      });
+      expect(recovery.api.runInstances).not.toHaveBeenCalled();
+      expect(
+        JSON.stringify(harness.api.describeVolumes.mock.calls),
+      ).not.toContain(RESPONSE_INSTANCE_ID);
+      expect(recovery.api.terminateInstances).not.toHaveBeenCalled();
+      expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
+      expect(recovery.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each(['tag lookup', 'untracked ID lookup'])(
     'does not require a rescue host to disappear after an untracked disk is removed (%s)',

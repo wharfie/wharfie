@@ -36,7 +36,8 @@ export function isAwsSingleNodePossibleRoot(device, planned, reported) {
  * @param {unknown} volume - Raw EC2 volume.
  * @param {{
  *   instanceIds: Readonly<string[]>, rootDeviceName: string,
- *   availabilityZone: string, pinnedVolumeIds: Readonly<string[]>
+ *   availabilityZone: string, pinnedVolumeIds: Readonly<string[]>,
+ *   reportedRoots?: Map<string, unknown>
  * }} context - Exact attachment query, planned root and protected disk IDs.
  * @returns {boolean} - Whether the attachment is unambiguously unrelated.
  */
@@ -67,7 +68,11 @@ export function isAwsSingleNodeUnrelatedDataDisk(volume, context) {
     attachment.VolumeId !== VolumeId ||
     attachment.DeleteOnTermination !== false ||
     !['attaching', 'attached', 'detaching'].includes(attachment.State) ||
-    isAwsSingleNodePossibleRoot(attachment.Device, context.rootDeviceName)
+    isAwsSingleNodePossibleRoot(
+      attachment.Device,
+      context.rootDeviceName,
+      context.reportedRoots?.get(attachment.InstanceId),
+    )
   )
     return false;
 

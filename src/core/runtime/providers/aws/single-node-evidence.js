@@ -348,7 +348,13 @@ async function inventoryPage(response, key, budget, attachmentQuery) {
         add(entry.VolumeId, VOLUME_ID_PATTERN);
         if (Array.isArray(entry.Attachments)) {
           for (const attachment of entry.Attachments) {
-            add(attachment?.InstanceId, INSTANCE_ID_PATTERN);
+            // A tagged root can be moved to a rescue host as a data disk.
+            // Pin the disk, but only a possible root attachment can identify
+            // a launch candidate. Validation still sees the original record.
+            if (
+              isAwsSingleNodePossibleRoot(attachment?.Device, budget.rootDevice)
+            )
+              add(attachment?.InstanceId, INSTANCE_ID_PATTERN);
             add(attachment?.VolumeId, VOLUME_ID_PATTERN);
           }
         }
@@ -893,6 +899,8 @@ function assertInstanceIdentity(
     (storedId !== null && id !== storedId) ||
     record.reservation.OwnerId !== spec.providerScope.accountId ||
     instance.ClientToken !== expectedClientToken ||
+    (instance.RootDeviceName !== undefined &&
+      instance.RootDeviceName !== spec.image.rootDeviceName) ||
     (instance.SubnetId !== spec.subnet.subnetId &&
       !(terminal && instance.SubnetId === undefined))
   ) {

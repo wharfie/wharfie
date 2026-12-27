@@ -636,13 +636,15 @@ describe('independent live deployment cleanup audit', () => {
     '/dev/xvda',
     '/dev/sda',
     'reported root',
+    'split projections',
     'malformed sibling',
   ])(
     'retains the late root lookup when EC2 drops a tombstone (%s)',
     async (kind) => {
       const disk = 'vol-11111111111111111';
       const malformed = kind === 'malformed sibling';
-      const reported = kind === 'reported root';
+      const split = kind === 'split projections';
+      const reported = kind === 'reported root' || split;
       const device = reported ? 'xvdh' : malformed ? '/dev/sda1' : kind;
       let mapped = true;
       let remains = true;
@@ -651,18 +653,25 @@ describe('independent live deployment cleanup audit', () => {
           /** @type {any} */ { Filters: [filter] },
         ) => ({
           Reservations:
-            mapped && filter.Name === 'instance-id'
+            mapped &&
+            (filter.Name === 'instance-id' ||
+              (split && filter.Name === 'client-token'))
               ? [
                   {
                     Instances: [
                       {
                         InstanceId: AWS_IDS.instance,
                         State: { Name: 'terminated' },
-                        ...(reported ? { RootDeviceName: '/dev/sdh1' } : {}),
-                        BlockDeviceMappings: [
-                          ...(malformed ? [null] : []),
-                          { DeviceName: device, Ebs: { VolumeId: disk } },
-                        ],
+                        ...(reported && filter.Name === 'instance-id'
+                          ? { RootDeviceName: '/dev/sdh1' }
+                          : {}),
+                        BlockDeviceMappings:
+                          split && filter.Name === 'instance-id'
+                            ? []
+                            : [
+                                ...(malformed ? [null] : []),
+                                { DeviceName: device, Ebs: { VolumeId: disk } },
+                              ],
                       },
                     ],
                   },
@@ -713,6 +722,74 @@ describe('independent live deployment cleanup audit', () => {
       ).rejects.toThrow(/cleanup audit failed/);
     },
   );
+
+  it('keeps a detaching root identified only by the reported device on a stripped tombstone', async () => {
+    const disk = 'vol-22222222222222222';
+    let attached = true;
+    let survives = true;
+    const { audit } = awsHarness({
+      describeInstances: async (/** @type {any} */ { Filters: [filter] }) => ({
+        Reservations: attached
+          ? [
+              {
+                Instances: [
+                  {
+                    InstanceId: AWS_IDS.instance,
+                    State: { Name: 'terminated' },
+                    RootDeviceName:
+                      filter.Name === 'instance-id' ? '/dev/sdf1' : undefined,
+                  },
+                ],
+              },
+            ]
+          : [],
+      }),
+      describeVolumes: async (/** @type {any} */ { Filters: [filter] }) => {
+        if (filter.Name === 'attachment.instance-id' && attached)
+          return {
+            Volumes: [
+              {
+                VolumeId: disk,
+                AvailabilityZone: 'us-east-2a',
+                State: 'in-use',
+                Attachments: [
+                  {
+                    Device: 'xvdf',
+                    InstanceId: AWS_IDS.instance,
+                    VolumeId: disk,
+                    DeleteOnTermination: false,
+                    State: 'detaching',
+                  },
+                ],
+              },
+            ],
+          };
+        return {
+          Volumes:
+            survives && filter.Values.includes(disk)
+              ? [{ VolumeId: disk, State: 'available', Attachments: [] }]
+              : [],
+        };
+      },
+    });
+    const child = createLiveDeploymentCleanupChildAuditor({
+      run: async ({ stdin }) => ({
+        stdout: JSON.stringify(await audit(JSON.parse(stdin ?? ''))),
+        stderr: '',
+        status: 0,
+        signal: null,
+        durationMs: 1,
+      }),
+    });
+    const input = { journal: awsJournal, dataRoot: DATA_ROOT, env: {} };
+    const first = await child(input);
+    expect(first).toMatchObject({ status: 'present', awsSearchIds: [disk] });
+    attached = false;
+    const retry = { ...input, awsSearchIds: first.awsSearchIds };
+    expect((await child(retry)).status).toBe('present');
+    survives = false;
+    expect((await child(retry)).status).toBe('absent');
+  });
 
   it('waits for an unrelated retained data disk to detach without requiring its deletion', async () => {
     const disk = 'vol-22222222222222222';
