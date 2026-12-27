@@ -174,23 +174,33 @@ and disk. Fix the cause and repeat `deployment apply`, or run
 An earlier request whose reply was lost is different: even a later refusal
 cannot prove that the first request failed. Wharfie keeps the paired create
 records and checks inventory. Recovery can replay the same fenced request
-with the original client token; unresolved or conflicting evidence can still
-block cleanup. Do not discard the journal to force another launch.
+with the original client token only while no instance or disk has been seen.
+Even if a later read fails, Wharfie saves the IDs it saw in the journal.
+These IDs rule out a different instance or disk on retry. They do not prove
+ownership or authorize deletion. Do not discard the journal to force another
+launch.
 
 If a root disk appears before its instance, Wharfie waits for the instance
 instead of requesting another launch. If the instance terminated before
-apply recorded its root disk, destroy checks for a surviving disk separately.
-If EC2 has already dropped the termination record, Wharfie needs the original
-instance ID in the journal. It checks for explicit EC2 not-found responses
-over several minutes and independently checks the launch token, ownership
-tags, volumes and attachments. Empty listings alone cannot resolve the
-launch. A surviving disk without a verified mapping or an unexpected
-attachment blocks cleanup. If the checks disagree, keep the journal and
-retry destroy after the inventory settles.
+apply recorded its root disk, destroy checks for a surviving disk separately,
+including by any previously observed disk ID. EC2 can remove tags from a
+terminated instance. Wharfie accepts missing tags only on that termination
+record, with matching launch token, account and launch identity. Conflicting
+tags still block recovery. Live instances and disks require full ownership
+evidence.
 
-Wharfie verifies ownership of the live root before
-terminating the instance and waits for any retained root to detach before
-deleting it. Status checks for leftover disks even after a refused launch.
+If EC2 has already dropped the termination record, Wharfie needs the original
+instance ID recorded as an owned resource in the journal. It requires four
+explicit EC2 not-found responses over at least three minutes and independently
+checks the launch token, ownership tags, volumes and attachments. Empty
+listings alone cannot resolve the launch. A surviving disk without a verified
+mapping or an unexpected attachment blocks cleanup. If the checks disagree,
+keep the journal and retry destroy after the inventory settles.
+
+Wharfie verifies ownership of the live root before terminating the instance
+and waits for any retained root to detach before deleting it. Even if the
+journal lists only a security group, destroy checks for a leftover instance
+or disk before deleting the group and confirming cleanup.
 
 On Hetzner, repeat apply with the same `HCLOUD_TOKEN` to finish publishing a
 complete private credential binding after interruption. Status and destroy
@@ -198,10 +208,12 @@ can verify an already published binding even if its temporary hard link
 remains. Older versions could leave a separate private candidate beside
 the published binding. Wharfie leaves that file alone and checks its token
 if complete. If only a single private, empty pre-write file remains, apply
-can create a fresh binding beside it. Status and destroy still require a
-published binding. Malformed files, unrelated entries and unverified hard
-links block recovery. Destroy also stops if the firewall still has targets
-or the IP remains assigned.
+can create a fresh binding beside it. If that write also stops before
+publication, repeat apply with the same token to resume the one complete
+candidate beside the older empty file. Status and destroy still require a
+published binding. Multiple unpublished candidates with data, malformed
+files, unrelated entries and unverified hard links block recovery. Destroy
+also stops if the firewall still has targets or the IP remains assigned.
 
 See the [quickstart](quickstart.md) to package your first CLI, or the
 [CLI and runtime reference](cli-reference.md) for local and deployment commands.
