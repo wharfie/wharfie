@@ -494,7 +494,7 @@ class SupervisorTests(unittest.TestCase):
         self.client.fail_once_suffix = '/supervisor.json'
         with patch.object(supervisor.STOP, 'wait', return_value=False) as wait:
             self.assertEqual(campaign.run(), 0)
-        wait.assert_called_once_with(1)
+        wait.assert_called_once_with(15)
         key = 'fixture-campaign/supervisor.json'
         self.assertEqual(self.client.puts.count(key), 6)
         self.assertEqual(json.loads(self.client.objects[key])['status'], 'passed')
@@ -513,11 +513,55 @@ class SupervisorTests(unittest.TestCase):
              patch.object(supervisor.STOP, 'wait', return_value=False) as wait:
             with self.assertRaisesRegex(RuntimeError, 'proof-readback-mismatch'):
                 campaign.run()
-            self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 2])
-            self.assertEqual(self.client.puts.count('fixture-campaign/supervisor.json'), 3)
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [15, 30, 60])
+            self.assertEqual(self.client.puts.count('fixture-campaign/supervisor.json'), 4)
             with self.assertRaisesRegex(RuntimeError, 'proof-readback-mismatch'):
                 campaign.finish()
         self.assertEqual(supervisor.read_json(campaign.state_path)['status'], 'failed')
+
+    def test_summary_retries_after_run_deadline_release_lock_and_export_latest_state(self):
+        campaign = self.campaign()
+        campaign.deadline = time.time() - 1
+        campaign.monotonic_deadline = time.monotonic() - 1
+        original = self.client.get_object
+        def readback(**request):
+            if len(self.client.puts) < 4:
+                raise TimeoutError()
+            return original(**request)
+
+        def wait(seconds):
+            self.assertFalse(campaign.lock.locked())
+            campaign.put_outcome('soak-hetzner', {'status': 'failed', 'completedRuns': seconds})
+            return False
+
+        with patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(supervisor.STOP, 'wait', side_effect=wait) as waits:
+            campaign.export_settlement_summary('soak-aws')
+        self.assertEqual([call.args[0] for call in waits.call_args_list], [15, 30, 60])
+        summary = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(summary['runs']['soak-hetzner']['completedRuns'], 60)
+
+    def test_summary_retry_cannot_start_inside_reserve_after_delay_or_past_allowance(self):
+        campaign = self.campaign()
+        for case in ('reserve', 'delayed-wake', 'slow-request', 'signal'):
+            wall, mono = [1800000000], [100]
+            self.config['stopAt'] = wall[0] + supervisor.CLEANUP_RESERVE + (10 if case == 'reserve' else 700)
+            def upload(*args):
+                if case == 'slow-request':
+                    mono[0] += supervisor.EXPORT_RETRY_ALLOWANCE - 10
+                raise TimeoutError('summary upload failed')
+            def wait(_seconds):
+                if case == 'delayed-wake':
+                    wall[0] += 701
+                return case == 'signal'
+            with self.subTest(case=case), patch.object(supervisor.time, 'time', side_effect=lambda: wall[0]), \
+                 patch.object(supervisor.time, 'monotonic', side_effect=lambda: mono[0]), \
+                 patch.object(self.evidence, 'put_file', side_effect=upload) as put, \
+                 patch.object(supervisor.STOP, 'wait', side_effect=wait) as waits, \
+                 self.assertRaisesRegex(TimeoutError, 'summary upload failed'):
+                campaign.export_settlement_summary('soak-aws')
+            put.assert_called_once()
+            self.assertEqual(waits.call_count, 1 if case in ('delayed-wake', 'signal') else 0)
 
     def test_stop_during_the_final_export_survives_a_failed_summary_upload(self):
         # A passed rehearsal; the stop arrives during its final export, after

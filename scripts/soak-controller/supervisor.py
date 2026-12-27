@@ -50,12 +50,11 @@ REPORT_NAMES = (
 )
 SOAK_HOURS = (48, 72)
 LABELS = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner')
-# Observation exports retried after a failure, and the first backoff in seconds.
+# Observation and intermediate summary exports share a retry budget.
 # No retry starts once EXPORT_RETRY_ALLOWANCE has passed since the first attempt.
 EXPORT_ATTEMPTS = 4
 EXPORT_BACKOFF = 15
 EXPORT_RETRY_ALLOWANCE = 600
-SUMMARY_ATTEMPTS = 3
 MAX_POLL_FAILURES = 10
 MAX_POLL_FAILURE_SECONDS = 900
 # A resumed observation, including the final one and the runner's teardown, may
@@ -1456,20 +1455,37 @@ class Campaign:
         with self.lock:
             self.state['runs'][label] = dict(outcome)
             self.save()
+        self.export_settlement_summary(label)
+        return outcome
+
+    def export_settlement_summary(self, label):
+        # The run deadline can already have passed. Settlement may use the
+        # remaining time before the external stop's cleanup reserve.
+        cutoff = self.config['stopAt'] - CLEANUP_RESERVE
+        retry_until = time.monotonic() + min(EXPORT_RETRY_ALLOWANCE, cutoff - time.time())
+
+        def can_retry(delay):
+            return (not stop_observed() and time.monotonic() + delay < retry_until
+                    and time.time() + delay < cutoff)
+
         # Serialize each readback with local summary changes, but never hold
         # the state lock over backoff: the other soak may need to settle.
-        for attempt in range(SUMMARY_ATTEMPTS):
-            try:
-                with self.lock:
+        failure = None
+        for attempt in range(EXPORT_ATTEMPTS):
+            with self.lock:
+                if failure is not None and not can_retry(0):
+                    raise failure
+                try:
                     self.evidence.put_file('supervisor.json', self.state_path)
-                break
-            except Exception as error:
-                if attempt + 1 == SUMMARY_ATTEMPTS or stop_observed() or self.deadline_reached():
-                    raise
-                self.event(label, 'summary-retry', attempt=attempt + 1, failureType=type(error).__name__)
-                if STOP.wait(2 ** attempt) or self.deadline_reached():
-                    raise
-        return outcome
+                    return
+                except Exception as error:
+                    failure = error
+            backoff = EXPORT_BACKOFF * 2 ** attempt
+            if attempt + 1 == EXPORT_ATTEMPTS or not can_retry(backoff):
+                raise failure
+            self.event(label, 'summary-retry', attempt=attempt + 1, failureType=type(failure).__name__)
+            if not can_retry(backoff) or STOP.wait(backoff):
+                raise failure
 
     def run(self):
         if not self.creator:
@@ -1498,7 +1514,7 @@ class Campaign:
     def conclude(self):
         """Settle every run that exists on disk, then finish; never create a run.
 
-        Every path ends here. A run directory without a settled, exported
+        A run directory without a settled, exported
         outcome, including one whose outcome was never saved because the
         process died, gets cleanup and export attempts first. The exit stays
         non-zero while any remains outstanding, so systemd restarts the
