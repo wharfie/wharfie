@@ -46,6 +46,10 @@ case "${SCENARIO}" in
     esac
     DEFAULT_INSTANCE="wfsr-$$"
     DEFAULT_OUTPUT_ROOT="${REPO_ROOT}/llm_artifacts/remote-recovery-proof"
+    # Each action needs its own immutable receipt for the same source commit.
+    if [[ "${RECOVERY_ACTION}" != "repair" ]]; then
+      DEFAULT_OUTPUT_ROOT="${DEFAULT_OUTPUT_ROOT}/${RECOVERY_ACTION}"
+    fi
     PROOF_UNIT_NAME="wharfie-remote-recovery-proof.service"
     GUEST_PREPARE_NAME="remote-recovery-prepare.json"
     GUEST_FINAL_NAME="remote-recovery-final.json"

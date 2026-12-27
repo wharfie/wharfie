@@ -103,15 +103,17 @@ replace that authority first:
 1. Establish that A's resident died. A `drain-timeout`, a lost controller or a
    `degraded` status doesn't show that. Status is always `degraded` during a
    drain.
-2. Run the `coordinator inspect` and `coordinator takeover` commands above with
-   the same deployment instance and data root. Either A's or B's packaged
-   controller works.
+2. Run the `deployment coordinator inspect` and `deployment coordinator takeover`
+   commands above with the same deployment instance and data root. Use a
+   controller with this recovery support. The installed A must support
+   `service status --retained-transition` to prove which drain is pending.
 3. Choose how to finish. Takeover replaces the dead writer and nothing else: the
    drain stays pending, admission stays closed and A's unfinished work is kept.
    - **To keep A**, run A's `deployment recover`. It restarts A, reopens
      admission and clears B.
-   - **To continue to B**, run B's `deployment update --drain` again. It
-     restarts A and waits for the same unfinished work.
+   - **To continue to B**, run B's `deployment recover`. It uses the saved
+     `--drain` request, restarts A and waits for the same unfinished work.
+     If the drain times out again, let A finish and retry from B.
 
 Both coordinator commands first check that the journal's pending update used
 `--drain`, and that the guest is still draining the committed A for that exact

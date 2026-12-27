@@ -707,6 +707,17 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       beforeMarkers.map((entry) => entry.stepIndex),
       [0],
     );
+    const outputArgs = [
+      'wharfie',
+      'output',
+      '--run-id',
+      started.runId,
+      '--confirm-sensitive-output',
+      '--json',
+    ];
+    const firstOutput = json(asGuest(remotePath, outputArgs)).outputs[0];
+    assert.equal(firstOutput.stepId, 'before-reboot');
+    assert.equal(firstOutput.value.stepIndex, 1);
     const predecessor = inspectCoordinator();
     assert.equal(predecessor.observedAuthority.status, 'ACTIVE');
     const pid = service().systemd.mainPid;
@@ -974,17 +985,9 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     );
     assert.deepEqual(afterMarkers[0], beforeMarkers[0]);
     assert.equal(afterMarkers[1].release, 'remote-recovery');
-    const output = json(
-      exec([
-        'wharfie',
-        'output',
-        '--run-id',
-        started.runId,
-        '--confirm-sensitive-output',
-        '--json',
-      ]),
-    );
+    const output = json(exec(outputArgs));
     assert.equal(output.scope.revisionId, guest.revision.revisionId);
+    assert.deepEqual(output.outputs[0], firstOutput);
     assert.deepEqual(output.terminal, {
       type: 'completed',
       result: {
