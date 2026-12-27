@@ -66,7 +66,7 @@ The two 15-minute rehearsals run sequentially and must both pass with verified c
 
 On the controller, transient S3 faults during the AWS gate request PUT, its verified readback, or the approval read share one retry budget. The supervisor retries on its five-second poll, writing only the original bytes to the same request key until readback succeeds. A changed request, denial, readback mismatch or invalid approval fails immediately. A successful poll, including an unambiguous empty listing, resets the budget. A failed transfer grants no approval.
 
-Ten consecutive failures or 900 seconds from the start of the first failed poll end retries. The time limit controls admission: a transfer already in flight can finish later under SDK timeouts and retries, but a late result cannot grant approval. The runner's separate 30-minute approval deadline and IAM probe still apply.
+Ten consecutive failures or 900 seconds from the start of the first failed poll end retries. The time limit controls admission: a transfer already in flight can finish later under SDK timeouts and retries, but a late result cannot grant approval. The supervisor also checks the child's wall-clock and monotonic deadlines after the approval read and again after syncing the temporary file, immediately before publishing it. The runner's separate 30-minute approval deadline and IAM probe still apply.
 
 ## Launch window
 
@@ -141,7 +141,7 @@ A reboot clears only the first; the marker still applies. A process is the creat
 
 Anything else is ignored, including bootstrap's `homes/`, the `.npm/` cache that `npm ci` leaves in this `HOME`, and the lock. A read error counts as activity. If either latch already exists, or any step of creating one fails, or there was prior activity, the process is cleanup-only for its whole life. A process whose marker create failed still writes its own cleanup-only summary, so the next start is not a creator either. A first process that wrote nothing at all leaves the campaign unclaimed, and the next start creates normally.
 
-Inside the creator, the in-memory stop is the only thing that inhibits new work. It is set the moment the signal handler runs, before any I/O, and once it is set the creator never dispatches again. The spawn gate in `invoke` is checked after any blocking credential lookup and immediately before the child starts. The durable stop record and `supervisor.json` are evidence only: nothing reads them to decide whether a run may start.
+Inside the creator, the in-memory stop inhibits new work the moment the signal handler runs, before any I/O. Immediately before spawning a child, after the `launching` save and any credential lookup, `invoke` rechecks the stop and both campaign clocks. A new full soak must still fit its entire duration and final observation margin on both clocks. If time ran out before initial dispatch, the supervisor records a failed pre-spawn refusal. Cleanup has its own reserve and dispatch rules.
 
 **A supervisor crash or restart therefore ends the campaign, and a failed campaign stays failed.** A cleanup-only process never creates or resumes a run. It records the first recorded cause as `stopReason`, or `supervisor-restarted` if there is none, sets `restarted`, and finishes the campaign as `failed`. If `supervisor.json` is unreadable, it is kept as `supervisor.json.unreadable`, and cleanup proceeds from the run directories on disk (`summaryUnreadable`). To soak again, prepare a new campaign. `--repair-cleanup` never claims the marker.
 

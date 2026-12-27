@@ -1298,6 +1298,59 @@ class SupervisorTests(unittest.TestCase):
                 with self.assertRaisesRegex(supervisor.CampaignStopped, 'run-launch-refused'):
                     campaign.invoke('rehearsal-hetzner', ['--provider', 'hetzner', '--output-dir', 'x'])
 
+    def test_launch_save_or_lookup_can_spend_the_last_full_soak_margin(self):
+        for label, clock in (('soak-aws', 'wall'), ('soak-hetzner', 'mono')):
+            with self.subTest(label=label):
+                campaign = self.campaign()
+                now = {'wall': time.time(), 'mono': time.monotonic()}
+                required = campaign.soak_hours * 3600 + supervisor.FINAL_OBSERVATION_MARGIN
+                campaign.deadline = now['wall'] + required + 5
+                campaign.monotonic_deadline = now['mono'] + required + 5
+                save = campaign.save
+                def slow_save():
+                    save()
+                    if campaign.state['runs'][label]['status'] == 'launching':
+                        now[clock] += 6
+                def slow_lookup():
+                    self.assertEqual(supervisor.read_json(campaign.state_path)['runs'][label]['status'], 'launching')
+                    now[clock] += 6
+                    return TOKEN
+                campaign.token_source = slow_lookup
+                with patch.object(supervisor.time, 'time', side_effect=lambda: now['wall']), \
+                     patch.object(supervisor.time, 'monotonic', side_effect=lambda: now['mono']), \
+                     patch.object(campaign, 'save', side_effect=slow_save if clock == 'wall' else save), \
+                     patch.object(supervisor.subprocess, 'Popen', side_effect=AssertionError('late spawn')) as popen:
+                    outcome = campaign.run_one(label)
+                popen.assert_not_called()
+                self.assertTrue(supervisor.never_launched_evidence(label, outcome))
+                self.assertEqual(outcome['failureReason'], 'insufficient-campaign-time-for-full-soak-and-final-teardown')
+                self.assertEqual(json.loads(self.client.objects['fixture-campaign/supervisor.json'])['runs'][label],
+                                 outcome)
+
+    def test_campaign_clock_expiry_during_lookup_refuses_creation_and_resume(self):
+        for initial, clock in ((True, 'wall'), (False, 'mono')):
+            with self.subTest(initial=initial):
+                campaign = self.campaign()
+                now = {'wall': time.time(), 'mono': time.monotonic()}
+                campaign.deadline, campaign.monotonic_deadline = now['wall'] + 5, now['mono'] + 5
+                def slow_lookup():
+                    now[clock] += 5
+                    return TOKEN
+                campaign.token_source = slow_lookup
+                label = 'rehearsal-hetzner'
+                with patch.object(supervisor.time, 'time', side_effect=lambda: now['wall']), \
+                     patch.object(supervisor.time, 'monotonic', side_effect=lambda: now['mono']), \
+                     patch.object(supervisor.subprocess, 'Popen', side_effect=AssertionError('late spawn')) as popen:
+                    if initial:
+                        outcome = campaign.run_one(label)
+                        self.assertTrue(supervisor.never_launched_evidence(label, outcome))
+                        self.assertEqual(outcome['stopReason'], 'campaign-deadline')
+                    else:
+                        with self.assertRaises(supervisor.CampaignStopped) as refused:
+                            campaign.invoke(label, ['--resume', str(supervisor.safe_relative_run(label)), '--step'])
+                        self.assertEqual(refused.exception.cause, 'campaign-deadline')
+                popen.assert_not_called()
+
     def restart_must_not_create(self, prepare):
         """Run `prepare` as the first process, then any second start: never a create."""
         prepare()
@@ -1718,6 +1771,48 @@ class SupervisorTests(unittest.TestCase):
         poll.assert_not_called()
         self.assertFalse(marker.exists() or path.exists())
         kill.assert_called_once_with(child.pid, signal.SIGTERM)
+
+    def test_gate_cannot_publish_after_either_child_clock_expires_during_read_or_fsync(self):
+        label = 'rehearsal-aws'
+        path, approval = self.waiting_gate()
+        temporary = path.with_name('gate-approved.json.tmp')
+        for stage in ('read', 'fsync'):
+            for clock in ('wall', 'mono'):
+                with self.subTest(stage=stage, clock=clock):
+                    campaign = self.campaign()
+                    now = {'wall': time.time(), 'mono': time.monotonic()}
+                    child = Mock(pid=12345, stdout=open(os.devnull, 'rb'), returncode=-15)
+                    def poll():
+                        if child.poll.call_count == 1:
+                            # Poll at 7,198 s of the 7,200 s initial child budget.
+                            now['wall'] += 7198
+                            now['mono'] += 7198
+                            return None
+                        return child.returncode
+                    child.poll.side_effect = poll
+                    def read(_key):
+                        if stage == 'read':
+                            now[clock] += 5
+                        return approval
+                    original = supervisor.os.fsync
+                    def fsync(fd):
+                        original(fd)
+                        if stage == 'fsync' and temporary.exists():
+                            now[clock] += 5
+
+                    with patch.object(supervisor.subprocess, 'Popen', return_value=child), \
+                         patch.object(campaign, 'schedule_diagnostics'), \
+                         patch.object(supervisor.os, 'killpg') as kill, \
+                         patch.object(supervisor.time, 'time', side_effect=lambda: now['wall']), \
+                         patch.object(supervisor.time, 'monotonic', side_effect=lambda: now['mono']), \
+                         patch.object(supervisor.time, 'sleep'), patch.object(supervisor.STOP, 'wait'), \
+                         patch.object(supervisor.os, 'fsync', side_effect=fsync), \
+                         patch.object(self.evidence, 'get_optional', side_effect=read) as get:
+                        self.assertEqual(campaign.invoke(label, ['--provider', 'aws']), 124)
+                    get.assert_called_once()
+                    kill.assert_called_once_with(child.pid, signal.SIGTERM)
+                    self.assertEqual(campaign.terminations[label], 'child-operation-timeout')
+                    self.assertFalse(path.exists() or temporary.exists())
 
     def test_gate_does_not_retry_denied_or_corrupt_writes_or_publish_a_changed_request(self):
         for case, message in (('deny', 'denied'), ('mismatch', 'proof-readback-mismatch'),

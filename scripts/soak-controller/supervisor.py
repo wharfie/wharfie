@@ -366,7 +366,7 @@ def read_json(path):
     return json.loads(evidence_bytes(path))
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, can_publish=None):
     data = json.dumps(value, separators=(',', ':'), sort_keys=True).encode()
     if len(data) > MAX_JSON:
         raise RuntimeError('evidence-limit')
@@ -376,12 +376,17 @@ def atomic_json(path, value):
         target.write(data)
         target.flush()
         os.fsync(target.fileno())
+    # A blocking fsync must not turn an on-time gate read into a late grant.
+    if can_publish is not None and not can_publish():
+        temporary.unlink()
+        return False
     os.replace(temporary, path)
     descriptor = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+    return True
 
 
 def safe_relative_run(label):
@@ -815,6 +820,14 @@ class Campaign:
     def deadline_reached(self):
         return time.time() >= self.deadline or time.monotonic() >= self.monotonic_deadline
 
+    def check_launch_time(self, label, *, initial):
+        """Check both campaign clocks, reserving final teardown for a new full soak."""
+        remaining = min(self.deadline - time.time(), self.monotonic_deadline - time.monotonic())
+        if stop_observed() or remaining <= 0:
+            raise CampaignStopped('run-launch-refused', self.campaign_cause(), before_spawn=True)
+        if initial and label.startswith('soak-') and remaining < self.soak_hours * 3600 + FINAL_OBSERVATION_MARGIN:
+            raise CampaignTimeRefused('insufficient-campaign-time-for-full-soak-and-final-teardown')
+
     def campaign_cause(self):
         """Why the campaign can no longer continue a run: a stop, else its deadline."""
         return stop_cause() if stop_observed() else 'campaign-deadline'
@@ -1022,7 +1035,11 @@ class Campaign:
                 if STOP.wait(backoff):
                     raise CampaignStopped('campaign-stop-during-export', stop_cause()) from None
 
-    def transfer_gate(self, label, retry_deadline=None):
+    def transfer_gate(self, label, retry_deadline, *, wall_limit, mono_limit):
+        # Both child limits are already capped by the campaign's clocks.
+        def child_active():
+            return time.time() < wall_limit and time.monotonic() < mono_limit and not stop_observed()
+
         run_dir = safe_relative_run(label)
         request = run_dir / 'gate-request.json'
         approval_path = run_dir / 'gate-approved.json'
@@ -1046,7 +1063,7 @@ class Campaign:
         def transfer(operation, *args):
             # Only the network operations are retryable. Local file failures,
             # changed evidence, readback mismatches and denials fail immediately.
-            if retry_deadline is not None and time.monotonic() >= retry_deadline:
+            if time.monotonic() >= retry_deadline:
                 raise RuntimeError('gate-transfer-failures')
             try:
                 result = operation(*args)
@@ -1054,25 +1071,30 @@ class Campaign:
                 if not self.evidence.transient_error(error):
                     raise
                 raise GateTransferFailed('gate-transfer-failed') from error
-            if retry_deadline is not None and time.monotonic() >= retry_deadline:
+            if time.monotonic() >= retry_deadline:
                 raise RuntimeError('gate-transfer-failures')
             return result
 
         exported = run_dir / 'gate-exported.json'
+        if not child_active():
+            return
         if not path_present(exported):
             # Always send the bytes we validated, never reopen a mutable path
             # between hashing and PUT. Mark only a verified round trip.
             transfer(self.evidence.put_verified, 'gates/' + label + '/request.json',
                      io.BytesIO(data), len(data), hashlib.sha256(data).hexdigest())
             atomic_json(exported, {'runId': gate['runId']})
-        if stop_observed() or self.deadline_reached():
+        if not child_active():
             return
         approval = transfer(self.evidence.get_optional, 'gates/' + label + '/approved.json')
         if approval is not None:
             if not valid_approval(self.config['campaignId'], gate, approval):
                 raise RuntimeError('gate-approval-mismatch')
-            if not stop_observed() and not self.deadline_reached():
-                atomic_json(approval_path, approval)
+            if child_active():
+                published = atomic_json(approval_path, approval, can_publish=lambda:
+                                        child_active() and time.monotonic() < retry_deadline)
+                if not published and time.monotonic() >= retry_deadline:
+                    raise RuntimeError('gate-transfer-failures')
 
     def invoke(self, label, arguments, cleanup=False, *, post_stop_repair=False):
         provider = label.split('-')[-1]
@@ -1093,11 +1115,6 @@ class Campaign:
                 raise LaunchCredentialsUnavailable('launch-token-unavailable') from None
             raise
         environment = provider_environment(provider, token)
-        # The only gate on new work, checked after any blocking lookup and
-        # immediately before the spawn: only the creator, with no stop seen.
-        if not cleanup and (not self.creator or stop_observed()):
-            raise CampaignStopped('run-launch-refused', stop_cause() if stop_observed() else 'supervisor-restarted',
-                                  before_spawn=True)
         if cleanup:
             # State fsync, logger setup and credentials can all block. Only
             # explicit operator repair can run after the one-shot stop has
@@ -1105,10 +1122,23 @@ class Campaign:
             remaining = self.config['stopAt'] - time.time()
             if remaining < CLEANUP_RESERVE and not (post_stop_repair and remaining < 0):
                 raise CleanupDeferred('external-stop-close-preserve-authority')
+        else:
+            if not self.creator:
+                raise CampaignStopped('run-launch-refused', 'supervisor-restarted', before_spawn=True)
+            # The launching save and credential lookup can consume the margin
+            # after run_one's initial check. No blocking work before Popen.
+            self.check_launch_time(label, initial='--output-dir' in arguments)
         child = subprocess.Popen([NODE, RUNNER, *arguments], cwd=HARNESS, env=environment,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
+            # Charge post-spawn saves and logging to the child's operation.
+            operation_budget = 1200 if cleanup else RESUME_BUDGET if '--resume' in arguments else 7200
+            wall_limit = time.time() + operation_budget
+            mono_limit = time.monotonic() + operation_budget
+            if not cleanup:
+                wall_limit = min(self.deadline, wall_limit)
+                mono_limit = min(self.monotonic_deadline, mono_limit)
             if not cleanup and '--output-dir' in arguments:
                 # Another soak can publish the summary before this one ends.
                 self.put_outcome(label, {'label': label, 'provider': provider, 'status': 'running'})
@@ -1135,9 +1165,6 @@ class Campaign:
                             pass
             pump = threading.Thread(target=drain, daemon=True)
             pump.start()
-            operation_budget = 1200 if cleanup else RESUME_BUDGET if '--resume' in arguments else 7200
-            wall_limit = time.time() + operation_budget if cleanup else min(self.deadline, time.time() + operation_budget)
-            mono_limit = time.monotonic() + operation_budget if cleanup else min(self.monotonic_deadline, time.monotonic() + operation_budget)
             term_at = None
             next_gate = 0
             gate_failures = 0
@@ -1150,7 +1177,8 @@ class Campaign:
                     if retry_deadline is not None and now >= retry_deadline:
                         raise RuntimeError('gate-transfer-failures')
                     try:
-                        self.transfer_gate(label, retry_deadline or now + MAX_POLL_FAILURE_SECONDS)
+                        self.transfer_gate(label, retry_deadline or now + MAX_POLL_FAILURE_SECONDS,
+                                           wall_limit=wall_limit, mono_limit=mono_limit)
                     except GateTransferFailed as error:
                         gate_failures += 1
                         if retry_deadline is None:
@@ -1239,11 +1267,8 @@ class Campaign:
         try:
             existing = path_present(run_dir)
             fresh = self.creator and not existing
-            if stop_observed() or time.time() >= self.deadline:
-                raise CampaignStopped('campaign-stop-before-run', self.campaign_cause(), before_spawn=True)
+            self.check_launch_time(label, initial=not existing)
             if not existing:
-                if label.startswith('soak-') and time.time() + self.soak_hours * 3600 + FINAL_OBSERVATION_MARGIN > self.deadline:
-                    raise CampaignTimeRefused('insufficient-campaign-time-for-full-soak-and-final-teardown')
                 placement = ['--region', 'us-east-2'] if provider == 'aws' else ['--location', 'fsn1']
                 # A crash around Popen must leave an uncertain outcome even
                 # if the runner never managed to write its first receipt.
