@@ -631,12 +631,19 @@ describe('independent live deployment cleanup audit', () => {
     expect((await audit({ journal: saturated })).status).toBe('unknown');
   });
 
-  it.each(['/dev/sda1', '/dev/xvda', '/dev/sda', 'malformed sibling'])(
+  it.each([
+    '/dev/sda1',
+    '/dev/xvda',
+    '/dev/sda',
+    'reported root',
+    'malformed sibling',
+  ])(
     'retains the late root lookup when EC2 drops a tombstone (%s)',
     async (kind) => {
       const disk = 'vol-11111111111111111';
       const malformed = kind === 'malformed sibling';
-      const device = malformed ? '/dev/sda1' : kind;
+      const reported = kind === 'reported root';
+      const device = reported ? 'xvdh' : malformed ? '/dev/sda1' : kind;
       let mapped = true;
       let remains = true;
       const { audit } = awsHarness({
@@ -651,6 +658,7 @@ describe('independent live deployment cleanup audit', () => {
                       {
                         InstanceId: AWS_IDS.instance,
                         State: { Name: 'terminated' },
+                        ...(reported ? { RootDeviceName: '/dev/sdh1' } : {}),
                         BlockDeviceMappings: [
                           ...(malformed ? [null] : []),
                           { DeviceName: device, Ebs: { VolumeId: disk } },

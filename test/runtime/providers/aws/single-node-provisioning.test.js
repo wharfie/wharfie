@@ -2284,6 +2284,7 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     '/dev/sdb',
     '/dev/sdz',
     '/dev/xvdbz',
+    'xvdh',
   ])('holds an unrelated data disk only while attached (%s)', async (kind) => {
     const live = kind === 'auto-deleted root';
     const harness = makeHarness({
@@ -2310,7 +2311,8 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     }
     const retained = dataDisk();
     if (kind === 'untagged volume') delete retained.Tags;
-    if (kind.startsWith('/dev/')) retained.Attachments[0].Device = kind;
+    if (kind.startsWith('/dev/') || kind === 'xvdh')
+      retained.Attachments[0].Device = kind;
     let attached = true;
     const read = harness.api.describeVolumes.getMockImplementation();
     if (!read) throw new Error('missing volume fake');
@@ -3430,7 +3432,7 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();
   });
 
-  it('destroys the mapped root only when an extra EBS disk precedes it during termination', async () => {
+  it('destroys only the mapped root when a bare xvdh data disk precedes it', async () => {
     const harness = makeHarness({
       securityGroup: 'exact',
       instance: 'exact',
@@ -3452,7 +3454,7 @@ describe('AWS prepared-create reconciliation for destroy', () => {
               },
               BlockDeviceMappings: [
                 {
-                  DeviceName: '/dev/sdf',
+                  DeviceName: 'xvdh',
                   Ebs: {
                     VolumeId: extraId,
                     DeleteOnTermination: false,

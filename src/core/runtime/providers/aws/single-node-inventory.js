@@ -13,14 +13,17 @@ export const AWS_UNTRACKED_ID_LIMIT = 128;
  */
 export function isAwsSingleNodePossibleRoot(device, planned, reported) {
   if (typeof device !== 'string') return true;
-  const data = /^\/dev\/(?:sd([b-z])|xvd([b-z]|[a-c][a-z]|d[a-x]))$/u.exec(
+  // AttachVolume accepts both /dev/sdh and bare names such as xvdh.
+  const data = /^(?:\/dev\/)?(?:sd([b-z])|xvd([b-z]|[a-c][a-z]|d[a-x]))$/u.exec(
     device,
   );
   if (!data) return true;
   for (const name of reported === undefined ? [planned] : [planned, reported]) {
     if (typeof name !== 'string') return true;
     // Compare the whole device across sd/xvd aliases and partitions.
-    const root = /^\/dev\/(?:sd|xvd)([a-z]{1,2})(?:[1-9][0-9]*)?$/u.exec(name);
+    const root = /^(?:\/dev\/)?(?:sd|xvd)([a-z]{1,2})(?:[1-9][0-9]*)?$/u.exec(
+      name,
+    );
     if (!root || root[1] === (data[1] ?? data[2])) return true;
   }
   return false;
