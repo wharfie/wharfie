@@ -45,7 +45,7 @@ const ROOT_VOLUME_INPUT_KEYS = new Set([
   'rootVolumeId',
   'api',
 ]);
-const EMPTY_ROOT_SLOT_INPUT_KEYS = new Set(['intent', 'api']);
+const ROOT_SLOT_INPUT_KEYS = new Set(['intent', 'api']);
 const IP_PERMISSION_KEYS = new Set([
   'IpProtocol',
   'FromPort',
@@ -420,22 +420,6 @@ function unionFlat(batches, idKey) {
   for (const batch of batches) {
     for (const record of batch) {
       if (!records.has(record[idKey])) records.set(record[idKey], record);
-    }
-  }
-  return [...records.values()];
-}
-
-/**
- * @param {readonly (readonly Readonly<{reservation: Record<string, any>, instance: Record<string, any>}>[])[]} batches
- * @returns {Array<Readonly<{reservation: Record<string, any>, instance: Record<string, any>}>>}
- */
-function unionInstances(batches) {
-  const records = new Map();
-  for (const batch of batches) {
-    for (const record of batch) {
-      if (!records.has(record.instance.InstanceId)) {
-        records.set(record.instance.InstanceId, record);
-      }
     }
   }
   return [...records.values()];
@@ -887,26 +871,44 @@ function inspectPrimaryNetworkInterface(
  * @returns {{conflict: boolean, incomplete: boolean, rootVolumeId: string|null}}
  */
 function inspectRootMapping(instance, spec) {
-  if (
-    !Array.isArray(instance.BlockDeviceMappings) ||
-    instance.BlockDeviceMappings.length === 0
-  ) {
+  const mappings = instance.BlockDeviceMappings;
+  if (isEmptyArrayOrMissing(mappings)) {
     return { conflict: false, incomplete: true, rootVolumeId: null };
   }
-  if (instance.BlockDeviceMappings.length !== 1) {
-    return { conflict: true, incomplete: false, rootVolumeId: null };
+  // Additional EBS devices are spec drift, never candidates for the root.
+  // Distinguish a stripped list from ambiguous or contradictory evidence.
+  if (!Array.isArray(mappings)) throw new AwsSingleNodeEvidenceConflictError();
+  const devices = new Set();
+  const volumes = new Set();
+  let mapping;
+  for (const entry of mappings) {
+    if (
+      !isPlainObject(entry) ||
+      typeof entry.DeviceName !== 'string' ||
+      !entry.DeviceName ||
+      devices.has(entry.DeviceName) ||
+      !isPlainObject(entry.Ebs) ||
+      !isProviderId(entry.Ebs.VolumeId, VOLUME_ID_PATTERN) ||
+      volumes.has(entry.Ebs.VolumeId)
+    ) {
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
+    devices.add(entry.DeviceName);
+    volumes.add(entry.Ebs.VolumeId);
+    if (entry.DeviceName === spec.image.rootDeviceName) {
+      mapping = entry;
+    } else if (
+      !TERMINAL_INSTANCE_STATES.has(instance.State?.Name) &&
+      entry.Ebs.DeleteOnTermination !== false
+    ) {
+      // Terminating this instance could delete a disk we do not own.
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
   }
-  const mapping = instance.BlockDeviceMappings[0];
-  if (
-    !isPlainObject(mapping) ||
-    !isPlainObject(mapping.Ebs) ||
-    !isProviderId(mapping.Ebs.VolumeId, VOLUME_ID_PATTERN)
-  ) {
-    return { conflict: true, incomplete: false, rootVolumeId: null };
-  }
+  if (!mapping) throw new AwsSingleNodeEvidenceConflictError();
   return {
     conflict:
-      mapping.DeviceName !== spec.image.rootDeviceName ||
+      mappings.length !== 1 ||
       mapping.Ebs.DeleteOnTermination !== true ||
       !['attaching', 'attached'].includes(mapping.Ebs.Status),
     incomplete: mapping.Ebs.Status === 'attaching',
@@ -1066,32 +1068,37 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
   const budget = createReadBudget();
   // EC2 can strip the subnet from a terminated instance. Discover by token
   // across the region and check subnet, account, state and tags locally.
-  const natural = await readAllInstances(
-    api,
-    {
-      Filters: [{ Name: 'client-token', Values: [clientToken] }],
-      MaxResults: 1000,
-    },
-    budget,
-  );
-  const stored = await readAllInstances(
-    api,
-    {
-      Filters:
-        storedId === null
-          ? ownershipFilters(identity)
-          : [{ Name: 'instance-id', Values: [storedId] }],
-      MaxResults: 1000,
-    },
-    budget,
-  );
-  const observations = [...natural, ...stored];
-  for (const record of observations) {
-    assertInstanceIdentity(record, intent, identity, clientToken, storedId);
+  /** @param {string|null} id */
+  async function readPair(id) {
+    const natural = await readAllInstances(
+      api,
+      {
+        Filters: [{ Name: 'client-token', Values: [clientToken] }],
+        MaxResults: 1000,
+      },
+      budget,
+    );
+    const stored = await readAllInstances(
+      api,
+      {
+        Filters:
+          id === null
+            ? ownershipFilters(identity)
+            : [{ Name: 'instance-id', Values: [id] }],
+        MaxResults: 1000,
+      },
+      budget,
+    );
+    const pair = [...natural, ...stored];
+    for (const record of pair) {
+      assertInstanceIdentity(record, intent, identity, clientToken, id);
+      if (record.instance.InstanceId !== pair[0].instance.InstanceId)
+        throw new AwsSingleNodeEvidenceConflictError();
+    }
+    return pair;
   }
-  const records = unionInstances([natural, stored]);
-  if (records.length > 1) throw new AwsSingleNodeEvidenceConflictError();
-  if (records.length === 0) {
+  let observations = await readPair(storedId);
+  if (observations.length === 0) {
     return deepFreeze(
       sortCanonicalJsonValue({
         status: 'absent',
@@ -1104,7 +1111,52 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
       }),
     );
   }
-  const record = records[0];
+  /** @type {string|null} */
+  let priorRoot = null;
+  if (observations.length === 2) {
+    const [before, after] = observations;
+    const firstState = before.instance.State?.Name;
+    const secondState = after.instance.State?.Name;
+    const states = [firstState, secondState];
+    const shutdown = states.every((state) =>
+      TERMINAL_INSTANCE_STATES.has(state),
+    );
+    const launch = states.every((state) =>
+      ['pending', 'running'].includes(state),
+    );
+    if (shutdown || launch) {
+      const firstId = inspectRootMapping(before.instance, spec).rootVolumeId;
+      const secondId = inspectRootMapping(after.instance, spec).rootVolumeId;
+      if (firstId && secondId && firstId !== secondId)
+        throw new AwsSingleNodeEvidenceConflictError();
+      if (firstState !== secondState || firstId !== secondId) {
+        // The mapping can appear during launch or disappear during shutdown.
+        // Confirm once within the same page budget. Never retry away live
+        // evidence in a mixed live/terminal pair or forget a known ID.
+        priorRoot = firstId ?? secondId;
+        observations = await readPair(before.instance.InstanceId);
+        if (
+          !observations.length ||
+          observations.some(({ instance }) => {
+            const state = instance.State?.Name;
+            if (shutdown)
+              return (
+                !TERMINAL_INSTANCE_STATES.has(state) ||
+                (states.includes('terminated') && state !== 'terminated')
+              );
+            return (
+              !['pending', 'running'].includes(state) ||
+              (priorRoot !== null &&
+                inspectRootMapping(instance, spec).rootVolumeId !== priorRoot)
+            );
+          })
+        ) {
+          throw new AwsSingleNodeEvidenceConflictError();
+        }
+      }
+    }
+  }
+  const record = observations[0];
   const instance = record.instance;
   const state =
     isPlainObject(instance.State) && typeof instance.State.Name === 'string'
@@ -1123,25 +1175,17 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
     terminal,
   );
   const root = inspectRootMapping(instance, spec);
-  for (const { instance: candidate } of observations) {
-    // A stripped mapping and a contradictory mapping are not interchangeable.
-    // Neither read may mask a live instance or a different mapped disk.
+  for (const { instance: candidate } of observations.slice(1)) {
     const candidateState = candidate.State?.Name;
-    if ((candidateState === 'terminated') !== (state === 'terminated')) {
+    const other = inspectRootMapping(candidate, spec);
+    if (candidateState !== state || root.rootVolumeId !== other.rootVolumeId) {
       throw new AwsSingleNodeEvidenceConflictError();
     }
-    if (!terminal) continue;
-    const mappings = candidate.BlockDeviceMappings;
-    if (
-      inspectRootMapping(candidate, spec).rootVolumeId !== root.rootVolumeId ||
-      (mappings !== undefined &&
-        (!Array.isArray(mappings) ||
-          (mappings.length > 0 &&
-            (root.rootVolumeId === null ||
-              mappings[0].DeviceName !== spec.image.rootDeviceName))))
-    ) {
-      throw new AwsSingleNodeEvidenceConflictError();
-    }
+    root.conflict ||= other.conflict;
+    root.incomplete ||= other.incomplete;
+  }
+  if (priorRoot && root.rootVolumeId && priorRoot !== root.rootVolumeId) {
+    throw new AwsSingleNodeEvidenceConflictError();
   }
   const attributes = terminal
     ? { conflict: false, incomplete: true }
@@ -1187,7 +1231,7 @@ async function inspectInstanceInternal(intent, securityGroupId, storedId, api) {
       specStatus,
       instanceId: instance.InstanceId,
       instanceState: knownState ? state : 'unknown',
-      rootVolumeId: root.rootVolumeId,
+      rootVolumeId: root.rootVolumeId ?? priorRoot,
       publicIpv4: network.publicIpv4,
     }),
   );
@@ -1277,12 +1321,13 @@ async function readRootVolumeSlot(filters, api, budget) {
 }
 
 /**
- * Without a mapping no volume can be adopted or deleted. Any match blocks
- * declaring the slot empty, including one otherwise perfectly tagged volume.
+ * Without a mapping no volume can be adopted or deleted. A single matching
+ * disk can precede the instance in inventory, or outlive its tombstone.
+ * Its ID and attachment can only constrain subsequent observations.
  * @param {unknown} value
  */
-export async function inspectAwsSingleNodeEmptyRootVolumeSlot(value) {
-  const input = exactDataObject(value, EMPTY_ROOT_SLOT_INPUT_KEYS);
+export async function inspectAwsSingleNodeRootVolumeSlot(value) {
+  const input = exactDataObject(value, ROOT_SLOT_INPUT_KEYS);
   const intent = validateAwsSingleNodeProvisioningIntent(input.intent);
   const volumes = await readRootVolumeSlot(
     getAwsSingleNodeDeploymentInventoryFilters(
@@ -1291,8 +1336,31 @@ export async function inspectAwsSingleNodeEmptyRootVolumeSlot(value) {
     snapshotReadApi(input.api),
     createReadBudget(),
   );
-  if (volumes.length !== 0) throw new AwsSingleNodeEvidenceConflictError();
-  return Object.freeze({ status: 'absent' });
+  if (volumes.length === 0) return Object.freeze({ status: 'absent' });
+  if (volumes.length !== 1) throw new AwsSingleNodeEvidenceConflictError();
+  const [volume] = volumes;
+  const identity = createAwsSingleNodeResourceIdentity(intent, 'rootVolume');
+  assertExactOwnershipTags(volume.Tags, identity.tags);
+  const spec = intent.plan.providerSpec;
+  const attachments = volume.Attachments;
+  if (
+    volume.AvailabilityZone !== spec.subnet.availabilityZone ||
+    !['creating', 'available', 'in-use', 'deleting'].includes(volume.State) ||
+    !Array.isArray(attachments) ||
+    attachments.length > 1 ||
+    (attachments.length === 1 &&
+      (!isPlainObject(attachments[0]) ||
+        !isProviderId(attachments[0].InstanceId, INSTANCE_ID_PATTERN) ||
+        attachments[0].VolumeId !== volume.VolumeId ||
+        attachments[0].Device !== spec.image.rootDeviceName))
+  ) {
+    throw new AwsSingleNodeEvidenceConflictError();
+  }
+  return Object.freeze({
+    status: volume.State === 'deleting' ? 'deleting' : 'present',
+    volumeId: volume.VolumeId,
+    attachedInstanceId: attachments[0]?.InstanceId ?? null,
+  });
 }
 
 /**
@@ -1306,7 +1374,9 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
   const spec = intent.plan.providerSpec;
   const budget = createReadBudget();
   const natural = await readRootVolumeSlot(
-    ownershipFilters(identity),
+    getAwsSingleNodeDeploymentInventoryFilters(
+      intent.plan.deploymentInstanceId,
+    ),
     api,
     budget,
   );
@@ -1322,10 +1392,12 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
     VOLUME_ID_PATTERN,
     budget,
   );
-  for (const volume of [...natural, ...mapped]) {
+  const volumes = [...natural, ...mapped];
+  for (const volume of volumes) {
     assertExactOwnershipTags(volume.Tags, identity.tags);
+    if (volume.VolumeId !== volumeId)
+      throw new AwsSingleNodeEvidenceConflictError();
   }
-  const volumes = unionFlat([natural, mapped], 'VolumeId');
   if (volumes.length === 0) {
     return deepFreeze(
       sortCanonicalJsonValue({
@@ -1338,10 +1410,42 @@ async function inspectRootVolumeInternal(intent, instanceId, volumeId, api) {
       }),
     );
   }
-  if (volumes.length !== 1 || volumes[0].VolumeId !== volumeId) {
-    throw new AwsSingleNodeEvidenceConflictError();
+  const observations = volumes.map((volume) =>
+    describeRootVolume(volume, instanceId, volumeId, spec),
+  );
+  const [first] = observations;
+  if (observations.length === 1 && first.attachmentStatus !== 'unexpected') {
+    // A partial read must not turn a single stale 'available' projection
+    // into permission to delete. Wait for the ID and inventory to agree.
+    throw new AwsSingleNodeEvidenceTransientError();
   }
-  const volume = volumes[0];
+  for (const other of observations.slice(1)) {
+    if (
+      other.attachmentStatus !== first.attachmentStatus &&
+      [first.attachmentStatus, other.attachmentStatus].includes('unexpected')
+    ) {
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
+    if (
+      other.status !== first.status ||
+      other.volumeState !== first.volumeState ||
+      other.attachmentStatus !== first.attachmentStatus ||
+      other.specStatus !== first.specStatus
+    ) {
+      // Benign detach/delete transitions must settle before any mutation.
+      throw new AwsSingleNodeEvidenceTransientError();
+    }
+  }
+  return first;
+}
+
+/**
+ * @param {Record<string, any>} volume
+ * @param {string} instanceId
+ * @param {string} volumeId
+ * @param {Readonly<Record<string, any>>} spec
+ */
+function describeRootVolume(volume, instanceId, volumeId, spec) {
   const root = spec.image.rootBlockDevice;
   let conflict =
     volume.AvailabilityZone !== spec.subnet.availabilityZone ||
@@ -1446,7 +1550,7 @@ export default {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
-  inspectAwsSingleNodeEmptyRootVolumeSlot,
+  inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,

@@ -12,6 +12,7 @@ import {
   AwsSingleNodeEvidenceUnknownError,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
+  inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
 } from './single-node-evidence.js';
 
@@ -21,6 +22,7 @@ const DEPENDENCY_KEYS = new Set([
   'inspectSecurityGroup',
   'inspectInstance',
   'inspectRootVolume',
+  'inspectRootVolumeSlot',
 ]);
 const AUTHORITY_KEYS = new Set([
   'schemaVersion',
@@ -662,7 +664,37 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
         instance.rootVolumeId ?? rootVolumeDurable?.providerResourceId ?? null;
       /** @type {Readonly<Record<string, any>>} */
       let rootVolume;
-      if (instanceId === null || rootVolumeId === null) {
+      const rootAttempt = durableAttempt(journal, 'rootVolume');
+      if (rootVolumeId === null && rootAttempt !== null) {
+        // A stripped tombstone supplies no volume ID. Missing the mapping is
+        // not evidence that the deployment inventory is still empty.
+        rootVolume = await inspectSafely(
+          ports.inspectRootVolumeSlot,
+          { intent, api: authority.api },
+          (slot) => {
+            if (!isPlainObject(slot)) throw new AwsSingleNodeStatusReadError();
+            const settling =
+              rootAttempt.state === 'prepared' &&
+              ['present', 'deleting'].includes(slot.status) &&
+              (instanceId === null ||
+                slot.attachedInstanceId === null ||
+                slot.attachedInstanceId === instanceId) &&
+              (instance.id === null ||
+                instance.state !== 'absent' ||
+                slot.status === 'deleting');
+            return Object.freeze({
+              id: null,
+              publicIpv4: null,
+              state:
+                slot.status === 'absent'
+                  ? 'absent'
+                  : settling
+                    ? 'settling'
+                    : 'conflict',
+            });
+          },
+        );
+      } else if (instanceId === null || rootVolumeId === null) {
         rootVolume =
           rootVolumeDurable === null
             ? Object.freeze({
@@ -689,8 +721,9 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
       }
       if (
         instance.rootVolumeId !== null &&
-        rootVolume.id !== null &&
-        instance.rootVolumeId !== rootVolume.id
+        ((rootVolume.id !== null && instance.rootVolumeId !== rootVolume.id) ||
+          (rootVolumeDurable !== null &&
+            instance.rootVolumeId !== rootVolumeDurable.providerResourceId))
       ) {
         instance = Object.freeze({ ...instance, state: 'conflict' });
         rootVolume = Object.freeze({ ...rootVolume, state: 'conflict' });
@@ -733,6 +766,7 @@ const productionStatus = createAwsSingleNodeStatusFactory({
   inspectSecurityGroup: inspectAwsSingleNodeSecurityGroup,
   inspectInstance: inspectAwsSingleNodeInstance,
   inspectRootVolume: inspectAwsSingleNodeRootVolume,
+  inspectRootVolumeSlot: inspectAwsSingleNodeRootVolumeSlot,
 });
 
 /**

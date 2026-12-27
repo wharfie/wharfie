@@ -978,6 +978,138 @@ describe('AWS single-node instance evidence', () => {
     },
   );
 
+  it.each(['shutting-down', 'terminated'])(
+    're-reads a %s instance that loses its mapping between token and ID reads',
+    async (state) => {
+      const describeInstances = jest.fn(async () => ({
+        Reservations: [
+          reservation({
+            State: { Name: 'terminated' },
+            BlockDeviceMappings: [],
+          }),
+        ],
+      }));
+      describeInstances.mockResolvedValueOnce({
+        Reservations: [reservation({ State: { Name: state } })],
+      });
+      await expect(
+        inspectAwsSingleNodeInstance(
+          instanceInput(makeEvidenceApi({ describeInstances })),
+        ),
+      ).resolves.toMatchObject({
+        status: 'terminal',
+        instanceState: 'terminated',
+        rootVolumeId: VOLUME_ID,
+      });
+      expect(describeInstances).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  it('confirms a late root mapping as a pending instance starts running', async () => {
+    const describeInstances = jest.fn(async () => ({
+      Reservations: [reservation()],
+    }));
+    describeInstances.mockResolvedValueOnce({
+      Reservations: [
+        reservation({ State: { Name: 'pending' }, BlockDeviceMappings: [] }),
+      ],
+    });
+    await expect(
+      inspectAwsSingleNodeInstance(
+        instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+      ),
+    ).resolves.toMatchObject({
+      instanceState: 'running',
+      rootVolumeId: VOLUME_ID,
+    });
+    expect(describeInstances).toHaveBeenCalledTimes(4);
+  });
+
+  it('never lets a shutting-down token read mask a running instance by ID', async () => {
+    const describeInstances = jest.fn(async () => ({
+      Reservations: [reservation()],
+    }));
+    describeInstances.mockResolvedValueOnce({
+      Reservations: [reservation({ State: { Name: 'shutting-down' } })],
+    });
+    await expect(
+      inspectAwsSingleNodeInstance(
+        instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+      ),
+    ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    expect(describeInstances).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds re-reads and refuses persistent mapping skew', async () => {
+    let reads = 0;
+    const describeInstances = jest.fn(async () => ({
+      Reservations: [
+        reservation({
+          State: { Name: 'terminated' },
+          BlockDeviceMappings:
+            ++reads % 2 ? instance().BlockDeviceMappings : [],
+        }),
+      ],
+    }));
+    await expect(
+      inspectAwsSingleNodeInstance(
+        instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+      ),
+    ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    expect(reads).toBe(4);
+  });
+
+  it.each(['running', 'terminated'])(
+    'rejects contradictory %s root mappings from different inventories',
+    async (state) => {
+      const describeInstances = jest.fn(async () => ({
+        Reservations: [
+          reservation({
+            State: { Name: state },
+            BlockDeviceMappings: [
+              { DeviceName: '/dev/sda1', Ebs: { VolumeId: OTHER_VOLUME_ID } },
+            ],
+          }),
+        ],
+      }));
+      describeInstances.mockResolvedValueOnce({
+        Reservations: [reservation({ State: { Name: state } })],
+      });
+      await expect(
+        inspectAwsSingleNodeInstance(
+          instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+        ),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    },
+  );
+
+  it.each(['duplicate device', 'duplicate volume', 'missing root'])(
+    'rejects a mapping with %s',
+    async (kind) => {
+      const extra = {
+        DeviceName: kind === 'duplicate device' ? '/dev/sda1' : '/dev/sdf',
+        Ebs: {
+          VolumeId: kind === 'duplicate volume' ? VOLUME_ID : OTHER_VOLUME_ID,
+        },
+      };
+      const api = makeEvidenceApi({
+        describeInstances: jest.fn(async () => ({
+          Reservations: [
+            reservation({
+              BlockDeviceMappings:
+                kind === 'missing root'
+                  ? [extra]
+                  : [extra, ...instance().BlockDeviceMappings],
+            }),
+          ],
+        })),
+      });
+      await expect(
+        inspectAwsSingleNodeInstance(instanceInput(api)),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+    },
+  );
+
   it('returns owned spec conflict for launch drift and nonstandard CPU credits', async () => {
     const drifted = reservation({
       KeyName: 'unexpected-key',
@@ -1255,7 +1387,7 @@ describe('AWS single-node root-volume evidence', () => {
     });
   });
 
-  it('cross-checks the full-tag natural slot against the mapped volume ID', async () => {
+  it('cross-checks deployment inventory against the mapped volume ID', async () => {
     const describeVolumes = jest.fn(
       /** @param {Record<string, any>} request */
       async (request) => {
@@ -1274,14 +1406,15 @@ describe('AWS single-node root-volume evidence', () => {
     const firstRequest = /** @type {Record<string, any>} */ (
       describeVolumes.mock.calls[0][0]
     );
-    expect(firstRequest.Filters).toEqual(
-      identities.rootVolume.tags.map(
-        (/** @type {{Key: string, Value: string}} */ tag) => ({
-          Name: `tag:${tag.Key}`,
-          Values: [tag.Value],
-        }),
+    expect(
+      firstRequest.Filters.map(
+        (/** @type {{Name:string}} */ filter) => filter.Name,
       ),
-    );
+    ).toEqual([
+      'tag:wharfie:managed-by',
+      'tag:wharfie:single-node-schema',
+      'tag:wharfie:deployment-instance-id',
+    ]);
   });
 
   it('rejects wrong volume ownership and duplicate provider IDs', async () => {

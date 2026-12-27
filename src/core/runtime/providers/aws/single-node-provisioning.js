@@ -11,9 +11,9 @@ import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
-  inspectAwsSingleNodeEmptyRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
+  inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
 } from './single-node-evidence.js';
 import {
@@ -718,12 +718,19 @@ async function ensureCompute(context, budget, securityGroupId) {
   let rootVolumeAttempt = context.storedMutationAttempts.rootVolume;
   let observedInstanceId = context.storedResourceIds.instance;
   let observedVolumeId = context.storedResourceIds.rootVolume;
+  // A disk seen before its instance is a constraint, not authority to adopt,
+  // delete, or replay the launch even if a subsequent list briefly misses it.
+  let unmappedVolumeId = null;
+  let attachedInstanceId = null;
   // A persisted fence may have been sent before the process died. No later
   // refusal can tell us whether that request (or an earlier retry) committed.
   let priorLaunchPossible = instanceAttempt !== null;
   let launchReply = null;
   let runIssued = false;
+  let confirmingRootAbsence = false;
   while (true) {
+    const confirmedOnce = confirmingRootAbsence;
+    confirmingRootAbsence = false;
     budget.enter('instance');
     const instance = await inspectSafely(
       inspectAwsSingleNodeInstance,
@@ -748,33 +755,42 @@ async function ensureCompute(context, budget, securityGroupId) {
       ) {
         throw new AwsSingleNodeProvisioningConflictError('instance');
       }
-      // A previous destroy may have committed the owned instance ID just
-      // before its tombstone expired. Only a durable ID and empty exact-ID,
-      // token and deployment-volume reads qualify. Destruction checks again.
-      const expired =
-        context.mode === 'destroy' &&
-        context.storedResourceIds.instance !== null;
       if (
         context.mode === 'verify' ||
-        (observedInstanceId !== null && !expired)
+        (observedInstanceId !== null && context.mode !== 'destroy')
       ) {
         throw new AwsSingleNodeProvisioningConflictError('instance');
       }
-      const emptySlot = await inspectSafely(
-        inspectAwsSingleNodeEmptyRootVolumeSlot,
+      const slot = await inspectSafely(
+        inspectAwsSingleNodeRootVolumeSlot,
         { intent: context.intent, api: context.api },
         'rootVolume',
       );
-      if (emptySlot === null) {
+      if (slot === null) {
         await budget.pause('rootVolume');
         continue;
       }
-      if (expired) {
-        await settleAttempt(
-          context.callbacks.recordAbsentRootVolume,
-          rootVolumeAttempt,
-        );
-        return { instanceId: observedInstanceId, rootVolumeId: null };
+      if (slot.status !== 'absent') {
+        const expectedInstanceId = observedInstanceId ?? attachedInstanceId;
+        if (
+          instanceAttempt === null ||
+          rootVolumeAttempt === null ||
+          (launchReply instanceof Error && !priorLaunchPossible) ||
+          (unmappedVolumeId !== null && unmappedVolumeId !== slot.volumeId) ||
+          (expectedInstanceId !== null &&
+            slot.attachedInstanceId !== null &&
+            expectedInstanceId !== slot.attachedInstanceId)
+        ) {
+          throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+        }
+        unmappedVolumeId = slot.volumeId;
+        attachedInstanceId ??= slot.attachedInstanceId;
+      }
+      // A durable ID can have come from a pending instance. Empty reads
+      // cannot substitute for witnessing its termination, even on restart.
+      if (observedInstanceId !== null || unmappedVolumeId !== null) {
+        await budget.pause('instance');
+        continue;
       }
       if (launchReply !== null) {
         // Acknowledgement is enough to stop issuing launches, never to
@@ -843,7 +859,10 @@ async function ensureCompute(context, budget, securityGroupId) {
       'instance',
       'awsProvisioning.instanceId',
     );
-    if (instanceId === null) {
+    if (
+      instanceId === null ||
+      (attachedInstanceId !== null && instanceId !== attachedInstanceId)
+    ) {
       throw new AwsSingleNodeProvisioningConflictError('instance');
     }
     if (context.mode === 'destroy' && observedInstanceId === null) {
@@ -866,8 +885,10 @@ async function ensureCompute(context, budget, securityGroupId) {
       instance.instanceState === 'terminated';
     if (
       instance.rootVolumeId !== null &&
-      observedVolumeId !== null &&
-      instance.rootVolumeId !== observedVolumeId
+      ((observedVolumeId !== null &&
+        instance.rootVolumeId !== observedVolumeId) ||
+        (unmappedVolumeId !== null &&
+          instance.rootVolumeId !== unmappedVolumeId))
     ) {
       throw new AwsSingleNodeProvisioningConflictError('rootVolume');
     }
@@ -881,12 +902,54 @@ async function ensureCompute(context, budget, securityGroupId) {
       'awsProvisioning.rootVolumeId',
     );
     if (rootVolumeId === null) {
-      const emptySlot = await inspectSafely(
-        inspectAwsSingleNodeEmptyRootVolumeSlot,
+      const slot = await inspectSafely(
+        inspectAwsSingleNodeRootVolumeSlot,
         { intent: context.intent, api: context.api },
         'rootVolume',
       );
-      if (emptySlot === null) {
+      if (slot === null) {
+        await budget.pause('rootVolume');
+        continue;
+      }
+      if (slot.status !== 'absent') {
+        if (
+          slot.status !== 'deleting' ||
+          (slot.attachedInstanceId !== null &&
+            slot.attachedInstanceId !== instanceId) ||
+          (unmappedVolumeId !== null && slot.volumeId !== unmappedVolumeId)
+        ) {
+          throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+        }
+        unmappedVolumeId = slot.volumeId;
+        await budget.pause('rootVolume');
+        continue;
+      }
+      if (unmappedVolumeId !== null) {
+        // Even after disappearing from the deployment listing, an unmapped
+        // disk must be independently absent by ID. Never adopt it by tag.
+        const prior = await inspectSafely(
+          inspectAwsSingleNodeRootVolume,
+          {
+            intent: context.intent,
+            instanceId,
+            rootVolumeId: unmappedVolumeId,
+            api: context.api,
+          },
+          'rootVolume',
+        );
+        if (
+          prior === null ||
+          (prior.status === 'deleting' &&
+            prior.attachmentStatus !== 'unexpected')
+        ) {
+          await budget.pause('rootVolume');
+          continue;
+        }
+        if (prior.status !== 'absent')
+          throw new AwsSingleNodeProvisioningConflictError('rootVolume');
+      }
+      if (!confirmedOnce) {
+        confirmingRootAbsence = true;
         await budget.pause('rootVolume');
         continue;
       }
@@ -921,6 +984,11 @@ async function ensureCompute(context, budget, securityGroupId) {
         throw new AwsSingleNodeProvisioningConflictError('rootVolume');
       }
       if (terminated) {
+        if (!confirmedOnce) {
+          confirmingRootAbsence = true;
+          await budget.pause('rootVolume');
+          continue;
+        }
         await settleAttempt(
           context.callbacks.recordAbsentRootVolume,
           rootVolumeAttempt,

@@ -9,9 +9,9 @@ import {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
-  inspectAwsSingleNodeEmptyRootVolumeSlot,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
+  inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
 } from './single-node-evidence.js';
 import {
@@ -526,7 +526,7 @@ function instanceIsAbsent(observation) {
  * @param {Readonly<Record<string, any>>} intent
  * @param {string|null} id
  * @param {string|null} securityGroupId
- * @param {boolean} unrecordedRoot
+ * @param {string|null} rootVolumeId
  * @param {Readonly<Record<string, any>>|null} storedAttempt
  * @param {Readonly<Record<string, any>>|null} storedDeletion
  * @param {Readonly<Record<string, Function>>} api
@@ -539,7 +539,7 @@ async function destroyInstance(
   intent,
   id,
   securityGroupId,
-  unrecordedRoot,
+  rootVolumeId,
   storedAttempt,
   storedDeletion,
   api,
@@ -561,14 +561,38 @@ async function destroyInstance(
     storedResourceId: id,
     api,
   });
-  let observation = await inspectBounded(
-    'instance',
-    inspectAwsSingleNodeInstance,
-    inspectionInput,
-    budget,
-    timing,
-  );
-  if (unrecordedRoot) {
+  /** @returns {Promise<Readonly<Record<string, any>>>} - Ownership and mapping checked together. */
+  async function readInstance() {
+    const current = await inspectBounded(
+      'instance',
+      inspectAwsSingleNodeInstance,
+      inspectionInput,
+      budget,
+      timing,
+    );
+    const live = !instanceIsAbsent(current);
+    if (live)
+      assertOwnedObservation(
+        'instance',
+        current,
+        /** @type {string} */ (id),
+        'instanceId',
+      );
+    // Only a tombstone may have lost a previously established mapping.
+    if (
+      rootVolumeId !== null &&
+      (live || current.rootVolumeId !== null) &&
+      current.rootVolumeId !== rootVolumeId
+    ) {
+      throw new AwsSingleNodeDestructionConflictError(
+        'rootVolume',
+        'mapping-mismatch',
+      );
+    }
+    return current;
+  }
+  let observation = await readInstance();
+  if (rootVolumeId === null) {
     // The only valid instance without a root ID is a recovered tombstone.
     // Recheck both slots on restart before accepting any deletion evidence.
     if (
@@ -584,7 +608,7 @@ async function destroyInstance(
       observation.rootVolumeId === null
         ? await inspectBounded(
             'rootVolume',
-            inspectAwsSingleNodeEmptyRootVolumeSlot,
+            inspectAwsSingleNodeRootVolumeSlot,
             deepFreeze({ intent, api }),
             budget,
             timing,
@@ -607,9 +631,6 @@ async function destroyInstance(
         'resource-reappeared',
       );
     }
-  }
-  if (!instanceIsAbsent(observation)) {
-    assertOwnedObservation('instance', observation, id, 'instanceId');
   }
   if (storedDeletion !== null) {
     if (!instanceIsAbsent(observation)) {
@@ -634,37 +655,27 @@ async function destroyInstance(
     storedAttempt ?? createAwsDestructionAttempt(intent, 'instance', id);
   if (storedAttempt === null) {
     await persistAttempt(attempt, recordDestroyAttempt);
+    // A replacement disk could be auto-deleted by termination. Recheck the
+    // live mapping after every journal write or delay before sending it.
+    observation = await readInstance();
   }
   const request = createAwsSingleNodeTerminateInstancesRequest({
     provisioningIntent: intent,
     instanceIdentity: createAwsSingleNodeResourceIdentity(intent, 'instance'),
     instanceId: id,
   });
-  for (;;) {
+  while (!instanceIsAbsent(observation)) {
     try {
       await Reflect.apply(api.terminateInstances, undefined, [request]);
     } catch {
       // Mutation failure is ambiguous. Only exact readback decides progress.
     }
-    observation = await inspectBounded(
-      'instance',
-      inspectAwsSingleNodeInstance,
-      inspectionInput,
-      budget,
-      timing,
-    );
-    if (instanceIsAbsent(observation)) {
-      return await recordAbsence(
-        intent,
-        'instance',
-        id,
-        attempt,
-        recordDeletion,
-      );
-    }
-    assertOwnedObservation('instance', observation, id, 'instanceId');
+    observation = await readInstance();
+    if (instanceIsAbsent(observation)) break;
     await pauseBeforeRetry('instance', budget, timing);
+    observation = await readInstance();
   }
+  return await recordAbsence(intent, 'instance', id, attempt, recordDeletion);
 }
 
 /**
@@ -805,6 +816,32 @@ async function destroyRootVolume(
     volumeId: id,
   });
   for (;;) {
+    // A journal write or retry delay can outlive the detached observation.
+    // Verify again before DELETE, including both attachment projections.
+    observation = await inspectBounded(
+      'rootVolume',
+      inspectAwsSingleNodeRootVolume,
+      inspectionInput,
+      budget,
+      timing,
+    );
+    observation = await waitForRootDisposition(
+      observation,
+      id,
+      inspectAwsSingleNodeRootVolume,
+      inspectionInput,
+      budget,
+      timing,
+    );
+    if (observation.status === 'absent') {
+      return await recordAbsence(
+        intent,
+        'rootVolume',
+        id,
+        attempt,
+        recordDeletion,
+      );
+    }
     try {
       await Reflect.apply(api.deleteVolume, undefined, [request]);
     } catch {
@@ -978,7 +1015,7 @@ export function createAwsSingleNodeDestructionConverger(dependencies) {
       intent,
       ids.instance,
       ids.securityGroup,
-      ids.rootVolume === null,
+      ids.rootVolume,
       attempts.instance,
       deletions.instance,
       api,

@@ -35,7 +35,7 @@ jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
-  inspectAwsSingleNodeEmptyRootVolumeSlot: inspectAwsSingleNodeRootVolume,
+  inspectAwsSingleNodeRootVolumeSlot: inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,
@@ -409,11 +409,13 @@ describe('AWS single-node destruction convergence', () => {
     expect(provider.events).toEqual([
       'inspect:instance',
       'attempt:instance',
+      'inspect:instance',
       'mutate:instance',
       'inspect:instance',
       'deletion:instance',
       'inspect:rootVolume',
       'attempt:rootVolume',
+      'inspect:rootVolume',
       'mutate:rootVolume',
       'inspect:rootVolume',
       'deletion:rootVolume',
@@ -576,6 +578,49 @@ describe('AWS single-node destruction convergence', () => {
       return { unsafeProviderDetail: 'ignored' };
     });
 
+    await expect(
+      provider.converge(convergenceInput(provider)),
+    ).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      role: 'rootVolume',
+      reason: 'unexpected-attachment',
+    });
+    expect(provider.api.deleteVolume).not.toHaveBeenCalled();
+    expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+  });
+
+  it.each([null, 'vol-0aaaaaaaaaaaaaaa0'])(
+    'blocks a changed live root mapping (%s) after persisting the termination fence',
+    async (rootVolumeId) => {
+      const provider = makeProvider();
+      provider.recordDestroyAttempt.mockImplementationOnce(async () => {
+        provider.state.instance = instanceObservation('present', {
+          rootVolumeId,
+        });
+      });
+      await expect(
+        provider.converge(convergenceInput(provider)),
+      ).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+        role: 'rootVolume',
+        reason: 'mapping-mismatch',
+      });
+      expect(provider.api.terminateInstances).not.toHaveBeenCalled();
+      expect(provider.api.deleteVolume).not.toHaveBeenCalled();
+      expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks for a new attachment after persisting the root delete fence', async () => {
+    const provider = makeProvider({
+      instance: instanceObservation('terminal'),
+      rootVolume: rootObservation('available'),
+    });
+    provider.recordDestroyAttempt.mockImplementationOnce(async () => {
+      provider.state.rootVolume = rootObservation('present', {
+        attachmentStatus: 'unexpected',
+      });
+    });
     await expect(
       provider.converge(convergenceInput(provider)),
     ).rejects.toMatchObject({
