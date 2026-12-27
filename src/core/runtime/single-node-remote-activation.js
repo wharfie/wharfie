@@ -973,7 +973,8 @@ export function validateSingleNodeRemoteRollbackStart(status, source, target) {
   const expectedHealth =
     activeState === 'failed'
       ? 'failed'
-      : activeState === 'activating'
+      : activeState === 'activating' ||
+          (activeState === 'active' && status.runtime?.status === 'STARTING')
         ? 'starting'
         : activeState === 'inactive' && status.runtime === null
           ? 'stopped'
@@ -985,7 +986,7 @@ export function validateSingleNodeRemoteRollbackStart(status, source, target) {
       (missingLifecycle ? 'authorized' : 'conflict') ||
     (activeState !== 'active' &&
       status.runtime !== null &&
-      status.runtime.status !== 'READY') ||
+      status.runtime.absentResidentOwner !== true) ||
     status.health !== expectedHealth ||
     status.admission?.state !== 'OPEN' ||
     status.admission.revisionId !== null ||

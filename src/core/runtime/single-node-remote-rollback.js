@@ -1,6 +1,10 @@
 import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
 import { cloneBoundedJsonObject } from './json-value.js';
 import {
+  canResumeRollbackActivation,
+  isStoppedRollbackSource,
+} from './services/systemd-user-service.js';
+import {
   assertConvergeResult,
   assertRemoteDigest,
   decodeRemoteArtifactEntry,
@@ -324,6 +328,33 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
       !matches(proof.desired, target)
     ) {
       throw new Error('Remote transition conflicts with pending rollback.');
+    }
+    // A target-only retry must not consume a generic conflict as permission
+    // to leave B. Once ACTIVATING, A may already be live after a lost reply.
+    if (before.retainedTransition.retryTarget === true) {
+      const activating = before.activation.phase === 'ACTIVATING';
+      const selected =
+        activating || before.activation.phase === 'SELECTED' ? target : source;
+      if (
+        paused ||
+        !matches(before.activation.desired, target) ||
+        !matches(before.activation.selected, selected) ||
+        !(activating
+          ? canResumeRollbackActivation(
+              before.systemd,
+              before.runtime,
+              source.artifact,
+              target.artifact,
+            )
+          : isStoppedRollbackSource(
+              before.systemd,
+              before.runtime,
+              source.artifact,
+            ))
+      )
+        throw new Error(
+          'Cannot verify the stopped source of the pending rollback.',
+        );
     }
   } else if (
     before.retainedTransition?.awaitingStart === true &&

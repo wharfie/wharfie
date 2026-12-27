@@ -84,7 +84,7 @@ const SYSTEMD_STATUS_PROPERTIES = Object.freeze({
 
 /**
  * A Type=exec process may be running before it publishes its first STARTING
- * record. A killed predecessor can also leave READY and its resident claim
+ * record. A killed predecessor can also leave a lifecycle and resident claim
  * behind. The guest must prove that exact claim abandoned independently of
  * the unit's current PID. This is permission to try recovery, not to switch.
  * @param {Readonly<Record<string, any>>} systemd - Unit observation.
@@ -110,7 +110,7 @@ export function isPreLifecycleSource(systemd, runtime, source) {
       runtime.ownerGeneration === undefined &&
       runtime.absentResidentOwner === undefined;
     const abandoned =
-      runtime.status === 'READY' &&
+      ['STARTING', 'READY', 'STOPPING'].includes(runtime.status) &&
       runtime.currentOwner === true &&
       runtime.ownerKind === 'resident' &&
       Number.isSafeInteger(runtime.ownerGeneration) &&
@@ -132,6 +132,60 @@ export function isPreLifecycleSource(systemd, runtime, source) {
       ['auto-restart', 'auto-restart-queued'].includes(systemd.subState)) ||
       (systemd.activeState === 'inactive' && systemd.subState === 'dead') ||
       (systemd.activeState === 'failed' && systemd.subState === 'failed'))
+  );
+}
+
+/**
+ * Target-only rollback intent records a previously stopped source. A replay
+ * must prove the unit and that source's session are still stopped.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
+ * @param {Readonly<Record<string, any>>} source - Durable transition source.
+ * @returns {boolean} - Whether a selection may proceed to the remaining fences.
+ */
+export function isStoppedRollbackSource(systemd, runtime, source) {
+  return (
+    systemd?.activeState === 'inactive' &&
+    systemd.result !== 'failed' &&
+    systemd.loadState === 'loaded' &&
+    systemd.unitFileState === 'enabled' &&
+    systemd.needDaemonReload === false &&
+    systemd.dropInPaths === '' &&
+    isPreLifecycleSource(systemd, runtime, source)
+  );
+}
+
+/**
+ * ACTIVATING can mean that the first start has not run, that the target
+ * exited, or that its response was lost. Only a live target with a matching
+ * resident PID may bypass the stopped-owner proof. Never start over a PID.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
+ * @param {Readonly<Record<string, any>>} source - Original rollback source.
+ * @param {Readonly<Record<string, any>>} target - Selected rollback target.
+ * @returns {boolean} - Whether the session evidence allows activation recovery.
+ */
+export function canResumeRollbackActivation(systemd, runtime, source, target) {
+  if (systemd?.mainPid === 0)
+    return (
+      isPreLifecycleSource(systemd, runtime, source) ||
+      isPreLifecycleSource(systemd, runtime, target)
+    );
+  return (
+    systemd?.activeState === 'active' &&
+    systemd.subState === 'running' &&
+    systemd.result === 'success' &&
+    systemd.execMainStatus === 0 &&
+    Number.isSafeInteger(systemd.mainPid) &&
+    systemd.mainPid > 0 &&
+    !!runtime &&
+    runtime.artifactId === target.artifactId &&
+    runtime.revisionId === target.revisionId &&
+    ['STARTING', 'READY'].includes(runtime.status) &&
+    runtime.session === 'active' &&
+    runtime.ownerKind === 'resident' &&
+    runtime.currentOwner === true &&
+    runtime.processId === systemd.mainPid
   );
 }
 

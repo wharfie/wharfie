@@ -1842,10 +1842,35 @@ describe('systemd user service manager', () => {
   }, 30_000);
 
   describe('rollback from a release that cannot become healthy', () => {
+    /**
+     * Close the isolated adapter to persist the change before the next
+     * manager invocation opens its own view.
+     * @param {Record<string,any>} harness - Service harness.
+     * @param {(store: ReturnType<typeof createCoordinatorAuthority>) => Promise<any>} work - One transaction.
+     */
+    async function withAuthority(harness, work) {
+      const db = await harness.controlDBClient('lmdb', {
+        path: harness.layout.controlPath,
+      });
+      try {
+        return await work(
+          createCoordinatorAuthority({
+            db,
+            tableName: harness.layout.executionLedgerTable,
+          }),
+        );
+      } finally {
+        await db.close();
+      }
+    }
+
     // Persist the actual lifecycle, claim and authority left by B. Run the
     // controller against serialized guest observations, including the first
     // preflight and an optional interruption after journaling, before dispatch.
-    async function preLifecycleRollback(history = 'killed') {
+    async function preLifecycleRollback(
+      history = 'killed',
+      killedDuring = 'READY',
+    ) {
       const a = await createSingleNodeStatusAuthorityFixture({ appId: APP_ID });
       const b = createSingleNodeStatusUpdateTarget(a, 'b');
       let journal = settleSingleNodeDeploymentReleaseTransition(
@@ -1858,12 +1883,69 @@ describe('systemd user service manager', () => {
           activationEvidence({ ...a, ...b }),
         ),
       );
+      const faults = {
+        endpoint: '',
+        interrupt: false,
+        crash: '',
+        race: '',
+        busy: false,
+      };
+      let dispatches = 0;
       const h = await createHarness({
         artifactBytes: Buffer.from('status Linux SEA payload'),
+        listRuns: async () => ({
+          items: faults.busy
+            ? [
+                {
+                  appId: APP_ID,
+                  revisionId: b.revision.revisionId,
+                  runId: 'new-work',
+                  kind: 'workflow',
+                  status: 'RUNNING',
+                  version: 1,
+                  lastSequence: 1,
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ]
+            : [],
+        }),
       });
       let clock = 0;
       const operator = (/** @type {typeof a.revision} */ revision) =>
         h.createOperatorForTarget(TARGET, {
+          createLocalApplicationActivation: (
+            /** @type {Parameters<typeof createLocalApplicationActivation>[0]} */ control,
+          ) => {
+            const store = createLocalApplicationActivation(control);
+            const interruptAfter =
+              (/** @type {string} */ method) =>
+              async (/** @type {Record<string,any>} */ input) => {
+                const result = await store[method](input);
+                const { phase, transition } = result.activation;
+                if (transition?.retryTarget && faults.crash === phase) {
+                  faults.crash = '';
+                  throw new Error(`interrupted after ${phase}`);
+                }
+                return result;
+              };
+            return {
+              ...store,
+              beginChange: interruptAfter('beginChange'),
+              markQuiescent: interruptAfter('markQuiescent'),
+              markSelected: interruptAfter('markSelected'),
+              markActivating: interruptAfter('markActivating'),
+              assertCanSelect: async (
+                /** @type {Record<string,any>} */ input,
+              ) => {
+                await store.assertCanSelect(input);
+                if (faults.race) {
+                  faults.endpoint = faults.race;
+                  faults.race = '';
+                }
+              },
+            };
+          },
           readEmbeddedRevisionRuntimePair: async () => ({
             revision,
             runtime: {
@@ -1893,7 +1975,6 @@ describe('systemd user service manager', () => {
         ...identity,
         sessionId: newId,
       });
-      const faults = { endpoint: '', interrupt: false };
       async function publishResident(
         /** @type {typeof a | typeof b} */ release,
       ) {
@@ -1947,8 +2028,10 @@ describe('systemd user service manager', () => {
             coordinatorId: sessionId,
             requestId: `acquire-${sessionId}`,
           });
-          await lifecycle.markReady(token);
+          if (release === a || killedDuring !== 'STARTING')
+            await lifecycle.markReady(token);
           if (release === a) return;
+          if (killedDuring === 'STOPPING') await lifecycle.markStopping(token);
           if (history === 'stopped') {
             await lifecycle.markStopping(token);
             await coordinator.release({
@@ -1996,8 +2079,13 @@ describe('systemd user service manager', () => {
             (await fsp.readlink(h.layout.currentLink)).endsWith(
               a.artifactRecord.artifactId,
             )
-          )
+          ) {
             await publishResident(a);
+            if (faults.crash === 'RUNNING') {
+              faults.crash = '';
+              throw new Error('lost start response after A published READY');
+            }
+          }
           return result;
         },
       );
@@ -2008,7 +2096,10 @@ describe('systemd user service manager', () => {
           const socket = new net.Socket();
           const fault = faults.endpoint;
           queueMicrotask(() => {
-            if (endpoint === newSession) {
+            if (
+              endpoint === newSession ||
+              (fault === 'live PID' && endpoint === session)
+            ) {
               socket.emit('connect');
               socket.emit(
                 'data',
@@ -2035,7 +2126,8 @@ describe('systemd user service manager', () => {
                 'error',
                 Object.assign(new Error('probe'), {
                   code:
-                    fault === 'unknown' && endpoint === command
+                    (fault === 'unknown' && endpoint === command) ||
+                    (fault === 'unknown session' && endpoint === session)
                       ? 'EACCES'
                       : 'ECONNREFUSED',
                 }),
@@ -2083,6 +2175,7 @@ describe('systemd user service manager', () => {
               return ok(JSON.stringify(await inspect()));
             expect(argv[3]).toBe('converge');
             expect(argv[5]).toBe(journal.release.rollbackRequestId);
+            dispatches++;
             return ok(
               JSON.stringify(
                 await retained.converge({ retainedTransition: argv[5] }),
@@ -2131,10 +2224,187 @@ describe('systemd user service manager', () => {
         connections,
         session,
         command,
+        dispatches: () => dispatches,
         release: () => journal.release,
         elapsed: () => clock,
       };
     }
+
+    it.each([
+      ['QUIESCING', 'READY', 'session'],
+      ['QUIESCENT', 'READY', 'unknown'],
+      ['QUIESCING', 'STARTING', 'unknown'],
+      ['QUIESCENT', 'STOPPING', 'command'],
+      ['QUIESCENT', 'STARTING', 'busy'],
+      ['QUIESCING', 'STOPPING', 'busy'],
+      ['QUIESCENT', 'READY', 'running'],
+      ['SELECTED', 'READY', 'session'],
+      ['SELECTED', 'STOPPING', 'unknown session'],
+      ['ACTIVATING', 'READY', 'command'],
+      ['ACTIVATING', 'STARTING', 'command'],
+      ['ACTIVATING', 'STOPPING', 'unknown'],
+      ['ACTIVATING', 'READY', 'live PID'],
+    ])(
+      'rechecks the stopped source at %s after SIGKILL during %s (%s)',
+      async (phase, killedDuring, fault) => {
+        const {
+          h,
+          a,
+          b,
+          inspect,
+          retained,
+          invoke,
+          faults,
+          release,
+          command,
+          connections,
+          dispatches,
+        } = await preLifecycleRollback('killed', killedDuring);
+        const before = await inspect();
+        expect(before.runtime.status).toBe(killedDuring);
+        const requestId = before.retainedTransition.next;
+        faults.crash = phase;
+        await expect(invoke('rollback')).rejects.toThrow();
+        const pending = await readActivationRecord(h);
+        const selected = ['SELECTED', 'ACTIVATING'].includes(phase) ? a : b;
+        expect(pending).toMatchObject({
+          phase,
+          selected: { artifactId: selected.artifactRecord.artifactId },
+          transition: { transitionId: requestId, retryTarget: true },
+        });
+        const prior = await fsp.readlink(h.layout.currentLink);
+        h.calls.length = 0;
+        connections.mockClear();
+        faults.endpoint = fault;
+        faults.busy = fault === 'busy';
+        h.state.active = fault === 'running' || fault === 'live PID';
+        await expect(invoke('recover')).rejects.toThrow();
+        if (fault !== 'busy') expect(dispatches()).toBe(1);
+        if (fault === 'unknown' || fault === 'command')
+          expect(connections).toHaveBeenCalledWith(command);
+        // Bypass the controller preflight as a delayed dispatch could.
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow();
+        expect(await readActivationRecord(h)).toEqual(pending);
+        expect(await fsp.readlink(h.layout.currentLink)).toBe(prior);
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(release().rollbackRequestId).toBe(requestId);
+        faults.endpoint = '';
+        faults.busy = false;
+        h.state.active = false;
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+        expect(release().transition).toBeNull();
+      },
+      30_000,
+    );
+
+    it.each(['remote', 'direct'])(
+      'settles an already running exact A after a lost start response (%s)',
+      async (path) => {
+        const { h, a, inspect, retained, invoke, faults, release } =
+          await preLifecycleRollback();
+        faults.crash = 'RUNNING';
+        await expect(invoke('rollback')).rejects.toThrow();
+        const requestId = release().rollbackRequestId;
+        expect(await inspect()).toMatchObject({
+          activation: {
+            phase: 'ACTIVATING',
+            selected: { artifactId: a.artifactRecord.artifactId },
+          },
+          runtime: {
+            status: 'READY',
+            artifactId: a.artifactRecord.artifactId,
+            currentOwner: true,
+            session: 'active',
+            processId: 4321,
+          },
+          retainedTransition: { pending: requestId, retryTarget: true },
+        });
+        h.calls.length = 0;
+        if (path === 'direct')
+          await expect(
+            retained.converge({ retainedTransition: requestId }),
+          ).resolves.toMatchObject({
+            outcome: 'target-active',
+            health: 'healthy',
+            activeArtifactId: a.artifactRecord.artifactId,
+          });
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+        expect(release().transition).toBeNull();
+        expect(systemdMutations(h.calls)).toEqual([]);
+      },
+      30_000,
+    );
+
+    it('refuses new coordinator authority after QUIESCING until it is released', async () => {
+      const { h, a, b, invoke, faults, release } =
+        await preLifecycleRollback('stopped');
+      faults.crash = 'QUIESCING';
+      await expect(invoke('rollback')).rejects.toThrow();
+      const requestId = release().rollbackRequestId;
+      const { authority } = await withAuthority(h, (store) =>
+        store.acquire({
+          appId: APP_ID,
+          coordinatorId: 'later-writer',
+          requestId: 'acquire-later',
+        }),
+      );
+      h.calls.length = 0;
+      await expect(invoke('recover')).rejects.toThrow();
+      expect(await readActivationRecord(h)).toMatchObject({
+        phase: 'QUIESCING',
+        transition: { transitionId: requestId, retryTarget: true },
+      });
+      expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+        b.artifactRecord.artifactId,
+      );
+      expect(systemdMutations(h.calls)).toEqual([]);
+      await withAuthority(h, (store) =>
+        store.release({
+          authority: createCoordinatorAuthorityToken(authority),
+          requestId: 'release-later',
+        }),
+      );
+      await expect(invoke('recover')).resolves.toMatchObject({
+        status: 'active',
+        artifactId: a.artifactRecord.artifactId,
+        requestId,
+      });
+    }, 30_000);
+
+    it.each(['unknown', 'session'])(
+      'rejects a late %s listener after the selection precheck',
+      async (fault) => {
+        const { h, a, b, inspect, invoke, faults } =
+          await preLifecycleRollback();
+        const requestId = (await inspect()).retainedTransition.next;
+        faults.race = fault;
+        await expect(invoke('rollback')).rejects.toThrow();
+        expect(faults.endpoint).toBe(fault);
+        expect(await readActivationRecord(h)).toMatchObject({
+          phase: 'QUIESCENT',
+        });
+        expect(path.basename(await fsp.readlink(h.layout.currentLink))).toBe(
+          b.artifactRecord.artifactId,
+        );
+        faults.endpoint = '';
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          artifactId: a.artifactRecord.artifactId,
+          requestId,
+        });
+      },
+      30_000,
+    );
 
     it.each([
       ['stopped', 'running', 'fresh'],
@@ -2338,14 +2608,17 @@ describe('systemd user service manager', () => {
       const read = harness.readRuntimeState.getMockImplementation();
       harness.readRuntimeState.mockImplementation(async () => {
         const runtime = await read();
-        if (runtime.artifactId !== b.activeArtifactId) return runtime;
+        // Selecting A changes the symlink, not the last lifecycle written
+        // by B. A cannot replace that record until systemd starts it.
+        if (runtime.artifactId !== b.activeArtifactId && harness.state.active)
+          return runtime;
         if (mode === 'no-lifecycle') return null;
         if (mode === 'starting' && harness.state.active)
           return { ...runtime, status: 'STARTING' };
         return {
           status: 'STOPPED',
-          artifactId: runtime.artifactId,
-          revisionId: runtime.revisionId,
+          artifactId: b.activeArtifactId,
+          revisionId: b.activeRevisionId,
           generation: 3,
           session: 'absent',
           currentOwner: false,
@@ -2411,6 +2684,33 @@ describe('systemd user service manager', () => {
       },
       30_000,
     );
+
+    it('continues polling through transient STOPPING in a crash loop', async () => {
+      const { harness: h, a, guard, read } = await createBrokenRelease('hung');
+      const unready = h.readRuntimeState.getMockImplementation();
+      let clock = 0;
+      let stopping = false;
+      const operator = h.createOperatorForTarget(TARGET, {
+        monotonicNow: () => clock,
+        startTimeoutMs: 4,
+        wait: async (/** @type {number} */ ms) => {
+          clock += ms;
+        },
+        readRuntimeState: async () => {
+          if (clock === 1) {
+            stopping = true;
+            return { ...(await read()), status: 'STOPPING' };
+          }
+          return await unready();
+        },
+      });
+      await expect(operator.converge(guard)).resolves.toMatchObject({
+        outcome: 'target-active',
+        activeArtifactId: a.activeArtifactId,
+      });
+      expect(stopping).toBe(true);
+      expect(clock).toBe(4);
+    }, 30_000);
 
     it('preserves restoration when B becomes healthy on the independent probe', async () => {
       const {
@@ -2607,23 +2907,8 @@ describe('systemd user service manager', () => {
 
     it('refuses a retained coordinator until it is recovered', async () => {
       const { harness, inspect, guard } = await createBrokenRelease('failed');
-      /** @param {(store: ReturnType<typeof createCoordinatorAuthority>) => Promise<any>} work */
-      const withAuthority = async (work) => {
-        const db = await harness.controlDBClient('lmdb', {
-          path: harness.layout.controlPath,
-        });
-        try {
-          return await work(
-            createCoordinatorAuthority({
-              db,
-              tableName: harness.layout.executionLedgerTable,
-            }),
-          );
-        } finally {
-          await db.close?.();
-        }
-      };
       const { authority } = await withAuthority(
+        harness,
         async (store) =>
           await store.acquire({
             appId: APP_ID,
@@ -2639,6 +2924,7 @@ describe('systemd user service manager', () => {
         retainedTransition: { next: guard.retainedTransition, pending: null },
       });
       await withAuthority(
+        harness,
         async (store) =>
           await store.release({
             authority: createCoordinatorAuthorityToken(authority),

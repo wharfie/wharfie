@@ -56,11 +56,13 @@ import {
 import { readEmbeddedRevisionRuntimePair } from '../../resources/builds/lib/revision-runtime-assets.js';
 import { getBuildTargetId } from '../build-target.js';
 import {
+  canResumeRollbackActivation,
   createSystemdUserServiceInstallation,
   createSystemdUserServiceLayout,
   createSystemdUserServiceRelease,
   createSystemdUserServiceUnit,
   isPreLifecycleSource,
+  isStoppedRollbackSource,
   parseSystemdUserServiceStatus,
   validateSystemdUserServiceInstallation,
   validateSystemdUserServiceRelease,
@@ -2348,14 +2350,15 @@ async function readRuntimeState(options) {
       });
       session = observed.status;
       processId = observed.processId;
-      // SIGKILL leaves READY and ownership intact even after a coordinator
+      // SIGKILL leaves lifecycle and ownership intact even after a coordinator
       // takeover. Neither that release nor a missing liveness socket alone
       // proves this process absent. Recheck the claim after probing both.
       if (
         options.checkResidentOwner &&
         session === 'absent' &&
         processId === undefined &&
-        lifecycle?.status === LedgerServiceLifecycleStatus.READY &&
+        lifecycle &&
+        ['STARTING', 'READY', 'STOPPING'].includes(lifecycle.status) &&
         lifecycle.sessionId === ownership.sessionId &&
         (await localOwnerAbsent(ownership, options.layout.sessionPath))
       ) {
@@ -3083,6 +3086,26 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * @param {Readonly<Record<string, string>>} layout - Original local namespace.
+   * @param {{checkResidentOwner?: boolean, checkManualOwner?: boolean}} checks - Additional endpoint proofs.
+   * @returns {ReturnType<typeof readRuntimeState>} - Redacted local observation.
+   */
+  function observeRuntime(layout, checks) {
+    return (options.readRuntimeState || readRuntimeState)({
+      layout,
+      appId: layout.appId,
+      fsOps,
+      ...checks,
+      ...(options.createControlDBClient
+        ? { createDB: options.createControlDBClient }
+        : {}),
+      ...(options.probeLocalServiceSession
+        ? { probeSession: options.probeLocalServiceSession }
+        : {}),
+    });
+  }
+
+  /**
    * @param {Readonly<Record<string, any>>} installation - Installed state.
    * @param {{tolerateSystemdFailure?: boolean, integrity?: Readonly<Record<string, any>>, deadline?: number, guardedRollback?: boolean}} [observationOptions] - Probe policy.
    * @returns {Promise<Record<string, any>>} - Redacted status.
@@ -3143,17 +3166,8 @@ export function createSystemdUserServiceOperator(options = {}) {
       runtime = Object.freeze({ status: 'UNAVAILABLE', session: 'unknown' });
     } else {
       try {
-        runtime = await (options.readRuntimeState || readRuntimeState)({
-          layout: installation.layout,
-          appId: installation.appId,
+        runtime = await observeRuntime(installation.layout, {
           checkResidentOwner: observationOptions.guardedRollback,
-          fsOps,
-          ...(options.createControlDBClient
-            ? { createDB: options.createControlDBClient }
-            : {}),
-          ...(options.probeLocalServiceSession
-            ? { probeSession: options.probeLocalServiceSession }
-            : {}),
         });
       } catch {
         runtime = Object.freeze({ status: 'UNAVAILABLE', session: 'unknown' });
@@ -3391,9 +3405,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     let runtimeAvailable = true;
     if (stateRoots.controlExists) {
       try {
-        runtime = await (options.readRuntimeState || readRuntimeState)({
-          layout: context.layout,
-          appId: context.pair.runtime.appId,
+        runtime = await observeRuntime(context.layout, {
           checkResidentOwner,
           checkManualOwner:
             checkManualOwner &&
@@ -3402,13 +3414,6 @@ export function createSystemdUserServiceOperator(options = {}) {
             systemd.activeState === 'inactive' &&
             systemd.subState === 'dead' &&
             systemd.mainPid === 0,
-          fsOps,
-          ...(options.createControlDBClient
-            ? { createDB: options.createControlDBClient }
-            : {}),
-          ...(options.probeLocalServiceSession
-            ? { probeSession: options.probeLocalServiceSession }
-            : {}),
         });
       } catch {
         runtimeAvailable = false;
@@ -4567,15 +4572,48 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Never infer a dead source from a durable phase or a PID alone. Read the
+   * lifecycle against the transition source even if a previous attempt has
+   * already published the target symlink or receipt.
+   * @param {{layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Locked service.
+   * @param {Readonly<Record<string, any>>} source - Original rollback source.
+   */
+  async function requireStoppedRollbackSource(context, source) {
+    const { layout } = context;
+    const unit = await inspectFixedUnitFile({
+      fsOps,
+      layout,
+      uid: context.filesystemUid,
+    });
+    await assertLinger(context.uid);
+    const runtime = await observeRuntime(layout, { checkResidentOwner: true });
+    const systemd = await readSystemd(layout);
+    if (
+      unit.state !== 'managed' ||
+      !hasExpectedEffectiveUnit(systemd, layout) ||
+      !isStoppedRollbackSource(systemd, runtime, source)
+    )
+      throw new Error(
+        'Cannot prove the exact unhealthy rollback source remains stopped.',
+      );
+  }
+
+  /**
    * Publish or repair a selector/receipt/unit projection only from references
    * already authorized by the durable activation transition. Either selector
    * or receipt may have reached disk first before a crash.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {Readonly<Record<string, any>>} projection - Desired projection.
+   * @param {LockedActivationRuntime['ledger']} ledger - Same locked work directory.
    * @returns {Promise<void>} - Resolves after exact persistent selection.
    */
-  async function convergePhysicalSelection(context, activation, projection) {
+  async function convergePhysicalSelection(
+    context,
+    activation,
+    projection,
+    ledger,
+  ) {
     const releases = await readProjectionReleases(context, projection);
     const durable = await activation.get({
       appId: context.pair.runtime.appId,
@@ -4700,6 +4738,36 @@ export function createSystemdUserServiceOperator(options = {}) {
       }
     }
 
+    if (durable.transition?.retryTarget) {
+      const { source, target, transitionId } = durable.transition;
+      // A crash can split the selector and receipt writes. Only the original
+      // pair or that pair in the process of being reversed is admissible.
+      if (
+        projection.transitionId !== transitionId ||
+        !hasSameReleaseReference(projection.current, target) ||
+        !hasSameReleaseReference(projection.previous, source) ||
+        !selected ||
+        !releases.previous ||
+        existing?.state !== 'installed' ||
+        !existing.previous ||
+        !(
+          (hasSameReleaseRecord(existing.current, releases.previous) &&
+            hasSameReleaseRecord(existing.previous, releases.current)) ||
+          (hasSameReleaseReference(selected, target) &&
+            hasSameReleaseRecord(existing.current, releases.current) &&
+            hasSameReleaseRecord(existing.previous, releases.previous))
+        )
+      )
+        throw new Error('The unhealthy rollback release pair has changed.');
+      // The earlier stop and controller status may predate a crash or a
+      // long release verification. Recheck at the actual publication point.
+      const { appId } = durable;
+      assertLocalApplicationQuiescent(
+        await inspectLocalApplicationQuiescence({ ledger, appId }),
+      );
+      await requireStoppedRollbackSource(context, source);
+      await activation.assertCanSelect({ appId, transitionId });
+    }
     if (!hasSameReleaseReference(selected, projection.current)) {
       await selectRelease({
         fsOps,
@@ -4847,20 +4915,20 @@ export function createSystemdUserServiceOperator(options = {}) {
       if (!next) break;
       last = next;
       if (last.health === 'healthy') return 'healthy';
-      if (
-        options.guardedRollback &&
-        !isVerifiedUnreadySource(last, installation.current)
-      )
-        throw new Error('Cannot verify the retained rollback source runtime.');
-      // A killed resident cannot clear its durable READY. That can leave a
-      // definitively inactive unit degraded even after auto-restart ends.
-      if (
+      // A transient STOPPING or inconclusive probe is neither a definitive
+      // failure nor a reason to abandon the wait. At timeout the caller
+      // validates the last observation and probes the source independently.
+      const exited =
         last.health === 'failed' ||
         last.health === 'stopped' ||
         ((options.repairInactive || options.guardedRollback) &&
           last.integrity.status === 'verified' &&
           last.systemd.activeState === 'inactive' &&
-          last.systemd.mainPid === 0)
+          last.systemd.mainPid === 0);
+      if (
+        exited &&
+        (!options.guardedRollback ||
+          isVerifiedUnreadySource(last, installation.current))
       ) {
         return 'failed';
       }
@@ -4889,9 +4957,16 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {import('../../lib/db/base.js').DBClient} db - Open fixed control DB.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {() => Promise<void>} suspendControl - Drop this activation's store access before a resident stops or starts.
+   * @param {LockedActivationRuntime['ledger']} ledger - Work directory for selection checks.
    * @returns {Readonly<Record<string, Function>>} - Physical driver methods.
    */
-  function createActivationDriver(context, db, activation, suspendControl) {
+  function createActivationDriver(
+    context,
+    db,
+    activation,
+    suspendControl,
+    ledger,
+  ) {
     const appId = context.pair.runtime.appId;
     const tableName = context.layout.executionLedgerTable;
 
@@ -5036,6 +5111,10 @@ export function createSystemdUserServiceOperator(options = {}) {
       /** @param {Readonly<Record<string, any>>} input - Inactivity proof request. @returns {Promise<void>} - Resolves for inactive service. */
       async proveServiceInactive(input) {
         assertApp(input);
+        if (input.unhealthySource) {
+          await requireStoppedRollbackSource(context, input.unhealthySource);
+          return;
+        }
         const systemd = await refreshExactStaleUnit(
           await readSystemd(context.layout),
         );
@@ -5064,7 +5143,7 @@ export function createSystemdUserServiceOperator(options = {}) {
        */
       async selectRelease(input) {
         assertApp(input);
-        await convergePhysicalSelection(context, activation, input);
+        await convergePhysicalSelection(context, activation, input, ledger);
       },
 
       /**
@@ -5117,9 +5196,48 @@ export function createSystemdUserServiceOperator(options = {}) {
         });
         const before = await observeInstallation(verified.installation, {
           integrity: verified.integrity,
-          guardedRollback: input.guardedRollback,
+          guardedRollback: input.guardedRollback || !!input.unhealthySource,
         });
         if (before.health === 'healthy') return { status: 'healthy' };
+        // A crash after markActivating can precede the very first start.
+        // Until the target publishes its own lifecycle, the old source's
+        // claim still needs both negative probes. A previous start may
+        // already have failed, so allow its exact failed-unit retry here.
+        if (input.unhealthySource) {
+          if (
+            before.integrity.status !== 'verified' ||
+            !before.persistence.bootEnabled ||
+            !canResumeRollbackActivation(
+              before.systemd,
+              before.runtime,
+              input.unhealthySource,
+              input.release,
+            )
+          )
+            throw new Error(
+              'Cannot verify the prior source before rollback startup.',
+            );
+          if (before.systemd.mainPid > 0) {
+            await suspendControl();
+            return {
+              status: await waitForActivationOutcome(
+                verified.installation,
+                verified.integrity,
+              ),
+            };
+          }
+          const authority = await createCoordinatorAuthority({
+            db,
+            tableName,
+          }).get({ appId });
+          if (authority?.status === CoordinatorAuthorityStatus.ACTIVE)
+            throw new Error(
+              'Cannot start the rollback target with held coordinator authority.',
+            );
+          assertLocalApplicationQuiescent(
+            await inspectLocalApplicationQuiescence({ ledger, appId }),
+          );
+        }
         if (
           input.guardedRollback &&
           !isVerifiedUnreadySource(before, input.release)
@@ -5305,7 +5423,13 @@ export function createSystemdUserServiceOperator(options = {}) {
           ],
           now,
         });
-        const driver = createActivationDriver(context, db, activation, suspend);
+        const driver = createActivationDriver(
+          context,
+          db,
+          activation,
+          suspend,
+          ledger,
+        );
         const coordinator = createActivationCoordinator({
           activation,
           ledger,
@@ -6089,11 +6213,11 @@ export function createSystemdUserServiceOperator(options = {}) {
       guardedRollback: unpinned,
     });
     if (
-      stopped.systemd.activeState !== 'inactive' ||
-      (stopped.health !== 'stopped' &&
-        !(
-          stopped.health === 'degraded' && stopped.runtime?.absentResidentOwner
-        )) ||
+      !isStoppedRollbackSource(
+        stopped.systemd,
+        stopped.runtime,
+        current.selected,
+      ) ||
       !isVerifiedUnreadySource(stopped, current.selected)
     )
       throw cause;
@@ -6298,6 +6422,7 @@ export function createSystemdUserServiceOperator(options = {}) {
           const pinned = !paused && admission.revisionId !== null;
           if (
             !matches ||
+            (paused && current.transition?.retryTarget) ||
             (pinned &&
               (admission.revisionId !== current.selected.revisionId ||
                 (!active && admission.revisionId !== target.revisionId)))
@@ -7485,6 +7610,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         retainedAdmission.drain === null &&
         activation?.phase === LocalApplicationActivationPhase.ACTIVE &&
         hasSameReleaseReference(activation.rollbackCandidate, desired);
+      const retryTarget = activation?.transition?.retryTarget === true;
       const snapshot = await readStatusObservationSnapshot(
         context,
         activation,
@@ -7494,7 +7620,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         admission,
         close?.transitionId !== undefined &&
           close.transitionId === activation?.transition?.transitionId,
-        rollbackSource,
+        rollbackSource || (request.retainedTransition && retryTarget),
       );
       const observed = createObservedStatusFromSnapshot(context, snapshot);
       const blocker = classifyStatusSnapshotBlocker(
@@ -7556,6 +7682,7 @@ export function createSystemdUserServiceOperator(options = {}) {
               },
               retainedTransition: {
                 ...(awaitingStart ? { awaitingStart: true } : {}),
+                ...(retryTarget ? { retryTarget: true } : {}),
                 next: retainedTransitionId(activation),
                 pending: activation?.transition?.transitionId ?? null,
                 last: activation?.lastTransition?.transitionId ?? null,

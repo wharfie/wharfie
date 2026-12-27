@@ -240,18 +240,30 @@ work finish before retrying.
 With open, unpinned admission, B can already be running but stuck before
 recording `STARTING`. It may also exit or cycle between `degraded` and
 `starting` as systemd retries. The retained A must support checking this
-startup window. Wharfie waits for B or tries to restart it. After a readiness
-timeout it verifies the installed pair and probes B again. A timeout alone
-does not authorize the switch.
+startup window. Wharfie waits for B or tries to restart it. A brief
+`STOPPING` during a restart loop does not end the wait. After a readiness
+timeout, Wharfie needs a conclusive observation of B, verifies the installed
+pair and probes B again. A timeout alone does not authorize the switch.
 
 If `SIGKILL` left B's coordinator `ACTIVE`, recover it as above **before**
-requesting rollback. Even after release, the old `READY` record and resident
-claim can remain. Wharfie checks that both belong to B and the same session,
-and that neither its liveness nor command endpoint is listening under the
-original account and session root. A live listener or inconclusive probe
-blocks this path. Wharfie checks again after stopping the unit and leaves
-the stale claim for the next resident to reclaim normally. Rollback still
-requires a stopped unit, no unfinished work and no held authority.
+requesting rollback. Even after release, a `STARTING`, `READY` or `STOPPING`
+record and resident claim can remain. Wharfie checks that both belong to B
+and the same session, and that neither its liveness nor command endpoint is
+listening under the original account and session root. A live listener or
+inconclusive probe blocks this path. The next resident reclaims the stale
+claim normally.
+
+Wharfie checks again after stopping B and immediately before selecting A,
+including when `deployment recover` resumes at `QUIESCING` or `QUIESCENT`.
+B must still be stopped with PID zero, no unfinished work and no held
+authority. If B restarts or the checks fail, investigate on the host and
+retry `deployment recover` with the same data root. Recovery keeps the
+pending request and does not stop a replacement process.
+
+After selection (`SELECTED` or `ACTIVATING`), a surviving B listener still
+blocks starting A. If A already started and only the reply was lost, Wharfie
+verifies A's release, resident ownership, PID and health and finishes the
+same request without starting it again.
 
 A pinned revision switch still needs B to run so that it can close admission
 and capture the schedule cursors.
