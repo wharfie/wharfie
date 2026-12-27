@@ -47,6 +47,22 @@ class Refusal(RuntimeError):
     """An operator action code. Only fixed literals, never remote or user input."""
 
 
+def stack_guest_ids(stack):
+    """Require one unambiguous CloudFormation guest authorization parameter."""
+    parameters = stack.get('Parameters')
+    if not isinstance(parameters, list) or not all(isinstance(item, dict) for item in parameters):
+        raise Refusal('invalid-guest-deployment-ids')
+    values = [item.get('ParameterValue') for item in parameters if item.get('ParameterKey') == 'GuestDeploymentIds']
+    if len(values) != 1 or not isinstance(values[0], str):
+        raise Refusal('invalid-guest-deployment-ids')
+    if values[0] == 'UNAUTHORIZED':
+        return []
+    ids = values[0].split(',')
+    if not valid_policy_ids(ids):
+        raise Refusal('invalid-guest-deployment-ids')
+    return ids
+
+
 class AwsError(RuntimeError):
     def __init__(self, service, action, code, provider_code=None):
         super().__init__(service + '/' + action + ' failed (' + str(code) + ')')
@@ -632,11 +648,7 @@ class Operator:
         existing = self.remote_json('gates/' + label + '/approved.json', optional=True)
         self.validate_gate(gate, label, require_fresh=existing is None)
         current = self.stack()
-        parameters = {x['ParameterKey']: x['ParameterValue'] for x in current['Parameters']}
-        parameter = parameters['GuestDeploymentIds']
-        ids = [] if parameter == 'UNAUTHORIZED' else parameter.split(',')
-        if ids and not valid_policy_ids(ids):
-            raise Refusal('invalid-guest-deployment-ids')
+        ids = stack_guest_ids(current)
         selected = gate['deploymentInstanceId']
         if existing is not None:
             for key in ('campaignId', 'runId', 'runSha256', 'previewSha256', 'deploymentInstanceId'):
@@ -743,7 +755,7 @@ class Operator:
         return True
 
     def check_refusal_ownership(self, summary, files):
-        """An IAM update can be pending or complete before any approval file exists."""
+        """Return the IDs explained by this collection, or None without an AWS refusal."""
         rehearsal = summary['runs'].get('rehearsal-aws', {})
         if not (rehearsal.get('neverLaunched') or summary['runs'].get('soak-aws', {}).get('neverLaunched')):
             return
@@ -751,24 +763,24 @@ class Operator:
         pending = self.ownership.get('pendingGuestDeploymentIds', [])
         if any(ids != [] and not valid_policy_ids(ids) for ids in (authorized, pending)):
             raise Refusal('invalid-guest-deployment-ids')
-        ids = set(authorized + pending)
-        if not ids:
-            return
         # Before the first AWS run no guest ID can be explained. Before the
         # full soak, only the exact, retired rehearsal can explain one. Use
         # this collection's hash-checked files, never leftovers from an old one.
+        # Derive this even with empty local lists: the stack can disagree.
+        allowed = set()
         names = [entry['name'] for entry in files if entry['label'] == 'rehearsal-aws']
-        if (rehearsal.get('neverLaunched') or len(ids) != 1 or rehearsal.get('proofExported') is not True
-                or names.count('run.json') != 1 or names.count('retirement.json') != 1):
+        if (not rehearsal.get('neverLaunched') and rehearsal.get('proofExported') is True
+                and names.count('run.json') == 1 and names.count('retirement.json') == 1):
+            directory = self.root / 'collected' / 'rehearsal-aws'
+            run = read_json(directory / 'run.json')
+            retirement = read_json(directory / 'retirement.json')
+            if (isinstance(run, dict) and isinstance(retirement, dict)
+                    and run.get('provider') == 'aws' and run.get('applyAttempted') is True
+                    and valid_deployment_id(run.get('deploymentInstanceId')) and bound_retirement(run, retirement)):
+                allowed.add(run['deploymentInstanceId'])
+        if not set(authorized + pending) <= allowed:
             raise Refusal('conflicting-never-launched-evidence')
-        directory = self.root / 'collected' / 'rehearsal-aws'
-        run = read_json(directory / 'run.json')
-        retirement = read_json(directory / 'retirement.json')
-        if (not isinstance(run, dict) or not isinstance(retirement, dict)
-                or run.get('provider') != 'aws' or run.get('applyAttempted') is not True
-                or not valid_deployment_id(run.get('deploymentInstanceId'))
-                or run.get('deploymentInstanceId') not in ids or not bound_retirement(run, retirement)):
-            raise Refusal('conflicting-never-launched-evidence')
+        return allowed
 
     def collect(self):
         self.verify_operations_files()
@@ -888,15 +900,14 @@ class Operator:
         for entry in collection['files']:
             path = self.root / 'collected' / entry['label'] / entry['name']
             assert path.stat().st_size == entry['size'] and sha256(path) == entry['sha256']
-        self.check_refusal_ownership(summary, collection['files'])
-        self.delete_controller()
+        allowed = self.check_refusal_ownership(summary, collection['files'])
+        self.delete_controller(allowed_guest_ids=allowed)
 
     def abort_setup(self):
         self.verify_operations_files()
         self.identity()
         stack = self.stack()
-        parameters = {x['ParameterKey']: x['ParameterValue'] for x in stack['Parameters']}
-        if parameters.get('GuestDeploymentIds') != 'UNAUTHORIZED':
+        if stack_guest_ids(stack):
             raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
         # The default role genuinely has no EC2 writes. The pinned supervisor
         # cannot start Hetzner until its AWS rehearsal passes, which requires
@@ -911,17 +922,23 @@ class Operator:
         self.save()
         self.delete_controller(allow_setup_failure=True)
 
-    def delete_controller(self, allow_setup_failure=False):
-        stack = self.stack()
+    def delete_controller(self, allow_setup_failure=False, *, allowed_guest_ids=None):
         eligible = {'CREATE_COMPLETE', 'UPDATE_COMPLETE', 'DELETE_FAILED',
                     'DELETE_IN_PROGRESS', 'DELETE_COMPLETE'}
         if allow_setup_failure:
             eligible.add('CREATE_FAILED')
-        if stack['StackStatus'] not in eligible:
-            raise Refusal('controller-stack-not-ready-for-deletion')
-        if allow_setup_failure and {x['ParameterKey']: x['ParameterValue'] for x in
-                                    stack['Parameters']}.get('GuestDeploymentIds') != 'UNAUTHORIZED':
-            raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
+
+        def checked_stack():
+            stack = self.stack()
+            if stack['StackStatus'] not in eligible:
+                raise Refusal('controller-stack-not-ready-for-deletion')
+            if allow_setup_failure and stack_guest_ids(stack):
+                raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
+            if allowed_guest_ids is not None and not set(stack_guest_ids(stack)) <= allowed_guest_ids:
+                raise Refusal('conflicting-never-launched-evidence')
+            return stack
+
+        stack = checked_stack()
         if 'outputs' not in self.ownership or not self.ownership.get('controllerVolumeIds'):
             resources = self.aws('cloudformation', 'describe-stack-resources', {
                 'StackName': self.ownership['stackId']})['StackResources']
@@ -940,6 +957,11 @@ class Operator:
             self.save()
         self.ownership['status'] = 'deletion-requested'
         self.save()
+        # Resource discovery and the durable ownership write may both block.
+        # Reconcile authorization on the exact stack again at dispatch.
+        if (allow_setup_failure or allowed_guest_ids is not None) and stack['StackStatus'] not in (
+                'DELETE_IN_PROGRESS', 'DELETE_COMPLETE'):
+            stack = checked_stack()
         if stack['StackStatus'] not in ('DELETE_IN_PROGRESS', 'DELETE_COMPLETE'):
             try:
                 self.aws('cloudformation', 'delete-stack', {'StackName': self.ownership['stackId'],

@@ -542,7 +542,7 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         operator = self.operator({'rehearsal-aws': self.absent_aws(),
                                   'rehearsal-hetzner': self.never_created_hetzner()})
         operator.teardown()
-        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
 
     def test_manual_inventory_cannot_authorize_teardown_even_with_stale_absent_flag(self):
         outcome = {'status': 'failed', 'proofExported': True, 'manualInventoryRequired': True,

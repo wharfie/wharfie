@@ -225,7 +225,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
             operator.teardown()
         self.assertEqual(ops.read_json(self.root / 'collection.json')['files'], [])
         self.assertEqual(replay.state['status'], 'failed')
-        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=set())
 
     def test_credential_refusal_still_collects_and_audits_the_launched_rehearsal(self):
         self.config.update(controllerIpv4='192.0.2.15', sourceCommit='b' * 40)
@@ -249,11 +249,11 @@ class DiagnosticIsolationTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             operator.collect()
             operator.teardown()
-        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
         (self.root / 'collected' / label / 'retirement.json').unlink()
         with self.assertRaisesRegex(RuntimeError, 'independent-guest-audit-not-absent'):
             operator.teardown()
-        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
 
     def test_any_local_approval_entry_contradicts_a_prelaunch_refusal(self):
         operator = self.refused_soak()
@@ -301,7 +301,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
                             action()
         operator.delete_controller.assert_not_called()
 
-    def test_refused_soak_allows_only_the_hash_listed_aws_rehearsal_id(self):
+    def refused_soak_after_rehearsal(self):
         label = 'rehearsal-aws'
         directory = supervisor.safe_relative_run(label)
         directory.mkdir(parents=True)
@@ -312,13 +312,17 @@ class DiagnosticIsolationTests(unittest.TestCase):
         self.assertEqual(self.campaign.run_one(label)['status'], 'passed')
         operator = self.refused_soak()
         rehearsal = files['run.json']['deploymentInstanceId']
+        return operator, rehearsal
+
+    def test_refused_soak_allows_only_the_hash_listed_aws_rehearsal_id(self):
+        operator, rehearsal = self.refused_soak_after_rehearsal()
         other = 'wsnd1_' + 'A' * 42 + 'E'
         matching = {'guestDeploymentIds': [rehearsal], 'pendingGuestDeploymentIds': [rehearsal]}
         operator.ownership = matching
         with contextlib.redirect_stdout(io.StringIO()):
             operator.collect()
             operator.teardown()
-        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids={rehearsal})
         operator.delete_controller.reset_mock()
         for field in matching:
             for ids in ([other], [rehearsal, other], [rehearsal, rehearsal]):
@@ -336,6 +340,58 @@ class DiagnosticIsolationTests(unittest.TestCase):
         with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
             operator.collect()
         operator.delete_controller.assert_not_called()
+
+    def deletion_fixture(self, operator):
+        """Exercise the real deletion gate, stopping at the first fake delete request."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        del operator.delete_controller
+        operator.ownership.update(stackId='fixture-stack', outputs={}, controllerVolumeIds=['vol-test'])
+        original = operator.aws
+        def aws(service, action, request, **options):
+            if (service, action) == ('cloudformation', 'delete-stack'):
+                raise RuntimeError('fixture-delete-dispatched')
+            return original(service, action, request, **options)
+        operator.aws = Mock(side_effect=aws)
+
+    def stack_with_ids(self, *values):
+        return {'StackStatus': 'UPDATE_COMPLETE', 'Parameters': [
+            {'ParameterKey': 'GuestDeploymentIds', 'ParameterValue': value} for value in values]}
+
+    def test_never_launched_rehearsal_reconciles_stack_even_with_empty_local_ids(self):
+        supervisor.request_stop('signal-SIGTERM', 15)
+        self.assertEqual(self.campaign.run(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        operator = self.campaign_operator()
+        self.deletion_fixture(operator)
+        empty = self.stack_with_ids('UNAUTHORIZED')
+        authorized = self.stack_with_ids('wsnd1_' + 'A' * 43)
+        for stacks in ([authorized], [empty, authorized], [self.stack_with_ids()],
+                       [self.stack_with_ids('UNAUTHORIZED', 'UNAUTHORIZED')],
+                       [self.stack_with_ids('wsnd1_' + 'B' * 43)], [self.stack_with_ids(None)]):
+            with self.subTest(stacks=stacks):
+                operator.stack = Mock(side_effect=stacks)
+                with self.assertRaises(ops.Refusal):
+                    operator.teardown()
+                self.assertFalse(any(call.args[1] == 'delete-stack' for call in operator.aws.call_args_list))
+        operator.stack = Mock(return_value=empty)
+        with self.assertRaisesRegex(RuntimeError, 'fixture-delete-dispatched'):
+            operator.teardown()
+
+    def test_never_launched_soak_checks_stack_against_retired_rehearsal_at_delete(self):
+        operator, rehearsal = self.refused_soak_after_rehearsal()
+        self.deletion_fixture(operator)
+        other = 'wsnd1_' + 'A' * 42 + 'E'
+        matching = self.stack_with_ids(rehearsal)
+        for value in (other, rehearsal + ',' + other):
+            with self.subTest(value=value):
+                operator.stack = Mock(side_effect=[matching, self.stack_with_ids(value)])
+                with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
+                    operator.teardown()
+                self.assertFalse(any(call.args[1] == 'delete-stack' for call in operator.aws.call_args_list))
+        operator.stack = Mock(return_value=matching)
+        with self.assertRaisesRegex(RuntimeError, 'fixture-delete-dispatched'):
+            operator.teardown()
 
     def test_missing_export_needs_exact_uncontradicted_prelaunch_evidence(self):
         operator = self.refused_soak()
@@ -382,7 +438,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
                 self.assertEqual(collection['optionalDiagnosticsUnavailable'],
                     ['soak-aws/diagnostics.tar.gz', 'supervisor-diagnostics.json'])
                 self.assertFalse((self.root / 'collected/soak-aws/diagnostics.tar.gz').exists())
-                operator.delete_controller.assert_called_once_with()
+                operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
 
     def test_present_valid_health_diagnostics_are_hashed(self):
         operator = self.operator_fixture({'campaignId': 'fixture-campaign', 'diskAvailableBytes': 1})
