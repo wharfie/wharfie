@@ -509,14 +509,15 @@ function validateRemoteExecutionOutcome(value) {
     outcome.status !== 'exited' ||
     !Number.isSafeInteger(outcome.exitCode) ||
     outcome.exitCode < 0 ||
-    outcome.exitCode > 255 ||
+    // OpenSSH reserves 255 for its own errors, including a lost reply.
+    outcome.exitCode >= 255 ||
     outcome.signal !== null ||
     outcome.timedOut !== false ||
     !Buffer.isBuffer(outcome.stdout) ||
     !Buffer.isBuffer(outcome.stderr)
   ) {
     throw new Error(
-      'Packaged deployment exec did not observe an exact remote exit.',
+      'Packaged deployment exec did not observe an exact remote exit. The command may still be running or have completed. Check its effects before retrying.',
     );
   }
   return /** @type {import('../../../../runtime/bounded-process.js').BoundedProcessOutcome} */ (

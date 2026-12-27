@@ -854,11 +854,13 @@ describe('docs command surface', () => {
       name: 'inspect',
       options: ['--json'],
     });
-    expectCommandShape(findCommand(packagedCoordinator, 'takeover'), {
+    const packagedTakeover = findCommand(packagedCoordinator, 'takeover');
+    expectCommandShape(packagedTakeover, {
       name: 'takeover',
       options: [
         '--inspection-file',
         '--inspection-stdin',
+        '--drain-guard',
         '--coordinator-id',
         '--request-id',
         '--confirm-authority-replacement',
@@ -866,6 +868,7 @@ describe('docs command surface', () => {
       ],
       requiredOptions: ['--coordinator-id', '--request-id'],
     });
+    expect(packagedTakeover.helpInformation()).not.toContain('--drain-guard');
     const packagedService = findCommand(packagedOperator, 'service');
     expectCommandShape(packagedService, {
       name: 'service',
@@ -886,11 +889,13 @@ describe('docs command surface', () => {
         name: action,
         options:
           action === 'update'
-            ? ['--json', '--drain', '--drain-from']
+            ? ['--json', '--drain', '--drain-from', '--drain-guard']
             : guarded
               ? ['--json', '--retained-transition']
               : ['--json'],
       });
+      if (action === 'update')
+        expect(command.helpInformation()).not.toContain('--drain-guard');
       if (guarded)
         expect(command.helpInformation()).not.toContain(
           '--retained-transition',

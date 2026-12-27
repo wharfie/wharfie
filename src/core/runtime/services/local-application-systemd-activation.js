@@ -53,6 +53,7 @@ const ACTIVATION_METHODS = [
   'replaceInstall',
   'beginChange',
   'markQuiescent',
+  'assertCanSelect',
   'markSelected',
   'markActivating',
   'beginSourceRestore',
@@ -452,11 +453,14 @@ export function createLocalApplicationSystemdActivation(options) {
   /**
    * @param {string} appId - Application.
    * @param {Readonly<Record<string, any>>} current - Current transition state.
-   * @param {Readonly<Record<string, any>>} report - Refusal evidence.
+   * @param {Readonly<import('./local-application-quiescence.js').LocalApplicationQuiescenceReport>} report - Refusal evidence.
    * @param {string} operation - Public operation.
    * @returns {Promise<Readonly<Record<string, any>>>}
    */
   async function retainSource(appId, current, report, operation) {
+    // The unhealthy source was stopped before intent. Newly discovered work
+    // blocks selection; it must not restart a source excluded from restoration.
+    if (current.transition.retryTarget) assertLocalApplicationQuiescent(report);
     const source = current.transition?.source;
     if (!source) {
       return createResult(
@@ -508,6 +512,26 @@ export function createLocalApplicationSystemdActivation(options) {
       'durable-work',
       report,
     );
+  }
+
+  /**
+   * Target-only intent cannot authorize a generic stop. The locked driver
+   * may stop a verified reboot of this projection before proving inactivity.
+   * @param {Readonly<Record<string, any>>} current - Durable transition.
+   */
+  async function ensureStopped(current) {
+    const { appId, transition } = current;
+    if (transition.retryTarget) {
+      await options.stopService(
+        Object.freeze({ appId, unhealthyRollback: current }),
+      );
+      await options.proveServiceInactive(
+        Object.freeze({ appId, unhealthySource: transition.source }),
+      );
+      return;
+    }
+    await options.stopService(Object.freeze({ appId }));
+    await options.proveServiceInactive(Object.freeze({ appId }));
   }
 
   /**
@@ -595,8 +619,7 @@ export function createLocalApplicationSystemdActivation(options) {
           assertLocalApplicationQuiescent(beforeStop);
         }
 
-        await options.stopService(Object.freeze({ appId }));
-        await options.proveServiceInactive(Object.freeze({ appId }));
+        await ensureStopped(current);
 
         if (requiresSourceQuiescence || isFirstInstall) {
           const afterStop = await inspectQuiescence(
@@ -620,8 +643,7 @@ export function createLocalApplicationSystemdActivation(options) {
         // QUIESCENT is the durable service-start barrier. Repeat the physical
         // stop proof after crossing it so a source start that raced the final
         // QUIESCING scan cannot survive the selector mutation.
-        await options.stopService(Object.freeze({ appId }));
-        await options.proveServiceInactive(Object.freeze({ appId }));
+        await ensureStopped(current);
         const previous =
           destination === LocalApplicationActivationDestination.SOURCE
             ? current.rollbackCandidate
@@ -632,6 +654,10 @@ export function createLocalApplicationSystemdActivation(options) {
           previous,
           destination,
           action: current.transition.action,
+          transitionId: current.transition.transitionId,
+        });
+        await activationStore.assertCanSelect({
+          appId,
           transitionId: current.transition.transitionId,
         });
         await options.selectRelease(projection);
@@ -649,8 +675,9 @@ export function createLocalApplicationSystemdActivation(options) {
       if (current.phase === LocalApplicationActivationPhase.SELECTED) {
         // A crash after selector convergence must not trust an earlier
         // inactivity observation. SELECTED still closes service admission.
-        await options.stopService(Object.freeze({ appId }));
-        await options.proveServiceInactive(Object.freeze({ appId }));
+        await ensureStopped(current);
+        if (current.transition.retryTarget)
+          assertLocalApplicationQuiescent(await inspectQuiescence(appId));
         await verifySelectionProjection(createProjectionInput(current));
         await activationStore.markActivating({
           appId,
@@ -663,7 +690,13 @@ export function createLocalApplicationSystemdActivation(options) {
         await verifySelectionProjection(createProjectionInput(current));
         const outcome = normalizeReleaseActivationOutcome(
           await options.activateRelease(
-            Object.freeze({ appId, release: current.desired }),
+            Object.freeze({
+              appId,
+              release: current.desired,
+              ...(current.transition.retryTarget
+                ? { unhealthySource: current.transition.source }
+                : {}),
+            }),
           ),
           appId,
         );
@@ -679,7 +712,8 @@ export function createLocalApplicationSystemdActivation(options) {
         }
         if (
           destination === LocalApplicationActivationDestination.TARGET &&
-          current.transition.source !== null
+          current.transition.source !== null &&
+          !current.transition.retryTarget
         ) {
           await activationStore.beginSourceRestore({
             appId,

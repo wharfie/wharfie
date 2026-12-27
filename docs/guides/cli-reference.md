@@ -819,6 +819,9 @@ use that same value for every foreground and service-management invocation,
 and the generated unit pins it for the resident. Retired per-store overrides
 are rejected for every packaged invocation, even when `WHARFIE_DATA_ROOT` is
 unset. Wharfie does not automatically migrate a legacy split-store layout.
+`service stop` and `service uninstall` clear a lingering systemd failure
+only on the exact managed unit with no main process, then check inactivity
+again. That cleanup does not replace a retained coordinator.
 Uninstall disables the unit and removes the executable selector while preserving
 immutable releases, ledger data, payloads, and application state. It retains
 both an installation identity tombstone and
@@ -1538,6 +1541,11 @@ inspect an older journal-bound deployment.
 
 For a busy guest, see [graceful updates](graceful-updates.md) for
 `deployment update --drain` and the recovery commands.
+During a pending drain, `deployment coordinator takeover` requires a
+guard-capable installed source, including for legacy journals.
+`service status --retained-transition` alone is insufficient. If the source
+rejects the guard, preserve the journal and follow the
+[pending-drain recovery procedure](remote-recovery.md#recover-a-source-killed-during-a-pending-drain).
 
 Invoke `deployment update` through the new SEA. Its authenticated embedded
 Linux payload is the only new release authority; provider, placement, machine,
@@ -1549,6 +1557,10 @@ unresolved transition. `deployment exec` runs only the committed current
 artifact and fails closed if the guest advanced before local settlement. Its
 argv may be ordinary application arguments or the artifact's reserved
 `wharfie ...` operator namespace; it is not a remote shell.
+It relays confirmed exit statuses 0–254. SSH also uses 255 for transport
+failure, so even a genuine application exit 255 is treated as unconfirmed:
+the controller exits 1 and withholds partial output. Inspect the run and
+any external effects before retrying a command that may have executed.
 
 `deployment rollback` selects the one prior release retained by a settled
 deployment. It verifies that release on the pinned guest without a local copy

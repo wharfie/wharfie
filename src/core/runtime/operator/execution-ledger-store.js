@@ -9,6 +9,10 @@ import {
   createCoordinatorAuthority,
 } from '../../lib/db/tables/coordinator-authority.js';
 import { createLedgerServiceOwnership } from '../../lib/db/tables/ledger-service-lifecycle.js';
+import {
+  getLocalApplicationServiceStartFence,
+  getLocalApplicationWriterFence,
+} from '../../lib/db/tables/local-application-activation.js';
 import { createLocalExecutionPayloadStore } from '../../lib/payload-store/local.js';
 import { assertReplicatedExecutionPayloadStore } from '../../lib/payload-store/replicated.js';
 import {
@@ -551,7 +555,7 @@ export async function withExecutionLedger(handler, options = {}) {
  * perspective; every earlier or concurrent mutation was still fenced in the
  * same durable transaction.
  * @template T
- * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean}, predecessor?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
+ * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean, adapterName?: string}, residentRelease?: {revisionId: string, artifactId?: string}, predecessor?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
  * @returns {Promise<T>} - Handler result after graceful authority release.
  */
 export async function withExecutionLedgerCoordinatorAuthority(options) {
@@ -576,9 +580,24 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
     );
   }
 
+  const { db, tableName } = options.context;
+  let acquisitionFence;
+  if (options.context.adapterName === 'lmdb') {
+    // A resident may have paused since publishing STARTING. Only the
+    // exact selected service can enter ACTIVATING, never a delayed A.
+    const control = { db, tableName, appId: options.appId };
+    acquisitionFence = options.residentRelease
+      ? await getLocalApplicationServiceStartFence({
+          ...control,
+          revisionId: options.residentRelease.revisionId,
+          artifactId: options.residentRelease.artifactId,
+        })
+      : await getLocalApplicationWriterFence({ ...control, resident: false });
+  }
   const authorityStore = createCoordinatorAuthority({
-    db: options.context.db,
-    tableName: options.context.tableName,
+    db,
+    tableName,
+    acquisitionFence,
   });
   const predecessor = options.predecessor;
   let acquisition;

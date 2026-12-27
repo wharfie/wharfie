@@ -48,7 +48,13 @@ import {
   inspectArtifactBytes,
 } from '../packaged-artifact.js';
 import { LEGACY_PACKAGED_STORAGE_ENVIRONMENT_VARIABLES } from '../packaged-app-storage.js';
-import { probeLocalServiceSession } from '../local-service-session.js';
+import {
+  getLocalServiceSessionPrincipalId,
+  getLocalServiceSessionScopeId,
+  localSessionEndpointsAbsent,
+  probeLocalServiceSession,
+  probeLocalServiceSessionEndpoints,
+} from '../local-service-session.js';
 import {
   LinuxAbstractOperationLockBusyError,
   acquireLinuxAbstractOperationLock,
@@ -56,10 +62,15 @@ import {
 import { readEmbeddedRevisionRuntimePair } from '../../resources/builds/lib/revision-runtime-assets.js';
 import { getBuildTargetId } from '../build-target.js';
 import {
+  canResumeRollbackActivation,
+  canStopReadyRollbackSource,
+  canStopRestartedRollbackUnit,
   createSystemdUserServiceInstallation,
   createSystemdUserServiceLayout,
   createSystemdUserServiceRelease,
   createSystemdUserServiceUnit,
+  isPreLifecycleSource,
+  isStoppedRollbackSource,
   parseSystemdUserServiceStatus,
   validateSystemdUserServiceInstallation,
   validateSystemdUserServiceRelease,
@@ -72,6 +83,12 @@ import {
   parseSystemdUserServiceReleasePruneTombstoneName,
 } from './systemd-user-service-release-prune.js';
 import { createLocalApplicationSystemdActivation } from './local-application-systemd-activation.js';
+import {
+  absentManualOwner,
+  localOwnerAbsent,
+  managedClose,
+  validateDrainGuard,
+} from './systemd-drain-fence.js';
 import {
   ServiceDrainRefusedError,
   drainSystemdService,
@@ -374,6 +391,9 @@ function createActiveReinstallRecoveryRequiredError(
   });
   return failure;
 }
+
+/** A verified release actually failed its start, distinct from a failed probe. */
+class RetainedReleaseStartFailedError extends Error {}
 
 /**
  * Refuse desired-target convergence across an in-flight rollback. Only the
@@ -2291,7 +2311,7 @@ function assertSameLayout(expected, actual) {
 /**
  * Build a redacted runtime observation from lifecycle, ownership, and the
  * process-held liveness endpoint.
- * @param {{layout: Readonly<Record<string, string>>, appId: string, createDB?: typeof createControlDBClient, probeSession?: typeof probeLocalServiceSession, fsOps?: typeof fsp}} options - Observation inputs.
+ * @param {{layout: Readonly<Record<string, string>>, appId: string, createDB?: typeof createControlDBClient, probeSession?: typeof probeLocalServiceSession, fsOps?: typeof fsp, checkManualOwner?: boolean, checkResidentOwner?: boolean, rollbackBoundary?: boolean}} options - Observation inputs.
  * @returns {Promise<Readonly<Record<string, any>> | null>} - Runtime state when durable control state exists.
  */
 async function readRuntimeState(options) {
@@ -2302,12 +2322,15 @@ async function readRuntimeState(options) {
       return Object.freeze({ status: 'UNAVAILABLE', session: 'unknown' });
     }
   } catch (error) {
-    if (hasCode(error, 'ENOENT')) return null;
+    if (!options.rollbackBoundary && hasCode(error, 'ENOENT')) return null;
     throw error;
   }
   const createDB = options.createDB || createControlDBClient;
   const probeSession = options.probeSession || probeLocalServiceSession;
   let db;
+  let observation;
+  let abandoned;
+  let stoppedSession;
   try {
     db = await createDB('lmdb', {
       path: options.layout.controlPath,
@@ -2328,6 +2351,8 @@ async function readRuntimeState(options) {
     ]);
     let session = 'absent';
     let processId;
+    let absentClaim;
+    let absentResidentOwner = false;
     if (ownership?.ownerKind === LedgerServiceOwnerKind.RESIDENT) {
       const observed = await probeSession({
         serviceId,
@@ -2336,11 +2361,66 @@ async function readRuntimeState(options) {
       });
       session = observed.status;
       processId = observed.processId;
+      // SIGKILL leaves lifecycle and ownership intact even after a coordinator
+      // takeover. Neither that release nor a missing liveness socket alone
+      // proves this process absent. Recheck the claim after probing both.
+      if (
+        options.checkResidentOwner &&
+        session === 'absent' &&
+        processId === undefined &&
+        lifecycle &&
+        ['STARTING', 'READY', 'STOPPING'].includes(lifecycle.status) &&
+        lifecycle.sessionId === ownership.sessionId &&
+        (await localOwnerAbsent(ownership, options.layout.sessionPath))
+      ) {
+        const authority = await createCoordinatorAuthority({
+          db,
+          tableName: options.layout.executionLedgerTable,
+        }).get({ appId: options.appId });
+        const current = await ownershipStore.getOwnership({ serviceId });
+        absentResidentOwner =
+          authority?.status === CoordinatorAuthorityStatus.RELEASED &&
+          current !== null &&
+          current.sessionId === ownership.sessionId &&
+          current.generation === ownership.generation;
+      }
     } else if (ownership) {
       session = 'manual';
+      if (
+        options.checkManualOwner &&
+        lifecycle?.status === LedgerServiceLifecycleStatus.STOPPED &&
+        lifecycle.sessionId !== ownership.sessionId
+      )
+        absentClaim = await absentManualOwner(
+          ownership,
+          options.layout.sessionPath,
+        );
+    } else if (
+      options.checkResidentOwner &&
+      lifecycle?.status === LedgerServiceLifecycleStatus.STOPPED
+    ) {
+      // A graceful stop releases the claim before closing the session.
+      // The lifecycle retains its exact ID even after a lost stop reply.
+      stoppedSession = {
+        serviceId,
+        sessionId: lifecycle.sessionId,
+        sessionRoot: options.layout.sessionPath,
+      };
+    }
+    if (options.rollbackBoundary) {
+      // The activation driver dropped its store access before this read.
+      // Recheck authority even for a clean shutdown or an empty lifecycle.
+      if (!ownership) {
+        const authority = await createCoordinatorAuthority({
+          db,
+          tableName: options.layout.executionLedgerTable,
+        }).get({ appId: options.appId });
+        if (authority?.status === CoordinatorAuthorityStatus.ACTIVE)
+          throw new Error('Coordinator authority changed during rollback.');
+      } else if (absentResidentOwner) abandoned = ownership;
     }
     if (!lifecycle && !ownership) return null;
-    return Object.freeze({
+    observation = Object.freeze({
       status: lifecycle?.status || 'UNKNOWN',
       artifactId: lifecycle?.artifactId,
       revisionId: lifecycle?.revisionId,
@@ -2348,6 +2428,8 @@ async function readRuntimeState(options) {
       ownerKind: ownership?.ownerKind,
       ownerGeneration: ownership?.generation,
       session,
+      ...(absentClaim ? { absentManualOwner: absentClaim } : {}),
+      ...(absentResidentOwner ? { absentResidentOwner: true } : {}),
       ...(processId === undefined ? {} : { processId }),
       currentOwner:
         lifecycle?.sessionId !== undefined &&
@@ -2356,6 +2438,15 @@ async function readRuntimeState(options) {
   } finally {
     await db?.close?.();
   }
+  // Closing access can itself wait on a store host. This last veto uses the
+  // exact claim checked above, without exposing its session ID in status.
+  if (
+    (abandoned &&
+      !(await localOwnerAbsent(abandoned, options.layout.sessionPath))) ||
+    (stoppedSession && !(await localSessionEndpointsAbsent(stoppedSession)))
+  )
+    throw new Error('Cannot confirm both resident endpoints are absent.');
+  return observation;
 }
 
 /**
@@ -2413,6 +2504,37 @@ function classifyHealth(
 }
 
 /**
+ * Type=exec can be running before the first STARTING write, or waiting
+ * between attempts. Both must be distinguished from a failed observation,
+ * a different writer, and an unverified projection.
+ * @param {Readonly<Record<string, any>>} status - One internal readiness probe.
+ * @param {Readonly<Record<string, any>>} source - Exact selected release.
+ * @returns {boolean} - Whether the probe positively identifies an unready source.
+ */
+function isVerifiedUnreadySource(status, source) {
+  const { integrity, persistence, systemd, runtime } = status;
+  if (
+    integrity.status !== 'verified' ||
+    !hasSameReleaseReference(integrity, source) ||
+    !persistence.bootEnabled
+  )
+    return false;
+  if (runtime?.session !== 'active')
+    return isPreLifecycleSource(systemd, runtime, source);
+  return (
+    status.health === 'starting' &&
+    systemd.activeState === 'active' &&
+    systemd.subState === 'running' &&
+    systemd.mainPid > 0 &&
+    hasSameReleaseReference(runtime, source) &&
+    runtime.status === LedgerServiceLifecycleStatus.STARTING &&
+    runtime.ownerKind === LedgerServiceOwnerKind.RESIDENT &&
+    runtime.currentOwner === true &&
+    runtime.processId === systemd.mainPid
+  );
+}
+
+/**
  * Refuse service management unless the resident layout and every explicit
  * override agree with the active packaged storage authority. This turns a
  * silent split-ledger failure into an actionable boundary error.
@@ -2464,7 +2586,7 @@ function assertSharedPackagedStorage(layout, packagedStorage, environment) {
  * Create the packaged Linux systemd user-service operator. Construction is
  * side-effect free; every method resolves embedded identity lazily.
  * @param {Record<string, any>} [options] - Testable host adapters and roots.
- * @returns {Readonly<{install: () => Promise<Record<string, any>>, converge: (guard?: {retainedTransition?: string}) => Promise<Record<string, any>>, update: (input?: {drain?: boolean, fromArtifactId?: string}) => Promise<Record<string, any>>, rollback: () => Promise<Record<string, any>>, recover: () => Promise<Record<string, any>>, prune: () => Promise<Record<string, any>>, purge: (input?: {confirmation?: string}) => Promise<Record<string, any>>, start: () => Promise<Record<string, any>>, stop: () => Promise<Record<string, any>>, restart: () => Promise<Record<string, any>>, status: (options?: {retainedTransition?: boolean}) => Promise<Record<string, any>>, uninstall: () => Promise<Record<string, any>>}>} - Service operations.
+ * @returns {Readonly<{install: () => Promise<Record<string, any>>, converge: (guard?: {retainedTransition?: string}) => Promise<Record<string, any>>, update: (input?: {drain?: boolean, fromArtifactId?: string, drainGuard?:unknown}) => Promise<Record<string, any>>, rollback: () => Promise<Record<string, any>>, recover: () => Promise<Record<string, any>>, prune: () => Promise<Record<string, any>>, purge: (input?: {confirmation?: string}) => Promise<Record<string, any>>, start: () => Promise<Record<string, any>>, stop: () => Promise<Record<string, any>>, restart: () => Promise<Record<string, any>>, status: (options?: {retainedTransition?: boolean}) => Promise<Record<string, any>>, withLockedStatus:(request:{retainedTransition?:boolean},handler:(status:Record<string,any>)=>Promise<Record<string,any>>)=>Promise<Record<string,any>>, uninstall: () => Promise<Record<string, any>>}>} - Service operations.
  */
 export function createSystemdUserServiceOperator(options = {}) {
   const platform = options.platform || process.platform;
@@ -3007,8 +3129,28 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * @param {Readonly<Record<string, string>>} layout - Original local namespace.
+   * @param {{checkResidentOwner?: boolean, checkManualOwner?: boolean, rollbackBoundary?: boolean}} checks - Additional endpoint proofs.
+   * @returns {ReturnType<typeof readRuntimeState>} - Redacted local observation.
+   */
+  function observeRuntime(layout, checks) {
+    return (options.readRuntimeState || readRuntimeState)({
+      layout,
+      appId: layout.appId,
+      fsOps,
+      ...checks,
+      ...(options.createControlDBClient
+        ? { createDB: options.createControlDBClient }
+        : {}),
+      ...(options.probeLocalServiceSession
+        ? { probeSession: options.probeLocalServiceSession }
+        : {}),
+    });
+  }
+
+  /**
    * @param {Readonly<Record<string, any>>} installation - Installed state.
-   * @param {{tolerateSystemdFailure?: boolean, integrity?: Readonly<Record<string, any>>, deadline?: number}} [observationOptions] - Status-only degradation policy.
+   * @param {{tolerateSystemdFailure?: boolean, integrity?: Readonly<Record<string, any>>, deadline?: number, guardedRollback?: boolean}} [observationOptions] - Probe policy.
    * @returns {Promise<Record<string, any>>} - Redacted status.
    */
   async function observeInstallation(installation, observationOptions = {}) {
@@ -3067,16 +3209,8 @@ export function createSystemdUserServiceOperator(options = {}) {
       runtime = Object.freeze({ status: 'UNAVAILABLE', session: 'unknown' });
     } else {
       try {
-        runtime = await (options.readRuntimeState || readRuntimeState)({
-          layout: installation.layout,
-          appId: installation.appId,
-          fsOps,
-          ...(options.createControlDBClient
-            ? { createDB: options.createControlDBClient }
-            : {}),
-          ...(options.probeLocalServiceSession
-            ? { probeSession: options.probeLocalServiceSession }
-            : {}),
+        runtime = await observeRuntime(installation.layout, {
+          checkResidentOwner: observationOptions.guardedRollback,
         });
       } catch {
         runtime = Object.freeze({ status: 'UNAVAILABLE', session: 'unknown' });
@@ -3139,6 +3273,40 @@ export function createSystemdUserServiceOperator(options = {}) {
    */
   function hasSameReleaseRecord(left, right) {
     return JSON.stringify(left) === JSON.stringify(right);
+  }
+
+  /**
+   * Publication renames the selector first, then the receipt. Before the
+   * SELECTED commit, either rename can already be durable. Compare full
+   * immutable records, not just membership in the authorized release set.
+   * @param {Readonly<Record<string, any>> | null} installation - Validated receipt.
+   * @param {Readonly<Record<string, any>> | null} selected - Verified physical selector.
+   * @param {Readonly<Record<string, any>>} source - Verified original B.
+   * @param {Readonly<Record<string, any>>} target - Verified retained A.
+   * @returns {'source'|'selector'|'receipt'|null} - Last verified publication step.
+   */
+  function rollbackPublication(installation, selected, source, target) {
+    if (
+      installation?.state !== 'installed' ||
+      !installation.previous ||
+      !selected
+    )
+      return null;
+    const atTarget = hasSameReleaseRecord(selected, target);
+    if (
+      hasSameReleaseRecord(installation.current, source) &&
+      hasSameReleaseRecord(installation.previous, target)
+    ) {
+      if (atTarget) return 'selector';
+      if (hasSameReleaseRecord(selected, source)) return 'source';
+    }
+    if (
+      atTarget &&
+      hasSameReleaseRecord(installation.current, target) &&
+      hasSameReleaseRecord(installation.previous, source)
+    )
+      return 'receipt';
+    return null;
   }
 
   /**
@@ -3269,6 +3437,8 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {Readonly<Record<string, any>> | null} marker - Uninstall marker.
    * @param {Readonly<{artifactId: string, revisionId: string}>} desired - Invoking SEA identity.
    * @param {import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null} [admission] - Durable admission barrier.
+   * @param {boolean} [checkManualOwner] - Include local owner proof for a retained managed drain.
+   * @param {boolean} [checkResidentOwner] - Check a killed resident on retained rollback preflight.
    * @returns {Promise<Readonly<Record<string, any>>>} - Coherent read-only snapshot.
    */
   async function readStatusObservationSnapshot(
@@ -3278,6 +3448,8 @@ export function createSystemdUserServiceOperator(options = {}) {
     marker,
     desired,
     admission = null,
+    checkManualOwner = false,
+    checkResidentOwner = false,
   ) {
     const unitFile = await inspectFixedUnitFile({
       fsOps,
@@ -3310,16 +3482,15 @@ export function createSystemdUserServiceOperator(options = {}) {
     let runtimeAvailable = true;
     if (stateRoots.controlExists) {
       try {
-        runtime = await (options.readRuntimeState || readRuntimeState)({
-          layout: context.layout,
-          appId: context.pair.runtime.appId,
-          fsOps,
-          ...(options.createControlDBClient
-            ? { createDB: options.createControlDBClient }
-            : {}),
-          ...(options.probeLocalServiceSession
-            ? { probeSession: options.probeLocalServiceSession }
-            : {}),
+        runtime = await observeRuntime(context.layout, {
+          checkResidentOwner,
+          checkManualOwner:
+            checkManualOwner &&
+            activation?.phase === LocalApplicationActivationPhase.QUIESCENT &&
+            admission?.state === 'CLOSED' &&
+            systemd.activeState === 'inactive' &&
+            systemd.subState === 'dead' &&
+            systemd.mainPid === 0,
         });
       } catch {
         runtimeAvailable = false;
@@ -3561,10 +3732,12 @@ export function createSystemdUserServiceOperator(options = {}) {
     );
   }
 
+  /** @typedef {'conflict'|'unknown'|'pre-lifecycle'|null} StatusBlocker */
+
   /**
    * @param {Readonly<Record<string, any>>} snapshot - Status snapshot.
    * @param {Readonly<Record<string, any>>[]} authority - Activation authority.
-   * @returns {'conflict'|'unknown'|null} - Global blocker.
+   * @returns {StatusBlocker} - Global blocker.
    */
   function classifyStatusSnapshotBlocker(snapshot, authority) {
     if (snapshot.marker !== null) return 'conflict';
@@ -3661,6 +3834,12 @@ export function createSystemdUserServiceOperator(options = {}) {
     const runtime = snapshot.runtime;
     const managerHasLiveProcess =
       systemd.mainPid > 0 || systemd.activeState === 'active';
+    if (
+      snapshot.activation?.selected &&
+      (managerHasLiveProcess || runtime?.absentResidentOwner) &&
+      isPreLifecycleSource(systemd, runtime, snapshot.activation.selected)
+    )
+      return 'pre-lifecycle';
     if (runtime === null) return managerHasLiveProcess ? 'conflict' : null;
     if (
       runtime.status === 'UNKNOWN' ||
@@ -3753,6 +3932,61 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Only a target-only QUIESCENT rollback may have its physical selector
+   * ahead of the durable selection. This is stop evidence, never health or
+   * ordinary convergence authority.
+   * @param {Readonly<Record<string, any>>} snapshot - Locked observation.
+   * @returns {'source'|'selector'|'receipt'|null} - Verified publication step.
+   */
+  function quiescentRollbackPublication(snapshot) {
+    const { activation, systemd, selected } = snapshot;
+    if (
+      activation?.phase !== LocalApplicationActivationPhase.QUIESCENT ||
+      !activation.transition?.retryTarget ||
+      !hasSameReleaseReference(
+        activation.selected,
+        activation.transition.source,
+      ) ||
+      !hasSameReleaseReference(
+        snapshot.desired,
+        activation.transition.target,
+      ) ||
+      snapshot.marker !== null ||
+      selected.state !== 'verified' ||
+      snapshot.stateRoots.state !== 'managed' ||
+      snapshot.unitFile.state !== 'managed' ||
+      snapshot.manager.state !== 'available' ||
+      !snapshot.manager.includesFixedPath ||
+      !hasExpectedEffectiveUnit(systemd, snapshot.layout) ||
+      systemd.unitFileState !== 'enabled' ||
+      snapshot.linger !== true ||
+      !snapshot.runtimeAvailable ||
+      !isPreLifecycleSource(
+        systemd,
+        snapshot.runtime,
+        activation.transition.source,
+      )
+    )
+      return null;
+    const source = getReleaseObservation(
+      snapshot,
+      activation.transition.source,
+    );
+    const target = getReleaseObservation(
+      snapshot,
+      activation.transition.target,
+    );
+    if (source?.state !== 'verified' || target?.state !== 'verified')
+      return null;
+    return rollbackPublication(
+      snapshot.installation,
+      selected.release,
+      source.release,
+      target.release,
+    );
+  }
+
+  /**
    * ACTIVE repair accepts absence for receipt and selector, but every present
    * component must already be the exact durable selected/rollback projection.
    * @param {Readonly<Record<string, any>>} snapshot - Status snapshot.
@@ -3781,9 +4015,10 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>}} context - App context.
    * @param {Readonly<Record<string, any>>} snapshot - Coherent raw snapshot.
+   * @param {StatusBlocker} blocker - Shared physical and ownership decision.
    * @returns {Readonly<Record<string, any>>} - Exact V1 convergence proof.
    */
-  function createDesiredConvergenceStatus(context, snapshot) {
+  function createDesiredConvergenceStatus(context, snapshot, blocker) {
     /**
      * @param {'authorized'|'conflict'|'unknown'} disposition - Decision.
      * @param {'physical-absence'|'durable-install'|'durable-change'|'durable-active'|null} [basis] - Authority basis.
@@ -3801,8 +4036,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       });
 
     const activation = snapshot.activation;
-    const authority = getActivationAuthority(activation);
-    const blocker = classifyStatusSnapshotBlocker(snapshot, authority);
+    if (blocker === 'pre-lifecycle') return decision('conflict');
     if (blocker !== null) return decision(blocker);
     if (!snapshot.manager.includesFixedPath) return decision('unknown');
 
@@ -3909,6 +4143,26 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * A poll can start just before the deadline and exhaust its remaining
+   * budget inside systemctl. Keep the last complete observation in that
+   * case; earlier failures and failures before any observation still surface.
+   * @template T
+   * @param {number} deadline - Overall monotonic deadline.
+   * @param {boolean} observed - Whether a previous poll completed.
+   * @param {() => Promise<T>} read - Bounded status query.
+   * @returns {Promise<T | undefined>} - Complete result, or an expired poll.
+   */
+  async function pollObservation(deadline, observed, read) {
+    if (observed && monotonicNow() >= deadline) return;
+    try {
+      return await read();
+    } catch (error) {
+      if (observed && monotonicNow() >= deadline) return;
+      throw error;
+    }
+  }
+
+  /**
    * @param {Readonly<Record<string, any>>} installation - Installed state.
    * @param {'healthy'|'stopped'} expected - Required health.
    * @param {number} timeoutMs - Bound.
@@ -3918,9 +4172,14 @@ export function createSystemdUserServiceOperator(options = {}) {
   async function waitForHealth(installation, expected, timeoutMs, integrity) {
     const attempts = Math.ceil(timeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + timeoutMs;
+    /** @type {Record<string, any> | undefined} */
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      last = await observeInstallation(installation, { integrity, deadline });
+      const next = await pollObservation(deadline, !!last, () =>
+        observeInstallation(installation, { integrity, deadline }),
+      );
+      if (!next) break;
+      last = next;
       if (last.health === expected) return last;
       const remaining = deadline - monotonicNow();
       if (remaining <= 0) break;
@@ -3946,17 +4205,49 @@ export function createSystemdUserServiceOperator(options = {}) {
    * must not prevent a data-preserving stop or uninstall from converging.
    * @param {Readonly<Record<string, any>>} installation - Installed state.
    * @param {number} timeoutMs - Bound.
+   * @param {boolean} [resetFailure] - Stop/disable can leave a failed unit failed.
    * @returns {Promise<Readonly<Record<string, any>>>} - Inactive manager state.
    */
-  async function waitForSystemdInactive(installation, timeoutMs) {
+  async function waitForSystemdInactive(
+    installation,
+    timeoutMs,
+    resetFailure = false,
+  ) {
     const attempts = Math.ceil(timeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + timeoutMs;
+    /** @type {Readonly<Record<string, any>> | undefined} */
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      last = await readSystemd(
-        installation.layout,
-        remainingCommandTime(deadline),
+      const next = await pollObservation(deadline, !!last, () =>
+        readSystemd(installation.layout, remainingCommandTime(deadline)),
       );
+      if (!next) break;
+      last = next;
+      if (resetFailure && last.activeState === 'failed') {
+        const { layout } = installation;
+        if (
+          !hasExpectedEffectiveUnit(last, layout) ||
+          last.mainPid !== 0 ||
+          (
+            await inspectFixedUnitFile({
+              fsOps,
+              layout,
+              uid: Number(getFilesystemUid()),
+            })
+          ).state !== 'managed'
+        ) {
+          throw new Error(
+            'Cannot reset failure without the exact stopped managed unit.',
+          );
+        }
+        resetFailure = false;
+        await systemctl(['reset-failed', layout.unitName]);
+        const afterReset = await pollObservation(deadline, true, () =>
+          readSystemd(layout, remainingCommandTime(deadline)),
+        );
+        if (!afterReset) break;
+        last = afterReset;
+      }
       if (last.activeState === 'inactive') return last;
       const remaining = deadline - monotonicNow();
       if (remaining <= 0) break;
@@ -4262,12 +4553,126 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * A pin is compatible only when both artifacts share that revision.
+   * @param {Readonly<Record<string, any>>} admission - Current admission.
+   * @param {Readonly<Record<string, any>>} source - Original B.
+   * @param {Readonly<Record<string, any>>} target - Retained A.
+   * @returns {boolean} - Whether rollback may proceed.
+   */
+  function rollbackAdmissionOpen(admission, source, target) {
+    return (
+      admission.state === 'OPEN' &&
+      admission.drain === null &&
+      (admission.revisionId === null ||
+        (admission.revisionId === source.revisionId &&
+          admission.revisionId === target.revisionId))
+    );
+  }
+
+  /** @typedef {Readonly<{sessionId:string, authorityId:string, admissionVersion:number, generation:number}>} ReadyRollbackResident */
+
+  /**
+   * A legacy B may have reached READY during QUIESCING. Verify the actual
+   * owner, not just its redacted status. Only the original ACQUIRE can
+   * identify the resident's epoch; a takeover can reuse its coordinator ID.
+   * @param {Readonly<Record<string, string>>} layout - Service namespace.
+   * @param {Readonly<Record<string, any>>} pending - Target-only rollback.
+   * @param {Readonly<Record<string, any>>} systemd - Running unit.
+   * @param {Readonly<Record<string, any>> | null} runtime - Observed lifecycle.
+   * @returns {Promise<ReadyRollbackResident | null>} - Private stop evidence.
+   */
+  async function readyRollbackResident(layout, pending, systemd, runtime) {
+    if (
+      !pending.transition?.retryTarget ||
+      !runtime ||
+      !canStopReadyRollbackSource(
+        pending.phase,
+        systemd,
+        runtime,
+        pending.transition.source,
+      )
+    )
+      return null;
+    const { source, target, transitionId } = pending.transition;
+    const { appId, sessionPath: sessionRoot } = layout;
+    const serviceId = createLedgerServiceId({ appId });
+    const db = await createControlDB('lmdb', {
+      path: layout.controlPath,
+      readOnly: true,
+    });
+    const proof = await withOpenControlDB(db, async () => {
+      const control = { db, tableName: layout.executionLedgerTable };
+      const coordinator = createCoordinatorAuthority(control);
+      const owner = await createLedgerServiceOwnership(control).getOwnership({
+        serviceId,
+      });
+      const lifecycle = await createLedgerServiceLifecycle(control).get({
+        serviceId,
+      });
+      const authority = await coordinator.get({ appId });
+      if (
+        owner?.ownerKind !== LedgerServiceOwnerKind.RESIDENT ||
+        owner.scopeId !== getLocalServiceSessionScopeId({ sessionRoot }) ||
+        owner.principalId !== getLocalServiceSessionPrincipalId() ||
+        owner.generation !== runtime.ownerGeneration ||
+        lifecycle?.status !== LedgerServiceLifecycleStatus.READY ||
+        lifecycle.sessionId !== owner.sessionId ||
+        lifecycle.generation !== runtime.generation ||
+        !hasSameReleaseReference(lifecycle, source) ||
+        authority?.status !== CoordinatorAuthorityStatus.ACTIVE ||
+        authority.coordinatorId !== owner.sessionId
+      )
+        return null;
+      // Replay the resident's original request on the read-only handle,
+      // not a successor's acquisitionRequestId (even for the same ID).
+      const acquired = await coordinator.acquire({
+        appId,
+        coordinatorId: owner.sessionId,
+        requestId: `coordinator-authority:acquire:${owner.sessionId}`,
+      });
+      const activation = await createActivationStore(control).get({ appId });
+      const admission = await readAdmission(control, appId);
+      if (
+        acquired.applied ||
+        acquired.authority.authorityId !== authority.authorityId ||
+        activation?.phase !== LocalApplicationActivationPhase.QUIESCING ||
+        !activation.transition?.retryTarget ||
+        activation.transition.transitionId !== transitionId ||
+        activation.recordVersion !== pending.recordVersion ||
+        !hasSameReleaseReference(activation.selected, source) ||
+        !hasSameReleaseReference(activation.desired, target) ||
+        !rollbackAdmissionOpen(admission, source, target)
+      )
+        return null;
+      return {
+        sessionId: owner.sessionId,
+        authorityId: authority.authorityId,
+        admissionVersion: admission.version,
+        generation: lifecycle.generation,
+      };
+    });
+    if (!proof) return null;
+    // The store host can take time to disconnect. Probe again afterwards.
+    const [session, command] = await probeLocalServiceSessionEndpoints({
+      serviceId,
+      sessionRoot,
+      sessionId: proof.sessionId,
+    });
+    return session.status === 'active' &&
+      session.processId === systemd.mainPid &&
+      command.status === 'active'
+      ? proof
+      : null;
+  }
+
+  /**
    * Read both durable activation state and the app-scoped admission barrier
    * from one read-only control-store handle.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, filesystemUid: number}} context - App context.
-   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null}>>} Control snapshot.
+   * @param {boolean} [includeDrain] - Prove the prior managed watermark.
+   * @returns {Promise<Readonly<{activation: Readonly<Record<string, any>> | null, admission: import('../../lib/db/tables/coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot | null, close?:Readonly<Record<string,any>>|null}>>} Control snapshot.
    */
-  async function readControlStateSnapshot(context) {
+  async function readControlStateSnapshot(context, includeDrain = false) {
     try {
       await assertRealPath(
         fsOps,
@@ -4293,7 +4698,13 @@ export function createSystemdUserServiceOperator(options = {}) {
         createActivationStore({ ...control, now }).get({ appId }),
         createCoordinatorQuiescenceBarrier(control).get({ appId }),
       ]);
-      return Object.freeze({ activation, admission });
+      return Object.freeze({
+        activation,
+        admission,
+        ...(includeDrain
+          ? { close: await managedClose(control, admission) }
+          : {}),
+      });
     });
   }
 
@@ -4406,15 +4817,48 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * Never infer a dead source from a durable phase or a PID alone. Read the
+   * lifecycle against the transition source even if a previous attempt has
+   * already published the target symlink or receipt.
+   * @param {{layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Locked service.
+   * @param {Readonly<Record<string, any>>} source - Original rollback source.
+   */
+  async function requireStoppedRollbackSource(context, source) {
+    const { layout } = context;
+    const unit = await inspectFixedUnitFile({
+      fsOps,
+      layout,
+      uid: context.filesystemUid,
+    });
+    await assertLinger(context.uid);
+    const runtime = await observeRuntime(layout, { checkResidentOwner: true });
+    const systemd = await readSystemd(layout);
+    if (
+      unit.state !== 'managed' ||
+      !hasExpectedEffectiveUnit(systemd, layout) ||
+      !isStoppedRollbackSource(systemd, runtime, source)
+    )
+      throw new Error(
+        'Cannot prove the exact unhealthy rollback source remains stopped.',
+      );
+  }
+
+  /**
    * Publish or repair a selector/receipt/unit projection only from references
    * already authorized by the durable activation transition. Either selector
    * or receipt may have reached disk first before a crash.
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {Readonly<Record<string, any>>} projection - Desired projection.
+   * @param {(source:Readonly<Record<string,any>>, target:Readonly<Record<string,any>>) => Promise<void>} assertRollbackIdle - Locked work, admission and authority proof.
    * @returns {Promise<void>} - Resolves after exact persistent selection.
    */
-  async function convergePhysicalSelection(context, activation, projection) {
+  async function convergePhysicalSelection(
+    context,
+    activation,
+    projection,
+    assertRollbackIdle,
+  ) {
     const releases = await readProjectionReleases(context, projection);
     const durable = await activation.get({
       appId: context.pair.runtime.appId,
@@ -4539,6 +4983,30 @@ export function createSystemdUserServiceOperator(options = {}) {
       }
     }
 
+    if (durable.transition?.retryTarget) {
+      const { source, target, transitionId } = durable.transition;
+      // A crash can split the selector and receipt writes. Only the original
+      // pair or that pair in the process of being reversed is admissible.
+      if (
+        projection.transitionId !== transitionId ||
+        !hasSameReleaseReference(projection.current, target) ||
+        !hasSameReleaseReference(projection.previous, source) ||
+        !releases.previous ||
+        !rollbackPublication(
+          existing,
+          selected,
+          releases.previous,
+          releases.current,
+        )
+      )
+        throw new Error('The unhealthy rollback release pair has changed.');
+      // The earlier stop and controller status may predate a crash or a
+      // long release verification. Recheck at the actual publication point.
+      const { appId } = durable;
+      await assertRollbackIdle(source, target);
+      await requireStoppedRollbackSource(context, source);
+      await activation.assertCanSelect({ appId, transitionId });
+    }
     if (!hasSameReleaseReference(selected, projection.current)) {
       await selectRelease({
         fsOps,
@@ -4554,6 +5022,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       current: releases.current,
       ...(releases.previous ? { previous: releases.previous } : {}),
       state: 'installed',
+      pausedRestore: projection.pausedRestore,
       installedAt: existing?.installedAt ?? releases.current.installedAt,
       updatedAt: Math.max(
         existing?.updatedAt ?? releases.current.installedAt,
@@ -4662,7 +5131,7 @@ export function createSystemdUserServiceOperator(options = {}) {
   /**
    * @param {Readonly<Record<string, any>>} installation - Exact selected receipt.
    * @param {Readonly<Record<string, any>>} integrity - Verified bytes.
-   * @param {{repairInactive?: boolean}} [options] - Allow an existing ACTIVE selection to be repaired after an automatic restart stops.
+   * @param {{repairInactive?: boolean, guardedRollback?: boolean}} [options] - Repair policy for the existing ACTIVE selection.
    * @returns {Promise<'healthy'|'failed'>} - Definitive activation result.
    */
   async function waitForActivationOutcome(
@@ -4672,19 +5141,33 @@ export function createSystemdUserServiceOperator(options = {}) {
   ) {
     const attempts = Math.ceil(startTimeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + startTimeoutMs;
+    /** @type {Record<string, any> | undefined} */
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      last = await observeInstallation(installation, { integrity, deadline });
+      const next = await pollObservation(deadline, !!last, () =>
+        observeInstallation(installation, {
+          integrity,
+          deadline,
+          guardedRollback: options.guardedRollback,
+        }),
+      );
+      if (!next) break;
+      last = next;
       if (last.health === 'healthy') return 'healthy';
-      // A killed resident cannot clear its durable READY. That can leave a
-      // definitively inactive unit degraded even after auto-restart ends.
-      if (
+      // A transient STOPPING or inconclusive probe is neither a definitive
+      // failure nor a reason to abandon the wait. At timeout the caller
+      // validates the last observation and probes the source independently.
+      const exited =
         last.health === 'failed' ||
         last.health === 'stopped' ||
-        (options.repairInactive &&
+        ((options.repairInactive || options.guardedRollback) &&
           last.integrity.status === 'verified' &&
           last.systemd.activeState === 'inactive' &&
-          last.systemd.mainPid === 0)
+          last.systemd.mainPid === 0);
+      if (
+        exited &&
+        (!options.guardedRollback ||
+          isVerifiedUnreadySource(last, installation.current))
       ) {
         return 'failed';
       }
@@ -4713,9 +5196,16 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {import('../../lib/db/base.js').DBClient} db - Open fixed control DB.
    * @param {ReturnType<typeof createLocalApplicationActivation>} activation - Activation store.
    * @param {() => Promise<void>} suspendControl - Drop this activation's store access before a resident stops or starts.
+   * @param {LockedActivationRuntime['ledger']} ledger - Work directory for selection checks.
    * @returns {Readonly<Record<string, Function>>} - Physical driver methods.
    */
-  function createActivationDriver(context, db, activation, suspendControl) {
+  function createActivationDriver(
+    context,
+    db,
+    activation,
+    suspendControl,
+    ledger,
+  ) {
     const appId = context.pair.runtime.appId;
     const tableName = context.layout.executionLedgerTable;
 
@@ -4760,6 +5250,221 @@ export function createSystemdUserServiceOperator(options = {}) {
         (hasExpectedUnitSource(observed, context.layout) &&
           observed.needDaemonReload === true)
       );
+    }
+
+    /**
+     * No active authority may survive the stop. For a graceful stop require
+     * release of the exact observed epoch and the same STOPPED generation.
+     * @param {Readonly<Record<string, any>>} source - Original release.
+     * @param {Readonly<Record<string, any>>} target - Requested release.
+     * @param {ReadyRollbackResident | null} [stopped] - Previously live B.
+     */
+    async function assertRollbackIdle(source, target, stopped) {
+      assertLocalApplicationQuiescent(
+        await inspectLocalApplicationQuiescence({ ledger, appId }),
+      );
+      const control = { db, tableName };
+      const admission = await readAdmission(control, appId);
+      const authority = await createCoordinatorAuthority(control).get({
+        appId,
+      });
+      if (
+        !rollbackAdmissionOpen(admission, source, target) ||
+        authority?.status === CoordinatorAuthorityStatus.ACTIVE
+      )
+        throw new Error(
+          'Rollback requires compatible open admission and released coordinator authority.',
+        );
+      if (stopped) {
+        const serviceId = createLedgerServiceId({ appId });
+        const lifecycle = await createLedgerServiceLifecycle(control).get({
+          serviceId,
+        });
+        const owner = await createLedgerServiceOwnership(control).getOwnership({
+          serviceId,
+        });
+        if (
+          authority?.status !== CoordinatorAuthorityStatus.RELEASED ||
+          authority.authorityId !== stopped.authorityId ||
+          admission.version !== stopped.admissionVersion ||
+          owner !== null ||
+          lifecycle?.status !== LedgerServiceLifecycleStatus.STOPPED ||
+          lifecycle.generation !== stopped.generation ||
+          lifecycle.sessionId !== stopped.sessionId ||
+          !hasSameReleaseReference(lifecycle, source) ||
+          !(await localSessionEndpointsAbsent({
+            serviceId,
+            sessionRoot: context.layout.sessionPath,
+            sessionId: stopped.sessionId,
+          }))
+        )
+          throw new Error(
+            'Cannot confirm graceful release by the rollback source.',
+          );
+      }
+    }
+
+    /**
+     * The work scan, store handoff and any reset can all outlive a negative
+     * probe. Re-read the unit and runtime after those awaits.
+     * @param {Readonly<Record<string, any>>} source - Original unhealthy release.
+     * @param {Readonly<Record<string, any>>} observed - Previously verified unit.
+     * @param {Readonly<Record<string, any>> | null} prior - Previously verified lifecycle and claim.
+     * @param {Readonly<Record<string, any>>} [target] - Present only for startup.
+     */
+    async function confirmRollbackUnitBoundary(
+      source,
+      observed,
+      prior,
+      target,
+    ) {
+      const { layout } = context;
+      const unit = await inspectFixedUnitFile({
+        fsOps,
+        layout,
+        uid: context.filesystemUid,
+      });
+      const systemd = await readSystemd(layout);
+      const runtime = await observeRuntime(layout, {
+        checkResidentOwner: true,
+        rollbackBoundary: true,
+      });
+      if (
+        unit.state !== 'managed' ||
+        !hasExpectedEffectiveUnit(systemd, layout) ||
+        systemd.unitFileState !== 'enabled' ||
+        systemd.mainPid !== observed.mainPid ||
+        systemd.activeState !== observed.activeState ||
+        runtime?.generation !== prior?.generation ||
+        runtime?.ownerGeneration !== prior?.ownerGeneration ||
+        !(target
+          ? systemd.mainPid === 0 &&
+            canResumeRollbackActivation(systemd, runtime, source, target)
+          : canStopRestartedRollbackUnit(systemd, runtime, source))
+      )
+        throw new Error(
+          'Cannot verify the unit or resident at the rollback boundary.',
+        );
+    }
+
+    /**
+     * An enabled unit may have been started by systemd after an interrupted
+     * rollback. Never apply the ordinary stop/repair path to an unknown PID.
+     * @param {Readonly<Record<string, any>>} pending - Locked retry snapshot.
+     */
+    async function stopRestartedRollbackUnit(pending) {
+      const { layout } = context;
+      const observed = await readSystemd(layout);
+      if (observed.activeState === 'inactive') return;
+      const { source, target, transitionId } = pending.transition;
+      const selected =
+        pending.phase === LocalApplicationActivationPhase.SELECTED;
+      const projection = {
+        appId,
+        current: selected ? target : source,
+        previous: selected ? source : target,
+      };
+      const verifyRestart = async () => {
+        const durable = await activation.get({ appId });
+        if (
+          !['QUIESCING', 'QUIESCENT', 'SELECTED'].includes(pending.phase) ||
+          durable?.phase !== pending.phase ||
+          durable?.transition?.transitionId !== transitionId ||
+          !durable.transition.retryTarget ||
+          !hasSameReleaseReference(durable.selected, projection.current) ||
+          !hasSameReleaseReference(durable.transition.source, source) ||
+          !hasSameReleaseReference(durable.transition.target, target)
+        )
+          throw new Error(
+            'Cannot verify the pending rollback or managed unit.',
+          );
+        if (pending.phase === LocalApplicationActivationPhase.QUIESCENT) {
+          const installation = await readInstallation(
+            layout,
+            context.uid,
+            context.filesystemUid,
+            context.pair.runtime.target,
+          );
+          const snapshot = await readStatusObservationSnapshot(
+            context,
+            durable,
+            installation,
+            await readUninstallMarker(context, installation),
+            target,
+            null,
+            false,
+            true,
+          );
+          const publication = quiescentRollbackPublication(snapshot);
+          if (!publication)
+            throw new Error(
+              'Cannot verify the interrupted rollback publication.',
+            );
+          return { systemd: snapshot.systemd, publication };
+        }
+        const manager = await inspectStatusManagerPaths(context);
+        if (manager.state !== 'available' || !manager.includesFixedPath)
+          throw new Error('Cannot verify the managed unit search path.');
+        const verified = await verifyPhysicalSelection(context, projection);
+        if (await readUninstallMarker(context, verified.installation))
+          throw new Error('Cannot stop a unit pending uninstall.');
+        return { systemd: verified.systemd, publication: null };
+      };
+      const runtime = await observeRuntime(layout, {
+        checkResidentOwner: true,
+      });
+      const ready = await readyRollbackResident(
+        layout,
+        pending,
+        observed,
+        runtime,
+      );
+      if (
+        !hasExpectedEffectiveUnit(observed, layout) ||
+        (!ready && !canStopRestartedRollbackUnit(observed, runtime, source))
+      )
+        throw new Error('Cannot verify a restarted rollback unit.');
+      if (ready) {
+        assertLocalApplicationQuiescent(
+          await inspectLocalApplicationQuiescence({ ledger, appId }),
+        );
+      } else await assertRollbackIdle(source, target);
+      const { systemd: verified, publication } = await verifyRestart();
+      if (
+        observed.mainPid !== verified.mainPid ||
+        observed.activeState !== verified.activeState ||
+        !(ready
+          ? canStopReadyRollbackSource(pending.phase, verified, runtime, source)
+          : canStopRestartedRollbackUnit(verified, runtime, source))
+      )
+        throw new Error('The managed unit changed during rollback recovery.');
+      await suspendControl();
+      if (ready) {
+        const latest = await verifyPhysicalSelection(context, projection);
+        if (await readUninstallMarker(context, latest.installation))
+          throw new Error('Cannot stop a unit pending uninstall.');
+        const current = await readyRollbackResident(
+          layout,
+          pending,
+          latest.systemd,
+          runtime,
+        );
+        const unit = await readSystemd(layout);
+        if (
+          current?.sessionId !== ready.sessionId ||
+          current.authorityId !== ready.authorityId ||
+          current.admissionVersion !== ready.admissionVersion ||
+          !hasExpectedEffectiveUnit(unit, layout) ||
+          !canStopReadyRollbackSource(pending.phase, unit, runtime, source)
+        )
+          throw new Error('The ready rollback source changed before stop.');
+      } else await confirmRollbackUnitBoundary(source, verified, runtime);
+      await systemctl(['stop', layout.unitName]);
+      await waitForSystemdInactive({ layout }, stopTimeoutMs, true);
+      if ((await verifyRestart()).publication !== publication)
+        throw new Error('The rollback publication changed during stop.');
+      await assertRollbackIdle(source, target, ready);
+      // ensureStopped repeats the independent PID-zero and owner proof.
     }
 
     return Object.freeze({
@@ -4813,6 +5518,10 @@ export function createSystemdUserServiceOperator(options = {}) {
       /** @param {Readonly<Record<string, any>>} input - Stop request. @returns {Promise<void>} - Resolves after stop. */
       async stopService(input) {
         assertApp(input);
+        if (input.unhealthyRollback) {
+          await stopRestartedRollbackUnit(input.unhealthyRollback);
+          return;
+        }
         const systemd = await refreshExactStaleUnit(
           await readSystemd(context.layout),
         );
@@ -4860,6 +5569,10 @@ export function createSystemdUserServiceOperator(options = {}) {
       /** @param {Readonly<Record<string, any>>} input - Inactivity proof request. @returns {Promise<void>} - Resolves for inactive service. */
       async proveServiceInactive(input) {
         assertApp(input);
+        if (input.unhealthySource) {
+          await requireStoppedRollbackSource(context, input.unhealthySource);
+          return;
+        }
         const systemd = await refreshExactStaleUnit(
           await readSystemd(context.layout),
         );
@@ -4888,7 +5601,12 @@ export function createSystemdUserServiceOperator(options = {}) {
        */
       async selectRelease(input) {
         assertApp(input);
-        await convergePhysicalSelection(context, activation, input);
+        await convergePhysicalSelection(
+          context,
+          activation,
+          input,
+          assertRollbackIdle,
+        );
       },
 
       /**
@@ -4941,8 +5659,45 @@ export function createSystemdUserServiceOperator(options = {}) {
         });
         const before = await observeInstallation(verified.installation, {
           integrity: verified.integrity,
+          guardedRollback: input.guardedRollback || !!input.unhealthySource,
         });
         if (before.health === 'healthy') return { status: 'healthy' };
+        // A crash after markActivating can precede the very first start.
+        // Until the target publishes its own lifecycle, the old source's
+        // claim still needs both negative probes. A previous start may
+        // already have failed, so allow its exact failed-unit retry here.
+        if (input.unhealthySource) {
+          if (
+            before.integrity.status !== 'verified' ||
+            !before.persistence.bootEnabled ||
+            !canResumeRollbackActivation(
+              before.systemd,
+              before.runtime,
+              input.unhealthySource,
+              input.release,
+            )
+          )
+            throw new Error(
+              'Cannot verify the prior source before rollback startup.',
+            );
+          if (before.systemd.mainPid > 0) {
+            await suspendControl();
+            return {
+              status: await waitForActivationOutcome(
+                verified.installation,
+                verified.integrity,
+              ),
+            };
+          }
+          await assertRollbackIdle(input.unhealthySource, input.release);
+        }
+        if (
+          input.guardedRollback &&
+          !isVerifiedUnreadySource(before, input.release)
+        )
+          throw new Error(
+            'Cannot verify the retained rollback source runtime.',
+          );
         // The resident takes the store exclusively as it starts; this
         // activation's later calls go through it.
         await suspendControl();
@@ -4952,14 +5707,29 @@ export function createSystemdUserServiceOperator(options = {}) {
         ) {
           await systemctl(['reset-failed', context.layout.unitName]);
         }
+        if (input.unhealthySource) {
+          const latest = await verifyPhysicalSelection(context, projection);
+          await confirmRollbackUnitBoundary(
+            input.unhealthySource,
+            latest.systemd,
+            before.runtime,
+            input.release,
+          );
+        }
         try {
           await systemctl(['start', context.layout.unitName]);
         } catch (error) {
           try {
             const observed = await observeInstallation(verified.installation, {
               integrity: verified.integrity,
+              guardedRollback: input.guardedRollback,
             });
-            if (observed.health === 'failed') return { status: 'failed' };
+            if (
+              observed.health === 'failed' &&
+              (!input.guardedRollback ||
+                isVerifiedUnreadySource(observed, input.release))
+            )
+              return { status: 'failed' };
           } catch {
             // The original host-command error is the only reliable evidence.
           }
@@ -4969,6 +5739,7 @@ export function createSystemdUserServiceOperator(options = {}) {
           status: await waitForActivationOutcome(
             verified.installation,
             verified.integrity,
+            { guardedRollback: input.guardedRollback },
           ),
         };
       },
@@ -5037,6 +5808,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @property {{listRuns: Function, getRun: Function}} ledger - Verified run directory.
    * @property {{db: import('../../lib/db/base.js').DBClient, tableName: string}} control - Routed activation access.
    * @property {boolean} draining - A managed admission handoff remains closed.
+   * @property {string | undefined} pausedRestore - Exact interrupted cold installation, if any.
    * @property {string | null} pinnedRevision - Local admission pinned revision, if any.
    * @property {() => Promise<void>} suspendControl - Release the store, retaining the operation lock.
    */
@@ -5113,7 +5885,13 @@ export function createSystemdUserServiceOperator(options = {}) {
           ],
           now,
         });
-        const driver = createActivationDriver(context, db, activation, suspend);
+        const driver = createActivationDriver(
+          context,
+          db,
+          activation,
+          suspend,
+          ledger,
+        );
         const coordinator = createActivationCoordinator({
           activation,
           ledger,
@@ -5129,6 +5907,7 @@ export function createSystemdUserServiceOperator(options = {}) {
             control,
           ).get({ appId: context.pair.runtime.appId });
           const draining = hasPendingServiceDrain(admission);
+          let pausedRestore;
           if (draining && !runtimeOptions.allowDrain) {
             throw new Error(
               'A service drain is pending. Retry service update --drain from its exact target.',
@@ -5148,17 +5927,52 @@ export function createSystemdUserServiceOperator(options = {}) {
               runtimeOptions.manualHandoff || runtimeOptions.install
                 ? await activation.get({ appId: context.pair.runtime.appId })
                 : null;
-            // A cold restore has no receipt. Install may supply only the
-            // selected or retained bytes and must leave the manual pause intact.
-            const restoring =
+            // A cold restore starts without a receipt. Keep a retry fence in
+            // the receipt until health is proven, bound to this selection and
+            // pause watermark (which survives adoption by a new resident).
+            if (
               runtimeOptions.install &&
               active?.phase === LocalApplicationActivationPhase.ACTIVE &&
-              active.selected?.revisionId === pause?.revisionId &&
-              [active.selected, active.rollbackCandidate].some(
-                (release) =>
-                  release?.revisionId === context.pair.runtime.revisionId,
-              ) &&
-              !(await lstatIfPresent(fsOps, context.layout.installationPath));
+              pause &&
+              active.selected?.revisionId === pause.revisionId
+            ) {
+              const installation = await readInstallation(
+                context.layout,
+                context.uid,
+                context.filesystemUid,
+                context.pair.runtime.target,
+              );
+              const fence = createHash('sha256')
+                .update(
+                  JSON.stringify([
+                    active.appId,
+                    active.recordVersion,
+                    active.selectionGeneration,
+                    pause.watermarkId,
+                  ]),
+                )
+                .digest('hex');
+              const invoking = {
+                artifactId: (await inspectBytes(artifactPath)).artifactId,
+                revisionId: context.pair.runtime.revisionId,
+              };
+              if (
+                !installation
+                  ? hasSameReleaseReference(active.selected, invoking) ||
+                    hasSameReleaseReference(active.rollbackCandidate, invoking)
+                  : installation.pausedRestore === fence &&
+                    hasSameReleaseReference(active.selected, invoking) &&
+                    hasSameReleaseReference(
+                      active.selected,
+                      installation.current,
+                    ) &&
+                    hasSameReleaseReference(
+                      active.rollbackCandidate,
+                      installation.previous,
+                    )
+              )
+                pausedRestore = fence;
+            }
             const source =
               active?.transition?.action === 'update'
                 ? active.transition.source
@@ -5168,7 +5982,7 @@ export function createSystemdUserServiceOperator(options = {}) {
                   : null;
             if (
               !runtimeOptions.reportPausedDrain &&
-              !restoring &&
+              !pausedRestore &&
               (!source || source.revisionId !== pause?.revisionId)
             ) {
               throw new Error(
@@ -5207,6 +6021,7 @@ export function createSystemdUserServiceOperator(options = {}) {
             control,
             ledger,
             draining,
+            pausedRestore,
             pinnedRevision: pinned,
             suspendControl: suspend,
           });
@@ -5507,7 +6322,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - App context.
    * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE state.
-   * @param {{requireInvokingRelease?: boolean, recoveryRemediation?: string}} [options] - Reprojection authority and safe replay guidance.
+   * @param {{requireInvokingRelease?: boolean, recoveryRemediation?: string, guardedRollback?: boolean}} [options] - Reprojection authority and safe replay guidance.
    * @returns {Promise<Readonly<Record<string, any>>>} - Synthetic activation result.
    */
   async function reinstallActiveSelection(
@@ -5552,20 +6367,35 @@ export function createSystemdUserServiceOperator(options = {}) {
       destination: 'target',
       action: 'install',
       transitionId: null,
+      pausedRestore: runtime.pausedRestore,
     });
     const physical = await inspectPhysicalSelectionRepair(context, projection);
     let needsRepair = physical.needsRepair;
+    if (options.guardedRollback && needsRepair)
+      throw new Error('The retained rollback source projection has changed.');
     if (!needsRepair) {
       const verified = await verifyPhysicalSelection(context, projection);
       const observed = await observeInstallation(verified.installation, {
         integrity: verified.integrity,
+        guardedRollback: options.guardedRollback,
       });
-      if (observed.health === 'starting') {
+      if (
+        options.guardedRollback &&
+        observed.health !== 'healthy' &&
+        !isVerifiedUnreadySource(observed, current.selected)
+      )
+        throw new Error('Cannot verify the retained rollback source runtime.');
+      if (
+        observed.health === 'starting' ||
+        (options.guardedRollback &&
+          observed.health === 'degraded' &&
+          observed.systemd.activeState === 'active')
+      ) {
         needsRepair =
           (await waitForActivationOutcome(
             verified.installation,
             verified.integrity,
-            { repairInactive: true },
+            { repairInactive: true, guardedRollback: options.guardedRollback },
           )) === 'failed';
       } else if (
         observed.health === 'stopped' ||
@@ -5596,9 +6426,10 @@ export function createSystemdUserServiceOperator(options = {}) {
         const activated = await runtime.driver.activateRelease({
           appId: context.pair.runtime.appId,
           release: current.selected,
+          guardedRollback: options.guardedRollback,
         });
         if (activated.status !== 'healthy') {
-          throw new Error(
+          throw new RetainedReleaseStartFailedError(
             'Retained systemd activation release failed during reinstall.',
           );
         }
@@ -5783,6 +6614,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {LockedActivationRuntime} runtime - Locked activation runtime.
    * @param {Readonly<Record<string, any>>} current - Exact ACTIVE activation matched to the request.
    * @param {unknown} cause - Why the source could not be made healthy.
+   * @param {boolean} unpinned - Only unpinned rollback may outlive a killed owner.
    * @returns {Promise<void>} - Resolves once the exact change is durable.
    */
   async function beginRollbackFromUnhealthySource(
@@ -5790,7 +6622,24 @@ export function createSystemdUserServiceOperator(options = {}) {
     runtime,
     current,
     cause,
+    unpinned,
   ) {
+    // A lost manager query, failed repair or lost start response says nothing
+    // about whether this release can run. Do not durably disable restoration.
+    const failure =
+      cause instanceof Error &&
+      hasCode(cause, 'systemd-user-service-active-reinstall-recovery-required')
+        ? cause.cause
+        : cause;
+    const timeout = hasCode(failure, 'systemd-user-service-health-timeout')
+      ? /** @type {Record<string, any>} */ (failure)
+      : null;
+    const stalled =
+      timeout?.expected === 'healthy-or-failed' &&
+      ['starting', 'degraded'].includes(timeout.status?.health) &&
+      isVerifiedUnreadySource(timeout.status, current.selected);
+    if (!(failure instanceof RetainedReleaseStartFailedError) && !stalled)
+      throw cause;
     const appId = context.pair.runtime.appId;
     const assertQuiescent = async () =>
       assertLocalApplicationQuiescent(
@@ -5799,14 +6648,41 @@ export function createSystemdUserServiceOperator(options = {}) {
           appId,
         }),
       );
-    await verifyPhysicalSelection(context, {
+    const verified = await verifyPhysicalSelection(context, {
       appId,
       current: current.selected,
       previous: current.rollbackCandidate,
     });
+    const observed = await observeInstallation(verified.installation, {
+      integrity: verified.integrity,
+      guardedRollback: unpinned,
+    });
+    if (observed.health === 'healthy') return;
+    // The restart timer may have fired (or the process exited) while we
+    // reverified both releases. Require independent evidence, not the same
+    // phase of the loop. A single failed start still needs a terminal probe.
+    if (
+      !isVerifiedUnreadySource(observed, current.selected) ||
+      (!stalled &&
+        !['failed', 'inactive'].includes(observed.systemd.activeState))
+    )
+      throw cause;
     await assertQuiescent();
     await runtime.driver.stopService({ appId });
     await runtime.driver.proveServiceInactive({ appId });
+    const stopped = await observeInstallation(verified.installation, {
+      integrity: verified.integrity,
+      guardedRollback: unpinned,
+    });
+    if (
+      !isStoppedRollbackSource(
+        stopped.systemd,
+        stopped.runtime,
+        current.selected,
+      ) ||
+      !isVerifiedUnreadySource(stopped, current.selected)
+    )
+      throw cause;
     await assertQuiescent();
     const authority = await createCoordinatorAuthority(runtime.control).get({
       appId,
@@ -5822,6 +6698,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       action: LocalApplicationActivationAction.UPDATE,
       source: current.selected,
       target: current.rollbackCandidate,
+      unhealthyRollbackId: retainedTransitionId(current),
     });
   }
 
@@ -5883,7 +6760,34 @@ export function createSystemdUserServiceOperator(options = {}) {
             target,
           });
         }
-        return await createActivationReceipt(context, result, 'install');
+        const receipt = await createActivationReceipt(
+          context,
+          result,
+          'install',
+        );
+        if (runtime.pausedRestore && receipt.health === 'healthy') {
+          const installation = await readInstallation(
+            context.layout,
+            context.uid,
+            context.filesystemUid,
+            context.pair.runtime.target,
+          );
+          if (installation?.pausedRestore !== runtime.pausedRestore)
+            throw new Error(
+              'Paused restore receipt changed before completion.',
+            );
+          const completed = { ...installation };
+          delete completed.pausedRestore;
+          await writeFileAtomic({
+            fsOps,
+            filePath: context.layout.installationPath,
+            contents: `${JSON.stringify(completed, null, 2)}\n`,
+            mode: 0o600,
+            token: createToken(),
+            uid: context.filesystemUid,
+          });
+        }
+        return receipt;
       },
       { preflightFirstInstall: true, install: true },
     );
@@ -5980,6 +6884,7 @@ export function createSystemdUserServiceOperator(options = {}) {
           const pinned = !paused && admission.revisionId !== null;
           if (
             !matches ||
+            (paused && current.transition?.retryTarget) ||
             (pinned &&
               (admission.revisionId !== current.selected.revisionId ||
                 (!active && admission.revisionId !== target.revisionId)))
@@ -6020,9 +6925,10 @@ export function createSystemdUserServiceOperator(options = {}) {
             // Generic convergence could start another change after recovery.
             if (active) {
               try {
-                await prepareActiveSourceForUpdate(context, runtime, current, {
-                  repairAuthorizedSource: true,
-                  repairRecoveryRemediation: CONVERGE_RECOVERY_REMEDIATION,
+                await reinstallActiveSelection(context, runtime, current, {
+                  requireInvokingRelease: false,
+                  guardedRollback: !pinned,
+                  recoveryRemediation: CONVERGE_RECOVERY_REMEDIATION,
                 });
               } catch (error) {
                 await beginRollbackFromUnhealthySource(
@@ -6030,6 +6936,7 @@ export function createSystemdUserServiceOperator(options = {}) {
                   runtime,
                   current,
                   error,
+                  !pinned,
                 );
               }
             }
@@ -6154,7 +7061,7 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {{pair: import('../../resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair, layout: Readonly<Record<string, string>>, uid: number, filesystemUid: number}} context - Packaged app.
    * @param {LockedActivationRuntime} runtime - Operation lock and routed store.
    * @param {{artifactId: string, revisionId: string}} target - Verified invoking release.
-   * @param {{recovering?: boolean, fromArtifactId?: string, retainedTransition?: string}} request - Exact operation fences.
+   * @param {{recovering?: boolean, fromArtifactId?: string, retainedTransition?: string, drainGuard?:import('./systemd-drain-fence.js').DrainGuard}} request - Exact operation fences.
    * @returns {Promise<Readonly<Record<string, any>>>} - Activation and handoff result.
    */
   async function drainActivation(context, runtime, target, request) {
@@ -6169,6 +7076,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       target,
       fromArtifactId: request.fromArtifactId,
       retainedTransition: request.retainedTransition,
+      drainGuard: request.drainGuard,
       recover: request.recovering === true,
       timeoutMs: positiveDuration(
         options.drainTimeoutMs,
@@ -6187,14 +7095,21 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @param {LockedActivationRuntime} runtime - Operation lock and routed store.
    * @param {boolean} recovering - Recover an interrupted managed pause.
    * @param {string} [fromArtifactId] - Journal-pinned remote source.
+   * @param {import('./systemd-drain-fence.js').DrainGuard} [drainGuard] - Journal-pinned selection and admission.
    * @returns {Promise<Record<string, any>>} - Independently verified receipt.
    */
-  async function runDrain(context, runtime, recovering, fromArtifactId) {
+  async function runDrain(
+    context,
+    runtime,
+    recovering,
+    fromArtifactId,
+    drainGuard,
+  ) {
     const target = {
       artifactId: (await inspectBytes(artifactPath)).artifactId,
       revisionId: context.pair.runtime.revisionId,
     };
-    if (!recovering && !runtime.draining) {
+    if (!recovering && !runtime.draining && !drainGuard) {
       // A controller needs a definitive refusal for an independent pause.
       // Let the drain driver certify it before any physical reprojection.
       const admission = await createCoordinatorQuiescenceBarrier(
@@ -6231,6 +7146,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     const result = await drainActivation(context, runtime, target, {
       recovering,
       fromArtifactId,
+      drainGuard,
     }).catch((error) => {
       if (recovering || !(error instanceof ServiceDrainRefusedError))
         throw error;
@@ -6264,15 +7180,28 @@ export function createSystemdUserServiceOperator(options = {}) {
     }
     return {
       ...receipt,
+      ...(drainGuard
+        ? {
+            drainTransitionId:
+              result.activation.transition?.transitionId ??
+              result.activation.lastTransition?.transitionId,
+          }
+        : {}),
       admission: { state, version: admission?.version ?? 0 },
     };
   }
 
   /**
-   * @param {{drain?: boolean, fromArtifactId?: string}} [input] - Opt-in service drain.
+   * @param {{drain?: boolean, fromArtifactId?: string,drainGuard?:unknown}} [input] - Opt-in service drain.
    * @returns {Promise<Record<string, any>>} - Update receipt.
    */
   async function update(input = {}) {
+    const guard =
+      input.drainGuard === undefined
+        ? undefined
+        : validateDrainGuard(input.drainGuard);
+    if (guard && !input.fromArtifactId)
+      throw new Error('Missing pinned drain source.');
     if (input.fromArtifactId !== undefined) {
       assertArtifactId(input.fromArtifactId);
       if (input.drain !== true)
@@ -6284,7 +7213,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       return await withLockedActivation(
         context,
         async (runtime) =>
-          await runDrain(context, runtime, false, input.fromArtifactId),
+          await runDrain(context, runtime, false, input.fromArtifactId, guard),
         {
           allowDrain: true,
           reportPausedDrain: input.fromArtifactId !== undefined,
@@ -7099,6 +8028,18 @@ export function createSystemdUserServiceOperator(options = {}) {
    * @returns {Promise<Record<string, any>>} - Current service status.
    */
   async function status(request = {}) {
+    return await withLockedStatus(request, async (observed) => observed);
+  }
+
+  /**
+   * Keep the service lock through a confirmed coordinator CAS. A status
+   * response from a previous SSH command cannot authorize a later mutation.
+   * @template T
+   * @param {{retainedTransition?:boolean}} request - Include generation evidence.
+   * @param {(status:Record<string,any>)=>Promise<T>} handler - Locked operation.
+   * @returns {Promise<T>} - Result before unlocking.
+   */
+  async function withLockedStatus(request, handler) {
     const context = await resolveContext();
     const releaseLock = await acquireLock({
       serviceRoot: context.layout.serviceRoot,
@@ -7110,7 +8051,10 @@ export function createSystemdUserServiceOperator(options = {}) {
         artifactId: artifact.artifactId,
         revisionId: context.pair.runtime.revisionId,
       });
-      const { activation, admission } = await readControlStateSnapshot(context);
+      const { activation, admission, close } = await readControlStateSnapshot(
+        context,
+        request.retainedTransition,
+      );
       const installation = await readInstallation(
         context.layout,
         context.uid,
@@ -7119,6 +8063,16 @@ export function createSystemdUserServiceOperator(options = {}) {
         { allowUninstalledTargetMismatch: activation === null },
       );
       const marker = await readUninstallMarker(context, installation);
+      const retainedAdmission = request.retainedTransition
+        ? projectAdmission(admission)
+        : null;
+      const rollbackSource =
+        retainedAdmission?.state === 'OPEN' &&
+        retainedAdmission.revisionId === null &&
+        retainedAdmission.drain === null &&
+        activation?.phase === LocalApplicationActivationPhase.ACTIVE &&
+        hasSameReleaseReference(activation.rollbackCandidate, desired);
+      const retryTarget = activation?.transition?.retryTarget === true;
       const snapshot = await readStatusObservationSnapshot(
         context,
         activation,
@@ -7126,8 +8080,44 @@ export function createSystemdUserServiceOperator(options = {}) {
         marker,
         desired,
         admission,
+        close?.transitionId !== undefined &&
+          close.transitionId === activation?.transition?.transitionId,
+        rollbackSource || (request.retainedTransition && retryTarget),
       );
       const observed = createObservedStatusFromSnapshot(context, snapshot);
+      const readySource =
+        request.retainedTransition &&
+        retryTarget &&
+        observed.health === 'healthy' &&
+        hasSameReleaseReference(activation.transition.target, desired) &&
+        !!(await readyRollbackResident(
+          context.layout,
+          activation,
+          snapshot.systemd,
+          snapshot.runtime,
+        ).catch(() => null));
+      const publication =
+        request.retainedTransition && retryTarget
+          ? quiescentRollbackPublication(snapshot)
+          : null;
+      const blocker = classifyStatusSnapshotBlocker(
+        snapshot,
+        getActivationAuthority(activation),
+      );
+      // A live PID without a session or a stale claim still conflicts with
+      // ordinary convergence. Only the retained wrapper may await startup.
+      const awaitingStart =
+        rollbackSource &&
+        (blocker === 'pre-lifecycle' ||
+          (blocker === null &&
+            snapshot.runtime === null &&
+            isPreLifecycleSource(
+              snapshot.systemd,
+              null,
+              activation.selected,
+            ))) &&
+        snapshot.manager.includesFixedPath &&
+        hasExactPhysicalProjection(snapshot, activation.selected, desired);
       const expectedPrevious = activation
         ? getActivationPhysicalPrevious(activation)
         : undefined;
@@ -7154,20 +8144,35 @@ export function createSystemdUserServiceOperator(options = {}) {
         (activation !== null &&
           activation.phase !== LocalApplicationActivationPhase.ACTIVE) ||
         admission?.state === 'CLOSED';
-      return {
+      return await handler({
         ...observed,
         activation: createActivationStatusView(activation),
         ...(request.retainedTransition
           ? {
-              admission: projectAdmission(admission),
+              admission: retainedAdmission,
+              drainGeneration: {
+                recordVersion: activation?.recordVersion ?? null,
+                selectionGeneration: activation?.selectionGeneration ?? null,
+                managedClose: close ?? null,
+                // Public health is degraded by a pause even for a ready A.
+                residentHealth: observed.health,
+              },
               retainedTransition: {
+                ...(awaitingStart ? { awaitingStart: true } : {}),
+                ...(retryTarget ? { retryTarget: true } : {}),
+                ...(readySource ? { readySource: true } : {}),
+                ...(publication ? { publication } : {}),
                 next: retainedTransitionId(activation),
                 pending: activation?.transition?.transitionId ?? null,
                 last: activation?.lastTransition?.transitionId ?? null,
               },
             }
           : {}),
-        desiredConvergence: createDesiredConvergenceStatus(context, snapshot),
+        desiredConvergence: createDesiredConvergenceStatus(
+          context,
+          snapshot,
+          blocker,
+        ),
         ...(activationMismatch
           ? {
               integrity: { status: 'invalid' },
@@ -7176,7 +8181,7 @@ export function createSystemdUserServiceOperator(options = {}) {
         ...(activationMismatch || activationUnsettled
           ? { health: 'degraded' }
           : {}),
-      };
+      });
     } finally {
       await releaseLock();
     }
@@ -7217,7 +8222,7 @@ export function createSystemdUserServiceOperator(options = {}) {
       await requireManagedActivation(context, locked.installation, true);
       await assertExpectedEffectiveUnit(locked.installation);
       await systemctl(['stop', context.layout.unitName]);
-      await waitForSystemdInactive(locked.installation, stopTimeoutMs);
+      await waitForSystemdInactive(locked.installation, stopTimeoutMs, true);
       const observed = await observeInstallation(locked.installation, {
         tolerateSystemdFailure: true,
       });
@@ -7446,7 +8451,11 @@ export function createSystemdUserServiceOperator(options = {}) {
           );
         }
         await systemctl(['disable', '--now', context.layout.unitName]);
-        await waitForSystemdInactive({ layout: context.layout }, stopTimeoutMs);
+        await waitForSystemdInactive(
+          { layout: context.layout },
+          stopTimeoutMs,
+          true,
+        );
       } else if (systemd.loadState !== 'not-found') {
         throw new Error(
           'Systemd user-service state is not safe for orphan cleanup.',
@@ -7596,6 +8605,7 @@ export function createSystemdUserServiceOperator(options = {}) {
     stop,
     restart,
     status,
+    withLockedStatus,
     uninstall,
   });
 }

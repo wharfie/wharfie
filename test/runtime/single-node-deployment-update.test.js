@@ -2,6 +2,10 @@ import { describe, expect, it, jest } from '@jest/globals';
 
 import { createApplicationRevision } from '../../src/core/runtime/application-revision.js';
 import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
+import {
+  nextDrainId,
+  drainRelease,
+} from '../../src/core/runtime/services/systemd-drain-fence.js';
 import { sortCanonicalJsonValue } from '../../src/core/runtime/canonical-order.js';
 import {
   createCanonicalJsonSha256Id,
@@ -148,6 +152,15 @@ function createHarness(fixture, initialJournal, options = {}) {
     events.push('release');
   });
   const dependencies = {
+    prepareDrain: async (/** @type {Record<string,any>} */ { target }) => ({
+      transitionId: nextDrainId(
+        fixture.desired.intent.appId,
+        { recordVersion: 5, selectionGeneration: 1 },
+        drainRelease(fixture.desired.artifact),
+        drainRelease(target),
+      ),
+      admissionVersion: 0,
+    }),
     acquireOperationLock: async () => {
       events.push('lock');
       return release;
@@ -238,6 +251,32 @@ function createRequest(target) {
 }
 
 describe('provider-neutral single-node deployment update', () => {
+  it.each(['lost-status', 'missing-version', 'negative-version'])(
+    'leaves settled authority untouched on incomplete drain preflight (%s)',
+    async (fault) => {
+      const fixture = await createSingleNodeStatusAuthorityFixture();
+      const initial = createSingleNodeStatusActiveJournal(fixture);
+      const harness = createHarness(fixture, initial);
+      const request = createRequest(createTarget(fixture, 'preflight'));
+      const coordinator = createSingleNodeDeploymentUpdateCoordinator({
+        ...harness.dependencies,
+        prepareDrain: async () => {
+          if (fault === 'lost-status') throw new Error('lost pinned status');
+          return {
+            transitionId: `wlat_${sha256Base64Url('guest')}`,
+            ...(fault === 'negative-version' ? { admissionVersion: -1 } : {}),
+          };
+        },
+      });
+      await expect(
+        coordinator.update({ ...request.value, drain: true }),
+      ).rejects.toThrow(/lost pinned status|admission generation/);
+      expect(harness.events).toEqual(['lock', 'journal-read', 'release']);
+      expect(harness.getJournal()).toBe(initial);
+      expect(request.close).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('rejects ordinary, drained and restore-current paths before they can consume a pending rollback', async () => {
     const fixture = await createSingleNodeStatusAuthorityFixture();
     const initial = createHarness(
@@ -297,6 +336,11 @@ describe('provider-neutral single-node deployment update', () => {
         coordinator.update({ ...createRequest(target).value, drain: true }),
       ).rejects.toThrow(/lost remote/);
       expect(harness.getJournal().release.transition.drain).toBe(true);
+      const fence = harness.getJournal().release.transition.drainFence;
+      expect(fence).toEqual({
+        transitionId: expect.any(String),
+        admissionVersion: 0,
+      });
       expect(harness.getJournal().release.current.desired).toEqual(
         fixture.desired,
       );
@@ -326,6 +370,12 @@ describe('provider-neutral single-node deployment update', () => {
         fixture.desired.artifact.artifactId,
         (restore ? target : fixture).desired.artifact.artifactId,
       ]);
+      for (const request of harness.getActivationRequests())
+        expect(request.drainGuard).toEqual({
+          ...fence,
+          source: drainRelease(fixture.desired.artifact),
+          target: drainRelease(target.desired.artifact),
+        });
       expect(harness.getJournal().release.transition).toBeNull();
     },
   );
@@ -378,6 +428,40 @@ describe('provider-neutral single-node deployment update', () => {
       );
     },
   );
+
+  it('clears a fenced retirement on A even when a separate manual pause remains closed', async () => {
+    const fixture = await createSingleNodeStatusAuthorityFixture();
+    const active = createSingleNodeStatusActiveJournal(fixture);
+    const target = createTarget(fixture, 'manual');
+    const fence = await createHarness(
+      fixture,
+      active,
+    ).dependencies.prepareDrain({ target: target.desired.artifact });
+    const pending = prepareSingleNodeDeploymentReleaseUpdate(
+      active,
+      target.desired,
+      true,
+      fence,
+    );
+    const harness = createHarness(fixture, pending, {
+      failActivationCalls: 1,
+      activationError: new SingleNodeRemoteDrainRefusedError(
+        'Independent pause',
+        1,
+        'CLOSED',
+      ),
+    });
+    const { artifactId, byteDigest, size } = fixture.artifactRecord;
+    await expect(
+      createSingleNodeDeploymentUpdateCoordinator(harness.dependencies).recover(
+        createRequest({
+          ...fixture,
+          observation: { artifactId, byteDigest, size },
+        }).value,
+      ),
+    ).rejects.toThrow(/pending update was cleared/);
+    expect(harness.getJournal().release).toEqual(active.release);
+  });
 
   it('keeps the transition when the guest refuses to restore current', async () => {
     const fixture = await createSingleNodeStatusAuthorityFixture();

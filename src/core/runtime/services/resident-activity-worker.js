@@ -1900,6 +1900,14 @@ export async function runLocalResidentActivityService(
           coordinatorId: owner.sessionId,
           ledger,
           context: controlContext,
+          ...(foregroundRunId === undefined
+            ? {
+                residentRelease: {
+                  revisionId: binding.identity.revisionId,
+                  artifactId,
+                },
+              }
+            : {}),
           ...(predecessor ? { predecessor } : {}),
           handler: async (boundLedger, authority) => {
             if (signal?.aborted) return Object.freeze({ processed: 0 });
@@ -1912,6 +1920,15 @@ export async function runLocalResidentActivityService(
                   configuration: applicationStateConfiguration,
                   ...(signal === undefined ? {} : { signal }),
                 });
+              if (supervision && !signal?.aborted) {
+                await reconstructResidentExecutionHistory({
+                  ledger: boundLedger,
+                  appId: binding.identity.appId,
+                  currentRevisionId: binding.identity.revisionId,
+                  coordinatorAuthority: authority,
+                  signal,
+                });
+              }
             } catch (error) {
               if (signal?.aborted && error === signal.reason) {
                 return Object.freeze({ processed: 0 });
@@ -1920,14 +1937,6 @@ export async function runLocalResidentActivityService(
             }
             if (signal?.aborted) return Object.freeze({ processed: 0 });
             if (supervision) {
-              await reconstructResidentExecutionHistory({
-                ledger: boundLedger,
-                appId: binding.identity.appId,
-                currentRevisionId: binding.identity.revisionId,
-                coordinatorAuthority: authority,
-                signal,
-              });
-              if (signal?.aborted) return Object.freeze({ processed: 0 });
               await supervision.arm(
                 authority,
                 applicationStateReadiness,

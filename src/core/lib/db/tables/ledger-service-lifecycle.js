@@ -22,7 +22,10 @@ import {
   assertCoordinatorAuthorityCurrent,
   createCoordinatorAuthorityFence,
 } from './coordinator-authority.js';
-import { getLocalApplicationServiceStartFence } from './local-application-activation.js';
+import {
+  getLocalApplicationServiceStartFence,
+  getLocalApplicationWriterFence,
+} from './local-application-activation.js';
 
 /**
  * One lifecycle record is intentionally colocated with execution-ledger data,
@@ -391,6 +394,47 @@ function toLifecycleSnapshot(record) {
   });
 }
 
+/** @typedef {{lifecycle: Readonly<Record<string, any>> | null, beforeWrite: () => Promise<void>}} LocalClaimGuard */
+/** @typedef {LocalClaimGuard & {ownership: Readonly<Record<string, any>>}} LocalStartGuard */
+
+/**
+ * The local owner can disappear before its session closes. Pin the exact
+ * lifecycle seen by the caller's probes, including its initial absence.
+ * @param {string} serviceId - Application service.
+ * @param {Record<string, any> | null} current - Validated storage record.
+ * @param {LocalClaimGuard} guard - Pre-bind lifecycle observation.
+ */
+function assertObservedLifecycle(serviceId, current, guard) {
+  if (
+    !hasSameCanonicalJson(
+      current && toLifecycleSnapshot(current),
+      guard.lifecycle,
+    )
+  )
+    throw new LedgerServiceOwnershipConflictError(
+      serviceId,
+      'observed lifecycle changed during local acquisition',
+    );
+}
+
+/**
+ * @param {import('../base.js').DBClient} db - Control store.
+ * @param {string} tableName - Shared table.
+ * @param {string} serviceId - Valid typed service identity.
+ * @returns {Promise<Record<string, any> | null>} - Validated lifecycle record.
+ */
+async function readLifecycleRecord(db, tableName, serviceId) {
+  const record = await db.get({
+    tableName,
+    keyName: KEY_NAME,
+    keyValue: getLedgerServiceLifecyclePartitionKey(serviceId),
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: LEDGER_SERVICE_LIFECYCLE_SORT_KEY,
+    consistentRead: true,
+  });
+  return record ? normalizeStorageRecord(record, serviceId) : null;
+}
+
 /**
  * @param {unknown} raw - Durable record returned by the backing DB.
  * @param {string} serviceId - Expected service identity.
@@ -602,7 +646,7 @@ function normalizeGetOptions(value) {
  * same transaction. STARTING and shutdown retain their local lifecycle fences
  * so a superseded coordinator can still clean up its owned service session.
  * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number, applicationStateReadiness?: unknown}} options - Store dependencies.
- * @returns {{get: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, start: (input: {serviceId: string, appId: string, revisionId: string, artifactId?: string, sessionId: string, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markReady: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markStopping: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markStopped: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>}} - Durable lifecycle API.
+ * @returns {{get: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, start: (input: {serviceId: string, appId: string, revisionId: string, artifactId?: string, sessionId: string, observedAt?: number}, guard?: LocalStartGuard) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markReady: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markStopping: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>, markStopped: (input: {serviceId: string, sessionId: string, generation: number, observedAt?: number}) => Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>}} - Durable lifecycle API.
  */
 export function createLedgerServiceLifecycle({
   db,
@@ -702,15 +746,7 @@ export function createLedgerServiceLifecycle({
    * @returns {Promise<Record<string, any> | null>} - Validated raw storage record.
    */
   async function readStored(serviceId) {
-    const record = await db.get({
-      tableName: resolvedTableName,
-      keyName: KEY_NAME,
-      keyValue: getLedgerServiceLifecyclePartitionKey(serviceId),
-      sortKeyName: SORT_KEY_NAME,
-      sortKeyValue: LEDGER_SERVICE_LIFECYCLE_SORT_KEY,
-      consistentRead: true,
-    });
-    return record ? normalizeStorageRecord(record, serviceId) : null;
+    return readLifecycleRecord(db, resolvedTableName, serviceId);
   }
 
   /**
@@ -729,11 +765,13 @@ export function createLedgerServiceLifecycle({
    * Repeating the exact initial STARTING write is idempotent; reusing that
    * session after it advances is rejected so an old process cannot regain it.
    * @param {{serviceId: string, appId: string, revisionId: string, artifactId?: string, sessionId: string, observedAt?: number}} input - Fresh owner identity.
+   * @param {LocalStartGuard} [guard] - Local acquisition and endpoint check.
    * @returns {Promise<{applied: boolean, lifecycle: Readonly<Record<string, any>>}>} - Current durable lifecycle.
    */
-  async function start(input) {
+  async function start(input, guard) {
     const options = normalizeStartOptions(input, now);
     const current = await readStored(options.serviceId);
+    if (guard) assertObservedLifecycle(options.serviceId, current, guard);
     if (current && current.session_id === options.sessionId) {
       if (
         current.app_id === options.appId &&
@@ -772,10 +810,38 @@ export function createLedgerServiceLifecycle({
       startedAt: options.observedAt,
       updatedAt: options.observedAt,
     });
+    const checks = [admissionFence];
+    if (guard) {
+      // A successful claim alone cannot authorize replacing the predecessor:
+      // the owner can change while the resident is checking admission.
+      const owner = await readOwnershipRecord(
+        db,
+        resolvedTableName,
+        options.serviceId,
+      );
+      if (
+        !owner ||
+        !matchesExpectedOwnership(owner, guard.ownership) ||
+        owner.session_id !== options.sessionId ||
+        owner.owner_kind !== LedgerServiceOwnerKind.RESIDENT
+      )
+        throw new LedgerServiceOwnershipConflictError(
+          options.serviceId,
+          'wrong startup owner',
+        );
+      checks.push({
+        keyName: KEY_NAME,
+        keyValue: getLedgerServiceLifecyclePartitionKey(options.serviceId),
+        sortKeyName: SORT_KEY_NAME,
+        sortKeyValue: LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
+        conditions: ownershipReplacementConditions(owner),
+      });
+      await guard.beforeWrite();
+    }
     try {
       await db.transactionWrite({
         tableName: resolvedTableName,
-        conditionChecks: [admissionFence],
+        conditionChecks: checks,
         putRequests: [
           {
             keyName: KEY_NAME,
@@ -791,6 +857,7 @@ export function createLedgerServiceLifecycle({
       if (isConditionalCheckFailed(error)) {
         const raced = await readStored(options.serviceId);
         if (
+          !guard &&
           raced &&
           raced.session_id === options.sessionId &&
           raced.app_id === options.appId &&
@@ -1089,6 +1156,24 @@ function createOwnershipStorageRecord(input) {
 }
 
 /**
+ * @param {import('../base.js').DBClient} db - Control store.
+ * @param {string} tableName - Shared table.
+ * @param {string} serviceId - Valid typed service identity.
+ * @returns {Promise<Record<string, any> | null>} - Validated ownership record.
+ */
+async function readOwnershipRecord(db, tableName, serviceId) {
+  const record = await db.get({
+    tableName,
+    keyName: KEY_NAME,
+    keyValue: getLedgerServiceLifecyclePartitionKey(serviceId),
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
+    consistentRead: true,
+  });
+  return record ? normalizeOwnershipStorageRecord(record, serviceId) : null;
+}
+
+/**
  * @param {unknown} value - Candidate public ownership snapshot.
  * @param {string} label - Human-readable boundary label.
  * @returns {Record<string, any>} - Validated expected ownership snapshot.
@@ -1277,7 +1362,7 @@ function normalizeOwnershipGetOptions(value) {
  * snapshot as `expected` when attempting a takeover. This makes a candidate
  * owner unable to overwrite an owner that changed after its probe.
  * @param {{db: import('../base.js').DBClient, tableName: string, now?: () => number}} options - Store dependencies.
- * @returns {{getOwnership: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, claimOwnership: (input: {serviceId: string, appId: string, scopeId: string, principalId: string, sessionId: string, ownerKind: 'resident' | 'manual', expected: Readonly<Record<string, any>> | null, claimedAt?: number}) => Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>, releaseOwnership: (input: {serviceId: string, scopeId: string, principalId: string, sessionId: string, generation: number}) => Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>}} - Durable ownership API.
+ * @returns {{getLifecycle: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, getOwnership: (input: {serviceId: string}) => Promise<Readonly<Record<string, any>> | null>, claimOwnership: (input: {serviceId: string, appId: string, scopeId: string, principalId: string, sessionId: string, ownerKind: 'resident' | 'manual', expected: Readonly<Record<string, any>> | null, claimedAt?: number}, guard?: LocalClaimGuard) => Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>, releaseOwnership: (input: {serviceId: string, scopeId: string, principalId: string, sessionId: string, generation: number}) => Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>}} - Durable ownership API.
  */
 export function createLedgerServiceOwnership({
   db,
@@ -1306,15 +1391,7 @@ export function createLedgerServiceOwnership({
    * @returns {Promise<Record<string, any> | null>} - Validated raw ownership record.
    */
   async function readStoredOwnership(serviceId) {
-    const record = await db.get({
-      tableName: resolvedTableName,
-      keyName: KEY_NAME,
-      keyValue: getLedgerServiceLifecyclePartitionKey(serviceId),
-      sortKeyName: SORT_KEY_NAME,
-      sortKeyValue: LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
-      consistentRead: true,
-    });
-    return record ? normalizeOwnershipStorageRecord(record, serviceId) : null;
+    return readOwnershipRecord(db, resolvedTableName, serviceId);
   }
 
   /**
@@ -1328,13 +1405,24 @@ export function createLedgerServiceOwnership({
   }
 
   /**
+   * @param {{serviceId: string}} input - Service identity.
+   * @returns {Promise<Readonly<Record<string, any>> | null>} - Session retained after owner release.
+   */
+  async function getLifecycle(input) {
+    const { serviceId } = normalizeGetOptions(input);
+    const row = await readLifecycleRecord(db, resolvedTableName, serviceId);
+    return row && toLifecycleSnapshot(row);
+  }
+
+  /**
    * Claim a locally-probed vacant or stale ownership record. The explicit
    * expected snapshot is both the caller's liveness decision boundary and the
    * durable compare-and-swap fence; this function never decides staleness.
    * @param {{serviceId: string, appId: string, scopeId: string, principalId: string, sessionId: string, ownerKind: 'resident' | 'manual', expected: Readonly<Record<string, any>> | null, claimedAt?: number}} input - Candidate ownership and exact observed predecessor.
+   * @param {LocalClaimGuard} [guard] - Local pre-bind lifecycle and final endpoint recheck.
    * @returns {Promise<{applied: boolean, ownership: Readonly<Record<string, any>>}>} - Current durable ownership.
    */
-  async function claimOwnership(input) {
+  async function claimOwnership(input, guard) {
     const options = normalizeOwnershipClaimOptions(input, now);
     const current = await readStoredOwnership(options.serviceId);
     if (options.expected === null) {
@@ -1388,9 +1476,35 @@ export function createLedgerServiceOwnership({
       claimedAt: options.claimedAt,
       updatedAt: options.claimedAt,
     });
+    const selection = await getLocalApplicationWriterFence({
+      db,
+      tableName: resolvedTableName,
+      appId: options.appId,
+      resident: options.ownerKind === LedgerServiceOwnerKind.RESIDENT,
+    });
+    const checks = [selection];
+    if (guard) {
+      const lifecycle = await readLifecycleRecord(
+        db,
+        resolvedTableName,
+        options.serviceId,
+      );
+      assertObservedLifecycle(options.serviceId, lifecycle, guard);
+      checks.push({
+        keyName: KEY_NAME,
+        keyValue: getLedgerServiceLifecyclePartitionKey(options.serviceId),
+        sortKeyName: SORT_KEY_NAME,
+        sortKeyValue: LEDGER_SERVICE_LIFECYCLE_SORT_KEY,
+        conditions: lifecycle
+          ? replacementConditions(lifecycle)
+          : [notExists(SORT_KEY_NAME)],
+      });
+      await guard.beforeWrite();
+    }
     try {
       await db.transactionWrite({
         tableName: resolvedTableName,
+        conditionChecks: checks,
         putRequests: [
           {
             keyName: KEY_NAME,
@@ -1477,7 +1591,7 @@ export function createLedgerServiceOwnership({
     return { applied: true, ownership };
   }
 
-  return { getOwnership, claimOwnership, releaseOwnership };
+  return { getLifecycle, getOwnership, claimOwnership, releaseOwnership };
 }
 
 export default {

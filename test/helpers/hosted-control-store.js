@@ -37,10 +37,12 @@ export function acquireResidentSessionOnly({
   }
   /** @type {Ownership} */
   const ownership = {
+    getLifecycle: (input) =>
+      withOwnership((store) => store.getLifecycle(input)),
     getOwnership: (input) =>
       withOwnership((store) => store.getOwnership(input)),
-    claimOwnership: (input) =>
-      withOwnership((store) => store.claimOwnership(input)),
+    claimOwnership: (input, guard) =>
+      withOwnership((store) => store.claimOwnership(input, guard)),
     releaseOwnership: (input) =>
       withOwnership((store) => store.releaseOwnership(input)),
   };

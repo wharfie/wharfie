@@ -2,13 +2,17 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import createLMDB from '../../../src/core/lib/db/adapters/lmdb.js';
 import {
+  LEDGER_SERVICE_LIFECYCLE_SORT_KEY,
+  LEDGER_SERVICE_OWNERSHIP_SORT_KEY,
   LedgerServiceLifecycleStatus,
   LedgerServiceOwnerKind,
   createLedgerServiceId,
@@ -18,13 +22,18 @@ import {
 } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
 import {
   LocalServiceSessionActiveError,
+  LocalServiceSessionEndpointError,
   acquireLocalServiceSession,
+  getLocalServiceSessionEndpoint,
+  getLocalServiceSessionOwnerCommandEndpoint,
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
 } from '../../../src/core/runtime/local-service-session.js';
+import { withLocalLedgerServiceMutationOwnership } from '../../../src/core/runtime/operator/execution-ledger-store.js';
 import {
   LedgerServiceRuntimeStatus,
+  acquireLocalLedgerServiceSession,
   createLedgerService,
 } from '../../../src/core/runtime/services/ledger-service.js';
 
@@ -47,28 +56,81 @@ afterEach(async () => {
 
 /**
  * @param {{adapter?: 'lmdb'}} [options] - Optional durable adapter selection.
- * @returns {{lifecycle: ReturnType<typeof createLedgerServiceLifecycle>, ownership: ReturnType<typeof createLedgerServiceOwnership>, sessionRoot: string}} - Isolated durable lifecycle dependencies.
+ * @returns {{db: import('../../../src/core/lib/db/base.js').DBClient, controlPath:string, tableName:string, lifecycle: ReturnType<typeof createLedgerServiceLifecycle>, ownership: ReturnType<typeof createLedgerServiceOwnership>, sessionRoot: string}} - Isolated durable lifecycle dependencies.
  */
 function createDependencies(options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'wharfie-resident-service-'));
+  const controlPath = join(root, 'control');
+  const tableName = 'wharfie-execution-ledger-v3';
   const db =
     options.adapter === 'lmdb'
-      ? createLMDB({ path: join(root, 'control') })
-      : createVanillaDB({ path: join(root, 'control') });
+      ? createLMDB({ path: controlPath })
+      : createVanillaDB({ path: controlPath });
   cleanups.push(async () => {
     await db.close();
     rmSync(root, { recursive: true, force: true });
   });
   return {
-    lifecycle: createLedgerServiceLifecycle({
-      db,
-      tableName: 'wharfie-execution-ledger-v3',
-    }),
-    ownership: createLedgerServiceOwnership({
-      db,
-      tableName: 'wharfie-execution-ledger-v3',
-    }),
+    db,
+    controlPath,
+    tableName,
+    lifecycle: createLedgerServiceLifecycle({ db, tableName }),
+    ownership: createLedgerServiceOwnership({ db, tableName }),
     sessionRoot: join(root, 'service-namespace'),
+  };
+}
+
+/**
+ * Bind the real old socket at the requested boundary, or make only that
+ * endpoint inconclusive. Leave all candidate probes and binds intact.
+ * @param {{serviceId:string,sessionId:string,sessionRoot:string}} old
+ * @param {string} fault
+ */
+function predecessorFault(old, fault) {
+  const endpoint = fault.endsWith('command')
+    ? getLocalServiceSessionOwnerCommandEndpoint(old)
+    : getLocalServiceSessionEndpoint(old);
+  const listener = net.createServer((socket) => socket.end());
+  const unknown = fault.startsWith('unknown');
+  const expose = async () => {
+    if (unknown) {
+      const connect = net.createConnection;
+      jest.spyOn(net, 'createConnection').mockImplementation((address) => {
+        if (address === endpoint)
+          throw Object.assign(new Error('probe unavailable'), {
+            code: 'EACCES',
+          });
+        return connect(address);
+      });
+    } else {
+      listener.listen(endpoint);
+      await once(listener, 'listening');
+    }
+  };
+  const bind = jest.fn(
+    async (
+      /** @type {Parameters<typeof acquireLocalServiceSession>[0]} */ input,
+    ) => {
+      const bound = await acquireLocalServiceSession(input);
+      cleanups.push(bound.release);
+      await expose();
+      return bound;
+    },
+  );
+  const close = async () => {
+    jest.restoreAllMocks();
+    if (!listener.listening) return;
+    const closed = once(listener, 'close');
+    listener.close();
+    await closed;
+  };
+  return {
+    bind,
+    expose,
+    close,
+    error: unknown
+      ? LocalServiceSessionEndpointError
+      : LocalServiceSessionActiveError,
   };
 }
 
@@ -119,13 +181,11 @@ describe('resident ledger service lifecycle', () => {
       artifactId: ARTIFACT_A,
       status: LedgerServiceLifecycleStatus.STARTING,
     });
-    expect(startLifecycle).toHaveBeenCalledWith(
-      expect.objectContaining({
-        appId: APP_ID,
-        revisionId: REVISION_A,
-        artifactId: ARTIFACT_A,
-      }),
-    );
+    expect(startLifecycle.mock.calls[0][0]).toMatchObject({
+      appId: APP_ID,
+      revisionId: REVISION_A,
+      artifactId: ARTIFACT_A,
+    });
     await service.stop();
 
     expect(() =>
@@ -266,6 +326,28 @@ describe('resident ledger service lifecycle', () => {
       generation: 1,
     });
 
+    // A failed start can release its claim without publishing STOPPED.
+    const old = predecessorFault(
+      {
+        serviceId: failed.getServiceId(),
+        sessionRoot,
+        sessionId: persisted?.sessionId,
+      },
+      'command',
+    );
+    await old.expose();
+    try {
+      await expect(
+        acquireLocalLedgerServiceSession({
+          appId: APP_ID,
+          ownership,
+          sessionRoot,
+        }),
+      ).rejects.toBeInstanceOf(old.error);
+    } finally {
+      await old.close();
+    }
+
     const successor = createLedgerService({
       appId: APP_ID,
       revisionId: REVISION_B,
@@ -280,6 +362,456 @@ describe('resident ledger service lifecycle', () => {
     });
     await successor.stop();
   });
+
+  it.each([
+    ['resident', 'command'],
+    ['manual', 'command'],
+    ['resident', 'session'],
+    ['resident', 'unknown command'],
+    ['manual', 'unknown command'],
+    ['resident', 'unknown session'],
+  ])(
+    'rechecks the old %s owner after binding the candidate (%s)',
+    async (kind, fault) => {
+      const { lifecycle, ownership, sessionRoot } = createDependencies({
+        adapter: 'lmdb',
+      });
+      const serviceId = createLedgerServiceId({ appId: APP_ID });
+      const old = {
+        serviceId,
+        sessionId: createLedgerServiceSessionId(),
+        sessionRoot,
+      };
+      const stale = await ownership.claimOwnership({
+        serviceId,
+        appId: APP_ID,
+        sessionId: old.sessionId,
+        scopeId: getLocalServiceSessionScopeId({ sessionRoot }),
+        principalId: getLocalServiceSessionPrincipalId(),
+        ownerKind: kind === 'resident' ? 'resident' : 'manual',
+        expected: null,
+      });
+      if (kind === 'resident')
+        await lifecycle.start({
+          serviceId,
+          appId: APP_ID,
+          sessionId: old.sessionId,
+          revisionId: REVISION_B,
+        });
+      const prior = await lifecycle.get({ serviceId });
+      const candidate = {
+        serviceId,
+        sessionId: createLedgerServiceSessionId(),
+        sessionRoot,
+      };
+      const late = predecessorFault(old, fault);
+      const service = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        artifactId: ARTIFACT_A,
+        lifecycle,
+        ownership,
+        sessionRoot,
+        sessionId: candidate.sessionId,
+        acquireSession: late.bind,
+      });
+      try {
+        await expect(service.start()).rejects.toBeInstanceOf(late.error);
+        expect(service.ownsLocalSession()).toBe(false);
+        // An automatic retry with the listener already present must fail
+        // before it even binds another candidate.
+        const bind = jest.fn(acquireLocalServiceSession);
+        const restart = createLedgerService({
+          appId: APP_ID,
+          revisionId: REVISION_A,
+          lifecycle,
+          ownership,
+          sessionRoot,
+          acquireSession: bind,
+        });
+        await expect(restart.start()).rejects.toBeInstanceOf(late.error);
+        expect(bind).not.toHaveBeenCalled();
+        expect(await ownership.getOwnership({ serviceId })).toEqual(
+          stale.ownership,
+        );
+        expect(await lifecycle.get({ serviceId })).toEqual(prior);
+        await expect(
+          probeLocalServiceSession(candidate),
+        ).resolves.toMatchObject({ status: 'absent' });
+      } finally {
+        await late.close();
+      }
+      const retry = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        artifactId: ARTIFACT_A,
+        lifecycle,
+        ownership,
+        sessionRoot,
+      });
+      try {
+        await expect(retry.start()).resolves.toMatchObject({
+          status: 'READY',
+          artifactId: ARTIFACT_A,
+        });
+        expect(retry.getLocalOwner()?.ownership.generation).toBe(
+          stale.ownership.generation + 1,
+        );
+      } finally {
+        await retry.stop();
+      }
+    },
+  );
+
+  async function releasedSource(packaged = true) {
+    const deps = createDependencies({ adapter: 'lmdb' });
+    const { lifecycle, ownership, sessionRoot, controlPath, tableName, db } =
+      deps;
+    const previous = createLedgerService({
+      appId: APP_ID,
+      revisionId: REVISION_B,
+      ...(packaged ? { artifactId: `waf1_${'B'.repeat(42)}A` } : {}),
+      lifecycle,
+      ownership,
+      sessionRoot,
+    });
+    const { serviceId, sessionId } = await previous.start();
+    const stopped = await previous.stop();
+    expect(stopped).toMatchObject({ status: 'STOPPED', sessionId });
+    expect(await ownership.getOwnership({ serviceId })).toBeNull();
+    const context = {
+      db,
+      controlPath,
+      tableName,
+      sessionPath: sessionRoot,
+      adapterName: /** @type {const} */ ('lmdb'),
+      readOnly: false,
+    };
+    return {
+      ...deps,
+      context,
+      stopped,
+      old: { serviceId, sessionId, sessionRoot },
+    };
+  }
+
+  it.each(
+    ['resident', 'manual'].flatMap((kind) =>
+      ['session', 'command', 'unknown session', 'unknown command'].map(
+        (fault) => [kind, fault],
+      ),
+    ),
+  )(
+    'protects the released STOPPED session before and after %s binding (%s)',
+    async (kind, fault) => {
+      const { lifecycle, ownership, sessionRoot, context, stopped, old } =
+        await releasedSource(kind === 'resident');
+      const { serviceId } = old;
+      const candidate = {
+        serviceId,
+        sessionRoot,
+        sessionId: createLedgerServiceSessionId(),
+      };
+      const { bind, close, error } = predecessorFault(old, fault);
+      const options = { appId: APP_ID, ownership, sessionRoot };
+      const start = {
+        ...options,
+        revisionId: REVISION_A,
+        artifactId: ARTIFACT_A,
+        lifecycle,
+      };
+      const handler = jest.fn(async () => 'entered');
+      const manual = () =>
+        withLocalLedgerServiceMutationOwnership({
+          appId: APP_ID,
+          context,
+          handler,
+        });
+      try {
+        const request = {
+          sessionId: candidate.sessionId,
+          acquireSession: bind,
+        };
+        if (kind === 'resident')
+          await expect(
+            createLedgerService({ ...start, ...request }).start(),
+          ).rejects.toBeInstanceOf(error);
+        else
+          await expect(
+            acquireLocalLedgerServiceSession({ ...options, ...request }),
+          ).rejects.toBeInstanceOf(error);
+        expect(bind).toHaveBeenCalledTimes(1);
+        expect(await probeLocalServiceSession(candidate)).toMatchObject({
+          status: 'absent',
+        });
+        const early = jest.fn(acquireLocalServiceSession);
+        await expect(
+          createLedgerService({ ...start, acquireSession: early }).start(),
+        ).rejects.toBeInstanceOf(error);
+        await expect(
+          acquireLocalLedgerServiceSession({
+            ...options,
+            acquireSession: early,
+          }),
+        ).rejects.toBeInstanceOf(error);
+        expect(early).not.toHaveBeenCalled();
+        await expect(manual()).rejects.toBeInstanceOf(error);
+        expect(handler).not.toHaveBeenCalled();
+        expect(await ownership.getOwnership({ serviceId })).toBeNull();
+        expect(await lifecycle.get({ serviceId })).toEqual(stopped);
+      } finally {
+        await close();
+      }
+      await expect(manual()).resolves.toBe('entered');
+      expect(await lifecycle.get({ serviceId })).toEqual(stopped);
+      const successor = createLedgerService(start);
+      try {
+        await expect(successor.start()).resolves.toMatchObject({
+          status: 'READY',
+          generation: 2,
+          artifactId: ARTIFACT_A,
+        });
+      } finally {
+        await successor.stop();
+      }
+    },
+  );
+
+  it.each(['during bind', 'before claim commit', 'after claim commit'])(
+    'rejects a changed stopped lifecycle %s',
+    async (point) => {
+      const { db, tableName, lifecycle, ownership, sessionRoot, old } =
+        await releasedSource();
+      const { serviceId } = old;
+      const next = { serviceId, sessionId: createLedgerServiceSessionId() };
+      const change = async () => {
+        const { lifecycle: started } = await lifecycle.start({
+          ...next,
+          appId: APP_ID,
+          revisionId: REVISION_B,
+        });
+        const token = { ...next, generation: started.generation };
+        await lifecycle.markStopping(token);
+        await lifecycle.markStopped(token);
+      };
+      const guarded = createLedgerServiceOwnership({
+        tableName,
+        db: {
+          ...db,
+          transactionWrite: async (input) => {
+            const claiming =
+              input.putRequests?.[0]?.record.sort_key ===
+              LEDGER_SERVICE_OWNERSHIP_SORT_KEY;
+            if (claiming && point === 'before claim commit') await change();
+            const result = await db.transactionWrite(input);
+            if (claiming && point === 'after claim commit') await change();
+            return result;
+          },
+        },
+      });
+      const successor = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        lifecycle,
+        ownership: guarded,
+        sessionRoot,
+        acquireSession: async (input) => {
+          const candidate = await acquireLocalServiceSession(input);
+          cleanups.push(candidate.release);
+          if (point === 'during bind') await change();
+          return candidate;
+        },
+      });
+      await expect(successor.start()).rejects.toThrow(
+        /changed|concurrent|lifecycle/,
+      );
+      expect(successor.ownsLocalSession()).toBe(false);
+      expect(await ownership.getOwnership({ serviceId })).toBeNull();
+      expect(await lifecycle.get({ serviceId })).toMatchObject({
+        status: 'STOPPED',
+        sessionId: next.sessionId,
+        generation: 2,
+      });
+    },
+  );
+
+  it.each(['resident', 'manual'])(
+    'rechecks a released predecessor after a lost %s claim reply',
+    async (kind) => {
+      const {
+        old,
+        db,
+        context,
+        sessionRoot,
+        tableName,
+        ownership,
+        lifecycle,
+        stopped,
+      } = await releasedSource(false);
+      const listener = predecessorFault(old, 'command');
+      const { serviceId } = old;
+      const handler = jest.fn(async () => 'entered');
+      let revive = true;
+      /** @type {typeof db} */
+      const interrupted = {
+        ...db,
+        transactionWrite: async (input) => {
+          const result = await db.transactionWrite(input);
+          if (
+            input.putRequests?.[0]?.record.sort_key ===
+            LEDGER_SERVICE_OWNERSHIP_SORT_KEY
+          ) {
+            if (revive) await listener.expose();
+            throw new Error('lost claim reply');
+          }
+          return result;
+        },
+      };
+      const attempt = async () => {
+        if (kind === 'manual')
+          return withLocalLedgerServiceMutationOwnership({
+            appId: APP_ID,
+            context: { ...context, db: interrupted },
+            handler,
+          });
+        const service = createLedgerService({
+          appId: APP_ID,
+          revisionId: REVISION_A,
+          sessionRoot,
+          lifecycle,
+          ownership: createLedgerServiceOwnership({
+            db: interrupted,
+            tableName,
+          }),
+        });
+        try {
+          return (await service.start()).status;
+        } finally {
+          if (service.ownsLocalSession()) await service.stop();
+        }
+      };
+      try {
+        await expect(attempt()).rejects.toBeInstanceOf(
+          LocalServiceSessionActiveError,
+        );
+        expect(handler).not.toHaveBeenCalled();
+        expect(await ownership.getOwnership({ serviceId })).toBeNull();
+        expect(await lifecycle.get({ serviceId })).toEqual(stopped);
+      } finally {
+        await listener.close();
+      }
+      revive = false;
+      await expect(attempt()).resolves.toBe(
+        kind === 'manual' ? 'entered' : 'READY',
+      );
+      expect(await ownership.getOwnership({ serviceId })).toBeNull();
+    },
+  );
+
+  it('cannot overwrite STOPPED if another claim wins at the STARTING write', async () => {
+    const { old, db, sessionRoot, tableName, ownership, lifecycle, stopped } =
+      await releasedSource();
+    const { serviceId } = old;
+    const otherId = createLedgerServiceSessionId();
+    const guarded = createLedgerServiceLifecycle({
+      tableName,
+      db: {
+        ...db,
+        transactionWrite: async (input) => {
+          if (
+            input.putRequests?.[0]?.record.sort_key ===
+            LEDGER_SERVICE_LIFECYCLE_SORT_KEY
+          ) {
+            const expected = await ownership.getOwnership({ serviceId });
+            expect(expected).toMatchObject({ ownerKind: 'resident' });
+            await ownership.claimOwnership({
+              serviceId,
+              appId: APP_ID,
+              sessionId: otherId,
+              ownerKind: 'manual',
+              scopeId: getLocalServiceSessionScopeId({ sessionRoot }),
+              principalId: getLocalServiceSessionPrincipalId(),
+              expected,
+            });
+          }
+          return db.transactionWrite(input);
+        },
+      },
+    });
+    const successor = createLedgerService({
+      appId: APP_ID,
+      revisionId: REVISION_A,
+      sessionRoot,
+      lifecycle: guarded,
+      ownership,
+    });
+    // The startup transaction and the subsequent stale release must both fail.
+    await expect(successor.start()).rejects.toMatchObject({
+      errors: [
+        { reason: 'concurrent lifecycle update' },
+        { reason: 'stale session' },
+      ],
+    });
+    expect(await lifecycle.get({ serviceId })).toEqual(stopped);
+    const other = await ownership.getOwnership({ serviceId });
+    expect(other).toMatchObject({ sessionId: otherId });
+    // The intervening stale claim must not hide the older stopped session.
+    const listener = predecessorFault(old, 'session');
+    await listener.expose();
+    try {
+      await expect(
+        createLedgerService({
+          appId: APP_ID,
+          revisionId: REVISION_A,
+          sessionRoot,
+          lifecycle,
+          ownership,
+        }).start(),
+      ).rejects.toBeInstanceOf(LocalServiceSessionActiveError);
+      expect(await ownership.getOwnership({ serviceId })).toEqual(other);
+      expect(await lifecycle.get({ serviceId })).toEqual(stopped);
+    } finally {
+      await listener.close();
+    }
+  });
+
+  it.each(['scope', 'principal'])(
+    'refuses to probe an old owner from a different %s',
+    async (fault) => {
+      const { lifecycle, ownership, sessionRoot } = createDependencies();
+      const serviceId = createLedgerServiceId({ appId: APP_ID });
+      const prior = await ownership.claimOwnership({
+        serviceId,
+        appId: APP_ID,
+        sessionId: createLedgerServiceSessionId(),
+        ownerKind: 'resident',
+        expected: null,
+        scopeId: getLocalServiceSessionScopeId({
+          sessionRoot:
+            fault === 'scope' ? join(sessionRoot, 'other') : sessionRoot,
+        }),
+        principalId:
+          fault === 'principal'
+            ? 'other-user'
+            : getLocalServiceSessionPrincipalId(),
+      });
+      const connect = jest.spyOn(net, 'createConnection');
+      const service = createLedgerService({
+        appId: APP_ID,
+        revisionId: REVISION_A,
+        lifecycle,
+        ownership,
+        sessionRoot,
+      });
+      await expect(service.start()).rejects.toThrow(
+        /scope or operating-system principal/,
+      );
+      expect(connect).not.toHaveBeenCalled();
+      expect(await ownership.getOwnership({ serviceId })).toEqual(
+        prior.ownership,
+      );
+    },
+  );
 
   it('lets exactly one fresh session replace an absent stale owner without reusing its endpoint', async () => {
     const { lifecycle, ownership, sessionRoot } = createDependencies({
@@ -297,6 +829,19 @@ describe('resident ledger service lifecycle', () => {
       expected: null,
       claimedAt: 1,
     });
+
+    const reuse = jest.fn(acquireLocalServiceSession);
+    await expect(
+      acquireLocalLedgerServiceSession({
+        appId: APP_ID,
+        ownership,
+        sessionRoot,
+        sessionId: staleSessionId,
+        ownerKind: 'resident',
+        acquireSession: reuse,
+      }),
+    ).rejects.toThrow(/fresh session/);
+    expect(reuse).not.toHaveBeenCalled();
 
     let staleObservations = 0;
     /** @type {() => void} */

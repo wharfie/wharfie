@@ -4,6 +4,11 @@ import path from 'node:path';
 
 import { createBoundedProcessRunner } from './bounded-process.js';
 import { createDeploymentSshIdentityStore } from './deployment-ssh-identity.js';
+import { createProductionSingleNodeRemoteExecutor } from './single-node-remote-exec.js';
+import {
+  drainRelease,
+  validateDrainFence,
+} from './services/systemd-drain-fence.js';
 import { assertManifestIsSecretFree } from './manifest-security.js';
 import {
   abandonSingleNodeDeploymentReleaseUpdate,
@@ -12,6 +17,7 @@ import {
   getSingleNodeDeploymentEffectiveDesired,
   getSingleNodeDeploymentEffectiveTargetRelease,
   prepareSingleNodeDeploymentReleaseUpdate,
+  renewSingleNodeDeploymentDrain,
   recordSingleNodeDeploymentActivation,
   settleSingleNodeDeploymentReleaseTransition,
   validateSingleNodeDeploymentJournal,
@@ -273,12 +279,16 @@ function validateSshIdentity(value) {
  * @returns {Readonly<Record<string, Function>>}
  */
 function validateDependencies(value) {
+  const keys =
+    value && typeof value === 'object' && Object.hasOwn(value, 'prepareDrain')
+      ? new Set([...DEPENDENCY_KEYS, 'prepareDrain'])
+      : DEPENDENCY_KEYS;
   const dependencies = exactObject(
     value,
-    DEPENDENCY_KEYS,
+    keys,
     'singleNodeDeploymentUpdate dependencies',
   );
-  for (const key of DEPENDENCY_KEYS) {
+  for (const key of keys) {
     if (typeof dependencies[key] !== 'function') {
       throw new TypeError(
         `singleNodeDeploymentUpdate dependency ${key} must be a function.`,
@@ -448,13 +458,39 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
       if (!restoreCurrent) {
         // The pure journal transition rejects an incompatible desired state
         // and, critically, a different in-flight target before SSH is read.
-        await commit(
-          prepareSingleNodeDeploymentReleaseUpdate(
-            journal,
-            targetDesired,
-            drain,
-          ),
+        let next = prepareSingleNodeDeploymentReleaseUpdate(
+          journal,
+          targetDesired,
+          drain,
         );
+        if (
+          drain &&
+          !targetsCurrent &&
+          (!transition ||
+            (transition.drainFence && !transition.target.activation))
+        ) {
+          const fence = validateDrainFence(
+            await ports.prepareDrain({
+              journal,
+              dataRoot: input.dataRoot,
+              target: targetDesired.artifact,
+            }),
+          );
+          if (!transition)
+            next = prepareSingleNodeDeploymentReleaseUpdate(
+              journal,
+              targetDesired,
+              true,
+              fence,
+            );
+          else if (transition.drainFence.transitionId !== fence.transitionId)
+            next = renewSingleNodeDeploymentDrain(journal, fence);
+          else if (
+            transition.drainFence.admissionVersion !== fence.admissionVersion
+          )
+            throw new Error('Conflicting drain admission generation.');
+        }
+        await commit(next);
         const effectiveDesired =
           getSingleNodeDeploymentEffectiveDesired(journal);
         const targetRelease =
@@ -508,6 +544,17 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
       };
       const activation = ports.activate({
         desired: targetDesired,
+        ...(journal.release.transition?.drainFence
+          ? {
+              drainGuard: {
+                ...journal.release.transition.drainFence,
+                source: drainRelease(priorRelease.desired.artifact),
+                target: drainRelease(
+                  journal.release.transition.target.desired.artifact,
+                ),
+              },
+            }
+          : {}),
         ...(drain
           ? {
               drainFromArtifactId: (restoreCurrent
@@ -532,9 +579,13 @@ export function createSingleNodeDeploymentUpdateCoordinator(dependencies) {
           // drain pending. Keeping the refused target would leave a source that
           // cannot drain (or read this journal) without any way forward.
           if (
-            restoreCurrent ||
             journal.release.transition === null ||
-            !(error instanceof SingleNodeRemoteDrainRefusedError)
+            !(error instanceof SingleNodeRemoteDrainRefusedError) ||
+            (restoreCurrent &&
+              !(
+                transition?.drainFence &&
+                error.independentAdmission === 'CLOSED'
+              ))
           )
             throw error;
           await commit(abandonSingleNodeDeploymentReleaseUpdate(journal));
@@ -676,6 +727,7 @@ export function createProductionSingleNodeDeploymentUpdateCoordinator() {
         incarnationId: value.incarnationId,
       }),
     activate: activator.activate,
+    prepareDrain: createProductionSingleNodeRemoteExecutor().prepareDrain,
   });
 }
 

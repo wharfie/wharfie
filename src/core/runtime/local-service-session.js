@@ -697,19 +697,33 @@ export async function probeLocalServiceSession(options) {
 }
 
 /**
- * Verify both exact endpoints before replacing a supervised local owner.
+ * Probe both exact endpoints before replacing a local owner.
  * A live or unclassifiable command listener is a veto even if the liveness
  * listener is already gone. Do not send any command or unlink a socket.
+ * @param {{serviceId: string, sessionId: string, sessionRoot?: string}} options - Retained owner.
+ * @param {(input: Parameters<typeof probeLocalServiceSession>[0]) => Promise<{endpoint: string, status: 'active'|'absent'|'unknown'}>} [probeSession] - Liveness reader.
+ * @returns {Promise<Array<{endpoint: string, status: 'active'|'absent'|'unknown', processId?: number}>>} - Liveness and command observations.
+ */
+export async function probeLocalServiceSessionEndpoints(
+  options,
+  probeSession = probeLocalServiceSession,
+) {
+  const session = normalizeServiceSessionOptions(options);
+  const endpoint = getLocalServiceSessionOwnerCommandEndpoint(session);
+  const [liveness, command] = await Promise.all([
+    probeSession(session),
+    probeLocalEndpoint(endpoint),
+  ]);
+  return [liveness, { endpoint, status: command.kind }];
+}
+
+/**
  * @param {{serviceId: string, sessionId: string, sessionRoot: string}} options - Retained owner.
  * @returns {Promise<boolean>} - Both listeners are demonstrably absent.
  */
 export async function localSessionEndpointsAbsent(options) {
-  const session = normalizeServiceSessionOptions(options);
-  const probes = await Promise.all([
-    probeLocalEndpoint(getLocalServiceSessionEndpoint(session)),
-    probeLocalEndpoint(getLocalServiceSessionOwnerCommandEndpoint(session)),
-  ]);
-  return probes.every((probe) => probe.kind === 'absent');
+  const probes = await probeLocalServiceSessionEndpoints(options);
+  return probes.every((probe) => probe.status === 'absent');
 }
 
 /**

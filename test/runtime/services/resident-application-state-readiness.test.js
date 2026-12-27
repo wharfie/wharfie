@@ -146,6 +146,27 @@ jest.unstable_mockModule(OWNER_COMMAND_IMPORT, () => ({
   ...realOwnerCommand,
   createLocalOwnerCommandServer,
 }));
+const supervisionModule =
+  '../../../src/core/runtime/services/local-resident-supervision.js';
+const supervision = await import(supervisionModule);
+const arm = jest.fn();
+jest.unstable_mockModule(supervisionModule, () => ({
+  ...supervision,
+  openLocalResidentSupervision: async () => ({
+    inspect: async () => undefined,
+    arm,
+  }),
+}));
+const historyModule =
+  '../../../src/core/runtime/services/resident-execution-reconstruction.js';
+const history = await import(historyModule);
+const reconstructResidentExecutionHistory = jest.fn(
+  history.reconstructResidentExecutionHistory,
+);
+jest.unstable_mockModule(historyModule, () => ({
+  ...history,
+  reconstructResidentExecutionHistory,
+}));
 const { runLocalResidentActivityService } =
   await import('../../../src/core/runtime/services/resident-activity-worker.js');
 const { LedgerServiceLifecycleStatus, createLedgerServiceId } = realLifecycle;
@@ -513,6 +534,36 @@ function expectWorkerNotStarted() {
 }
 
 describe('production resident application-state readiness', () => {
+  testOnUnix.each([false, true])(
+    'shutdown during supervised reconstruction drains unless a different failure races it (other failure: %s)',
+    async (fails) => {
+      const harness = await createHarness('resident-readiness-reconstruct');
+      const shutdown = new AbortController();
+      reconstructResidentExecutionHistory.mockImplementationOnce(
+        async (
+          /** @type {Parameters<typeof history.reconstructResidentExecutionHistory>[0]} */ options,
+        ) => {
+          shutdown.abort(new Error('drain requested'));
+          if (fails) throw new Error('history unavailable');
+          return await history.reconstructResidentExecutionHistory(options);
+        },
+      );
+      const run = runLocalResidentActivityService({
+        execution: harness.execution,
+        signal: shutdown.signal,
+        supervision: { file: join(harness.root, 'worker.json'), enroll: true },
+        configuration: harness.configuration,
+        applicationStateConfiguration: harness.applicationStateConfiguration,
+      });
+      if (fails) await expect(run).rejects.toThrow(/history unavailable/);
+      else await expect(run).resolves.toEqual({ processed: 0 });
+      expect(arm).not.toHaveBeenCalled();
+      expectWorkerNotStarted();
+      await expectStopped(harness, 1);
+    },
+    15_000,
+  );
+
   testOnUnix(
     'starts a real idle worker only with exact adoption, retains its barrier on stop, and advances the same store on restart',
     async () => {

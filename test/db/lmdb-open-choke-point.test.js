@@ -380,14 +380,16 @@ describe('LMDB open choke point', () => {
     // - execution-ledger-store host facades (read-only and writable): in the
     //   hosting process only, sharing its environment.
     // - coordinator-authority-command: inspect routes through the host; the
-    //   takeover writes through a live holder (routeWrites), and opens
-    //   natively only under the exclusive holder lock when none is live.
+    //   ordinary takeover can route writes through a live holder. Guarded
+    //   drain takeover requires the exclusive holder lock to write.
     // - systemd-user-service-manager: activation snapshot and purge scan are
     //   read-only and route; withLockedActivation resolves the store per call
     //   (through a live resident, writes included, or natively under the
     //   exclusive lock between stop and start) and drops it before every
     //   systemctl stop and start.
     // - systemd-user-service-manager readRuntimeState: read-only, routes.
+    // - readyRollbackResident: replay the original acquisition through the
+    //   live resident's read-only host and close before stopping it.
     // - cold-checkpoint-history: read-only on a private copy, never on
     //   the source (which is copied under an exclusive holder lock).
     expect(
@@ -400,8 +402,19 @@ describe('LMDB open choke point', () => {
       'src/core/runtime/cold-checkpoint-history.js': 1,
       'src/core/runtime/operator/coordinator-authority-command.js': 1,
       'src/core/runtime/operator/execution-ledger-store.js': 3,
-      'src/core/runtime/services/systemd-user-service-manager.js': 4,
+      'src/core/runtime/services/systemd-user-service-manager.js': 5,
     });
+    // Only activation may write. Pin all four observation handles, including
+    // the rollback proof, to read-only control-store opens.
+    const manager = readFileSync(
+      join(SRC, 'core/runtime/services/systemd-user-service-manager.js'),
+      'utf8',
+    );
+    expect(
+      manager.match(
+        /\bcreate(?:Control)?DB\('lmdb', \{\s+path: (?:options\.|context\.)?layout\.controlPath,\s+readOnly: true,\s+\}\)/g,
+      ),
+    ).toHaveLength(4);
     // Every production writer, including activation's createControlDB
     // alias, must request publication of the configured ledger table.
     expect(

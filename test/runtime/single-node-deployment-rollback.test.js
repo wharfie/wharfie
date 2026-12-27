@@ -177,6 +177,12 @@ function setup(fault = '') {
       value.desiredConvergence.basis = null;
     }
     if (state.activeA && state.fault === 'unhealthy') value.health = 'degraded';
+    if (state.activeA && state.fault.startsWith('disabled')) {
+      value.health = 'degraded';
+      value.systemd.unitFileState = 'disabled';
+      value.persistence.unitEnabled = false;
+      value.persistence.bootEnabled = state.fault === 'disabled-conflict';
+    }
     if (state.later) {
       const { outcome, candidate, crashed } = state.later;
       value.activation.lastOutcome = outcome;
@@ -304,9 +310,13 @@ function setup(fault = '') {
     );
     state.activeA = !state.refused && !state.restored;
     if (
-      ['mid-change', 'mid-change-stale', 'stopped', 'stale-session'].includes(
-        state.fault,
-      )
+      [
+        'mid-change',
+        'mid-change-stale',
+        'stopped',
+        'stale-session',
+        'disabled',
+      ].includes(state.fault)
     )
       state.fault = '';
     if (state.fault.startsWith('lost'))
@@ -754,7 +764,20 @@ describe('journal-backed deployment rollback', () => {
     },
   );
 
-  it.each(['stale-session', 'stopped'])(
+  it.each(['disabled-conflict', 'disabled-after'])(
+    'refuses inconsistent or uncorrected disabled wiring (%s)',
+    async (fault) => {
+      const { state, invoke } = setup();
+      await expect(invoke('rollback')).resolves.toMatchObject({ exit: 0 });
+      const settled = state.journal;
+      state.fault = fault;
+      await expect(invoke('recover')).resolves.toMatchObject({ exit: 1 });
+      expect(state.journal).toBe(settled);
+      expect(state.mutations).toBe(fault === 'disabled-after' ? 2 : 1);
+    },
+  );
+
+  it.each(['stale-session', 'stopped', 'disabled'])(
     'repairs an unhealthy settled rollback (%s) through recover while keeping rollback replay read-only',
     async (fault) => {
       const { state, invoke, a } = setup();

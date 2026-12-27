@@ -9,6 +9,16 @@ import {
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
 import { CONDITION_TYPE } from '../base.js';
+import {
+  createCoordinatorQuiescenceAdmissionFence,
+  createCoordinatorQuiescenceBarrierFence,
+} from './coordinator-quiescence-barrier.js';
+import {
+  COORDINATOR_AUTHORITY_SORT_KEY,
+  CoordinatorAuthorityStatus,
+  createCoordinatorAuthority,
+  getCoordinatorAuthorityPartitionKey,
+} from './coordinator-authority.js';
 
 const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
@@ -355,6 +365,7 @@ function toSnapshot(record) {
       : Object.freeze({
           transitionId: record.transition_id,
           action: record.transition_action,
+          ...(record.unhealthy_rollback_id ? { retryTarget: true } : {}),
           sourceRecordVersion: record.transition_source_record_version,
           sourceSelectionGeneration:
             record.transition_source_selection_generation,
@@ -393,9 +404,12 @@ function normalizeStorageRecord(raw, appId) {
       LOCAL_APPLICATION_ACTIVATION_MAX_RECORD_BYTES,
       'local application activation record',
     );
+    const unhealthyRollback = Object.hasOwn(record, 'unhealthy_rollback_id');
     assertExactKeys(
       record,
-      STORAGE_RECORD_KEYS,
+      unhealthyRollback
+        ? new Set([...STORAGE_RECORD_KEYS, 'unhealthy_rollback_id'])
+        : STORAGE_RECORD_KEYS,
       'local application activation record',
     );
     if (record[KEY_NAME] !== getLocalApplicationActivationPartitionKey(appId)) {
@@ -464,6 +478,15 @@ function normalizeStorageRecord(raw, appId) {
       }
     }
 
+    if (
+      unhealthyRollback &&
+      (record.transition_action !== LocalApplicationActivationAction.UPDATE ||
+        record.unhealthy_rollback_id !== record.transition_id ||
+        !target ||
+        !sameRelease(rollbackCandidate, target) ||
+        !sameRelease(desired, target))
+    )
+      throw new TypeError('unhealthy rollback');
     if (record.phase === LocalApplicationActivationPhase.ACTIVE) {
       if (
         selected === null ||
@@ -611,9 +634,15 @@ function normalizeStorageRecord(raw, appId) {
 
 /** @param {Record<string, any>} record - Observed record. @returns {import('../base.js').KeyCondition[]} - Exact CAS conditions. */
 function replacementConditions(record) {
-  return [...STORAGE_RECORD_KEYS]
+  const conditions = [...STORAGE_RECORD_KEYS]
     .filter((key) => key !== KEY_NAME && key !== SORT_KEY_NAME)
     .map((key) => eq(key, record[key]));
+  conditions.push(
+    record.unhealthy_rollback_id
+      ? eq('unhealthy_rollback_id', record.unhealthy_rollback_id)
+      : notExists('unhealthy_rollback_id'),
+  );
+  return conditions;
 }
 
 /** @param {import('../base.js').DBClient} db - DB client. @param {string} tableName - Table. @param {string} appId - Application. @returns {Promise<Record<string, any> | null>} - Strict record. */
@@ -631,7 +660,8 @@ async function readStored(db, tableName, appId) {
 
 /** @param {Record<string, any>} current - Current record. @param {Record<string, any>} changes - Replacement fields. @param {number} observedAt - Observation timestamp. @returns {Record<string, any>} - Next record. */
 function replaceRecord(current, changes, observedAt) {
-  return {
+  /** @type {Record<string, any>} */
+  const next = {
     ...current,
     ...changes,
     record_version: positiveInteger(
@@ -640,6 +670,9 @@ function replaceRecord(current, changes, observedAt) {
     ),
     updated_at: Math.max(current.updated_at, observedAt),
   };
+  if (changes.phase === LocalApplicationActivationPhase.ACTIVE)
+    delete next.unhealthy_rollback_id;
+  return next;
 }
 
 /** @param {unknown} value - Candidate timestamp. @param {() => number} now - Clock. @param {string} label - Boundary label. @returns {number} - Timestamp. */
@@ -760,12 +793,64 @@ export function createLocalApplicationActivation({
     return await readStored(db, resolvedTableName, appId);
   }
 
-  /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
-  async function write(appId, current, record) {
+  /**
+   * A stopped resident can still hold authority after SIGKILL. Compare the
+   * exact release (or absence) through every selection barrier write.
+   * @param {string} appId - Application.
+   * @returns {Promise<import('../base.js').TransactionConditionCheck>}
+   */
+  async function stoppedCoordinatorFence(appId) {
+    const authority = await createCoordinatorAuthority({
+      db,
+      tableName: resolvedTableName,
+    }).get({ appId });
+    if (authority?.status === CoordinatorAuthorityStatus.ACTIVE) {
+      throw new LocalApplicationActivationConflictError(
+        appId,
+        'the stopped release still holds coordinator authority; inspect and recover the coordinator before retrying',
+      );
+    }
+    return {
+      keyName: KEY_NAME,
+      keyValue: getCoordinatorAuthorityPartitionKey(appId),
+      sortKeyName: SORT_KEY_NAME,
+      sortKeyValue: COORDINATOR_AUTHORITY_SORT_KEY,
+      conditions: authority
+        ? [
+            eq('status', CoordinatorAuthorityStatus.RELEASED),
+            eq('authority_id', authority.authorityId),
+            eq('record_version', authority.recordVersion),
+          ]
+        : [notExists(SORT_KEY_NAME)],
+    };
+  }
+
+  /** @param {string} appId - Application. @param {Record<string, any> | null} current - Current record. @param {Record<string, any>} record - Next record. @param {import('../base.js').TransactionConditionCheck[]} [checks] - Additional fences. @returns {Promise<{applied: true, activation: Readonly<Record<string, any>>}>} - Applied record. */
+  async function write(appId, current, record, checks = []) {
     normalizeStorageRecord(record, appId);
+    const stopFence =
+      ([
+        LocalApplicationActivationPhase.QUIESCENT,
+        LocalApplicationActivationPhase.SELECTED,
+        LocalApplicationActivationPhase.ACTIVATING,
+      ].includes(record.phase) &&
+        record.transition_action !==
+          LocalApplicationActivationAction.INSTALL) ||
+      (record.unhealthy_rollback_id &&
+        current?.phase === LocalApplicationActivationPhase.ACTIVE);
     try {
       await db.transactionWrite({
         tableName: resolvedTableName,
+        ...(stopFence
+          ? {
+              conditionChecks: [
+                await stoppedCoordinatorFence(appId),
+                ...checks,
+              ],
+            }
+          : checks.length
+            ? { conditionChecks: checks }
+            : {}),
         putRequests: [
           {
             keyName: KEY_NAME,
@@ -954,17 +1039,26 @@ export function createLocalApplicationActivation({
     );
   }
 
-  /** @param {{appId: string, action: 'update'|'rollback', source: {artifactId: string, revisionId: string}, target: {artifactId: string, revisionId: string}, observedAt?: number}} input - Update or rollback. @returns {Promise<Record<string, any>>} - Activation result. */
+  /** @param {{appId: string, action: 'update'|'rollback', source: {artifactId: string, revisionId: string}, target: {artifactId: string, revisionId: string}, observedAt?: number, unhealthyRollbackId?: string}} input - Update or rollback. @returns {Promise<Record<string, any>>} - Activation result. */
   async function beginChange(input) {
     const options = normalizeInput(
       input,
-      new Set(['appId', 'action', 'source', 'target', 'observedAt']),
+      new Set([
+        'appId',
+        'action',
+        'source',
+        'target',
+        'observedAt',
+        'unhealthyRollbackId',
+      ]),
       'activation beginChange',
     );
     assertLogicalId(options.appId, 'beginChange.appId');
     const action = normalizeAction(options.action, false);
     const source = normalizeRelease(options.source, 'beginChange.source');
     const target = normalizeRelease(options.target, 'beginChange.target');
+    if (options.unhealthyRollbackId !== undefined)
+      assertLocalApplicationActivationTransitionId(options.unhealthyRollbackId);
     if (sameRelease(source, target)) {
       throw new TypeError('beginChange source and target must differ.');
     }
@@ -977,6 +1071,8 @@ export function createLocalApplicationActivation({
       snapshot.transition.action === action &&
       sameRelease(snapshot.transition.source, source) &&
       sameRelease(snapshot.transition.target, target) &&
+      (options.unhealthyRollbackId === undefined ||
+        current.unhealthy_rollback_id === options.unhealthyRollbackId) &&
       sameRelease(snapshot.desired, target)
     ) {
       return { applied: false, activation: snapshot };
@@ -1004,6 +1100,22 @@ export function createLocalApplicationActivation({
       observedAt(options.observedAt, now, 'beginChange.observedAt'),
     );
     const record = changeRecord(current, action, target, timestamp);
+    // Only a guarded change from an unstartable source to its exact retained
+    // peer may opt out of default source restoration. Persist this choice in
+    // the same CAS as intent so recovery cannot lose it on process death.
+    if (options.unhealthyRollbackId !== undefined) {
+      if (
+        action !== LocalApplicationActivationAction.UPDATE ||
+        !sameRelease(snapshot.rollbackCandidate, target) ||
+        options.unhealthyRollbackId !== record.transition_id
+      ) {
+        throw new LocalApplicationActivationConflictError(
+          options.appId,
+          'stale unhealthy rollback',
+        );
+      }
+      record.unhealthy_rollback_id = options.unhealthyRollbackId;
+    }
     return await write(options.appId, current, record);
   }
 
@@ -1067,6 +1179,24 @@ export function createLocalApplicationActivation({
         context.timestamp,
       ),
     );
+  }
+
+  /**
+   * Check before touching the physical selector, including on recovery of a
+   * QUIESCENT row left by an older binary. markSelected repeats the CAS.
+   * @param {{appId:string,transitionId:string}} input - Pending operation.
+   */
+  async function assertCanSelect(input) {
+    const { snapshot } = await currentTransition(input, 'assertCanSelect');
+    if (
+      snapshot.phase !== LocalApplicationActivationPhase.QUIESCENT ||
+      snapshot.transition?.transitionId !== input.transitionId
+    )
+      throw new LocalApplicationActivationConflictError(
+        input.appId,
+        'stale selection',
+      );
+    if (snapshot.transition.source) await stoppedCoordinatorFence(input.appId);
   }
 
   /** @param {{appId: string, transitionId: string, destination: 'source'|'target', observedAt?: number}} input - Selection. @returns {Promise<Record<string, any>>} - Activation result. */
@@ -1189,6 +1319,12 @@ export function createLocalApplicationActivation({
       );
     }
     const source = context.snapshot.transition.source;
+    if (context.snapshot.transition.retryTarget) {
+      throw new LocalApplicationActivationConflictError(
+        context.options.appId,
+        'cannot restore an unhealthy rollback source',
+      );
+    }
     if (source === null) {
       throw new LocalApplicationActivationConflictError(
         context.options.appId,
@@ -1373,12 +1509,59 @@ export function createLocalApplicationActivation({
     return await write(context.options.appId, context.current, record);
   }
 
+  /**
+   * Explicitly retire a never-accepted pause after verifying the source.
+   * Race the resident's atomic pause+beginChange on both records: either it
+   * wins and we must recover CLOSED, or its old request can never commit.
+   * @param {{appId:string, transitionId:string, target:{artifactId:string,revisionId:string}, barrier:import('./coordinator-quiescence-barrier.js').CoordinatorQuiescenceBarrierSnapshot|null}} input - Exact observed request.
+   * @returns {Promise<Record<string,any>>} - Fenced retention.
+   */
+  async function retireDrain({ appId, transitionId, target, barrier }) {
+    const current = await read(appId);
+    if (
+      !current ||
+      current.phase !== LocalApplicationActivationPhase.ACTIVE ||
+      changeRecord(
+        current,
+        LocalApplicationActivationAction.UPDATE,
+        target,
+        now(),
+      ).transition_id !== transitionId
+    )
+      throw new LocalApplicationActivationConflictError(
+        appId,
+        'stale pre-pause drain',
+      );
+    return await write(
+      appId,
+      current,
+      replaceRecord(
+        current,
+        {
+          last_transition_id: transitionId,
+          last_transition_outcome:
+            LocalApplicationActivationOutcome.SOURCE_RETAINED,
+        },
+        now(),
+      ),
+      // Retiring a superseded request creates no work and never changes a
+      // manual pause. Fence that exact CLOSED generation just like OPEN.
+      [
+        barrier?.state === 'CLOSED' && barrier.appId === appId
+          ? createCoordinatorQuiescenceBarrierFence(barrier)
+          : createCoordinatorQuiescenceAdmissionFence({ appId, barrier }),
+      ],
+    );
+  }
+
   return Object.freeze({
     get,
+    retireDrain,
     beginInstall,
     replaceInstall,
     beginChange,
     markQuiescent,
+    assertCanSelect,
     markSelected,
     markActivating,
     beginSourceRestore,
@@ -1413,6 +1596,32 @@ function createAdmissionFence(appId, record) {
   for (const condition of conditionCheck.conditions) Object.freeze(condition);
   Object.freeze(conditionCheck.conditions);
   return Object.freeze(conditionCheck);
+}
+
+/**
+ * No local writer may enter the stop/selector gap. A manual command has no
+ * selected-service start proof, so it must also wait through ACTIVATING.
+ * Check both ownership and authority: a caller may pause between those steps.
+ * @param {{db:import('../base.js').DBClient,tableName:string,appId:string,resident:boolean}} input - Local writer.
+ */
+export async function getLocalApplicationWriterFence(input) {
+  const record = await readStored(input.db, input.tableName, input.appId);
+  if (
+    record &&
+    // Target-only rollback already stopped its source before intent. Do
+    // not replace an abandoned claim while waiting for the stop barrier.
+    ((record.phase === LocalApplicationActivationPhase.QUIESCING &&
+      record.unhealthy_rollback_id) ||
+      record.phase === LocalApplicationActivationPhase.QUIESCENT ||
+      record.phase === LocalApplicationActivationPhase.SELECTED ||
+      (!input.resident &&
+        record.phase === LocalApplicationActivationPhase.ACTIVATING))
+  )
+    throw new LocalApplicationActivationConflictError(
+      input.appId,
+      'local writer acquisition is closed during service selection',
+    );
+  return createAdmissionFence(input.appId, record);
 }
 
 /** @param {{db: import('../base.js').DBClient, tableName: string, appId: string, revisionId: string}} input - Run admission request. @returns {Promise<Readonly<import('../base.js').TransactionConditionCheck>>} - Same-transaction run fence. */
@@ -1487,6 +1696,7 @@ export async function getLocalApplicationServiceStartFence(input) {
   );
   const drainingSource =
     record.phase === LocalApplicationActivationPhase.QUIESCING &&
+    !record.unhealthy_rollback_id &&
     record.transition_action !== LocalApplicationActivationAction.INSTALL &&
     source !== null &&
     target !== null &&

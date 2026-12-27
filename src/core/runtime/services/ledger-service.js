@@ -1,6 +1,7 @@
 import { assertApplicationRevisionId } from '../application-revision.js';
 import { assertArtifactId } from '../artifact-record.js';
 import { assertLogicalId } from '../logical-id.js';
+import { hasSameCanonicalJson } from '../../lib/ledger/execution-ledger-contract.js';
 import {
   LedgerServiceLifecycleStatus,
   LedgerServiceOwnerKind,
@@ -17,6 +18,7 @@ import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
   probeLocalServiceSession,
+  probeLocalServiceSessionEndpoints,
 } from '../local-service-session.js';
 
 /**
@@ -38,8 +40,8 @@ export const LedgerServiceRuntimeStatus = Object.freeze({
 /** @typedef {Readonly<Record<string, any>>} LedgerServiceLifecycleSnapshot */
 /** @typedef {{serviceId: string, sessionId: string, sessionRoot: string, endpoint: string, ownerCommandEndpoint: string, release: () => Promise<void>}} LocalServiceSession */
 /** @typedef {LocalServiceSession & {commandSession: LocalServiceSession, ownership: Readonly<Record<string, any>>, scopeId: string, principalId: string}} LocalLedgerServiceOwner */
-/** @typedef {{start: Function, markReady: Function, markStopping: Function, markStopped: Function}} LedgerServiceLifecycleStore */
-/** @typedef {{getOwnership: Function, claimOwnership: Function, releaseOwnership: Function}} LedgerServiceOwnershipStore */
+/** @typedef {Pick<ReturnType<typeof import('../../lib/db/tables/ledger-service-lifecycle.js').createLedgerServiceLifecycle>, 'start' | 'markReady' | 'markStopping' | 'markStopped'>} LedgerServiceLifecycleStore */
+/** @typedef {ReturnType<typeof import('../../lib/db/tables/ledger-service-lifecycle.js').createLedgerServiceOwnership>} LedgerServiceOwnershipStore */
 
 /** Raised when one in-memory service object is used out of lifecycle order. */
 export class LedgerServiceRuntimeStateError extends Error {
@@ -82,12 +84,13 @@ function assertOwnershipStore(value) {
   if (
     !candidate ||
     typeof candidate !== 'object' ||
+    typeof candidate.getLifecycle !== 'function' ||
     typeof candidate.getOwnership !== 'function' ||
     typeof candidate.claimOwnership !== 'function' ||
     typeof candidate.releaseOwnership !== 'function'
   ) {
     throw new TypeError(
-      'ledger-service local ownership requires getOwnership, claimOwnership, and releaseOwnership.',
+      'ledger-service local ownership requires getLifecycle, getOwnership, claimOwnership, and releaseOwnership.',
     );
   }
 }
@@ -109,43 +112,32 @@ function isCurrentOwnershipCandidate(value, candidate) {
 }
 
 /**
- * Fail closed unless an existing durable owner is demonstrably absent in this
- * exact local scope and OS principal. Endpoints are derived locally from the
+ * Fail closed unless the recorded session is demonstrably absent in this
+ * local scope and OS principal. Endpoints are derived locally from the
  * persisted typed identity; no pathname is stored or trusted in the record.
- * @param {{ownership: Readonly<Record<string, any>> | null, serviceId: string, scopeId: string, principalId: string, sessionRoot?: string, probeSession: (input: {serviceId: string, sessionId: string, sessionRoot?: string}) => Promise<{endpoint: string, status: 'active'|'absent'|'unknown'}>}} options - Existing ownership observation.
- * @returns {Promise<void>} - Resolves only when no owner exists or it is conclusively absent.
+ * @param {{serviceId: string, sessionId: string, sessionRoot?: string}} identity - Recorded owner or retained lifecycle session.
+ * @param {Parameters<typeof probeLocalServiceSessionEndpoints>[1]} probeSession - Liveness reader.
+ * @returns {Promise<void>} - Resolves only when both predecessor endpoints are absent.
  */
-async function assertObservedOwnershipAbsent(options) {
-  const current = options.ownership;
-  if (!current) return;
-  if (
-    current.scopeId !== options.scopeId ||
-    current.principalId !== options.principalId
-  ) {
-    throw new LedgerServiceOwnershipConflictError(
-      options.serviceId,
-      'ownership belongs to another local scope or operating-system principal',
-    );
-  }
-  const probe = await options.probeSession({
-    serviceId: options.serviceId,
-    sessionId: current.sessionId,
-    ...(typeof options.sessionRoot === 'string'
-      ? { sessionRoot: options.sessionRoot }
-      : {}),
-  });
-  if (probe.status === 'active') {
-    throw new LocalServiceSessionActiveError(
-      options.serviceId,
-      current.sessionId,
-      probe.endpoint,
-    );
-  }
-  if (probe.status !== 'absent') {
-    throw new LocalServiceSessionEndpointError(
-      'Could not prove the recorded local ledger-service owner is absent.',
-      probe.endpoint,
-    );
+async function assertSessionAbsent(identity, probeSession) {
+  const probes = await probeLocalServiceSessionEndpoints(
+    identity,
+    probeSession,
+  );
+  for (const probe of probes) {
+    if (probe.status === 'active') {
+      throw new LocalServiceSessionActiveError(
+        identity.serviceId,
+        identity.sessionId,
+        probe.endpoint,
+      );
+    }
+    if (probe.status !== 'absent') {
+      throw new LocalServiceSessionEndpointError(
+        'Could not prove the recorded local ledger-service owner is absent.',
+        probe.endpoint,
+      );
+    }
   }
 }
 
@@ -159,6 +151,46 @@ async function assertObservedOwnershipAbsent(options) {
  * @returns {Promise<LocalServiceSession & {commandSession: LocalServiceSession, ownership: Readonly<Record<string, any>>, scopeId: string, principalId: string}>} - Held local ownership fence.
  */
 export async function acquireLocalLedgerServiceSession(options) {
+  const { session, guard } = await acquireGuardedSession(options);
+  if (guard.lifecycle) {
+    // A manual writer has no subsequent STARTING transaction. Recheck after
+    // the claim reply, including a lost reply resolved by readback.
+    try {
+      const key = { serviceId: session.serviceId };
+      const [lifecycle, owner] = await Promise.all([
+        options.ownership.getLifecycle(key),
+        options.ownership.getOwnership(key),
+      ]);
+      if (
+        !hasSameCanonicalJson(lifecycle, guard.lifecycle) ||
+        !hasSameCanonicalJson(owner, session.ownership)
+      )
+        throw new LedgerServiceOwnershipConflictError(
+          session.serviceId,
+          'local session changed after acquisition',
+        );
+      await guard.beforeWrite();
+    } catch (error) {
+      try {
+        await session.release();
+      } catch (releaseError) {
+        throw new AggregateError(
+          [error, releaseError],
+          'Could not verify or release the acquired local session.',
+        );
+      }
+      throw error;
+    }
+  }
+  return session;
+}
+
+/**
+ * Keep predecessor evidence private until the caller's final handoff.
+ * @param {Parameters<typeof acquireLocalLedgerServiceSession>[0]} options - Local ownership dependencies.
+ * @returns {Promise<{session: LocalLedgerServiceOwner, guard: {lifecycle:LedgerServiceLifecycleSnapshot|null, beforeWrite:()=>Promise<void>}}>} - Held session and predecessor fence.
+ */
+async function acquireGuardedSession(options) {
   assertLogicalId(options?.appId, 'appId');
   assertOwnershipStore(options?.ownership);
   const ownerKind = options?.ownerKind || LedgerServiceOwnerKind.MANUAL;
@@ -178,11 +210,8 @@ export async function acquireLocalLedgerServiceSession(options) {
   const serviceId = createLedgerServiceId({ appId: options.appId });
   const sessionId = options?.sessionId || createLedgerServiceSessionId();
   assertLedgerServiceSessionId(sessionId, 'sessionId');
-  const scopeId = getLocalServiceSessionScopeId({
-    ...(typeof options?.sessionRoot === 'string'
-      ? { sessionRoot: options.sessionRoot }
-      : {}),
-  });
+  const sessionRoot = options.sessionRoot;
+  const scopeId = getLocalServiceSessionScopeId({ sessionRoot });
   const principalId = getLocalServiceSessionPrincipalId();
   const now = options?.now || (() => Date.now());
   const candidate = {
@@ -193,47 +222,95 @@ export async function acquireLocalLedgerServiceSession(options) {
     ownerKind,
   };
   const prior = await options.ownership.getOwnership({ serviceId });
-  await assertObservedOwnershipAbsent({
-    ownership: prior,
-    serviceId,
-    scopeId,
-    principalId,
-    ...(typeof options?.sessionRoot === 'string'
-      ? { sessionRoot: options.sessionRoot }
-      : {}),
-    probeSession,
-  });
+  if (prior && (prior.scopeId !== scopeId || prior.principalId !== principalId))
+    throw new LedgerServiceOwnershipConflictError(
+      serviceId,
+      'ownership belongs to another local scope or operating-system principal',
+    );
+  // Graceful release deletes the owner before closing its sockets. An
+  // ownerless STOPPED row retains the session, even without systemd or an
+  // artifact ID. A crash between claim and STARTING can also leave a
+  // different stale owner; neither identity substitutes for the other.
+  const lifecycle = await options.ownership.getLifecycle({ serviceId });
+  /** @type {Set<string>} */
+  const predecessors = new Set();
+  for (const row of [prior, lifecycle]) {
+    if (!row) continue;
+    if (row.serviceId !== serviceId || row.appId !== options.appId)
+      throw new LedgerServiceOwnershipConflictError(
+        serviceId,
+        'ownership belongs to another service',
+      );
+    predecessors.add(row.sessionId);
+  }
+  const recheck = async () => {
+    await Promise.all(
+      [...predecessors].map((oldId) =>
+        assertSessionAbsent(
+          { serviceId, sessionId: oldId, sessionRoot },
+          probeSession,
+        ),
+      ),
+    );
+  };
+  await recheck();
+  // Never bind a predecessor pathname or take the store's idempotent
+  // same-session replay path in place of a fresh, guarded acquisition.
+  if (predecessors.has(sessionId))
+    throw new LedgerServiceOwnershipConflictError(
+      serviceId,
+      'candidate must have a fresh session',
+    );
 
   const localSession = await acquireSession({
     serviceId,
     sessionId,
-    ...(typeof options?.sessionRoot === 'string'
-      ? { sessionRoot: options.sessionRoot }
-      : {}),
+    sessionRoot,
   });
   /** @type {Readonly<Record<string, any>> | undefined} */
   let ownershipSnapshot;
   try {
+    // Binding our candidate can race a surviving listener. Probe the same
+    // predecessor again just before its CAS, including on automatic restart.
+    // A veto here is not an ambiguous claim write.
+    let writeAttempted = false;
     try {
-      const claimed = await options.ownership.claimOwnership({
-        serviceId,
-        appId: options.appId,
-        scopeId,
-        principalId,
-        sessionId,
-        ownerKind,
-        expected: prior,
-        claimedAt: now(),
-      });
+      const claimed = await options.ownership.claimOwnership(
+        {
+          serviceId,
+          appId: options.appId,
+          scopeId,
+          principalId,
+          sessionId,
+          ownerKind,
+          expected: prior,
+          claimedAt: now(),
+        },
+        {
+          lifecycle,
+          beforeWrite: async () => {
+            await recheck();
+            writeAttempted = true;
+          },
+        },
+      );
       ownershipSnapshot = claimed.ownership;
     } catch (claimError) {
+      if (
+        !writeAttempted ||
+        claimError instanceof LedgerServiceOwnershipConflictError
+      )
+        throw claimError;
       // A write may have committed even when its caller lost the response.
       // Read back before closing our already-bound unique endpoint; retain it
       // only if the durable owner names this exact candidate.
       const observedAfterError = await options.ownership.getOwnership({
         serviceId,
       });
-      if (!isCurrentOwnershipCandidate(observedAfterError, candidate)) {
+      if (
+        !observedAfterError ||
+        !isCurrentOwnershipCandidate(observedAfterError, candidate)
+      ) {
         throw claimError;
       }
       ownershipSnapshot = observedAfterError;
@@ -285,7 +362,7 @@ export async function acquireLocalLedgerServiceSession(options) {
       }
       return releasePromise;
     };
-    return Object.freeze({
+    const session = Object.freeze({
       ...localSession,
       // Preserve the unforgeable in-memory acquisition capability for the
       // companion owner-command endpoint. The spread wrapper is deliberately
@@ -296,6 +373,7 @@ export async function acquireLocalLedgerServiceSession(options) {
       principalId,
       release,
     });
+    return { session, guard: { lifecycle, beforeWrite: recheck } };
   } catch (error) {
     try {
       await localSession.release();
@@ -418,7 +496,7 @@ export function createLedgerService(options) {
       runtimeStatus = LedgerServiceRuntimeStatus.STARTING;
       startPromise = (async () => {
         try {
-          localSession = await acquireLocalLedgerServiceSession({
+          const acquired = await acquireGuardedSession({
             appId,
             ownership,
             ownerKind: LedgerServiceOwnerKind.RESIDENT,
@@ -432,14 +510,18 @@ export function createLedgerService(options) {
               ? { probeSession: options.probeSession }
               : {}),
           });
-          const starting = await lifecycle.start({
-            serviceId,
-            appId,
-            revisionId,
-            ...(artifactId === undefined ? {} : { artifactId }),
-            sessionId,
-            observedAt: now(),
-          });
+          localSession = acquired.session;
+          const starting = await lifecycle.start(
+            {
+              serviceId,
+              appId,
+              revisionId,
+              ...(artifactId === undefined ? {} : { artifactId }),
+              sessionId,
+              observedAt: now(),
+            },
+            { ...acquired.guard, ownership: localSession.ownership },
+          );
           lifecycleSnapshot = /** @type {LedgerServiceLifecycleSnapshot} */ (
             starting.lifecycle
           );

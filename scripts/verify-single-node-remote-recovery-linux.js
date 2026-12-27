@@ -37,6 +37,7 @@ import {
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournalStore,
   prepareSingleNodeDeploymentMutation,
+  prepareSingleNodeDeploymentReleaseUpdate,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
@@ -45,7 +46,9 @@ import {
 import {
   createSingleNodeRemoteActivator,
   getSingleNodeRemoteArtifactPaths,
+  prepareRemoteDrainFence,
 } from '../src/core/runtime/single-node-remote-activation.js';
+import { drainRelease } from '../src/core/runtime/services/systemd-drain-fence.js';
 import { createPackageTarball } from './package-verification.js';
 import { remoteRecoveryServiceFailureContext } from './remote-recovery-diagnostics.js';
 // Keep the independent builder in the proof's checked import graph. Importing
@@ -418,7 +421,7 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     // take over three minutes under emulation. Keep the timer pending until
     // SIGKILL, then allow it to fire as soon as the source restarts.
     const drain = action !== 'repair';
-    const drainTimerMs = process.arch === 'x64' ? 180_000 : 300_000;
+    const drainTimerMs = process.arch === 'x64' ? 240_000 : 420_000;
     const { guest, outer, next } = await buildArtifacts(
       repoRoot,
       drain,
@@ -442,7 +445,8 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         env: environment,
       });
     const intent = createSingleNodeDeploymentIntent({
-      deployment: { id: 'disposable-ssh' },
+      // Keep the proof's lock port (62386) outside Linux's default ephemeral SSH client range.
+      deployment: { id: 'recovery-proof' },
       appId: APP_ID,
       target: artifact.record.target,
       mode: SINGLE_NODE_DEPLOYMENT_MODE,
@@ -723,13 +727,117 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     const firstOutput = json(asGuest(remotePath, outputArgs)).outputs[0];
     assert.equal(firstOutput.stepId, 'before-reboot');
     assert.equal(firstOutput.value.stepIndex, 1);
-    const predecessor = inspectCoordinator();
+    let predecessor = inspectCoordinator();
     assert.equal(predecessor.observedAuthority.status, 'ACTIVE');
-    const pid = service().systemd.mainPid;
+    let pid = service().systemd.mainPid;
     assert.ok(Number.isSafeInteger(pid) && pid > 0);
     asGuest('/usr/bin/test', ['-d', `/proc/${pid}`]);
     let pending = null;
+    let openInterruption = null;
+    let drainedInterruption = null;
+    // Inject at the two controller commit boundaries without modifying the
+    // guest executable. The timer and its first physical write must survive
+    // both this additional interruption and the original CLOSED crash.
+    const interruptOpen = async (phase) => {
+      const { journalId, release } = await store.read();
+      const beforeKill = service();
+      const processId = beforeKill.systemd.mainPid;
+      assert.ok(processId > 0);
+      assert.equal(beforeKill.health, 'healthy');
+      assert.equal(beforeKill.admission.state, 'OPEN');
+      assert.equal(beforeKill.retainedTransition.pending, null);
+      assert.deepEqual(
+        beforeKill.activation.selected,
+        before.activation.selected,
+      );
+      const id = release.transition.drainFence.transitionId;
+      if (phase === 'before-pause') {
+        assert.equal(
+          beforeKill.admission.version,
+          release.transition.drainFence.admissionVersion,
+        );
+        assert.notEqual(beforeKill.retainedTransition.last, id);
+      } else {
+        assert.equal(beforeKill.retainedTransition.last, id);
+        assert.equal(beforeKill.drainGeneration.managedClose.transitionId, id);
+        assert.equal(beforeKill.activation.lastOutcome, 'source-retained');
+      }
+      const prior = json(
+        asGuest(remotePath, ['wharfie', 'coordinator', 'inspect', '--json']),
+      );
+      assert.equal(prior.observedAuthority.status, 'ACTIVE');
+      asGuest('/usr/bin/kill', ['-KILL', String(processId)]);
+      await waitFor(
+        () =>
+          asGuest('/usr/bin/test', ['-d', `/proc/${processId}`], {
+            allowFailure: true,
+          }),
+        (r) => r.status === 1,
+        'open source process disappearance',
+      );
+      await waitFor(
+        service,
+        (s) => s.systemd.mainPid === 0 && s.runtime.session === 'absent',
+        'open source death',
+      );
+      const interrupted = inspectRun(started.runId);
+      assert.equal(interrupted.workflowCursor?.disposition, 'TIMER_WAITING');
+      assert.equal(interrupted.timers[0].timerId, waiting.timers[0].timerId);
+      assert.equal(interrupted.timers[0].dueAt, waiting.timers[0].dueAt);
+      assert.deepEqual(markers(), beforeMarkers);
+      const inspection = await afterKill(inspectArgs);
+      assert.deepEqual(inspection.observedAuthority, prior.observedAuthority);
+      receipt('open-inspection.json', inspection);
+      const args = takeoverRequest(path.join(ROOT, 'open-inspection.json'));
+      const fenced = await afterKill(args);
+      const replay = await afterKill(args);
+      assert.equal(fenced.resultAuthority.status, 'RELEASED');
+      assert.equal(replay.applied, false);
+      assert.deepEqual(replay.resultAuthority, fenced.resultAuthority);
+      assert.equal((await store.read()).journalId, journalId);
+      assert.deepEqual(service().admission, beforeKill.admission);
+      openInterruption = {
+        phase,
+        journalId,
+        processId,
+        admission: beforeKill.admission,
+        inspection,
+        fenced,
+        replay,
+        interrupted,
+      };
+      announce(`open-source-${phase}-takeover-replayed`);
+    };
     if (next) {
+      const target = next.deploymentPayload.artifactRecord;
+      if (action === 'update') {
+        // Stop the controller immediately after its read-only preflight and
+        // intent commit. No update command has reached the guest.
+        const desiredB = createSingleNodeDeploymentDesired({
+          intent,
+          revision: next.revision,
+          artifactRecord: target,
+          observation: {
+            artifactId: target.artifactId,
+            byteDigest: target.byteDigest,
+            size: target.size,
+          },
+        });
+        const fence = prepareRemoteDrainFence(
+          service(),
+          desired,
+          drainRelease(target),
+        );
+        await commit(
+          prepareSingleNodeDeploymentReleaseUpdate(
+            journal,
+            desiredB,
+            true,
+            fence,
+          ),
+        );
+        await interruptOpen('before-pause');
+      }
       announce('start-managed-drain');
       const timeout = app(
         ['deployment', 'update', '--drain', ...selectors, '--json'],
@@ -739,7 +847,6 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       assert.equal(timeout.status, 1);
       assert.match(timeout.stderr, /Remote drain-timeout: 1 nonterminal run/);
       const { release, journalId } = await store.read();
-      const target = next.deploymentPayload.artifactRecord;
       assert.equal(
         release.current.desired.artifact.artifactId,
         artifact.record.artifactId,
@@ -751,6 +858,14 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
         target.artifactId,
       );
       const paused = service();
+      if (action === 'update') {
+        assert.notEqual(paused.systemd.mainPid, pid);
+        pid = paused.systemd.mainPid;
+        predecessor = json(
+          asGuest(remotePath, ['wharfie', 'coordinator', 'inspect', '--json']),
+        );
+        assert.equal(predecessor.observedAuthority.status, 'ACTIVE');
+      }
       assert.equal(paused.systemd.mainPid, pid);
       assert.equal(paused.runtime.currentOwner, true);
       assert.equal(paused.runtime.session, 'active');
@@ -893,6 +1008,33 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       replayMarkers = markers();
       assert.deepEqual(replayMarkers[0], beforeMarkers[0]);
       announce('takeover-replayed-drain-still-closed');
+      if (action === 'restore') {
+        // Run only the guest leg of A's recovery: lose the response before
+        // the controller can abandon B, then kill the reopened source.
+        const { release } = await store.read();
+        const guard = {
+          ...release.transition.drainFence,
+          source: drainRelease(release.current.desired.artifact),
+          target: drainRelease(release.transition.target.desired.artifact),
+        };
+        const retained = json(
+          asGuest(remotePath, [
+            'wharfie',
+            'service',
+            'update',
+            '--drain',
+            '--drain-from',
+            guard.target.artifactId,
+            '--drain-guard',
+            JSON.stringify(guard),
+            '--json',
+          ]),
+        );
+        assert.equal(retained.drainTransitionId, guard.transitionId);
+        assert.equal(retained.health, 'healthy');
+        assert.equal((await store.read()).journalId, pending.journalId);
+        await interruptOpen('after-reopen');
+      }
     }
     recoveryUnit = {
       beforeRecover: observeRecoveryUnit(),
@@ -902,25 +1044,63 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
     let recovered;
     try {
       const recover = ['deployment', 'recover', ...selectors, '--json'];
-      if (action === 'update') outerPath = next.artifacts[0].path;
-      let result = app(recover, {
-        timeout: 180_000,
-        allowFailure: action === 'update',
-      });
-      if (result.status !== 0) {
-        // A may need more than one bounded drain window to reach its timer.
-        assert.equal(result.status, 1);
-        assert.match(result.stderr, /Remote drain-timeout: 1 nonterminal run/);
-        assert.deepEqual(service().admission, pending.admission);
+      if (action === 'update') {
+        outerPath = next.artifacts[0].path;
+        // Let systemd restart A after the confirmed takeover. Do not give B a
+        // chance to commit before the post-completion fault is injected.
         await waitFor(
           () => inspectRun(started.runId),
           (view) => view.workflowCursor?.disposition === 'COMPLETED',
           'original timer completion on the recovering source',
           drainTimerMs,
         );
-        result = app(recover, { timeout: 180_000 });
+        // The last run finished, but killing its writer must still prevent
+        // quiescence. Attempt B recovery before explicitly replacing A.
+        const finished = service();
+        const finishedPid = finished.systemd.mainPid;
+        assert.ok(finishedPid > 0);
+        assert.deepEqual(finished.activation, pending.activation);
+        assert.deepEqual(finished.admission, pending.admission);
+        const held = json(
+          asGuest(remotePath, ['wharfie', 'coordinator', 'inspect', '--json']),
+        );
+        assert.equal(held.observedAuthority.status, 'ACTIVE');
+        assert.ok(
+          held.observedAuthority.epoch > takeover.resultAuthority.epoch,
+        );
+        asGuest('/usr/bin/kill', ['-KILL', String(finishedPid)]);
+        await waitFor(
+          () =>
+            asGuest('/usr/bin/test', ['-d', `/proc/${finishedPid}`], {
+              allowFailure: true,
+            }),
+          (r) => r.status === 1,
+          'drained writer disappearance',
+        );
+        const refused = app(recover, { timeout: 180_000, allowFailure: true });
+        assert.equal(refused.status, 1);
+        const stillPaused = service();
+        assert.deepEqual(stillPaused.activation, finished.activation);
+        assert.deepEqual(stillPaused.admission, pending.admission);
+        assert.equal((await store.read()).journalId, pending.journalId);
+        const drained = await afterKill(inspectArgs);
+        assert.deepEqual(drained.observedAuthority, held.observedAuthority);
+        receipt('drained-inspection.json', drained);
+        const args = takeoverRequest(
+          path.join(ROOT, 'drained-inspection.json'),
+        );
+        const replacement = await afterKill(args);
+        assert.equal(replacement.resultAuthority.status, 'RELEASED');
+        assert.equal((await afterKill(args)).applied, false);
+        drainedInterruption = {
+          processId: finishedPid,
+          activation: stillPaused.activation,
+          inspection: drained,
+          replacement,
+        };
+        announce('drained-source-held-before-selection');
       }
-      recovered = json(result);
+      recovered = json(app(recover, { timeout: 180_000 }));
       assert.equal(recovered.action, action);
       if (pending) {
         const settled = await store.read();
@@ -1027,6 +1207,8 @@ export async function verifySingleNodeRemoteRecovery(repoRoot) {
       artifactId: artifact.record.artifactId,
       runId: started.runId,
       failedService: failed,
+      openInterruption,
+      drainedInterruption,
       action,
       pending,
       interrupted,
