@@ -112,6 +112,25 @@ export function createMcpServer(source, inFlight = new Set()) {
     return next(request, context);
   });
 
+  /** @type {Promise<unknown>} */
+  let lastAdmission = Promise.resolve();
+  /**
+   * Without a resident worker, each start briefly takes exclusive ownership of
+   * the local ledger. Clients issue tool calls in parallel, so admit them in
+   * turn. A call cancelled while it waits is never admitted.
+   * @param {Parameters<typeof startWorkflowWithReceipt>[1]} request - Trusted admission request.
+   * @param {AbortSignal} signal - Aborts on client cancellation or disconnect.
+   * @returns {ReturnType<typeof startWorkflowWithReceipt>} - Validated start receipt.
+   */
+  function admitWorkflow(request, signal) {
+    const admission = lastAdmission.then(() => {
+      signal.throwIfAborted();
+      return startWorkflowWithReceipt(identity, request);
+    });
+    lastAdmission = admission.catch(() => {});
+    return admission;
+  }
+
   // Stdin callbacks may originate outside the app's async storage context.
   const dispatch = AsyncLocalStorage.bind(
     /**
@@ -163,14 +182,17 @@ export function createMcpServer(source, inFlight = new Set()) {
               callerMetadata,
               signal,
             })
-          : await startWorkflowWithReceipt(identity, {
-              execution,
-              workflowId: tool.workflow,
-              input,
-              callerMetadata,
-              actor: { kind: 'mcp-tool', id: params.name },
-              idempotencyKey,
-            });
+          : await admitWorkflow(
+              {
+                execution,
+                workflowId: tool.workflow,
+                input,
+                callerMetadata,
+                actor: { kind: 'mcp-tool', id: params.name },
+                idempotencyKey,
+              },
+              signal,
+            );
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           ...(result && typeof result === 'object' && !Array.isArray(result)

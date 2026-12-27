@@ -314,6 +314,54 @@ describe('MCP server', () => {
     TEST_TIMEOUT_MS,
   );
 
+  it(
+    'admits parallel workflow calls and skips one cancelled while waiting',
+    async () => {
+      resetState();
+      const layout = await resolvePackagedAppStorage({
+        environment: {},
+        dataRoot: join(root, 'parallel-data'),
+        readEmbeddedRevisionRuntimePair: async () => ({
+          runtime: { appId: manifest.app.id },
+        }),
+      });
+      /** @type {Set<Promise<unknown>>} */
+      const inFlight = new Set();
+      const mcp = await withLocalAppStorageLayout(layout, () =>
+        connect(() => createMcpServer(execution, inFlight)),
+      );
+      /** @param {AbortSignal} [signal] - Client cancellation. */
+      const call = (signal) =>
+        mcp.callTool(
+          { name: 'save-name', arguments: { name: 'Ada' } },
+          signal ? { signal } : {},
+        );
+      const controller = new AbortController();
+      const admitted = Promise.all([call(), call(), call(), call()]);
+      const cancelled = call(controller.signal).then(
+        () => 'answered',
+        () => 'cancelled',
+      );
+      controller.abort();
+      await expect(cancelled).resolves.toBe('cancelled');
+      const receipts = (await admitted).map(
+        (result) =>
+          /** @type {Record<string, any> | undefined} */ (
+            result.structuredContent
+          )?.runId,
+      );
+      await Promise.allSettled(inFlight);
+      expect(receipts).toEqual(Array(4).fill(expect.any(String)));
+      const { items } = await withLocalAppStorageLayout(layout, () =>
+        withExecutionLedger((ledger) =>
+          ledger.listRuns({ appId: manifest.app.id }),
+        ),
+      );
+      expect(items.map(({ runId }) => runId).sort()).toEqual(receipts.sort());
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it('keeps stdout reserved until calls stop after stdin closes', async () => {
     const started = resetState();
     const stdin = new PassThrough();
