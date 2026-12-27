@@ -3,13 +3,17 @@ import {
   constants as fsConstants,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
+  renameSync,
+  rmSync,
   statSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import paths from '../../paths.js';
 import { getLmdbModule } from '../../lmdb-module.js';
 import {
+  LMDB_HOLDER_LOCK_FILE,
   LocalStoreBusyError,
   LocalStoreLockError,
   assertMayCreateLocalStore,
@@ -149,9 +153,15 @@ function createPrivateLmdbFile(file) {
  * @param {string} dbRoot - Canonical local LMDB directory.
  * @param {boolean} readOnly - Whether this facade must remain read-only.
  * @param {boolean} holderLock - Whether the root must hold the holder lock.
+ * @param {boolean} [existingOnly] - Never create the data file for a published ledger.
  * @returns {SharedLmdbEnvironment} - Shared root and named-table registry.
  */
-function acquireSharedLmdbEnvironment(dbRoot, readOnly, holderLock) {
+function acquireSharedLmdbEnvironment(
+  dbRoot,
+  readOnly,
+  holderLock,
+  existingOnly = false,
+) {
   const existing = sharedLmdbEnvironments.get(dbRoot);
   if (existing) {
     // Both conflicts are inside this process and end when its own read or
@@ -202,7 +212,8 @@ function acquireSharedLmdbEnvironment(dbRoot, readOnly, holderLock) {
     if (process.platform !== 'win32') {
       // Read-only observers may recreate a missing native lock file, but must
       // not create a data file or turn an empty directory into a local volume.
-      if (!readOnly) createPrivateLmdbFile(join(dbRoot, 'data.mdb'));
+      if (!readOnly && !existingOnly)
+        createPrivateLmdbFile(join(dbRoot, 'data.mdb'));
       try {
         createPrivateLmdbFile(join(dbRoot, 'lock.mdb'));
       } catch (error) {
@@ -311,9 +322,98 @@ export function hasOpenLmdbEnvironment(path) {
 }
 
 /**
+ * Build only the empty ledger table in a private directory. No caller can
+ * write records until the closed volume has been published. After a crash
+ * an unpublished directory is never adopted, repaired or mistaken for data.
+ * @param {string} gate - Locked initialization directory beside the volume.
+ * @param {string} dbRoot - Absent destination.
+ * @param {string} tableName - Exact configured ledger table.
+ * @returns {Promise<void>} - Published before the first live native open.
+ */
+async function publishEmptyLedger(gate, dbRoot, tableName) {
+  const stage = mkdtempSync(join(gate, 'new-'));
+  let published = false;
+  try {
+    const shared = acquireSharedLmdbEnvironment(stage, false, false);
+    try {
+      const table = shared.env.openDB({ name: tableName, create: true });
+      if (!table) throw new Error(`LMDB could not open table '${tableName}'.`);
+      shared.tables.set(tableName, table);
+    } finally {
+      await releaseSharedLmdbEnvironment(stage, shared);
+    }
+    // rename can replace an empty directory. Check again under the creation
+    // lock; even an empty volume appearing here must be treated as existing.
+    if (lstatSync(dbRoot, { throwIfNoEntry: false })) {
+      throw new LocalStoreBusyError(
+        'The local control volume appeared during initialization.',
+      );
+    }
+    renameSync(stage, dbRoot);
+    published = true;
+  } finally {
+    if (!published) rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A missing volume has no holder lock yet. Serialize first opens on a
+ * separate, kernel-released lock until the real volume can take over. Busy
+ * goes through the same bounded, abortable retry as a live store holder.
+ * @param {{path:string, readOnly:boolean, holderLock:boolean}} options - Native control open.
+ * @param {string} [ledgerTable] - First table, for a ledger writer.
+ * @returns {Promise<import('../base.js').DBClient>} - Held native facade.
+ */
+export async function openControlLmdb(options, ledgerTable) {
+  const dbRoot = resolveLmdbRoot(options.path);
+  const gate = join(dirname(dbRoot), '.lmdb-init');
+  if (options.readOnly) {
+    try {
+      return createLMDB(options);
+    } catch (error) {
+      if (!(error instanceof LMDBReadOnlyStoreNotFoundError)) throw error;
+      // A reader must never create a gate. Also respect older writers that
+      // hold the real lock while preparing data.mdb in place.
+      const root = error.volumeAbsent ? gate : dbRoot;
+      if (
+        !lstatSync(join(root, LMDB_HOLDER_LOCK_FILE), { throwIfNoEntry: false })
+      )
+        throw error;
+      const probe = tryAcquireLmdbHolderLock(root, {
+        exclusive: false,
+        readOnly: true,
+      });
+      probe?.release();
+      return createLMDB(options);
+    }
+  }
+  const open = () =>
+    createLMDB({ ...options, existingOnly: ledgerTable !== undefined });
+  if (lstatSync(dbRoot, { throwIfNoEntry: false })) return open();
+  assertMayCreateLocalStore(dbRoot);
+  mkdirSync(gate, { recursive: true, mode: 0o700 });
+  const lock = tryAcquireLmdbHolderLock(gate, {
+    exclusive: true,
+    readOnly: false,
+  });
+  try {
+    if (
+      ledgerTable !== undefined &&
+      !lstatSync(dbRoot, { throwIfNoEntry: false })
+    ) {
+      await publishEmptyLedger(gate, dbRoot, ledgerTable);
+    }
+    return open();
+  } finally {
+    lock?.release();
+  }
+}
+
+/**
  * @typedef CreateLMDBDBOptions
  * @property {string} [path] - Path to the database file. Defaults to `./data/database.json`. [db_path]
  * @property {boolean} [readOnly] - Open an existing local volume without creating tables or accepting writes.
+ * @property {boolean} [existingOnly] - Require the published data file and tables even when writable.
  * @property {boolean} [holderLock] - Hold the volume's holder lock for the native environment's lifetime; throws LocalStoreBusyError instead of opening beside a conflicting holder.
  */
 
@@ -334,7 +434,8 @@ export function hasOpenLmdbEnvironment(path) {
 export default function createLMDB(options = {}) {
   const dbRoot = resolveLmdbRoot(options.path);
   const readOnly = options.readOnly === true;
-  if (readOnly) {
+  const existingOnly = readOnly || options.existingOnly === true;
+  if (existingOnly) {
     let stats;
     try {
       stats = lstatSync(dbRoot);
@@ -382,6 +483,7 @@ export default function createLMDB(options = {}) {
     dbRoot,
     readOnly,
     options.holderLock === true,
+    existingOnly,
   );
   const env = shared.env;
   const tables = shared.tables;
@@ -408,9 +510,9 @@ export default function createLMDB(options = {}) {
     assertOpen();
     let t = tables.get(tableName);
     if (!t) {
-      const opened = env.openDB({ name: tableName, create: !readOnly });
+      const opened = env.openDB({ name: tableName, create: !existingOnly });
       if (!opened) {
-        if (readOnly) {
+        if (existingOnly) {
           throw new LMDBReadOnlyStoreNotFoundError(
             `LMDB read-only table '${tableName}' is not ready in the existing local volume.`,
           );

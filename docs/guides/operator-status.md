@@ -130,6 +130,15 @@ unreachable, has a broken path, or lacks a usable data file or ledger table,
 `status`, `list`, `inspect`, `logs`, `output` and `coordinator inspect` fail.
 Check the configured store and its permissions before resubmitting work.
 
+On first start, Wharfie prepares an empty ledger privately and publishes the
+volume only when its table is ready. Other starters wait for initialization.
+If the first process exits before publication, retry with the same idempotency
+key. An existing volume without its data file or table may instead be damaged,
+including after an interrupted start on an older version. Stop writers, preserve
+that volume, and verify the configured path and table. Restore a verified backup
+if needed. Only move an incomplete volume aside and start fresh if you can
+independently establish that it never held work.
+
 ## Check an unattended worker
 
 ```sh

@@ -559,7 +559,7 @@ export async function yieldToLocalStoreHost(options) {
  * until the deadline and then refused, naming the holder. An open that may
  * route through a store host re-checks for one on every retry, because a
  * holder that has just bound its endpoint takes the lock before it serves.
- * @param {(options: {path: string, readOnly: boolean, holderLock: boolean}) => import('../db/base.js').DBClient} createLMDB - Adapter factory.
+ * @param {(options: {path: string, readOnly: boolean, holderLock: boolean}) => import('../db/base.js').DBClient | Promise<import('../db/base.js').DBClient>} createLMDB - Adapter factory.
  * @param {{path: string, readOnly: boolean}} options - Store and mode.
  * @param {{lockWaitMs: number, signal?: AbortSignal, route?: () => Promise<import('../db/base.js').DBClient | undefined>}} wait - Bound, the caller's stop signal, and how to look for a host again.
  * @returns {Promise<import('../db/base.js').DBClient>} - Locked native client, or a hosted one.
@@ -571,7 +571,7 @@ async function openHeldLmdb(createLMDB, options, wait) {
   let waitingFor;
   for (;;) {
     try {
-      return createLMDB({ ...options, holderLock: true });
+      return await createLMDB({ ...options, holderLock: true });
     } catch (error) {
       if (!(error instanceof LocalStoreBusyError)) throw error;
       waitingFor = error.message;
@@ -594,7 +594,7 @@ async function openHeldLmdb(createLMDB, options, wait) {
 /**
  * Create the dedicated durable control-store DB client.
  * @param {DBAdapterName} [adapterName] - Explicit adapter override.
- * @param {{readOnly?: boolean, routeWrites?: boolean, path?: string, region?: string, lockWaitMs?: number, signal?: AbortSignal}} [options] - Access mode, already-resolved routing, how long a local open waits for a conflicting holder, and a signal that ends that wait. `routeWrites` lets a writable client write through the store's live host instead of refusing beside it; only commands that must change a held store use it.
+ * @param {{readOnly?: boolean, routeWrites?: boolean, path?: string, ledgerTable?: string, region?: string, lockWaitMs?: number, signal?: AbortSignal}} [options] - Access mode, already-resolved routing, first ledger table to publish with a new local volume, how long a local open waits for a conflicting holder, and a signal that ends that wait. `routeWrites` lets a writable client write through the store's live host instead of refusing beside it; only commands that must change a held store use it.
  * @returns {Promise<import('../db/base.js').DBClient>} - Result.
  */
 export async function createControlDBClient(
@@ -611,8 +611,7 @@ export async function createControlDBClient(
   const controlPath = options.path || resolveControlStorePath();
 
   if (adapterName === 'lmdb') {
-    const { default: createLMDB, hasOpenLmdbEnvironment } =
-      await loadControlLmdb();
+    const { openControlLmdb, hasOpenLmdbEnvironment } = await loadControlLmdb();
     // Another process opening and closing this store while its resident
     // writes can lose the resident's writes (lmdb-js #370). Read through the
     // live host instead; open natively only when no other process hosts it,
@@ -641,7 +640,7 @@ export async function createControlDBClient(
       const hosted = await route?.();
       if (hosted) return hosted;
       return await openHeldLmdb(
-        createLMDB,
+        (native) => openControlLmdb(native, options.ledgerTable),
         { path: controlPath, readOnly },
         {
           lockWaitMs: options.lockWaitMs ?? LOCAL_STORE_LOCK_WAIT_MS,

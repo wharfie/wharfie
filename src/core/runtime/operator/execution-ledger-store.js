@@ -422,6 +422,9 @@ export async function withExecutionLedger(handler, options = {}) {
     db = await createControlDBClient(configuration.adapterName, {
       path: configuration.controlPath,
       readOnly,
+      ...(localLmdb && !readOnly
+        ? { ledgerTable: configuration.tableName }
+        : {}),
       ...(configuration.region === undefined
         ? {}
         : { region: configuration.region }),
@@ -483,6 +486,7 @@ export async function withExecutionLedger(handler, options = {}) {
         async () =>
           await createControlDBClient('lmdb', {
             path: configuration.controlPath,
+            ledgerTable: configuration.tableName,
           }),
       );
     }

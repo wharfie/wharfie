@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,6 +14,7 @@ import { join } from 'node:path';
 
 import { createControlDBClient } from '../../../src/core/lib/config/db.js';
 import { withLocalAppStorageLayout } from '../../../src/core/lib/config/local-app-storage-context.js';
+import { getLmdbModule } from '../../../src/core/lib/lmdb-module.js';
 import { createLocalAppStorageLayout } from '../../../src/core/runtime/local-app-storage.js';
 import { inspectCoordinatorAuthority } from '../../../src/core/runtime/operator/coordinator-authority-command.js';
 import { readExecutionLedgerActivityLogPage } from '../../../src/core/runtime/operator/execution-ledger-activity-log-command.js';
@@ -59,6 +61,56 @@ describe('operator control-store absence', () => {
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
+
+  test.each([true, false])(
+    'a volume appearing during first open is never replaced and readback cannot mask a direct failure (open fails: %s)',
+    async (failOpen) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'wharfie-first-open-'));
+      const layout = createLocalAppStorageLayout({ dataRoot, appId });
+      const volume = join(layout.controlPath, 'lmdb');
+      const directError = new Error('Direct native open failed.');
+      const mutateDirect = jest.fn(async () => ({ applied: true }));
+      const lmdb = /** @type {{open: (options: any) => any}} */ (
+        getLmdbModule()
+      );
+      const open = lmdb.open;
+      const native = jest
+        .spyOn(lmdb, 'open')
+        .mockImplementationOnce((options) => {
+          // After the initial absent ownership read, before publication. An
+          // empty destination is particularly dangerous: rename can replace it.
+          mkdirSync(volume, { recursive: true });
+          if (failOpen) throw directError;
+          return open.call(lmdb, options);
+        });
+      try {
+        const request = routeLocalResidentMutation({
+          appId,
+          requestId: 'submit',
+          command: 'submit',
+          request: {},
+          configuration: withLocalAppStorageLayout(
+            layout,
+            resolveExecutionLedgerStoreConfiguration,
+          ),
+          mutateDirect,
+          failureMessage: 'Submit failed.',
+        });
+        if (failOpen) await expect(request).rejects.toBe(directError);
+        else
+          await expect(request).rejects.toMatchObject({
+            code: 'WHARFIE_READ_ONLY_STORE_NOT_FOUND',
+            volumeAbsent: false,
+          });
+        expect(native).toHaveBeenCalledTimes(1);
+        expect(mutateDirect).not.toHaveBeenCalled();
+        expect(readdirSync(volume)).toEqual([]);
+      } finally {
+        native.mockRestore();
+        rmSync(dataRoot, { recursive: true, force: true });
+      }
+    },
+  );
 
   test.each([
     'empty data',

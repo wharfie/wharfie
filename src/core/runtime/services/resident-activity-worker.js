@@ -2139,7 +2139,13 @@ export async function routeLocalResidentMutation(options) {
   } catch (directError) {
     // Cover the opposite race: a resident may acquire ownership after the
     // first read but before the short-lived manual claim.
-    ({ observed } = await readOwnership());
+    try {
+      ({ observed } = await readOwnership());
+    } catch {
+      // Readback is only a chance to find a new resident. If it fails we
+      // have no authority to retry, and must preserve the mutation failure.
+      observed = undefined;
+    }
     if (observed?.ownerKind === LedgerServiceOwnerKind.RESIDENT) {
       try {
         return await mutateThroughResident(observed);
