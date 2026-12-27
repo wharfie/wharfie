@@ -194,6 +194,131 @@ fn exits(_: Value, _: &Context) -> Result<(), ActivityError> {
     std::process::exit(0);
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EffectPut {
+    effect_id: String,
+    key: String,
+    value: Value,
+    log: Option<String>,
+}
+
+fn effect_put(entries: Vec<EffectPut>, ctx: &Context) -> Reply {
+    let available = ctx.effects().is_available();
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(message) = entry.log {
+            ctx.log(LogLevel::Info, &message, ())?;
+        }
+        let outcome = ctx.effects().application_state_put_if_absent(
+            &entry.effect_id,
+            &entry.key,
+            entry.value,
+        )?;
+        results.push(outcome.inserted);
+    }
+    Ok(json!({"available": available, "results": results}))
+}
+
+fn effect_catch(entry: EffectPut, ctx: &Context) -> Reply {
+    let available = ctx.effects().is_available();
+    match ctx
+        .effects()
+        .application_state_put_if_absent(&entry.effect_id, &entry.key, entry.value)
+    {
+        Ok(outcome) => Ok(json!({
+            "available": available,
+            "ok": true,
+            "inserted": outcome.inserted,
+        })),
+        Err(error) => Ok(json!({
+            "available": available,
+            "ok": false,
+            "code": error.code,
+            "name": error.name,
+            "message": error.message,
+            "details": error.details,
+        })),
+    }
+}
+
+fn effect_unopted(_: Value, ctx: &Context) -> Reply {
+    let available = ctx.effects().is_available();
+    let error = ctx
+        .effects()
+        .application_state_put_if_absent("put-0", "k", "v")
+        .unwrap_err();
+    Ok(json!({"available": available, "code": error.code, "name": error.name}))
+}
+
+fn effect_bad_requests(_: Value, ctx: &Context) -> Reply {
+    let mut codes = Vec::new();
+    let effects = ctx.effects();
+    codes.push(effects.application_state_put_if_absent("", "k", 1));
+    codes.push(effects.application_state_put_if_absent(&"e".repeat(513), "k", 1));
+    codes.push(effects.application_state_put_if_absent("e1", "", 1));
+    codes.push(effects.application_state_put_if_absent("e2", &"é".repeat(257), 1));
+    codes.push(effects.application_state_put_if_absent("e3", "k", f64::NAN));
+    codes.push(effects.application_state_put_if_absent("e4", "k", -0.0));
+    codes.push(effects.application_state_put_if_absent("e5", "k", 1_u64 << 53));
+    codes.push(effects.application_state_put_if_absent(
+        "e6",
+        "k",
+        Flattened {
+            id: 1,
+            rest: BTreeMap::from([("id", 2)]),
+        },
+    ));
+    let mut deep = json!(true);
+    for _ in 0..65 {
+        deep = json!([deep]);
+    }
+    codes.push(effects.application_state_put_if_absent("e7", "k", deep));
+    codes.push(effects.application_state_put_if_absent("e8", "k", "x".repeat(256 * 1024)));
+
+    let mut depth64 = json!(true);
+    for _ in 0..64 {
+        depth64 = json!([depth64]);
+    }
+    let good = effects.application_state_put_if_absent("good", "ok", depth64)?;
+    let dup = effects.application_state_put_if_absent("good", "other", 1);
+    let codes: Vec<_> = codes
+        .into_iter()
+        .map(|result| result.unwrap_err().code)
+        .collect();
+    Ok(json!({
+        "codes": codes,
+        "inserted": good.inserted,
+        "dupCode": dup.unwrap_err().code,
+    }))
+}
+
+fn effect_many(_: Value, ctx: &Context) -> Reply {
+    let mut sent = 0;
+    let mut limit_code = String::new();
+    for index in 0..17 {
+        match ctx.effects().application_state_put_if_absent(
+            &format!("put-{index}"),
+            &format!("k-{index}"),
+            index,
+        ) {
+            Ok(_) => sent += 1,
+            Err(error) => {
+                limit_code = error.code;
+                break;
+            }
+        }
+    }
+    Ok(json!({"sent": sent, "code": limit_code}))
+}
+
+fn effect_stubborn(_: Value, ctx: &Context) -> Reply<&'static str> {
+    let _ = ctx
+        .effects()
+        .application_state_put_if_absent("put-0", "k", "v");
+    Ok("done anyway")
+}
+
 /// The first argument selects a mapping, so that arguments pass through too.
 fn map(args: Vec<OsString>) -> Reply {
     println!("secret line");
@@ -231,6 +356,12 @@ fn main() -> ExitCode {
         .activity("oblivious", oblivious)
         .activity("panics", panics)
         .activity("exits", exits)
+        .activity("effect-unopted", effect_unopted)
+        .activity_with_effects("effect-put", effect_put)
+        .activity_with_effects("effect-catch", effect_catch)
+        .activity_with_effects("effect-bad-requests", effect_bad_requests)
+        .activity_with_effects("effect-many", effect_many)
+        .activity_with_effects("effect-stubborn", effect_stubborn)
         .activity("bad-error", bad_error)
         .activity("nan", returns([Some(f32::NAN)]))
         .activity("negative-zero", returns(-0.0))

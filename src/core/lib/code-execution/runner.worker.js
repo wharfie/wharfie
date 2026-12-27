@@ -234,7 +234,7 @@ function createActivityAttemptHostTransport(value, id, auth) {
  * @property {boolean} cancelled - Whether the host sent its one cancellation frame.
  * @property {boolean} finished - Whether the wrapper settled.
  * @property {boolean} effectsAvailable - Whether the host explicitly advertised a managed-effect handler.
- * @property {{resolve: (value: string) => void, reject: (error: Error) => void} | null} helper - Single in-flight private helper.
+ * @property {{resolve: (value: string) => void, reject: (error: Error) => void, onNativeLog?: (frame: Record<string, any>) => void} | null} helper - Single in-flight private helper.
  * @property {boolean} componentTerminal - Whether a terminal component frame was emitted.
  * @property {Map<number, {resolve: () => void, reject: (error: Error) => void, effectId?: string}>} componentAcks - Component frame delivery acknowledgements.
  * @property {Map<string, {request: Record<string, any>, claimed: boolean, settled: boolean, promise: Promise<unknown>, resolve: (value: unknown) => void, reject: (error: Error) => void}>} effectResults - Correlated host effect results.
@@ -597,9 +597,10 @@ function receiveActivityAttemptPreCancellation(msg) {
 /**
  * @param {ActivityAttemptRunnerSession} session - Active authenticated session.
  * @param {unknown} request - Program and arguments, validated by the host.
+ * @param {(frame: Record<string, any>) => void} [onNativeLog] - Adapter sink for a native activity's logs.
  * @returns {Promise<string>} - Private bounded stdout, never a protocol frame.
  */
-function runActivityHelper(session, request) {
+function runActivityHelper(session, request, onNativeLog) {
   if (
     session.helper ||
     session.finished ||
@@ -609,9 +610,14 @@ function runActivityHelper(session, request) {
     return rejectPrivatePromise(new Error('Activity helper unavailable.'));
   }
   return new PromiseIntrinsic((resolve, reject) => {
-    session.helper = { resolve, reject };
+    session.helper = { resolve, reject, onNativeLog };
     try {
-      session.transport.send({ kind: 'activity-attempt-helper', request });
+      session.transport.send({
+        kind: onNativeLog
+          ? 'activity-attempt-native'
+          : 'activity-attempt-helper',
+        request,
+      });
     } catch {
       session.helper = null;
       reject(new Error('Invalid activity helper request.'));
@@ -689,6 +695,15 @@ async function openActivityAttempt(msg) {
         receiveActivityAttemptComponentAck(controlMessage);
       } else if (controlMessage.kind === 'activity-attempt-effect-rejected') {
         receiveActivityAttemptEffectRejection(controlMessage);
+      } else if (controlMessage.kind === 'activity-attempt-native-log') {
+        try {
+          session.helper?.onNativeLog?.(controlMessage.frame);
+        } catch {
+          session.transport.send({
+            kind: 'activity-attempt-failed',
+            error: 'Native activity log delivery failed.',
+          });
+        }
       } else if (controlMessage.kind === 'activity-attempt-helper-result') {
         const pending = session.helper;
         if (!pending || session.finished || session.componentTerminal) return;
@@ -775,8 +790,10 @@ function receiveActivityAttemptHostFrame(msg) {
               // Old sealed wrappers require exactly their original fields.
               ...(supportsHelpers
                 ? {
-                    runHelper: (/** @type {unknown} */ request) =>
-                      runActivityHelper(session, request),
+                    runHelper: (
+                      /** @type {unknown} */ request,
+                      /** @type {((frame: Record<string, any>) => void) | undefined} */ onNativeLog,
+                    ) => runActivityHelper(session, request, onNativeLog),
                   }
                 : {}),
               ...(session.effectsAvailable

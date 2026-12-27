@@ -1,0 +1,313 @@
+//! CLI dispatch for operational safety commands: `status`, `list`, `doctor`,
+//! `admission`, `backup`, and `restore`.
+use crate::{
+    backup,
+    host::Host,
+    ledger::{self, Ledger, ListQuery},
+    now_ms,
+    operator::USAGE,
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+/// Handle operational safety subcommands. Returns `Ok(None)` when `args` belongs
+/// to another command family in `operator.rs`.
+pub(crate) fn try_dispatch(
+    host: &dyn Host,
+    root: &Path,
+    args: &[String],
+) -> Result<Option<ExitCode>> {
+    let Some((command, rest)) = args.split_first() else {
+        return Ok(None);
+    };
+    let identity = host.identity();
+    match command.as_str() {
+        "logs" => {
+            println!("{}", ledger::logs::read(root, &identity, rest)?);
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "status" => {
+            parse_only_json_flag(rest)?;
+            let report = ledger::inspect::operator_status(root, &identity, now_ms()?)?;
+            println!("{report}");
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "list" => {
+            let query = parse_list(rest)?;
+            let page = ledger::inspect::list_runs(root, &identity, &query)?;
+            println!("{page}");
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "doctor" => {
+            let require_worker = parse_doctor(rest)?;
+            let health = host.health(root);
+            let (report, healthy) =
+                ledger::inspect::doctor(root, &identity, health, now_ms()?, require_worker)?;
+            println!("{report}");
+            Ok(Some(if healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }))
+        }
+        "admission" => {
+            let receipt = dispatch_admission(host, root, &identity, rest)?;
+            println!("{receipt}");
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "backup" => {
+            let (file, confirm_stopped, confirm_sensitive) = parse_backup(rest)?;
+            let receipt =
+                backup::backup(root, &file, &identity, confirm_stopped, confirm_sensitive)?;
+            println!("{receipt}");
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "restore" => {
+            let (file, manifest_sha256, confirm_source_fenced) = parse_restore(rest)?;
+            let receipt = backup::restore(
+                root,
+                &file,
+                &manifest_sha256,
+                &identity,
+                confirm_source_fenced,
+            )?;
+            println!("{receipt}");
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_only_json_flag(args: &[String]) -> Result<()> {
+    let mut saw_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" if !saw_json => saw_json = true,
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_list(args: &[String]) -> Result<ListQuery> {
+    let mut query = ListQuery::default();
+    let mut saw_limit = false;
+    let mut saw_json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" if !saw_json => {
+                saw_json = true;
+                index += 1;
+            }
+            "--limit" if !saw_limit && index + 1 < args.len() => {
+                query.limit = args[index + 1]
+                    .parse::<usize>()
+                    .context("invalid --limit")?;
+                saw_limit = true;
+                index += 2;
+            }
+            "--cursor" if query.cursor.is_none() && index + 1 < args.len() => {
+                query.cursor = Some(args[index + 1].clone());
+                index += 2;
+            }
+            "--status" if query.status.is_none() && index + 1 < args.len() => {
+                query.status = Some(args[index + 1].clone());
+                index += 2;
+            }
+            "--revision" if query.revision.is_none() && index + 1 < args.len() => {
+                query.revision = Some(args[index + 1].clone());
+                index += 2;
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok(query)
+}
+
+fn parse_doctor(args: &[String]) -> Result<bool> {
+    let mut require_worker = false;
+    let mut saw_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--require-worker" if !require_worker => require_worker = true,
+            "--json" if !saw_json => saw_json = true,
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok(require_worker)
+}
+
+fn parse_version_only(args: &[String]) -> Result<u64> {
+    let mut version = None;
+    let mut saw_json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" if !saw_json => {
+                saw_json = true;
+                index += 1;
+            }
+            "--if-version" if version.is_none() && index + 1 < args.len() => {
+                version = Some(
+                    args[index + 1]
+                        .parse::<u64>()
+                        .context("expected nonnegative integer for --if-version")?,
+                );
+                index += 2;
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+    version.context("missing --if-version")
+}
+
+fn parse_handoff(args: &[String]) -> Result<(String, u64, Vec<String>)> {
+    let mut from_revision = None;
+    let mut version = None;
+    let mut reset = Vec::new();
+    let mut saw_json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" if !saw_json => {
+                saw_json = true;
+                index += 1;
+            }
+            "--from-revision" if from_revision.is_none() && index + 1 < args.len() => {
+                from_revision = Some(args[index + 1].clone());
+                index += 2;
+            }
+            "--if-version" if version.is_none() && index + 1 < args.len() => {
+                version = Some(
+                    args[index + 1]
+                        .parse::<u64>()
+                        .context("expected nonnegative integer for --if-version")?,
+                );
+                index += 2;
+            }
+            // It takes every name up to the next option.
+            "--reset-schedule" if reset.is_empty() => {
+                let names = args[index + 1..].iter();
+                reset = names
+                    .take_while(|name| !name.starts_with("--"))
+                    .cloned()
+                    .collect();
+                ensure!(!reset.is_empty(), "--reset-schedule names no schedule");
+                index += 1 + reset.len();
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok((
+        from_revision.context("missing --from-revision")?,
+        version.context("missing --if-version")?,
+        reset,
+    ))
+}
+
+fn dispatch_admission(
+    host: &dyn Host,
+    root: &Path,
+    identity: &crate::host::Identity,
+    args: &[String],
+) -> Result<serde_json::Value> {
+    let Some((action, rest)) = args.split_first() else {
+        bail!("{USAGE}");
+    };
+    match action.as_str() {
+        "status" => {
+            parse_only_json_flag(rest)?;
+            let schedules = host.triggers()?.schedules;
+            ledger::admission::admission_status(root, identity, &schedules, now_ms()?)
+        }
+        "pause" => {
+            let version = parse_version_only(rest)?;
+            Ledger::open(root, false)?.pause_admission(version)
+        }
+        "resume" => {
+            let version = parse_version_only(rest)?;
+            Ledger::open(root, false)?.resume_admission(version)
+        }
+        "handoff" => {
+            let (from_revision, version, reset) = parse_handoff(rest)?;
+            let schedules = host.triggers()?.schedules;
+            let mut ledger = Ledger::open_for_handoff(root)?;
+            ledger.handoff_revision(&from_revision, version, &schedules, &reset)
+        }
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn parse_backup(args: &[String]) -> Result<(PathBuf, bool, bool)> {
+    let mut file = None;
+    let mut confirm_stopped = false;
+    let mut confirm_sensitive = false;
+    let mut saw_json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--file" if file.is_none() && index + 1 < args.len() => {
+                ensure!(!args[index + 1].is_empty(), "empty --file path");
+                file = Some(PathBuf::from(&args[index + 1]));
+                index += 2;
+            }
+            "--confirm-stopped" if !confirm_stopped => {
+                confirm_stopped = true;
+                index += 1;
+            }
+            "--confirm-sensitive-output" if !confirm_sensitive => {
+                confirm_sensitive = true;
+                index += 1;
+            }
+            "--json" if !saw_json => {
+                saw_json = true;
+                index += 1;
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok((
+        file.context("missing --file PATH")?,
+        confirm_stopped,
+        confirm_sensitive,
+    ))
+}
+
+fn parse_restore(args: &[String]) -> Result<(PathBuf, String, bool)> {
+    let mut file = None;
+    let mut sha256 = None;
+    let mut confirm_source_fenced = false;
+    let mut saw_json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--file" if file.is_none() && index + 1 < args.len() => {
+                ensure!(!args[index + 1].is_empty(), "empty --file path");
+                file = Some(PathBuf::from(&args[index + 1]));
+                index += 2;
+            }
+            "--manifest-sha256" if sha256.is_none() && index + 1 < args.len() => {
+                sha256 = Some(args[index + 1].clone());
+                index += 2;
+            }
+            "--confirm-source-fenced" if !confirm_source_fenced => {
+                confirm_source_fenced = true;
+                index += 1;
+            }
+            "--json" if !saw_json => {
+                saw_json = true;
+                index += 1;
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok((
+        file.context("missing --file PATH")?,
+        sha256.context("missing --manifest-sha256 SHA256")?,
+        confirm_source_fenced,
+    ))
+}

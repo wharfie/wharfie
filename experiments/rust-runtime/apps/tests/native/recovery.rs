@@ -40,7 +40,7 @@ fn an_activity_that_outlives_a_killed_resident_is_settled_by_its_transcript() ->
     let transcript = app.transcript()?;
     let early = app.reconcile("work", &transcript).output()?;
     assert!(!early.status.success());
-    assert!(String::from_utf8_lossy(&early.stderr).contains("missing activity terminal"));
+    assert!(String::from_utf8_lossy(&early.stderr).contains("still running"));
 
     gate.release()?;
     wait(|| ended(&transcript))?;
@@ -71,10 +71,24 @@ fn an_activity_that_outlives_a_killed_resident_is_settled_by_its_transcript() ->
     assert_eq!(decision["run"]["status"], "READY");
     assert_eq!(decision["run"]["step"], "second");
     assert_eq!(decision["run"]["logCount"], 2);
+    let attempt = blocked["attemptId"].as_str().unwrap();
+    let logs = [
+        "logs",
+        "--name",
+        "work",
+        "--confirm-sensitive-output",
+        "--attempt-id",
+        attempt,
+    ];
+    let page = app.call(&logs)?;
+    assert_eq!(page["items"][0]["message"], "Entered");
+    assert_eq!(page["items"][1]["message"], "Released");
+    assert_eq!(page["items"][1]["attemptId"], attempt);
     let fourth = app.worker(&[])?;
     app.until("work", "COMPLETED")?;
     app.drain(fourth, "4")?;
     assert_eq!(app.output("work")?, "once");
+    assert_eq!(app.call(&logs)?, page);
     assert_eq!(decide()?["changed"], false);
     assert_eq!(gate.visits(), "once\n", "the first step ran again");
     // Only the settled attempt was left. The second step cleaned up.

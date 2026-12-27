@@ -109,6 +109,41 @@ jobs:
         if: ${{ always() }}
         run: npm run verify:package:sea
 
+  node-free:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: build, recover and run a clean consumer with Node blocked
+        run: |
+          shims="$(mktemp -d)"
+          for tool in node npm npx; do
+            printf '#!/bin/sh\nexit 1\n' > "$shims/$tool"
+            chmod +x "$shims/$tool"
+          done
+          export PATH="$shims:$PATH"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/wharfie-target"
+          cargo test --locked --manifest-path sdk/rust/Cargo.toml --release -p wharfie-resident
+          cargo test --locked --manifest-path experiments/rust-runtime/Cargo.toml --release -p resident-apps -- --include-ignored
+          python3 -B sdk/rust/tests/consumer.py --login-fixture "$RUNNER_TEMP/login-words"
+      - name: recover, update and roll back an installed systemd or launchd worker
+        if: matrix.os == 'ubuntu-26.04' || matrix.os == 'macos-15'
+        run: |
+          bash sdk/rust/tests/installed-service.sh \
+            "$RUNNER_TEMP/wharfie-target/release/typed-workflows" \
+            "$RUNNER_TEMP/wharfie-target/release/typed-workflows-v2" \
+            "$RUNNER_TEMP/login-words"
+
   rust-runtime:
     runs-on: ubuntu-26.04
     timeout-minutes: 40
@@ -143,26 +178,24 @@ jobs:
           ../../node_modules/.bin/eslint --max-warnings=0 tests/*.mjs
           ../../node_modules/.bin/prettier --check tests/*.mjs
           cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo doc --locked --package wharfie-app --no-deps
-          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo doc --locked --package wharfie-app --package wharfie-resident --no-deps
+          cargo test --locked --workspace --all-features
       - name: run Rust activities against the protocol validator
         working-directory: sdk/rust
         run: |
           cargo build --locked --workspace
           node --test --test-timeout=60000 tests/*.test.mjs
-      - name: build and recover applications that contain no Node
+      - name: package and resume the Rust SDK example on the Node resident
+        working-directory: sdk/rust
+        run: |
+          cargo build --locked --release --package steady-file-example
+          node --test --test-timeout=240000 tests/packaged.mjs
+      - name: check the Rust integration fixtures
         working-directory: experiments/rust-runtime
         run: |
           cargo fmt --all --check
-          cargo clippy --locked --package resident-apps --package wharfie-resident --all-targets -- -D warnings
-          # Rust and a C compiler are enough, so fail if anything runs Node.
-          shims="$(mktemp -d)"
-          for tool in node npm npx; do
-            printf '#!/bin/sh\nexit 1\n' > "$shims/$tool"
-            chmod +x "$shims/$tool"
-          done
-          PATH="$shims:$PATH" cargo test --locked --release --package resident-apps --package wharfie-resident -- --include-ignored
+          cargo clippy --locked --package resident-apps --all-targets -- -D warnings
       - name: check their identities and transcripts against Wharfie's own
         working-directory: experiments/rust-runtime
         run: |

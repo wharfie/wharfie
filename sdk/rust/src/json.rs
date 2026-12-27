@@ -3,14 +3,15 @@
 //! two equal keys. Reject all three instead of changing a value in transit.
 use std::io;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::ser::{CompactFormatter, Formatter, Serializer};
-use serde_json::{Number, Value};
+use serde_json::{Deserializer, Number, Value};
 
 use crate::finite::Finite;
 
 /// Protocol v1's limit for an encoded frame.
 pub const MAX_BYTES: usize = 1024 * 1024;
+const MAX_DEPTH: usize = 128;
 const MAX_INTEGER: f64 = ((1_u64 << 53) - 1) as f64;
 
 /// Every double this large is an integer that JavaScript can't count by one.
@@ -34,35 +35,76 @@ fn members(value: &Value) -> Option<usize> {
     }
 }
 
-/// Count the members written in text that is already known to be valid JSON.
-fn members_written(text: &[u8]) -> usize {
+/// Count object members and bound nesting depth in candidate JSON text.
+/// Returns `None` if nesting exceeds `MAX_DEPTH` (128, matching the host).
+fn scan_structure(text: &[u8]) -> Option<usize> {
     let mut count = 0;
+    let mut depth = 0_usize;
     let mut quoted = false;
     let mut bytes = text.iter();
     while let Some(byte) = bytes.next() {
+        if quoted {
+            match byte {
+                b'\\' => _ = bytes.next(),
+                b'"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
         match byte {
-            b'\\' => _ = bytes.next(),
-            b'"' => quoted = !quoted,
-            b':' if !quoted => count += 1,
+            b'"' => quoted = true,
+            b':' => count += 1,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return None;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    count
+    Some(count)
 }
 
-/// Read one value of at most 1 MiB that JavaScript would not change.
+/// Read one value of at most 1 MiB and 128 nesting levels that JavaScript
+/// would not change.
 pub fn decode(bytes: &[u8]) -> Option<Value> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
-    let value = serde_json::from_slice(bytes).ok()?;
-    (members(&value)? == members_written(bytes)).then_some(value)
+    let written = scan_structure(bytes)?;
+    let mut de = Deserializer::from_slice(bytes);
+    // `scan_structure` already bounded nesting to `MAX_DEPTH` (128), avoiding
+    // serde_json's 127-container off-by-one against the host's 128-level limit.
+    de.disable_recursion_limit();
+    let value = Value::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    (members(&value)? == written).then_some(value)
+}
+
+/// Whether a JSON value stays within `max_depth` levels of nested containers.
+pub(crate) fn within_depth(value: &Value, max_depth: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            max_depth > 0 && items.iter().all(|item| within_depth(item, max_depth - 1))
+        }
+        Value::Object(fields) => {
+            max_depth > 0
+                && fields
+                    .values()
+                    .all(|item| within_depth(item, max_depth - 1))
+        }
+        _ => true,
+    }
 }
 
 /// Convert author data by way of its text, so that duplicate keys from
-/// `#[serde(flatten)]` are seen before a map collapses them.
+/// `#[serde(flatten)]` are seen before a map collapses them. Keep one level of
+/// headroom for the enclosing protocol frame.
 pub(crate) fn to_value(output: impl Serialize) -> Option<Value> {
-    decode(&serde_json::to_vec(&Finite(&output)).ok()?)
+    let value = decode(&serde_json::to_vec(&Finite(&output)).ok()?)?;
+    within_depth(&value, MAX_DEPTH - 1).then_some(value)
 }
 
 /// Write doubles as JavaScript does (ECMA-262 Number::toString). The host
@@ -284,9 +326,18 @@ mod tests {
     fn bounds_size_and_nesting() {
         assert!(to_value("a".repeat(MAX_BYTES - 2)).is_some());
         assert!(to_value("a".repeat(MAX_BYTES - 1)).is_none());
-        // One more level for the enclosing frame stays inside the host's 128.
+        // Frames allow 128 levels (matching the host), while authored values
+        // leave one level for the enclosing frame.
         let nested = |depth| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-        assert!(decode(nested(127).as_bytes()).is_some());
-        assert!(decode(nested(128).as_bytes()).is_none());
+        let depth_127 = decode(nested(127).as_bytes()).unwrap();
+        let depth_128 = decode(nested(128).as_bytes()).unwrap();
+        assert!(decode(nested(129).as_bytes()).is_none());
+        assert!(to_value(&depth_127).is_some());
+        assert!(to_value(&depth_128).is_none());
+        let depth_64 = decode(nested(64).as_bytes()).unwrap();
+        let depth_65 = decode(nested(65).as_bytes()).unwrap();
+        assert!(within_depth(&json!(true), 0));
+        assert!(within_depth(&depth_64, 64));
+        assert!(!within_depth(&depth_65, 64));
     }
 }

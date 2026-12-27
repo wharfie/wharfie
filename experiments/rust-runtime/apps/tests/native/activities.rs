@@ -1,9 +1,9 @@
 //! What an activity, the argument mapper and the ordinary CLI may rely on.
 use crate::{
     STEADY, TYPED,
-    support::{Gate, Sandbox, wait},
+    support::{Gate, Sandbox, ended, wait},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs, os::unix::process::CommandExt, path::Path, process::Command, thread, time::Duration,
@@ -125,11 +125,37 @@ fn a_program_that_cannot_reach_its_activities_starts_nothing() -> Result<()> {
     Ok(())
 }
 
+// Only the copy process may hold the executable open for writing. Otherwise a
+// parallel test can fork with that descriptor and Linux can reject our exec
+// with ETXTBSY even after fs::copy has returned.
+pub fn copy_program(source: &str, destination: &Path) -> Result<()> {
+    let status = Command::new("cp").arg(source).arg(destination).status()?;
+    ensure!(
+        status.success(),
+        "copy {source} to {destination:?}: {status}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_program_that_cannot_guard_its_activities_starts_nothing() -> Result<()> {
+    let mut app = Sandbox::new(TYPED)?;
+    app.start("queued", "fixed", Value::Null)?;
+    app.program = app.path("installed");
+    copy_program(TYPED, &app.program)?;
+    fs::write(app.path("installed.unguarded"), "")?;
+    let (_, error) = app.refused(&["worker"])?;
+    assert!(error.contains("did not end an activity"), "{error}");
+    let status = app.call(&["worker-status"])?;
+    assert_eq!((&status["epoch"], &status["ready"]), (&json!(0), &json!(1)));
+    Ok(())
+}
+
 #[test]
 fn a_changed_program_must_reach_an_activity_again() -> Result<()> {
     let mut app = Sandbox::new(TYPED)?;
     let installed = app.path("installed");
-    fs::copy(TYPED, &installed)?;
+    copy_program(TYPED, &installed)?;
     app.program = installed.clone();
     let worker = app.worker(&[])?;
     app.start("first", "fixed", Value::Null)?;
@@ -164,38 +190,6 @@ fn a_new_data_root_needs_no_temporary_directory() -> Result<()> {
         assert_eq!(left, [only]);
     }
     Ok(())
-}
-
-#[test]
-#[ignore = "waits for the 30-second limit"]
-fn a_hung_activity_is_stopped_with_everything_it_started() -> Result<()> {
-    let app = Sandbox::new(TYPED)?;
-    let input = json!("hang").to_string();
-    let run = [
-        "run",
-        "--name",
-        "hang",
-        "--activity",
-        "probe",
-        "--input",
-        &input,
-    ];
-    let (_, error) = app.refused(&run)?;
-    assert!(error.contains("stopped after 30 seconds"), "{error}");
-    assert_eq!(app.inspect("hang")?["status"], "UNCERTAIN");
-    let transcript = String::from_utf8_lossy(&fs::read(app.transcript()?)?).into_owned();
-    let child = transcript.split("\"child\":").nth(1).context("child")?;
-    let child: String = child.chars().take_while(char::is_ascii_digit).collect();
-    wait(|| ended(&child))
-}
-
-/// A zombie has ended, although its new parent hasn't noticed yet.
-fn ended(pid: &str) -> Result<bool> {
-    let ps = Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()?;
-    let state = String::from_utf8(ps.stdout)?;
-    Ok(state.trim().is_empty() || state.starts_with('Z'))
 }
 
 #[test]
@@ -295,7 +289,7 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
     let mut app = Sandbox::new(TYPED)?;
     let gate = Gate::new()?;
     let installed = app.path("installed");
-    fs::copy(TYPED, &installed)?;
+    copy_program(TYPED, &installed)?;
     app.program = installed.clone();
     let first = app.start("first", "gated", gate.input("first"))?;
     let worker = app.worker(&["--concurrency", "1"])?;
@@ -303,7 +297,7 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
 
     // Install another program over a running one, as an upgrade would.
     let upgrade = app.path("upgrade");
-    fs::copy(STEADY, &upgrade)?;
+    copy_program(STEADY, &upgrade)?;
     fs::rename(&upgrade, &installed)?;
     app.program = TYPED.into();
     let second = app.start("second", "gated", gate.input("second"))?;
@@ -320,11 +314,43 @@ fn a_store_belongs_to_the_bytes_of_one_program() -> Result<()> {
         // It has no way to name that file, so it starts nothing.
         thread::sleep(Duration::from_secs(1));
         assert_eq!(app.inspect("second")?["status"], "READY");
-        fs::copy(TYPED, &upgrade)?;
+        copy_program(TYPED, &upgrade)?;
         fs::rename(&upgrade, &installed)?;
         app.until("second", "COMPLETED")?;
     }
     app.drain(worker, "1")?;
     assert_eq!(gate.visits(), "first\nsecond\n");
+    Ok(())
+}
+#[test]
+fn duplicate_json_keys_cannot_reserve_a_name_or_a_signal_delivery() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let duplicate = r#"{"x":1,"\u0078":2}"#;
+    app.refused(&[
+        "start",
+        "--name",
+        "job",
+        "--workflow",
+        "approval",
+        "--input",
+        duplicate,
+    ])?;
+    app.start("job", "approval", Value::Null)?;
+    let signal = |payload: &'static str| {
+        [
+            "signal",
+            "--name",
+            "job",
+            "--signal",
+            "approve",
+            "--delivery-id",
+            "once",
+            "--payload",
+            payload,
+        ]
+    };
+    app.refused(&signal(duplicate))?;
+    assert_eq!(app.call(&signal("true"))?["reused"], false);
+    assert_eq!(app.output("job")?, true);
     Ok(())
 }

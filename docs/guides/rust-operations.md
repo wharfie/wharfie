@@ -1,0 +1,399 @@
+# Operate a Node-free Rust application
+
+Use the executable you [built with Cargo](rust-applications.md). Ordinary
+arguments run your CLI. `wharfie` selects the embedded operator. Run commands
+as the service user, with the same private, persistent `WHARFIE_DATA_ROOT` on
+local storage. The examples use the `steady-file` application.
+
+```sh
+app="$PWD/target/release/steady-file"
+export WHARFIE_DATA_ROOT="$HOME/.local/share/steady-file"
+mkdir -p -m 700 "$WHARFIE_DATA_ROOT"
+echo before > "$WHARFIE_DATA_ROOT/sample"
+"$app" wharfie start --name check -- "$WHARFIE_DATA_ROOT/sample"
+"$app" wharfie inspect --name check
+```
+
+The root holds SQLite databases and private attempt transcripts under
+`rust-demo/`. This on-disk directory name is retained for compatibility.
+Each app ID has its own queue. Keep the exact executable, including signing
+and stripping, with its data. A different filename is fine; different bytes
+mean a different revision. The Node host uses a different store.
+
+## Choose how to run work
+
+- `run --name NAME -- ARG...` owns the store in the foreground until the run
+  stops. It needs an idle store with an empty queue. Use `--workflow ID --input
+JSON` instead of `-- ARG...` to bypass the mapper, or `--activity ID --input
+JSON` to invoke one activity.
+- `start --name NAME -- ARG...` queues a workflow. It also accepts `--workflow
+ID --input JSON`. Use `submit --name NAME --activity ID --input JSON` for a
+  direct activity. Repeat the same name, input and plan after a lost response.
+  Changing the request under that name is a conflict.
+- `inspect --name NAME` shows progress without returning the result.
+  `output --name NAME` also returns the output or failure and exits successfully
+  only for a completed run. Treat output, logs, backups and transcripts as private.
+- For a `SIGNAL_WAITING` run, use `signal --name NAME --signal ID --delivery-id
+DELIVERY --payload JSON` even while the worker is offline. Use a stable
+  delivery ID per message. An early signal is rejected, not buffered; sending
+  the same delivery again returns its original decision.
+
+Run a manual worker with `"$app" wharfie worker --concurrency 2` or install a
+service. One worker owns the queue. Concurrency is 1–32, default 2. Waiting
+for timers or signals doesn't occupy an activity slot.
+
+## Cancel a run
+
+```sh
+"$app" wharfie cancel --name check --request-id stop-1
+"$app" wharfie inspect --name check
+```
+
+The first request is durable. Repeat it after a lost response; `changed`
+reports whether this call recorded it. A ready run or one waiting for a
+timer or signal becomes `CANCELLED` immediately. A running attempt gets a
+request to stop. Its verified result still counts if it finishes first, but
+the resident won't start another step. A completed final step stays completed.
+
+`inspect` shows `cancellationRequest` and, for a timed step, `deadlineUnixMs`.
+A cooperative stop yields `CANCELLED` or `FAILED` with
+`terminalType: "deadline-exceeded"`. After five seconds the resident can kill
+the process group. A forced stop without a verified reply leaves `UNCERTAIN`
+and retains any writer hold. Cancellation does not undo committed writes.
+
+If the coordinator dies, a guard can still pass on a cancellation and enforce
+the deadline. An untimed activity can continue until it finishes or you cancel
+it. A service manager may kill the entire group first. After takeover,
+[settle the attempt](#protect-writers-and-settle-unknown-outcomes) using its
+transcript. Confirm any helpers that left the process group have stopped.
+
+## Operate schedules and webhooks
+
+Declare [triggers in the manifest](rust-applications.md#start-a-workflow-on-a-schedule-or-webhook).
+Use `wharfie trigger-status` to see each schedule's last decided minute
+(`horizon`), skipped occurrences and the latest run names. Use those names
+with `inspect`, `cancel` or `output`. The prefixes `wso_` and `whd1_` are
+reserved for these runs.
+
+**Schedules.** The first revision starts its schedules when a worker first
+sees open admission. A worker started during a pause can drain queued runs
+without starting the calendar. Later revisions receive their progress at
+handoff. Cron has five
+fields separated by single spaces. Use `*` or ascending comma-separated
+numbers; Sunday is `0`. The default is UTC. In a named zone a repeated minute
+runs at its first instant. Missing minutes count at the first real minute
+after the gap, together with any match there.
+
+`trigger-status` shows `inspectingRevisionId` and `inspectingTimeZoneData` for
+the executable you ran. Compare them before upgrading: named zones use the
+rules built into that executable, independent of the machine. The Rust
+lockfile selects IANA 2026f; Node 24.13.1 uses 2025c. A change in local law
+can therefore give different UTC times. Use UTC for a fixed instant.
+
+`missed: "latest"` starts only the newest missed occurrence. `overlap: "allow"`
+permits concurrent runs. With `"coalesce"`, an unfinished or uncertain run
+holds the schedule until it settles.
+
+Pause stops new admissions without consuming missed minutes. On handoff an
+unchanged schedule keeps its progress. To change, add or remove a schedule,
+review the [reset list at handoff](#upgrade-or-roll-back).
+If more than 366 days are outstanding, the worker refuses to guess. Inspect
+`trigger-status`, stop the worker and resolve any coalesced run. To deliberately
+skip all outstanding minutes, run `wharfie reset-schedule --schedule ID` and
+restart the worker.
+
+**Webhooks.** For the `count-words` example, set `app` to the built executable
+and supply a private random bearer token in `WHARFIE_WEBHOOK_TOKEN_COUNT`.
+Start the worker with `WHARFIE_WEBHOOK_PORT=8080 "$app" wharfie worker`.
+Without a port there is no listener. Provide the variables to the actual
+worker process, for example via a private systemd `EnvironmentFile` in a
+service override. The generated unit and plist do not copy credentials.
+
+From another terminal with the same token:
+
+```sh
+curl --fail-with-body http://127.0.0.1:8080/hooks/count \
+  -H "Authorization: Bearer $WHARFIE_WEBHOOK_TOKEN_COUNT" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: delivery-1' \
+  --data '{"words":["one","two"]}'
+```
+
+- Use `WHARFIE_WEBHOOK_TOKEN_<ID>` for each route, uppercasing the ID and
+  replacing `-` with `_`. Use 32–256 random URL-safe characters. The default
+  host is `127.0.0.1`. Set `WHARFIE_WEBHOOK_HOST` to an IP address. Except on
+  `127.0.0.1` or `::1`, HTTPS is required: set `WHARFIE_WEBHOOK_TLS_CERT_FILE`
+  and `WHARFIE_WEBHOOK_TLS_KEY_FILE` to the PEM chain and matching key.
+- POST up to 64 KiB of JSON. Use a stable delivery ID of 1–256 visible ASCII
+  characters without spaces. To take it from a top-level string in the body
+  instead of the header, set `deliveryIdField` on that webhook.
+- `202` returns `name` and `runId` after admission. Retry an uncertain response
+  or `503` with the same ID and input. The same delivery returns the original
+  run, including during a pause. A changed request or revision gets `409`.
+  New deliveries during a pause get `503`.
+
+## Check health and find a run
+
+```sh
+"$app" wharfie status
+"$app" wharfie doctor --require-worker
+"$app" wharfie list --status UNCERTAIN --limit 20
+```
+
+`status` checks retained history against the queue and writer fences. Look at
+`recorded` for the selected revision and epoch, `work` for counts and a
+sample of blockers, and `nextSteps` for commands. `list` sorts by name. Pass
+the returned `nextCursor` as `--cursor TOKEN` with the same filters to keep
+going. `--revision REV` selects the original revision of the run. Names, IDs
+and writer groups are visible; keep secrets out of them.
+
+Read committed activity logs with `logs --name NAME --confirm-sensitive-output`.
+Use `--attempt-id ID` to select one attempt and `--limit` and `--cursor` to
+page through entries. Each entry includes its step and attempt ID. An
+unfinished or uncertain attempt has no committed terminal logs. A successful
+reconciliation makes its verified logs available once.
+
+`doctor` checks SQLite integrity, schedule progress and login receipts, the
+bound application-state store, disk space and the running executable. For
+`schedule-progress-error`, read `scheduleError` in `wharfie admission status`.
+An incomplete schedule binding from an earlier development build cannot
+establish which schedules were present. Use the original executable and
+store rather than guessing from the remaining cursors.
+
+Exit 0 means healthy, 2 means inspect
+`issues`, and 1 means the check itself failed. `--require-worker` also
+requires a live `RUNNING` worker. `recorded.workerAlive` checks for a local
+process holding this epoch's lock; it cannot tell whether work is making
+progress. These commands neither start workers nor create a missing ledger.
+
+## Install a Linux service
+
+With a systemd user manager, place the executable at its permanent absolute
+path before generating the unit. The unit pins the executable revision and
+data root. Use a unique unit name for each installation.
+
+```sh
+mkdir -p "$HOME/.config/systemd/user"
+"$app" wharfie service unit > "$HOME/.config/systemd/user/steady-file.service"
+systemctl --user daemon-reload
+systemctl --user enable --now steady-file.service
+"$app" wharfie worker-status
+"$app" wharfie inspect --name check
+```
+
+For unattended operation, arrange for the user manager to run after logout
+and at boot. Check `loginctl show-user "$USER" -p Linger`. Use
+`journalctl --user -u steady-file.service` for service errors. After the
+timer fires, `"$app" wharfie output --name check` returns the two observations.
+
+`systemctl --user stop steady-file.service` asks the worker to drain. The
+generated unit sends `SIGTERM` to the coordinator and allows 120 seconds
+before killing the group. Allow enough time for your longest active attempt.
+`service run` also works directly under a supervisor. Only a service with
+the exclusive local lock and the prior service epoch can automatically
+recover its worker. It cannot take over a manual worker or a foreground run.
+If the service is killed mid-drain, the next service start recovers and runs
+the queue. An explicit `worker-stop --epoch EPOCH` survives a crash: the
+restarted service finishes that drain and exits. Start it again to resume.
+
+## Run at login on macOS
+
+Put the final signed executable at its permanent path. As the logged-in user,
+create a LaunchAgent for the app ID (here `steady-file-rs`). Use one job per
+app ID in this login session.
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+job="$HOME/Library/LaunchAgents/io.wharfie.steady-file-rs.plist"
+"$app" wharfie service launch-agent > "$job"
+plutil -lint "$job"
+launchctl bootstrap "gui/$(id -u)" "$job"
+"$app" wharfie doctor --require-worker
+```
+
+The job pins the data root and executable revision. It starts at login and
+restarts after a failed exit. To stop it for an update, run
+`launchctl bootout "gui/$(id -u)" "$job"` and check for `IDLE`. After
+handoff, regenerate the plist with the selected binary and bootstrap it
+again. Check file permissions from the actual login job.
+
+Starting the job starts the worker. To also run a workflow once per GUI
+login, add `"runAtLogin": true` to a schedule with `"overlap": "coalesce"`.
+The worker checks that it belongs to the logged-in user's macOS Aqua session
+before taking ownership. A Linux worker, a root process or a session that
+cannot be verified will refuse to start with that schedule.
+
+An admission pause or an unfinished run delays the login work. If a calendar
+occurrence is due, the latest one satisfies the login too. Otherwise the
+worker starts a login-only run. `trigger-status` shows `latest.loginMode`
+as `catch-up` or `only` when applicable. Restarting the worker, resetting a
+schedule or changing revisions does not repeat a consumed login. Sessions
+that no worker observed are not replayed.
+
+## Upgrade or roll back
+
+Keep both binaries at distinct permanent paths. New runs use the selected
+revision. Completed runs keep their original plan, revision and result.
+Upgrading and rolling back use the same operation, with the roles reversed.
+
+1. With the **current** binary, run `wharfie admission status`. Record
+   `recorded.revisionId` and `version`. Pause with that version:
+
+   ```sh
+   "$app" wharfie admission pause --if-version VERSION
+   ```
+
+2. Leave the worker running until `admission status` shows
+   `quiescence.runsQuiescent: true`. Pause blocks new submissions, not
+   existing work. Deliver pending signals, let timers fire and resolve
+   uncertainty before switching. If you abandon the update, use the current
+   binary's `admission resume --if-version PAUSED_VERSION`.
+3. Stop the service. Check `admission status` again. Require `PAUSED`,
+   `quiescence.readyForHandoff: true` and the expected `pausedRevisionId`.
+   Use the **new** `version` from the pause, not the one you started with.
+   Make a backup before switching.
+4. With the **candidate** binary for the same app ID, run
+   `"$next" wharfie admission status`. Check `scheduleError` and review
+   `resetSchedules`. Missing progress blocks handoff and resume; check the
+   selected revision and recover the original store before proceeding.
+   Compare the two binaries' `trigger-status` time zone data as well.
+
+   If `resetSchedules` is empty:
+
+   ```sh
+   "$next" wharfie admission handoff --from-revision PAUSED_REVISION --if-version PAUSED_VERSION
+   ```
+
+   Otherwise, append `--reset-schedule` followed by **exactly** the listed
+   IDs, for example `--reset-schedule morning nightly`. This acknowledges
+   that added or changed schedules start at the handoff boundary and removed
+   schedules stop. They won't catch up on earlier missed minutes. Review
+   this list again on rollback. Unchanged schedules carry their last decided
+   minute even if no worker starts between two handoffs.
+
+   A successful handoff advances the epoch, fences the old binary and reopens
+   admission. If the response is lost, inspect `admission status` before
+   proceeding. Never reuse an old run name for a different revision.
+
+5. Regenerate the unit with `"$next" wharfie service unit`, replace the
+   previous unit, run `systemctl --user daemon-reload` and start the service.
+   Check `"$next" wharfie doctor --require-worker`. For rollback, pause the
+   new revision and hand off to the saved executable. Restoring a pre-upgrade
+   snapshot would lose work done since the backup.
+
+## Back up and restore one application
+
+Stop all producers and the worker. The authority must be `IDLE`. Queued
+work, timers and signal waits can be backed up. Started attempts, uncertain
+runs and unresolved writes must be settled first.
+
+```sh
+"$app" wharfie backup --file /private/backups/check-1.wharfie \
+  --confirm-stopped --confirm-sensitive-output
+```
+
+Choose a new file outside the data root. Save `manifestSha256` from the
+receipt separately with the exact executable. The unencrypted archive holds
+the control store and its bound application-state store. Allow space for both
+the SQLite snapshots and the archive, about twice the combined database size.
+It does not include external files, the executable, units or loose transcripts.
+
+Before restoring, fence the source so it cannot restart. Check for effects
+performed since the backup: an old snapshot cannot know about later work.
+Use a **nonexistent** data root under an existing private directory and
+the original binary:
+
+```sh
+export WHARFIE_DATA_ROOT="$HOME/.local/share/steady-file-restored"
+"$app" wharfie restore --file /private/backups/check-1.wharfie \
+  --manifest-sha256 SAVED_DIGEST --confirm-source-fenced
+"$app" wharfie status
+"$app" wharfie admission status
+```
+
+Restore verifies the manifest, both stores and retained history before
+publishing. A paused snapshot stays paused. Point the regenerated unit at the
+new root, start the service and resume admission when ready. Never let two
+copies of a store run against the same destinations.
+
+## Recover a stopped coordinator
+
+`worker-status` reports durable authority, not a heartbeat. Verify which
+process is running before acting. Use the epoch you just inspected.
+
+| Situation                                                  | Command after `"$app" wharfie`                  |
+| ---------------------------------------------------------- | ----------------------------------------------- |
+| Stop a manual worker cleanly                               | `worker-stop --epoch EPOCH` and wait for `IDLE` |
+| Restart a drained queue                                    | `worker`                                        |
+| Replace a crashed manual worker in `RUNNING` or `DRAINING` | `worker --takeover EPOCH`                       |
+| Resume a crashed foreground run                            | `resume --name NAME --takeover EPOCH`           |
+
+Takeover fences the old coordinator. Original timer deadlines and signal
+waits survive. An attempt that started without a committed outcome becomes
+`UNCERTAIN`. Starting another worker does not retry it.
+
+## Protect writers and settle unknown outcomes
+
+To serialize writes, declare `uncertainty` on **every** activity in the
+manifest. Use `"read-only"` for readers and `{"writerGroup":"catalog"}` for
+all activities writing to the same resource. A started or uncertain writer
+holds that group, including across takeover. Queued conflicts stay `READY`
+while readers and other groups can run. `inspect` shows `writerGroup` and
+`holdsWriterGroup`. Without declarations there is no group exclusion.
+
+Stop the worker and confirm that the original attempt and helpers have stopped.
+Check the external system before making a decision. If a complete transcript
+exists, match the attempt ID from `inspect` to its private `.frames` file
+in `$WHARFIE_DATA_ROOT/rust-demo/attempts/`:
+
+```sh
+"$app" wharfie reconcile --name NAME --reconciliation-id review-1 \
+  --evidence-file /absolute/path/to/attempt.frames --confirm-runner-stopped
+```
+
+The resident checks the original fence, attempt, ordered frames and terminal
+outcome. A valid success can queue the next step without rerunning the
+activity. A partial or foreign transcript cannot settle the attempt.
+Keep the same reconciliation ID and evidence when retrying a lost response.
+
+For [managed writes](rust-applications.md#write-application-state), inspect
+`effects` first. Recovery can verify a destination receipt even if the
+activity's terminal is missing. For an `UNCERTAIN` effect, with the worker
+and original activity stopped:
+
+```sh
+"$app" wharfie reconcile-effect --name NAME --effect-id EFFECT_ID \
+  --reconciliation-id effect-review-1 --confirm-runner-stopped
+```
+
+This verifies a late receipt or permanently closes the write as `NOT_APPLIED`
+in the original destination. It never performs the requested write. A
+missing or damaged destination must be investigated, not replaced with an
+empty database. Settling the effect does not settle the activity.
+
+If no usable transcript exists, the run stays `UNCERTAIN`. To **permanently
+retire** it, first resolve outstanding managed effects, then inspect again.
+Use a private, operator-owned regular file with mode `0600` (at most 4096
+bytes, no links). Copy `runId`, `attemptId`, `uncertaintyEventId` and the
+numeric `eventCount` as `expectedVersion` from that inspection. Supply a
+stable request ID, a reference to your effect check and the reason:
+
+```json
+{
+  "runId": "FROM_INSPECT",
+  "expectedVersion": 2,
+  "attemptId": "FROM_INSPECT",
+  "uncertaintyEventId": "FROM_INSPECT",
+  "requestId": "review-2",
+  "effectCheckRef": "incident-42/check-1",
+  "reason": "Destination checked; no trustworthy terminal survived"
+}
+```
+
+```sh
+"$app" wharfie retire-unknown --name NAME --decision-file decision.json \
+  --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript
+```
+
+This records `RETIRED_UNKNOWN` and releases the group. It does not create
+a result, run successors or retry the activity. Resubmitting the identical
+decision returns `applied:false`; a conflicting decision is rejected.

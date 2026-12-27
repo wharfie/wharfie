@@ -1,0 +1,28 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "writers" },
+  "activities": {
+    "save": { "uncertainty": { "writerGroup": "catalog" } },
+    "compact": { "uncertainty": { "writerGroup": "catalog" } },
+    "read": { "uncertainty": "read-only" }
+  },
+  "workflows": {
+    "import": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "save",
+          "input": { "kind": "workflow-input" }
+        },
+        {
+          "id": "next",
+          "kind": "activity",
+          "activity": "compact",
+          "input": { "kind": "step-output", "step": "first" }
+        }
+      ]
+    }
+  }
+}

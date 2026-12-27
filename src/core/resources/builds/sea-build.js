@@ -89,19 +89,14 @@ function canonicalizeInlineSourceMap(
   entryCode,
   applicationSourceRoot,
 ) {
-  // The map is megabytes long. After a process has compiled many regular
-  // expressions, V8 stops optimizing new ones, and matching text this long then
-  // fails with "Maximum call stack size exceeded". Use plain string operations.
-  const prefixStart = bundle.lastIndexOf(INLINE_SOURCE_MAP_PREFIX);
-  const mapStart = prefixStart + INLINE_SOURCE_MAP_PREFIX.length;
-  const lineEnding = ['\r\n', '\n'].find((end) => bundle.endsWith(end)) ?? '';
-  const encodedMap = bundle.slice(mapStart, bundle.length - lineEnding.length);
-  const mapBytes = Buffer.from(encodedMap, 'base64');
-  if (
-    prefixStart === -1 ||
-    encodedMap === '' ||
-    mapBytes.toString('base64') !== encodedMap
-  ) {
+  // Capturing a multi-megabyte base64 run in a terminal regexp can exhaust
+  // V8's regexp stack. Only the last marker can introduce the terminal map.
+  const marker = bundle.lastIndexOf(INLINE_SOURCE_MAP_PREFIX);
+  const start = marker + INLINE_SOURCE_MAP_PREFIX.length;
+  let end = bundle.length;
+  if (bundle.endsWith('\n')) end -= bundle.endsWith('\r\n') ? 2 : 1;
+  const payload = bundle.slice(start, end);
+  if (marker < 0 || !payload || /[^A-Za-z0-9+/=]/.test(payload)) {
     throw new Error(
       'SEA bundle must contain one terminal inline source map for canonicalization.',
     );
@@ -109,7 +104,7 @@ function canonicalizeInlineSourceMap(
   /** @type {Record<string, any>} */
   let sourceMap;
   try {
-    sourceMap = JSON.parse(mapBytes.toString('utf8'));
+    sourceMap = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
   } catch (error) {
     throw new Error('SEA bundle contains an invalid inline source map.', {
       cause: error,
@@ -181,7 +176,7 @@ function canonicalizeInlineSourceMap(
   const encoded = Buffer.from(JSON.stringify(sourceMap), 'utf8').toString(
     'base64',
   );
-  return `${bundle.slice(0, mapStart)}${encoded}${lineEnding}`;
+  return bundle.slice(0, start) + encoded + bundle.slice(end);
 }
 
 /**

@@ -338,7 +338,7 @@ export function createExecutionLedgerHistoryCommand(options) {
   if (allowDirectory) {
     command.option(
       '--dir <dir>',
-      'Directory containing wharfie.app.js (default: cwd)',
+      'Directory containing wharfie.app.js or wharfie.app.json (default: cwd)',
       parseDirectory,
     );
   }

@@ -1,0 +1,119 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": {
+    "id": "triggered"
+  },
+  "activities": {
+    "echo": {},
+    "pause": {}
+  },
+  "workflows": {
+    "approval": {
+      "steps": [
+        {
+          "id": "approve",
+          "kind": "signal"
+        }
+      ]
+    },
+    "report": {
+      "steps": [
+        {
+          "id": "echo",
+          "kind": "activity",
+          "activity": "echo",
+          "input": {
+            "kind": "workflow-input"
+          }
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "every-minute": {
+      "cron": "* * * * *",
+      "workflow": "report",
+      "input": {
+        "from": "every-minute"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "one-approval": {
+      "cron": "0 0 * * *",
+      "workflow": "approval",
+      "input": null,
+      "missed": "latest",
+      "overlap": "coalesce"
+    },
+    "half-hour-change": {
+      "cron": "15,45 1,2 * * *",
+      "timeZone": "Australia/Lord_Howe",
+      "workflow": "approval",
+      "input": {
+        "calendar": "Australia/Lord_Howe"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "missing-hour": {
+      "cron": "30 2 * * *",
+      "timeZone": "America/New_York",
+      "workflow": "approval",
+      "input": {
+        "calendar": "America/New_York"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "missing-midnight": {
+      "cron": "0 0 * * *",
+      "timeZone": "America/Santiago",
+      "workflow": "approval",
+      "input": {
+        "calendar": "America/Santiago"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "either-day": {
+      "cron": "0,30 9 1,15 * 1,5",
+      "workflow": "approval",
+      "input": {
+        "calendar": "UTC"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "repeated-hour": {
+      "cron": "30 1 * 3,10 0",
+      "timeZone": "Europe/Dublin",
+      "workflow": "approval",
+      "input": {
+        "calendar": "Europe/Dublin"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    },
+    "quarter-hour-offset": {
+      "cron": "0 12 31 1,3,5 *",
+      "timeZone": "Asia/Katmandu",
+      "workflow": "approval",
+      "input": {
+        "calendar": "Asia/Katmandu"
+      },
+      "missed": "latest",
+      "overlap": "allow"
+    }
+  },
+  "webhooks": {
+    "alerts": {
+      "workflow": "report",
+      "deliveryIdField": "event_id"
+    },
+    "approvals": {
+      "workflow": "approval"
+    }
+  }
+}

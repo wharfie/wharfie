@@ -27,9 +27,12 @@ async function runActivity(activityName, options) {
  */
 export function createSourceAppRunCommand() {
   return new Command('run')
-    .description('Invoke an activity from wharfie.app.js or this SEA artifact')
+    .description('Invoke an activity from source or this SEA artifact')
     .argument('<activityName>', 'Activity name to invoke')
-    .option('--dir <dir>', 'Directory containing wharfie.app.js')
+    .option(
+      '--dir <dir>',
+      'Directory containing wharfie.app.js or wharfie.app.json',
+    )
     .option('--input <json>', 'Activity input JSON (default: stdin JSON or {})')
     .option('--caller-metadata <json>', 'Caller metadata JSON (default: {})')
     .option('--json', 'Output JSON (default)')

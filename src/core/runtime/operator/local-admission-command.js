@@ -370,7 +370,10 @@ export function createLocalAdmissionCommand(options) {
     )
     .option('--json', 'Print one compact JSON report');
   if (options.includeDirOption)
-    command.option('--dir <dir>', 'Directory containing wharfie.app.js');
+    command.option(
+      '--dir <dir>',
+      'Directory containing wharfie.app.js or wharfie.app.json',
+    );
   return command.action(async (action, flags) => {
     try {
       const result = await withOperatorStdoutReserved(async () => {

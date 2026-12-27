@@ -5,7 +5,7 @@ fn main() {
         "prepare.mjs",
         "worker.mjs",
         "src",
-        "resident",
+        "../../sdk/rust/resident",
         "Cargo.toml",
         "Cargo.lock",
         "../../bin/wharfie",

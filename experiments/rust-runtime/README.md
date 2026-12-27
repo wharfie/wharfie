@@ -1,4 +1,10 @@
-# Wharfie Rust resident experiment
+# Rust resident: integration fixtures, JS/TS bridge and Linux comparison
+
+The supported [Node-free Rust host](../../sdk/rust/resident) lives with the
+[Rust SDK](../../docs/guides/rust-applications.md). See its
+[operator guide](../../docs/guides/rust-operations.md) for services, writer
+groups and recovery. The experiment here runs **JavaScript or TypeScript**
+on that resident and compares the three runtime combinations.
 
 Build one executable per application. Run a workflow or a single activity in
 the foreground, or use a persistent worker to process a local SQLite queue.
@@ -7,12 +13,13 @@ application:
 
 | Application              | Runs its CLI, mapper and activities in | Executable | Extracts           |
 | ------------------------ | -------------------------------------- | ---------: | ------------------ |
-| Rust                     | The same executable                    |     3.4 MB | Nothing            |
+| Rust                     | The same executable                    |     7.1 MB | Nothing            |
 | JavaScript or TypeScript | Embedded Node                          |      43 MB | 119 MB Node binary |
 
-The sizes are for `steady-file` on arm64 macOS. Either way an activity is one
-short-lived process, and a waiting run needs no activity slot, child process,
-dedicated thread or open transaction.
+The sizes are approximate for `steady-file` on arm64 macOS. Earlier benchmark
+samples below predate the embedded calendar and TLS support. An activity is one short-lived
+process. In a Rust application a small guard process runs beside it. A waiting
+run needs no activity slot, child process, dedicated thread or open transaction.
 
 ## Run a Rust application without Node
 
@@ -22,7 +29,7 @@ in this checkout too:
 
 ```toml
 [dependencies]
-wharfie-resident = { path = "/path/to/wharfie/experiments/rust-runtime/resident" }
+wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident" }
 ```
 
 Then end `main` with `wharfie_resident::run` instead of `App::run`:
@@ -36,7 +43,9 @@ fn main() -> ExitCode {
 The `App` stays the same. The manifest is the `wharfie.app.json` described in
 that guide, except that you may leave out `target` and every `entrypoint`,
 because this program is both. It must declare exactly the activities that the
-program registers. [`apps/src/bin`](apps/src/bin) has three applications.
+program registers. [`apps/src/bin`](apps/src/bin) has integration fixtures.
+See [operate schedules and webhooks](../../docs/guides/rust-operations.md#operate-schedules-and-webhooks)
+for trigger configuration and recovery.
 
 Build on the platform that will run the program, with Rust and a C compiler for
 SQLite. Node and npm aren't needed. From `experiments/rust-runtime`:
@@ -70,42 +79,87 @@ echo changed > "$file"
 for that same deadline and prints `"stable":false`: the baseline describes
 `before`, although the second process never saw it.
 
+See the [operator guide](../../docs/guides/rust-operations.md) for service
+installation, health checks, upgrades, backups and writer recovery, and
+the [SDK guide](../../docs/guides/rust-applications.md#write-application-state)
+for managed writes from direct Rust activities.
+
 The commands for [queues and signals](#queue-runs-and-deliver-a-signal),
 [workers](#stop-or-replace-a-worker) and direct activities are the same for
 both kinds of application. These things are particular to Rust applications:
 
-- **An attempt runs the program again**, from the start of `main`. It has an
-  empty environment and a private directory that is removed afterwards. Whatever
-  it prints goes to the resident's stderr. It has 30 seconds, and everything in
-  its process group ends with it.
-- **Work is claimed only once its process is running.** `run`, `resume` and
-  `worker` first rehearse an activity without calling any handler. They start
-  nothing if `main` needs an environment variable or prints before `run`. A
+- **An attempt runs the program again**, from the start of `main`: once for the
+  activity and once for its guard. Both have an empty environment. The activity
+  has a private directory that is removed afterwards. Whatever it prints goes to
+  the resident's stderr. Everything in its process group ends with it, and the
+  outcome counts only once all of that is gone.
+- **An activity may take as long as it needs**, unless its step has a
+  [`timeoutMs`](#limit-or-cancel-an-activity).
+- **Work is claimed only once its processes are running.** `run`, `resume` and
+  `worker` first rehearse an activity without calling any handler, and check
+  that a guard ends one. They start nothing if `main` needs an environment variable or prints before `run`. A
   worker rehearses again if its file changes. After that, a launch that fails
   leaves its run `READY`, and so does a disk with less than 10 MiB free. A worker prints `activities paused` and tries again every
   five seconds. If the input can't be sent, for example because an earlier
   result makes it larger than 1 MiB, the run fails with `activity-not-started`.
 - **The program is the revision.** The revision ID is a hash of the executable
   and its manifest. A copy under any name is the same revision. Any other bytes
-  are a new one, even after stripping or signing, and it refuses the old store.
-  Keep an executable until its runs have finished.
+  are a new one, even after stripping or signing. Keep the executable for recovery.
 - **You can replace the file of a running worker.** On Linux the worker keeps
   using its own file. On macOS it pauses activities until the original program
   is back at that path. Put it there with `mv`, not `cp`, because macOS won't
   run a file that was overwritten in place.
-- **There are no managed writes.** The SDK has no `effects`. The manifest can't
-  declare `schedules`, `webhooks`, `uncertainty` or `timeoutMs`.
+
+### Limit or cancel an activity
+
+Give a workflow step a `timeoutMs`, for example `60000`, to limit each attempt.
+The time starts when the step is claimed, not while it waits for a slot.
+`inspect` shows the end of it as `deadlineUnixMs`, and the handler can read it
+from `ctx.invocation()`.
+
+Cancel a whole run at any time, with or without a worker:
+
+```sh
+"$app" wharfie cancel --name NAME --request-id stop-1
+```
+
+- A run that is `READY` or waits for a timer or signal is `CANCELLED` at once.
+- A running activity is told within about 100 ms. This works under `worker` and
+  `run`, during a drain, after a takeover, and even after the resident was
+  killed.
+- A step that finishes first keeps its result, but no further step starts. If
+  it was the last one, the run is `COMPLETED`.
+- Repeat the command with the same ID after a lost response. Only the first
+  request for a run counts. `changed` tells whether this call recorded it.
+
+After a cancellation or its deadline a handler has 5 seconds to return.
+`ctx.checkpoint()?` does that for you, so call it between bounded pieces of
+work. The Node host allows only 250 ms, so don't rely on more. The SDK then
+reports what happened. The run becomes `CANCELLED`, or `FAILED` with
+`"terminalType":"deadline-exceeded"`.
+
+A handler that ignores this is killed with everything in its process group. Its
+run is `UNCERTAIN` and not `CANCELLED`, because nobody knows what it had already
+done. The same happens if one of its processes can't be shown to have ended
+within 60 seconds. A process that starts its own session escapes all of this.
+
+A direct activity can be cancelled but has no `timeoutMs`. For JavaScript
+applications `cancel` works too, but doesn't reach an activity that is already
+running: that one finishes or meets its 30-second limit, and then the run stops.
 
 ### Settle an activity that outlived its resident
 
 Killing or interrupting the resident doesn't stop an activity that is running.
-It carries on without a time limit and writes to its own file in the data root,
-so that you can still find out how it ended.
+It writes to its own file in the data root, so that you can still find out how
+it ended. From then on its guard enforces the `timeoutMs`, passes on a
+cancellation, and ends whatever the activity leaves behind. Without a
+`timeoutMs` the activity carries on until it is done, because stopping it would
+destroy the only evidence of what it did. Use `cancel` if you don't want that.
 
 After a takeover the run is `UNCERTAIN`, and `inspect` shows its `attemptId`.
 Once the activity has ended, drain the worker and pass the transcript as
-evidence. While it is still running, this only reports
-`missing activity terminal`:
+evidence. While any of its processes is left, this only reports
+`the activity is still running`, unless the filesystem has no `flock`:
 
 ```sh
 attempt_id=ID_FROM_INSPECT
@@ -115,13 +169,13 @@ attempt_id=ID_FROM_INSPECT
 ```
 
 The run then continues with its next step or ends, as if the resident had seen
-the outcome. A transcript that is cut short, has been altered in a way that
+the outcome. If it was cancelled, even after the takeover, it doesn't continue.
+A transcript that is cut short, has been altered in a way that
 breaks the protocol or belongs to another attempt is refused. It isn't synced
 to disk, so a power failure can cut it short.
 
-An activity that crashed leaves no usable evidence. Its run stays `UNCERTAIN`
-and other runs carry on. The file still has the input and the logs from before,
-so check what the activity did, then start a new run under another name.
+Without usable evidence a run stays `UNCERTAIN` and retains its writer group.
+See [how to settle unknown outcomes](../../docs/guides/rust-operations.md#protect-writers-and-settle-unknown-outcomes).
 
 Transcripts contain inputs, logs and results. The resident deletes each one
 when its outcome is committed, and leaves the others for you to delete. If it is
@@ -250,8 +304,7 @@ Inspect `worker-status`, then use `wharfie worker --takeover EPOCH` with the
 observed epoch. This fences the old coordinator even if it is still alive.
 Any uncommitted `STARTED` attempts become `UNCERTAIN` in the same transaction
 as takeover. A live worker that loses authority still supervises its children
-until they exit or reach their deadline, then exits without committing their
-results. Other ready runs, deadlines and signal waits survive. A signal can
+until they exit or are stopped, then exits without committing their results. Other ready runs, deadlines and signal waits survive. A signal can
 be delivered with the worker offline.
 
 ### Kill and resume a file check
@@ -415,17 +468,25 @@ Repurposing the ID within that run is a conflict.
   and replies. The protocol reserves stdout. The start and subsequent transcript
   are each limited to 1 MiB, with at most 512 frames including the start,
   a 5 MiB evidence file limit and a 30-second child deadline.
-- `resident/src/scheduler.rs` runs one coordinator with 1–32 activity slots (default 2).
+- [The scheduler](../../sdk/rust/resident/src/scheduler.rs) runs one coordinator with 1–32 activity slots (default 2).
   Each turn can fire one due timer and claim one ready activity. Timers
   still fire at capacity, and ready successors go to the back of the queue.
   It polls SQLite at most 200 ms apart while idle. Only physical attempts
   use worker threads.
-- `resident/src/ledger.rs` stores bound requests, events, authority, an indexed pending
+- [The ledger](../../sdk/rust/resident/src/ledger.rs) stores bound requests, events, authority, an indexed pending
   queue and delivery receipts in `$WHARFIE_DATA_ROOT/rust-demo/app-<id>.sqlite3`.
   A `BEGIN IMMEDIATE` transaction guards each claim or mutation. `STARTED`
   commits before an activity gets its input. Completion checks both the epoch and the run's event
   sequence. An old activity may finish after takeover but its coordinator
   cannot commit the outcome.
+- The `cancellations` table holds the first request for each run. Every change
+  that leaves a run idle checks it in the same transaction, and ends the run
+  instead of publishing its next step. An activity's supervisor reads it
+  without any authority over the store, so fencing can't hide a request.
+- `resident/src/native/watch.rs` decides when to interrupt and to kill an
+  activity, for the resident and for its guard alike. The guard,
+  `resident/src/native/guard.rs`, belongs to the activity's process group and
+  kills it from inside, so no process signals a group ID that may be stale.
 - A result, successor wait and updated queue entry commit together. Signal
   acceptance also commits its receipt in that transaction. Replay folds the
   events with the live transition checks and verifies the pending entry.
@@ -437,7 +498,7 @@ Repurposing the ID within that run is a conflict.
 
 `resident` is a library, and both kinds of application use the same ledger,
 scheduler and operator commands. A `Host` supplies the rest: `src/worker.rs`
-starts Node, and `resident/src/native.rs` starts the program itself. The latter
+starts Node, and [the Rust host](../../sdk/rust/resident/src/native.rs) starts the program itself. The latter
 derives the same run, plan, step and attempt IDs as Wharfie's JavaScript.
 
 Keep the original binary for recovery. Schema v4 binds each app database to
@@ -502,14 +563,17 @@ The [Linux CI job](../../.github/workflows/ci.yml) uses Rust 1.100.1 and runs
 everything below. For Rust applications, only the last command needs Node:
 
 ```sh
-cargo test --locked --release --package resident-apps --package wharfie-resident -- --include-ignored
+cargo test --locked --release --manifest-path ../../sdk/rust/Cargo.toml --package wharfie-resident
+cargo test --locked --release --package resident-apps -- --include-ignored
 cargo build --locked --package resident-apps
 node --test apps/identity.test.mjs
 ```
 
 They kill residents during activities, timers and signal waits, take over from
 a live one, replace a running program, and offer foreign and damaged
-transcripts as evidence. The last command checks every derived ID and a real
+transcripts as evidence. They let deadlines pass and cancel runs in every state,
+with handlers that answer and handlers that don't, and check that no process is
+left, also once the resident is gone. The last command checks every derived ID and a real
 transcript against the code that Wharfie itself uses.
 
 For JavaScript applications, the selected app determines which integration
@@ -725,10 +789,7 @@ wait IDs and returned their respective outputs.
 
 ## Scope
 
-This is a trusted local experiment with one coordinator per app per data
-root. Its private control store is separate from Wharfie's production ledgers,
-application state and LMDB snapshots. The experimental SQLite destination
-has its own receipt format. Takeover is explicit. Workflow-managed effects,
-other effect adapters, external activity packages, supervised helpers,
-automatic retries, cancellation, recurring schedules, webhooks, service
-management and distributed failover are outside this subset.
+The JS/TS bridge experiment uses one coordinator per app per data root.
+The resident's SQLite databases and receipts are separate from Node-hosted
+ledgers, application state and LMDB snapshots. The bridge does not model the
+full Node builder, external activity packages or distributed failover.

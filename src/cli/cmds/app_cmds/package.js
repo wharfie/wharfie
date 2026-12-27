@@ -235,7 +235,10 @@ export function createPackageCommand(dependencies = {}) {
 
   return new Command('package')
     .description('Package a Wharfie app into executable artifacts')
-    .argument('[dir]', 'Directory containing wharfie.app.js (default: cwd)')
+    .argument(
+      '[dir]',
+      'Directory containing wharfie.app.js or wharfie.app.json (default: cwd)',
+    )
     .option(
       '--output-dir <dir>',
       'Directory to copy packaged artifacts into (default: <app dir>/dist)',
