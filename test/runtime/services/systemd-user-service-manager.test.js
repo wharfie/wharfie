@@ -1877,7 +1877,7 @@ describe('systemd user service manager', () => {
 
     /**
      * Install A then B, break only B, and invoke the retained A.
-     * @param {'failed'|'starting'|'clean-exit'} mode - How B is broken.
+     * @param {'failed'|'starting'|'clean-exit'|'hung'|'no-lifecycle'} mode - How B is broken.
      * @param {Record<string, any>} [options] - Harness overrides.
      */
     async function createBrokenRelease(mode, options) {
@@ -1892,10 +1892,14 @@ describe('systemd user service manager', () => {
         harness.state.cleanExitArtifactId = b.activeArtifactId;
         harness.state.active = false;
       }
+      // A cleanly stopped B whose next exec never publishes STARTING.
+      if (mode === 'hung' || mode === 'no-lifecycle')
+        harness.state.active = false;
       const read = harness.readRuntimeState.getMockImplementation();
       harness.readRuntimeState.mockImplementation(async () => {
         const runtime = await read();
         if (runtime.artifactId !== b.activeArtifactId) return runtime;
+        if (mode === 'no-lifecycle') return null;
         if (mode === 'starting' && harness.state.active)
           return { ...runtime, status: 'STARTING' };
         return {
@@ -1913,8 +1917,126 @@ describe('systemd user service manager', () => {
       expect(before.health).not.toBe('healthy');
       expect(before.desiredConvergence.disposition).toBe('authorized');
       const guard = { retainedTransition: before.retainedTransition.next };
-      return { harness, a, b, inspect, guard };
+      return { harness, a, b, inspect, guard, read };
     }
+
+    it.each([
+      ['hung before STARTING', false, false],
+      ['no lifecycle yet', false, false],
+      ['crash loop entering auto-restart', false, true],
+      ['crash loop leaving auto-restart', true, false],
+    ])(
+      'rolls back after a verified readiness timeout: %s',
+      async (scenario, restartingAtTimeout, restartingAtProbe) => {
+        const {
+          harness: h,
+          a,
+          b,
+          guard,
+        } = await createBrokenRelease(
+          scenario === 'no lifecycle yet' ? 'no-lifecycle' : 'hung',
+        );
+        const run = h.execute.getMockImplementation();
+        let clock = 0;
+        h.calls.length = 0;
+        const operator = h.createOperatorForTarget(TARGET, {
+          monotonicNow: () => clock,
+          wait: async (/** @type {number} */ ms) => {
+            clock += ms;
+            // The last bounded poll and the independent recheck can land
+            // on opposite sides of systemd's restart timer.
+            h.state.restartPending =
+              clock === 1 ? restartingAtTimeout : restartingAtProbe;
+          },
+          execute: async (
+            /** @type {string} */ command,
+            /** @type {string[]} */ args,
+          ) => {
+            if (args[1] === 'stop') h.state.restartPending = false;
+            return await run(command, args);
+          },
+        });
+        await expect(operator.converge(guard)).resolves.toMatchObject({
+          outcome: 'target-active',
+          activeArtifactId: a.activeArtifactId,
+          rollbackArtifactId: b.activeArtifactId,
+          health: 'healthy',
+        });
+        expect(clock).toBe(2);
+        expect(
+          systemdMutations(h.calls)
+            .map(({ args }) => args[1])
+            .filter((action) => ['stop', 'start'].includes(action)),
+        ).toEqual(['start', 'stop', 'start']);
+      },
+      30_000,
+    );
+
+    it('preserves restoration when B becomes healthy on the independent probe', async () => {
+      const {
+        harness: h,
+        a,
+        b,
+        guard,
+        read,
+      } = await createBrokenRelease('hung');
+      h.state.cleanExitArtifactId = a.activeArtifactId;
+      let clock = 0;
+      const operator = h.createOperatorForTarget(TARGET, {
+        monotonicNow: () => clock,
+        wait: async (/** @type {number} */ ms) => {
+          clock += ms;
+          if (clock === 2) h.readRuntimeState.mockImplementation(read);
+        },
+      });
+      await expect(operator.converge(guard)).resolves.toMatchObject({
+        outcome: 'source-restored',
+        activeArtifactId: b.activeArtifactId,
+        health: 'healthy',
+      });
+    }, 30_000);
+
+    it.each([
+      'timeout',
+      'recheck',
+      'foreign owner',
+      'wrong release',
+      'after stop',
+    ])(
+      'leaves the retained request unused on incomplete or conflicting readiness evidence (%s)',
+      async (fault) => {
+        const { harness: h, a, guard } = await createBrokenRelease('hung');
+        const before = await readActivationRecord(h);
+        const read = h.readRuntimeState.getMockImplementation();
+        let clock = 0;
+        let injected = false;
+        const operator = h.createOperatorForTarget(TARGET, {
+          monotonicNow: () => clock,
+          wait: async (/** @type {number} */ ms) => {
+            clock += ms;
+          },
+          readRuntimeState: async () => {
+            const runtime = await read();
+            if (
+              clock === (fault === 'timeout' ? 1 : 2) &&
+              h.state.active === (fault !== 'after stop')
+            ) {
+              injected = true;
+              if (fault === 'wrong release')
+                return { ...runtime, artifactId: a.activeArtifactId };
+              if (fault === 'foreign owner' || fault === 'after stop')
+                return { ...runtime, ownerKind: 'manual', session: 'manual' };
+              throw new Error('runtime observation unavailable');
+            }
+            return runtime;
+          },
+        });
+        await expect(operator.converge(guard)).rejects.toThrow();
+        expect(injected).toBe(true);
+        expect(await readActivationRecord(h)).toEqual(before);
+      },
+      30_000,
+    );
 
     it.each(
       /** @type {Array<'failed'|'starting'|'clean-exit'>} */ ([

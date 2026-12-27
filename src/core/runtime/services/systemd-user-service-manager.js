@@ -2432,6 +2432,55 @@ function classifyHealth(
 }
 
 /**
+ * Type=exec can be running before the first STARTING write, or waiting
+ * between attempts. Both must be distinguished from a failed observation,
+ * a different writer, and an unverified projection.
+ * @param {Readonly<Record<string, any>>} status - One internal readiness probe.
+ * @param {Readonly<Record<string, any>>} source - Exact selected release.
+ * @returns {boolean} - Whether the probe positively identifies an unready source.
+ */
+function isVerifiedUnreadySource(status, source) {
+  const { integrity, persistence, systemd, runtime } = status;
+  if (
+    integrity.status !== 'verified' ||
+    !hasSameReleaseReference(integrity, source) ||
+    !persistence.bootEnabled
+  )
+    return false;
+  const running =
+    systemd.activeState === 'active' &&
+    systemd.subState === 'running' &&
+    systemd.mainPid > 0;
+  if (runtime !== null) {
+    if (!hasSameReleaseReference(runtime, source)) return false;
+    if (runtime.session === 'active')
+      return (
+        running &&
+        runtime.status === LedgerServiceLifecycleStatus.STARTING &&
+        runtime.ownerKind === LedgerServiceOwnerKind.RESIDENT &&
+        runtime.currentOwner === true &&
+        runtime.processId === systemd.mainPid
+      );
+    if (
+      runtime.status !== LedgerServiceLifecycleStatus.STOPPED ||
+      runtime.ownerKind !== undefined ||
+      runtime.session !== 'absent' ||
+      runtime.currentOwner !== false ||
+      runtime.processId !== undefined
+    )
+      return false;
+  }
+  return (
+    running ||
+    (systemd.mainPid === 0 &&
+      ((systemd.activeState === 'activating' &&
+        ['auto-restart', 'auto-restart-queued'].includes(systemd.subState)) ||
+        (systemd.activeState === 'inactive' && systemd.subState === 'dead') ||
+        (systemd.activeState === 'failed' && systemd.subState === 'failed')))
+  );
+}
+
+/**
  * Refuse service management unless the resident layout and every explicit
  * override agree with the active packaged storage authority. This turns a
  * silent split-ledger failure into an actionable boundary error.
@@ -5935,10 +5984,13 @@ export function createSystemdUserServiceOperator(options = {}) {
       hasCode(cause, 'systemd-user-service-active-reinstall-recovery-required')
         ? cause.cause
         : cause;
+    const timeout = hasCode(failure, 'systemd-user-service-health-timeout')
+      ? /** @type {Record<string, any>} */ (failure)
+      : null;
     const stalled =
-      hasCode(failure, 'systemd-user-service-health-timeout') &&
-      /** @type {Record<string, any>} */ (failure).status?.health ===
-        'starting';
+      timeout?.expected === 'healthy-or-failed' &&
+      ['starting', 'degraded'].includes(timeout.status?.health) &&
+      isVerifiedUnreadySource(timeout.status, current.selected);
     if (!(failure instanceof RetainedReleaseStartFailedError) && !stalled)
       throw cause;
     const appId = context.pair.runtime.appId;
@@ -5958,17 +6010,25 @@ export function createSystemdUserServiceOperator(options = {}) {
       integrity: verified.integrity,
     });
     if (observed.health === 'healthy') return;
+    // The restart timer may have fired (or the process exited) while we
+    // reverified both releases. Require independent evidence, not the same
+    // phase of the loop. A single failed start still needs a terminal probe.
     if (
-      observed.integrity.status !== 'verified' ||
-      !observed.persistence.bootEnabled ||
-      !(stalled
-        ? observed.health === 'starting'
-        : ['failed', 'stopped'].includes(observed.health))
+      !isVerifiedUnreadySource(observed, current.selected) ||
+      (!stalled && !['failed', 'stopped'].includes(observed.health))
     )
       throw cause;
     await assertQuiescent();
     await runtime.driver.stopService({ appId });
     await runtime.driver.proveServiceInactive({ appId });
+    const stopped = await observeInstallation(verified.installation, {
+      integrity: verified.integrity,
+    });
+    if (
+      stopped.health !== 'stopped' ||
+      !isVerifiedUnreadySource(stopped, current.selected)
+    )
+      throw cause;
     await assertQuiescent();
     const authority = await createCoordinatorAuthority(runtime.control).get({
       appId,

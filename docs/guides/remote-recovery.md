@@ -238,8 +238,11 @@ change because work is unfinished and confirms B is still healthy, let that
 work finish before retrying.
 
 When no managed handoff is needed, B does not need to be healthy. Wharfie
-first tries to restart it. If that fails, rollback can proceed only after
-proving B is stopped, with no unfinished work or held coordinator authority.
+first tries to recover it. B can hang before recording `STARTING` or cycle
+between `degraded` and `starting` as systemd retries. After a readiness
+timeout, Wharfie checks the installed releases and probes B again. Rollback
+requires proof that B stopped, with no remaining owner, unfinished work or
+held coordinator authority.
 Recover the coordinator as above if necessary. A pinned revision switch still
 needs B to run so that it can close admission and capture the schedule cursors.
 If rollback began because B could not start and A also fails, fix A and run
