@@ -20,14 +20,10 @@ from datetime import datetime, timezone
 
 from template import render, runtime_bundle, RUNTIME_FILES
 from supervisor import (atomic_json, read_json, LABELS, MAX_JSON, never_created_evidence, soak_hours,
-                        latest_start, SETUP_BUDGET, verified_absence)
+                        latest_start, MAX_POLL_FAILURES, MAX_POLL_FAILURE_SECONDS, SETUP_BUDGET, verified_absence)
 
 HERE = Path(__file__).resolve().parent
 ACCOUNT = '411430101559'
-# Consecutive watch cycles with a failed read before `authorize` stops, and the
-# longest period without a fully successful cycle.
-MAX_POLL_FAILURES = 10
-MAX_POLL_FAILURE_SECONDS = 900
 # Least time `prepare` must leave before `latest_start` for apply, bootstrap,
 # token, and start. Measured: 9 min on 2026-11-05 and 46 min on 2026-11-19.
 PROVISION_BUDGET = 3600

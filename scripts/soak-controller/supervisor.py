@@ -8,6 +8,7 @@ import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import re
@@ -53,6 +54,9 @@ LABELS = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner')
 EXPORT_ATTEMPTS = 4
 EXPORT_BACKOFF = 15
 EXPORT_RETRY_ALLOWANCE = 600
+SUMMARY_ATTEMPTS = 3
+MAX_POLL_FAILURES = 10
+MAX_POLL_FAILURE_SECONDS = 900
 # A resumed observation, including the final one and the runner's teardown, may
 # use this budget. Its child limit is also capped at the campaign deadline, so a
 # full soak must end early enough for that budget, five minutes of scheduling
@@ -332,6 +336,10 @@ class CleanupDeferred(RuntimeError):
     """The external stop reserve was reached before a cleanup spawn."""
 
 
+class GateReadFailed(RuntimeError):
+    """A transport fault while polling for approval, never a validation error."""
+
+
 def read_json(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON:
@@ -569,9 +577,26 @@ def recovery_archive(run_dir, destination):
     return {'files': len(paths), 'uncompressedBytes': total}
 
 
+def unique_approval_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise RuntimeError('ambiguous-gate-approval')
+    return result
+
+
 class Evidence:
-    def __init__(self, config, client):
+    def __init__(self, config, client, transport_errors=()):
         self.config, self.client = config, client
+        self.transport_errors = (TimeoutError, ConnectionError, *transport_errors)
+
+    def transient_read_error(self, error):
+        if isinstance(error, self.transport_errors):
+            return True
+        # S3 may still return a transient service error after SDK retries.
+        response = getattr(error, 'response', None)
+        return (isinstance(response, dict)
+                and (response.get('ResponseMetadata', {}).get('HTTPStatusCode') in (429, 500, 502, 503, 504)
+                     or response.get('Error', {}).get('Code') in ('RequestTimeout', 'SlowDown', 'Throttling')))
 
     def key(self, suffix):
         if '..' in suffix or suffix.startswith('/'):
@@ -617,7 +642,9 @@ class Evidence:
         # Explicitly list only the one allowed approval prefix instead.
         listed = self.client.list_objects_v2(Bucket=self.config['bucket'], Prefix=key, MaxKeys=2)
         entries = listed.get('Contents', [])
-        if listed.get('IsTruncated') or any(entry['Key'] != key for entry in entries) or len(entries) > 1:
+        if (listed.get('IsTruncated') is not False or not isinstance(entries, list)
+                or len(entries) > 1 or listed.get('KeyCount', len(entries)) != len(entries)
+                or any(not isinstance(entry, dict) or entry.get('Key') != key for entry in entries)):
             raise RuntimeError('ambiguous-gate-approval')
         if not entries:
             return None
@@ -628,7 +655,11 @@ class Evidence:
             result['Body'].close()
         if len(body) > MAX_JSON:
             raise RuntimeError('oversized-approval')
-        return json.loads(body)
+        approval = json.loads(body, object_pairs_hook=unique_approval_fields)
+        # A JSON null is not an empty listing.
+        if not isinstance(approval, dict):
+            raise RuntimeError('invalid-gate-approval')
+        return approval
 
 
 class Campaign:
@@ -884,7 +915,7 @@ class Campaign:
                 if STOP.wait(backoff):
                     raise CampaignStopped('campaign-stop-during-export', stop_cause()) from None
 
-    def transfer_gate(self, label):
+    def transfer_gate(self, label, retry_deadline=None):
         run_dir = safe_relative_run(label)
         request = run_dir / 'gate-request.json'
         approval_path = run_dir / 'gate-approved.json'
@@ -893,12 +924,29 @@ class Campaign:
             if not (run_dir / 'gate-exported.json').exists():
                 self.evidence.put_file('gates/' + label + '/request.json', request)
                 atomic_json(run_dir / 'gate-exported.json', {'runId': gate['runId']})
-            approval = self.evidence.get_optional('gates/' + label + '/approved.json')
+            try:
+                approval = self.evidence.get_optional('gates/' + label + '/approved.json')
+            except Exception as error:
+                if not self.evidence.transient_read_error(error):
+                    raise
+                raise GateReadFailed('gate-read-failed') from error
+            if retry_deadline is not None and time.monotonic() >= retry_deadline:
+                raise RuntimeError('gate-read-failures')
             if approval is not None:
-                for key in ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId', 'campaignId'):
-                    if approval.get(key) != gate[key]:
-                        raise RuntimeError('gate-approval-mismatch')
-                atomic_json(approval_path, approval)
+                keys = ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId', 'campaignId')
+                ids = approval.get('policyDeploymentIds')
+                approved_at = approval.get('approvedAt')
+                if (any(not isinstance(gate.get(key), str) or not gate[key] or approval.get(key) != gate[key]
+                        for key in keys)
+                        or gate['campaignId'] != self.config['campaignId']
+                        or approval.get('controllerRole') != gate['campaignId'] + '-controller'
+                        or type(approved_at) not in (int, float) or not math.isfinite(approved_at) or approved_at <= 0
+                        or not isinstance(ids, list) or not 1 <= len(ids) <= 2
+                        or not all(isinstance(x, str) and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', x) for x in ids)
+                        or len(set(ids)) != len(ids) or gate['deploymentInstanceId'] not in ids):
+                    raise RuntimeError('gate-approval-mismatch')
+                if not stop_observed() and not self.deadline_reached():
+                    atomic_json(approval_path, approval)
 
     def invoke(self, label, arguments, cleanup=False, *, manual_repair=False):
         provider = label.split('-')[-1]
@@ -956,11 +1004,29 @@ class Campaign:
             mono_limit = time.monotonic() + operation_budget if cleanup else min(self.monotonic_deadline, time.monotonic() + operation_budget)
             term_at = None
             next_gate = 0
+            gate_failures = 0
+            retry_deadline = None
             next_diagnostics = 0
             while child.poll() is None:
                 now = time.monotonic()
-                if not cleanup and now >= next_gate:
-                    self.transfer_gate(label)
+                if (not cleanup and term_at is None and not stop_observed()
+                        and next_gate <= now < mono_limit and time.time() < wall_limit):
+                    if retry_deadline is not None and now >= retry_deadline:
+                        raise RuntimeError('gate-read-failures')
+                    try:
+                        self.transfer_gate(label, retry_deadline)
+                    except GateReadFailed as error:
+                        gate_failures += 1
+                        if retry_deadline is None:
+                            retry_deadline = now + MAX_POLL_FAILURE_SECONDS
+                        self.event(label, 'gate-read-failed', attempt=gate_failures,
+                                   failureType=type(error.__cause__).__name__)
+                        if gate_failures >= MAX_POLL_FAILURES or time.monotonic() >= retry_deadline:
+                            raise RuntimeError('gate-read-failures') from None
+                    else:
+                        gate_failures = 0
+                        retry_deadline = None
+                    now = time.monotonic()
                     next_gate = now + 5
                 if now >= next_diagnostics:
                     self.schedule_diagnostics()
@@ -1249,7 +1315,19 @@ class Campaign:
         with self.lock:
             self.state['runs'][label] = dict(outcome)
             self.save()
-            self.evidence.put_file('supervisor.json', self.state_path)
+        # Serialize each readback with local summary changes, but never hold
+        # the state lock over backoff: the other soak may need to settle.
+        for attempt in range(SUMMARY_ATTEMPTS):
+            try:
+                with self.lock:
+                    self.evidence.put_file('supervisor.json', self.state_path)
+                break
+            except Exception as error:
+                if attempt + 1 == SUMMARY_ATTEMPTS or stop_observed() or self.deadline_reached():
+                    raise
+                self.event(label, 'summary-retry', attempt=attempt + 1, failureType=type(error).__name__)
+                if STOP.wait(2 ** attempt) or self.deadline_reached():
+                    raise
         return outcome
 
     def run(self):
@@ -1397,6 +1475,7 @@ def main():
 def run_service(config, creator, repair):
     import boto3
     from botocore.config import Config
+    from botocore import exceptions as sdk
     sdk_config = Config(connect_timeout=10, read_timeout=30, retries={'max_attempts': 2})
     ssm = boto3.client('ssm', region_name=config['region'], config=sdk_config)
 
@@ -1406,7 +1485,8 @@ def run_service(config, creator, repair):
         return ssm.get_parameter(Name=config['tokenParameter'], WithDecryption=True)['Parameter']['Value']
 
     client = boto3.client('s3', region_name=config['region'], config=sdk_config)
-    campaign = Campaign(config, Evidence(config, client), fetch_token, creator=creator)
+    transport_errors = (sdk.ConnectionError, sdk.HTTPClientError, sdk.IncompleteReadError)
+    campaign = Campaign(config, Evidence(config, client, transport_errors), fetch_token, creator=creator)
     if repair:
         return campaign.repair_cleanup(repair)
     return campaign.run()

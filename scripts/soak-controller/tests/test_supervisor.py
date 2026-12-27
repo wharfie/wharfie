@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / 'supervisor.py'
@@ -472,6 +472,38 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(outcome['stopReason'], 'signal-SIGTERM')
         self.assertEqual(saved_at_cleanup[0]['cause'], 'signal-SIGTERM')
         self.assertTrue(outcome['proofExported'])
+
+    def test_one_failed_settlement_summary_upload_preserves_a_passing_campaign(self):
+        campaign = self.campaign()
+        for label in LABELS_FOR_TEST:
+            self.run_fixture(label, passed=True, workspace=False)
+        self.client.fail_once_suffix = '/supervisor.json'
+        with patch.object(supervisor.STOP, 'wait', return_value=False) as wait:
+            self.assertEqual(campaign.run(), 0)
+        wait.assert_called_once_with(1)
+        key = 'fixture-campaign/supervisor.json'
+        self.assertEqual(self.client.puts.count(key), 6)
+        self.assertEqual(json.loads(self.client.objects[key])['status'], 'passed')
+
+    def test_summary_readback_retries_are_bounded_and_terminal_export_is_mandatory(self):
+        campaign = self.campaign()
+        label = 'rehearsal-aws'
+        self.run_fixture(label, passed=True, workspace=False)
+        original = self.client.get_object
+        def corrupt(**request):
+            if request['Key'].endswith('/supervisor.json'):
+                return {'Body': MemoryBody(b'wrong')}
+            return original(**request)
+
+        with patch.object(self.client, 'get_object', side_effect=corrupt), \
+             patch.object(supervisor.STOP, 'wait', return_value=False) as wait:
+            with self.assertRaisesRegex(RuntimeError, 'proof-readback-mismatch'):
+                campaign.run()
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 2])
+            self.assertEqual(self.client.puts.count('fixture-campaign/supervisor.json'), 3)
+            with self.assertRaisesRegex(RuntimeError, 'proof-readback-mismatch'):
+                campaign.finish()
+        self.assertEqual(supervisor.read_json(campaign.state_path)['status'], 'failed')
 
     def test_stop_during_the_final_export_survives_a_failed_summary_upload(self):
         # A passed rehearsal; the stop arrives during its final export, after
@@ -1407,6 +1439,98 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(outcome['failureReason'], 'outcome-not-saved')
         self.assertEqual(outcome['stopReason'], 'signal-SIGTERM')
         self.assertEqual(outcome['status'], 'failed')
+
+    def waiting_gate(self):
+        label = 'rehearsal-aws'
+        run_dir = supervisor.safe_relative_run(label)
+        gate = {'campaignId': self.config['campaignId'], 'runId': 'a7dc5d08-44bf-4e60-8e06-321e76a97fde',
+                'deploymentInstanceId': 'wsnd1_' + 'A' * 43, 'runSha256': 'b' * 64, 'previewSha256': 'c' * 64}
+        self.write(run_dir / 'gate-request.json', gate)
+        self.write(run_dir / 'gate-exported.json', {'runId': gate['runId']})
+        approval = dict(gate, policyDeploymentIds=[gate['deploymentInstanceId']], approvedAt=time.time(),
+                        controllerRole=gate['campaignId'] + '-controller')
+        return run_dir / 'gate-approved.json', approval
+
+    @contextlib.contextmanager
+    def polling_child(self, campaign, approval_path):
+        clock = [100.0]
+        def advance(seconds):
+            clock[0] += seconds
+            if clock[0] > 1100:
+                raise AssertionError('unbounded gate polling')
+        child = Mock(pid=12345, stdout=open(os.devnull, 'rb'), returncode=0)
+        child.poll.side_effect = lambda: 0 if approval_path.exists() else None
+        with patch.object(supervisor.subprocess, 'Popen', return_value=child), \
+             patch.object(campaign, 'schedule_diagnostics'), \
+             patch.object(supervisor.os, 'killpg') as kill, \
+             patch.object(supervisor.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(supervisor.time, 'sleep', side_effect=advance), \
+             patch.object(supervisor.STOP, 'wait', return_value=False):
+            yield child, kill
+        self.assertTrue(child.stdout.closed)
+
+    def test_transient_gate_transport_faults_retry_without_approval_or_termination(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        reads = []
+        def poll(_key):
+            self.assertFalse(path.exists())
+            reads.append(time.monotonic())
+            if len(reads) in (1, 3):
+                raise TimeoutError('private failure')
+            if len(reads) == 2:
+                return None  # a healthy empty listing resets the budget
+            return approval
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(supervisor, 'MAX_POLL_FAILURES', 2), \
+             patch.object(self.evidence, 'get_optional', side_effect=poll):
+            self.assertEqual(campaign.invoke('rehearsal-aws', ['--provider', 'aws']), 0)
+        self.assertEqual(reads, [100, 105, 110, 115])
+        self.assertEqual(supervisor.read_json(path), approval)
+        self.assertNotIn('private failure', (self.root / 'rehearsal-aws-observer.json').read_text())
+        kill.assert_not_called()
+        child.wait.assert_not_called()
+
+    def test_gate_transport_failures_exhaust_count_or_time_and_reap_the_child(self):
+        campaign = self.campaign()
+        path, _ = self.waiting_gate()
+        for seconds, expected in ((900, 10), (9, 2)):
+            with self.subTest(seconds=seconds), self.polling_child(campaign, path) as (child, kill), \
+                 patch.object(supervisor, 'MAX_POLL_FAILURE_SECONDS', seconds), \
+                 patch.object(self.evidence, 'get_optional', side_effect=ConnectionError()) as poll:
+                with self.assertRaisesRegex(RuntimeError, 'gate-read-failures'):
+                    campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+                self.assertEqual(poll.call_count, expected)
+                self.assertFalse(path.exists())
+                kill.assert_called_once_with(child.pid, signal.SIGTERM)
+                child.wait.assert_called_once_with(timeout=900)
+
+    def test_invalid_or_ambiguous_gate_evidence_is_fatal_on_the_first_poll(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        key = self.evidence.key('gates/rehearsal-aws/approved.json')
+        listing = {'IsTruncated': False, 'Contents': [{'Key': key}]}
+        body = json.dumps(approval).encode()
+        for response, data, message in (
+                (dict(listing, IsTruncated=True), body, 'ambiguous-gate-approval'),
+                (dict(listing, Contents=[{'Key': key + '.bak'}]), body, 'ambiguous-gate-approval'),
+                (dict(listing, Contents=[{'Key': key}] * 2), body, 'ambiguous-gate-approval'),
+                (listing, b'{"runId":"other",' + body[1:], 'ambiguous-gate-approval'),
+                (listing, b' ' * (supervisor.MAX_JSON + 1), 'oversized-approval'),
+                (listing, b'null', 'invalid-gate-approval'), (listing, b'{', 'Expecting'),
+                (listing, b'{}', 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, policyDeploymentIds=[])).encode(), 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, runId='other')).encode(), 'gate-approval-mismatch')):
+            self.client.objects[key] = data
+            self.client.list_objects_v2 = Mock(return_value=response)
+            with self.subTest(message=message), self.polling_child(campaign, path) as (child, kill):
+                with self.assertRaisesRegex((RuntimeError, ValueError), message):
+                    campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+                self.client.list_objects_v2.assert_called_once()
+                self.assertFalse(path.exists())
+                kill.assert_called_once_with(child.pid, signal.SIGTERM)
+                child.wait.assert_called_once_with(timeout=900)
 
     def fixture_runner(self, seconds):
         runner = self.root / 'fixture-runner.py'
