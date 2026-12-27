@@ -125,8 +125,10 @@ class ReadinessTests(unittest.TestCase):
         self.assertLess(body.index('# readiness: begin'), body.index('harness_commit=$('))
         self.assertLess(body.index('# readiness: begin'), body.index('disable_os_maintenance\n'))
         publish = body.index('# publish-readiness: begin')
-        for check in ('\nverify_os_maintenance\n', 'harness_manifest verify', 'check_bootstrap.py'):
+        for check in ('\nverify_os_maintenance\n', 'harness_manifest publish', 'check_bootstrap.py'):
             self.assertLess(body.index(check), publish)
+        self.assertLess(body.index('harness_manifest publish'), body.index('rm -rf "$checkout"\n'))
+        self.assertLess(body.index('rm -rf "$checkout"\n'), body.index('check_bootstrap.py'))
         self.assertNotIn('/var/lib/wharfie-soak/bootstrap-ready.json', body[publish:])
         # Both consumers read the same root-owned receipt.
         unit = (ROOT / 'wharfie-soak.service').read_text()

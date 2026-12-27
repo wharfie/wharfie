@@ -247,7 +247,8 @@ def regular(name, parent, info, destination=None):
     descriptor = os.open(name, READ, dir_fd=parent)
     try:
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, info):
+        if (not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, info)
+                or opened.st_nlink != info.st_nlink):
             sys.exit('harness file replaced during read')
         executable = opened.st_mode & 0o111
         digest = hashlib.sha256()
@@ -372,6 +373,9 @@ def snapshot(destination=None):
 # into fresh inodes behind a private parent on the publication filesystem.
 # No installer-owned directory, descriptor or permission is carried over.
 published = sys.argv[4]
+parent = os.lstat(os.path.dirname(published))
+if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+    sys.exit('unsafe harness publication directory')
 verified = snapshot()
 with tempfile.TemporaryDirectory(dir=os.path.dirname(published), prefix='.publish-') as private:
     staged = os.path.join(private, 'harness')

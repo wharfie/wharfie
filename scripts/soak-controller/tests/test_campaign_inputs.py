@@ -97,6 +97,7 @@ class CampaignInputTests(unittest.TestCase):
         root = self.root / 'controller'
         bin_dir = root / 'bin'
         bin_dir.mkdir(parents=True)
+        root.chmod(0o755)
         config_path = root / 'campaign.json'
         config_path.write_text(json.dumps({**campaign, 'controllerIpv4': '192.0.2.15'}))
         log = root / 'git.log'

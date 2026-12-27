@@ -26,6 +26,7 @@ class BootstrapRetryTests(unittest.TestCase):
         self.harness = self.root / 'opt/harness'
         self.manifest = self.root / 'opt/harness-manifest.json'
         self.harness.parent.mkdir()
+        self.harness.parent.chmod(0o755)
         self.environment = {
             'PATH': str(self.bin) + ':' + os.environ['PATH'], 'HOME': str(self.root), 'LANG': 'C',
             'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'f', 'GIT_AUTHOR_EMAIL': 'f@example.invalid',
@@ -94,6 +95,10 @@ class BootstrapRetryTests(unittest.TestCase):
     def test_installs_the_pinned_commit_and_can_repeat(self):
         for _ in range(2):
             self.assert_installed(self.install())
+
+    def test_publication_requires_a_protected_parent(self):
+        self.harness.parent.chmod(0o777)
+        self.assert_refused(self.install(), 'unsafe harness publication directory')
 
     def test_retry_never_reuses_a_dirty_checkout_at_the_same_commit(self):
         self.assert_installed(self.install())
