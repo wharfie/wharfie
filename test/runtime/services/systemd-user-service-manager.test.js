@@ -6088,14 +6088,19 @@ describe('systemd user service manager', () => {
     async (action) => {
       for (const alreadyFailed of [true, false]) {
         const h = await createHarness();
-        await h.operator.install();
+        // Filesystem verification between show and reset must not consume
+        // the fixture's 2ms simulated budget. Deadline tests advance it below.
+        const operator = h.createOperatorForTarget(TARGET, {
+          monotonicNow: () => h.state.now,
+        });
+        await operator.install();
         if (alreadyFailed) h.state.systemdMode = 'failed';
         else h.state.exitFailedOnStopOnce = true;
-        await expect(h.operator[action]()).resolves.toMatchObject({
+        await expect(operator[action]()).resolves.toMatchObject({
           outcome: action === 'stop' ? 'stopped' : 'uninstalled',
         });
         expect(h.state.active).toBe(false);
-        await h.operator[action]();
+        await operator[action]();
         expect(
           h.calls.filter(
             (/** @type {{args:string[]}} */ { args }) =>
