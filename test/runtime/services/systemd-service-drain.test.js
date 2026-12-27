@@ -40,6 +40,7 @@ import {
   RUNTIME_INPUT_FORMAT,
   SOURCE_TREE_INPUT_FORMAT,
 } from '../../../src/core/runtime/application-revision.js';
+import { createLocalWriterFence } from '../../../src/core/runtime/local-writer-fence.js';
 import {
   changeLocalAdmission,
   checkLocalWorkerSelection,
@@ -80,7 +81,10 @@ function packaged(label, cron = '* * * * *') {
     app: { id: appId },
     cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
     activities: {
-      work: { entrypoint: { kind: 'node', path: 'work.js', export: 'run' } },
+      work: {
+        entrypoint: { kind: 'node', path: 'work.js', export: 'run' },
+        uncertainty: { writerGroup: 'output' },
+      },
     },
     workflows: {
       job: {
@@ -429,6 +433,19 @@ async function fixture(changed = false, initialTick = true) {
     barrier,
     schedules,
     authority,
+    takeover: async (/** @type {typeof held | null} */ predecessor) => {
+      const replacement = await authority.takeover({
+        appId,
+        coordinatorId: 'operator',
+        requestId: 'operator-takeover',
+        observedAuthority: predecessor,
+        confirmAuthorityReplacement: true,
+      });
+      await authority.release({
+        authority: createCoordinatorAuthorityToken(replacement.authority),
+        requestId: 'operator-release',
+      });
+    },
     writer: () => writer,
     restart: async () => {
       await stopService();
@@ -637,6 +654,8 @@ it.each(/** @type {const} */ (['abandon', 'continue']))(
     });
     const activation = await h.activation.get({ appId });
     const closed = await h.barrier.get({ appId });
+    const cursor = await h.schedules.getCursor(schedule);
+    if (!cursor) throw new Error('Missing source schedule');
     const killedWriter = h.writer();
     h.kill();
 
@@ -653,20 +672,11 @@ it.each(/** @type {const} */ (['abandon', 'continue']))(
     }
     expect(await h.authority.get({ appId })).toEqual(predecessor);
 
-    const { authority } = await h.authority.takeover({
-      appId,
-      coordinatorId: 'operator',
-      requestId: 'operator-takeover',
-      observedAuthority: predecessor,
-      confirmAuthorityReplacement: true,
-    });
-    await h.authority.release({
-      authority: createCoordinatorAuthorityToken(authority),
-      requestId: 'operator-release',
-    });
+    await h.takeover(predecessor);
     // Takeover replaces the dead writer only. The drain is still pending.
     expect(await h.activation.get({ appId })).toEqual(activation);
     expect(await h.barrier.get({ appId })).toEqual(closed);
+    expect(await h.schedules.getCursor(schedule)).toEqual(cursor);
     await expect(signal(killedWriter)).rejects.toThrow();
 
     if (choice === 'abandon') {
@@ -686,21 +696,31 @@ it.each(/** @type {const} */ (['abandon', 'continue']))(
       await expect(signal(h.writer())).resolves.toMatchObject({
         run: { revisionId: h.a.release.revisionId, status: 'COMPLETED' },
       });
-      return;
+      expect(await h.schedules.getCursor(schedule)).toEqual(cursor);
+    } else {
+      await expect(drainFrom(h.b)).resolves.toMatchObject({
+        requestStatus: 'pending',
+        reason: 'drain-timeout',
+        quiescence: { blockerCount: 1 },
+      });
+      expect(h.stopService).not.toHaveBeenCalled();
+      await signal(h.writer());
+      await expect(drainFrom(h.b)).resolves.toMatchObject({
+        requestStatus: 'fulfilled',
+        settledOutcome: 'target-active',
+        activation: { selected: h.b.release, rollbackCandidate: h.a.release },
+      });
+      expect(await h.schedules.getCursor(schedule)).toMatchObject({
+        revisionId: h.b.release.revisionId,
+        horizon: cursor.horizon,
+        activationBoundary: cursor.horizon,
+        version: cursor.version + 1,
+      });
     }
-    await expect(drainFrom(h.b)).resolves.toMatchObject({
-      requestStatus: 'pending',
-      reason: 'drain-timeout',
-      quiescence: { blockerCount: 1 },
-    });
-    expect(h.stopService).not.toHaveBeenCalled();
-    await signal(h.writer());
-    await expect(drainFrom(h.b)).resolves.toMatchObject({
-      requestStatus: 'fulfilled',
-      settledOutcome: 'target-active',
-      activation: { selected: h.b.release, rollbackCandidate: h.a.release },
-    });
     expect((await h.ledger.getRun(run.runId))?.status).toBe('COMPLETED');
+    expect(await h.tick(7)).toMatchObject({ admitted: 1 });
+    await h.restart();
+    expect(await h.tick(7)).toMatchObject({ admitted: 0 });
   },
 );
 
@@ -862,21 +882,36 @@ it('retains the managed target through interrupted adoption and a second owner r
   );
 });
 
-it('leaves uncertain work blocked and permits explicit source recovery without cancellation', async () => {
+it('keeps an uncertain writer fenced across takeover and source recovery', async () => {
   const h = await fixture();
   await h.tick();
-  await h.activity(true);
+  const { run } = await h.activity(true);
+  const history = await h.ledger.getEvents(run.runId);
   await expect(h.run()).resolves.toMatchObject({
     reason: 'drain-blocked',
     quiescence: { blockers: [{ status: 'BLOCKED' }] },
   });
+  h.kill();
+  await h.takeover(await h.authority.get({ appId }));
+  await expect(h.run(h.b, true)).resolves.toMatchObject({
+    reason: 'drain-blocked',
+    activation: { selected: h.a.release, phase: 'QUIESCING' },
+  });
+  expect(await h.barrier.get({ appId })).toMatchObject({ state: 'CLOSED' });
   await expect(h.run(h.a, true)).resolves.toMatchObject({
     settledOutcome: 'source-retained',
   });
   expect(selectedLocalRevision(await h.barrier.get({ appId }))).toBe(
     h.a.release.revisionId,
   );
-  expect((await h.ledger.listRuns({ appId })).items[0].status).toBe('BLOCKED');
+  const fence = await createLocalWriterFence(h.writer(), {
+    appId,
+    revisionId: h.a.release.revisionId,
+    manifest: h.a.execution.manifest,
+  });
+  expect(fence?.allows('work')).toBe(false);
+  expect((await h.ledger.getRun(run.runId))?.status).toBe('BLOCKED');
+  expect(await h.ledger.getEvents(run.runId)).toEqual(history);
   expect(h.stopService).not.toHaveBeenCalled();
 });
 
