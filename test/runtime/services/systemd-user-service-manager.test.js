@@ -2866,6 +2866,57 @@ describe('systemd user service manager', () => {
       30_000,
     );
 
+    it.each(['command', 'session', 'unknown', 'unknown session'])(
+      'fences automatic A at ACTIVATING after B released ownership (%s)',
+      async (fault) => {
+        const {
+          h,
+          a,
+          b,
+          invoke,
+          faults,
+          release,
+          inspect,
+          autoStart,
+          retained,
+        } = await preLifecycleRollback('stopped');
+        faults.crash = 'ACTIVATING';
+        await expect(invoke('rollback')).rejects.toThrow();
+        const requestId = release().rollbackRequestId;
+        const pending = await readActivationRecord(h);
+        const before = await inspect();
+        expect(before).toMatchObject({
+          activation: { phase: 'ACTIVATING' },
+          runtime: {
+            artifactId: b.artifactRecord.artifactId,
+            status: 'STOPPED',
+            currentOwner: false,
+          },
+        });
+        h.calls.length = 0;
+        faults.endpoint = fault;
+        await expect(invoke('recover')).rejects.toThrow();
+        await expect(
+          retained.converge({ retainedTransition: requestId }),
+        ).rejects.toThrow();
+        await expect(autoStart()).rejects.toThrow();
+        expect(systemdMutations(h.calls)).toEqual([]);
+        expect(await readActivationRecord(h)).toEqual(pending);
+        await expect(invoke('recover')).rejects.toThrow();
+        faults.endpoint = '';
+        expect((await inspect()).runtime).toEqual(before.runtime);
+        await autoStart();
+        h.state.active = true;
+        await expect(invoke('recover')).resolves.toMatchObject({
+          status: 'active',
+          requestId,
+          artifactId: a.artifactRecord.artifactId,
+        });
+        expect(systemdMutations(h.calls)).toEqual([]);
+      },
+      30_000,
+    );
+
     it.each(['command', 'unknown', 'session'])(
       'vetoes a late %s endpoint during the last ACTIVATING work scan',
       async (fault) => {

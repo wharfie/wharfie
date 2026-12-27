@@ -254,6 +254,13 @@ inconclusive probe blocks this path. The next resident checks both endpoints
 before and after binding its own session, immediately before replacing the
 old claim. This also applies to automatic restarts and stale manual claims.
 
+Graceful shutdown can leave a `STOPPED` record after B releases ownership.
+Automatic startup and local manual writers use the session ID in that record
+to check both listeners before and after binding a new session. If either
+probe is inconclusive or a listener survives, investigate on the host. Retry
+after verifying that both listeners are gone. Leave the record and sockets
+in place.
+
 Wharfie checks again after stopping B and immediately before selecting A,
 including when `deployment recover` resumes at `QUIESCING` or `QUIESCENT`.
 B must still be stopped with PID zero, no unfinished work and no held
@@ -274,6 +281,11 @@ session, command listener, PID and coordinator acquisition to the installed
 release. Before selecting A, recovery checks that B released ownership and
 coordinator authority, both listeners are gone and no work remains. If the
 stop reply is lost, retry `deployment recover` with the same data root.
+
+If an older B reboots during this `QUIESCING` phase and stays in `STARTING`
+with a live session, recovery refuses to stop it. Investigate on the host
+and verify a graceful shutdown of B before retrying. Do not use coordinator
+takeover or override a live owner.
 
 At `QUIESCENT`, the `current` link may already point to A while the durable
 selection still names B. The installation receipt can still list B with A
