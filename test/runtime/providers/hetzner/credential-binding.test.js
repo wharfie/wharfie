@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -513,6 +514,132 @@ describe('Hetzner credential binding corruption boundaries', () => {
 });
 
 describe('Hetzner credential binding concurrency and removal', () => {
+  it('resumes an unpublished, synced candidate only with the matching token', async () => {
+    const { root, store } = await makeFixture();
+    const instanceId = deploymentInstanceId();
+    const paths = bindingPaths(root, instanceId);
+    const evidence = await store.ensureBinding(ensureRequest(instanceId));
+    const temporary = join(
+      paths.directory,
+      `.binding.1.1.${evidence.bindingId}.tmp`,
+    );
+    await rename(paths.bindingPath, temporary);
+    const restarted = createHetznerCredentialBindingStore({ root });
+    await expect(
+      restarted.requireBinding(ensureRequest(instanceId)),
+    ).rejects.toBeInstanceOf(HetznerCredentialBindingMissingError);
+    await expect(
+      restarted.ensureBinding(ensureRequest(instanceId, 'different')),
+    ).rejects.toBeInstanceOf(HetznerCredentialBindingMismatchError);
+    await expect(lstat(paths.bindingPath)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        restarted.ensureBinding(ensureRequest(instanceId)),
+      ),
+    );
+    expect(results).toEqual(Array(8).fill(evidence));
+    expect(await readdir(paths.directory)).toEqual(['binding.json']);
+    await expect(
+      restarted.requireBinding(ensureRequest(instanceId)),
+    ).resolves.toEqual(evidence);
+  });
+
+  it('reads a spent publication link without writes and tolerates concurrent exact cleanup', async () => {
+    const { root, store } = await makeFixture();
+    const instanceId = deploymentInstanceId();
+    const paths = bindingPaths(root, instanceId);
+    const evidence = await store.ensureBinding(ensureRequest(instanceId));
+    const temporary = join(
+      paths.directory,
+      `.binding.1.1.${evidence.bindingId}.tmp`,
+    );
+    await link(paths.bindingPath, temporary);
+    await expect(
+      store.requireBinding(ensureRequest(instanceId)),
+    ).resolves.toEqual(evidence);
+    await expect(
+      store.ensureBinding(ensureRequest(instanceId, 'different')),
+    ).rejects.toBeInstanceOf(HetznerCredentialBindingMismatchError);
+    expect((await lstat(paths.bindingPath)).nlink).toBe(2);
+    const results = await Promise.all(
+      Array.from({ length: 16 }, (_, i) =>
+        i % 2
+          ? store.ensureBinding(ensureRequest(instanceId))
+          : store.requireBinding(ensureRequest(instanceId)),
+      ),
+    );
+    expect(results).toEqual(Array(16).fill(evidence));
+    expect(await readdir(paths.directory)).toEqual(['binding.json']);
+    await link(paths.bindingPath, temporary);
+    await expect(store.removeBinding(evidence)).resolves.toBeUndefined();
+    await expect(lstat(paths.directory)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it.each(['copy', 'wrong name', 'symlink', 'other link', 'unrelated'])(
+    'rejects an unexpected %s without unlinking anything',
+    async (kind) => {
+      const { parent, root, store } = await makeFixture();
+      const instanceId = deploymentInstanceId();
+      const paths = bindingPaths(root, instanceId);
+      const evidence = await store.ensureBinding(ensureRequest(instanceId));
+      const temporary = join(
+        paths.directory,
+        `.binding.1.1.${evidence.bindingId}.tmp`,
+      );
+      if (kind === 'copy') {
+        await writeFile(temporary, await readFile(paths.bindingPath), {
+          mode: 0o600,
+        });
+      } else if (kind === 'wrong name') {
+        await link(
+          paths.bindingPath,
+          join(paths.directory, `.binding.1.1.whcb1_${'a'.repeat(43)}.tmp`),
+        );
+      } else if (kind === 'symlink') {
+        await symlink(paths.bindingPath, temporary);
+      } else if (kind === 'other link') {
+        await link(paths.bindingPath, join(parent, 'external'));
+      } else {
+        await writeFile(join(paths.directory, 'notes'), 'unrelated');
+      }
+      const before = await readdir(paths.directory);
+      for (const operation of [
+        () => store.ensureBinding(ensureRequest(instanceId)),
+        () => store.requireBinding(ensureRequest(instanceId)),
+        () => store.removeBinding(evidence),
+      ]) {
+        await expect(operation()).rejects.toBeInstanceOf(
+          HetznerCredentialBindingInvalidError,
+        );
+        expect(await readdir(paths.directory)).toEqual(before);
+      }
+    },
+  );
+
+  it('does not publish over a malformed pre-link candidate', async () => {
+    const { root, store } = await makeFixture();
+    const instanceId = deploymentInstanceId();
+    const paths = bindingPaths(root, instanceId);
+    const evidence = await store.ensureBinding(ensureRequest(instanceId));
+    const temporary = join(
+      paths.directory,
+      `.binding.1.1.${evidence.bindingId}.tmp`,
+    );
+    await rename(paths.bindingPath, temporary);
+    await writeFile(temporary, 'sentinel');
+    await expect(
+      store.ensureBinding(ensureRequest(instanceId)),
+    ).rejects.toBeInstanceOf(HetznerCredentialBindingInvalidError);
+    expect(await readFile(temporary, 'utf8')).toBe('sentinel');
+    await expect(lstat(paths.bindingPath)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
   it('converges concurrent same-token first binds to one durable winner', async () => {
     const randomSources = Array.from({ length: 16 }, (_unused, index) =>
       jest.fn(deterministicRandomBytes(21 + index)),
