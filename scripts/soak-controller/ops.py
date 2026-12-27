@@ -20,8 +20,8 @@ from datetime import datetime, timezone
 
 from template import render, runtime_bundle, RUNTIME_FILES
 from supervisor import (atomic_json, read_json, LABELS, MAX_JSON, never_created_evidence, never_launched_evidence,
-                        path_present, soak_hours,
-                        latest_start, MAX_POLL_FAILURES, MAX_POLL_FAILURE_SECONDS, SETUP_BUDGET, verified_absence)
+                        path_present, soak_hours, latest_start, MAX_POLL_FAILURES, MAX_POLL_FAILURE_SECONDS,
+                        SETUP_BUDGET, verified_absence)
 
 HERE = Path(__file__).resolve().parent
 ACCOUNT = '411430101559'
@@ -725,11 +725,13 @@ class Operator:
             raise Refusal('invalid-never-launched-evidence')
         # The summary is the positive evidence. Conflicting runner or gate
         # authority (or an unreadable object) must still block the exemption.
-        conflicts = ['runs/' + label + '/' + name for name in ('export.json', 'run.json')]
-        if label.endswith('-aws'):
-            conflicts.extend('gates/' + label + '/' + name for name in ('request.json', 'approved.json'))
-        if any(self.remote_json(key, optional=True) is not None for key in conflicts):
-            raise Refusal('conflicting-never-launched-evidence')
+        for folder in ('runs', 'gates') if label.endswith('-aws') else ('runs',):
+            prefix = self.config['campaignId'] + '/' + folder + '/' + label + '/'
+            listing = self.aws('s3api', 'list-objects-v2', {
+                'Bucket': self.config['bucket'], 'Prefix': prefix, 'MaxKeys': 1}, extra=('--no-paginate',))
+            if (listing.get('IsTruncated') is not False or type(listing.get('KeyCount')) is not int
+                    or listing['KeyCount'] != 0 or listing.get('Contents', []) != []):
+                raise Refusal('conflicting-never-launched-evidence')
         return True
 
     def collect(self):

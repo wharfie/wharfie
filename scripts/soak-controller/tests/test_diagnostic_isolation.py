@@ -164,6 +164,11 @@ class DiagnosticIsolationTests(unittest.TestCase):
                 raise diagnostics
             return diagnostics
         def aws(service, action, request, **options):
+            if action == 'list-objects-v2':
+                self.assertEqual(options['extra'], ('--no-paginate',))
+                keys = [key for key in self.client.objects if key.startswith(request['Prefix'])]
+                return {'KeyCount': len(keys[:1]), 'IsTruncated': len(keys) > 1,
+                        'Contents': [{'Key': key} for key in keys[:1]]}
             self.assertEqual((service, action), ('s3api', 'get-object'))
             if request['Key'] not in files:
                 # A corrupt downloaded diagnostic must not become evidence.
@@ -183,8 +188,11 @@ class DiagnosticIsolationTests(unittest.TestCase):
                     return None
                 raise ops.AwsError('s3api', 'get-object', 254)
             return json.loads(data)
+        original = operator.aws
         def download(service, action, request, **options):
-            self.assertEqual((service, action), ('s3api', 'get-object'))
+            if action != 'get-object':
+                return original(service, action, request, **options)
+            self.assertEqual(service, 's3api')
             Path(options['extra'][0]).write_bytes(self.client.objects[request['Key']])
             return {}
         operator.remote_json, operator.aws = remote, download
@@ -267,10 +275,15 @@ class DiagnosticIsolationTests(unittest.TestCase):
         self.client.objects[key] = original
         with contextlib.redirect_stdout(io.StringIO()):
             operator.collect()
-        self.client.objects['fixture-campaign/runs/soak-aws/run.json'] = b'{}'
-        for action in (operator.collect, operator.teardown):
-            with self.assertRaisesRegex(RuntimeError, 'conflicting-never-launched-evidence'):
-                action()
+        for conflict in ('runs/soak-aws/recovery.tar.gz', 'gates/soak-aws/request.json'):
+            self.client.objects['fixture-campaign/' + conflict] = b'{}'
+            for action in (operator.collect, operator.teardown):
+                with self.assertRaisesRegex(RuntimeError, 'conflicting-never-launched-evidence'):
+                    action()
+            del self.client.objects['fixture-campaign/' + conflict]
+        operator.aws = Mock(return_value={})
+        with self.assertRaisesRegex(RuntimeError, 'conflicting-never-launched-evidence'):
+            operator.teardown()
         operator.delete_controller.assert_not_called()
 
     def test_missing_failed_or_foreign_optional_diagnostics_do_not_block_collect_or_teardown(self):

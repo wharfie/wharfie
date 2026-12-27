@@ -611,6 +611,23 @@ def unique_approval_fields(pairs):
     return result
 
 
+def valid_approval(campaign, gate, approval):
+    """Accept exactly the operator's approval for the pending request."""
+    keys = ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId', 'campaignId')
+    if (not isinstance(approval, dict)
+            or set(approval) != {*keys, 'controllerRole', 'approvedAt', 'policyDeploymentIds'}
+            or any(not isinstance(gate.get(key), str) or not gate[key] or approval[key] != gate[key]
+                   for key in keys)):
+        return False
+    ids = approval['policyDeploymentIds']
+    approved_at = approval['approvedAt']
+    return (gate['campaignId'] == campaign and approval['controllerRole'] == campaign + '-controller'
+            and type(approved_at) in (int, float) and math.isfinite(approved_at) and approved_at > 0
+            and isinstance(ids, list) and 1 <= len(ids) <= 2
+            and all(isinstance(x, str) and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', x) for x in ids)
+            and len(set(ids)) == len(ids) and gate['deploymentInstanceId'] in ids)
+
+
 class Evidence:
     def __init__(self, config, client, transport_errors=()):
         self.config, self.client = config, client
@@ -670,7 +687,8 @@ class Evidence:
         listed = self.client.list_objects_v2(Bucket=self.config['bucket'], Prefix=key, MaxKeys=2)
         entries = listed.get('Contents', [])
         if (listed.get('IsTruncated') is not False or not isinstance(entries, list)
-                or len(entries) > 1 or listed.get('KeyCount', len(entries)) != len(entries)
+                or len(entries) > 1 or type(listed.get('KeyCount', len(entries))) is not int
+                or listed.get('KeyCount', len(entries)) != len(entries)
                 or any(not isinstance(entry, dict) or entry.get('Key') != key for entry in entries)):
             raise RuntimeError('ambiguous-gate-approval')
         if not entries:
@@ -682,6 +700,8 @@ class Evidence:
             result['Body'].close()
         if len(body) > MAX_JSON:
             raise RuntimeError('oversized-approval')
+        if result.get('ContentLength', len(body)) != len(body):
+            raise RuntimeError('incomplete-gate-approval')
         approval = json.loads(body, object_pairs_hook=unique_approval_fields)
         # A JSON null is not an empty listing.
         if not isinstance(approval, dict):
@@ -960,17 +980,7 @@ class Campaign:
             if retry_deadline is not None and time.monotonic() >= retry_deadline:
                 raise RuntimeError('gate-read-failures')
             if approval is not None:
-                keys = ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId', 'campaignId')
-                ids = approval.get('policyDeploymentIds')
-                approved_at = approval.get('approvedAt')
-                if (any(not isinstance(gate.get(key), str) or not gate[key] or approval.get(key) != gate[key]
-                        for key in keys)
-                        or gate['campaignId'] != self.config['campaignId']
-                        or approval.get('controllerRole') != gate['campaignId'] + '-controller'
-                        or type(approved_at) not in (int, float) or not math.isfinite(approved_at) or approved_at <= 0
-                        or not isinstance(ids, list) or not 1 <= len(ids) <= 2
-                        or not all(isinstance(x, str) and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', x) for x in ids)
-                        or len(set(ids)) != len(ids) or gate['deploymentInstanceId'] not in ids):
+                if not valid_approval(self.config['campaignId'], gate, approval):
                     raise RuntimeError('gate-approval-mismatch')
                 if not stop_observed() and not self.deadline_reached():
                     atomic_json(approval_path, approval)

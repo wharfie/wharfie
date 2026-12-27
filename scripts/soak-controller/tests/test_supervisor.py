@@ -1540,6 +1540,29 @@ class SupervisorTests(unittest.TestCase):
                 kill.assert_called_once_with(child.pid, signal.SIGTERM)
                 child.wait.assert_called_once_with(timeout=900)
 
+    def test_gate_retries_s3_service_outage_but_not_denial_or_incomplete_body(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        key = self.evidence.key('gates/rehearsal-aws/approved.json')
+        self.client.list_objects_v2 = Mock(return_value={
+            'IsTruncated': False, 'KeyCount': 1, 'Contents': [{'Key': key}]})
+        data = json.dumps(approval).encode()
+        denied = RuntimeError('denied')
+        denied.response = {'ResponseMetadata': {'HTTPStatusCode': 403}}
+        unavailable = RuntimeError('unavailable')
+        unavailable.response = {'ResponseMetadata': {'HTTPStatusCode': 503}}
+        self.client.get_object = Mock(side_effect=[
+            denied, {'Body': MemoryBody(data), 'ContentLength': len(data) + 1},
+            unavailable, {'Body': MemoryBody(data), 'ContentLength': len(data)}])
+        for expected in ('denied', 'incomplete-gate-approval'):
+            with self.polling_child(campaign, path), self.assertRaisesRegex(RuntimeError, expected):
+                campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+            self.assertFalse(path.exists())
+        with self.polling_child(campaign, path) as (_, kill):
+            self.assertEqual(campaign.invoke('rehearsal-aws', ['--provider', 'aws']), 0)
+        kill.assert_not_called()
+        self.assertEqual(supervisor.read_json(path), approval)
+
     def test_invalid_or_ambiguous_gate_evidence_is_fatal_on_the_first_poll(self):
         campaign = self.campaign()
         path, approval = self.waiting_gate()
@@ -1554,6 +1577,7 @@ class SupervisorTests(unittest.TestCase):
                 (listing, b' ' * (supervisor.MAX_JSON + 1), 'oversized-approval'),
                 (listing, b'null', 'invalid-gate-approval'), (listing, b'{', 'Expecting'),
                 (listing, b'{}', 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, unexpected=True)).encode(), 'gate-approval-mismatch'),
                 (listing, json.dumps(dict(approval, policyDeploymentIds=[])).encode(), 'gate-approval-mismatch'),
                 (listing, json.dumps(dict(approval, runId='other')).encode(), 'gate-approval-mismatch')):
             self.client.objects[key] = data
