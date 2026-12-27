@@ -428,6 +428,25 @@ function createHumanRows(items) {
 }
 
 /**
+ * console.table truncates long strings and pads every row to the widest
+ * cell. For wide pages use tab-separated columns of the same escaped JSON.
+ * @param {Array<Record<string, any>>} rows - Fully rendered, terminal-safe rows.
+ * @returns {void}
+ */
+function printHumanRows(rows) {
+  if (
+    rows.some(
+      (row) => row.message_json.length > 4096 || row.fields_json.length > 4096,
+    )
+  ) {
+    const lines = rows.map((row) => Object.values(row).join('\t'));
+    console.log([Object.keys(rows[0]).join('\t'), ...lines].join('\n'));
+  } else {
+    console.table(rows);
+  }
+}
+
+/**
  * @param {unknown} provided - Optional output overrides.
  * @returns {ExecutionLedgerActivityLogOutput} - Complete output port.
  */
@@ -449,7 +468,7 @@ function resolveOutput(provided) {
   return {
     json:
       candidate.json || ((value) => console.log(renderTerminalSafeJson(value))),
-    table: candidate.table || ((rows) => console.table(rows)),
+    table: candidate.table || printHumanRows,
     info: candidate.info || ((message) => console.log(message)),
     failure:
       candidate.failure ||
