@@ -5816,6 +5816,90 @@ describe('systemd user service manager', () => {
     await expect(fsp.stat(h.layout.unitPath)).resolves.toBeDefined();
   });
 
+  it('preserves the failed stop observation when the post-reset status query exhausts its last millisecond', async () => {
+    const h = await createHarness();
+    await h.operator.install();
+    h.state.exitFailedOnStopOnce = true;
+    const execute = h.execute.getMockImplementation();
+    let clock = 0;
+    let reset = false;
+    const expired = jest.fn();
+    const operator = h.createOperatorForTarget(TARGET, {
+      execute: async (
+        /** @type {string} */ command,
+        /** @type {string[]} */ args,
+        /** @type {{timeoutMs:number}} */ limit,
+      ) => {
+        if (reset && args[1] === 'show') {
+          expired(limit.timeoutMs);
+          clock += 5;
+          throw new Error('systemctl timed out.');
+        }
+        if (args[1] === 'reset-failed') {
+          clock += 59_999;
+          reset = true;
+        }
+        return await execute(command, args);
+      },
+      monotonicNow: () => clock,
+      stopTimeoutMs: 60_000,
+    });
+    await expect(operator.stop()).rejects.toMatchObject({
+      code: 'systemd-user-service-stop-timeout',
+      status: { activeState: 'failed', mainPid: 0 },
+    });
+    expect(expired.mock.calls).toEqual([[1]]);
+  });
+
+  it.each(/** @type {const} */ (['start', 'converge', 'stop']))(
+    '%s preserves the last full observation when systemctl exhausts the final millisecond',
+    async (action) => {
+      const h = await createHarness();
+      await h.operator.converge();
+      h.state.runtimeMode = 'starting';
+      const execute = h.execute.getMockImplementation();
+      let clock = 0;
+      let delay = action === 'stop' ? 139 : 149;
+      const expired = jest.fn();
+      const operator = h.createOperatorForTarget(TARGET, {
+        execute: async (
+          /** @type {string} */ command,
+          /** @type {string[]} */ args,
+          /** @type {{timeoutMs:number}} */ limit,
+        ) => {
+          clock += 5;
+          if (limit?.timeoutMs < 5) {
+            expired(command, limit.timeoutMs);
+            throw new Error(`${command} timed out.`);
+          }
+          if (args[1] === 'stop') return { stdout: '', stderr: '' };
+          return await execute(command, args);
+        },
+        monotonicNow: () => clock,
+        wait: async (/** @type {number} */ ms) => {
+          clock += ms + delay;
+          delay = 0;
+        },
+        pollIntervalMs: 200,
+        startTimeoutMs: 60_000,
+        stopTimeoutMs: 60_000,
+      });
+      await expect(operator[action]()).rejects.toMatchObject(
+        action === 'stop'
+          ? {
+              code: 'systemd-user-service-stop-timeout',
+              status: { activeState: 'active' },
+            }
+          : {
+              code: 'systemd-user-service-health-timeout',
+              status: { health: 'starting' },
+            },
+      );
+      expect(expired.mock.calls).toEqual([['systemctl', 1]]);
+    },
+    30_000,
+  );
+
   it.each(/** @type {const} */ (['start', 'converge', 'stop']))(
     '%s reports the last observation without polling past its deadline',
     async (action) => {

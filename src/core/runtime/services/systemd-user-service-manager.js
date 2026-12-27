@@ -3910,6 +3910,26 @@ export function createSystemdUserServiceOperator(options = {}) {
   }
 
   /**
+   * A poll can start just before the deadline and exhaust its remaining
+   * budget inside systemctl. Keep the last complete observation in that
+   * case; earlier failures and failures before any observation still surface.
+   * @template T
+   * @param {number} deadline - Overall monotonic deadline.
+   * @param {boolean} observed - Whether a previous poll completed.
+   * @param {() => Promise<T>} read - Bounded status query.
+   * @returns {Promise<T | undefined>} - Complete result, or an expired poll.
+   */
+  async function pollObservation(deadline, observed, read) {
+    if (observed && monotonicNow() >= deadline) return;
+    try {
+      return await read();
+    } catch (error) {
+      if (observed && monotonicNow() >= deadline) return;
+      throw error;
+    }
+  }
+
+  /**
    * @param {Readonly<Record<string, any>>} installation - Installed state.
    * @param {'healthy'|'stopped'} expected - Required health.
    * @param {number} timeoutMs - Bound.
@@ -3919,10 +3939,14 @@ export function createSystemdUserServiceOperator(options = {}) {
   async function waitForHealth(installation, expected, timeoutMs, integrity) {
     const attempts = Math.ceil(timeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + timeoutMs;
+    /** @type {Record<string, any> | undefined} */
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      if (last && monotonicNow() >= deadline) break;
-      last = await observeInstallation(installation, { integrity, deadline });
+      const next = await pollObservation(deadline, !!last, () =>
+        observeInstallation(installation, { integrity, deadline }),
+      );
+      if (!next) break;
+      last = next;
       if (last.health === expected) return last;
       const remaining = deadline - monotonicNow();
       if (remaining <= 0) break;
@@ -3958,13 +3982,14 @@ export function createSystemdUserServiceOperator(options = {}) {
   ) {
     const attempts = Math.ceil(timeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + timeoutMs;
+    /** @type {Readonly<Record<string, any>> | undefined} */
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      if (last && monotonicNow() >= deadline) break;
-      last = await readSystemd(
-        installation.layout,
-        remainingCommandTime(deadline),
+      const next = await pollObservation(deadline, !!last, () =>
+        readSystemd(installation.layout, remainingCommandTime(deadline)),
       );
+      if (!next) break;
+      last = next;
       if (resetFailure && last.activeState === 'failed') {
         const { layout } = installation;
         if (
@@ -3984,7 +4009,11 @@ export function createSystemdUserServiceOperator(options = {}) {
         }
         resetFailure = false;
         await systemctl(['reset-failed', layout.unitName]);
-        last = await readSystemd(layout, remainingCommandTime(deadline));
+        const afterReset = await pollObservation(deadline, true, () =>
+          readSystemd(layout, remainingCommandTime(deadline)),
+        );
+        if (!afterReset) break;
+        last = afterReset;
       }
       if (last.activeState === 'inactive') return last;
       const remaining = deadline - monotonicNow();
@@ -4709,10 +4738,14 @@ export function createSystemdUserServiceOperator(options = {}) {
   ) {
     const attempts = Math.ceil(startTimeoutMs / pollIntervalMs) + 1;
     const deadline = monotonicNow() + startTimeoutMs;
+    /** @type {Record<string, any> | undefined} */
     let last;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      if (last && monotonicNow() >= deadline) break;
-      last = await observeInstallation(installation, { integrity, deadline });
+      const next = await pollObservation(deadline, !!last, () =>
+        observeInstallation(installation, { integrity, deadline }),
+      );
+      if (!next) break;
+      last = next;
       if (last.health === 'healthy') return 'healthy';
       // A killed resident cannot clear its durable READY. That can leave a
       // definitively inactive unit degraded even after auto-restart ends.
