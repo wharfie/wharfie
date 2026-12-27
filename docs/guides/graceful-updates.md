@@ -56,6 +56,11 @@ No controller has to stay running to keep the pause in effect.
   `deployment recover` to keep A, or B's to continue. Recovery checks the
   original generation or traces the guest's reopen to that exact pause.
   A later manual pause and resume cannot supply that proof.
+- **If a manual pause supersedes the request:** recover from A to verify
+  that it is healthy and retire the stale request. Check whether the command
+  reports that the pending update was cleared. A separate pause stays closed;
+  resume it explicitly before starting a fresh drain. A manual admission
+  change cannot authorize coordinator replacement.
 - **To inspect on the host:** `./app-a wharfie admission status --json`
   includes the pending target in `serviceDrain.target`. Check
   `./app-a wharfie service status --json` and
@@ -72,7 +77,8 @@ No controller has to stay running to keep the pause in effect.
   healthy A, including any unfinished work. This is also the way to restore
   access through `deployment exec` for a waiting guest: finish recovery
   before using remote commands requiring settled authority. Once source
-  quiescence has been recorded, finish the exact B transition first. If B
+  quiescence has been recorded, finish the exact B transition first unless
+  a failed B already selected A for restoration. If B
   is already fully open but the journal still names A, settle from B before
   requesting a separate rollback.
 - **If B fails to start definitively:** activation restores A. An update

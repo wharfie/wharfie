@@ -79,6 +79,11 @@ request conflict requires investigation; do not silently refresh the inspection
 inside a retry loop. A newly chosen replacement requires a new inspection and
 explicit decision.
 
+If the local store connection fails, keep the original file even if a new
+inspection shows the temporary coordinator. The replacement may have committed
+before its release. Repeat the same confirmed request to finish it or read its
+receipt. An error alone doesn't tell you which writes committed.
+
 Confirm readiness with `deployment status`, then inspect the original run through
 `deployment exec`. Durable timers and committed workflow steps remain part of
 that run. This operation does not resolve an uncertain external effect: use its
@@ -95,10 +100,12 @@ restores the committed release and clears the pending target.
 This is in the development checkout, not the published v0.0.17 preview.
 
 While `deployment update --drain` from A to B is pending, A may die before
-it accepts the pause, while finishing accepted work, or after reopening A
-but before the controller records that result. If the old coordinator is
-still `ACTIVE`, restarting the unit cannot replace it. Even if all work
-finished, the switch must not advance past `QUIESCING` with that writer held.
+it accepts the pause, while finishing accepted work, or while returning to A.
+This includes a crash after retaining A, during or after reactivation of A
+when B failed, and after reopening A but before controller settlement.
+Restarting the unit cannot replace a coordinator that is still `ACTIVE`.
+Even if all work finished, the switch cannot record quiescence with that
+writer held. New local writers are fenced through selection.
 
 1. Establish that A's resident died. A `drain-timeout`, a lost controller or a
    `degraded` status doesn't show that. Neither does `OPEN` admission.
@@ -115,6 +122,13 @@ finished, the switch must not advance past `QUIESCING` with that writer held.
    - **To continue to B**, run B's `deployment recover`. It uses the saved
      `--drain` request, restarts A and waits for the same unfinished work.
      If the drain times out again, let A finish and retry from B.
+     If A was already being retained or restored, the first call can finish
+     reopening A and report refusal or failure. Check status, then run B's
+     `deployment recover` again to journal a fresh drain.
+
+If A is still selected but the guest already recorded `QUIESCENT` on the
+way to B, only the second direction applies. After inspected recovery,
+finish the switch from B. A cannot restart behind the stop barrier.
 
 Before a new remote drain, a read-only check on the pinned guest identifies
 the next A → B transition and admission version. Both are saved before the
@@ -125,7 +139,14 @@ or the guest must prove retirement or a completed return to A for that exact
 request. A reopen needs the stored receipt tracing it back to the managed
 pause. A manual pause/resume cannot substitute. To continue after a return to
 A, B journals a fresh request before pausing again. Older pending journals
-without this proof still require a matching closed drain.
+without this proof still require a matching `QUIESCING` closed drain.
+
+If someone paused admission independently after preflight or after A reopened,
+run A's `deployment recover`. Wharfie can clear the superseded request only
+after verifying healthy A and its exact generation. If the manual pause is
+still closed, the command reports a refusal and says the pending update was
+cleared. The pause remains in force. Resume it separately before starting
+a fresh drain. This case never authorizes a takeover.
 
 - **"running or starting"**: A has a resident. systemd retries a crashed A about
   every five seconds, and a command that lands during an attempt is refused.
@@ -141,8 +162,12 @@ before the receipt arrives. Repeating that takeover with the original inspection
 and IDs is still safe. It returns the original receipt and leaves the new
 resident alone.
 
-Every other pending change still refuses these commands, including an update
-without `--drain`, a rollback or a drain that has recorded A's quiescence.
+The pending-drain exception only covers the exact selected A. If B is already
+open, use B's `deployment recover` to settle it. If B dies holding authority
+before settlement, the remote coordinator commands cannot replace it using
+A's proof. Pending rollbacks and updates without `--drain` also refuse these
+commands. Preserve the journal and investigate on the host if a dead writer
+prevents recovery.
 If the initial read-only preflight failed, check `deployment status` before
 retrying. With no intent recorded, use the settled recovery procedure above.
 
@@ -188,6 +213,10 @@ needs B to run so that it can close admission and capture the schedule cursors.
 If rollback began because B could not start and A also fails, fix A and run
 `deployment recover` again. The same request keeps trying A. A rollback
 from a healthy B still permits restoration of B.
+An inconclusive manager query does not mark B as unstartable. A retry also
+cannot replace authority left `ACTIVE` by a `SIGKILL` during the switch.
+If the request is already in flight, remote takeover is unavailable until
+settlement; investigate the retained writer on the host.
 
 If the guest rejects the request before starting it, Wharfie clears the request
 and reports that rollback did not start. The deployment stays settled on B, so
