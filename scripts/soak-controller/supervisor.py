@@ -1312,7 +1312,9 @@ class Campaign:
             outcome.pop('neverLaunched')
             outcome.update(status='failed', proofExported=False)
             self.put_outcome(label, outcome)
-        if not run_dir.exists() or cleanup_settled(outcome):
+        # A saved flag alone cannot authorize a fresh export. Recheck the
+        # current run against retirement even when no cleanup attempts remain.
+        if not run_dir.exists() or (cleanup_settled(outcome) and outcome.get('proofExported')):
             return
         try:
             has_run = (run_dir / 'run.json').exists()

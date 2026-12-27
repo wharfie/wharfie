@@ -31,6 +31,7 @@ def evidence(provider='hetzner'):
     """Runner files for a soak that failed at preview, modelled on November."""
     run = {
         'format': 'wharfie.live-deployment.run.v1', 'runId': RUN_ID, 'provider': provider,
+        'placement': 'us-east-2' if provider == 'aws' else 'fsn1',
         'deploymentId': 'acceptance-' + RUN_ID, 'deploymentInstanceId': None,
         'applyAttempted': False,
     }
@@ -197,8 +198,8 @@ class NeverCreatedSupervisorTests(unittest.TestCase):
                 logger.removeHandler(handler)
                 handler.close()
 
-    def campaign(self):
-        campaign = supervisor.Campaign(self.config, supervisor.Evidence(self.config, self.client), TOKEN, creator=True)
+    def campaign(self, creator=True):
+        campaign = supervisor.Campaign(self.config, supervisor.Evidence(self.config, self.client), TOKEN, creator=creator)
         def settle_diagnostics():
             if campaign.diagnostic_thread is not None:
                 campaign.diagnostic_thread.join(2)
@@ -238,6 +239,31 @@ class NeverCreatedSupervisorTests(unittest.TestCase):
             self.assertEqual(restarted.run_one(label), result)
         invoke_again.assert_not_called()
         export_again.assert_not_called()
+
+    def test_stale_pre_apply_retirement_cannot_settle_after_the_last_attempt(self):
+        label = 'rehearsal-hetzner'
+        files = evidence()
+        self.assertIs(files['run.json']['applyAttempted'], False)
+        run_dir = self.write_run(label, files)
+        campaign = self.campaign()
+        outcome = {'label': label, 'provider': 'hetzner', 'status': 'failed',
+                   'settlementAttempts': supervisor.CLEANUP_ATTEMPTS, 'proofExported': False}
+        supervisor.record_cleanup(run_dir, outcome)
+        self.assertIs(outcome['neverCreated'], True)
+        campaign.put_outcome(label, outcome)
+        # The saved flag predates a change to run.json; no matching retirement
+        # was written for the new authority, even though applyAttempted is false.
+        supervisor.atomic_json(run_dir / 'run.json', dict(files['run.json'], placement='nbg1'))
+        restarted = self.campaign(creator=False)
+        with patch.object(restarted, 'invoke') as invoke, patch.object(supervisor.time, 'sleep'), \
+             self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+            restarted.run()
+        invoke.assert_not_called()
+        result = restarted.state['runs'][label]
+        self.assertIs(result['neverCreated'], False)
+        self.assertIs(result['cleanupVerifiedAbsent'], False)
+        self.assertEqual(result['settlementAttempts'], supervisor.CLEANUP_ATTEMPTS)
+        self.assertEqual(result['status'], 'failed')
 
     def test_retained_workspace_or_attempted_apply_still_requires_packaged_cleanup(self):
         for name, files, workspace in (('workspace', evidence('aws'), True),
@@ -573,12 +599,18 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         identity['retirement.json']['binding']['deploymentInstanceId'] = 'wsnd1_' + 'A' * 43
         missing = evidence()
         del missing['retirement.json']
+        stale = evidence()
+        stale['run.json']['placement'] = 'nbg1'
+        unbound = evidence()
+        del unbound['retirement.json']['binding']['runStateId']
         passed_claim = self.never_created_hetzner()
         passed_claim[0]['status'] = 'passed'
         foreign_outcome = self.never_created_hetzner()
         foreign_outcome[0]['provider'] = 'aws'
         cases = {
             'deployment identity': (self.never_created_hetzner(identity), 'not-never-created'),
+            'stale pre-apply retirement': (self.never_created_hetzner(stale), 'not-never-created'),
+            'unbound pre-apply retirement': (self.never_created_hetzner(unbound), 'not-never-created'),
             'apply attempted': (self.never_created_hetzner(apply_failure(evidence())), 'not-never-created'),
             'uncollected retirement': (self.never_created_hetzner(missing), 'not-collected'),
             'passed outcome': (passed_claim, 'not-never-created'),
