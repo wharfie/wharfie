@@ -1802,6 +1802,8 @@ class SupervisorTests(unittest.TestCase):
                 (listing, b'{}', 'gate-approval-mismatch'),
                 (listing, json.dumps(dict(approval, unexpected=True)).encode(), 'gate-approval-mismatch'),
                 (listing, json.dumps(dict(approval, policyDeploymentIds=[])).encode(), 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, policyDeploymentIds=[
+                    approval['deploymentInstanceId'], 'wsnd1_' + 'B' * 43])).encode(), 'gate-approval-mismatch'),
                 (listing, json.dumps(dict(approval, runId='other')).encode(), 'gate-approval-mismatch')):
             self.client.objects[key] = data
             self.client.list_objects_v2 = Mock(return_value=response)

@@ -571,9 +571,13 @@ class NeverCreatedTeardownTests(unittest.TestCase):
 
     def test_teardown_requires_collected_bound_absence_and_complete_inventory(self):
         for case in ('unlisted', 'missing role', 'late resource', 'foreign identity',
-                     'changed placement', 'missing state id', 'extra binding'):
+                     'changed placement', 'missing state id', 'extra binding', 'noncanonical identity'):
             with self.subTest(case):
                 outcome, files = self.absent_aws()
+                if case == 'noncanonical identity':
+                    # Re-bind every receipt to the same noncanonical spelling.
+                    run = dict(files['run.json'], deploymentInstanceId='wsnd1_' + 'A' * 42 + 'B')
+                    files = absence_files('aws', run)
                 inventory = files['report.json']['cleanup']['inventory']
                 if case == 'missing role':
                     inventory.pop()

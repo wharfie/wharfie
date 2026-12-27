@@ -476,6 +476,20 @@ def bound_retirement(run, retirement):
             and retirement.get('binding') == expected)
 
 
+def valid_deployment_id(value):
+    """Match the runner's canonical, unpadded base64url spelling of 32 bytes."""
+    if not isinstance(value, str) or not re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', value):
+        return False
+    encoded = value[len('wsnd1_'):]
+    raw = base64.urlsafe_b64decode(encoded + '=')
+    return len(raw) == 32 and base64.urlsafe_b64encode(raw).decode('ascii') == encoded + '='
+
+
+def valid_policy_ids(ids):
+    return (isinstance(ids, list) and 1 <= len(ids) <= 2
+            and all(valid_deployment_id(value) for value in ids) and len(set(ids)) == len(ids))
+
+
 def verified_absence(run_dir, report):
     """A lost workspace and a status string cannot supersede a missing journal."""
     if (not isinstance(report, dict) or not isinstance(report.get('cleanup'), dict)
@@ -507,8 +521,7 @@ def verified_absence(run_dir, report):
         if len({entry['role'] for entry in entries}) != len(roles):
             return False
     return (run.get('applyAttempted') is True and bound_retirement(run, retirement)
-            and isinstance(run['deploymentInstanceId'], str)
-            and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', run['deploymentInstanceId']) is not None
+            and valid_deployment_id(run['deploymentInstanceId'])
             and run['provider'] == report.get('provider') == cleanup.get('provider') == provider
             and cleanup.get('deploymentInstanceId') == run['deploymentInstanceId']
             and cleanup.get('kind') == 'wharfie.live-deployment.cleanup'
@@ -668,9 +681,7 @@ def valid_approval(campaign, gate, approval):
     approved_at = approval['approvedAt']
     return (gate['campaignId'] == campaign and approval['controllerRole'] == campaign + '-controller'
             and type(approved_at) in (int, float) and math.isfinite(approved_at) and approved_at > 0
-            and isinstance(ids, list) and 1 <= len(ids) <= 2
-            and all(isinstance(x, str) and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', x) for x in ids)
-            and len(set(ids)) == len(ids) and gate['deploymentInstanceId'] in ids)
+            and valid_policy_ids(ids) and gate['deploymentInstanceId'] in ids)
 
 
 class Evidence:
@@ -1027,8 +1038,9 @@ class Campaign:
         gate = json.loads(data, object_pairs_hook=unique_approval_fields)
         if (not label.endswith('-aws') or not isinstance(gate, dict)
                 or gate.get('campaignId') != self.config['campaignId']
+                or not valid_deployment_id(gate.get('deploymentInstanceId'))
                 or not all(isinstance(gate.get(key), str) and gate[key] for key in
-                           ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId'))):
+                           ('runId', 'runSha256', 'previewSha256'))):
             raise RuntimeError('invalid-gate-request')
 
         def transfer(operation, *args):

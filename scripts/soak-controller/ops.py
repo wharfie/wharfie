@@ -19,9 +19,10 @@ import time
 from datetime import datetime, timezone
 
 from template import render, runtime_bundle, RUNTIME_FILES
-from supervisor import (atomic_json, read_json, LABELS, MAX_JSON, never_created_evidence, never_launched_evidence,
-                        path_present, soak_hours, latest_start, MAX_POLL_FAILURES, MAX_POLL_FAILURE_SECONDS,
-                        SETUP_BUDGET, verified_absence)
+from supervisor import (atomic_json, bound_retirement, read_json, LABELS, MAX_JSON, never_created_evidence,
+                        never_launched_evidence, path_present, soak_hours, latest_start, MAX_POLL_FAILURES,
+                        MAX_POLL_FAILURE_SECONDS, SETUP_BUDGET, valid_deployment_id, valid_policy_ids,
+                        verified_absence)
 
 HERE = Path(__file__).resolve().parent
 ACCOUNT = '411430101559'
@@ -594,7 +595,7 @@ class Operator:
         assert gate['campaignId'] == config['campaignId']
         assert gate['controllerCommit'] == config['controllerCommit'] and gate['sourceCommit'] == config['sourceCommit']
         assert re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', gate['runId'])
-        assert re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', gate['deploymentInstanceId'])
+        assert valid_deployment_id(gate['deploymentInstanceId'])
         assert gate['runDir'] == '/var/lib/wharfie-soak/runs/' + label
         if require_fresh:
             assert -5 <= time.time() - gate['requestedAt'] / 1000 < 1800
@@ -632,13 +633,17 @@ class Operator:
         self.validate_gate(gate, label, require_fresh=existing is None)
         current = self.stack()
         parameters = {x['ParameterKey']: x['ParameterValue'] for x in current['Parameters']}
-        ids = [x for x in parameters['GuestDeploymentIds'].split(',') if x != 'UNAUTHORIZED']
+        parameter = parameters['GuestDeploymentIds']
+        ids = [] if parameter == 'UNAUTHORIZED' else parameter.split(',')
+        if ids and not valid_policy_ids(ids):
+            raise Refusal('invalid-guest-deployment-ids')
         selected = gate['deploymentInstanceId']
         if existing is not None:
             for key in ('campaignId', 'runId', 'runSha256', 'previewSha256', 'deploymentInstanceId'):
                 if existing.get(key) != gate[key]:
                     raise RuntimeError('retained-gate-approval-mismatch')
-            if selected not in ids or selected not in existing.get('policyDeploymentIds', []):
+            if (selected not in ids or not valid_policy_ids(existing.get('policyDeploymentIds'))
+                    or selected not in existing['policyDeploymentIds']):
                 raise RuntimeError('retained-gate-no-longer-authorized')
             if existing.get('controllerRole') != self.ownership['outputs']['RoleName']:
                 raise RuntimeError('retained-gate-role-mismatch')
@@ -737,6 +742,34 @@ class Operator:
                 raise Refusal('conflicting-never-launched-evidence')
         return True
 
+    def check_refusal_ownership(self, summary, files):
+        """An IAM update can be pending or complete before any approval file exists."""
+        rehearsal = summary['runs'].get('rehearsal-aws', {})
+        if not (rehearsal.get('neverLaunched') or summary['runs'].get('soak-aws', {}).get('neverLaunched')):
+            return
+        authorized = self.ownership.get('guestDeploymentIds')
+        pending = self.ownership.get('pendingGuestDeploymentIds', [])
+        if any(ids != [] and not valid_policy_ids(ids) for ids in (authorized, pending)):
+            raise Refusal('invalid-guest-deployment-ids')
+        ids = set(authorized + pending)
+        if not ids:
+            return
+        # Before the first AWS run no guest ID can be explained. Before the
+        # full soak, only the exact, retired rehearsal can explain one. Use
+        # this collection's hash-checked files, never leftovers from an old one.
+        names = [entry['name'] for entry in files if entry['label'] == 'rehearsal-aws']
+        if (rehearsal.get('neverLaunched') or len(ids) != 1 or rehearsal.get('proofExported') is not True
+                or names.count('run.json') != 1 or names.count('retirement.json') != 1):
+            raise Refusal('conflicting-never-launched-evidence')
+        directory = self.root / 'collected' / 'rehearsal-aws'
+        run = read_json(directory / 'run.json')
+        retirement = read_json(directory / 'retirement.json')
+        if (not isinstance(run, dict) or not isinstance(retirement, dict)
+                or run.get('provider') != 'aws' or run.get('applyAttempted') is not True
+                or not valid_deployment_id(run.get('deploymentInstanceId'))
+                or run.get('deploymentInstanceId') not in ids or not bound_retirement(run, retirement)):
+            raise Refusal('conflicting-never-launched-evidence')
+
     def collect(self):
         self.verify_operations_files()
         self.identity()
@@ -783,6 +816,7 @@ class Operator:
                     continue
                 collected.append({'label': label, 'name': name, 'sha256': entry['sha256'], 'size': entry['size']})
             atomic_json(target_root / label / 'export.json', export)
+        self.check_refusal_ownership(summary, collected)
         atomic_json(target_root / 'supervisor.json', summary)
         diagnostics_sha256 = None
         diagnostics_path = target_root / 'supervisor-diagnostics.json'
@@ -854,6 +888,7 @@ class Operator:
         for entry in collection['files']:
             path = self.root / 'collected' / entry['label'] / entry['name']
             assert path.stat().st_size == entry['size'] and sha256(path) == entry['sha256']
+        self.check_refusal_ownership(summary, collection['files'])
         self.delete_controller()
 
     def abort_setup(self):

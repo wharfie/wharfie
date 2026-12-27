@@ -139,6 +139,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
 
     def operator_fixture(self, diagnostics):
         operator = ops.Operator.__new__(ops.Operator)
+        operator.ownership = {'guestDeploymentIds': []}
         operator.root, operator.config = self.root, {**self.config, 'operationsFiles': {
             name: ops.sha256(ops.HERE / name) for name in [
                 *template.RUNTIME_FILES, 'wharfie-soak.service', 'policy.py', 'template.py', 'ops.py']}}
@@ -269,6 +270,71 @@ class DiagnosticIsolationTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'invalid-never-launched-evidence'):
                         action()
                 receipt.unlink()
+        operator.delete_controller.assert_not_called()
+
+    def test_never_launched_aws_rehearsal_refuses_pending_or_authorized_ownership(self):
+        supervisor.request_stop('signal-SIGTERM', 15)
+        self.assertEqual(self.campaign.run(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        self.assertTrue(self.campaign.state['runs']['rehearsal-aws']['neverLaunched'])
+        operator = self.campaign_operator()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        for field in ('guestDeploymentIds', 'pendingGuestDeploymentIds'):
+            with self.subTest(field=field):
+                operator.ownership = {'guestDeploymentIds': [], field: ['wsnd1_' + 'A' * 43]}
+                for action in (operator.collect, operator.teardown):
+                    with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
+                        action()
+        operator.delete_controller.assert_not_called()
+
+    def test_never_launched_soak_refuses_unattributed_ids_even_without_approval(self):
+        operator = self.refused_soak()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        for field in ('guestDeploymentIds', 'pendingGuestDeploymentIds'):
+            for ids in (['wsnd1_' + 'A' * 43], ['wsnd1_' + 'B' * 43], None, 'invalid'):
+                with self.subTest(field=field, ids=ids):
+                    operator.ownership = {'guestDeploymentIds': [], field: ids}
+                    for action in (operator.collect, operator.teardown):
+                        with self.assertRaises(ops.Refusal):
+                            action()
+        operator.delete_controller.assert_not_called()
+
+    def test_refused_soak_allows_only_the_hash_listed_aws_rehearsal_id(self):
+        label = 'rehearsal-aws'
+        directory = supervisor.safe_relative_run(label)
+        directory.mkdir(parents=True)
+        files = absence_files('aws')
+        for name, value in files.items():
+            supervisor.atomic_json(directory / name, value)
+        supervisor.atomic_json(directory / 'soak-progress.json', {'complete': True})
+        self.assertEqual(self.campaign.run_one(label)['status'], 'passed')
+        operator = self.refused_soak()
+        rehearsal = files['run.json']['deploymentInstanceId']
+        other = 'wsnd1_' + 'A' * 42 + 'E'
+        matching = {'guestDeploymentIds': [rehearsal], 'pendingGuestDeploymentIds': [rehearsal]}
+        operator.ownership = matching
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.reset_mock()
+        for field in matching:
+            for ids in ([other], [rehearsal, other], [rehearsal, rehearsal]):
+                with self.subTest(field=field, ids=ids):
+                    operator.ownership = {**matching, field: ids}
+                    for action in (operator.collect, operator.teardown):
+                        with self.assertRaises(ops.Refusal):
+                            action()
+        # A matching file left by the previous collection is no authority.
+        operator.ownership = matching
+        key = 'fixture-campaign/runs/rehearsal-aws/export.json'
+        export = json.loads(self.client.objects[key])
+        export['files'] = [item for item in export['files'] if not item['key'].endswith('/retirement.json')]
+        self.client.objects[key] = json.dumps(export).encode()
+        with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
+            operator.collect()
         operator.delete_controller.assert_not_called()
 
     def test_missing_export_needs_exact_uncontradicted_prelaunch_evidence(self):
