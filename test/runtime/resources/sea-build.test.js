@@ -1403,31 +1403,49 @@ describe('SeaBuild', () => {
 
     try {
       await build.build();
-      const unsignedBytes = await fsp.readFile(build.get('binaryPath'));
+      const binaryPath = build.get('binaryPath');
+      const unsignedBytes = await fsp.readFile(binaryPath);
       const signedBytes = Buffer.from('signed-sea-bytes');
+      const stagedPath = path.join(tmpRoot, 'signed');
+      await fsp.writeFile(stagedPath, signedBytes);
+      const files = {
+        binaryPath,
+        stagedPath,
+        original: await fsp.lstat(binaryPath, { bigint: true }),
+        signed: await fsp.lstat(stagedPath, { bigint: true }),
+      };
 
-      expect(() =>
+      await expect(
         build.advanceSuccessfulBuildEvidence(
           Buffer.from('wrong-unsigned-bytes'),
-          signedBytes,
           { mode: 'ad-hoc' },
+          files,
         ),
-      ).toThrow(/artifact bytes do not match.*build generation/i);
-      build.advanceSuccessfulBuildEvidence(unsignedBytes, signedBytes, {
-        mode: 'ad-hoc',
-      });
+      ).rejects.toThrow(/artifact bytes do not match.*build generation/i);
+      expect(await fsp.readFile(binaryPath)).toEqual(unsignedBytes);
+      await build.advanceSuccessfulBuildEvidence(
+        unsignedBytes,
+        { mode: 'ad-hoc' },
+        files,
+      );
 
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
+      expect(existsSync(stagedPath)).toBe(false);
       expect(() => build.getSuccessfulBuildEvidence(unsignedBytes)).toThrow(
         /artifact bytes do not match.*build generation/i,
       );
       expect(build.getSuccessfulBuildEvidence(signedBytes).signing).toEqual({
         mode: 'ad-hoc',
       });
-      expect(() =>
-        build.advanceSuccessfulBuildEvidence(signedBytes, signedBytes, {
-          mode: 'ad-hoc',
-        }),
-      ).toThrow(/already been signed/i);
+      await fsp.writeFile(stagedPath, 'second signature');
+      await expect(
+        build.advanceSuccessfulBuildEvidence(
+          signedBytes,
+          { mode: 'ad-hoc' },
+          files,
+        ),
+      ).rejects.toThrow(/already been signed/i);
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
     } finally {
       SeaBuild.BUILD_DIR = originalBuildDir;
       SeaBuild.BINARIES_DIR = originalBinariesDir;

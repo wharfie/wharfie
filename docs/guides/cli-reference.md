@@ -1415,6 +1415,7 @@ Packaging creates target-specific Node SEA executables. Target machines do not
 need a preinstalled Node runtime, container runtime, or hosted Wharfie service.
 Add `--self-deployable` when the operator SEA should carry an authenticated
 Linux x64 glibc SEA for the packaged deployment command.
+
 Keep generated files in a dedicated output directory. Both self-deployable
 builds exclude that directory from the source snapshot, including a custom
 `--output-dir ./build` inside the app. If application source changes between
@@ -1428,6 +1429,8 @@ The exact matching identity signs `io.wharfie.app.<app-id>`. A missing or
 ambiguous identity, a failed signature check or a mismatched artifact record
 stops publication. There is no ad-hoc fallback for a pin. Without this option
 the signing identifier remains derived from the unsigned executable bytes.
+Each attempt signs a private copy of the verified build. A signing or
+verification failure leaves the unsigned executable intact for the next attempt.
 Keep credentials out of the manifest. Compare `codesign -d -r-` on the old,
 new and rollback binaries and test actual access in the intended login session.
 
@@ -1620,8 +1623,8 @@ from its ambient `node_modules`. Each external must be a root production or
 optional dependency. Wharfie checks the requested roots and their dependencies
 without resolving unrelated root declarations, including development tools.
 The entire lockfile still contributes to the application revision.
+
 Dependencies must ship usable bytes for the target: packaging does not run
-package lifecycle scripts or create `bin`
-links. Private registries, workspace lockfile selection, and musl Linux are
-unsupported. See [application structure](application-structure.md) for a
-manifest example.
+package lifecycle scripts or create `bin` links. Private registries, workspace
+lockfile selection, and musl Linux are unsupported. See
+[application structure](application-structure.md) for a manifest example.

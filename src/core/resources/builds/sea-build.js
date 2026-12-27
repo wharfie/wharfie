@@ -6,7 +6,9 @@ import {
   constants as fsConstants,
   promises,
   existsSync,
+  lstatSync,
   realpathSync,
+  renameSync,
   writeFileSync,
 } from 'node:fs';
 import {
@@ -1061,14 +1063,15 @@ class SeaBuild extends BaseResource {
   }
 
   /**
-   * Authorize the in-place macOS signing transition performed by this build's
-   * dependent signing resource.
+   * Commit a verified private signing copy and its evidence together.
    * @param {Buffer | Uint8Array} beforeBytes - Exact pre-sign SEA bytes.
-   * @param {Buffer | Uint8Array} afterBytes - Exact post-sign SEA bytes.
    * @param {{mode: 'ad-hoc'} | {mode: 'identity', signer: string}} signing - Verified result.
-   * @returns {void}
+   * @param {{binaryPath: string, stagedPath: string, original: import('node:fs').BigIntStats, signed: import('node:fs').BigIntStats}} files - Identities before signing and verification.
+   * @returns {Promise<void>}
    */
-  advanceSuccessfulBuildEvidence(beforeBytes, afterBytes, signing) {
+  async advanceSuccessfulBuildEvidence(beforeBytes, signing, files) {
+    const { binaryPath, stagedPath, original, signed } = files;
+    const afterBytes = await promises.readFile(stagedPath);
     const evidence = this.getSuccessfulBuildEvidence(beforeBytes);
     if (this.get('platform') !== 'darwin') {
       throw new Error('Only a Darwin SEA build may advance through signing.');
@@ -1089,19 +1092,29 @@ class SeaBuild extends BaseResource {
         'SEA signing transition requires a canonical result.',
       );
     }
-    successfulBuildEvidence.set(
-      this,
-      freezeJsonSnapshot({
-        ...evidence,
-        binaryDigest: {
-          algorithm: 'sha256',
-          value: createHash('sha256')
-            .update(Buffer.from(afterBytes))
-            .digest('base64url'),
-        },
-        signing: { ...signing },
-      }),
-    );
+    const next = freezeJsonSnapshot({
+      ...evidence,
+      binaryDigest: {
+        algorithm: /** @type {'sha256'} */ ('sha256'),
+        value: createHash('sha256').update(afterBytes).digest('base64url'),
+      },
+      signing: { ...signing },
+    });
+    // No await between checking the generation, replacing its private file
+    // and committing the matching evidence. A competing signer must lose
+    // before rename, and a failed rename leaves the unsigned generation valid.
+    if (
+      binaryPath !== evidence.binaryPath ||
+      !hasStableFileIdentity(
+        original,
+        lstatSync(binaryPath, { bigint: true }),
+      ) ||
+      !hasStableFileIdentity(signed, lstatSync(stagedPath, { bigint: true }))
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    renameSync(stagedPath, binaryPath);
+    successfulBuildEvidence.set(this, next);
   }
 
   async build() {

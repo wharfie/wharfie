@@ -1,11 +1,12 @@
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promises } from 'node:fs';
 
 import { execFileOutput, runCmd } from '../../lib/cmd.js';
 import { assertLogicalId } from '../../runtime/logical-id.js';
 import BaseResource from '../base-resource.js';
+import { writePrivateBuildFile } from './lib/private-build-file.js';
 import {
   getMacOSSigningCredentials,
   setMacOSSigningCredentials,
@@ -263,14 +264,28 @@ class MacOSBinarySignature extends BaseResource {
         'macOS signing binaryPath does not match its SEA build generation.',
       );
     }
+    const original = await promises.lstat(binaryPath, { bigint: true });
+    if (!original.isFile()) {
+      throw new Error('macOS signing requires a regular SEA binary.');
+    }
     const beforeSigningBytes = await promises.readFile(binaryPath);
-    generationBuild.getSuccessfulBuildEvidence(beforeSigningBytes);
+    const evidence =
+      generationBuild.getSuccessfulBuildEvidence(beforeSigningBytes);
+    if (evidence.signing.mode !== 'unsigned') {
+      throw new Error('SEA build generation has already been signed.');
+    }
     const { identityHash } = credentials;
     const appId = this.get('appId', '');
     if (identityHash) assertLogicalId(appId, 'macOS signing appId');
     const codeSigningIdentifier = identityHash
       ? `io.wharfie.app.${appId}`
       : createCodeSigningIdentifier(beforeSigningBytes);
+    // A signer can modify its input even when it fails. Stage the authenticated
+    // bytes (never reopen the source to copy it) on the destination filesystem.
+    const stagedPath = join(
+      dirname(binaryPath),
+      `.wharfie-sign-${randomUUID()}`,
+    );
     const signingDir = await promises.mkdtemp(
       join(tmpdir(), 'wharfie-macos-signing-'),
     );
@@ -279,10 +294,13 @@ class MacOSBinarySignature extends BaseResource {
     const entitlementsPath = join(signingDir, 'entitlements.plist');
     const keychainPath = join(signingDir, 'signing.keychain-db');
 
-    /** @type {unknown} */
-    let signingError;
+    /** @type {unknown[]} */
+    const signingErrors = [];
     /** @type {{mode: 'ad-hoc'} | {mode: 'identity', signer: string} | undefined} */
     let signingResult;
+    let staged = false;
+    /** @type {import('node:fs').BigIntStats | undefined} */
+    let signed;
     try {
       await promises.chmod(signingDir, 0o700);
       await this.writeEntitlements(entitlementsPath);
@@ -301,6 +319,8 @@ class MacOSBinarySignature extends BaseResource {
               hasSigningCredentials ? keychainPath : undefined,
             )
           : undefined;
+      await writePrivateBuildFile(stagedPath, beforeSigningBytes, 0o700);
+      staged = true;
       await runCmd('codesign', [
         '--force',
         '--deep',
@@ -314,22 +334,26 @@ class MacOSBinarySignature extends BaseResource {
         '--entitlements',
         entitlementsPath,
         ...(hasSigningCredentials ? ['--keychain', keychainPath] : []),
-        binaryPath,
+        stagedPath,
       ]);
+      signed = await promises.lstat(stagedPath, { bigint: true });
+      if (!signed.isFile()) {
+        throw new Error('macOS signing did not produce a regular SEA binary.');
+      }
       if (identityHash) {
         // Check the actual signature before advancing the build evidence.
         await runCmd('codesign', [
           '--verify',
           '--strict',
           `-R=identifier "${codeSigningIdentifier}" and certificate leaf = H"${identityHash}"`,
-          binaryPath,
+          stagedPath,
         ]);
       }
       signingResult = identity
         ? { mode: 'identity', signer: `${identity.name} [${identity.hash}]` }
         : { mode: 'ad-hoc' };
     } catch (error) {
-      signingError = error;
+      signingErrors.push(error);
     }
 
     /** @type {Error[]} */
@@ -352,13 +376,35 @@ class MacOSBinarySignature extends BaseResource {
       );
     }
 
-    if (signingError && cleanupErrors.length > 0) {
+    // Credential cleanup is part of the attempt. Commit only after it succeeds.
+    if (signingResult && signed && cleanupErrors.length === 0) {
+      try {
+        await generationBuild.advanceSuccessfulBuildEvidence(
+          beforeSigningBytes,
+          signingResult,
+          { binaryPath, stagedPath, original, signed },
+        );
+        staged = false;
+      } catch (error) {
+        signingErrors.push(error);
+      }
+    }
+    if (staged) {
+      try {
+        await promises.rm(stagedPath, { force: true });
+      } catch {
+        cleanupErrors.push(
+          new Error('Failed to remove the staged macOS executable.'),
+        );
+      }
+    }
+    if (signingErrors.length > 0 && cleanupErrors.length > 0) {
       throw new AggregateError(
-        [signingError, ...cleanupErrors],
+        [...signingErrors, ...cleanupErrors],
         'macOS signing failed and temporary credential cleanup was incomplete.',
       );
     }
-    if (signingError) throw signingError;
+    if (signingErrors.length > 0) throw signingErrors[0];
     if (cleanupErrors.length > 0) {
       throw new AggregateError(
         cleanupErrors,
@@ -368,11 +414,6 @@ class MacOSBinarySignature extends BaseResource {
     if (!signingResult) {
       throw new Error('macOS signing completed without a signing result.');
     }
-    generationBuild.advanceSuccessfulBuildEvidence(
-      beforeSigningBytes,
-      await promises.readFile(binaryPath),
-      signingResult,
-    );
     this._setUNSAFE('signingResult', signingResult);
   }
 
