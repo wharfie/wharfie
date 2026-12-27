@@ -48,6 +48,27 @@ function describeInvalidArguments(error) {
 }
 
 /**
+ * Check the wire value before the SDK can discard a reserved key. Use an
+ * explicit stack because the request has not yet passed the JSON boundary.
+ * @param {unknown} args - Original tool arguments.
+ * @returns {boolean} - Whether any object contains a reserved key.
+ */
+function hasReservedArgument(args) {
+  const pending = [args];
+  const seen = new WeakSet();
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== 'object' || seen.has(value)) continue;
+    if (Object.hasOwn(value, '__proto__')) return true;
+    seen.add(value);
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') pending.push(child);
+    }
+  }
+  return false;
+}
+
+/**
  * Bind discovery and calls to the same immutable allowlist. The transport
  * never supplies an activity name, workflow identity or admission options.
  * @param {import('../durable-activity-host.js').ManifestActivityExecution} source - Packaged execution.
@@ -99,11 +120,9 @@ export function createMcpServer(source, inFlight = new Set()) {
     return { tools: Array.from(tools.values(), (tool) => tool.publicTool) };
   });
 
-  // The SDK's record parser drops this JSON key. Reject the original call
-  // rather than validating and dispatching a different set of arguments.
   server.use('tools/call', (request, context, next) => {
-    const args = request.params?.arguments;
-    if (args && typeof args === 'object' && Object.hasOwn(args, '__proto__')) {
+    requireReady();
+    if (hasReservedArgument(request.params?.arguments)) {
       throw new ProtocolError(
         ProtocolErrorCode.InvalidParams,
         'Unsupported MCP argument name: __proto__.',

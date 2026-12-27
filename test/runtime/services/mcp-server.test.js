@@ -413,6 +413,15 @@ describe('MCP server', () => {
           jsonrpc: '2.0',
           id: 4,
           method: 'tools/call',
+          params: {
+            name: 'wait',
+            arguments: { items: [{ ['__proto__']: 'extra' }] },
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
           params: { name: 'wait', arguments: {} },
         },
       ];
@@ -436,9 +445,10 @@ describe('MCP server', () => {
       .split('\n')
       .map((line) => JSON.parse(line))
       .sort((a, b) => a.id - b.id);
-    expect(replies.map(({ id }) => id)).toEqual([0, 1, 2, 3]);
+    expect(replies.map(({ id }) => id)).toEqual([0, 1, 2, 3, 4]);
     expect(replies[0].error.code).toBe(-32600);
     expect(replies[2].result.tools).toHaveLength(3);
     expect(replies[3].error.code).toBe(-32602);
+    expect(replies[4].error.code).toBe(-32602);
   });
 });

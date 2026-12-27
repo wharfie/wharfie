@@ -317,13 +317,19 @@ Declare 1–64 tools using Wharfie logical IDs. Each needs a description,
 a self-contained JSON Schema 2020-12 with `type: 'object'`, and exactly one
 declared activity or workflow. The encoded JSON limits are 64 KiB per schema
 and 1 MiB for the entire `mcp` section. Packaging checks schemas in strict
-mode. Manifest secret checks also apply to tool and property names (for
-example, use `cursor` instead of `pageToken` for pagination).
+mode. To reuse a schema, put it in `$defs` and refer to it with a local JSON
+Pointer such as `"$ref": "#/$defs/address"`. A recursive reference must
+descend into a child value. Nested `$id`, dynamic or external references
+and asynchronous schemas are unsupported.
+
+Manifest secret checks also apply to tool and property names. For example,
+use `cursor` instead of `pageToken` for pagination.
 
 Arguments are validated without coercion and passed directly as JSON input.
 Use `additionalProperties: false` to reject unexpected fields. The key
-`__proto__` is reserved. Arguments are limited to 960 KiB of encoded JSON.
-For workflows, the start request and its metadata must fit within that limit.
+`__proto__` is reserved at every depth. Arguments are limited to 960 KiB of
+encoded JSON. For workflows, the start request and its metadata must fit
+within that limit.
 
 The [example handlers](../../examples/mcp-greetings/greetings.js) implement
 both activities. Clients can call `hello` and `queue-hello`; `archive` is

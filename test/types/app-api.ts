@@ -138,6 +138,34 @@ const shorthandUndefinedMcp = {
 // @ts-expect-error A declared shorthand mcp field must not be undefined.
 defineApp(shorthandUndefinedMcp);
 
+const mcpShorthand = {
+  id: 'mcp-shorthand',
+  main: './src/cli.ts',
+  activityModule: './src/activities.ts',
+  activities: { greet: {} },
+  workflows: { save: { steps: [{ id: 'ready', kind: 'signal' }] } },
+} as const;
+const greetTool = {
+  description: 'Greet',
+  inputSchema: { type: 'object' },
+  activity: 'greet',
+} as const;
+defineApp({ ...mcpShorthand, mcp: { tools: { hello: greetTool } } });
+const missingActivity = { ...greetTool, activity: 'missing' } as const;
+const missingWorkflow = {
+  ...shorthandApp.mcp.tools.later,
+  workflow: 'missing',
+} as const;
+const bothKeys = { ...greetTool, workflow: undefined };
+// @ts-expect-error Shorthand MCP tools must name a declared activity.
+defineApp({ ...mcpShorthand, mcp: { tools: { hello: missingActivity } } });
+// @ts-expect-error Shorthand MCP tools must name a declared workflow.
+defineApp({ ...mcpShorthand, mcp: { tools: { later: missingWorkflow } } });
+// @ts-expect-error Shorthand MCP tools must not supply both target keys.
+defineApp({ ...mcpShorthand, mcp: { tools: { hello: bothKeys } } });
+// @ts-expect-error A shorthand tools map must not be empty.
+defineApp({ ...mcpShorthand, mcp: { tools: {} } });
+
 const explicitUndefinedMcp = {
   schemaVersion: 4,
   app: { id: 'undefined-mcp-explicit' },

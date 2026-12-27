@@ -331,6 +331,71 @@ describe('MCP tool declarations', () => {
 });
 
 describe('MCP input schema compilation and caching', () => {
+  it.each([
+    'constructor',
+    '#/constructor',
+    '#/$defs/constructor',
+    '#/required/map',
+    '#/properties',
+    '#/properties/title/minLength',
+    '#/deprecated',
+    '#/const',
+  ])('rejects references outside declared schema positions: %s', ($ref) => {
+    expect(() =>
+      compileMcpInputSchema({
+        type: 'object',
+        $defs: {},
+        properties: {
+          title: { type: 'string', minLength: 1 },
+          input: { $ref },
+        },
+        required: ['title'],
+        deprecated: true,
+        const: {},
+      }),
+    ).toThrow(/valid JSON Schema/);
+  });
+
+  it.each([
+    { $ref: '#' },
+    { allOf: [{ $ref: '#' }] },
+    { dependentSchemas: { a: { $ref: '#' } } },
+    { $defs: { loop: { anyOf: [{ $ref: '#/$defs/loop' }] } } },
+    { $dynamicAnchor: 'loop', $dynamicRef: '#loop' },
+    { $defs: { other: { $id: 'other', type: 'string' } } },
+    { $defs: { unused: { $async: true } } },
+    { properties: { x: { $async: false } } },
+  ])(
+    'rejects non-local, asynchronous or non-descending schemas: %j',
+    (schema) => {
+      expect(() =>
+        compileMcpInputSchema({ type: 'object', ...schema }),
+      ).toThrow(/valid JSON Schema/);
+    },
+  );
+
+  it('resolves recursive local pointers without treating property names as keywords', () => {
+    const validate = compileMcpInputSchema({
+      type: 'object',
+      $defs: {
+        'a/b': { type: 'integer' },
+        constructor: { type: 'string' },
+        forbidden: false,
+      },
+      properties: {
+        child: { $ref: '#' },
+        $ref: { $ref: '#/$defs/constructor' },
+        $async: { $ref: '#/$defs/a~1b' },
+        blocked: { $ref: '#/$defs/forbidden' },
+      },
+      additionalProperties: false,
+    });
+    expect(validate({ child: { $ref: 'literal', $async: 1 } })).toBe(true);
+    expect(validate({ child: { $ref: 1 } })).toBe(false);
+    expect(validate({ child: { $async: '1' } })).toBe(false);
+    expect(validate({ blocked: 1 })).toBe(false);
+  });
+
   it('validates without coercion, mutation, or prototype lookup', () => {
     const validate = compileMcpInputSchema(
       {
