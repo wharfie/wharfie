@@ -264,6 +264,37 @@ fn admission_is_strict_and_only_readers_can_repeat() -> Result<()> {
 }
 
 #[test]
+fn prune_keeps_the_last_attempt_even_after_removal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let jobs = client(root.path())?;
+    jobs.put("page:42", Job::new("read", Value::Null).at(0).every(10))?;
+    let mut db = jobs.ledger()?;
+    let epoch = db.acquire_worker(None)?;
+    for now in [1, 11] {
+        jobs.turn(&mut db, epoch, now)?;
+        let (mut session, _) = claim(&mut db, epoch)?;
+        db.commit(&mut session, failed(), now)?;
+    }
+    db.drain(epoch)?;
+    db.release_worker(epoch)?;
+    assert_eq!(db.prune(100, false)?["removed"], 1);
+    assert_eq!(jobs.status()?.due_at_unix_ms, Some(21));
+    let epoch = db.acquire_worker(None)?;
+    jobs.turn(&mut db, epoch, 21)?;
+    let (mut session, _) = claim(&mut db, epoch)?;
+    db.commit(&mut session, failed(), 22)?;
+    db.drain(epoch)?;
+    db.release_worker(epoch)?;
+    jobs.remove("page:42")?;
+    assert_eq!(db.prune(100, false)?["removed"], 1);
+    let status = jobs.status()?;
+    assert!(status.removed);
+    assert_eq!(status.occurrence, 3);
+    assert_eq!(status.last_run.unwrap()["name"], session.run.name());
+    Ok(())
+}
+
+#[test]
 fn due_time_interval_pause_and_removal_survive_backup_and_gate_handoff() -> Result<()> {
     let root = tempfile::tempdir()?;
     let source = client(root.path())?;

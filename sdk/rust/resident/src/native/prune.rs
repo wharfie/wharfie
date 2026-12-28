@@ -1,0 +1,332 @@
+//! Native commits normally unlink their own transcript. A crash between
+//! commit and unlink, or reconciliation, can leave a duplicate behind.
+use super::{ids, read_frames, transcript, transcript_name};
+use crate::ledger::{Run, Step};
+use anyhow::{Context, Result, ensure};
+use rustix::{
+    fs::{AtFlags, FlockOperation, Mode, OFlags, flock, fstat, open, openat, statat, unlinkat},
+    io::Errno,
+};
+use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
+
+struct Transcript {
+    name: String,
+    attempt_id: String,
+    fence: String,
+    run_id: String,
+    revision: String,
+}
+
+pub(crate) struct Transcripts {
+    directory: Option<File>,
+    copies: Vec<Transcript>,
+}
+
+impl Transcripts {
+    pub fn open(control: &str) -> Result<Self> {
+        let parent = Path::new(control)
+            .parent()
+            .context("missing store directory")?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let store = open(parent, flags, Mode::empty())?;
+        let directory = match openat(store, "attempts", flags, Mode::empty()) {
+            Ok(fd) => Some(File::from(fd)),
+            Err(Errno::NOENT) => None,
+            Err(error) => return Err(error).context("open native attempts directory"),
+        };
+        Ok(Self {
+            directory,
+            copies: vec![],
+        })
+    }
+
+    pub fn present(&self) -> bool {
+        self.directory.is_some()
+    }
+
+    // The directory can contain another app's files. Never glob, use a path
+    // from a request or follow an operator-supplied reconciliation path.
+    pub fn check(&mut self, run: &Run, step: usize, epoch: i64, nonce: String) -> Result<()> {
+        let Some(dir) = &self.directory else {
+            return Ok(());
+        };
+        let request = &run.request;
+        let Some(Step::Activity {
+            attempt_id,
+            invocation_id,
+            ..
+        }) = request.steps.get(step)
+        else {
+            anyhow::bail!("missing recorded activity")
+        };
+        // Build exactly one leaf from a hex nonce and a derived attempt ID.
+        ensure!(
+            nonce.len() == 32
+                && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                && run.name().len() <= 512
+                && invocation_id.len() <= 512,
+            "invalid attempt identity"
+        );
+        let run_id = if run.manual() {
+            ids::direct_run(&request.app_id, run.name())
+        } else {
+            ids::workflow_run(&request.app_id, run.name())
+        };
+        ensure!(
+            request.run_id == run_id && *attempt_id == ids::attempt(&run_id, invocation_id),
+            "attempt identity disagrees with its run"
+        );
+        let fence = format!("{epoch}:{attempt_id}:{nonce}");
+        let name = transcript_name(&fence);
+        match statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => return Ok(()),
+            entry => entry?,
+        };
+        self.copies.push(Transcript {
+            name,
+            attempt_id: attempt_id.clone(),
+            fence,
+            run_id,
+            revision: request.revision_id.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn finish(self, dry_run: bool) -> Result<usize> {
+        let Some(dir) = self.directory else {
+            return Ok(0);
+        };
+        for copy in &self.copies {
+            copy.verify(&dir, dry_run)
+                .context("cannot verify or clean a leftover attempt transcript")?;
+        }
+        if !dry_run && !self.copies.is_empty() {
+            dir.sync_all()?;
+        }
+        Ok(self.copies.len())
+    }
+}
+
+impl Transcript {
+    fn verify(&self, dir: &File, dry_run: bool) -> Result<()> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let name = self.name.as_str();
+        let file = File::from(openat(dir, name, flags, Mode::empty())?);
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.uid() == rustix::process::geteuid().as_raw(),
+            "expected an operator-owned, single-link transcript"
+        );
+        flock(&file, FlockOperation::NonBlockingLockExclusive).context("attempt still in use")?;
+        let frames = read_frames(file.try_clone()?)?;
+        let (start, rest) = frames.split_first().context("empty transcript")?;
+        ensure!(
+            start["runId"] == self.run_id
+                && start["revisionId"] == self.revision
+                && start["attemptId"] == self.attempt_id
+                && start["fencingToken"] == self.fence,
+            "transcript belongs to another attempt"
+        );
+        transcript::verify_evidence(start, rest)?;
+        if !dry_run {
+            let actual = fstat(&file)?;
+            let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            ensure!(
+                entry.st_dev == actual.st_dev
+                    && entry.st_ino == actual.st_ino
+                    && entry.st_nlink == 1,
+                "transcript changed during cleanup"
+            );
+            unlinkat(dir, name, AtFlags::empty())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Identity,
+        ledger::{Event, Ledger, McpCaller, identify},
+        native::{ATTEMPTS, manifest::Manifest, write_frame},
+    };
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+
+    fn app() -> Result<Manifest> {
+        identify(Identity {
+            app_id: "effects".into(),
+            revision_id: "revision".into(),
+        });
+        let step = |id| {
+            json!({
+                "id": id, "kind":"activity", "activity":"read", "input":{"kind":"workflow-input"}
+            })
+        };
+        let manifest = json!({
+            "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"effects"},
+            "activities":{"read":{"uncertainty":{"writerGroup":"files"}}},
+            "workflows":{
+                "two":{"steps":[step("first"), step("second")]},
+                "wait":{"steps":[{"kind":"signal","id":"yes"}]}
+            }
+        });
+        Manifest::parse(&manifest.to_string(), ["read"].into_iter())
+    }
+
+    fn leftover(dir: &Path, start: &Value) -> Result<PathBuf> {
+        let path = dir.join(transcript_name(start["fencingToken"].as_str().unwrap()));
+        let end = json!({
+            "protocol":"wharfie.activity", "protocolVersion":1, "type":"completed",
+            "attemptId":start["attemptId"], "sequence":1, "result":"secret"
+        });
+        let mut file = File::create(&path)?;
+        for frame in [start, &end] {
+            write_frame(&mut file, &serde_json::to_vec(frame)?)?;
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn prune_checks_every_attempt_and_retries_after_interrupted_cleanup() -> Result<()> {
+        let app = app()?;
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join(ATTEMPTS);
+        let mut db = Ledger::open(root.path(), true)?;
+        fs::create_dir(&dir)?;
+        let request = app.start_workflow("revision", "old", "two", json!("secret"))?;
+        let mut session = db.start("old", request.clone())?;
+        let mut files = Vec::new();
+        for time in [1, 3] {
+            let start = db.begin_attempt(&mut session, time)?;
+            files.push(leftover(&dir, &start)?);
+            db.commit(
+                &mut session,
+                Event::Completed {
+                    result: json!("secret"),
+                    logs: vec![],
+                },
+                time + 1,
+            )?;
+        }
+        let unrelated = dir.join("unrelated.frames");
+        fs::write(&unrelated, b"private")?;
+        let mut reader = Ledger::read_only(root.path())?;
+        assert_eq!(reader.prune(4, true)?["eligible"], 0);
+        let preview = reader.prune(5, true)?;
+        assert_eq!(preview["transcripts"], 2);
+        assert_eq!(preview["removed"], 0);
+        assert!(!preview.to_string().contains("secret"));
+        assert!(files.iter().all(|f| f.exists()));
+        assert!(!db.0.table_exists(Some("main"), "pruned_runs")?);
+        // A valid transcript reached through a symlink is not ours to unlink.
+        let elsewhere = root.path().join("saved");
+        fs::rename(&files[1], &elsewhere)?;
+        symlink(&elsewhere, &files[1])?;
+        assert!(db.prune(5, false).is_err());
+        assert!(files[1].is_symlink() && elsewhere.exists());
+        assert!(!files[0].exists());
+        assert_eq!(Ledger::inspect(root.path(), "old")?.output()?, "secret");
+        fs::remove_file(&files[1])?;
+        fs::rename(&elsewhere, &files[1])?;
+        let locked = File::open(&files[1])?;
+        super::super::guard::share(&locked);
+        assert!(db.prune(5, false).is_err());
+        drop(locked);
+        let receipt = db.prune(5, false)?;
+        assert_eq!(receipt["transcripts"], 1);
+        assert_eq!(receipt["removed"], 1);
+        assert!(!files[1].exists());
+        assert_eq!(fs::read(unrelated)?, b"private");
+        assert!(db.start("old", request.clone()).is_err());
+        assert!(db.enqueue("old", request).is_err());
+        assert_eq!(db.prune(5, false)?["removed"], 0);
+        db.0.execute_batch("DROP TRIGGER protect_pruned_runs;")?;
+        assert!(Ledger::open(root.path(), false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_preserves_open_and_uncertain_writers_and_delivery_decisions() -> Result<()> {
+        let app = app()?;
+        let root = tempfile::tempdir()?;
+        let mut db = Ledger::open(root.path(), true)?;
+        let request = |name| app.start_activity("revision", name, "read", Value::Null);
+        let mut failed = db.start("failed", request("failed")?)?;
+        db.begin_attempt(&mut failed, 1)?;
+        let log = serde_json::from_value(json!({"level":"info","message":"secret","fields":{}}))?;
+        db.commit(
+            &mut failed,
+            Event::Failed {
+                error: json!("secret"),
+                logs: vec![log],
+            },
+            2,
+        )?;
+        let mut session = db.start("unknown", request("unknown")?)?;
+        let frame = db.begin_attempt(&mut session, 1)?;
+        assert!(db.prune(3, false).is_err());
+        db.abandon(&mut session, 2)?;
+        let dir = root.path().join(ATTEMPTS);
+        fs::create_dir(&dir)?;
+        let evidence = leftover(&dir, &frame)?;
+        db.enqueue("ready", request("ready")?)?;
+        for name in ["accepted", "waiting"] {
+            db.enqueue(
+                name,
+                app.start_workflow("revision", name, "wait", Value::Null)?,
+            )?;
+        }
+        db.signal("accepted", "yes", "delivery", Value::Null)?;
+        let mut mcp = app.start_workflow("revision", "mcp-call", "two", Value::Null)?;
+        mcp.mcp_caller = Some(McpCaller::new("tool", json!({"client":"secret"}))?);
+        db.enqueue("mcp-call", mcp.clone())?;
+        db.cancel("mcp-call", "stop")?;
+        let report = db.prune(u64::MAX, false)?;
+        assert_eq!(report["byStatus"], json!({"FAILED":1, "CANCELLED":1}));
+        assert_eq!(report["logs"], 1);
+        assert!(!report.to_string().contains("secret"));
+        assert!(evidence.exists());
+        assert_eq!(
+            Ledger::inspect(root.path(), "unknown")?.summary()["holdsWriterGroup"],
+            true
+        );
+        assert_eq!(
+            db.signal("accepted", "yes", "delivery", Value::Null)?["reused"],
+            true
+        );
+        assert!(
+            db.signal("waiting", "yes", "delivery", Value::Null)
+                .is_err()
+        );
+        assert!(db.cancel("mcp-call", "stop").is_err());
+        assert!(db.enqueue("mcp-call", mcp).is_err());
+        for table in ["mcp_starts", "mcp_client_metadata", "cancellations"] {
+            let count: usize =
+                db.0.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_preview_never_creates_or_migrates_a_store() -> Result<()> {
+        let _app = app()?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("absent");
+        assert!(Ledger::read_only(&path).is_err());
+        assert!(!path.exists());
+        let db = Ledger::open(&path, true)?;
+        db.0.execute_batch("DROP TABLE writers; DROP TABLE cancellations; BEGIN IMMEDIATE;")?;
+        let report = Ledger::read_only(&path)?.prune(100, true)?;
+        assert_eq!(report["eligible"], 0);
+        for name in ["pruned_runs", "writers", "cancellations"] {
+            assert!(!db.0.table_exists(Some("main"), name)?);
+        }
+        assert!(!path.join(ATTEMPTS).exists());
+        Ok(())
+    }
+}

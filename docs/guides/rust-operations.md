@@ -30,7 +30,8 @@ JSON` to invoke one activity.
   `output`. For scripts, put `--result-only` after `--name NAME` and before
   `--`, `--workflow` or `--activity`. On completion, stdout contains just
   one newline-terminated JSON value, including strings, numbers, booleans or
-  `null`. Repeating the same named request returns the recorded value. You
+  `null`. Repeating the same named request returns the recorded value
+  [until you prune it](#prune-old-runs). You
   can switch formats on replay. Failed, cancelled or uncertain runs exit
   nonzero with empty stdout and diagnostics on stderr.
 - `start --name NAME -- ARG...` queues a workflow. It also accepts `--workflow
@@ -305,6 +306,47 @@ transaction the worker records `RETIRED_UNKNOWN` with request ID
 result is never inferred. A cancelled attempt, an interruption with no
 budget left or a run with managed effects gets no automatic recovery.
 Resolve remaining uncertainty as below.
+
+## Prune old runs
+
+History stays until you explicitly prune it. With the selected executable,
+preview the change, then stop the worker or foreground run and check for
+`IDLE` before applying it. Back up first if you may need the results.
+
+```sh
+"$app" wharfie prune --older-than 30d --dry-run
+"$app" wharfie worker-status
+"$app" wharfie prune --older-than 30d
+```
+
+Use a positive whole number of 24-hour days. Each invocation computes its
+own cutoff (`beforeUnixMs`). It selects `COMPLETED`, `FAILED` and `CANCELLED`
+runs across revisions whose final event is **strictly before** that time.
+The JSON receipt gives `scanned`, `eligible`, `removed` (zero in a dry run),
+counts by status, event, log and loose transcript counts for the selection,
+and up to 20 names. A preview needs an existing store and doesn't create or
+migrate one. Both commands verify retained history; allow time for a full
+scan and space for the SQLite transaction.
+
+Pruning keeps open runs, `UNCERTAIN` runs, retirement decisions, each
+schedule's latest calendar occurrence, every login run and the last attempt
+of each runtime job (even a removed one). It also keeps webhook runs and
+runs with signal receipts, including rejections, so deliveries still replay
+or conflict on older binaries. Schedule cursors and application data stay
+in place.
+
+For each removed run the store keeps the **name permanently reserved**,
+including through backup, restore and revision rollback. You can no longer
+inspect, cancel or replay that run. Its request, results, logs, caller data
+and recorded transcripts are deleted. SQLite reuses space; the file need
+not shrink. This isn't secure erasure.
+
+Normal commits already remove loose transcripts. Prune checks only matching
+native `.frames` files in the private `rust-demo/attempts` directory. Keep
+that directory stable. It never cleans arbitrary evidence paths or scratch
+files. A busy or unverifiable copy stops the operation. If interrupted,
+retry: duplicate files may already be gone, but the ledger keeps the run
+until cleanup succeeds and the transaction commits.
 
 ## Upgrade or roll back
 

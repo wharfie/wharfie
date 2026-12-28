@@ -411,6 +411,7 @@ fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Resul
             .is_err()
     );
     new.abandon(&mut replacement, crate::now_ms()?)?;
+    assert_eq!(new.prune(u64::MAX, false)?["removed"], 0);
     let result = new.reconcile("test", "close", super::Resolution::Effect("save".into()))?;
     assert_eq!(result["run"]["effects"][0]["status"], "NOT_APPLIED");
     let intent = &session.run.effects[0].intent;

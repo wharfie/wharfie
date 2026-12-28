@@ -293,6 +293,16 @@ pub(crate) fn scan_runs(
     authority: &AuthoritySnapshot,
     now_ms: u64,
 ) -> Result<RunScan> {
+    visit_runs(tx, app_id, authority, now_ms, |_| Ok(()))
+}
+
+pub(super) fn visit_runs(
+    tx: &Connection,
+    app_id: &str,
+    authority: &AuthoritySnapshot,
+    now_ms: u64,
+    mut visit: impl FnMut(&Run) -> Result<()>,
+) -> Result<RunScan> {
     let mut stmt = tx.prepare("SELECT name FROM runs ORDER BY name ASC")?;
     let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut scan = RunScan {
@@ -323,6 +333,7 @@ pub(crate) fn scan_runs(
     for name in names {
         let name = name?;
         let run = load_for_app(tx, &name, app_id)?.context("run vanished during scan")?;
+        visit(&run)?;
         scan.total += 1;
         *scan
             .by_revision
