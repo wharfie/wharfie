@@ -168,7 +168,15 @@ general infrastructure-as-code system.
 
 ### Recovering an interrupted first apply
 
-Keep the original data root and credentials. On AWS, a first EC2 launch
+Keep the original data root and deployment journal. If AWS operator credentials
+expire during provisioning, renew them through the normal AWS credential chain
+and repeat the same `deployment apply`. The operation checks the original
+account, partition and region before resuming. It reconciles the recorded
+intent against provider inventory before considering another launch. On
+Hetzner, the original `HCLOUD_TOKEN` is required; the preview refuses a
+changed token.
+
+On AWS, a first EC2 launch
 refused for a recognized quota or permission error (for example
 `VcpuLimitExceeded`) reports that code after Wharfie checks for an instance
 and disk. Fix the cause and repeat `deployment apply`, or run

@@ -7,6 +7,8 @@ import { createApplicationRevision } from '../../../../src/core/runtime/applicat
 import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
 import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
 import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
+import { createAwsSingleNodeOperationAuthorityFactory } from '../../../../src/core/runtime/providers/aws/operation-authority.js';
+import { createAwsSingleNodeApplyCoordinator } from '../../../../src/core/runtime/providers/aws/single-node-apply.js';
 import {
   createAwsProvisionedResourceRecord,
   createAwsProvisioningMutationAttempt,
@@ -62,6 +64,11 @@ import {
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
 } from '../../../../src/core/runtime/single-node-deployment-intent.js';
+import {
+  activationEvidence,
+  HOST_FINGERPRINT,
+  PUBLIC_IPV4,
+} from './activation-evidence.js';
 
 const REGION = 'us-east-2';
 const ACCOUNT_ID = '123456789012';
@@ -79,7 +86,6 @@ const INSTANCE_ID = 'i-0123456789abcdef0';
 const RESPONSE_INSTANCE_ID = 'i-1123456789abcdef0';
 const VOLUME_ID = 'vol-0123456789abcdef0';
 const NETWORK_INTERFACE_ID = 'eni-0123456789abcdef0';
-const PUBLIC_IPV4 = '203.0.113.40';
 const KEY = Buffer.concat([
   Buffer.from('\0\0\0\x0bssh-ed25519\0\0\0\x20'),
   Buffer.alloc(32, 17),
@@ -111,7 +117,7 @@ let identities;
 
 beforeAll(async () => {
   plan = await resolveAwsSingleNodePlan({
-    desired: makeDesired(),
+    desired: createSingleNodeDeploymentDesired(makeApplyInput()),
     providerScope: createAwsProviderScope({
       partition: 'aws',
       accountId: ACCOUNT_ID,
@@ -170,7 +176,7 @@ function makeProvisioningIntent(bytes) {
   });
 }
 
-function makeDesired() {
+function makeApplyInput() {
   const revision = createApplicationRevision({
     contract: {
       schemaVersion: 4,
@@ -240,7 +246,7 @@ function makeDesired() {
     },
     provider: { kind: 'aws', region: REGION },
   });
-  return createSingleNodeDeploymentDesired({
+  return {
     intent,
     revision,
     artifactRecord,
@@ -249,7 +255,7 @@ function makeDesired() {
       byteDigest: artifactRecord.byteDigest,
       size: artifactRecord.size,
     },
-  });
+  };
 }
 
 function networkAclResponse() {
@@ -931,6 +937,182 @@ function verificationInput(harness, overrides = {}) {
     ...overrides,
   };
 }
+
+describe('AWS operator credentials during apply', () => {
+  it('rotates in flight, then resumes an expired launch readback only in the original scope', async () => {
+    const harness = makeHarness();
+    const providerScope = plan.providerSpec.providerScope;
+    let session = 'initial';
+    const expired = jest.fn();
+    /** @type {string[]} */
+    const calls = [];
+    const open = createAwsSingleNodeOperationAuthorityFactory({
+      createCredentialProvider: () => async () => {
+        if (session === 'expired') {
+          expired();
+          throw Object.assign(new Error('synthetic-operator-expired'), {
+            name: 'ExpiredToken',
+          });
+        }
+        return {
+          accessKeyId: `synthetic-operator-${session}`,
+          secretAccessKey: 'synthetic-operator-secret',
+          sessionToken: `synthetic-operator-token-${session}`,
+        };
+      },
+      createStsClient: (
+        /** @type {Record<string, any>} */ { credentials },
+      ) => ({
+        async getCallerIdentity() {
+          const { accessKeyId } = await credentials();
+          calls.push(`sts:${accessKeyId}`);
+          const Account =
+            accessKeyId === 'synthetic-operator-foreign'
+              ? '210987654321'
+              : ACCOUNT_ID;
+          return {
+            Account,
+            Arn: `arn:aws:sts::${Account}:assumed-role/operator/test`,
+          };
+        },
+        close: async () => {},
+      }),
+      createEc2Client: (
+        /** @type {Record<string, any>} */ { credentials },
+      ) => ({
+        ...Object.fromEntries(
+          Object.entries(harness.api).map(([method, invoke]) => [
+            method,
+            async (/** @type {unknown} */ input) => {
+              const { accessKeyId } = await credentials();
+              calls.push(`${method}:${accessKeyId}`);
+              const result = await Reflect.apply(invoke, undefined, [input]);
+              if (method === 'createSecurityGroup') session = 'rotated';
+              if (method === 'runInstances') {
+                // EC2 committed the instance and disk but the reply was lost.
+                session = 'expired';
+                throw new Error('synthetic-operator-lost-response');
+              }
+              return result;
+            },
+          ]),
+        ),
+        deleteSecurityGroup: jest.fn(),
+        terminateInstances: jest.fn(),
+        deleteVolume: jest.fn(),
+        close: async () => {},
+      }),
+    });
+    const clock = makeTestConverger(() => {
+      clock.setTime(AWS_SINGLE_NODE_PROVISIONING_DEADLINE_MS);
+    });
+    /** @type {Readonly<Record<string, any>>|null} */
+    let journal = null;
+    const coordinator = createAwsSingleNodeApplyCoordinator({
+      acquireOperationLock: async () => async () => {},
+      createReadAuthority: async () => ({
+        schemaVersion: 1,
+        kind: 'awsSingleNodeReadAuthority',
+        providerScope,
+        api: {
+          ...makePlanApi(),
+          describeInstanceAttribute: harness.api.describeInstanceAttribute,
+          describeInstanceCreditSpecifications:
+            harness.api.describeInstanceCreditSpecifications,
+        },
+        resolveScope: async () => providerScope,
+        close: async () => {},
+      }),
+      createOperationAuthority: open,
+      resolvePlan: resolveAwsSingleNodePlan,
+      createJournalStore: () => ({
+        prepareStorage: async () => {},
+        read: async () => journal,
+        initialize: async (/** @type {unknown} */ value) => {
+          expect(journal).toBeNull();
+          journal = createSingleNodeDeploymentJournal(value);
+          return journal;
+        },
+        commit: async (/** @type {Record<string, any>} */ request) => {
+          expect(request.expectedJournalId).toBe(journal?.journalId);
+          journal = validateSingleNodeDeploymentJournalSuccessor(
+            journal,
+            request.next,
+          );
+          return journal;
+        },
+      }),
+      ensureSshIdentity: async () => SSH_IDENTITY,
+      convergeProvisioning: clock.converger.converge,
+      verifyProvisioning: clock.converger.verify,
+      enrollSshHost: async () => ({
+        address: PUBLIC_IPV4,
+        algorithm: 'ssh-ed25519',
+        fingerprint: HOST_FINGERPRINT,
+      }),
+      activate: async () =>
+        activationEvidence(plan.desired, INCARNATION_ID, SSH_IDENTITY),
+      randomBytes: () => Buffer.alloc(32, 51),
+      wait: async () => {},
+    });
+    const apply = () =>
+      coordinator.apply({
+        ...makeApplyInput(),
+        dataRoot: '/fixture',
+        artifactPath: '/fixture/app',
+      });
+
+    await expect(apply()).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_PROVISIONING_TIMEOUT',
+      stage: 'instance',
+    });
+    expect(expired).toHaveBeenCalled();
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        'createSecurityGroup:synthetic-operator-initial',
+        'sts:synthetic-operator-rotated',
+        'runInstances:synthetic-operator-rotated',
+      ]),
+    );
+    const interrupted = journal;
+    expect(interrupted).toMatchObject({ phase: 'provisioning' });
+    for (const role of ['instance', 'rootVolume']) {
+      expect(
+        getSingleNodeDeploymentMutationAttempt(interrupted, role),
+      ).toMatchObject({ state: 'prepared' });
+    }
+    session = 'foreign';
+    await expect(apply()).rejects.toThrow(
+      'do not match durable provider scope',
+    );
+    expect(journal).toBe(interrupted);
+    expect(calls.filter((call) => call.endsWith('-foreign'))).toEqual([
+      'sts:synthetic-operator-foreign',
+      'sts:synthetic-operator-foreign',
+    ]);
+
+    session = 'renewed';
+    const result = await apply();
+    expect(result).toMatchObject({
+      status: 'active',
+      incarnationId: INCARNATION_ID,
+    });
+    expect(calls).toContain('describeInstances:synthetic-operator-renewed');
+    expect(
+      getSingleNodeDeploymentProvisioningRecoveryState(journal)
+        .storedResourceIds,
+    ).toEqual(allIds());
+    expect(harness.api.createSecurityGroup).toHaveBeenCalledTimes(1);
+    expect(harness.api.authorizeSecurityGroupIngress).toHaveBeenCalledTimes(1);
+    expect(harness.api.runInstances).toHaveBeenCalledTimes(1);
+    expect(harness.api.runInstances.mock.calls[0][0].ClientToken).toBe(
+      createAwsSingleNodeRunInstancesClientToken(provisioningIntent),
+    );
+    expect(
+      JSON.stringify({ interrupted, journal, result, events: harness.events }),
+    ).not.toContain('synthetic-operator');
+  });
+});
 
 describe('AWS single-node provisioning convergence', () => {
   it('releases a first refusal only after both slots read back empty', async () => {

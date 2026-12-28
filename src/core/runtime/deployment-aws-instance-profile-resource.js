@@ -32,6 +32,7 @@ import {
   AwsIamEvidenceUnknownError,
   isAwsIamErrorNamed,
 } from './deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from './deployment-aws-iam-retry.js';
 import { validateDeploymentHead } from './deployment-head.js';
 import { validateDeploymentPlanContext } from './deployment-plan.js';
 import { validateDeploymentProfile } from './deployment-profile.js';
@@ -174,12 +175,6 @@ function deletionMayStillConverge(error) {
     isAwsIamErrorNamed(error, 'ConcurrentModification') ||
     isAwsIamErrorNamed(error, 'ConcurrentModificationException')
   );
-}
-
-/** @param {number} attempt @returns {Promise<void>} */
-async function defaultWaitForRetry(attempt) {
-  const delay = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 30_000);
-  await new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 /** @param {Readonly<Record<string, any>>} authority @returns {Readonly<Record<string, string>>} */
@@ -454,35 +449,13 @@ export function createAwsSingleNodeInstanceProfileResource(options) {
     options.providerScope,
     'awsSingleNodeInstanceProfile providerScope',
   );
-  const maxAttempts =
-    options.maxAttempts ??
-    AWS_SINGLE_NODE_INSTANCE_PROFILE_DEFAULT_MAX_ATTEMPTS;
-  if (
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1 ||
-    maxAttempts > AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_ATTEMPTS
-  ) {
-    throw new TypeError(
-      `awsSingleNodeInstanceProfile maxAttempts must be an integer from 1 through ${AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_ATTEMPTS}.`,
-    );
-  }
-  const waitForRetry = options.waitForRetry ?? defaultWaitForRetry;
-  if (typeof waitForRetry !== 'function') {
-    throw new TypeError(
-      'awsSingleNodeInstanceProfile waitForRetry must be a function.',
-    );
-  }
+  const readWithRetry = createAwsIamReadPolicy(
+    options,
+    RESOURCE_KEY,
+    'awsSingleNodeInstanceProfile',
+  );
   /** One crossed IAM create boundary cannot be replayed in this process. */
   const attemptedEffects = new Set();
-
-  /** @param {number} attempt @returns {Promise<void>} */
-  async function wait(attempt) {
-    try {
-      await waitForRetry(attempt);
-    } catch {
-      throw new AwsSingleNodeInstanceProfileResourceUnknownError();
-    }
-  }
 
   /** @param {Readonly<Record<string, any>>} authority @returns {string} */
   function effectKey(authority) {
@@ -674,7 +647,11 @@ export function createAwsSingleNodeInstanceProfileResource(options) {
         // lost response advances through exact ownership readback first; only
         // an unreadable provider state is surfaced as unknown.
         try {
-          await readExactProfile(authority);
+          await readWithRetry(
+            'recover',
+            () => readExactProfile(authority),
+            (profile) => profile !== null,
+          );
         } catch (readError) {
           if (
             readError instanceof AwsIamEvidenceConflictError ||
@@ -707,7 +684,11 @@ export function createAwsSingleNodeInstanceProfileResource(options) {
     // A successful response, EntityAlreadyExists, and transport response loss
     // all advance exclusively through exact deterministic-name/tag readback.
     try {
-      await readExactProfile(authority);
+      await readWithRetry(
+        'recover',
+        () => readExactProfile(authority),
+        (profile) => profile === null,
+      );
     } catch (error) {
       if (error instanceof AwsIamEvidenceConflictError) {
         throw new AwsSingleNodeInstanceProfileResourceConflictError();
@@ -725,58 +706,56 @@ export function createAwsSingleNodeInstanceProfileResource(options) {
   /** @param {unknown} value @returns {Promise<{status: 'converged', binding: Readonly<Record<string, any>>|null}|{status: 'not-converged'}|{status: 'blocked'}>} */
   async function verifySettlement(value) {
     const authority = validateActionContext(value, providerScope);
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const instanceProfile = await readExactProfile(authority);
-        if (instanceProfile !== null) {
-          if (authority.action.action === 'delete') {
-            return Object.freeze({ status: 'not-converged' });
-          }
-          const binding =
-            authority.priorBinding ??
-            createDeploymentResourceBinding({
-              schemaVersion: 2,
-              kind: 'deploymentResourceBinding',
-              deploymentInstanceId: authority.plan.deploymentInstanceId,
-              incarnationId: authority.plan.incarnationId,
-              resourceKey: authority.action.resourceKey,
-              capability: authority.action.capability,
-              role: authority.action.role,
-              management: 'managed',
-              ownershipMode: authority.action.ownershipMode,
-              onDestroy: authority.action.onDestroy,
-              dependencyBindings: [],
-              providerType: PROVIDER_TYPE,
-              providerResourceId: instanceProfile.InstanceProfileId,
-              providerScopeId: providerScope.providerScopeId,
-              ownershipNonce: authority.ownershipNonce,
-              createdByActionId: authority.action.actionId,
-            });
-          return deepFreeze({ status: 'converged', binding });
-        }
+    const deleting = authority.action.action === 'delete';
+    try {
+      const { value: instanceProfile } = await readWithRetry(
+        'settle',
+        () => readExactProfile(authority),
+        (profile) => (deleting ? profile !== null : profile === null),
+      );
+      if (instanceProfile !== null) {
         if (authority.action.action === 'delete') {
-          return deepFreeze({ status: 'converged', binding: null });
-        }
-      } catch (error) {
-        if (error instanceof AwsIamEvidenceConflictError) {
-          return Object.freeze({ status: 'blocked' });
-        }
-        if (
-          !(error instanceof AwsIamEvidenceUnknownError) &&
-          !(error instanceof AwsIamEvidenceTransientError)
-        ) {
-          throw error;
-        }
-        if (attempt === maxAttempts) {
-          if (error instanceof AwsIamEvidenceUnknownError) {
-            throw new AwsSingleNodeInstanceProfileResourceUnknownError();
-          }
           return Object.freeze({ status: 'not-converged' });
         }
-        await wait(attempt);
-        continue;
+        const binding =
+          authority.priorBinding ??
+          createDeploymentResourceBinding({
+            schemaVersion: 2,
+            kind: 'deploymentResourceBinding',
+            deploymentInstanceId: authority.plan.deploymentInstanceId,
+            incarnationId: authority.plan.incarnationId,
+            resourceKey: authority.action.resourceKey,
+            capability: authority.action.capability,
+            role: authority.action.role,
+            management: 'managed',
+            ownershipMode: authority.action.ownershipMode,
+            onDestroy: authority.action.onDestroy,
+            dependencyBindings: [],
+            providerType: PROVIDER_TYPE,
+            providerResourceId: instanceProfile.InstanceProfileId,
+            providerScopeId: providerScope.providerScopeId,
+            ownershipNonce: authority.ownershipNonce,
+            createdByActionId: authority.action.actionId,
+          });
+        return deepFreeze({ status: 'converged', binding });
       }
-      if (attempt < maxAttempts) await wait(attempt);
+      if (authority.action.action === 'delete') {
+        return deepFreeze({ status: 'converged', binding: null });
+      }
+    } catch (error) {
+      if (error instanceof AwsIamEvidenceConflictError) {
+        return Object.freeze({ status: 'blocked' });
+      }
+      if (
+        !(error instanceof AwsIamEvidenceUnknownError) &&
+        !(error instanceof AwsIamEvidenceTransientError)
+      ) {
+        throw error;
+      }
+      if (error instanceof AwsIamEvidenceUnknownError) {
+        throw new AwsSingleNodeInstanceProfileResourceUnknownError();
+      }
+      return Object.freeze({ status: 'not-converged' });
     }
     return authority.action.action === 'noop'
       ? Object.freeze({ status: 'blocked' })

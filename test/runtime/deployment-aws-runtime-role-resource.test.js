@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { captureIamRetries } from './fixtures/iam-retries.js';
 
 import {
   createCanonicalJsonSha256Id,
@@ -624,9 +625,21 @@ describe('AWS single-node runtime role create and recovery', () => {
       waitForRetry,
     });
 
-    await expect(
-      resource.verifySettlement(fixture.context),
-    ).resolves.toMatchObject({ status: 'converged' });
+    const events = await captureIamRetries(async () => {
+      await expect(
+        resource.verifySettlement(fixture.context),
+      ).resolves.toMatchObject({ status: 'converged' });
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        resourceKey: 'runtime-role',
+        phase: 'settle',
+        reason: 'transient',
+        outcome: 'retry',
+        attempt: 1,
+        maxAttempts: 2,
+      }),
+    ]);
     expect(waitForRetry).toHaveBeenCalledTimes(1);
     expect(client.createRole).not.toHaveBeenCalled();
   });

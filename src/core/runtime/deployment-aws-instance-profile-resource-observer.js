@@ -7,6 +7,7 @@ import {
   AwsIamEvidenceUnknownError,
   isAwsIamErrorNamed,
 } from './deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from './deployment-aws-iam-retry.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_PROFILE_DEFAULT_MAX_ATTEMPTS,
   AWS_SINGLE_NODE_INSTANCE_PROFILE_INSTANCE_PAGE_SIZE,
@@ -137,12 +138,6 @@ function instanceProfileNotFound(error) {
     isAwsIamErrorNamed(error, 'NoSuchEntity') ||
     isAwsIamErrorNamed(error, 'NoSuchEntityException')
   );
-}
-
-/** @param {number} attempt @returns {Promise<void>} */
-async function defaultWaitForRetry(attempt) {
-  const delay = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 30_000);
-  await new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 /** @param {Readonly<Record<string, any>>} authority @returns {Readonly<Record<string, string>>} */
@@ -410,36 +405,11 @@ export function createAwsSingleNodeInstanceProfileResourceObserver(options) {
     options.providerScope,
     'awsSingleNodeInstanceProfileResourceObserver providerScope',
   );
-  const maxAttempts = Object.hasOwn(options, 'maxAttempts')
-    ? options.maxAttempts
-    : AWS_SINGLE_NODE_INSTANCE_PROFILE_DEFAULT_MAX_ATTEMPTS;
-  if (
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1 ||
-    maxAttempts > AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_ATTEMPTS
-  ) {
-    throw new TypeError(
-      `awsSingleNodeInstanceProfileResourceObserver maxAttempts must be an integer from 1 through ${AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_ATTEMPTS}.`,
-    );
-  }
-  const waitForRetry = Object.hasOwn(options, 'waitForRetry')
-    ? options.waitForRetry
-    : defaultWaitForRetry;
-  if (typeof waitForRetry !== 'function') {
-    throw new TypeError(
-      'awsSingleNodeInstanceProfileResourceObserver waitForRetry must be a function.',
-    );
-  }
-
-  /** @param {number} attempt @returns {Promise<boolean>} */
-  async function wait(attempt) {
-    try {
-      await waitForRetry(attempt);
-      return true;
-    } catch {
-      return false;
-    }
-  }
+  const readWithRetry = createAwsIamReadPolicy(
+    options,
+    RESOURCE_KEY,
+    'awsSingleNodeInstanceProfileResourceObserver',
+  );
 
   /** @param {string} instanceProfileName @param {Readonly<Array<Readonly<{Key: string, Value: string}>>>} expectedTags @param {boolean} allowIncomplete @returns {Promise<void>} */
   async function readExactTags(
@@ -589,95 +559,87 @@ export function createAwsSingleNodeInstanceProfileResourceObserver(options) {
             })
           : null;
 
-    let allAttemptsCleanAbsent = true;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    /** @returns {Promise<Readonly<Record<string, any>>|null>} */
+    async function observeAttempt() {
       let response;
       try {
-        try {
-          response = await client.getInstanceProfile(
-            deepFreeze({ InstanceProfileName: instanceProfileName }),
-          );
-        } catch (error) {
-          if (instanceProfileNotFound(error)) {
-            if (attempt === maxAttempts) {
-              return binding === null &&
-                !isCurrentCreate &&
-                allAttemptsCleanAbsent
-                ? absentObservation()
-                : unknownObservation();
-            }
-            if (!(await wait(attempt))) return unknownObservation();
-            continue;
-          }
-          throw new AwsIamEvidenceUnknownError();
-        }
-        allAttemptsCleanAbsent = false;
-        const candidateId =
-          decodeAwsSingleNodeInstanceProfileCandidateId(response);
-        let instanceProfile;
-        try {
-          instanceProfile = decodeAwsSingleNodeInstanceProfileResponse(
-            response,
-            {
-              providerScope,
-              instanceProfileName,
-              expectedInstanceProfileId: binding?.providerResourceId ?? null,
-            },
-          );
-        } catch (error) {
-          if (error instanceof AwsIamEvidenceConflictError) {
-            return conflictObservation(
-              binding?.providerResourceId ?? candidateId,
-            );
-          }
-          throw error;
-        }
-
-        if (binding === null && !isCurrentCreate) {
-          return conflictObservation(candidateId);
-        }
-        if (expectedTags === null) {
-          throw new AwsSingleNodeInstanceProfileResourceObserverAuthorityError();
-        }
-        try {
-          await readExactTags(
-            instanceProfileName,
-            expectedTags,
-            isCurrentCreate || isCurrentDelete,
-          );
-          if (isCurrentDelete) {
-            if (instanceProfile.Roles.length !== 0) {
-              return conflictObservation(candidateId);
-            }
-            await assertNoCurrentRegionInstanceUse(instanceProfile);
-          }
-        } catch (error) {
-          if (error instanceof AwsIamEvidenceConflictError) {
-            return conflictObservation(candidateId);
-          }
-          throw error;
-        }
-        const actual = decodeAwsSingleNodeInstanceProfileActualState(
-          instanceProfile,
-          identityAuthority,
-        );
-        return verifiedObservation(
-          actual.providerResourceId,
-          actual.observedDigest,
+        response = await client.getInstanceProfile(
+          deepFreeze({ InstanceProfileName: instanceProfileName }),
         );
       } catch (error) {
-        allAttemptsCleanAbsent = false;
-        if (
-          !(error instanceof AwsIamEvidenceUnknownError) &&
-          !(error instanceof AwsIamEvidenceTransientError)
-        ) {
-          throw error;
-        }
-        if (attempt === maxAttempts) return unknownObservation();
-        if (!(await wait(attempt))) return unknownObservation();
+        if (instanceProfileNotFound(error)) return null;
+        throw new AwsIamEvidenceUnknownError();
       }
+      const candidateId =
+        decodeAwsSingleNodeInstanceProfileCandidateId(response);
+      let instanceProfile;
+      try {
+        instanceProfile = decodeAwsSingleNodeInstanceProfileResponse(response, {
+          providerScope,
+          instanceProfileName,
+          expectedInstanceProfileId: binding?.providerResourceId ?? null,
+        });
+      } catch (error) {
+        if (error instanceof AwsIamEvidenceConflictError) {
+          return conflictObservation(
+            binding?.providerResourceId ?? candidateId,
+          );
+        }
+        throw error;
+      }
+
+      if (binding === null && !isCurrentCreate) {
+        return conflictObservation(candidateId);
+      }
+      if (expectedTags === null) {
+        throw new AwsSingleNodeInstanceProfileResourceObserverAuthorityError();
+      }
+      try {
+        await readExactTags(
+          instanceProfileName,
+          expectedTags,
+          isCurrentCreate || isCurrentDelete,
+        );
+        if (isCurrentDelete) {
+          if (instanceProfile.Roles.length !== 0) {
+            return conflictObservation(candidateId);
+          }
+          await assertNoCurrentRegionInstanceUse(instanceProfile);
+        }
+      } catch (error) {
+        if (error instanceof AwsIamEvidenceConflictError) {
+          return conflictObservation(candidateId);
+        }
+        throw error;
+      }
+      const actual = decodeAwsSingleNodeInstanceProfileActualState(
+        instanceProfile,
+        identityAuthority,
+      );
+      return verifiedObservation(
+        actual.providerResourceId,
+        actual.observedDigest,
+      );
     }
-    return unknownObservation();
+    try {
+      const { value: result, clean } = await readWithRetry(
+        'observe',
+        observeAttempt,
+        (sample) => sample === null,
+      );
+      if (result !== null) return result;
+      return binding === null && !isCurrentCreate && clean
+        ? absentObservation()
+        : unknownObservation();
+    } catch (error) {
+      if (
+        !(error instanceof AwsIamEvidenceUnknownError) &&
+        !(error instanceof AwsIamEvidenceTransientError)
+      ) {
+        throw error;
+      }
+      return unknownObservation();
+    }
   }
 
   return Object.freeze({ observe });
