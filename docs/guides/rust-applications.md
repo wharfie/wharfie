@@ -451,11 +451,12 @@ Enable `mcp` on the resident dependency in your app's `Cargo.toml`:
 wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["mcp"] }
 ```
 
-Add an `mcp.tools` object to your embedded manifest. Each tool names one
-declared `activity` or `workflow`. The client sees only the tool names,
+Add an `mcp.tools` object to your embedded manifest. Each tool selects one
+`activity`, `workflow` or [in-process handler](#share-state-between-tool-calls).
+The client sees only the tool names,
 descriptions and input schemas. The declarations are part of the app revision.
 The [greetings example](../../sdk/rust/resident/examples/mcp-greetings.rs)
-shows both kinds of tool. Build it from `sdk/rust`:
+shows all three. Build it from `sdk/rust`:
 
 ```sh
 cargo build --locked --release -p wharfie-resident --features mcp --example mcp-greetings
@@ -476,13 +477,15 @@ absolute paths. For example:
 }
 ```
 
-Call either tool with `{"name":"Ada"}`:
+Call any of these tools with `{"name":"Ada"}`:
 
 - `hello` runs `greet` in a supervised process and returns
   `{"message":"Hello, Ada!"}`. Immediate activities need no data root,
   create no durable run and have no managed effects. Use `ctx.checkpoint()`
   to respond to cancellation or a disconnected client. Use a workflow for
   activities that declare a writer group.
+- `counted-hello` runs in the server. It returns the greeting, its `number`
+  in this process and how many other calls to this handler are active.
 - `queue-hello` admits `save-greeting` to the local queue and returns a
   redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools and
   [run a worker with the same executable](rust-operations.md#follow-a-workflow-started-by-mcp).
@@ -515,6 +518,57 @@ negotiates `2024-10-07`, `2024-11-05`, `2025-06-18` and `2025-11-25`. For other
 versions, including `2025-03-26` (which requires batch support), it offers
 `2025-11-25`.
 
+### Share state between tool calls
+
+Keep `activity` for a fresh, supervised process on every call. For trusted,
+read-only code that needs to reuse a connection pool, join an ongoing fetch
+or keep a loaded index, register a separate handler by **public tool name**:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+use wharfie_app::{ActivityError, App};
+
+let counter = AtomicUsize::new(0);
+let app = App::new().mcp_tool("count", move |_: serde_json::Value, ctx| {
+    ctx.checkpoint()?;
+    Ok::<_, ActivityError>(counter.fetch_add(1, Ordering::Relaxed) + 1)
+});
+```
+
+Declare the matching entry under `mcp.tools`:
+
+```json
+{
+  "count": {
+    "description": "Count calls to this tool since the server started.",
+    "inputSchema": { "type": "object", "additionalProperties": false },
+    "inProcess": true
+  }
+}
+```
+
+Both opt-ins are required. The resident checks that the names match before
+serving. The handler is a synchronous `Fn + Send + Sync + 'static`. Capture
+state in the closure; use `Arc` to share it across handlers or with your own
+bounded background work. Initialize expensive resources lazily: `main` also
+runs for the CLI, worker and activity children. Shared state lasts only for
+this server process, across both protocol versions and potentially **across
+projects**. Use separate processes for different trust domains.
+
+`McpContext` provides cancellation and the same filtered caller metadata.
+Check `ctx.checkpoint()?` between bounded operations. Cancellation and EOF
+suppress the reply; a call keeps its slot until it returns. There is no way
+to kill just one handler: ignoring cancellation can stall shutdown. Work
+you start after handing off to a background thread can outlive a reply;
+limit and stop it yourself. It has no durability or guaranteed completion.
+
+**Trust the handler as much as the server.** It shares memory, environment,
+working directory and OS permissions. An uncaught handler panic or a crash
+ends the session for everyone. The server reserves stdin and stdout; keep
+private data out of stderr and successful results. In-process tools are not
+activities: no managed effects, writer groups, job admission or run history.
+Use a workflow for durable work.
+
 ### Choose public failures and client context
 
 Neither option appears in `tools/list`. For example, declare this tool:
@@ -536,11 +590,12 @@ An immediate activity returning `Err(ActivityError::new("no-snapshot", ...))`
 now gives the client `isError: true` and only the declared message. Use
 `publicErrors` for 1–32 exact activity error codes. Messages are literal,
 trimmed text (1–512 UTF-8 bytes, no control characters). Never put private
-data in them. Unmapped errors, crashes and invalid transcripts still say
-`Activity failed.` Workflow tools return admission receipts and cannot
-declare `publicErrors`.
+data in them. Unmapped errors, crashes and invalid transcripts for supervised
+activities still say `Activity failed.` In-process tools may also declare
+`publicErrors`; unmapped errors or invalid results say `Tool failed.`
+Workflow tools return admission receipts and cannot declare `publicErrors`.
 
-On either kind of tool, `callerMetadata` selects exact, case-sensitive keys
+On any tool, `callerMetadata` selects exact, case-sensitive keys
 from the call's `params._meta`. If the client sends
 `{"ai.opencode/sessionID":"ses_example","com.example/tenant":"a"}`,
 the example's `ctx.caller_metadata()` is
@@ -566,7 +621,7 @@ The selected JSON object must fit in 4 KiB and 64 nesting levels, with no
 the run for every worker step. They count toward the workflow start limit.
 Choose only keys suitable for that storage. Other metadata is discarded.
 Immediate calls do not write the ledger. The greetings example accepts
-`"com.example/locale": "fr"` for either tool to say `Bonjour` instead.
+`"com.example/locale": "fr"` for any tool to say `Bonjour` instead.
 
 ## Add Rust to a JavaScript application
 

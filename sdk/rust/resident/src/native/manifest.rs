@@ -202,6 +202,25 @@ impl Manifest {
         self.document.mcp.as_ref()
     }
 
+    pub(super) fn check_mcp_tools<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<()> {
+        #[cfg(feature = "mcp")]
+        let declared: BTreeSet<_> = self
+            .mcp()
+            .into_iter()
+            .flat_map(|mcp| &mcp.tools)
+            .filter(|(_, tool)| matches!(tool.target, super::mcp::Target::InProcess))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        #[cfg(not(feature = "mcp"))]
+        let declared = BTreeSet::<&str>::new();
+        let registered: BTreeSet<_> = names.collect();
+        ensure!(
+            declared == registered,
+            "the manifest declares in-process MCP tools {declared:?}, but the program registers {registered:?}"
+        );
+        Ok(())
+    }
+
     pub fn triggers(&self, revision_id: &str) -> Result<Triggers> {
         let schedules = &self.document.schedules;
         let app_id = self.app_id();
@@ -420,6 +439,8 @@ impl Document {
                         self.workflows.contains_key(id),
                         "tool {name}: unknown workflow {id}"
                     ),
+                    // Bound separately to App::mcp_tool, never to an activity.
+                    Target::InProcess => {}
                 }
             }
         }
@@ -570,6 +591,44 @@ mod tests {
         assert!(refusal(&value.to_string()).contains("unknown workflow"));
         value["mcp"]["tools"]["read"]["workflow"] = json!("work");
         parse(&value)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn an_in_process_target_requires_its_own_registration() -> Result<()> {
+        let mut value = valid();
+        let mut parse = |target: Value| {
+            let mut tool = json!({"description":"Read", "inputSchema":{"type":"object"}});
+            tool.as_object_mut()
+                .unwrap()
+                .extend(target.as_object().unwrap().clone());
+            value["mcp"] = json!({"tools":{"read":tool}});
+            Manifest::parse(&value.to_string(), ["a", "b"].into_iter())
+        };
+        for bad in [
+            json!({}),
+            json!({"inProcess":false}),
+            json!({"inProcess":null}),
+            json!({"inProcess":"a"}),
+            json!({"inProcess":true, "activity":"a"}),
+            json!({"inProcess":true, "workflow":"work"}),
+            json!({"inProcess":true, "writerGroup":"catalog"}),
+            json!({"inProcess":true, "durable":true}),
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        let isolated = parse(json!({"activity":"a"}))?;
+        assert!(isolated.check_mcp_tools(["read"].into_iter()).is_err());
+        let shared = parse(json!({"inProcess":true}))?;
+        assert!(shared.check_mcp_tools(std::iter::empty()).is_err());
+        assert!(shared.check_mcp_tools(["other"].into_iter()).is_err());
+        shared.check_mcp_tools(["read"].into_iter())?;
+        assert!(
+            shared
+                .start_activity("v", "name", "read", json!({}))
+                .is_err()
+        );
         Ok(())
     }
 

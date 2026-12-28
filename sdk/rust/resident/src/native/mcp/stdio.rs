@@ -6,11 +6,14 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{Errno, read, retry_on_intr, write},
+    stdio::{dup2_stdin, dup2_stdout},
 };
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    io::{self, Stdout},
+    fs::File,
+    io,
+    os::fd::{AsFd, OwnedFd},
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
@@ -20,17 +23,28 @@ use wharfie_app::host::MAX_BYTES;
 // quoted text). Beyond that, fail the connection rather than block on space.
 const MAX_BACKLOG: usize = 4 * MAX_BYTES * (MAX_CALLS + 1);
 
+// Only the server may read requests or write replies. Take close-on-exec
+// copies before starting threads: even a handler's children or stray println!
+// must not consume cancellations, inject replies or keep the pipes open.
+pub(super) fn take() -> io::Result<(Input, Output)> {
+    let stdin = io::stdin().as_fd().try_clone_to_owned()?;
+    let stdout = io::stdout().as_fd().try_clone_to_owned()?;
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    dup2_stdin(&null)?;
+    dup2_stdout(&null)?;
+    Ok((Input(stdin), Output::new(stdout)?))
+}
+
 // stdin and stdout can share an open file description (a terminal or a
 // duplex stream). Turning on NONBLOCK for replies then affects reads too.
-pub(super) struct Input;
+pub(super) struct Input(OwnedFd);
 
 impl io::Read for Input {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let stdin = io::stdin();
         loop {
-            match read(&stdin, &mut *buf) {
+            match read(&self.0, &mut *buf) {
                 Err(Errno::AGAIN) => {
-                    poll(&mut [PollFd::new(&stdin, PollFlags::IN)], None)?;
+                    poll(&mut [PollFd::new(&self.0, PollFlags::IN)], None)?;
                 }
                 result => return Ok(result?),
             }
@@ -39,14 +53,13 @@ impl io::Read for Input {
 }
 
 pub(super) struct Output {
-    stdout: Stdout,
+    stdout: OwnedFd,
     flags: OFlags,
     bytes: VecDeque<u8>,
 }
 
 impl Output {
-    pub fn new() -> io::Result<Self> {
-        let stdout = io::stdout();
+    fn new(stdout: OwnedFd) -> io::Result<Self> {
         let flags = fcntl_getfl(&stdout)?;
         fcntl_setfl(&stdout, flags | OFlags::NONBLOCK)?;
         Ok(Self {
