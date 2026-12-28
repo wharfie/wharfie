@@ -9,6 +9,7 @@ import {
   createDurableActivityRunReceipt,
   formatDurableActivityRunHumanRow,
 } from './durable-operation-receipt.js';
+import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 
 /**
  * @typedef DurableRunCommandOutput
@@ -235,7 +236,11 @@ export function createDurableRunCommand(options) {
           throw new Error('Caller metadata JSON must be an object.');
         }
 
-        loaded = await options.loadExecution(commandOptions);
+        const loadExecution = async () => options.loadExecution(commandOptions);
+        loaded =
+          commandOptions.json === true
+            ? await withOperatorStdoutReserved(loadExecution)
+            : await loadExecution();
         if (
           !loaded ||
           typeof loaded !== 'object' ||

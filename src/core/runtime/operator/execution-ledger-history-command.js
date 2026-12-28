@@ -1,6 +1,7 @@
 import { Command, InvalidArgumentError } from 'commander';
 
 import { assertLogicalId } from '../logical-id.js';
+import { withOperatorStdoutReserved } from './durable-workflow-start-command.js';
 import {
   isMissingReadOnlyStore,
   withExecutionLedger,
@@ -351,12 +352,16 @@ export function createExecutionLedgerHistoryCommand(options) {
     .option('--json', 'Write one stable machine-readable page')
     .action(async (commandOptions) => {
       try {
-        const identity = normalizeIdentity(
-          await options.resolveIdentity(
+        const resolveIdentity = async () =>
+          options.resolveIdentity(
             allowDirectory && commandOptions.dir !== undefined
               ? { dir: commandOptions.dir }
               : {},
-          ),
+          );
+        const identity = normalizeIdentity(
+          commandOptions.json === true
+            ? await withOperatorStdoutReserved(resolveIdentity)
+            : await resolveIdentity(),
         );
         const request = normalizeListRequest({
           appId: identity.appId,
