@@ -1,7 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { execFileSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
@@ -112,6 +112,53 @@ async function makeAppFixture() {
 }
 
 describe('compileApplicationRevision', () => {
+  it('survives cleanup of the last snapshot just before allocating the next one', async () => {
+    const options = {
+      appDir: await makeAppFixture(),
+      manifest: makeManifest(),
+      runtimeRoot: await makeRuntimeFixture(),
+    };
+    const first = await prepareApplicationRevision(options);
+    const { mkdtemp } = fsp;
+    const allocate = jest
+      .spyOn(fsp, 'mkdtemp')
+      .mockImplementationOnce(async (prefix) => {
+        await first.cleanup();
+        return mkdtemp(prefix);
+      });
+    try {
+      const second = await compileApplicationRevision(options);
+      expect(second.revisionId).toBe(first.revision.revisionId);
+      expect(allocate).toHaveBeenCalledTimes(2);
+    } finally {
+      allocate.mockRestore();
+      await first.cleanup();
+    }
+    await expect(
+      fsp.stat(path.join(options.appDir, '.wharfie')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retries a missing snapshot parent but propagates a mkdir permission error', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const manifest = makeManifest();
+    const denied = Object.assign(new Error('permission denied'), {
+      code: 'EACCES',
+    });
+    const mkdir = jest
+      .spyOn(fsp, 'mkdir')
+      .mockRejectedValueOnce(Object.assign(new Error(), { code: 'ENOENT' }))
+      .mockRejectedValueOnce(denied);
+    try {
+      await expect(
+        compileApplicationRevision({ appDir, manifest, runtimeRoot }),
+      ).rejects.toBe(denied);
+    } finally {
+      mkdir.mockRestore();
+    }
+  });
+
   it('builds and executes from a sealed snapshot instead of later authored edits', async () => {
     const appDir = await makeAppFixture();
     const runtimeRoot = await makeRuntimeFixture();

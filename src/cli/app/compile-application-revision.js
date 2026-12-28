@@ -1640,6 +1640,31 @@ async function setSnapshotTreeWritable(rootPath, writable) {
 }
 
 /**
+ * Another process can prune either empty parent until mkdtemp creates our
+ * private child. Retry only that window, never a partially populated snapshot.
+ * @param {string} stateDirectory - App-local Wharfie state directory.
+ * @param {string} snapshotParent - Wharfie snapshot parent.
+ * @returns {Promise<string>} - Private snapshot transaction root.
+ */
+async function createApplicationSnapshotRoot(stateDirectory, snapshotParent) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fsp.mkdir(snapshotParent, { mode: 0o700, recursive: true });
+      await fsp.chmod(stateDirectory, 0o700);
+      await fsp.chmod(snapshotParent, 0o700);
+      return await fsp.mkdtemp(path.join(snapshotParent, 'revision-'));
+    } catch (error) {
+      if (
+        attempt >= 3 ||
+        /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT'
+      ) {
+        throw error;
+      }
+    }
+  }
+}
+
+/**
  * Remove a snapshot and opportunistically remove only empty Wharfie-owned
  * parent directories.
  * @param {string} snapshotRoot - Snapshot transaction root.
@@ -2046,16 +2071,14 @@ export async function prepareApplicationRevision(options) {
 
   const stateDirectory = path.join(authoredAppDir, SNAPSHOT_STATE_DIRECTORY);
   const snapshotParent = path.join(stateDirectory, SNAPSHOT_PARENT_DIRECTORY);
-  await fsp.mkdir(snapshotParent, { mode: 0o700, recursive: true });
-  await fsp.chmod(stateDirectory, 0o700);
-  await fsp.chmod(snapshotParent, 0o700);
-  const snapshotRoot = await fsp.mkdtemp(
-    path.join(snapshotParent, 'revision-'),
+  const snapshotRoot = await createApplicationSnapshotRoot(
+    stateDirectory,
+    snapshotParent,
   );
-  await fsp.chmod(snapshotRoot, 0o700);
   const snapshotAppDir = path.join(snapshotRoot, 'app');
 
   try {
+    await fsp.chmod(snapshotRoot, 0o700);
     if (options.native) {
       await writeNativeSources(snapshotAppDir, options.native);
     } else {
