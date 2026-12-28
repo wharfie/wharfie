@@ -53,6 +53,28 @@ const failure = {
 };
 
 describe('retained validation failure reports', () => {
+  it('uses the nearest recorded cause and ignores cycles and getters', () => {
+    const inner = recordCommandFailure(new Error(), 'node', { status: 1 });
+    const outer = recordCommandFailure(
+      new Error('outer', { cause: inner }),
+      'npm',
+      { status: 23 },
+    );
+    expect(getCommandFailure(new Error('wrapper', { cause: outer }))).toEqual({
+      command: 'npm',
+      status: 23,
+      signal: null,
+    });
+    const cycle = new Error();
+    cycle.cause = cycle;
+    expect(getCommandFailure(cycle)).toBeUndefined();
+    const get = jest.fn(() => inner);
+    expect(
+      getCommandFailure(Object.defineProperty({}, 'cause', { get })),
+    ).toBeUndefined();
+    expect(get).not.toHaveBeenCalled();
+  });
+
   it('bounds history and bytes while leaving caller files, links and directories alone', () => {
     const options = fixture();
     mkdirSync(options.directory);

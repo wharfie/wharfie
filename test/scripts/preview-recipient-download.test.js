@@ -23,6 +23,7 @@ import {
   downloadPreviewRecipientRelease,
   verifyPreviewRecipientCandidate,
 } from '../../scripts/preview-recipient-download.js';
+import { loadPreviewReleaseCandidate } from '../../scripts/publish-preview-release.js';
 
 const API = 'https://api.github.com/repos/wharfie/wharfie';
 const REPOSITORY = 'https://github.com/wharfie/wharfie';
@@ -78,7 +79,8 @@ function tarball(metadata) {
 }
 
 function fixture(options = {}) {
-  const version = packageMetadata.version;
+  const version = options.version ?? packageMetadata.version;
+  const tag = `v${version}`;
   const standalone = Buffer.from('unexecutable recipient fixture');
   const artifactId = `waf1_${hash(standalone, 'sha256', 'base64url')}`;
   const metadata = (companion) => ({
@@ -123,9 +125,9 @@ function fixture(options = {}) {
   const files = new Map([
     [`wharfie-wharfie-${version}.tgz`, tarball(core)],
     [`wharfie-aws-${version}.tgz`, tarball(metadata(true))],
-    [`wharfie-${TAG}-linux-x64`, standalone],
+    [`wharfie-${tag}-linux-x64`, standalone],
     [
-      `wharfie-${TAG}-linux-x64.artifact.json`,
+      `wharfie-${tag}-linux-x64.artifact.json`,
       Buffer.from(`${JSON.stringify(record)}\n`),
     ],
   ]);
@@ -155,7 +157,7 @@ function fixture(options = {}) {
     kind: 'wharfie.preview-release',
     package: '@wharfie/wharfie',
     version,
-    tag: TAG,
+    tag,
     source: { repository: REPOSITORY, commit: COMMIT },
     artifacts,
   };
@@ -176,7 +178,7 @@ function fixture(options = {}) {
   const release = {
     id: 42,
     url: `${API}/releases/42`,
-    tag_name: TAG,
+    tag_name: tag,
     draft: options.draft === true,
     prerelease: true,
     assets: [...files].map(([name, bytes], index) => ({
@@ -186,11 +188,11 @@ function fixture(options = {}) {
       size: bytes.length,
       digest: `sha256:${hash(bytes)}`,
       url: `${API}/releases/assets/${index + 100}`,
-      browser_download_url: `${REPOSITORY}/releases/download/${TAG}/${name}`,
+      browser_download_url: `${REPOSITORY}/releases/download/${tag}/${name}`,
     })),
   };
   options.mutateRelease?.(release);
-  return { files, release };
+  return { files, release, tag };
 }
 
 function transport(candidate, overrides = {}) {
@@ -210,7 +212,10 @@ function transport(candidate, overrides = {}) {
       const result = await overrides.handle(call, calls);
       if (result !== undefined) return result;
     }
-    if (url === `${API}/releases/tags/${TAG}` || url === `${API}/releases/42`)
+    if (
+      url === `${API}/releases/tags/${candidate.tag}` ||
+      url === `${API}/releases/42`
+    )
       return Response.json(candidate.release);
     if (url === `${API}/releases?per_page=100&page=1`)
       return Response.json([candidate.release]);
@@ -326,6 +331,78 @@ test('downloads the exact public release anonymously, verifies bytes and recheck
     ),
   ).toBe(true);
 });
+
+test('checks a previous public tag by exact commit without making it a checkout candidate', async () => {
+  const version = '0.0.17';
+  expect(version).not.toBe(packageMetadata.version);
+  const candidate = fixture({ version });
+  const http = transport(candidate);
+  const input = options({ tag: candidate.tag });
+  const { receipt } = await downloadPreviewRecipientRelease(input, http);
+  expect(receipt).toMatchObject({
+    tag: 'v0.0.17',
+    commit: COMMIT,
+    draft: false,
+    metadataRechecked: true,
+  });
+  expect(receipt.assets).toHaveLength(6);
+  expect(
+    http.calls.every(
+      ({ method, headers }) =>
+        method === 'GET' && !headers.has('authorization'),
+    ),
+  ).toBe(true);
+  await expect(
+    verifyPreviewRecipientCandidate(input.directory, input),
+  ).rejects.toThrow();
+  await expect(
+    loadPreviewReleaseCandidate(input.directory, input),
+  ).rejects.toThrow(
+    `Preview version must be exactly ${packageMetadata.version}.`,
+  );
+});
+
+test.each([
+  { draft: true, token: TOKEN },
+  { token: TOKEN },
+  { expectedCommit: undefined },
+])(
+  'rejects a draft, authenticated or unpinned older download before any request: %j',
+  async (extra) => {
+    const candidate = fixture({ version: '0.0.17', draft: extra.draft });
+    const { calls, failure } = await rejectsDownload(
+      candidate,
+      {},
+      { tag: candidate.tag, ...extra },
+    );
+    expect(calls).toHaveLength(0);
+    expect(failure.diagnostic.phase).toBe('validate-request');
+  },
+);
+
+test.each(['version', 'tag', 'commit', 'core-version'])(
+  'rejects inconsistent %s on an older public release even with matching digests',
+  async (field) => {
+    const candidate = fixture({
+      version: '0.0.17',
+      mutateCore(core) {
+        if (field === 'core-version') core.version = packageMetadata.version;
+      },
+      mutateManifest(manifest) {
+        if (field === 'core-version') return;
+        if (field === 'commit') manifest.source.commit = 'b'.repeat(40);
+        else
+          manifest[field] = field === 'version' ? packageMetadata.version : TAG;
+      },
+    });
+    const { failure } = await rejectsDownload(
+      candidate,
+      {},
+      { tag: candidate.tag },
+    );
+    expect(failure.diagnostic.phase).toBe('verify-assets');
+  },
+);
 
 test('explicit draft mode lists releases and restricts its token to the pinned API', async () => {
   const candidate = fixture({ draft: true });

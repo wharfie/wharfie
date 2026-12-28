@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, open, opendir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 
-import { loadPreviewReleaseCandidate } from './publish-preview-release.js';
+import { verifyPreviewReleaseAssets } from './publish-preview-release.js';
 import packageMetadata from '../package.json' with { type: 'json' };
 
 const API = 'https://api.github.com/repos/wharfie/wharfie';
@@ -50,16 +50,30 @@ function assetLimits(tag) {
 }
 
 /**
- * Bound all six regular files before the shared verifier reads any contents.
- * The directory must be private to the caller while it is being verified.
+ * Local candidates, including recovery handoffs, must match the checkout.
  * @param {string} directory
  * @param {{expectedCommit?: string}} [options]
  */
 export async function verifyPreviewRecipientCandidate(directory, options = {}) {
+  return verifyRecipientAssets(
+    directory,
+    `v${packageMetadata.version}`,
+    options.expectedCommit,
+  );
+}
+
+/**
+ * Bound all six regular files before the shared verifier reads any contents.
+ * The directory must be private to the caller while it is being verified.
+ * @param {string} directory
+ * @param {string} tag
+ * @param {string} [expectedCommit]
+ */
+async function verifyRecipientAssets(directory, tag, expectedCommit) {
   assert.ok(path.isAbsolute(directory));
   const directoryStats = await lstat(directory);
   assert.ok(directoryStats.isDirectory() && !directoryStats.isSymbolicLink());
-  const expected = assetLimits(`v${packageMetadata.version}`);
+  const expected = assetLimits(tag);
   let total = 0;
   for await (const entry of await opendir(directory)) {
     const maximum = expected.get(entry.name);
@@ -74,7 +88,7 @@ export async function verifyPreviewRecipientCandidate(directory, options = {}) {
     assert.ok(total <= MAX_TOTAL_BYTES);
   }
   assert.equal(expected.size, 0);
-  return loadPreviewReleaseCandidate(directory, options);
+  return verifyPreviewReleaseAssets(directory, tag.slice(1), expectedCommit);
 }
 
 /** Validate the exact six downloadable files before following any asset URL. */
@@ -177,6 +191,10 @@ export async function downloadPreviewRecipientRelease(
       options.draft === undefined || typeof options.draft === 'boolean',
     );
     const draft = options.draft === true;
+    if (options.tag !== `v${packageMetadata.version}`) {
+      // Only anonymous, commit-pinned checks can cross checkout versions.
+      assert.ok(!draft && options.expectedCommit !== undefined);
+    }
     if (draft)
       assert.ok(
         typeof options.token === 'string' &&
@@ -371,9 +389,11 @@ export async function downloadPreviewRecipientRelease(
     }
     phase = 'verify-assets';
     signal.throwIfAborted();
-    const candidate = await verifyPreviewRecipientCandidate(ownedDirectory, {
-      expectedCommit: options.expectedCommit,
-    });
+    const candidate = await verifyRecipientAssets(
+      ownedDirectory,
+      options.tag,
+      options.expectedCommit,
+    );
     assert.equal(candidate.manifest.tag, options.tag);
     signal.throwIfAborted();
     phase = 'recheck-release';

@@ -329,9 +329,13 @@ updated 2026-12-24.
 
 ## Maintainer acceptance
 
-The checkout runner accepts an exact tag and source commit. On Linux x64 with
-the pinned Node toolchain, this public-download check verifies all six release
-files and runs the standalone Wharfie CLI with an empty `PATH`:
+The anonymous `--download-only` check accepts an exact public tag and source
+commit even when the checkout has moved to another version. On Linux x64 with
+the pinned Node toolchain, it verifies all six release files against that tag
+and runs the standalone Wharfie CLI's `--version` and `--help` with an empty
+`PATH`. It does not install packages or start a recipient service. Drafts,
+local candidates, full proofs, publication and recovery still require the
+checkout's `package.json` version.
 
 ```bash
 node scripts/verify-preview-recipient.js \
