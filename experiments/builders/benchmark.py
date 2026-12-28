@@ -51,10 +51,13 @@ def verify_selectors(root, target):
     wrong[feature + 1] = 'missing-resident'
     other = cmd.copy()
     other[cmd.index('--bin') + 1] = 'missing-bin'
+    outside = cmd.copy()
+    outside[cmd.index('--package') + 1] = 'not-count-words'
     for args, error in [
         (missing, 'target `count-words` in package `count-words` requires the features: `resident`'),
         (wrong, "the package 'count-words' does not contain this feature: missing-resident"),
         (other, 'no bin target named `missing-bin` in `count-words` package'),
+        (outside, 'cannot specify features for packages outside of workspace'),
     ]:
         result = subprocess.run(args, cwd=root, env=build_env(root), capture_output=True, text=True)
         if result.returncode != 101 or f'error: {error}' not in result.stderr.splitlines():

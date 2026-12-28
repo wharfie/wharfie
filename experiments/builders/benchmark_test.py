@@ -45,16 +45,19 @@ class BenchmarkTests(unittest.TestCase):
             'target `count-words` in package `count-words` requires the features: `resident`',
             "the package 'count-words' does not contain this feature: missing-resident",
             'no bin target named `missing-bin` in `count-words` package',
+            'cannot specify features for packages outside of workspace',
         ]
         failures = [SimpleNamespace(returncode=101, stderr=f'error: {e}\n') for e in errors]
         with patch.object(bench.subprocess, 'run', side_effect=failures) as run:
             bench.verify_selectors(self.root, HOST)
-        missing, wrong, other = [call.args[0] for call in run.call_args_list]
+        missing, wrong, other, outside = [call.args[0] for call in run.call_args_list]
         recipe = bench.command(HOST, 1)
         self.assertEqual(missing, [x for x in recipe if x not in ('--features', 'resident')])
         self.assertEqual(wrong, ['missing-resident' if x == 'resident' else x for x in recipe])
         self.assertEqual(other[other.index('--bin') + 1], 'missing-bin')
         self.assertEqual(['count-words' if x == 'missing-bin' else x for x in other], recipe)
+        self.assertEqual(outside[outside.index('--package') + 1], 'not-count-words')
+        self.assertEqual(['count-words' if x == 'not-count-words' else x for x in outside], recipe)
         for status in (0, 101):
             bad = SimpleNamespace(returncode=status, stderr='error: offline cache miss')
             with patch.object(bench.subprocess, 'run', return_value=bad), self.assertRaises(RuntimeError):
