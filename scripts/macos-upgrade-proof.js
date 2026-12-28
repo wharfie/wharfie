@@ -216,8 +216,9 @@ export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
     const stopCandidate = await start(to);
     // The launcher dates its reads in whole seconds. Even a fast startup
     // must produce evidence unambiguously after the clearance.
-    await until('capture clock', () =>
-      Math.floor(Date.now() / 1000) * 1000 > cleared.observedAt,
+    await until(
+      'capture clock',
+      () => Math.floor(Date.now() / 1000) * 1000 > cleared.observedAt,
     );
     const unanswered = preflight(
       'handoff',
