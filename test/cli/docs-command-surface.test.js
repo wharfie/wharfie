@@ -329,6 +329,16 @@ describe('docs command surface', () => {
         `--branch v${publishedVersion} https://github.com/wharfie/wharfie.git`,
       );
     }
+    const rustGuide = await fsp.readFile(
+      path.join(repoRoot, 'docs/guides/rust-applications.md'),
+      'utf8',
+    );
+    const source = `git = "https://github.com/wharfie/wharfie.git", tag = "v${publishedVersion}"`;
+    expect(rustGuide).toContain(`wharfie-app = { ${source} }`);
+    expect(rustGuide).toContain(`wharfie-resident = { ${source} }`);
+    expect(rustGuide).toContain(
+      `wharfie-resident = { ${source}, features = ["mcp"] }`,
+    );
     expect(installationDoc).toContain('not ready for production use');
     expect(installationDoc).not.toContain('releases/latest');
     expect(installationDoc).not.toContain('install.sh');
