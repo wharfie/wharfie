@@ -166,9 +166,10 @@ first match wins:
    `maxAgeMs` ago.
 6. **`current`**: its report is full and recent enough.
 
-"Newest" means started last: by scheduled minute for a calendar occurrence,
-and by acceptance time for other runs, including `run-now` when no minute is
-due. An older run that finishes late doesn't replace a newer result. If two
+"Newest" means started last: by scheduled minute for a calendar occurrence
+(including a catch-up at login), and by acceptance time for login-only runs,
+`run-now` when no minute is due, and other starts. An older run that finishes
+late doesn't replace a newer result. If two
 runs started together, the worse outcome counts.
 
 With `--json`, each `workloads[]` row has these fields. Times are Unix

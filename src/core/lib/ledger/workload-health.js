@@ -16,7 +16,7 @@ import {
  * @typedef {{workloadId: string, scheduleId: string | null, workflowId: string | null, activityId: string, maxAgeMs: number}} Target
  * @typedef {'full'|'partial'|'unknown'|'failed'} Outcome
  * @typedef {{runId: string, startedAt: number, createdAt: number, finishedAt: number, outcome: Outcome, progress: Progress | null, reasonCodes: string[]}} Sample
- * @typedef {{target: Target, planId?: string, latest?: Sample, full?: Sample}} History
+ * @typedef {{target: Target, planId?: string, acceptsRunNow: boolean, latest?: Sample, full?: Sample}} History
  * @typedef {{appId: string, revisionId: string, histories: Map<string, History>}} WorkloadScan
  * @typedef {'current'|'stale'|'partial'|'failed'|'unknown'} WorkloadState
  * @typedef {Target & {state: WorkloadState, stale: boolean | null, reasonCodes: string[], counts: Progress['counts'] | null, checkedThrough: number | null, lastRunId: string | null, lastFinishedAt: number | null, lastFullSuccessAt: number | null, lastFullCheckedThrough: number | null}} WorkloadHealth
@@ -59,6 +59,7 @@ export function createWorkloadScan({ appId, revisionId, manifest }, bindings) {
           activityId: activity ?? definition.steps.at(-1).activity,
           maxAgeMs,
         },
+        acceptsRunNow: binding?.scheduleDefinition.overlap === 'coalesce',
         planId: definition
           ? createWorkflowPlanId({
               schemaVersion: WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
@@ -161,11 +162,12 @@ export async function observeWorkloadRun(scan, state, readResult) {
       // actor names its schedule. An untracked one is never a direct start.
       const creation = state.events[0];
       if (creation.type !== 'workflow-run-created') return;
-      history = scan.histories.get(
-        creation.actor.kind === 'resident-run-now'
-          ? `schedule:${creation.actor.id}`
-          : `workflow:${trigger.workflowId}`,
-      );
+      if (creation.actor.kind === 'resident-run-now') {
+        history = scan.histories.get(`schedule:${creation.actor.id}`);
+        if (!history?.acceptsRunNow) return;
+      } else {
+        history = scan.histories.get(`workflow:${trigger.workflowId}`);
+      }
     }
     if (history?.target.workflowId !== trigger.workflowId) return;
   }
@@ -200,7 +202,12 @@ export async function observeWorkloadRun(scan, state, readResult) {
   /** @type {Sample} */
   const sample = {
     runId,
-    startedAt: cause?.scheduledAt ?? createdAt,
+    // A login-only run is ordered by session admission, not the rounded
+    // minute. A creation before that minute remains an implausible clock.
+    startedAt:
+      cause?.loginMode === 'only'
+        ? Math.max(createdAt, cause.scheduledAt)
+        : (cause?.scheduledAt ?? createdAt),
     createdAt,
     finishedAt: ended.observed_at,
     ...observed,

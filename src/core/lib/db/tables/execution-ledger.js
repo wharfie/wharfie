@@ -13781,6 +13781,16 @@ export function createExecutionLedger({
         'createWorkflowRun cause and scheduleAdmission must be provided together.',
       );
     }
+    // This creation actor identifies off-calendar work in verified history.
+    // Ordinary workflow starts must never be able to claim schedule credit.
+    if (
+      actor.kind === 'resident-run-now' &&
+      (cause || !Object.hasOwn(value, 'runNow'))
+    ) {
+      throw new TypeError(
+        'The resident-run-now actor requires a manual schedule admission.',
+      );
+    }
     const observedAt = normalizeObservedAt(
       Object.prototype.hasOwnProperty.call(value, 'observedAt')
         ? value.observedAt
