@@ -3,6 +3,7 @@ import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 
 import { build } from '../../core/lib/esbuild.js';
+import { NATIVE_PROGRAM_SOURCE_MAP } from '../../core/resources/builds/lib/native-program-source-map.js';
 import {
   createNativeEntrypoint,
   NATIVE_SOURCE_DIRECTORY,
@@ -20,16 +21,6 @@ export const map = (args) => mapNativeInput(program, args);`,
 export const activity = (input, runtime) =>
   runEmbeddedActivity(program, input, runtime);`,
 });
-// Without this, the SEA's inline source map repeats every embedded program.
-const EMPTY_SOURCE_MAP = Buffer.from(
-  JSON.stringify({
-    version: 3,
-    sources: ['program'],
-    sourcesContent: [''],
-    names: [],
-    mappings: 'A',
-  }),
-).toString('base64');
 
 /**
  * Bundle one fixed Wharfie adapter so the generated sources stay closed: they
@@ -105,7 +96,7 @@ export async function writeNativeSources(root, inputs) {
     };
     await write(
       `${NATIVE_SOURCE_DIRECTORY}/${digest}.mjs`,
-      `export default ${JSON.stringify(program)};\n//# sourceMappingURL=data:application/json;base64,${EMPTY_SOURCE_MAP}\n`,
+      `export default ${JSON.stringify(program)};\n${NATIVE_PROGRAM_SOURCE_MAP}`,
     );
     for (const role of roles) {
       const runtimePath = `${NATIVE_SOURCE_DIRECTORY}/${role}.mjs`;

@@ -29,8 +29,8 @@ reinstalls and review the npm changes before sharing your project.
 
 Use a package with `"type": "module"` and a source module that directly
 exports `main(argv)`. That module and everything it imports can use only
-local files and Node built-ins. Packaging **cannot include npm packages** such
-as `commander` in a CLI module yet.
+local files and Node built-ins. To include npm packages such as `commander`,
+or SQL and template files, [declare them as package inputs](package-inputs.md).
 
 For example, here is `src/cli.ts` for a label printer:
 

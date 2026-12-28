@@ -1,4 +1,5 @@
 import { assertLogicalId } from '../../src/core/runtime/logical-id.js';
+import { loginHelperBindings } from '../macos-login-agent.js';
 
 /**
  * @typedef {{executable: string, record: string, permissions: string[]}} PlannedRelease
@@ -81,9 +82,18 @@ export function validatePlan(value) {
       'appRootVariable',
       'artifactIds',
     ],
-    ['identityHash', 'executableName', 'accessCheck'],
+    ['identityHash', 'executableName', 'accessCheck', 'helpers'],
   );
   list(value.profile.artifactIds, 'plan.profile.artifactIds');
+  if (value.profile.helpers !== undefined) {
+    try {
+      loginHelperBindings(value.profile.helpers);
+    } catch {
+      throw new TypeError(
+        'plan.profile.helpers must map logical names to absolute helper paths.',
+      );
+    }
+  }
   for (const side of ['installed', 'candidate']) {
     const path = `plan.${side}`;
     assertFields(value[side], path, ['executable', 'record', 'permissions']);
@@ -95,6 +105,18 @@ export function validatePlan(value) {
     value.helpers.map((/** @type {PlannedHelper} */ { name }) => name),
     'plan.helpers[].name',
   );
+  // Both releases use the same launcher. Pin every executable it binds in
+  // both inspections, even if other, unbound programs are also listed.
+  for (const [name, path] of Object.entries(value.profile.helpers ?? {})) {
+    const helper = value.helpers.find(
+      (/** @type {PlannedHelper} */ item) => item.name === name,
+    );
+    if (!helper || helper.installed !== path || helper.candidate !== path) {
+      throw new TypeError(
+        'plan.helpers must cover each profile helper by name and use its bound path for both releases.',
+      );
+    }
+  }
   for (const job of list(value.otherJobs, 'plan.otherJobs')) {
     assertFields(job, 'plan.otherJobs[]', ['plist', 'loaded']);
     if (typeof job.loaded !== 'boolean')

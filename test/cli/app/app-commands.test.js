@@ -67,6 +67,7 @@ describe('wharfie app commands', () => {
   it.each([
     [['--version'], /^\d+\.\d+\.\d+/],
     [['app', 'run', '--help'], /Usage: wharfie app run/],
+    [['app', 'prepare-inputs', '--capabilities'], /"supervised-helpers"/],
     [
       ['app', 'run', 'echo-event', '--input={"who":"explicit"}'],
       /hello explicit/,

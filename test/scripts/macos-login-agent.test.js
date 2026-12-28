@@ -209,9 +209,11 @@ itOnMac(
     const app = join(options.directory, executableName);
     writeFileSync(app, '#!/bin/sh\n/usr/bin/env\n', { mode: 0o700 });
     execFileSync('/usr/bin/codesign', ['--sign', '-', app], { timeout: 3000 });
+    const helper = join(options.directory, "private 'helper' $(echo nope);x");
     const { launcher, health, binary } = prepareMacOSLoginAgent({
       ...options,
       executableName,
+      helpers: { 'draw-pdf': helper },
       artifactIds: [
         createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
       ],
@@ -224,6 +226,8 @@ itOnMac(
           TMPDIR: '/wrong',
           NODE_OPTIONS: 'private-sentinel',
           OTHER: 'private-sentinel',
+          // Adding a binding to the job instead of the profile has no effect.
+          WHARFIE_HELPER_OTHER: 'private-sentinel',
         },
         encoding: 'utf8',
         timeout: 3000,
@@ -237,6 +241,7 @@ itOnMac(
           `EXAMPLE_HOME=${options.appRoot}`,
           `TMPDIR=${join(options.directory, 'tmp')}`,
           'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
+          `WHARFIE_HELPER_DRAW_PDF=${helper}`,
         ]),
       );
       expect(output).not.toMatch(/wrong|private-sentinel/);
@@ -461,12 +466,16 @@ itOnMac(
 itOnMac(
   'binds both captures and refuses a swapped store before enrollment or replacement',
   () => {
-    const options = fixture();
+    const options = {
+      ...fixture(),
+      helpers: { 'draw-pdf': "/private/worker's renderer" },
+    };
     const stores = createStoreFiles(options);
     const app = join(options.directory, 'app');
     writeFileSync(
       app,
       `#!/bin/sh
+[ "$WHARFIE_HELPER_DRAW_PDF" = "/private/worker's renderer" ] || exit 98
 case "$*" in
   "wharfie worker "*) printf '%s\\n' "\${4%%:/*}"; exit 0 ;;
   "wharfie doctor --json") echo '{"probe":"doctor"}'; exit 2 ;;
@@ -545,6 +554,7 @@ itOnMac(
       app,
       `#!/bin/sh
 [ "$#" = 2 ] && [ "$1" = check-access ] && [ "$2" = 'private argument' ] || exit 99
+[ "$WHARFIE_HELPER_DRAW_PDF" = "/private/worker's renderer" ] || exit 98
 /bin/date +%s >./invoked
 if [ -f ./swap ]; then
   /bin/mv ./swap ./data/applications/example/state/control/lmdb/data.mdb
@@ -563,12 +573,16 @@ echo '{"calendar":"granted"}'
     const profile = {
       ...options,
       accessCheck: ['check-access', 'private argument'],
+      helpers: { 'draw-pdf': "/private/worker's renderer" },
     };
     const { launcher } = prepareMacOSLoginAgent(profile);
     const { accessCommandId, storeBindingId } = renderMacOSLoginAgent(profile);
     const invoke = () =>
       spawnSync(launcher, ['access'], {
-        env: { XPC_SERVICE_NAME: `${options.label}.access` },
+        env: {
+          XPC_SERVICE_NAME: `${options.label}.access`,
+          WHARFIE_HELPER_DRAW_PDF: '/wrong',
+        },
         timeout: 5000,
       });
     const digest = createHash('sha256').update(bytes).digest('hex');
@@ -579,6 +593,7 @@ echo '{"calendar":"granted"}'
       readFileSync(join(options.directory, 'invoked'), 'utf8'),
     );
     expect(receipt).not.toContain('private argument');
+    expect(receipt).not.toContain('renderer');
     expect(receipt).not.toContain(options.directory);
     const report = JSON.parse(receipt);
     expect(report).toMatchObject({
@@ -631,12 +646,19 @@ itOnMac(
       { appRootVariable: 'WHARFIE_CONTROL_ROOT' },
       { appRootVariable: 'X;false_HOME' },
       { appRoot: options.appRoot + '/' },
-      { identityHash: '-' },
       { accessCheck: [] },
       { accessCheck: 'check-access' },
       { accessCheck: ['wharfie', 'worker'] },
       { accessCheck: ['--flag'] },
       { accessCheck: ['check-access', 'line\nbreak'] },
+      { identityHash: '-' },
+      { helpers: null },
+      { helpers: [] },
+      { helpers: ['/bin/sh'] },
+      { helpers: { renderer: 123 } },
+      { helpers: { renderer: 'relative/renderer' } },
+      { helpers: { renderer: '/line\nbreak' } },
+      { helpers: { '../escape': '/bin/sh' } },
     ])) {
       expect(() =>
         prepareMacOSLoginAgent({ ...options, ...invalid }),

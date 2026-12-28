@@ -59,6 +59,14 @@ const MCP_TOOL_KEYS = new Set([
   'workflow',
 ]);
 const EXTERNAL_PACKAGE_KEYS = new Set(['name', 'version']);
+
+/** @returns {string[]} - Optional manifest features understood by this builder. */
+export function manifestFeatures() {
+  return ['mcp', 'schedules', 'webhooks', 'workflows', 'workloads'].filter(
+    (key) => TOP_LEVEL_KEYS.has(key),
+  );
+}
+
 const NPM_PACKAGE_NAME_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)$/;
 

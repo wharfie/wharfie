@@ -6,7 +6,8 @@ import {
   realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { helperVariable } from '../src/cli/app/package-inputs/declaration.js';
 import { readLocalStoreVolume } from '../src/core/lib/db/lmdb-volume.js';
 import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
 import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
@@ -23,9 +24,35 @@ function quote(value) {
 }
 
 /**
- * @typedef {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, accessCheck?: string[]}} LoginProfile
+ * @typedef {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, accessCheck?: string[], helpers?: Record<string, string>}} LoginProfile
  * @typedef {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string, accessPlist?: string}} LoginFiles
  */
+
+/**
+ * Translate the reviewed paths once, in a stable order so reordering a JSON
+ * object in an upgrade plan leaves the launcher byte-for-byte identical.
+ * The app checks each program by digest when it uses the binding.
+ * @param {Record<string, string>} helpers - Logical names and absolute paths.
+ * @returns {Record<string, string>} - Literal launcher variables.
+ */
+export function loginHelperBindings(helpers) {
+  if (!helpers || typeof helpers !== 'object' || Array.isArray(helpers))
+    throw new TypeError('Expected a map of login helper paths.');
+  return Object.fromEntries(
+    Object.keys(helpers)
+      .sort()
+      .map((name) => {
+        const path = helpers[name];
+        if (
+          typeof path !== 'string' ||
+          !isAbsolute(path) ||
+          /\p{Cc}/u.test(path)
+        )
+          throw new TypeError('Expected an absolute login helper path.');
+        return [helperVariable(name), path];
+      }),
+  );
+}
 
 /**
  * Compute the exact contents of a reference profile, including the physical
@@ -47,6 +74,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     identityHash,
     executableName = 'app',
     accessCheck,
+    helpers = {},
   } = options;
   assertLogicalId(appId);
   const uid = process.geteuid?.();
@@ -84,6 +112,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     assertArtifactId(id);
     return Buffer.from(id.slice('waf1_'.length), 'base64url').toString('hex');
   });
+  const bindings = loginHelperBindings(helpers);
   const roots = {
     HOME: home,
     WHARFIE_DATA_ROOT: dataRoot,
@@ -163,6 +192,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     : null;
   const environment = {
     ...roots,
+    ...bindings,
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
     TMPDIR: temporary,
   };

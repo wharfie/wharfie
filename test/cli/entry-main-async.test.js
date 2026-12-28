@@ -80,6 +80,9 @@ describe('src/cli/entry main', () => {
     }));
 
     await jest.unstable_mockModule(LOAD_APP_MODULE, () => ({
+      compileAppManifest: () => {
+        throw new Error('app manifest must not prepare inputs');
+      },
       loadApp: async () => {
         events.push('action:start');
         return loadAppPromise;

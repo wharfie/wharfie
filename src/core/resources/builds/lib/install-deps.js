@@ -114,11 +114,14 @@ async function assertRegularMaterializedTree(root) {
  * tree composed only of regular files and directories.
  * @param {Buffer} bytes - Exact integrity-checked archive.
  * @param {string} location - Planned package location.
+ * @param {boolean} rejectCollisions - Reject paths that only some filesystems keep apart.
  * @returns {Promise<void>}
  */
-async function validatePackageTarball(bytes, location) {
+async function validatePackageTarball(bytes, location, rejectCollisions) {
   /** @type {Map<string, 'file'|'directory'>} */
   const entries = new Map();
+  /** @type {Map<string, { exact: string, kind: 'file'|'directory' }>} */
+  const foldedEntries = new Map();
   let packageJsonSeen = false;
   await listTar({
     input: bytes,
@@ -161,7 +164,12 @@ async function validatePackageTarball(bytes, location) {
           `Frozen dependency '${location}' archive path '${rawPath}' is not canonical.`,
         );
       }
-      if (logicalPath.split('/').includes('node_modules')) {
+      if (
+        logicalPath &&
+        logicalPath
+          .split('/')
+          .some((component) => component.toLowerCase() === 'node_modules')
+      ) {
         throw new Error(
           `Frozen dependency '${location}' archive contains an embedded node_modules tree.`,
         );
@@ -181,7 +189,46 @@ async function validatePackageTarball(bytes, location) {
           `Frozen dependency '${location}' archive contains duplicate path '${rawPath}'.`,
         );
       }
-      entries.set(logicalPath, entry.type === 'File' ? 'file' : 'directory');
+      const kind = entry.type === 'File' ? 'file' : 'directory';
+      if (logicalPath) {
+        const components = logicalPath.split('/');
+        for (let index = 1; index < components.length; index += 1) {
+          const parent = components.slice(0, index).join('/');
+          const foldedParent = parent.normalize('NFC').toLowerCase();
+          const existingParent = foldedEntries.get(foldedParent);
+          if (
+            rejectCollisions &&
+            existingParent &&
+            (existingParent.exact !== parent ||
+              existingParent.kind !== 'directory')
+          ) {
+            throw new Error(
+              `Frozen dependency '${location}' archive path '${rawPath}' differs from another only by case or Unicode form.`,
+            );
+          }
+          if (!existingParent) {
+            foldedEntries.set(foldedParent, {
+              exact: parent,
+              kind: 'directory',
+            });
+          }
+        }
+        const foldedPath = logicalPath.normalize('NFC').toLowerCase();
+        const existing = foldedEntries.get(foldedPath);
+        if (
+          rejectCollisions &&
+          existing &&
+          (existing.exact !== logicalPath || existing.kind !== kind)
+        ) {
+          throw new Error(
+            `Frozen dependency '${location}' archive path '${rawPath}' differs from another only by case or Unicode form.`,
+          );
+        }
+        if (!existing) {
+          foldedEntries.set(foldedPath, { exact: logicalPath, kind });
+        }
+      }
+      entries.set(logicalPath, kind);
       if (logicalPath === 'package.json') {
         if (entry.type !== 'File') {
           throw new Error(
@@ -368,7 +415,8 @@ async function verifyMaterializedClosure(buildRoot, plan) {
  *   dependencyLock: unknown,
  *   externals: ExternalDep[] | undefined,
  *   tmpBuildDir: string,
- *   signal?: AbortSignal
+ *   signal?: AbortSignal,
+ *   rejectCollisions?: boolean
  * }} params - Exact closure inputs.
  * @returns {Promise<{ dependencyLockInput: import('../../../runtime/application-revision.js').LockedInputDescriptor, closureDigest: import('../../../runtime/application-revision.js').Sha256Digest, plan: Readonly<Record<string, any>> } | null>} - Materialized closure receipt.
  */
@@ -379,6 +427,7 @@ async function installForTarget({
   externals,
   tmpBuildDir,
   signal,
+  rejectCollisions = false,
 }) {
   if (!externals?.length) return null;
   signal?.throwIfAborted();
@@ -432,7 +481,11 @@ async function installForTarget({
         throw new TypeError('Locked package URL did not return tar bytes.');
       }
       signal?.throwIfAborted();
-      await validatePackageTarball(tarball, packageEntry.location);
+      await validatePackageTarball(
+        tarball,
+        packageEntry.location,
+        rejectCollisions,
+      );
       signal?.throwIfAborted();
       await extractPackageTarball(tarball, destination);
     } catch (error) {
