@@ -30,6 +30,15 @@ const compact = defineApp({
       overlap: 'coalesce',
     },
   },
+  mcp: {
+    tools: {
+      update: {
+        description: 'Start a catalog sync.',
+        inputSchema: { type: 'object' },
+        workflow: 'sync',
+      },
+    },
+  },
   workloads: {
     calendar: { schedule: 'hourly', maxAgeMs: 7_200_000 },
     direct: { activity: 'refresh', maxAgeMs: 60_000 },
@@ -38,6 +47,25 @@ const compact = defineApp({
 });
 const scheduleId: 'hourly' = compact.workloads.calendar.schedule;
 void scheduleId;
+const workflowId: 'sync' = compact.mcp.tools.update.workflow;
+void workflowId;
+defineApp(compact);
+
+const missingToolTarget = {
+  ...compact,
+  mcp: {
+    tools: { update: { ...compact.mcp.tools.update, workflow: 'started' } },
+  },
+} as const;
+// @ts-expect-error A workload name is not a workflow ID for an MCP tool.
+defineApp(missingToolTarget);
+
+const missingWorkloadTarget = {
+  ...compact,
+  workloads: { started: { workflow: 'update', maxAgeMs: 60_000 } },
+} as const;
+// @ts-expect-error An MCP tool name is not a workflow ID for a workload.
+defineApp(missingWorkloadTarget);
 
 const expandedBase = {
   schemaVersion: 4,

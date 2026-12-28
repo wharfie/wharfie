@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { loadApp } from '../../../src/cli/app/load-app.js';
 import { findLocalStoreHost } from '../../../src/core/runtime/local-store-host.js';
 import { createIsolatedAuthoredAppFixture } from '../../helpers/isolated-authored-app.js';
 import { runCliAsync, startCli } from '../../helpers/source-cli.js';
@@ -10,7 +11,7 @@ import { runCliAsync, startCli } from '../../helpers/source-cli.js';
 const testOnUnix = process.platform === 'win32' ? test.skip : test;
 
 testOnUnix(
-  'source status reads declared progress through the live worker without running or judging the app',
+  'source status reads progress from an app with MCP tools through the live worker without running or judging the app',
   async () => {
     const { root, appDir, cleanup } = createIsolatedAuthoredAppFixture(
       fileURLToPath(
@@ -43,6 +44,15 @@ testOnUnix(
           main: './cli.js',
           activityModule: './activities.js',
           activities: { refresh: {}, reindex: {} },
+          mcp: {
+            tools: {
+              update: {
+                description: 'Refresh the private catalog.',
+                inputSchema: { type: 'object' },
+                activity: 'refresh',
+              },
+            },
+          },
           workloads: {
             catalog: { activity: 'refresh', maxAgeMs: 600000 },
             index: { activity: 'reindex', maxAgeMs: 600000 },
@@ -68,6 +78,9 @@ testOnUnix(
           throw new Error('private-failure https://private.invalid');
         }`,
       );
+      const { manifest } = await loadApp({ dir: appDir });
+      expect(manifest.mcp.tools.update.activity).toBe('refresh');
+      expect(manifest.workloads.catalog.activity).toBe('refresh');
       /** @param {string} activity */
       const submit = async (activity) => {
         const result = await runCliAsync(

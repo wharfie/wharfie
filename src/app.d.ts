@@ -287,12 +287,17 @@ export type WorkloadDefinition = {
   maxAgeMs: number;
 } & (
   | {
-      /** Scheduled runs only. The workflow's last step reports. */ schedule: LogicalId;
+      /** Runs of this schedule, including run-now. The last step reports. */
+      schedule: LogicalId;
     }
   | {
-      /** Starts outside a schedule. The last step reports. */ workflow: LogicalId;
+      /** Starts outside a schedule. The last step reports. */
+      workflow: LogicalId;
     }
-  | { /** Direct durable runs, never a workflow step. */ activity: LogicalId }
+  | {
+      /** Direct durable runs, never a workflow step. */
+      activity: LogicalId;
+    }
 );
 
 /** Status prints only these codes. Any code makes the report partial. */
@@ -523,9 +528,7 @@ export type ExpandedWharfieAppShorthand<App extends WharfieAppShorthand> = {
   (App extends { readonly webhooks: infer Webhooks }
     ? { readonly webhooks: Webhooks }
     : unknown) &
-  (App extends { readonly mcp: infer Mcp }
-    ? { readonly mcp: Mcp }
-    : unknown) &
+  (App extends { readonly mcp: infer Mcp } ? { readonly mcp: Mcp } : unknown) &
   (App extends { readonly workloads: infer Workloads }
     ? { readonly workloads: Workloads }
     : unknown);

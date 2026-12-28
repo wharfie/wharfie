@@ -16,7 +16,7 @@ import {
  * @typedef {{workloadId: string, scheduleId: string | null, workflowId: string | null, activityId: string, maxAgeMs: number}} Target
  * @typedef {'full'|'partial'|'unknown'|'failed'} Outcome
  * @typedef {{runId: string, startedAt: number, createdAt: number, finishedAt: number, outcome: Outcome, progress: Progress | null, reasonCodes: string[]}} Sample
- * @typedef {{target: Target, planId?: string, definitionId?: string, latest?: Sample, full?: Sample}} History
+ * @typedef {{target: Target, planId?: string, latest?: Sample, full?: Sample}} History
  * @typedef {{appId: string, revisionId: string, histories: Map<string, History>}} WorkloadScan
  * @typedef {'current'|'stale'|'partial'|'failed'|'unknown'} WorkloadState
  * @typedef {Target & {state: WorkloadState, stale: boolean | null, reasonCodes: string[], counts: Progress['counts'] | null, checkedThrough: number | null, lastRunId: string | null, lastFinishedAt: number | null, lastFullSuccessAt: number | null, lastFullCheckedThrough: number | null}} WorkloadHealth
@@ -27,7 +27,8 @@ const MILDEST_FIRST = ['full', 'partial', 'unknown', 'failed'];
 
 /**
  * Bind declarations to this inspecting build. A run can match only through its
- * verified trigger, never through a result, caller metadata or schedule input.
+ * verified trigger and creation actor, never through a result, caller metadata
+ * or schedule input.
  * @param {{appId: string, revisionId: string, manifest: Record<string, any>}} identity - Sealed execution.
  * @param {Readonly<import('../../runtime/manifest-schedule-binding.js').ManifestScheduleBinding[]>} bindings - Exact calendars.
  * @returns {WorkloadScan | undefined} - Collector holding at most two samples per workload, or nothing when undeclared.
@@ -45,8 +46,8 @@ export function createWorkloadScan({ appId, revisionId, manifest }, bindings) {
     const workflowId = binding?.workflowId ?? workflow ?? null;
     const definition = workflowId && manifest.workflows[workflowId];
     histories.set(
-      schedule
-        ? `schedule:${schedule}`
+      binding
+        ? `schedule:${binding.definitionId}`
         : workflow
           ? `workflow:${workflow}`
           : `activity:${activity}`,
@@ -58,7 +59,6 @@ export function createWorkloadScan({ appId, revisionId, manifest }, bindings) {
           activityId: activity ?? definition.steps.at(-1).activity,
           maxAgeMs,
         },
-        definitionId: binding?.definitionId,
         planId: definition
           ? createWorkflowPlanId({
               schemaVersion: WORKFLOW_EXECUTION_PAYLOAD_SCHEMA_VERSION,
@@ -148,19 +148,28 @@ export async function observeWorkloadRun(scan, state, readResult) {
   )
     return;
   const { cause } = trigger;
-  const history = scan.histories.get(
-    trigger.kind === 'manual'
-      ? `activity:${[...state.invocations.values()][0]?.activityId}`
-      : cause
-        ? `schedule:${cause.scheduleId}`
-        : `${trigger.kind}:${trigger.workflowId}`,
-  );
-  if (
-    !history ||
-    history.planId !== trigger.planId ||
-    history.definitionId !== cause?.definitionId
-  )
-    return;
+  let history;
+  if (trigger.kind === 'manual') {
+    const [invocation] = state.invocations.values();
+    history = scan.histories.get(`activity:${invocation?.activityId}`);
+  } else if (trigger.kind === 'workflow') {
+    if (cause) {
+      history = scan.histories.get(`schedule:${cause.definitionId}`);
+      if (history?.target.scheduleId !== cause.scheduleId) return;
+    } else {
+      // Off-calendar run-now has no occurrence. Only the verified creation
+      // actor names its schedule. An untracked one is never a direct start.
+      const creation = state.events[0];
+      if (creation.type !== 'workflow-run-created') return;
+      history = scan.histories.get(
+        creation.actor.kind === 'resident-run-now'
+          ? `schedule:${creation.actor.id}`
+          : `workflow:${trigger.workflowId}`,
+      );
+    }
+    if (history?.target.workflowId !== trigger.workflowId) return;
+  }
+  if (!history || history.planId !== trigger.planId) return;
   const ended = state.events.find(
     (event) => event.payload.run.status === status,
   );

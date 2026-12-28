@@ -1,7 +1,7 @@
 # Report whether an application's work is current
 
-Workload health is in the development checkout, not the published v0.0.17
-preview, which rejects `workloads` in a manifest.
+Workload health is available in the development checkout with the Node
+runtime. The published v0.0.17 preview rejects `workloads` in a manifest.
 
 [`doctor`](operator-status.md#check-an-unattended-worker) tells you whether the
 worker process is healthy. A healthy worker can still have old or incomplete
@@ -54,6 +54,14 @@ export default defineApp({
 | `workflow` | Starts outside a schedule, such as the CLI or webhooks | The workflow's last step |
 | `activity` | Direct durable runs, such as `ops submit`              | The activity itself      |
 
+On workers that support `run-now`, running a schedule manually counts toward
+that schedule, even when no calendar minute is due. It never counts as a direct
+start of the workflow, even if you haven't declared a workload for the schedule.
+
+A [local MCP tool](cli-reference.md#serve-local-mcp-tools) that starts a
+workflow counts toward that workflow's workload. An MCP tool that calls an
+activity directly doesn't create a durable run, so it doesn't update a workload.
+
 The last step must be an activity. If an earlier step does the work, pass its
 output to the last step and report from there. Declare 1 to 32 workloads, with
 each source used once.
@@ -101,6 +109,12 @@ export async function refresh() {
 A report is **full** when `failed`, `deferred` and `remaining` are all zero and
 there are no reason codes. Otherwise it is **partial**. A run that found
 nothing to do is full.
+
+If you use [`runResumableBatch`](resumable-batches.md#read-the-result), map
+its result to these fields. A pass can end with `reason: 'exhausted'` and
+still have `changed`, `blocked`, `uncertain` or `deferred` items. Report
+those as incomplete. If the pass stopped at a limit and you don't know how
+many items remain, use `batch-limit` or `time-budget` in `reasonCodes`.
 
 `workloadProgress()` throws a `TypeError` for an invalid report, which fails
 the activity like any other exception. Omit a count you don't have. Passing
@@ -152,9 +166,10 @@ first match wins:
    `maxAgeMs` ago.
 6. **`current`**: its report is full and recent enough.
 
-"Newest" means started last: by scheduled minute for a schedule, and by
-acceptance time otherwise. An older run that finishes late doesn't replace a
-newer result. If two runs started together, the worse outcome counts.
+"Newest" means started last: by scheduled minute for a calendar occurrence,
+and by acceptance time for other runs, including `run-now` when no minute is
+due. An older run that finishes late doesn't replace a newer result. If two
+runs started together, the worse outcome counts.
 
 With `--json`, each `workloads[]` row has these fields. Times are Unix
 milliseconds, and every field is always present:
@@ -225,10 +240,11 @@ After an upgrade, allow time for one run to finish before you alert on
 
 ## Privacy and cost
 
-`status` reads only the report member of verified, committed results. It never
-runs your code, and it prints only the declared IDs, times, counts, listed
-reason codes and run IDs. The rest of the result, logs, errors and inputs stay
-out. Don't put private names in workload, schedule, workflow or activity IDs:
+`status` uses only the report member of verified, committed results. Source
+status loads your manifest, but it doesn't invoke activities to check progress.
+Workload rows print only the declared IDs, state, times, counts, listed reason
+codes and run IDs. The rest of the result, logs, errors and inputs stay out.
+Don't put private names in workload, schedule, workflow or activity IDs:
 those are printed.
 
 Progress is collected during the history scan `status` already makes, one page

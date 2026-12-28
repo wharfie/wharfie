@@ -126,8 +126,8 @@ export default {
 `schemaVersion`, `app`, and `cli` are required in the expanded v4 object;
 the compact `defineApp({ id, main })` form supplies them mechanically.
 `activities`, `workflows`, `schedules`, `webhooks`, `mcp`, `workloads`, and
-`targets` are optional,
-although every declared map and the packaging target list must be nonempty.
+`targets` are optional. Every declared map and the packaging target list must
+be nonempty.
 All entrypoints currently use
 `{ kind: 'node', path, export }`; both `path` and the named `export` are
 required.

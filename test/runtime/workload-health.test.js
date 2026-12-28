@@ -1214,10 +1214,15 @@ describe('scheduled workload identity', () => {
       { scheduledAt: noon, createdAt: noon + 4 * minute },
       { scheduledAt: noon + minute, createdAt: noon + 3 * minute },
     ],
+    [
+      'run-now creation time against a delayed calendar occurrence',
+      { scheduledAt: noon, createdAt: noon + 4 * minute },
+      { runNow: true, createdAt: noon + 3 * minute },
+    ],
   ])('selects the newest run by %s', async (_label, older, newer) => {
     const bindings = resolveManifestScheduleBindings(calendar.execution);
     const { scheduleId, workflowId, planId, definitionId } = bindings[0];
-    /** @param {string} runId @param {{createdAt?: number, finishedAt?: number, scheduledAt?: number, status?: string}} run */
+    /** @param {string} runId @param {{createdAt?: number, finishedAt?: number, scheduledAt?: number, status?: string, runNow?: boolean}} run */
     const state = (runId, run) => {
       const {
         createdAt = noon + 1,
@@ -1238,10 +1243,23 @@ describe('scheduled workload identity', () => {
           createdAt,
           // A signal rejected after the end can move this, never the finish.
           updatedAt: finishedAt + 100,
-          trigger: { kind: 'workflow', workflowId, planId, cause },
+          trigger: {
+            kind: 'workflow',
+            workflowId,
+            planId,
+            ...(run.runNow ? {} : { cause }),
+          },
         },
         events: [
-          { observed_at: createdAt, payload: { run: { status: 'RUNNING' } } },
+          {
+            sequence: 1,
+            type: 'workflow-run-created',
+            actor: run.runNow
+              ? { kind: 'resident-run-now', id: definitionId }
+              : { kind: 'resident-schedule', id: appId },
+            observed_at: createdAt,
+            payload: { run: { status: 'RUNNING' } },
+          },
           {
             observed_at: finishedAt,
             payload: { run: { status }, invocation: { activityId: 'refresh' } },
@@ -1269,6 +1287,90 @@ describe('scheduled workload identity', () => {
         lastFinishedAt: 'finishedAt' in newer ? newer.finishedAt : noon + hour,
       });
     }
+  });
+
+  test('credits off-calendar run-now only to its exact tracked schedule, never the direct workflow', async () => {
+    const app = build({
+      ...contract,
+      schedules: {
+        hourly: schedule('0 * * * *'),
+        often: schedule('* * * * *'),
+      },
+      workloads: {
+        hourly: { schedule: 'hourly', maxAgeMs: hour },
+        started: { workflow: 'sync', maxAgeMs: hour },
+      },
+    });
+    const [hourly, often] = resolveManifestScheduleBindings(app.execution);
+    const { store, status, clock } = fixture(app);
+    const runNow = { kind: 'resident-run-now', id: hourly.definitionId };
+    const { direct, manual } = await store(async (ledger) => {
+      /**
+       * @param {number} offset
+       * @param {{kind: string, id: string}} actor
+       * @param {() => unknown} handler
+       * @param {typeof contract.workflows.sync} [definition]
+       */
+      const start = async (
+        offset,
+        actor,
+        handler,
+        definition = contract.workflows.sync,
+      ) => {
+        const runId = createWorkflowRunId({
+          appId,
+          idempotencyKey: `start-${offset}`,
+        });
+        clock.mockReturnValue(noon + offset);
+        await ledger.createWorkflowRun({
+          appId,
+          runId,
+          revisionId: app.revisionId,
+          workflowId: 'sync',
+          definition,
+          actor,
+          transitionId: 'workflow-start',
+          // Matching input or caller metadata is not proof of a scheduled start.
+          input: hourly.scheduleDefinition.input,
+          callerMetadata: { actor: runNow },
+        });
+        await runWorkflow(
+          ledger,
+          runId,
+          attempt(clock, handler, noon + offset + 1),
+        );
+        return runId;
+      };
+      const direct = await start(
+        0,
+        { kind: 'local', id: hourly.definitionId },
+        fail,
+      );
+      const manual = await start(10, runNow, report(noon, { deferred: 2 }));
+      // The other schedule has the same workflow but no workload of its own.
+      await start(20, { ...runNow, id: often.definitionId }, report(noon));
+      // Even the right actor cannot make a different plan count.
+      await start(30, runNow, report(noon), {
+        steps: [{ ...contract.workflows.sync.steps[0], id: 'other' }],
+      });
+      return { direct, manual };
+    });
+    expect((await status()).workloads).toMatchObject([
+      {
+        workloadId: 'hourly',
+        scheduleId: 'hourly',
+        state: 'partial',
+        lastRunId: manual,
+        lastFullSuccessAt: null,
+      },
+      {
+        workloadId: 'started',
+        scheduleId: null,
+        state: 'failed',
+        lastRunId: direct,
+        lastFullSuccessAt: null,
+      },
+    ]);
   });
 
   test('separates schedules sharing a workflow, other starts and out-of-order occurrences', async () => {
