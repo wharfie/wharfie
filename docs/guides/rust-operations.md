@@ -246,9 +246,71 @@ restarted service finishes that drain and exits. Start it again to resume.
 
 ## Run at login on macOS
 
-Put the final signed executable at its permanent path. As the logged-in user,
-create a LaunchAgent for the app ID (here `steady-file-rs`). Use one job per
-app ID in this login session.
+As the logged-in GUI user, set `WHARFIE_DATA_ROOT` to an existing private
+directory (mode `0700`). Run the final signed executable:
+
+```sh
+"$app" wharfie service install
+```
+
+This installs and starts `~/Library/LaunchAgents/io.wharfie.<app-id>.plist`.
+Use one job and one root per app ID. The receipt names `executable` and,
+after an upgrade, `previousExecutable`. The installer keeps private,
+revision-named copies under `~/Library/Application Support/Wharfie/io.wharfie.<app-id>/`.
+You can now rebuild the original. Keep the installed files and the root
+stable. Set [activity settings](#configure-activity-settings) for each install:
+`pass` values are written to the plist and private installer receipt. Set
+secrets separately for the login worker and for your terminal's health check.
+The installer never copies secrets into either file.
+
+**Upgrade or roll back.** Run `service install` from the new build, or from
+`previousExecutable` to go back. If it lists schedules, review them before
+repeating with exactly those IDs, for example:
+
+```sh
+"$next" wharfie service install --reset-schedule morning nightly
+```
+
+Added or changed schedules start at handoff, removed schedules stop and
+unchanged ones keep their progress. Check time zone rules and make a
+[backup](#back-up-and-restore-one-application) before upgrading. Each rollback
+is another handoff, with its own reset decision. It keeps intervening work.
+Running the same build again updates changed plain settings or checks the
+existing worker.
+
+The installer pauses admission, lets the current worker finish queued work,
+unloads the job and waits for `readyForHandoff`. It refuses a manual owner,
+an operator's pause, uncertain work or outstanding scheduled runtime jobs.
+Check `wharfie admission status` for blockers. If work doesn't drain in
+30 seconds, the installer resumes its own pause without stopping the worker.
+Don't run other service or admission commands during the change.
+
+**After interruption**, check `wharfie admission status` and rerun the command
+with the same root. Before handoff the installer can restore the old job and
+resume its pause. After handoff the new revision is already selected, even
+if bootstrap or `doctor --require-worker` failed. Repair the settings or job
+and retry `service install` with that revision. The installer checks that the
+healthy worker's PID and epoch belong to the loaded job. It never reverses a
+handoff on a failed health check.
+
+**Uninstall** with `"$app" wharfie service uninstall`. It drains the worker,
+removes the login job and reopens admission. The data root, run history,
+schedule progress and saved executables remain.
+
+**Existing manual job.** To switch from the unedited generated plist below,
+run `"$next" wharfie service install --adopt "$app"` with the absolute path
+to the trusted, still-installed executable. This runs its `service launch-agent`
+and requires an exact match, including settings. Put `--reset-schedule` last
+if needed. `service uninstall --adopt "$app"` can remove such a job directly.
+For an older executable without `service install`, use the
+[manual rollback procedure](#upgrade-or-roll-back) after uninstalling the
+managed job.
+
+### Generate and manage the job yourself
+
+For manual management, put the final signed executable at its permanent
+path. As the logged-in user, create a LaunchAgent for the app ID (here
+`steady-file-rs`).
 
 ```sh
 mkdir -p "$HOME/Library/LaunchAgents"
