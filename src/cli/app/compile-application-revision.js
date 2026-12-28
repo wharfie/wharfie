@@ -549,7 +549,7 @@ export function forEachJavaScriptAstChild(node, visit) {
  * @param {(node: Record<string, any>, parent: Record<string, any> | null) => void} visit - Node visitor.
  * @param {Record<string, any> | null} [parent] - Parent AST node.
  */
-function walkJavaScriptAst(node, visit, parent = null) {
+export function walkJavaScriptAst(node, visit, parent = null) {
   visit(node, parent);
   forEachJavaScriptAstChild(node, (child) =>
     walkJavaScriptAst(child, visit, node),
@@ -587,7 +587,7 @@ function addJavaScriptBinding(scope, name, kind = 'local') {
  * @param {string} name - Binding name.
  * @returns {{ kind: 'local'|'node-module-namespace'|'node-create-require'|'native-loader' } | undefined} - Nearest binding.
  */
-function resolveJavaScriptBinding(scope, name) {
+export function resolveJavaScriptBinding(scope, name) {
   /** @type {JavaScriptScope | null} */
   let current = scope;
   for (; current; current = current.parent) {
@@ -669,7 +669,7 @@ const JAVASCRIPT_BLOCK_SCOPE_NODE_TYPES = new Set([
  * @param {Record<string, any>} ast - Babel file AST.
  * @returns {{ scopeByNode: WeakMap<Record<string, any>, JavaScriptScope>, rootScope: JavaScriptScope }} - Scope index.
  */
-function indexJavaScriptScopes(ast) {
+export function indexJavaScriptScopes(ast) {
   const rootScope = createJavaScriptScope(null, 'program');
   const scopeByNode = new WeakMap();
 

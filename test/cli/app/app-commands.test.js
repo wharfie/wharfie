@@ -1,10 +1,12 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 
 import { kitchenSinkExternalDependencies } from '../../fixtures/apps/native-kitchen-sink/config.js';
@@ -62,6 +64,48 @@ function runCli(args, options = {}) {
 }
 
 describe('wharfie app commands', () => {
+  it.each([
+    [['--version'], /^\d+\.\d+\.\d+/],
+    [['app', 'run', '--help'], /Usage: wharfie app run/],
+    [
+      ['app', 'run', 'echo-event', '--input={"who":"explicit"}'],
+      /hello explicit/,
+    ],
+    [['app', 'run', 'echo-event', '--input', ''], /hello world/],
+    [['ops', 'list', '--json'], /wharfie\.execution-ledger\.run-page/],
+  ])(
+    'finishes %j while the parent keeps stdin open',
+    async (args, expected) => {
+      const cwd = createHelloWorldDirectory();
+      const root = path.dirname(cwd);
+      const child = spawn(process.execPath, [binPath, ...args], {
+        cwd,
+        stdio: 'pipe',
+        env: {
+          PATH: process.env.PATH,
+          HOME: root,
+          TMPDIR: root,
+          WHARFIE_CONTROL_ADAPTER: 'vanilla',
+          WHARFIE_CONTROL_PATH: path.join(root, 'control'),
+        },
+        timeout: 15_000,
+        killSignal: 'SIGKILL',
+      });
+      const [[code, signal], stdout, stderr] = await Promise.all([
+        once(child, 'close'),
+        text(child.stdout),
+        text(child.stderr),
+      ]);
+      expect({ code, signal, stderr }).toEqual({
+        code: 0,
+        signal: null,
+        stderr: '',
+      });
+      expect(stdout).toMatch(expected);
+    },
+    30_000,
+  );
+
   it('runs a demo activity from the CLI with --input JSON', () => {
     const helloWorldDir = createHelloWorldDirectory();
     const result = runCli([
@@ -89,9 +133,21 @@ describe('wharfie app commands', () => {
 
   it('runs a demo activity from the CLI using stdin JSON as input', () => {
     const helloWorldDir = createHelloWorldDirectory();
+    // Check inheritance while loading the manifest, before activity isolation.
+    appendFileSync(
+      path.join(helloWorldDir, 'wharfie.app.js'),
+      `
+import { execFileSync } from 'node:child_process';
+const inherited = execFileSync(process.execPath, ['-p', 'process.env.stdin'], { encoding: 'utf8' });
+if (inherited.trim() !== 'caller-owned') throw new Error('stdin environment changed');
+`,
+    );
     const result = runCli(
       ['app', 'run', 'echo-event', '--dir', helloWorldDir, '--no-pretty'],
-      { input: '{"who":"stdin-user"}' },
+      {
+        input: '{"who":"stdin-user"}',
+        env: { ...process.env, stdin: 'caller-owned' },
+      },
     );
 
     expect(result.status).toBe(0);
@@ -102,6 +158,29 @@ describe('wharfie app commands', () => {
       message: 'hello stdin-user',
       requestId: null,
     });
+  });
+
+  it('passes large UTF-8 input intact even when it exceeds the process environment limit', () => {
+    const dir = createHelloWorldDirectory();
+    const who = '€'.repeat(30_000);
+    // Exceed exec's environment limit without exceeding the separate 1 MiB
+    // encoded activity attempt limit after parsing.
+    const result = runCli(['app', 'run', 'echo-event', '--dir', dir], {
+      input: JSON.stringify({ who }) + ' '.repeat(1_100_000),
+    });
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).who).toBe(who);
+  });
+
+  it('rejects malformed UTF-8 rather than silently substituting a character', () => {
+    const dir = createHelloWorldDirectory();
+    const result = runCli(['app', 'run', 'echo-event', '--dir', dir], {
+      input: Buffer.from('{"who":"\xff"}', 'latin1'),
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/utf-8/i);
   });
 
   it('prints the one canonical manifest for the kitchen-sink fixture', () => {
