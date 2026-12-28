@@ -1,0 +1,19 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "settings" },
+  "environment": { "pass": ["MYAPP_DB"], "secret": ["MYAPP_TOKEN"] },
+  "activities": { "lookup": {} },
+  "workflows": {
+    "query": {
+      "steps": [
+        {
+          "kind": "activity",
+          "id": "read",
+          "activity": "lookup",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    }
+  }
+}

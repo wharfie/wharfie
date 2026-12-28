@@ -197,6 +197,23 @@ requires a live `RUNNING` worker. `recorded.workerAlive` checks for a local
 process holding this epoch's lock; it cannot tell whether work is making
 progress. These commands neither start workers nor create a missing ledger.
 
+## Configure activity settings
+
+If your app [declares settings](rust-applications.md#declare-activity-settings),
+run `"$app" wharfie doctor` in the environment you intend to use for the
+worker. `missing-environment` (exit 2) lists absent, empty or non-UTF-8
+settings by name in `checks.missingEnvironment`, even before a store exists.
+This checks the calling process, not another process's environment.
+Workers and foreground runs check settings before taking ownership.
+
+`service unit` and `service launch-agent` copy the current `pass` values
+into the generated file. Set them before generating it, use printable text
+without control characters and regenerate when they change. Both commands
+list required `secret` names on stderr. Supply those separately to the
+worker, for example with a private systemd `EnvironmentFile` in an override
+or a supervisor that retrieves the secrets before starting `service run`.
+A login job doesn't inherit exports from your terminal.
+
 ## Install a Linux service
 
 With a systemd user manager, place the executable at its permanent absolute

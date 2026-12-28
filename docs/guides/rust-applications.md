@@ -208,6 +208,39 @@ On macOS, add `"runAtLogin": true` to the `morning` schedule to also
 [run once per GUI login](rust-operations.md#run-at-login-on-macos).
 Keep `overlap` set to `coalesce`. Omit `runAtLogin` for a portable calendar.
 
+## Declare activity settings
+
+The CLI and argument mapper see the caller's environment. By default the
+Node-free resident clears it for activities, including `HOME` and `PATH`.
+To use the same database for an interactive run and a scheduled job, add
+names, never values, to the embedded manifest:
+
+```json
+{
+  "environment": { "pass": ["MYAPP_HOME"], "secret": ["MYAPP_TOKEN"] }
+}
+```
+
+Set `MYAPP_HOME` to an absolute directory and read it with
+`std::env::var("MYAPP_HOME")` in the handler. Both lists are required at
+execution time: each declared setting must have a nonempty UTF-8 value.
+Only `pass` values are written into [generated services](rust-operations.md#configure-activity-settings).
+Use `secret` for credentials. Every activity in this app can read them, as
+can processes it starts unless you clear their environment. Keep values out
+of inputs, results, errors, logs and printed output.
+
+Use 1–64 distinct names across the two lists; omit either list if unused.
+Choose an app-specific prefix: names match `[A-Z][A-Z0-9]*_[A-Z0-9_]+`
+and are at most 128 characters. Wharfie, loader, runtime and supervisor
+prefixes such as `WHARFIE_`, `LD_`, `DYLD_`, `RUST_` and `SYSTEMD_` are
+reserved.
+
+`run` and `resume` use their own settings. `start` and `submit` only queue
+work: the worker supplies its settings, including for schedules, webhooks
+and workflows started by MCP. Immediate MCP activities use the MCP server's
+settings. Values aren't stored with a run or pinned by its revision, so
+configure the same destination on replacement workers.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.
@@ -295,8 +328,8 @@ empty one. A mapper's stdin isn't, so don't read it there.
 - One attempt can log 256 entries and 8 MiB. After that `ctx.log` returns an
   error, and the handler can still finish.
 - The Node host doesn't offer `runtime.effects` to native activities.
-- Pass everything through the input. Don't rely on environment variables or on
-  the working directory in an activity.
+- Pass per-run data through the input. Activities have a private working
+  directory. Only the Node-free resident supports [declared settings](#declare-activity-settings).
 - `main` runs again for each attempt, and a host may also run it without one.
   Before `run()`, do nothing that needs the environment or has side effects.
 - A child process inherits `WHARFIE_NATIVE_MODE`. Remove that variable if you

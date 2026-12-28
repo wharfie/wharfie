@@ -3,6 +3,7 @@
 mod activities;
 mod cutoff;
 mod effects;
+mod environment;
 mod interruption;
 mod operations;
 mod recovery;

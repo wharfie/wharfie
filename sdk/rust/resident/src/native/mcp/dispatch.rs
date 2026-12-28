@@ -199,7 +199,13 @@ fn invoke(
     let transcript = tempfile::tempfile_in(scratch.path())?;
     let file = host.program.check()?;
     ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
-    let mut command = activity_command(&host.program, scratch.path(), &transcript, "activity")?;
+    let mut command = activity_command(
+        &host.program,
+        scratch.path(),
+        &transcript,
+        "activity",
+        &host.manifest.environment().settings()?,
+    )?;
     command.stderr(std::process::Stdio::null());
     let mut child = host.program.spawn(&mut command, file)?;
     // Never arm a durable lease: the guard should stop this group immediately

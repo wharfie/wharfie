@@ -11,6 +11,7 @@ use signal_hook::{
 };
 use std::{
     env,
+    fmt::Write,
     fs::{self, File, TryLockError},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -180,13 +181,33 @@ pub(crate) enum Manager {
     Launchd,
 }
 
-fn xml_path(path: &str) -> String {
-    path.replace('&', "&amp;")
+fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
 pub(crate) fn unit(host: &dyn Host, root: &Path, manager: Manager) -> Result<()> {
+    let definition = render(host, root, &env::current_exe()?, manager)?;
+    let secrets = host.environment().secrets();
+    if !secrets.is_empty() {
+        crate::warning::warn(format_args!(
+            "Supply these secrets separately to the worker: {}",
+            secrets.join(", ")
+        ));
+    }
+    print!("{definition}");
+    Ok(())
+}
+
+/// Render the whole definition before emitting anything. Never read a secret
+/// value here, even if the operator happens to have it in this environment.
+pub(crate) fn render(
+    host: &dyn Host,
+    root: &Path,
+    program: &Path,
+    manager: Manager,
+) -> Result<String> {
     let app = host.identity();
     ensure!(
         wharfie_app::host::logical_id(&app.app_id)
@@ -201,10 +222,33 @@ pub(crate) fn unit(host: &dyn Host, root: &Path, manager: Manager) -> Result<()>
         root.is_dir(),
         "create a private data root before installing"
     );
-    let program = unit_path(&env::current_exe()?)?;
+    let program = unit_path(program)?;
     let data = unit_path(root)?;
-    match manager {
-        Manager::Launchd => println!(
+    let mut settings = String::new();
+    for entry in host.environment().plain() {
+        let (name, value) = entry?;
+        ensure!(
+            !value.contains(char::is_control) && !value.contains(['\u{fffe}', '\u{ffff}']),
+            "unsupported service value for {name}; use printable text"
+        );
+        match manager {
+            Manager::Launchd => writeln!(
+                settings,
+                "        <key>{name}</key><string>{}</string>",
+                xml_text(&value)
+            )?,
+            Manager::Systemd => {
+                // Environment= expands % specifiers and C escapes, but not $.
+                let literal = value
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('%', "%%");
+                writeln!(settings, "Environment=\"{name}={literal}\"")?;
+            }
+        }
+    }
+    Ok(match manager {
+        Manager::Launchd => format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -220,26 +264,29 @@ pub(crate) fn unit(host: &dyn Host, root: &Path, manager: Manager) -> Result<()>
         <string>{}</string>
     </array>
     <key>EnvironmentVariables</key>
-    <dict><key>WHARFIE_DATA_ROOT</key><string>{}</string></dict>
+    <dict>
+        <key>WHARFIE_DATA_ROOT</key><string>{}</string>
+{settings}    </dict>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
     <key>ExitTimeOut</key><integer>120</integer>
     <key>Umask</key><integer>63</integer>
 </dict>
-</plist>"#,
+</plist>
+"#,
             app.app_id,
-            xml_path(&program),
+            xml_text(&program),
             app.revision_id,
-            xml_path(&data)
+            xml_text(&data)
         ),
-        Manager::Systemd => println!(
+        Manager::Systemd => format!(
             r#"[Unit]
 Description=Wharfie worker for {}
 
 [Service]
 Type=exec
 Environment="WHARFIE_DATA_ROOT={data}"
-ExecStart="{program}" wharfie service run --revision {}
+{settings}ExecStart="{program}" wharfie service run --revision {}
 UMask=0077
 KillMode=mixed
 TimeoutStopSec=120
@@ -247,9 +294,9 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target"#,
+WantedBy=default.target
+"#,
             app.app_id, app.revision_id
         ),
-    }
-    Ok(())
+    })
 }

@@ -18,6 +18,7 @@ pub struct Identity {
 pub struct HostHealth {
     pub program_intact: Option<bool>,
     pub disk_space_ok: Option<bool>,
+    pub missing_environment: Vec<String>,
 }
 
 /// What an operator asked to run.
@@ -34,6 +35,11 @@ pub type Effects<'a> = &'a mut dyn FnMut(Delivery) -> Result<Value>;
 /// The half of an application that knows how to run its code.
 pub trait Host {
     fn identity(&self) -> Identity;
+
+    /// Names of settings needed by activities of this revision.
+    fn environment(&self) -> &crate::Environment {
+        &crate::environment::EMPTY
+    }
 
     /// Bind a run name to its input, steps and durable identities.
     fn prepare(&self, name: &str, start: Start) -> Result<Request>;
