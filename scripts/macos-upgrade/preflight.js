@@ -74,6 +74,8 @@ function preflightId(report) {
 async function inspectProfile(plan, { reader, tools, issues }) {
   return await issues.attempt('profile', 'profile-unverified', async () => {
     const profile = renderMacOSLoginAgent(plan.profile);
+    if (plan.profile.artifactIds.length === 2)
+      check(profile.storeBindingId, 'stores-unverified');
     const { files, supervisor, supervisorBytes, script, jobs } = profile;
     /** @type {Record<string, string>} */
     const digests = {};
@@ -84,6 +86,11 @@ async function inspectProfile(plan, { reader, tools, issues }) {
     ) =>
       await issues.attempt(`profile.${name}`, 'profile-changed', () => {
         const bytes = reader.bytes(path, { secret: true });
+        if (name === 'launcher')
+          check(
+            (reader.observe(path, { secret: true }).mode & 0o7777n) === 0o700n,
+            'profile-changed',
+          );
         digests[name] = createSha256Id({ prefix: 'file', payload: bytes });
         check(matches(bytes), 'profile-changed');
       });
@@ -210,6 +217,14 @@ function readPrevious(path, reader, now) {
       typeof report.worker.pausedRevisionId === 'string' &&
       Number.isSafeInteger(report.worker.observedAt) &&
       report.worker.observedAt <= report.observedAt &&
+      Number.isSafeInteger(report.validUntil) &&
+      report.validUntil >= now &&
+      report.validUntil ===
+        Math.min(
+          report.worker.observedAt,
+          report.startup?.observedAt ?? report.worker.observedAt,
+        ) +
+          OBSERVATION_MAX_AGE_MS &&
       report.preflightId === preflightId(report),
     'previous-review-invalid',
   );
@@ -340,8 +355,10 @@ export async function runPreflight(input, dependencies = {}) {
     ? compareHelpers(releases.installed, releases.candidate, listedHelpers)
     : null;
 
+  const storeBindingId = deployed?.profile.storeBindingId ?? null;
   const binding = bindingId({
     plan,
+    storeBindingId,
     profile: deployed?.digests ?? null,
     osBuild: deployed?.osBuild ?? null,
     jobs: jobs.digests,
@@ -382,10 +399,11 @@ export async function runPreflight(input, dependencies = {}) {
         reviewWorker({
           step,
           ...releases,
+          storeBindingId,
           doctor: reader.json(doctorPath, { secret: true }),
           admission: reader.json(admissionPath, { secret: true }),
           resets: calendars?.resets ?? [],
-          previous: previous?.worker,
+          previous,
           now: observedAt,
         }),
       );
@@ -425,12 +443,11 @@ export async function runPreflight(input, dependencies = {}) {
           readAccess(name, report, { ...scope, now: observedAt }),
       };
     };
-    // A handoff answer must come from after replacement was cleared (truncating
-    // to whole seconds to match `date +%s`), so a fast rollback cannot reuse an
-    // earlier grant.
+    // The job reports whole seconds. Never round down the clearance time:
+    // an answer in the same second cannot establish that it came later.
     const candidateNotBefore =
       step === 'handoff' && previous
-        ? Math.floor(previous.worker.observedAt / 1000) * 1000
+        ? (Math.floor(previous.observedAt / 1000) + 1) * 1000
         : undefined;
     const reviewed = reviewPermissions({
       installed: access(plan.installed, releases.installed, undefined),
@@ -456,6 +473,13 @@ export async function runPreflight(input, dependencies = {}) {
       issues.add('access-check-missing', 'profile');
   }
 
+  if (storeBindingId)
+    await issues.attempt('profile', 'changed-during-check', () =>
+      check(
+        renderMacOSLoginAgent(plan.profile).storeBindingId === storeBindingId,
+        'changed-during-check',
+      ),
+    );
   if (!reader.unchanged()) issues.add('changed-during-check', 'inputs');
 
   const cleared = issues.items.length === 0;
@@ -475,7 +499,10 @@ export async function runPreflight(input, dependencies = {}) {
     observedAt,
     validUntil:
       cleared && evidence.length
-        ? Math.min(...evidence) + OBSERVATION_MAX_AGE_MS
+        ? Math.min(
+            Math.min(...evidence) + OBSERVATION_MAX_AGE_MS,
+            previous?.validUntil ?? Infinity,
+          )
         : null,
     bindingId: binding,
     worker,

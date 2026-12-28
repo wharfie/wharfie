@@ -26,6 +26,7 @@ import {
   renderMacOSLoginAgent,
 } from '../../scripts/macos-login-agent.js';
 import { createSha256Id } from '../../src/core/runtime/content-id.js';
+import { createStoreFiles } from '../helpers/macos-upgrade.js';
 
 const itOnMac =
   process.platform === 'darwin' && process.geteuid?.() ? it : it.skip;
@@ -450,6 +451,70 @@ itOnMac(
     rmSync(join(options.directory, 'tmp'), { recursive: true });
     expect(() => renderMacOSLoginAgent(options)).toThrow();
     expect(existsSync(join(options.directory, 'tmp'))).toBe(false);
+  },
+);
+
+itOnMac(
+  'binds both captures and refuses a swapped store before enrollment or replacement',
+  () => {
+    const options = fixture();
+    const stores = createStoreFiles(options);
+    const app = join(options.directory, 'app');
+    writeFileSync(
+      app,
+      `#!/bin/sh
+case "$*" in
+  "wharfie doctor --json") echo '{"probe":"doctor"}'; exit 2 ;;
+  "wharfie admission status --json"|"wharfie admission status --timing --json")
+    echo '{"probe":"admission"}'
+    if [ -f ./swap ]; then
+      /bin/mv ./swap ./data/applications/example/state/control/lmdb/data.mdb
+    fi
+    exit 0 ;;
+  *) exit 99 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    execFileSync('/usr/bin/codesign', ['--sign', '-', app]);
+    options.artifactIds.push(
+      createSha256Id({ prefix: 'waf1', payload: readFileSync(app) }),
+    );
+    const { launcher } = prepareMacOSLoginAgent(options);
+    const { storeBindingId } = renderMacOSLoginAgent(options);
+    expect(storeBindingId).toMatch(/^wms1_/);
+    const invoke = (/** @type {string[]} */ ...args) =>
+      spawnSync(launcher, args, { env: {}, encoding: 'utf8', timeout: 5000 });
+    for (const [probe, ...args] of [
+      ['doctor'],
+      ['admission'],
+      ['admission', '--timing'],
+    ]) {
+      const { status, stdout } = invoke('capture', probe, ...args);
+      expect(status).toBe(probe === 'doctor' ? 2 : 0);
+      expect(JSON.parse(stdout)).toEqual({
+        report: { probe },
+        storeBindingId,
+        capturedAt: expect.any(Number),
+      });
+      expect(stdout).not.toContain(options.directory);
+    }
+    expect(invoke('capture', 'admission', 'resume').status).toBe(78);
+    expect(invoke('capture', 'worker').status).toBe(78);
+    const { lock } = stores.application;
+    renameSync(lock, `${lock}.old`);
+    writeFileSync(lock, '', { mode: 0o600 });
+    expect(invoke('worker').status).toBe(78);
+    expect(invoke('capture', 'doctor').status).toBe(78);
+    renameSync(`${lock}.old`, lock);
+    // An identity change during the read must not leave a usable envelope.
+    writeFileSync(join(options.directory, 'swap'), '', { mode: 0o600 });
+    const interrupted = invoke('capture', 'admission');
+    expect(interrupted.status).toBe(78);
+    expect(() => JSON.parse(interrupted.stdout)).toThrow();
+    expect(invoke('wharfie', 'worker', '--supervised', 'unused').status).toBe(
+      78,
+    );
   },
 );
 

@@ -25,10 +25,11 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { main } from '../../scripts/macos-upgrade-preflight.js';
+import { renderMacOSLoginAgent } from '../../scripts/macos-login-agent.js';
 import { FileReader } from '../../scripts/macos-upgrade/files.js';
 import { formatPreflight } from '../../scripts/macos-upgrade/format.js';
 import { classifyJob } from '../../scripts/macos-upgrade/jobs.js';
@@ -113,7 +114,7 @@ describeAsUser('macOS upgrade preflight', () => {
 
     const { previousPath, report: replace } = await d.replace();
     expect(codes(replace)).toEqual([]);
-    expect(replace.validUntil).toBe(d.system.now - 1000 + 600_000);
+    expect(replace.validUntil).toBe(replace.observedAt - 1000 + 600_000);
     d.select(d.candidate);
     d.answerAccess(d.candidate, { calendar: 'granted' });
     const handoff = await d.check('handoff', {
@@ -132,6 +133,7 @@ describeAsUser('macOS upgrade preflight', () => {
     expect(codes(handoff)).toEqual([]);
     expect(handoff.startup.startupMs).toBe(8500);
     expect(handoff.bindingId).toBe(replace.bindingId);
+    expect(handoff.validUntil).toBe(replace.validUntil);
     expect(handoff.nextActions).toEqual([
       {
         message: expect.stringContaining('refuses this command if admission'),
@@ -210,7 +212,6 @@ describeAsUser('macOS upgrade preflight', () => {
     ]);
     d.plan.acceptedResets = ['old', 'daily', 'added'];
     expect((await d.check('review')).cleared).toBe(true);
-    d.answerAccess(d.candidate, { calendar: 'granted' });
     const { report } = await d.handoff({ resets: ['added', 'daily', 'old'] });
     expect(codes(report)).toEqual([]);
     expect(report.nextActions[0].argv.slice(-5)).toEqual([
@@ -229,7 +230,6 @@ describeAsUser('macOS upgrade preflight', () => {
       candidate: { schedules: { daily: DAILY, own: DAILY } },
     });
     d.plan.acceptedResets = ['own'];
-    d.answerAccess(d.candidate, { calendar: 'granted' });
     const rows = [
       {
         scheduleId: 'daily',
@@ -267,7 +267,6 @@ describeAsUser('macOS upgrade preflight', () => {
 
   it('refuses a handoff when the worker and the packages disagree about calendars', async () => {
     const d = deploy();
-    d.answerAccess(d.candidate, { calendar: 'granted' });
     const { report: mismatch } = await d.handoff({ resets: ['daily'] });
     expect(codes(mismatch)).toEqual([
       'calendar-reset-mismatch',
@@ -280,7 +279,6 @@ describeAsUser('macOS upgrade preflight', () => {
       candidate: { schedules: { daily: { ...DAILY, cron: '0 7 * * *' } } },
     });
     d.plan.acceptedResets = ['daily'];
-    d.answerAccess(d.candidate, { calendar: 'granted' });
     const missingCursor = await d.handoff({
       resets: ['daily'],
       doctor: {
@@ -361,6 +359,27 @@ describeAsUser('macOS upgrade preflight', () => {
   });
 
   describe('packages', () => {
+    it.each(['installed', 'candidate'])(
+      'refuses a %s release without a nonempty, classified activity set',
+      async (side) => {
+        for (const activities of /** @type {const} */ ([
+          'none',
+          'unclassified',
+        ])) {
+          const d = deploy({ [side]: { activities } });
+          for (const report of [
+            await d.check('review'),
+            await d.check('replace', d.observe('stopped')),
+          ]) {
+            expect(report.issues).toMatchObject([
+              { code: 'supervision-unsupported', subject: side },
+            ]);
+            expect(report.nextActions).toEqual([]);
+          }
+        }
+      },
+    );
+
     /** @type {[string, (d: Deployment) => void, string[]][]} */
     const cases = [
       [
@@ -488,6 +507,16 @@ describeAsUser('macOS upgrade preflight', () => {
       const d = deploy({ candidate: { appId: 'other' } });
       expect(codes(await d.check('review'))).toEqual(['app-mismatch']);
     });
+
+    it('does not echo private property-list keys as entitlement names', async () => {
+      const d = deploy();
+      d.system.signatures.set(d.candidate.executable, {
+        entitlements: { '/private-value': true },
+      });
+      const report = await d.check('review');
+      expect(codes(report)).toEqual(['signature-invalid']);
+      expect(JSON.stringify(report)).not.toContain('private-value');
+    });
   });
 
   describe('profile', () => {
@@ -496,6 +525,12 @@ describeAsUser('macOS upgrade preflight', () => {
         [
           'an edited launcher',
           (d) => appendFileSync(d.rendered.files.launcher, '# edited\n'),
+          'profile-changed',
+          'profile.launcher',
+        ],
+        [
+          'a non-executable launcher',
+          (d) => chmodSync(d.rendered.files.launcher, 0o600),
           'profile-changed',
           'profile.launcher',
         ],
@@ -528,8 +563,8 @@ describeAsUser('macOS upgrade preflight', () => {
             renameSync(d.profile.dataRoot, d.at('old-data'));
             mkdirSync(d.profile.dataRoot, { mode: 0o700 });
           },
-          'profile-changed',
-          'profile.launcher',
+          'stores-unverified',
+          'profile',
         ],
         [
           'a missing store',
@@ -882,8 +917,7 @@ describeAsUser('macOS upgrade preflight', () => {
         // The same signing identity is not evidence either.
         for (const release of [d.plan.installed, d.plan.candidate])
           d.system.signatures.set(release.executable, { requirement: 'same' });
-        answer(d);
-        const { report, cleared } = await d.handoff();
+        const { report, cleared } = await d.handoff(undefined, () => answer(d));
         // Earlier steps report the unknown without blocking.
         expect(cleared.cleared).toBe(true);
         expect(cleared.permissions[0].recheck).toBe(true);
@@ -926,24 +960,25 @@ describeAsUser('macOS upgrade preflight', () => {
 
     it('blocks a fast rollback or handoff that reuses an access answer from before replacement', async () => {
       const d = deploy();
-      // Recorded 5 seconds before replace, still well within the 10-minute cap.
-      d.answerAccess(
-        d.candidate,
-        { calendar: 'granted' },
-        { observedAt: d.system.now - 5000 },
-      );
       const { report, previousPath } = await d.replace();
       expect(report.cleared).toBe(true);
       d.select(d.candidate);
-      const blocked = await d.check('handoff', {
-        ...d.observe('ready'),
-        previousPath,
-      });
-      expect(blocked.cleared).toBe(false);
-      expect(blocked.permissions[0].candidate.status).toBe('stale');
-      expect(blocked.issues).toMatchObject([
-        { code: 'permission-unconfirmed', subject: 'permissions.calendar' },
-      ]);
+      for (const observedAt of [
+        report.observedAt - 5000,
+        report.worker.observedAt,
+        report.observedAt,
+      ]) {
+        d.answerAccess(d.candidate, { calendar: 'granted' }, { observedAt });
+        const blocked = await d.check('handoff', {
+          ...d.observe('ready'),
+          previousPath,
+        });
+        expect(blocked.cleared).toBe(false);
+        expect(blocked.permissions[0].candidate.status).toBe('stale');
+        expect(blocked.issues).toMatchObject([
+          { code: 'permission-unconfirmed', subject: 'permissions.calendar' },
+        ]);
+      }
       // A fresh check run after replacement clears handoff.
       d.answerAccess(
         d.candidate,
@@ -962,6 +997,81 @@ describeAsUser('macOS upgrade preflight', () => {
   });
 
   describe('worker state', () => {
+    it('rejects either or both captures from another deployment of identical packages', async () => {
+      const d = deploy();
+      const other = deploy();
+      const { previousPath, report } = await d.replace();
+      expect(report.cleared).toBe(true);
+      other.system.now = d.system.now;
+      for (const step of /** @type {const} */ (['replace', 'handoff'])) {
+        if (step === 'handoff') {
+          d.select(d.candidate);
+          d.answerAccess(d.candidate, { calendar: 'granted' });
+        }
+        const state = step === 'replace' ? 'stopped' : 'ready';
+        const local = d.observe(state);
+        const foreign = other.observe(state);
+        const input = { ...local, previousPath };
+        expect((await d.check(step, input)).cleared).toBe(true);
+        for (const swap of [
+          { doctorPath: foreign.doctorPath },
+          { admissionPath: foreign.admissionPath },
+          foreign,
+        ]) {
+          const refusal = await d.check(step, { ...input, ...swap });
+          expect(codes(refusal)).toEqual(['observation-invalid']);
+          expect(refusal.worker).toBeNull();
+          expect(JSON.stringify(refusal)).not.toContain(other.root);
+        }
+      }
+    });
+
+    it('requires a fresh launcher date and store binding on each capture without --timing', async () => {
+      const d = deploy();
+      const input = d.observe('stopped');
+      for (const path of [input.doctorPath, input.admissionPath]) {
+        const capture = JSON.parse(readFileSync(path, 'utf8'));
+        for (const invalid of [
+          capture.report,
+          { ...capture, capturedAt: undefined },
+          { ...capture, storeBindingId: '/private-value' },
+        ]) {
+          d.write(path, invalid);
+          const report = await d.check('replace', input);
+          expect(codes(report)).toEqual(['observation-invalid']);
+          expect(JSON.stringify(report)).not.toContain('private-value');
+        }
+        for (const capturedAt of [d.system.now - 600_001, d.system.now + 1]) {
+          d.write(path, { ...capture, capturedAt });
+          expect(codes(await d.check('replace', input))).toEqual([
+            'observation-stale',
+          ]);
+        }
+        const capturedAt = d.system.now - 5000;
+        d.write(path, { ...capture, capturedAt });
+        expect((await d.check('replace', input)).validUntil).toBe(
+          capturedAt + 600_000,
+        );
+        d.write(path, capture);
+      }
+    });
+
+    it('rejects admission captured before clearance even without --timing', async () => {
+      const d = deploy();
+      const { previousPath, report } = await d.replace();
+      d.select(d.candidate);
+      d.answerAccess(d.candidate, { calendar: 'granted' });
+      const input = d.observe('ready');
+      const capture = JSON.parse(readFileSync(input.admissionPath, 'utf8'));
+      d.write(input.admissionPath, {
+        ...capture,
+        capturedAt: report.observedAt - 1000,
+      });
+      expect(
+        codes(await d.check('handoff', { ...input, previousPath })),
+      ).toEqual(['observation-stale']);
+    });
+
     it.each(
       /** @type {[string, Record<string, any>, string[]][]} */ ([
         [
@@ -1053,9 +1163,9 @@ describeAsUser('macOS upgrade preflight', () => {
 
     it('clears replacement again after a candidate that never took over', async () => {
       const d = deploy();
-      d.answerAccess(d.candidate, { calendar: 'granted' });
       const { previousPath } = await d.replace();
       d.select(d.candidate);
+      d.answerAccess(d.candidate, { calendar: 'granted' });
       // An interrupted handoff can raise the version without reopening.
       const refused = await d.check('handoff', {
         ...d.observe('ready', { version: 6 }),
@@ -1104,6 +1214,26 @@ describeAsUser('macOS upgrade preflight', () => {
           worker: null,
           startup: null,
         });
+        expect(JSON.stringify(report)).not.toContain('private-value');
+      }
+    });
+
+    it('rejects malformed pause identities independently, even when the two reports agree', async () => {
+      const d = deploy();
+      const barrier = {
+        state: 'CLOSED',
+        version: 5,
+        selectedRevisionId: null,
+        pausedRevisionId: '/private-value',
+      };
+      for (const changes of [
+        { doctor: { admission: barrier } },
+        { admission: barrier },
+        { doctor: { admission: barrier }, admission: barrier },
+      ]) {
+        const report = await d.check('replace', d.observe('stopped', changes));
+        expect(codes(report)).toEqual(['observation-invalid']);
+        expect(report.worker).toBeNull();
         expect(JSON.stringify(report)).not.toContain('private-value');
       }
     });
@@ -1288,7 +1418,6 @@ describeAsUser('macOS upgrade preflight', () => {
       ]),
     )('refuses handoff to %s', async (_name, changes, expected) => {
       const d = deploy();
-      d.answerAccess(d.candidate, { calendar: 'granted' });
       if (changes.doctor?.serving)
         changes.doctor.serving.revisionId = d.candidate.revision.revisionId;
       if (changes.doctor?.recorded?.lifecycle)
@@ -1371,64 +1500,92 @@ describeAsUser('macOS upgrade preflight', () => {
           ),
         ),
       ).toEqual(['observations-disagree']);
-      // Handoff doctor observation predates replace's worker observation.
-      d.answerAccess(d.candidate, { calendar: 'granted' });
-      const { previousPath } = await d.replace();
+      // Handoff doctor observation predates replace clearance.
+      const { previousPath, report: replacement } = await d.replace();
       d.select(d.candidate);
+      d.answerAccess(d.candidate, { calendar: 'granted' });
       expect(
         codes(
           await d.check('handoff', {
             ...d.observe('ready', {
-              doctor: { observedAt: d.system.now - 2000 },
+              doctor: { observedAt: replacement.observedAt - 1 },
             }),
             previousPath,
           }),
         ),
       ).toEqual(['observation-stale']);
-      // validUntil tracks the earlier of doctor and admission --timing captures.
-      const earlierTiming = await d.check('handoff', {
-        ...d.observe('ready', {
-          doctor: { observedAt: d.system.now - 100 },
-          admission: {
-            timing: {
-              observedAt: d.system.now - 500,
-              startingAt: d.system.now - 10_500,
-              readyAt: d.system.now - 2000,
-              startupMs: 8500,
-            },
-          },
-        }),
-        previousPath,
-      });
-      expect(earlierTiming.cleared).toBe(true);
-      expect(earlierTiming.validUntil).toBe(d.system.now - 1000 + 600_000);
-      d.answerAccess(
-        d.candidate,
-        { calendar: 'granted' },
-        { observedAt: d.system.now },
-      );
-      const timingLimitsValidity = await d.check('handoff', {
-        ...d.observe('ready', {
-          doctor: { observedAt: d.system.now - 100 },
-          admission: {
-            timing: {
-              observedAt: d.system.now - 500,
-              startingAt: d.system.now - 10_500,
-              readyAt: d.system.now - 2000,
-              startupMs: 8500,
-            },
-          },
-        }),
-        previousPath,
-      });
-      expect(timingLimitsValidity.cleared).toBe(true);
-      expect(timingLimitsValidity.validUntil).toBe(
-        d.system.now - 500 + 600_000,
-      );
     });
   });
 
   describe('binding', () => {
+    it('expires the original clearance even with fresh handoff evidence', async () => {
+      const d = deploy();
+      const timing = {
+        observedAt: d.system.now - 20_000,
+        startingAt: d.system.now - 30_000,
+        readyAt: null,
+        startupMs: null,
+      };
+      const report = await d.check(
+        'replace',
+        d.observe('stopped', { admission: { timing } }),
+      );
+      expect(report.validUntil).toBe(timing.observedAt + 600_000);
+      const previousPath = d.write(d.at('output', 'replace.json'), report);
+      d.select(d.candidate);
+      d.system.now = report.validUntil - 1;
+      d.answerAccess(d.candidate, { calendar: 'granted' });
+      const input = { ...d.observe('ready'), previousPath };
+      expect(await d.check('handoff', input)).toMatchObject({
+        cleared: true,
+        validUntil: report.validUntil,
+      });
+      d.system.now += 2;
+      expect(codes(await d.check('handoff', input))).toEqual([
+        'previous-review-invalid',
+      ]);
+    });
+
+    it.each(/** @type {const} */ (['control', 'application']))(
+      'invalidates captures and clearance after replacing the %s data file under the same root',
+      async (side) => {
+        const d = deploy();
+        const { report, previousPath } = await d.replace();
+        const input = d.observe('stopped');
+        const { data } = d.stores[side];
+        renameSync(data, `${data}.old`);
+        d.write(data, '');
+        expect(codes(await d.check('replace', input))).toEqual([
+          'profile-changed',
+          'observation-invalid',
+        ]);
+        // Even re-rendering and taking new captures cannot reuse a clearance
+        // issued against a different pair of physical stores.
+        const rendered = renderMacOSLoginAgent(d.profile);
+        d.write(rendered.files.launcher, rendered.script, 0o700);
+        d.rendered.storeBindingId = rendered.storeBindingId;
+        d.select(d.candidate);
+        d.answerAccess(d.candidate, { calendar: 'granted' });
+        const handoff = await d.check('handoff', {
+          ...d.observe('ready'),
+          previousPath,
+        });
+        expect(codes(handoff)).toEqual(['changed-since-review']);
+        expect(handoff.bindingId).not.toBe(report.bindingId);
+        expect(JSON.stringify(handoff)).not.toContain(d.root);
+      },
+    );
+
+    it('rechecks store pins after slow reads without opening or creating a lock', async () => {
+      const d = deploy();
+      const { lock } = d.stores.application;
+      d.system.onRead = () => renameSync(lock, `${lock}.old`);
+      expect(codes(await d.check('review'))).toEqual(['changed-during-check']);
+      expect(readdirSync(d.stores.application.root)).not.toContain(
+        'wharfie-holder.lock',
+      );
+    });
+
     it.each(
       /** @type {[string, (d: Deployment) => void, string[]][]} */ ([
         [
@@ -1508,10 +1665,10 @@ describeAsUser('macOS upgrade preflight', () => {
             loaded: false,
           },
         ];
-        d.answerAccess(d.candidate, { calendar: 'granted' });
         const { previousPath, report } = await d.replace();
         expect(report.cleared).toBe(true);
         d.select(d.candidate);
+        d.answerAccess(d.candidate, { calendar: 'granted' });
         const evidence = { ...d.observe('ready'), previousPath };
         expect((await d.check('handoff', evidence)).cleared).toBe(true);
         change(d);
@@ -1521,11 +1678,11 @@ describeAsUser('macOS upgrade preflight', () => {
 
     it('refuses an edited, blocked or unrelated earlier report', async () => {
       const d = deploy();
-      d.answerAccess(d.candidate, { calendar: 'granted' });
       const { report, previousPath } = await d.replace();
       const review = await d.check('review');
       const blocked = await d.check('replace');
       d.select(d.candidate);
+      d.answerAccess(d.candidate, { calendar: 'granted' });
       const evidence = { ...d.observe('ready'), previousPath };
       for (const previous of [
         { ...report, worker: { ...report.worker, admissionVersion: 4 } },
@@ -1549,8 +1706,11 @@ describeAsUser('macOS upgrade preflight', () => {
         ]);
       }
       // A future-dated replace report is refused even when its preflightId matches.
+      d.select(d.installed);
       d.system.now += 60_000;
       const future = await d.replace();
+      expect(future.report.cleared).toBe(true);
+      d.select(d.candidate);
       d.system.now -= 60_000;
       expect(
         codes(
@@ -1868,6 +2028,18 @@ describeAsUser('command', () => {
     const result = run('review', '--force');
     expect(result).toMatchObject({ status: 1, stdout: '' });
     expect(result.stderr).toMatch(/--force/);
+  }, 60_000);
+
+  it('runs the entrypoint through a symlinked checkout', () => {
+    const d = deploy();
+    symlinkSync(dirname(dirname(COMMAND)), d.at('checkout'));
+    const result = spawnSync(
+      process.execPath,
+      [d.at('checkout', 'scripts', 'macos-upgrade-preflight.js'), 'review'],
+      { encoding: 'utf8', env: {}, timeout: 60_000 },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/--plan is required/);
   }, 60_000);
 
   it('blocks with exit 2 and private output when Apple tools refuse a release', () => {

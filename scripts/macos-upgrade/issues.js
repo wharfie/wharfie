@@ -44,6 +44,10 @@ const CATALOG = {
     'A release belongs to a different application than the profile.',
     'Select packages of the same application as the login profile.',
   ],
+  'supervision-unsupported': [
+    'A release cannot enroll a supervised worker.',
+    'Use releases with at least one activity and an uncertainty policy for every activity.',
+  ],
   'target-mismatch': [
     'A release was not built for this Mac.',
     'Package the application for this macOS architecture.',
@@ -66,7 +70,11 @@ const CATALOG = {
   ],
   'profile-changed': [
     'A launcher, supervisor or launchd file is missing or differs from the reviewed profile.',
-    'Compare it with a new render of these options. If a directory identity differs, restore the original directory. Otherwise write the rendered file.',
+    'Compare it with a new render. Restore any replaced directories or stores. The launcher must have mode 0700.',
+  ],
+  'stores-unverified': [
+    'The launcher does not pin both existing local stores.',
+    'Check the data root and restore the original stores before rendering the two-release launcher.',
   ],
   'executable-unexpected': [
     'The profile executable is not the release expected at this step.',
@@ -106,11 +114,11 @@ const CATALOG = {
   ],
   'observation-missing': [
     'This step needs captured doctor and admission status output.',
-    'Capture both as JSON with launch.sh ops, using the release named here.',
+    'Run launch.sh capture doctor and launch.sh capture admission with the release named here.',
   ],
   'observation-invalid': [
-    'The captured output does not describe this release and application.',
-    'Capture doctor --json and admission status --json again through launch.sh ops. A release without doctor cannot use this preflight.',
+    'The captured output does not verify this release, application and pair of stores.',
+    'Run launch.sh capture doctor and launch.sh capture admission again from this profile. Both releases need doctor.',
   ],
   'observation-stale': [
     'The captured output is too old or dated in the future.',
@@ -177,8 +185,8 @@ const CATALOG = {
     'Keep admission paused. Grant access to the candidate or restore the installed release.',
   ],
   'previous-review-invalid': [
-    'The saved replace report is unreadable, edited or was not cleared.',
-    'Use the JSON report from the cleared replace step. If it is gone, stop the candidate, restore the installed executable and repeat that step.',
+    'The saved replace report is unreadable, edited, expired or was not cleared.',
+    'Use the current cleared replace report. If it is gone or expired, stop the candidate, restore the installed executable and repeat that step.',
   ],
   'changed-since-review': [
     'A package, profile, job, helper, plan entry or macOS itself changed after replacement was cleared.',

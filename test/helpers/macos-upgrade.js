@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { renderMacOSLoginAgent } from '../../scripts/macos-login-agent.js';
 import { runPreflight } from '../../scripts/macos-upgrade/preflight.js';
 import { validatePlan } from '../../scripts/macos-upgrade/plan.js';
+import { LMDB_HOLDER_LOCK_FILE } from '../../src/core/lib/db/lmdb-holder-lock.js';
 import {
   APPLICATION_REVISION_ASSET_NAME,
   ARTIFACT_RUNTIME_ASSET_NAME,
@@ -29,6 +30,7 @@ import {
   SOURCE_TREE_INPUT_FORMAT,
 } from '../../src/core/runtime/application-revision.js';
 import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
+import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
 
 /** @typedef {Record<string, any>} Json */
 
@@ -55,31 +57,42 @@ const digest = (value) => ({
   value: createHash('sha256').update(value).digest('base64url'),
 });
 
-/** @param {{source?: string, schedules?: Json, stepId?: string, assets?: Record<string, string>, appId?: string}} [options] */
+/** @param {{source?: string, schedules?: Json, stepId?: string, assets?: Record<string, string>, appId?: string, activities?: 'none'|'unclassified'}} [options] */
 export function createRevision(options = {}) {
   const { source = 'one', stepId = 'work', assets, appId = APP_ID } = options;
+  const contract = {
+    schemaVersion: 4,
+    app: { id: appId },
+    cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
+  };
   return createApplicationRevision({
-    contract: {
-      schemaVersion: 4,
-      app: { id: appId },
-      cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
-      activities: {
-        work: { entrypoint: { kind: 'node', path: 'a.js', export: 'work' } },
-      },
-      workflows: {
-        refresh: {
-          steps: [
-            {
-              id: stepId,
-              kind: 'activity',
-              activity: 'work',
-              input: { kind: 'workflow-input' },
+    contract:
+      options.activities === 'none'
+        ? contract
+        : {
+            ...contract,
+            activities: {
+              work: {
+                entrypoint: { kind: 'node', path: 'a.js', export: 'work' },
+                ...(options.activities === 'unclassified'
+                  ? {}
+                  : { uncertainty: 'read-only' }),
+              },
             },
-          ],
-        },
-      },
-      schedules: options.schedules ?? { daily: DAILY },
-    },
+            workflows: {
+              refresh: {
+                steps: [
+                  {
+                    id: stepId,
+                    kind: 'activity',
+                    activity: 'work',
+                    input: { kind: 'workflow-input' },
+                  },
+                ],
+              },
+            },
+            schedules: options.schedules ?? { daily: DAILY },
+          },
     inputs: {
       source: { format: SOURCE_TREE_INPUT_FORMAT, digest: digest(source) },
       dependencies: {
@@ -97,6 +110,25 @@ export function createRevision(options = {}) {
         : {}),
     },
   });
+}
+
+/** @param {{appId: string, dataRoot: string}} profile */
+export function createStoreFiles(profile) {
+  const { controlPath, applicationStatePath } =
+    createLocalAppStorageLayout(profile);
+  const create = (/** @type {string} */ path) => {
+    const root = join(path, 'lmdb');
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const data = join(root, 'data.mdb');
+    const lock = join(root, LMDB_HOLDER_LOCK_FILE);
+    for (const file of [data, lock])
+      writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+    return { root, data, lock };
+  };
+  return {
+    control: create(controlPath),
+    application: create(applicationStatePath),
+  };
 }
 
 /** @param {number} value */
@@ -256,6 +288,7 @@ export function createDeployment(options = {}) {
     ...options.profile,
   };
   if (profile.accessCheck === undefined) delete profile.accessCheck;
+  const stores = createStoreFiles(profile);
   const rendered = renderMacOSLoginAgent(profile, (path) =>
     mkdirSync(path, { mode: 0o700 }),
   );
@@ -291,7 +324,7 @@ export function createDeployment(options = {}) {
   };
   /** @type {{now: number, osBuild: string, signatures: Map<string, Partial<import('../../scripts/macos-upgrade/tools.js').Signature> | null>, refuse: Set<string>, onRead?: () => void}} */
   const system = {
-    now: 1_800_000_000_000,
+    now: 1_799_999_988_000,
     osBuild: OS_BUILD,
     signatures: new Map(),
     refuse: new Set(),
@@ -396,9 +429,15 @@ export function createDeployment(options = {}) {
       })),
       ...changes.admission,
     };
+    const capture = (/** @type {string} */ name, /** @type {Json} */ report) =>
+      write(at('output', `${state}-${name}.json`), {
+        storeBindingId: rendered.storeBindingId,
+        capturedAt: system.now - 1000,
+        report,
+      });
     return {
-      doctorPath: write(at('output', `${state}-doctor.json`), doctor),
-      admissionPath: write(at('output', `${state}-admission.json`), admission),
+      doctorPath: capture('doctor', doctor),
+      admissionPath: capture('admission', admission),
     };
   };
   /** @param {{digest: string}} release @param {Json | string} permissions @param {Json} [changes] */
@@ -422,6 +461,8 @@ export function createDeployment(options = {}) {
     );
   const replace = async () => {
     const report = await check('replace', observe('stopped'));
+    // Leave time for candidate startup and a new whole-second access answer.
+    system.now += 12_000;
     return {
       report,
       previousPath: write(at('output', 'replace.json'), report),
@@ -434,6 +475,7 @@ export function createDeployment(options = {}) {
     plan,
     profile,
     rendered,
+    stores,
     installed,
     candidate,
     select,
@@ -442,10 +484,13 @@ export function createDeployment(options = {}) {
     answerAccess,
     check,
     replace,
-    /** @param {Parameters<typeof observe>[1]} [changes] */
-    handoff: async (changes) => {
+    /** @param {Parameters<typeof observe>[1]} [changes] @param {() => void} [answer] */
+    handoff: async (changes, answer) => {
       const { previousPath, report } = await replace();
       select(candidate);
+      if (answer) answer();
+      else if (plan.candidate.permissions.length)
+        answerAccess(candidate, { calendar: 'granted' });
       return {
         cleared: report,
         previousPath,

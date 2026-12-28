@@ -29,6 +29,7 @@ import {
 } from '../../src/core/runtime/activity-attempt.js';
 import { ResidentWorkerDrainExpired } from '../../src/core/runtime/activity-transport-diagnostic.js';
 import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
+import { describeRunTiming } from '../../src/core/runtime/operator/execution-timing.js';
 import { withExecutionLedgerCoordinatorAuthority } from '../../src/core/runtime/operator/execution-ledger-store.js';
 import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
 import {
@@ -981,6 +982,13 @@ describe('workflow ledger activity runner', () => {
                 }
               : undefined,
           );
+          if (scenario === 'shutdown')
+            expect(describeRunTiming(view).attempts[0]).toMatchObject({
+              lastPhase: 'started',
+              startFrame: 'not-sent',
+              runnerMs: null,
+              outcome: 'uncertain',
+            });
           expect(JSON.stringify(view)).not.toContain(
             'private-shutdown-sentinel',
           );

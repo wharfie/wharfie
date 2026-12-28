@@ -18,7 +18,10 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import { prepareMacOSLoginAgent } from './macos-login-agent.js';
+import {
+  prepareMacOSLoginAgent,
+  renderMacOSLoginAgent,
+} from './macos-login-agent.js';
 
 /** @typedef {{binary: string, record: string, revisionId: string, artifactId: string}} Release */
 
@@ -50,7 +53,10 @@ export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
     artifactIds: [initial.artifactId, upgrade.artifactId],
     accessCheck: ['check-access'],
   };
-  const { launcher, binary } = prepareMacOSLoginAgent(profile);
+  const { launcher, binary } = prepareMacOSLoginAgent({
+    ...profile,
+    artifactIds: [initial.artifactId],
+  });
   const write = (/** @type {string} */ name, /** @type {string} */ text) => {
     writeFileSync(at('output', name), text, { mode: 0o600 });
     return at('output', name);
@@ -141,12 +147,9 @@ export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
   // A deliberate stop or pause needs attention, so doctor exits 2 for both.
   const capture = (healthy = false) => [
     '--doctor',
-    write('doctor.json', launch(['ops', 'doctor', '--json'], healthy ? 0 : 2)),
+    write('doctor.json', launch(['capture', 'doctor'], healthy ? 0 : 2)),
     '--admission',
-    write(
-      'admission.json',
-      launch(['ops', 'admission', 'status', '--timing', '--json']),
-    ),
+    write('admission.json', launch(['capture', 'admission', '--timing'])),
   ];
   /**
    * @param {string} step - Preflight step.
@@ -211,6 +214,11 @@ export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
     select(to);
     rmSync(answer(to), { force: true });
     const stopCandidate = await start(to);
+    // The launcher dates its reads in whole seconds. Even a fast startup
+    // must produce evidence unambiguously after the clearance.
+    await until('capture clock', () =>
+      Math.floor(Date.now() / 1000) * 1000 > cleared.observedAt,
+    );
     const unanswered = preflight(
       'handoff',
       [...capture(), ...after],
@@ -248,6 +256,12 @@ export async function verifyMacOSUpgrade({ root, initial, upgrade }) {
   select(initial);
   let stop = await start(initial);
   try {
+    // The first worker creates its stores. Pin both on the two-release
+    // launcher before the first upgrade and keep those pins for rollback.
+    const { script, storeBindingId } = renderMacOSLoginAgent(profile);
+    assert.ok(storeBindingId);
+    writeFileSync(`${launcher}.next`, script, { flag: 'wx', mode: 0o700 });
+    renameSync(`${launcher}.next`, launcher);
     // Let a real calendar minute supply admission and phase evidence.
     await until('calendar run', () => {
       const { last } = status().schedules[0];

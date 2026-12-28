@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { assertApplicationRevisionId } from '../../src/core/runtime/application-revision.js';
 
 /** Captured output must describe the present, not an earlier attempt. */
 export const OBSERVATION_MAX_AGE_MS = 10 * 60_000;
@@ -18,7 +19,7 @@ const TIMING_KEYS = new Set([
 
 /**
  * @typedef {Record<string, any>} Json
- * @typedef {{admissionVersion: number, pausedRevisionId: string, observedAt: number, startup: Json | null}} WorkerFacts
+ * @typedef {{admissionVersion: number, pausedRevisionId: string | null, observedAt: number, startup: Json | null}} WorkerFacts
  */
 
 /**
@@ -35,6 +36,20 @@ function isObject(value) {
  */
 function isNonnegativeInteger(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * @param {unknown} value - Captured revision, or explicit absence.
+ * @returns {boolean} - Whether the value can be included in redacted output.
+ */
+function isRevisionOrNull(value) {
+  if (value === null) return true;
+  try {
+    assertApplicationRevisionId(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -84,7 +99,7 @@ function isValidTiming(timing) {
  * @param {Json} admission - `admission status --json`.
  * @param {{appId: string, revisionId: string}} release - Inspecting build.
  * @param {number} now - Review time.
- * @param {Json | undefined} previous - Bound replace worker state for handoff.
+ * @param {Json | undefined} previous - Bound replace clearance for handoff.
  * @returns {string | null} - Refusal, or null for usable evidence.
  */
 function verifyObservations(
@@ -123,10 +138,12 @@ function verifyObservations(
     typeof quiescence.quiescent !== 'boolean' ||
     !isNonnegativeInteger(admission.version) ||
     typeof admission.state !== 'string' ||
+    !isRevisionOrNull(barrier.pausedRevisionId) ||
+    !isRevisionOrNull(admission.pausedRevisionId) ||
     (barrier.selectedRevisionId != null &&
-      typeof barrier.selectedRevisionId !== 'string') ||
+      !isRevisionOrNull(barrier.selectedRevisionId)) ||
     (admission.selectedRevisionId != null &&
-      typeof admission.selectedRevisionId !== 'string') ||
+      !isRevisionOrNull(admission.selectedRevisionId)) ||
     ![doctor.schedules, admission.schedules, admission.resetSchedules].every(
       Array.isArray,
     ) ||
@@ -225,11 +242,32 @@ function ownsCalendars(schedules, expected, owned) {
 }
 
 /**
- * @param {{step: 'replace'|'handoff', doctor: Json, admission: Json, installed: import('./release.js').Release, candidate: import('./release.js').Release, resets: string[], previous?: Json, now: number}} input - Captured output and verified packages.
+ * @param {{step: 'replace'|'handoff', storeBindingId: string | null, doctor: Json, admission: Json, installed: import('./release.js').Release, candidate: import('./release.js').Release, resets: string[], previous?: Json, now: number}} input - Launcher captures, physical store binding and verified packages.
  * @returns {{facts: WorkerFacts | null, issues: string[]}} - Bound state and refusals. Unusable output is never repeated.
  */
 export function reviewWorker(input) {
-  const { step, doctor, admission, installed, candidate, resets } = input;
+  const { step, storeBindingId, installed, candidate, resets } = input;
+  const captures = [input.doctor, input.admission];
+  if (
+    !storeBindingId ||
+    captures.some(
+      (capture) =>
+        capture.storeBindingId !== storeBindingId ||
+        !isObject(capture.report) ||
+        !isNonnegativeInteger(capture.capturedAt),
+    )
+  )
+    return { facts: null, issues: ['observation-invalid'] };
+  if (
+    captures.some(
+      (capture) =>
+        !isFresh(capture.capturedAt, input.now) ||
+        (input.previous && capture.capturedAt < input.previous.observedAt),
+    )
+  )
+    return { facts: null, issues: ['observation-stale'] };
+  const doctor = input.doctor.report;
+  const admission = input.admission.report;
   const inspecting = step === 'replace' ? installed : candidate;
   const refusal = verifyObservations(
     doctor,
@@ -245,7 +283,12 @@ export function reviewWorker(input) {
   const facts = {
     admissionVersion: admission.version,
     pausedRevisionId: admission.pausedRevisionId,
-    observedAt: doctor.observedAt,
+    // The launcher dates both reads, even on builds without --timing.
+    observedAt: Math.min(
+      doctor.observedAt,
+      input.doctor.capturedAt,
+      input.admission.capturedAt,
+    ),
     // Older releases cannot separate startup, so its absence is not a refusal.
     startup: admission.timing ?? null,
   };
@@ -312,8 +355,8 @@ export function reviewWorker(input) {
     issues.push('supervisor-unconfirmed');
   if (
     input.previous &&
-    (input.previous.admissionVersion !== admission.version ||
-      input.previous.pausedRevisionId !== admission.pausedRevisionId)
+    (input.previous.worker.admissionVersion !== admission.version ||
+      input.previous.worker.pausedRevisionId !== admission.pausedRevisionId)
   )
     issues.push('admission-changed');
   if (!isDeepStrictEqual(admission.resetSchedules, resets))

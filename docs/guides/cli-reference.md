@@ -774,7 +774,9 @@ Optionally load `monitorPlist` as a separate job for
 [periodic health reports](operator-status.md#check-an-unattended-worker).
 
 For a planned switch, [check each step](macos-upgrade.md) with the read-only
-preflight. Allow both exact artifact IDs in the reviewed profile.
+preflight. Render the launcher with both exact artifact IDs after the installed
+worker has created its stores. Use `launch.sh capture` for the preflight's
+store-bound reports.
 Unload the monitor first, if loaded.
 [Pause and drain](#pause-drain-and-switch-revisions), signal the parent with
 `TERM`, confirm `STOPPED` and `RELEASED`, then unload the agent. Replace the

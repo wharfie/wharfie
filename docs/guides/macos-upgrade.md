@@ -8,7 +8,8 @@ development checkout and both packaged releases.
 [pause and handoff procedure](cli-reference.md#pause-drain-and-switch-revisions).
 You still run every step yourself. The preflight:
 
-- reads only the files you name and the private deployment directory
+- reads the files you name and the private deployment directory, and checks
+  filesystem metadata under the profile's data root without opening either store
 - never starts either release, changes the profile or calls `launchctl`
 - never reads macOS privacy settings or lists your other jobs
 
@@ -18,23 +19,26 @@ blocks the step and names what to do next.
 ## Prepare
 
 Keep a private copy of **both** executables and their `.artifact.json` records,
-outside the deployment directory. Rollback needs the old pair.
+outside the deployment directory. Rollback needs the old pair. Both releases
+must support local supervision: each needs at least one activity, and every
+activity must declare `uncertainty`.
 
 ### Let the profile run both releases
 
-The launcher refuses any executable that isn't pinned. Render it again with
-both artifact IDs, using the options you used to create the profile:
+After the installed worker has created its stores, render the launcher again
+with both artifact IDs, using the options you used to create the profile:
 
 ```js
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { renderMacOSLoginAgent } from './scripts/macos-login-agent.js';
 
-const { files, script, jobs } = renderMacOSLoginAgent({
+const { files, script, jobs, storeBindingId } = renderMacOSLoginAgent({
   ...profile,
   artifactIds: [installedArtifactId, candidateArtifactId],
   accessCheck: ['check-access'],
 });
+if (!storeBindingId) throw new Error('Check the installed worker’s stores.');
 const next = (path, bytes, mode) =>
   writeFileSync(`${path}.next`, bytes, { flag: 'wx', mode });
 next(files.launcher, script, 0o700);
@@ -49,13 +53,20 @@ next(
 
 Compare each `.next` file with the current one, then rename it into place.
 Leave out `accessCheck` and the second file if neither release needs protected
-access.
+access. Keep `launch.sh` at mode `0700`.
+
+The two-release launcher pins the existing control and application-state
+directories, LMDB data files and holder locks. It checks those pins before
+each start, including supervised replacement. `capture` runs a read-only
+operator command, checks the pins again and wraps the JSON output with a
+timestamp and an opaque binding to this profile and its stores. Use these
+captures for preflight; ordinary `ops` output lacks the binding.
 
 A profile from an older checkout can differ in other files, or lack the
 `.doctor` plist, which is checked even if you don't load it. If `review` reports
 `profile-changed`, compare the file it names with the same render, then write
-it. If a launcher line that pins a directory differs, that directory was
-replaced. Restore the original instead of pinning the new one.
+it. If an existing directory or store pin differs, restore the original
+instead of pinning the new one.
 
 ### Answer for protected access
 
@@ -138,8 +149,8 @@ profile's `launch.sh` and `out` to the private directory that holds your plan.
    [login profile steps](cli-reference.md#bind-a-macos-login-worker). Then:
 
    ```sh
-   "$launch" ops doctor --json > "$out/doctor.json"    # exit 2 is expected while stopped
-   "$launch" ops admission status --timing --json > "$out/admission.json"
+   "$launch" capture doctor > "$out/doctor.json"    # exit 2 is expected while stopped
+   "$launch" capture admission --timing > "$out/admission.json"
    node scripts/macos-upgrade-preflight.js replace --plan "$out/plan.json" \
      --doctor "$out/doctor.json" --admission "$out/admission.json" \
      --json > "$out/replace.json"
@@ -148,12 +159,15 @@ profile's `launch.sh` and `out` to the private directory that holds your plan.
 3. **Replace the executable** once `replace` is cleared. Copy the candidate
    beside the old file with mode `0700`, then rename it over that path, so no
    job can start a partial copy. Load the worker, which stays paused, and wait
-   for `READY`. Start the access job.
-4. **Hand off.** Capture both outputs again from the new release:
+   for `READY`. Start the access job. Its answer must be dated after `replace`
+   cleared. The job records whole seconds, so repeat it if it answered in
+   the same second.
+4. **Hand off.** Capture both outputs again from the new release, starting
+   at least one second after `replace` cleared:
 
    ```sh
-   "$launch" ops doctor --json > "$out/doctor.json"    # exit 2 is expected while paused
-   "$launch" ops admission status --timing --json > "$out/admission.json"
+   "$launch" capture doctor > "$out/doctor.json"    # exit 2 is expected while paused
+   "$launch" capture admission --timing > "$out/admission.json"
    node scripts/macos-upgrade-preflight.js handoff --plan "$out/plan.json" \
      --doctor "$out/doctor.json" --admission "$out/admission.json" \
      --after "$out/replace.json"
@@ -199,8 +213,10 @@ A cleared result covers only what was checked:
 
 - `replace` and `handoff` need output captured within the last 10 minutes.
   `validUntil` shows when a cleared result expires.
-- `handoff` needs the cleared `replace.json`. Any later change to a package,
-  profile file, listed job, helper, plan entry or macOS build invalidates it.
+- `handoff` needs an unexpired `replace.json` and cannot extend its deadline.
+  If it expires, stop the candidate, restore the installed executable and
+  repeat `replace`. Changing either store's identity, a package, profile file,
+  listed job, helper, plan entry or macOS build invalidates the clearance.
 - The handoff command carries the reviewed admission version, and the worker
   refuses it if admission has changed.
 
@@ -227,7 +243,9 @@ for the store. Stopping replaces the `READY` time, so check it while the worker
 runs. Other times use the wall clock and include sleep. An unknown time is
 `null`.
 
-`lastPhase` shows how far an abandoned attempt got. After a `ready-timeout` it
+`lastPhase` shows how far an abandoned attempt got. `shutdown-before-dispatch`
+leaves it at `started`: the durable start was recorded before the worker shut
+down, but the host had not dispatched the attempt. After a `ready-timeout` it
 is `runner-startup` with `startFrame: "not-sent"`: the runner didn't load in
 time, so look at system load or slow module initialization. `handler` with
 `startFrame: "sent"` points to the handler or what it waits for.

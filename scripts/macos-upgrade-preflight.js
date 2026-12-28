@@ -1,6 +1,5 @@
 import { resolve } from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { FileReader } from './macos-upgrade/files.js';
@@ -19,8 +18,8 @@ Steps:
 
 Options:
   --plan <file>       Private upgrade plan
-  --doctor <file>     Captured doctor --json (replace and handoff)
-  --admission <file>  Captured admission status --json (replace and handoff)
+  --doctor <file>     launch.sh capture doctor (replace and handoff)
+  --admission <file>  launch.sh capture admission [--timing] (replace and handoff)
   --after <file>      Saved --json report of the cleared replace step (handoff)
   --json              Print one JSON report
   --help              Show this help
@@ -115,5 +114,4 @@ export async function main(args) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url))
-  process.exitCode = await main(process.argv.slice(2));
+if (import.meta.main) process.exitCode = await main(process.argv.slice(2));

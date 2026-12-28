@@ -74,6 +74,15 @@ export async function inspectRelease(planned, profile, { reader, tools }) {
     reader,
   );
   check(record.appId === profile.appId, 'app-mismatch');
+  // The embedded manifest has already validated each declared policy. Local
+  // supervision additionally requires a policy for every activity, even on
+  // the installed side: rollback needs to be able to enroll that worker too.
+  const activities = Object.values(revision.contract.activities ?? {});
+  check(
+    activities.length > 0 &&
+      activities.every((activity) => activity.uncertainty),
+    'supervision-unsupported',
+  );
   check(
     profile.artifactIds.includes(record.artifactId),
     'artifact-not-allowed',
@@ -90,7 +99,15 @@ export async function inspectRelease(planned, profile, { reader, tools }) {
     'signature-mismatch',
   );
   const signature = tools.readSignature(executable);
-  check(signature, 'signature-invalid');
+  // Changed entitlement names are public report fields. A property list can
+  // also contain arbitrary keys, including private paths and control bytes.
+  check(
+    signature &&
+      Object.keys(signature.entitlements).every((name) =>
+        /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/.test(name),
+      ),
+    'signature-invalid',
+  );
   const { mode } = record.provenance.signing;
   check(
     mode === (signature.adHoc ? 'ad-hoc' : 'identity'),

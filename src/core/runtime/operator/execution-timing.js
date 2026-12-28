@@ -51,7 +51,7 @@ function classify(attempt) {
   return {
     lastPhase:
       diagnostic?.category === 'shutdown-before-dispatch'
-        ? 'start-delivery'
+        ? 'started'
         : (PHASE_BY_STAGE[diagnostic?.stage] ?? 'unknown'),
     startFrame: diagnostic?.startFrame ?? 'unknown',
     // A bundle can run initializers before the host sends its start frame.
