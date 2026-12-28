@@ -1,6 +1,7 @@
 //! The `wharfie.app.json` inside the executable.
 use super::{
     ids::{self, Activation},
+    tools,
     triggers::{self, DeclaredSchedule, DeclaredWebhook, Section, present},
 };
 use crate::{
@@ -43,6 +44,8 @@ struct Document {
     mcp: Option<super::mcp::Tools>,
     #[serde(default, deserialize_with = "present")]
     backup: Option<Backup>,
+    #[serde(default, deserialize_with = "present")]
+    tools: Section<tools::Declared>,
 }
 
 #[derive(Deserialize)]
@@ -268,6 +271,10 @@ impl Manifest {
 
     pub(super) fn environment(&self) -> &crate::Environment {
         &self.document.environment
+    }
+
+    pub(super) fn tools(&self) -> &Section<tools::Declared> {
+        &self.document.tools
     }
 
     pub fn backup_sqlite(&self) -> &[String] {
@@ -537,6 +544,7 @@ impl Document {
                 }
             }
         }
+        tools::check(&self.tools)?;
         triggers::check(&self.schedules, &self.webhooks, &|id| {
             self.workflows.contains_key(id)
         })

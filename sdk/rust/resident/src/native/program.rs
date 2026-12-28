@@ -27,7 +27,7 @@ use wharfie_app::host::MODE;
 /// modification time, nobody can set that back.
 pub type FileId = (u64, u64, u64, i64, i64);
 
-fn file_id(meta: &fs::Metadata) -> FileId {
+pub fn file_id(meta: &fs::Metadata) -> FileId {
     let changed = (meta.ctime(), meta.ctime_nsec());
     (meta.dev(), meta.ino(), meta.len(), changed.0, changed.1)
 }

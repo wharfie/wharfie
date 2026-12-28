@@ -1,4 +1,5 @@
 use crate::{
+    ToolHealth,
     ledger::{Delivery, Event, Request},
     triggers::Triggers,
 };
@@ -66,6 +67,12 @@ pub trait Host {
     /// can't tell must not claim it.
     fn stopped(&self, _root: &Path, _fence: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// External tools of this revision, without creating anything in `root`.
+    /// With `check`, also run the status command that each one declares.
+    fn tools(&self, _root: &Path, _check: bool) -> Vec<ToolHealth> {
+        vec![]
     }
 
     /// What starts workflows while a worker owns the store.

@@ -282,6 +282,18 @@ impl Files {
             "set or repair settings for doctor: {}",
             health.missing_environment.join(", ")
         );
+        // Its worker would refuse to start, but only after the handoff.
+        let mut tools = host.tools(&self.root, false);
+        tools.retain(|tool| !tool.ok());
+        ensure!(
+            tools.is_empty(),
+            "run `wharfie tools install` with this executable first: {}",
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let digest = digest(File::open(source)?)?;
         let program = self.stage(source, &revision, &digest, || {
             ensure!(

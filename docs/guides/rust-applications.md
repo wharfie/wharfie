@@ -347,6 +347,69 @@ settings. If one is unusable, the client only sees `Activity failed.`;
 to find its name. Values aren't stored with a run or pinned by its revision, so
 configure the same destination on replacement workers.
 
+## Run a pinned external tool
+
+An activity can run another vendor's command-line program without relying on
+the machine's `PATH` or on the operator's own login. Declare the exact version
+in the embedded manifest of a Node-free app:
+
+```json
+{
+  "tools": {
+    "example": {
+      "version": "1.4.2",
+      "sources": {
+        "darwin-arm64": { "url": "https://…/example-macos", "sha256": "…" },
+        "linux-arm64": { "url": "https://…/example-linux-arm64", "sha256": "…" }
+      },
+      "login": ["auth", "login"],
+      "check": ["auth", "status"]
+    }
+  }
+}
+```
+
+The operator [installs it and signs in](rust-operations.md#install-external-tools-and-sign-in).
+In an activity, find it by name:
+
+```rust
+use wharfie_resident::Tool;
+
+fn refresh(_: (), _: &Context) -> Result<bool, ActivityError> {
+    let tool = Tool::open("example")
+        .map_err(|_| ActivityError::new("tool-unavailable", "Can't find example."))?;
+    let status = tool.command().args(["refresh", "--quiet"]).status()
+        .map_err(|_| ActivityError::new("tool-failed", "Can't start example."))?;
+    Ok(status.success())
+}
+```
+
+`command()` is an ordinary `std::process::Command`. It starts with only the
+tool's private `HOME` and `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, the environment
+that `doctor` checks. Add what the tool needs, such as one of your
+[settings](#declare-activity-settings), with `.env(…)`. `path()` and `home()`
+return the absolute paths. They are also in `WHARFIE_TOOL_PATH_EXAMPLE` and
+`WHARFIE_TOOL_HOME_EXAMPLE`: uppercase the name and replace `-` with `_`.
+The activity's own `PATH` and `HOME` stay unset. The ordinary CLI, the argument
+mapper and in-process MCP tools don't get these variables.
+
+- Declare 1–16 tools. A name is lowercase words joined by hyphens. `version`
+  is a label of at most 64 letters, digits, `.`, `_`, `+` and `-`; the checksum
+  is what pins the file. Changing any of this changes the revision.
+- `sources` accepts `darwin-arm64`, `darwin-x64`, `linux-arm64` and
+  `linux-x64`. Each URL must be HTTPS and may redirect to HTTPS. It is part of
+  the executable, so never put a credential in it. `sha256` is 64 lowercase
+  hexadecimal characters.
+- **Each source must be one raw executable** of at most 1 GiB for exactly that
+  platform: ELF on Linux, Mach-O or a universal binary on macOS. Archives,
+  installers, scripts and programs that need files beside them aren't
+  supported. On Apple silicon the file must already be signed.
+- `login` and `check` are argument lists, not shell commands. Both are
+  optional, but `login` requires `check`. A check must exit 0 only when the
+  tool is usable, finish within 15 seconds and never prompt.
+- Every activity needs every declared tool. If one is missing or changed, no
+  activity starts.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.

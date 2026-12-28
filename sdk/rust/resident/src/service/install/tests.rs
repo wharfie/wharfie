@@ -881,9 +881,11 @@ fn adoption_requires_a_held_matching_or_genuinely_empty_legacy_lock(
     Ok(())
 }
 
+#[derive(Default)]
 struct Config {
     environment: crate::Environment,
     health: crate::HostHealth,
+    tools: Vec<crate::ToolHealth>,
 }
 
 impl Host for Config {
@@ -895,6 +897,10 @@ impl Host for Config {
     }
     fn health(&self, _: &Path) -> crate::HostHealth {
         self.health.clone()
+    }
+    fn tools(&self, _: &Path, check: bool) -> Vec<crate::ToolHealth> {
+        assert!(!check, "an installer must not run a vendor's program");
+        self.tools.clone()
     }
     fn prepare(&self, _: &str, _: Start) -> Result<Run> {
         unreachable!()
@@ -928,11 +934,22 @@ fn invalid_preflight_or_rebuild_cannot_occupy_a_revision_name(manager: Manager) 
     ] {
         let config = Config {
             health,
-            environment: Default::default(),
+            ..Default::default()
         };
         assert!(i.files.candidate(&config, &source).is_err());
         assert!(!copy.exists());
     }
+    let config = Config {
+        tools: vec![crate::ToolHealth {
+            name: "vendor".into(),
+            version: "1.0.0".into(),
+            status: crate::ToolStatus::NotInstalled,
+        }],
+        ..Default::default()
+    };
+    let error = i.files.candidate(&config, &source).err().unwrap();
+    assert!(error.to_string().ends_with("first: vendor"), "{error}");
+    assert!(!copy.exists());
     let hash = files::digest(fs::File::open(&source)?)?;
     assert!(
         i.files
@@ -971,7 +988,7 @@ fn declared_settings_are_refreshed_without_persisting_secrets(manager: Manager) 
             environment: serde_json::from_value(json!({
                 "pass":[name], "optional":["DEMO_MODE", "DEMO_ABSENT"], "secret":["DEMO_SECRET"],
             }))?,
-            health: Default::default(),
+            ..Default::default()
         };
         let i = Installer::open(&config, s.home.path(), s.root.path(), s.manager.as_ref())?;
         let apply = |args: &[String]| i.apply(&old, Request::parse("install", args)?);
@@ -1021,7 +1038,7 @@ fn declared_settings_are_refreshed_without_persisting_secrets(manager: Manager) 
     s.apply(&OLD, APPROVED)?;
     let config = Config {
         environment: serde_json::from_value(json!({"pass":["DEMO_TWO"]}))?,
-        health: Default::default(),
+        ..Default::default()
     };
     let i = Installer::open(&config, s.home.path(), s.root.path(), s.manager.as_ref())?;
     let reset = ["--reset-schedule".into(), "hourly".into()];

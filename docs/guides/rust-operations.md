@@ -228,6 +228,66 @@ worker, for example with a private systemd `EnvironmentFile` in an override
 or a supervisor that retrieves the secrets before starting `service run`.
 A login job doesn't inherit exports from your terminal.
 
+## Install external tools and sign in
+
+If your app [declares tools](rust-applications.md#run-a-pinned-external-tool),
+prepare them as the service user, with the worker's `WHARFIE_DATA_ROOT`:
+
+```sh
+"$app" wharfie tools install
+"$app" wharfie tools login example
+"$app" wharfie doctor
+```
+
+**Install** downloads each pinned file with `/usr/bin/curl`, which must exist.
+It passes on `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (or their lowercase forms),
+`CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and ignores `.curlrc`.
+A file gets its final name only after its SHA-256 and format match, so an
+interrupted or failed download leaves nothing to run. Repeat the command after
+a failure. An installed version is checked again, not downloaded.
+
+**Login** runs the vendor's own sign-in in your terminal and returns its exit
+status. Wharfie doesn't see what you type. The tool gets its private `HOME`, a
+`PATH` of system directories and `TERM`, but nothing else from your shell. If it
+can't open a browser, open the address that it prints.
+
+**Doctor** checks each file, then runs its `check` command for at most 15
+seconds with the same `HOME` and `PATH` that activities use. It discards the
+command's output and lists only `name`, `version` and `status` in
+`checks.tools`. Any status except `ready` and `installed` adds the issue
+`tool-not-ready`:
+
+| Status                 | What to do                                                 |
+| ---------------------- | ---------------------------------------------------------- |
+| `ready`                | Nothing. The check succeeded                               |
+| `installed`            | Nothing. The tool declares no check                        |
+| `not-installed`        | Run `tools install`                                        |
+| `check-failed`         | Run `tools login NAME`                                     |
+| `check-timed-out`      | Check the network, then the tool                           |
+| `invalid`              | Run `tools install` to see which file or directory changed |
+| `unsupported-platform` | Use a build that declares a source for this machine        |
+
+Workers and foreground runs refuse to start without the pinned files, but don't
+run `check`. A worker verifies them again before each activity. If a tool
+updates itself, new activities pause and their runs stay `READY`: turn off its
+automatic updates. Wharfie never replaces an unexpected file. After inspecting
+it, stop the worker, remove that version's directory and install again.
+
+Files are in `$WHARFIE_DATA_ROOT/rust-demo/tools/<app-id>/<name>/`, in
+`versions/<version>/<name>` and `home/`. These directories are mode `0700`, and
+links in their place are refused. One home serves every version, so an upgrade
+keeps the login. Run `tools install` with the next executable **before** a
+[handoff](#upgrade-or-roll-back) or `service install`. Old versions stay for
+rollback until you remove them.
+
+Wharfie never opens files in `home/`, and [backups](#back-up-and-restore-one-application)
+exclude them. After a restore, install and sign in again. To forget a login,
+sign out with the vendor, stop the worker and remove `home/`, then run
+`tools install` to create an empty one. The home is private from other users,
+not from the app itself or your other programs. A tool that uses the system
+keychain instead of `HOME` isn't isolated, and a service may not reach that
+login.
+
 ## Install a Linux service
 
 As the user who will own the service, not root, set `WHARFIE_DATA_ROOT` to an
@@ -594,7 +654,8 @@ This changes the revision. Declare the files before deployment or use the
 [handoff procedure](#upgrade-or-roll-back). The app must create and use those
 databases under `WHARFIE_DATA_ROOT`; the declaration neither creates them nor
 changes the activity environment. All declared files are required on export.
-Other files, the executable, service units and loose transcripts are excluded.
+Other files, the executable, service units, loose transcripts and
+[external tools](#install-external-tools-and-sign-in) with their logins are excluded.
 
 Use 1–16 distinct relative paths, each at most 240 ASCII characters and 16
 slash-separated components. Start each component with a letter or digit and

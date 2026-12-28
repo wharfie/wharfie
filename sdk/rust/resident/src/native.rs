@@ -12,6 +12,8 @@ mod program;
 #[cfg(feature = "mcp")]
 pub use mcp::RunningProgram;
 pub(crate) mod prune;
+mod tools;
+pub use tools::{Tool, ToolHealth, ToolStatus};
 mod triggers;
 mod watch;
 
@@ -48,6 +50,7 @@ use std::{
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
+use tools::Tools;
 use watch::{Input, PATIENCE, Watch};
 use wharfie_app::{
     App,
@@ -90,6 +93,16 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
         .and_then(|args| {
             let host = Native::open(&app, manifest)?;
             host.manifest.check_mcp_tools(app.mcp_tools().names())?;
+            if let [cmd, args @ ..] = args.as_slice()
+                && cmd == "tools"
+            {
+                return host.tools.operate(args);
+            }
+            if matches!(args.as_slice(), [cmd] if matches!(cmd.as_str(), "--help" | "-h" | "help"))
+                && !host.tools.is_empty()
+            {
+                println!("{}", tools::USAGE);
+            }
             #[cfg(feature = "mcp")]
             if let [cmd] = args.as_slice() {
                 if cmd == "mcp" {
@@ -115,6 +128,7 @@ struct Native {
     manifest: Arc<Manifest>,
     revision_id: String,
     managed_effects: BTreeSet<String>,
+    tools: Arc<Tools>,
 }
 
 impl Native {
@@ -137,6 +151,7 @@ impl Native {
         Ok(Self {
             revision_id: ids::revision(&manifest.value, &program.digest),
             program: Arc::new(program),
+            tools: Arc::new(Tools::new(manifest.app_id(), manifest.tools())),
             manifest: Arc::new(manifest),
             managed_effects,
         })
@@ -168,6 +183,7 @@ fn activity_command(
     transcript: &fs::File,
     mode: &str,
     settings: &Settings,
+    tools: Vec<(String, PathBuf)>,
 ) -> Result<std::process::Command> {
     let mut command = program.role(mode);
     command
@@ -178,6 +194,7 @@ fn activity_command(
         .stdin(Stdio::piped())
         .stdout(transcript.try_clone()?);
     settings.apply(&mut command);
+    command.envs(tools);
     Ok(command)
 }
 
@@ -239,8 +256,11 @@ impl Host for Native {
     }
 
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
+        // Say so before anything takes ownership.
+        self.tools.environment(root)?;
         let attempts = Attempts {
             settings: self.environment().settings()?,
+            tools: self.tools.clone(),
             program: self.program.clone(),
             revision_id: self.revision_id.clone(),
             root: absolute(root)?,
@@ -271,6 +291,10 @@ impl Host for Native {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(error) => Err(error).context("open the transcript of this attempt"),
         }
+    }
+
+    fn tools(&self, root: &Path, check: bool) -> Vec<ToolHealth> {
+        self.tools.health(root, check)
     }
 
     fn triggers(&self) -> Result<Triggers> {
@@ -322,6 +346,7 @@ fn transcript_name(fence: &str) -> String {
 /// Starts one activity and its guard for each attempt.
 struct Attempts {
     settings: Settings,
+    tools: Arc<Tools>,
     program: Arc<Program>,
     revision_id: String,
     root: PathBuf,
@@ -339,8 +364,16 @@ impl Attempts {
         } else {
             "activity"
         };
-        let mut command =
-            activity_command(&self.program, directory, transcript, mode, &self.settings)?;
+        // Check the tools again. One can update itself while a worker runs.
+        let tools = self.tools.environment(&self.root)?;
+        let mut command = activity_command(
+            &self.program,
+            directory,
+            transcript,
+            mode,
+            &self.settings,
+            tools,
+        )?;
         self.program.spawn(&mut command, file)
     }
 
