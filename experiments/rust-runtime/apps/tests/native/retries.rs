@@ -28,13 +28,15 @@ fn sandbox() -> Result<Sandbox> {
 impl Sandbox {
     fn started(&self) -> Vec<Visit> {
         let visits = fs::read_to_string(self.path("visits")).unwrap_or_default();
-        let visits = visits.lines().map(|line| {
+        // The activity may still be appending the last record.
+        let visits = visits.split_inclusive('\n').filter_map(|record| {
+            let line = record.strip_suffix('\n')?;
             let fields: Vec<_> = line.split(' ').collect();
-            Visit {
+            Some(Visit {
                 what: fields[..2].join(" "),
                 pid: fields[2].into(),
                 at: fields[3].parse().unwrap(),
-            }
+            })
         });
         visits.collect()
     }
@@ -99,6 +101,7 @@ fn a_killed_writer_is_repeated_alone_and_its_page_is_then_verified() -> Result<(
     let pid = app.entered(1)?;
     app.start("other", "import", json!({"name": "b"}))?;
     first.crash()?;
+    let transcript = app.transcript()?;
     let second = app.worker(&["--takeover", "1", "--concurrency", "2"])?;
     let lost = app.eventually("page", |run| run["status"] == "UNCERTAIN")?;
     assert_eq!(lost["holdsWriterGroup"], true);
@@ -128,15 +131,19 @@ fn a_killed_writer_is_repeated_alone_and_its_page_is_then_verified() -> Result<(
     assert_eq!(app.output("page")?, intact);
     assert_eq!(app.order(), order);
     app.drain(second, "2")?;
-    assert_eq!(app.attempts()?.len(), 1, "only the lost attempt is left");
-    let _ = app.transcript()?;
+    // A crash can also leave its scratch directory. Only the interrupted
+    // attempt should have retained a transcript.
+    assert_eq!(app.transcript()?, transcript);
     Ok(())
 }
 
 #[test]
 fn a_restarted_service_completes_a_coalesced_schedule_and_moves_on() -> Result<()> {
     let app = sandbox()?;
-    app.service(1)?.crash()?;
+    let mut first = app.service(1)?;
+    // RUNNING is published before the service finishes binding its triggers.
+    wait(|| Ok(app.call(&["trigger-status"])?["schedules"][0]["scheduleId"] == "daily"))?;
+    first.crash()?;
     let store = Connection::open(app.path("rust-demo/app-repeatable.sqlite3"))?;
     store.execute(
         "UPDATE schedule_cursors SET boundary_ms=boundary_ms-?1, horizon_ms=horizon_ms-?1,
@@ -283,7 +290,13 @@ fn a_writer_job_repeats_crashes_and_failures_within_its_limit() -> Result<()> {
     // other writer takes it, and keeps it once its own outcome is lost.
     app.until(&format!("{id}-1-2"), "FAILED")?;
     app.until("other", "UNCERTAIN")?;
-    app.until(&format!("{id}-1-3"), "READY")?;
+    // The next attempt doesn't exist until its backoff expires.
+    let third = format!("{id}-1-3");
+    wait(|| {
+        let output = app.command(&["inspect", "--name", &third]).output()?;
+        Ok(output.status.success())
+    })?;
+    assert_eq!(app.inspect(&third)?["status"], "READY");
     assert_eq!(app.order(), ["replace a", "replace a", "append b"]);
     app.drain(second, "2")?;
 

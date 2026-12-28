@@ -51,12 +51,16 @@ fn visit(root: &Path, kind: &str, name: &str) -> io::Result<usize> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_err(io::Error::other)?.as_millis();
     let mut visits = OpenOptions::new().append(true).create(true).open(visits)?;
-    writeln!(visits, "{kind} {name} {} {now}", process::id())?;
+    let record = format!("{kind} {name} {} {now}\n", process::id());
+    visits.write_all(record.as_bytes())?;
     let mine = format!("{kind} {name} ");
     Ok(known.lines().filter(|line| line.starts_with(&mine)).count())
 }
 
 fn write(kind: &str, page: &Page) -> Result<String, ActivityError> {
+    if !page.name.bytes().all(|byte| byte.is_ascii_alphanumeric()) || page.name.is_empty() {
+        return Err(ActivityError::new("name", "Use a simple page name."));
+    }
     let root = root().map_err(failed)?;
     // The system releases this however the process ends.
     let catalog = File::create(root.join("catalog.lock")).map_err(failed)?;
