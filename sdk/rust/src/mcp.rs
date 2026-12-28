@@ -1,5 +1,6 @@
 //! Trusted, reusable handlers for the resident's stdio server. Keep these
 //! separate from the single-use activity registry and its protocol streams.
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,11 +9,14 @@ use serde_json::{Map, Value};
 
 use crate::{ActivityError, App, json, protocol};
 
-/// One in-process MCP call. There is no activity, ledger or managed effects
-/// channel. Cancellation is cooperative: check between bounded pieces of work.
+/// One in-process MCP call. There is no activity, run history or managed
+/// effects channel. Cancellation is cooperative: check between bounded pieces
+/// of work. With `wharfie-resident`, `RunningProgram::for_mcp` checks or launches
+/// this executable, and `Jobs::for_mcp` queues work for a tool that declares it.
 pub struct McpContext<'a> {
     metadata: &'a Map<String, Value>,
     cancelled: &'a AtomicBool,
+    host: &'a (dyn Any + Send + Sync),
 }
 
 impl McpContext<'_> {
@@ -39,6 +43,13 @@ impl McpContext<'_> {
             return Err(ActivityError::new("cancelled", "MCP call cancelled."));
         }
         Ok(())
+    }
+
+    /// What the server lends to this call. Only a host can name its type, so
+    /// nothing in a request can stand in for it.
+    #[doc(hidden)]
+    pub fn host(&self) -> &(dyn Any + Send + Sync) {
+        self.host
     }
 }
 
@@ -71,10 +82,12 @@ impl McpTools {
         input: Value,
         metadata: &Map<String, Value>,
         cancelled: &AtomicBool,
+        host: &(dyn Any + Send + Sync),
     ) -> McpOutcome {
         let ctx = McpContext {
             metadata,
             cancelled,
+            host,
         };
         let Some(handler) = self.0.get(name) else {
             return McpOutcome::Invalid;
@@ -173,7 +186,8 @@ mod tests {
             });
         for name in ["missing", "during", "before"] {
             assert!(matches!(
-                app.mcp_tools().call(name, Value::Null, &Map::new(), &flag),
+                app.mcp_tools()
+                    .call(name, Value::Null, &Map::new(), &flag, &()),
                 McpOutcome::Invalid
             ));
         }

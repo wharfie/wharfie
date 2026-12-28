@@ -9,6 +9,8 @@ pub(crate) mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod program;
+#[cfg(feature = "mcp")]
+pub use mcp::RunningProgram;
 pub(crate) mod prune;
 mod triggers;
 mod watch;
@@ -65,13 +67,24 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
     if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
         return guard::run();
     }
-    let mut args = env::args_os().skip(1);
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "mcp")]
+    let args = match mcp::launched(args) {
+        Ok(args) => args,
+        Err(error) => {
+            warning::warn(format_args!("Error: {error:?}"));
+            warning::flush();
+            return ExitCode::FAILURE;
+        }
+    };
     // A host has already chosen a role, whatever the arguments are.
-    if env::var_os(MODE).is_some() || args.next().is_none_or(|word| word != "wharfie") {
+    if env::var_os(MODE).is_some() || args.first().is_none_or(|word| word != "wharfie") {
         jobs::register(&app, manifest);
-        return app.run();
+        return app.run_with(args);
     }
     let result = args
+        .into_iter()
+        .skip(1)
         .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
         .collect::<Result<Vec<_>>>()
         .and_then(|args| {
@@ -96,9 +109,10 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
     })
 }
 
+#[derive(Clone)]
 struct Native {
     program: Arc<Program>,
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     revision_id: String,
     managed_effects: BTreeSet<String>,
 }
@@ -119,7 +133,7 @@ impl Native {
         Ok(Self {
             revision_id: ids::revision(&manifest.value, &program.digest),
             program: Arc::new(program),
-            manifest,
+            manifest: Arc::new(manifest),
             managed_effects: managed.map(str::to_owned).collect(),
         })
     }

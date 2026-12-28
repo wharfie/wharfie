@@ -22,6 +22,8 @@ pub(crate) struct Tool {
     pub public: Value,
     pub validator: Validator,
     pub public_errors: BTreeMap<String, String>,
+    /// Whether this in-process handler may admit runtime jobs.
+    pub jobs: bool,
     caller_metadata: Vec<String>,
 }
 
@@ -61,6 +63,8 @@ struct Declaration {
     workflow: Option<String>,
     #[serde(default, deserialize_with = "present")]
     in_process: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    jobs: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     public_errors: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -125,6 +129,7 @@ impl TryFrom<Value> for Tools {
                 activity,
                 workflow,
                 in_process,
+                jobs,
                 public_errors,
                 caller_metadata,
             } = declaration;
@@ -138,6 +143,10 @@ impl TryFrom<Value> for Tools {
                 (None, None, Some(true)) => Target::InProcess,
                 _ => bail!("tool {name}: expected one activity, workflow or inProcess: true"),
             };
+            ensure!(
+                jobs.is_none_or(|jobs| jobs && matches!(target, Target::InProcess)),
+                "tool {name}: only an inProcess tool can declare jobs: true"
+            );
             if let Some(messages) = &public_errors {
                 ensure!(
                     matches!(target, Target::Activity(_) | Target::InProcess)
@@ -169,6 +178,7 @@ impl TryFrom<Value> for Tools {
                     public,
                     validator,
                     public_errors: public_errors.unwrap_or_default(),
+                    jobs: jobs.is_some(),
                     caller_metadata,
                 },
             );
@@ -423,6 +433,18 @@ mod tests {
             assert!(parse(json!({"activity":"a","publicErrors":errors})).is_err());
         }
         assert!(parse(json!({"workflow":"w","publicErrors":{"bad":"Retry."}})).is_err());
+        let jobs = parse(json!({"inProcess":true,"jobs":true})).unwrap();
+        assert!(jobs.tools["read"].jobs);
+        assert!(jobs.tools["read"].public.get("jobs").is_none());
+        assert!(!parse(json!({"inProcess":true})).unwrap().tools["read"].jobs);
+        for bad in [
+            json!({"inProcess":true,"jobs":false}),
+            json!({"inProcess":true,"jobs":null}),
+            json!({"activity":"a","jobs":true}),
+            json!({"workflow":"w","jobs":true}),
+        ] {
+            assert!(parse(bad).is_err());
+        }
         let policy = json!({"activity":"a","publicErrors":{"token-expired":"Sign in again."}});
         let parsed = parse(policy).unwrap();
         assert_eq!(

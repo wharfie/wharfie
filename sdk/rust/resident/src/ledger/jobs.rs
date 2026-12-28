@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{Host, Identity, Start, native::ids, now_ms};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -310,10 +312,20 @@ impl Ledger {
         job: Job,
     ) -> Result<JobStatus> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        authorize(&tx, &self.1, caller)?;
-        if let Some(entry) = load(&tx, &self.1.app_id, id)? {
+        Self::put_job_locked(tx, &self.1, caller, id, job)
+    }
+
+    pub(crate) fn put_job_locked(
+        tx: Transaction<'_>,
+        identity: &Identity,
+        caller: Option<Producer<'_>>,
+        id: &str,
+        job: Job,
+    ) -> Result<JobStatus> {
+        authorize(&tx, identity, caller)?;
+        if let Some(entry) = load(&tx, &identity.app_id, id)? {
             ensure!(
-                entry.job == job && entry.status.revision_id == self.1.revision_id,
+                entry.job == job && entry.status.revision_id == identity.revision_id,
                 "job key conflicts with retained definition or revision"
             );
             return Ok(entry.status);
@@ -326,14 +338,14 @@ impl Ledger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 id,
-                self.1.revision_id,
+                identity.revision_id,
                 admission::handoff_count(&tx)?,
                 serde_json::to_string(&job)?,
                 now,
                 job.at.unwrap_or(now)
             ],
         )?;
-        let entry = load(&tx, &self.1.app_id, id)?.context("missing new job")?;
+        let entry = load(&tx, &identity.app_id, id)?.context("missing new job")?;
         tx.commit()?;
         Ok(entry.status)
     }
@@ -354,15 +366,24 @@ impl Ledger {
         id: &str,
     ) -> Result<Option<JobStatus>> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        authorize(&tx, &self.1, caller)?;
-        let Some(entry) = load(&tx, &self.1.app_id, id)? else {
+        Self::remove_job_locked(tx, &self.1, caller, id)
+    }
+
+    pub(crate) fn remove_job_locked(
+        tx: Transaction<'_>,
+        identity: &Identity,
+        caller: Option<Producer<'_>>,
+        id: &str,
+    ) -> Result<Option<JobStatus>> {
+        authorize(&tx, identity, caller)?;
+        let Some(entry) = load(&tx, &identity.app_id, id)? else {
             return Ok(None);
         };
         if entry.status.removed {
             return Ok(Some(entry.status));
         }
         ensure!(
-            entry.status.revision_id == self.1.revision_id,
+            entry.status.revision_id == identity.revision_id,
             "job belongs to another revision"
         );
         tx.execute(
@@ -370,9 +391,14 @@ impl Ledger {
             [id],
         )?;
         if let Some(mut run) = entry.last {
-            cancel::request(&tx, &mut run, &self.1.revision_id, &format!("remove-{id}"))?;
+            cancel::request(
+                &tx,
+                &mut run,
+                &identity.revision_id,
+                &format!("remove-{id}"),
+            )?;
         }
-        let status = load(&tx, &self.1.app_id, id)?
+        let status = load(&tx, &identity.app_id, id)?
             .context("missing removed job")?
             .status;
         tx.commit()?;
