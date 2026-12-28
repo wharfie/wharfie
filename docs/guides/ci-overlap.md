@@ -4,9 +4,12 @@
 
 Keep both suites for now. The first opportunity is earlier cancellation of
 **superseded revisions**, not a third permanently running test suite.
-In two cancelled runs of #335, Actions had already spent 8,263 job seconds
-(137:43) and RWX continued to completion on both heads. This is work exposed
-to cancellation, not a promise that all of it was avoidable.
+Actions already cancels them; RWX does not. In two cancelled runs of #335,
+RWX kept going for another 533 and 561 elapsed seconds after Actions ended.
+That tail is what the evidence exposes to RWX cancellation. It is not compute
+time or a promised saving. The 8,263 job seconds (137:43) recorded for those
+two Actions runs were spent before cancellation finished, so cancelling RWX
+would not recover them.
 
 ## Evidence
 
@@ -14,6 +17,7 @@ Use Python 3.9+ from the repository root:
 
 ```sh
 python3 scripts/ci-overlap.py
+python3 -B scripts/test_ci_overlap.py # offline; not part of a CI job
 # Optional online refresh with authenticated gh while job logs are available:
 python3 scripts/ci-overlap.py --collect > /tmp/ci-overlap.csv
 ```
@@ -23,7 +27,8 @@ printed by Actions checkout, not the misleadingly named job `head_sha`.
 `job` is the `test-ci` job whose log was checked. The collector reads the
 fixed run list, requires one PR and one pending/terminal RWX pair per head
 and checks the complete job inventory. No build is triggered. Logs expire;
-the offline summary does not need them.
+the offline summary does not need them. Both modes refuse rows outside the
+listed runs or with a different attempt, layout or unfinished result.
 
 Ten distinct PRs, one completed attempt 1 per PR, on the **19-job** layout
 between #308 and #320: most recent eligible head per PR going backwards
@@ -54,8 +59,13 @@ lint and typecheck times; corresponding CSV cells are blank.
 Their summed job seconds were 6,437, 6,551 and 5,989. Lint plus typechecking
 used 139, 139 and 192 seconds respectively. These three observations do not
 meet [#305's ten-run acceptance rule](development-validation.md#inspect-hosted-jest-coverage).
+They also predate #334, which changed Jest worker recycling on Actions, so
+start a fresh ten-run sample instead of extending them.
 The separate `cancel` rows are two superseded attempts from #335, not
 successful runs. Their `all_s` includes RWX after Actions cancellation.
+Their `job_s` is an upper bound: when these rows were collected, a job
+cancelled before it got a runner could still count its waiting time. The
+collector now skips jobs without steps, so a refresh may report less.
 
 ## What each lane proves
 
@@ -63,21 +73,22 @@ successful runs. Their `all_s` includes RWX after Actions cancellation.
 Ubuntu 24.04 on the pushed commit. [Actions](../../.github/workflows/ci.yml)
 runs on PR test merges, master pushes and explicit dispatch. Unless listed,
 Actions uses Ubuntu 26.04 x64. JS jobs use the checkout's pinned Node and npm
-and lock; Rust uses 1.100.1. These are contributor validation requirements
-and workflow dependencies, not a claim that every job is a branch rule.
+and lock, except the packed-candidate consumers; Rust uses 1.100.1. These are
+contributor validation requirements and workflow dependencies, not a claim
+that every job is a branch rule.
 The master branch protection endpoint reported unprotected and the active
 branch rules API returned no required status contexts at collection.
 
 | Lane | Evidence and disposition |
 | --- | --- |
 | RWX lint/typecheck vs Actions `test-ci` | Same commands, different revision and OS, larger RWX TypeScript heap. Actions also checks package, provider boundary and audit. Keep both until equivalent inputs and desired coverage are demonstrated. |
-| RWX test vs Actions `jest` + `coverage` | Ordinary Jest with RWX-specific tmpfs and worker recycling vs two coverage shards, inventory and global Istanbul gate. Optional full reference is a separate comparison. Not interchangeable. |
+| RWX test vs Actions `jest` + `coverage` | Ordinary Jest with an RWX-specific tmpfs vs two coverage shards, inventory and global Istanbul gate. Both recycle workers, at 512 MB on RWX and 1,536 MB on Actions since #334. Optional full reference is a separate comparison. Not interchangeable. |
 | `build` | Always evaluates all six dependencies, including package, soak and dry run; never replace with a cached result. |
 | `package-sea`, `magnetic-first-run` | Clean Linux packaging, native/MCP, copied starter and app init. Preserve the clean consumer. |
 | `soak-controller`, `preview-dry-run` | Python controller tests and release contract, independent of Jest. |
-| `replacement-recovery` | Serial recovery tests plus open handle detection. |
+| `replacement-recovery` | Repeats 19 suites that RWX `test` and the Actions Jest shards also run, here serially; four of them run again with open handle detection. This is the clearest repeated test work inside Actions, but its time was not collected. Keep it until the serial and open handle evidence has another home. |
 | Three `remote-*` jobs | Native SSH, account and systemd recovery, restore and update. Require disposable privileged machines. |
-| `node-free` | Linux x64/ARM64 and macOS; blocks Node and runs systemd or launchd installation where supported. |
+| `node-free` | Linux x64, ARM64 (Ubuntu 24.04) and macOS 15; blocks Node and runs systemd or launchd installation where supported. |
 | `rust-runtime` | Native compilation, bridge tests and delegated cgroup measurement. Moving one compiler command does not replace this job. |
 | `preview-candidate`, `preview-self-host`, `preview-recipient`, two `preview-consumer` jobs | No-root-install candidate audit, exact bytes, separate account and two Node versions. Preserve the chain. Release attestations and publishing remain separate. |
 
