@@ -19,6 +19,7 @@ import {
   probeExistingLmdbHolderLock,
   tryAcquireLmdbHolderLock,
 } from '../lmdb-holder-lock.js';
+import { reviewedLmdbVolume } from '../lmdb-volume.js';
 import {
   CONDITION_TYPE,
   DB_ADAPTER_NAMES,
@@ -51,7 +52,7 @@ const SEP = '\u001f';
  * With `holderLock`, the root also holds the volume's holder lock (see
  * lmdb-holder-lock.js) from before its native open until after its native
  * close: shared when read-only, exclusive when writable.
- * @typedef {{env: any, openedReadOnly: boolean, references: number, closing: boolean, closeFailed?: boolean, tables: Map<string, any>, lock?: {release: () => void}}} SharedLmdbEnvironment
+ * @typedef {{env: any, openedReadOnly: boolean, references: number, closing: boolean, closeFailed?: boolean, tables: Map<string, any>, lock?: {release: () => void}, review?: import('../lmdb-volume.js').VolumeGuard}} SharedLmdbEnvironment
  */
 
 /** @type {Map<string, SharedLmdbEnvironment>} */
@@ -162,8 +163,12 @@ function acquireSharedLmdbEnvironment(
   holderLock,
   existingOnly = false,
 ) {
+  const review = reviewedLmdbVolume(dbRoot);
   const existing = sharedLmdbEnvironments.get(dbRoot);
   if (existing) {
+    // A matching pathname cannot vouch for an already-open native handle.
+    if (review && existing.review !== review)
+      throw new Error('The open local store has no matching volume proof.');
     // Both conflicts are inside this process and end when its own read or
     // close finishes, so they are busy, not fatal: a caller that waits for a
     // holder (db.js) waits for these too.
@@ -229,6 +234,10 @@ function acquireSharedLmdbEnvironment(
           throw error;
       }
     }
+    if (review) {
+      if (!lock) throw new Error('The reviewed local store must be locked.');
+      review.check();
+    }
     env = lmdb.open({
       path: dbRoot,
       readOnly,
@@ -237,6 +246,9 @@ function acquireSharedLmdbEnvironment(
       mapSize: LMDB_MAP_SIZE_BYTES,
       // Encoding defaults to msgpack; we store plain JSON-ish objects.
     });
+    // Remember a swap across native open immediately. Defer refusal to the
+    // first access so normal facade cleanup closes LMDB before the lock.
+    review?.observe();
   } catch (error) {
     lock?.release();
     throw error;
@@ -251,6 +263,7 @@ function acquireSharedLmdbEnvironment(
     closing: false,
     tables: new Map(),
     ...(lock ? { lock } : {}),
+    ...(review ? { review } : {}),
   };
   sharedLmdbEnvironments.set(dbRoot, shared);
   return shared;
@@ -381,7 +394,12 @@ export async function openControlLmdb(options, ledgerTable) {
   }
   const open = () =>
     createLMDB({ ...options, existingOnly: ledgerTable !== undefined });
-  if (lstatSync(dbRoot, { throwIfNoEntry: false })) return open();
+  // A reviewed deployment must never take the initialization path.
+  if (
+    reviewedLmdbVolume(dbRoot) ||
+    lstatSync(dbRoot, { throwIfNoEntry: false })
+  )
+    return open();
   assertMayCreateLocalStore(dbRoot);
   mkdirSync(gate, { recursive: true, mode: 0o700 });
   const lock = tryAcquireLmdbHolderLock(gate, {
@@ -426,7 +444,9 @@ export async function openControlLmdb(options, ledgerTable) {
 export default function createLMDB(options = {}) {
   const dbRoot = resolveLmdbRoot(options.path);
   const readOnly = options.readOnly === true;
-  const existingOnly = readOnly || options.existingOnly === true;
+  let review = reviewedLmdbVolume(dbRoot);
+  review?.check();
+  const existingOnly = readOnly || options.existingOnly === true || !!review;
   if (existingOnly) {
     let stats;
     try {
@@ -486,6 +506,13 @@ export default function createLMDB(options = {}) {
   /** @returns {void} */
   function assertOpen() {
     if (closed) throw new Error('LMDB client is closed.');
+    // Recheck under the holder lock after native open, before the first
+    // table access. The caller now owns a facade it can close on refusal.
+    if (review) {
+      review.check();
+      if (!readOnly) review.held(dbRoot, client);
+      review = undefined;
+    }
   }
 
   /** @returns {void} */
@@ -991,7 +1018,7 @@ export default function createLMDB(options = {}) {
     return closePromise;
   }
 
-  return brandDBClient(
+  const client = brandDBClient(
     {
       query,
       queryPage,
@@ -1005,4 +1032,5 @@ export default function createLMDB(options = {}) {
     },
     DB_ADAPTER_NAMES.LMDB,
   );
+  return client;
 }

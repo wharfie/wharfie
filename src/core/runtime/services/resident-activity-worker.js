@@ -1837,7 +1837,12 @@ export async function runLocalResidentActivityService(
       })
     : undefined;
 
-  return await withExecutionLedger(
+  const review = supervision?.review;
+  /** @type {typeof withExecutionLedger} */
+  const withResidentLedger = review
+    ? (handler, input) => review.run(() => withExecutionLedger(handler, input))
+    : withExecutionLedger;
+  return await withResidentLedger(
     async (ledger, controlContext) => {
       // The exclusive native holder is already held. Inspect before any new
       // session can replace the prior durable owner or publish STARTING.

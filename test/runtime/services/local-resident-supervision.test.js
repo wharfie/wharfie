@@ -16,12 +16,19 @@ import {
 import net, { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { withLocalAppStorageLayout } from '../../../src/core/lib/config/local-app-storage-context.js';
+import { readLocalStoreVolume } from '../../../src/core/lib/db/lmdb-volume.js';
 import { createCoordinatorAuthority } from '../../../src/core/lib/db/tables/coordinator-authority.js';
 import { createLedgerServiceOwnership } from '../../../src/core/lib/db/tables/ledger-service-lifecycle.js';
+import { validateArtifactRuntime } from '../../../src/core/resources/builds/lib/revision-runtime-assets.js';
 import { localActivityWorkerGuard } from '../../../src/core/runtime/activity-worker-guard.js';
+import { createApplicationRevision } from '../../../src/core/runtime/application-revision.js';
 import { prepareApplicationStateReadiness } from '../../../src/core/runtime/application-state-readiness.js';
-import { resolveApplicationStateStoreConfiguration } from '../../../src/core/runtime/application-state-store.js';
+import {
+  openApplicationStateDB,
+  resolveApplicationStateStoreConfiguration,
+} from '../../../src/core/runtime/application-state-store.js';
 import { createLocalAppStorageLayout } from '../../../src/core/runtime/local-app-storage.js';
 import {
   acquireLocalServiceSession,
@@ -34,11 +41,13 @@ import {
   withExecutionLedgerCoordinatorAuthority,
 } from '../../../src/core/runtime/operator/execution-ledger-store.js';
 import { acquireLocalLedgerServiceSession } from '../../../src/core/runtime/services/ledger-service.js';
+import { runLocalResidentActivityService } from '../../../src/core/runtime/services/resident-activity-worker.js';
 import {
   consumeSupervisedPredecessor,
   openLocalResidentSupervision,
   stoppedSupervisedOwner,
 } from '../../../src/core/runtime/services/local-resident-supervision.js';
+import { createRevision, TARGET } from '../../helpers/macos-upgrade.js';
 
 const scope = { machine: 'machine', boot: 'boot', parent: 'supervisor' };
 const prior = { ...scope, pid: 1234, group: 5678 };
@@ -76,6 +85,149 @@ it('never grants automatic takeover from a caller-supplied snapshot', () => {
     /proof is unavailable/,
   );
 });
+
+it('enrolls only the two reviewed native stores, including after the launcher has exited', async () => {
+  const appId = 'upgrade-test';
+  const fixture = createRevision({ appId });
+  const { schedules: _schedules, ...idle } = fixture.contract;
+  const revision = createApplicationRevision({
+    contract: idle,
+    inputs: fixture.inputs,
+  });
+  const { revisionId, contract } = revision;
+  const manifest = { ...contract, targets: [TARGET] };
+  const execution = {
+    kind: /** @type {const} */ ('embedded'),
+    manifest,
+    embeddedRevision: {
+      revision,
+      runtime: validateArtifactRuntime({
+        schemaVersion: 1,
+        kind: 'artifactRuntime',
+        appId,
+        revisionId,
+        target: TARGET,
+      }),
+    },
+  };
+  const root = mkdtempSync(join(tmpdir(), 'upgrade-'));
+  const layout = createLocalAppStorageLayout({ dataRoot: root, appId });
+  try {
+    await withLocalAppStorageLayout(layout, async () => {
+      const configuration = resolveExecutionLedgerStoreConfiguration();
+      const destination = resolveApplicationStateStoreConfiguration();
+      const start = async (/** @type {string} */ file, operand = file) => {
+        const controller = new AbortController();
+        const worker = runLocalResidentActivityService(
+          {
+            execution,
+            signal: controller.signal,
+            supervision: { file: operand, enroll: true },
+          },
+          {},
+        );
+        try {
+          await Promise.race([
+            worker,
+            (async () => {
+              for (let i = 0; i < 200 && !controller.signal.aborted; i++) {
+                if (existsSync(file)) return;
+                await delay(20);
+              }
+              throw new Error('No private enrollment.');
+            })(),
+          ]);
+        } finally {
+          controller.abort();
+          await worker;
+        }
+        return JSON.parse(readFileSync(file, 'utf8')).record;
+      };
+      // First use creates both volumes. Subsequent launches have to retain
+      // those very objects, even if replacements contain identical bytes.
+      const initial = await start(join(root, 'initial'));
+      const { stores, volume } = readLocalStoreVolume(layout);
+      expect(volume).toBe(initial.volume);
+      const file = join(root, 'candidate');
+      const operand = `volume:${volume}:${file}`;
+      const open = (value = operand, enroll = true) =>
+        openLocalResidentSupervision({
+          identity: { appId, revisionId, manifest },
+          configuration,
+          destination,
+          request: { file: value, enroll },
+        });
+      await expect(open(`volume::${file}`)).rejects.toThrow(/proof/);
+      for (const { data, lock } of stores) {
+        for (const [path] of [data, lock]) {
+          const supervisor = await open();
+          const { review } = supervisor;
+          if (!review) throw new Error('Missing volume review.');
+          renameSync(path, `${path}.old`);
+          try {
+            copyFileSync(`${path}.old`, path);
+            // Swap after shell check, before worker startup.
+            await expect(open()).rejects.toThrow(/volume proof/);
+            // Swap after supervisor preflight, before native acquisition.
+            await expect(
+              review.run(() =>
+                withExecutionLedger((_ledger, context) =>
+                  supervisor.inspect(context),
+                ),
+              ),
+            ).rejects.toThrow(/volume proof/);
+            expect(existsSync(file)).toBe(false);
+          } finally {
+            renameSync(`${path}.old`, path);
+          }
+        }
+      }
+      // An unreviewed facade cannot be passed off as an inspected native open.
+      const bypassed = await open();
+      await expect(
+        withExecutionLedger((_ledger, context) => bypassed.inspect(context)),
+      ).rejects.toThrow(/control proof/);
+      // The application volume is opened later for adoption. Swap its data
+      // after control inspection, while the native application handle is held.
+      const supervisor = await open();
+      if (!supervisor.review) throw new Error('Missing volume review.');
+      await supervisor.review.run(() =>
+        withExecutionLedger(async (_ledger, context) => {
+          await supervisor.inspect(context);
+          const application = await openApplicationStateDB({
+            configuration: destination,
+          });
+          const [path] = stores[1].data;
+          renameSync(path, `${path}.old`);
+          try {
+            copyFileSync(`${path}.old`, path);
+            await expect(
+              application.db.get({
+                tableName: destination.tableName,
+                keyName: 'id',
+                keyValue: 'probe',
+              }),
+            ).rejects.toThrow(/volume proof/);
+          } finally {
+            renameSync(`${path}.old`, path);
+            await application.close();
+          }
+          // Restoring the reviewed path cannot manufacture the missing check.
+          expect(() => supervisor.review?.verify()).toThrow(
+            /application proof/,
+          );
+        }),
+      );
+      expect(existsSync(file)).toBe(false);
+      expect(await start(file, operand)).toMatchObject({ volume });
+      await expect(open()).rejects.toThrow(/proof/);
+      await expect(open(file, false)).rejects.toThrow(/proof/);
+      await expect(open(operand, false)).resolves.toHaveProperty('review');
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 it('vetoes replacement if either exact endpoint is still listening', async () => {
   const identity = {

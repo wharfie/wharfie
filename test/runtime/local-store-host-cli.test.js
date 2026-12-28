@@ -411,6 +411,13 @@ describe('operator reads while a resident hosts its control store', () => {
           selectedRevisionId: null,
           schedules: [],
         });
+        expect(before).not.toHaveProperty('timing');
+        const { timing } = admission('status', '--timing');
+        expect(timing.startupMs).toBe(timing.readyAt - timing.startingAt);
+        expect(timing.readyAt).toBeLessThanOrEqual(timing.observedAt);
+        expect(() =>
+          admission('pause', '--if-version', '0', '--timing'),
+        ).toThrow(/Only status accepts --timing/);
         const close = () => admission('pause', '--if-version', '0');
         const paused = close();
         expect(paused).toMatchObject({ state: 'CLOSED', version: 1 });
@@ -521,6 +528,27 @@ describe('operator reads while a resident hosts its control store', () => {
           'the submitted run to complete',
           worker,
         );
+
+        expect(completed).not.toHaveProperty('timing');
+        const { timing, ...inspected } = runCli(fixture, [
+          'ops',
+          'inspect',
+          '--run-id',
+          runId,
+          '--timing',
+          '--json',
+        ]);
+        expect(inspected).toEqual(completed);
+        expect(timing.attempts).toEqual([
+          expect.objectContaining({
+            attemptId: completed.attempts[0].attemptId,
+            queueMs: expect.any(Number),
+            dispatchMs: expect.any(Number),
+            attemptMs: expect.any(Number),
+            lastPhase: 'settled',
+            outcome: 'verified',
+          }),
+        ]);
 
         for (let round = 0; round < 2; round += 1) {
           expect(

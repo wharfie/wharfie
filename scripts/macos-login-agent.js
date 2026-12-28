@@ -7,7 +7,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { readLocalStoreVolume } from '../src/core/lib/db/lmdb-volume.js';
 import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
+import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
+import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
 import { assertLogicalId } from '../src/core/runtime/logical-id.js';
 
 /**
@@ -20,14 +23,18 @@ function quote(value) {
 }
 
 /**
- * Prepare an offline reference profile in an existing private directory.
- * Nothing is installed or loaded. The operator and agent share one launcher;
- * replacing the executable never changes the selected storage or user. As with the
- * reference parent, the enclosing private deployment is trusted.
- * @param {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string}} options - Reviewed absolute local bindings and exact eligible package receipts.
- * @returns {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string}} - Files to review before activation.
+ * @typedef {{directory: string, appId: string, label: string, home: string, dataRoot: string, appRoot: string, appRootVariable: string, artifactIds: string[], identityHash?: string, executableName?: string, accessCheck?: string[]}} LoginProfile
+ * @typedef {{launcher: string, plist: string, binary: string, monitorPlist: string, health: string, accessPlist?: string}} LoginFiles
  */
-export function prepareMacOSLoginAgent(options) {
+
+/**
+ * Compute the exact contents of a reference profile, including the physical
+ * identity of each bound directory. Never writes, loads or runs any of it.
+ * @param {LoginProfile} options - Reviewed bindings.
+ * @param {(temporary: string) => void} [createTemporary] - Creates the private scratch directory once the options are valid.
+ * @returns {{files: LoginFiles, supervisor: string, supervisorBytes: Buffer, script: string, jobs: Map<string, Record<string, any>>, storeBindingId: string | null, accessCommandId: string | null}} - Expected files, launchd jobs and optional upgrade bindings.
+ */
+export function renderMacOSLoginAgent(options, createTemporary) {
   const {
     directory,
     appId,
@@ -39,6 +46,7 @@ export function prepareMacOSLoginAgent(options) {
     artifactIds,
     identityHash,
     executableName = 'app',
+    accessCheck,
   } = options;
   assertLogicalId(appId);
   const uid = process.geteuid?.();
@@ -57,7 +65,16 @@ export function prepareMacOSLoginAgent(options) {
     executableName.toLowerCase() === 'tmp' ||
     !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
     appRootVariable.startsWith('WHARFIE_') ||
-    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash))
+    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
+    // One read-only command of the application, never an operator command.
+    (accessCheck !== undefined &&
+      (!Array.isArray(accessCheck) ||
+        accessCheck.length === 0 ||
+        !/^[a-z][a-z0-9-]*$/.test(accessCheck[0]) ||
+        accessCheck[0] === 'wharfie' ||
+        accessCheck.some(
+          (word) => typeof word !== 'string' || /\p{Cc}/u.test(word),
+        )))
   ) {
     throw new Error('Invalid macOS login agent configuration.');
   }
@@ -106,13 +123,56 @@ export function prepareMacOSLoginAgent(options) {
   const plist = join(directory, `${label}.plist`);
   const monitorPlist = join(directory, `${label}.doctor.plist`);
   const health = join(directory, 'health.json');
-  mkdirSync(temporary, { mode: 0o700 });
+  // Fresh installations have no stores yet. A two-release launcher rendered
+  // for an existing worker also pins the volumes used by local supervision.
+  // Never open the data or lock files; both can be held by the live worker.
+  const layout = createLocalAppStorageLayout({ appId, dataRoot });
+  const stores = [];
+  const upgrade = artifactIds.length === 2;
+  let pins = null;
+  if (upgrade && lstatSync(layout.stateRoot, { throwIfNoEntry: false })) {
+    for (const path of [
+      join(dataRoot, 'applications'),
+      layout.appRoot,
+      layout.stateRoot,
+    ])
+      stores.push(pinDirectory(path));
+    for (const path of [layout.controlPath, layout.applicationStatePath])
+      stores.push(pinDirectory(path));
+    pins = readLocalStoreVolume(layout);
+    for (const { root, data, lock } of pins.stores) {
+      privateRoots.add(root[0]);
+      stores.push(pinDirectory(root[0]));
+      for (const [file, dev, ino] of [data, lock]) {
+        const mode = lstatSync(file, { bigint: true }).mode & 0o7777n;
+        const pin = `${uid}:${dev}:${ino}:1:${mode.toString(8)}`;
+        stores.push(
+          `[ "$(/usr/bin/stat -f '%u:%d:%i:%l:%Lp' ${quote(file)} 2>/dev/null)" = ${quote(pin)} ] || refuse`,
+        );
+      }
+    }
+  }
+  createTemporary?.(temporary);
   checks.push(pinDirectory(temporary));
+  const storeBindingId = pins
+    ? createCanonicalJsonSha256Id({
+        domain: 'wharfie:macos-upgrade-stores:v1',
+        prefix: 'wms1',
+        value: [...checks, ...stores, pins.volume],
+      })
+    : null;
   const environment = {
     ...roots,
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
     TMPDIR: temporary,
   };
+  const accessCommandId = accessCheck
+    ? createCanonicalJsonSha256Id({
+        domain: 'wharfie:macos-access-command:v1',
+        prefix: 'wac1',
+        value: { binary, argv: accessCheck, environment },
+      })
+    : null;
   const signature =
     identityHash === undefined
       ? ''
@@ -120,6 +180,56 @@ export function prepareMacOSLoginAgent(options) {
   const run = `/usr/bin/env -i ${Object.entries(environment)
     .map(([name, value]) => quote(`${name}=${value}`))
     .join(' ')}`;
+  // Keep packaged command output unchanged, including for older releases.
+  // Finish the JSON envelope only on an expected exit and stable store pins.
+  const capture = storeBindingId
+    ? `  capture)
+    case "$#:\${2-}:\${3-}" in
+      2:doctor:) set -- doctor --json ;;
+      2:admission:) set -- admission status --json ;;
+      3:admission:--timing) set -- admission status --timing --json ;;
+      *) refuse ;;
+    esac
+    captured=$(/bin/date +%s) || refuse
+    printf '{"report":'
+    result=0
+    ${run} "$binary" wharfie "$@" || result=$?
+    case "$1:$result" in doctor:0|doctor:2|admission:0) ;; *) exit "$result" ;; esac
+    check_stores
+    printf ',"storeBindingId":"${storeBindingId}","capturedAt":%s000}\\n' "$captured"
+    exit "$result"
+    ;;
+`
+    : '';
+  // A terminal has its own privacy context, so only the login job may answer.
+  // Date the start of the check. A consent prompt can outlive a replacement.
+  const accessBinding = storeBindingId
+    ? `"storeBindingId":"${storeBindingId}","accessCommandId":"${accessCommandId}",`
+    : '';
+  const access =
+    accessCheck === undefined
+      ? ''
+      : `  access)
+    [ "$#" -eq 1 ] && [ "\${XPC_SERVICE_NAME-}" = ${quote(`${label}.access`)} ] || refuse
+    target="./access.\${digest%% *}.json"
+    [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
+    /bin/rm -f "$target"
+    system=$(/usr/bin/sw_vers -buildVersion) || refuse
+    answer=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
+    report=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
+    trap '/bin/rm -f "$answer" "$report"' EXIT
+    result=0
+    started=$(/bin/date +%s) || refuse
+    ${run} "$binary" ${accessCheck.map(quote).join(' ')} >"$answer" || result=$?
+    ${storeBindingId ? 'check_stores\n    ' : ''}printf '{"permissions":' >"$report"
+    if [ "$result" -eq 0 ] && [ -s "$answer" ]; then /bin/cat "$answer" >>"$report"; else echo null >>"$report"; fi
+    printf ',"schemaVersion":1,"kind":"wharfie.macos-access-check",${accessBinding}"job":"%s","artifactDigest":"%s","osBuild":"%s","observedAt":%s000,"exitCode":%s}\\n' \\
+      "$XPC_SERVICE_NAME" "\${digest%% *}" "$system" "$started" "$result" >>"$report"
+    [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
+    /bin/mv -f "$report" "$target"
+    exit "$result"
+    ;;
+`;
   const script = `#!/bin/sh
 set -eu
 umask 077
@@ -142,7 +252,7 @@ case "\${digest%% *}" in
   *) refuse ;;
 esac
 /usr/bin/codesign --verify --strict ${signature}"$binary" >/dev/null 2>&1 || refuse
-case "\${1-}" in
+${storeBindingId ? `check_stores() {\n${stores.join('\n')}\n}\ncheck_stores\n` : ''}case "\${1-}" in
   monitor)
     [ "$#" -eq 1 ] || refuse
     report=$(/usr/bin/mktemp ./tmp/health.XXXXXXXX) || refuse
@@ -154,8 +264,8 @@ case "\${1-}" in
     /bin/mv -f "$report" ./health.json
     exit "$result"
     ;;
-  worker)
-    [ "$#" -eq 1 ] || refuse
+${access}${capture}  worker)
+    ${upgrade && !pins ? 'refuse' : '[ "$#" -eq 1 ] || refuse'}
     session=$(/usr/bin/mktemp -d ${quote(join(directory, 'session.XXXXXXXX'))}) || refuse
     set -- /bin/sh ${quote(parent)} ${quote(launcher)} --enroll-supervisor "$session/worker.json"
     ;;
@@ -163,7 +273,7 @@ case "\${1-}" in
     # The parent re-enters this check on each launch, including replacement.
     [ "$#" -eq 4 ] && [ "$2" = worker ] || refuse
     case "$3" in --enroll-supervisor|--supervised) ;; *) refuse ;; esac
-    set -- "$binary" "$@"
+    ${pins ? `set -- "$binary" "$1" "$2" "$3" "volume:${pins.volume}:$4"` : upgrade ? 'refuse' : 'set -- "$binary" "$@"'}
     ;;
   ops)
     shift
@@ -200,6 +310,50 @@ exec ${run} "$@"
     StandardOutPath: '/dev/null',
     StandardErrorPath: '/dev/null',
   };
+  /** @type {LoginFiles} */
+  const files = { launcher, plist, binary, monitorPlist, health };
+  /** @type {Map<string, Record<string, any>>} */
+  const jobs = new Map();
+  jobs.set(plist, definition);
+  jobs.set(monitorPlist, monitor);
+  if (accessCheck) {
+    // Started on request, so macOS attributes the check to the login session.
+    files.accessPlist = join(directory, `${label}.access.plist`);
+    jobs.set(files.accessPlist, {
+      ...definition,
+      Label: `${label}.access`,
+      ProgramArguments: ['/bin/sh', launcher, 'access'],
+      RunAtLoad: false,
+      StandardOutPath: '/dev/null',
+      StandardErrorPath: '/dev/null',
+    });
+  }
+  return {
+    files,
+    supervisor: parent,
+    supervisorBytes: readFileSync(
+      new URL('./supervise-local-worker.sh', import.meta.url),
+    ),
+    script,
+    jobs,
+    storeBindingId,
+    accessCommandId,
+  };
+}
+
+/**
+ * Prepare an offline reference profile in an existing private directory.
+ * Nothing is installed or loaded. The operator and agent share one launcher;
+ * replacing the executable never changes the selected storage or user. As with the
+ * reference parent, the enclosing private deployment is trusted.
+ * @param {LoginProfile} options - Reviewed absolute local bindings and exact eligible package receipts.
+ * @returns {LoginFiles} - Files to review before activation.
+ */
+export function prepareMacOSLoginAgent(options) {
+  const { files, supervisor, supervisorBytes, script, jobs } =
+    renderMacOSLoginAgent(options, (temporary) => {
+      mkdirSync(temporary, { mode: 0o700 });
+    });
   /**
    * @param {Record<string, unknown>} job - Reviewed launchd job.
    * @returns {Buffer} - XML plist.
@@ -209,13 +363,9 @@ exec ${run} "$@"
       input: JSON.stringify(job),
       timeout: 5000,
     });
-  writeFileSync(
-    parent,
-    readFileSync(new URL('./supervise-local-worker.sh', import.meta.url)),
-    { flag: 'wx', mode: 0o600 },
-  );
-  writeFileSync(launcher, script, { flag: 'wx', mode: 0o700 });
-  writeFileSync(plist, xml(definition), { flag: 'wx', mode: 0o600 });
-  writeFileSync(monitorPlist, xml(monitor), { flag: 'wx', mode: 0o600 });
-  return { launcher, plist, binary, monitorPlist, health };
+  writeFileSync(supervisor, supervisorBytes, { flag: 'wx', mode: 0o600 });
+  writeFileSync(files.launcher, script, { flag: 'wx', mode: 0o700 });
+  for (const [path, job] of jobs)
+    writeFileSync(path, xml(job), { flag: 'wx', mode: 0o600 });
+  return files;
 }

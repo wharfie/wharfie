@@ -17,7 +17,11 @@ import { dirname, isAbsolute, join } from 'node:path';
 
 import { confirmGroupExit } from '../../lib/code-execution/activity-helper.js';
 import { getLocalAppStorageLayout } from '../../lib/config/local-app-storage-context.js';
-import { readLmdbHolderLockIdentity } from '../../lib/db/lmdb-holder-lock.js';
+import {
+  LmdbVolumeReview,
+  privatePathIdentity,
+  readLocalStoreVolume,
+} from '../../lib/db/lmdb-volume.js';
 import {
   applicationStateReadinessAuthority,
   createApplicationStateReadinessStore,
@@ -175,36 +179,6 @@ function observeHost() {
 }
 
 /**
- * @param {string} file - Pinned directory or LMDB data.
- * @param {boolean} directory - Require a directory rather than a file.
- * @returns {string} - Physical file identity through the canonical path.
- */
-function pin(file, directory) {
-  const stats = lstatSync(file, { bigint: true });
-  if (
-    stats.uid !== BigInt(process.geteuid?.() ?? -1) ||
-    (stats.mode & 0o077n) !== 0n ||
-    (directory ? !stats.isDirectory() : !stats.isFile() || stats.nlink !== 1n)
-  ) {
-    refuse();
-  }
-  return digest([realpathSync(file), String(stats.dev), String(stats.ino)]);
-}
-
-/**
- * @param {string} path - Exact local store facade path.
- * @returns {string} - Volume and file identity. No creation or lock reopening.
- */
-function pinStore(path) {
-  const root = join(path, 'lmdb');
-  return digest([
-    pin(root, true),
-    pin(join(root, 'data.mdb'), false),
-    digest(readLmdbHolderLockIdentity(realpathSync(root))),
-  ]);
-}
-
-/**
  * An interrupted write leaves the prior complete proof or a complete new
  * proof. A new authority cannot use its predecessor's file. A helper cannot
  * receive its launch lease before the new group is durably recorded.
@@ -294,11 +268,15 @@ export function stoppedSupervisedOwner(record, current, absent = gone) {
  * operational witness, not a replacement token. Only compare the durable
  * authority and ownership after taking the native exclusive holder lock.
  * @param {{request: LocalSupervisorRequest, identity: {appId: string, revisionId: string, manifest: Record<string, any>}, configuration: Configuration, destination: Destination}} options - Packaged worker inputs.
- * @returns {Promise<{inspect: (context: Control) => Promise<Authority | undefined>, arm: (authority: Authority, readiness: Readiness, owner: Readonly<Record<string, any>>) => Promise<void>}>} - One resident's startup checks.
+ * @returns {Promise<{review?: LmdbVolumeReview, inspect: (context: Control) => Promise<Authority | undefined>, arm: (authority: Authority, readiness: Readiness, owner: Readonly<Record<string, any>>) => Promise<void>}>} - One resident's startup checks.
  */
 export async function openLocalResidentSupervision(options) {
   const { configuration, destination, identity } = options;
-  const { file, enroll } = options.request;
+  const { file: operand, enroll } = options.request;
+  // An upgrade passes a single bound operand. Older workers and malformed
+  // pins fail the absolute-path requirement instead of silently enrolling.
+  const bound = /^volume:([a-f0-9]{64}):(\/.+)$/.exec(operand);
+  const file = bound ? bound[2] : operand;
   const { appId, revisionId } = identity;
   const layout = getLocalAppStorageLayout();
   const activities = Object.values(identity.manifest.activities || {});
@@ -318,23 +296,21 @@ export async function openLocalResidentSupervision(options) {
   ) {
     refuse();
   }
+  const review = bound ? new LmdbVolumeReview(layout, bound[1]) : undefined;
   const { host, parentPid } = observeHost();
   const scope = digest([
     appId,
     revisionId,
     realpathSync(process.execPath),
     layout.dataRoot,
-    file,
-    pin(dirname(file), true),
+    // A bound enrollment cannot be resumed with the plain file operand.
+    operand,
+    digest(privatePathIdentity(dirname(file), true)),
   ]);
   if (enroll && lstatSync(file, { throwIfNoEntry: false })) refuse();
   /** @type {ReturnType<typeof createCoordinatorAuthority> | undefined} */
   let authorities;
-  const volume = () =>
-    digest([
-      pinStore(layout.controlPath),
-      pinStore(layout.applicationStatePath),
-    ]);
+  const volume = () => readLocalStoreVolume(layout).volume;
   const previous = enroll
     ? undefined
     : await readOperatorJsonObjectFile(file, 'supervisor profile', {
@@ -350,11 +326,13 @@ export async function openLocalResidentSupervision(options) {
       prior.machine !== host.machine ||
       prior.boot !== host.boot ||
       prior.parent !== host.parent ||
+      (bound && prior.volume !== bound[1]) ||
       prior.volume !== volume())
   ) {
     refuse();
   }
   return {
+    review,
     async inspect(context) {
       if (
         context.readOnly ||
@@ -369,6 +347,7 @@ export async function openLocalResidentSupervision(options) {
       const store = { db: context.db, tableName: context.tableName };
       authorities = createCoordinatorAuthority(store);
       const current = await authorities.get({ appId });
+      review?.inspect(context.db);
       if (enroll) {
         if (current?.status === 'ACTIVE') refuse();
         return;
@@ -468,11 +447,12 @@ export async function openLocalResidentSupervision(options) {
       ) {
         refuse();
       }
+      review?.verify();
       const session = {
         version: 1,
         scope,
         ...host,
-        volume: volume(),
+        volume: bound ? bound[1] : volume(),
         // A released ownership row can be claimed again with the same
         // session ID. Bind the full claim, including generation and times.
         ownerId: digest(owner),
@@ -496,6 +476,7 @@ export async function openLocalResidentSupervision(options) {
         current = renewal.authority;
         guard.signal.throwIfAborted();
         if (process.ppid !== parentPid) refuse();
+        review?.verify();
         const record = { ...witness, authority: current };
         publish(file, record, enroll && group === null);
         guard.supervisedReleaseId = releaseId(record);

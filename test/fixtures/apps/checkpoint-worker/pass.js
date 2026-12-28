@@ -212,6 +212,16 @@ export async function main(argv = process.argv) {
     }
     return;
   }
+  if (argv[2] === 'check-access') {
+    // Stands in for a read-only probe of a protected macOS resource.
+    const denied = join(
+      process.env.CHECKPOINT_FIXTURE_ROOT ?? '',
+      'deny-access',
+    );
+    const status = existsSync(denied) ? 'denied' : 'granted';
+    process.stdout.write(JSON.stringify({ 'fixture-library': status }));
+    return;
+  }
   if (argv[2] === 'emit-page') {
     if (process.env.SUPERVISED_PAGE) {
       writeFileSync(
