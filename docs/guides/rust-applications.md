@@ -270,19 +270,29 @@ names, never values, to the embedded manifest:
 
 ```json
 {
-  "environment": { "pass": ["MYAPP_HOME"], "secret": ["MYAPP_TOKEN"] }
+  "environment": {
+    "pass": ["MYAPP_HOME"],
+    "optional": ["MYAPP_MODE"],
+    "secret": ["MYAPP_TOKEN"]
+  }
 }
 ```
 
 Set `MYAPP_HOME` to an absolute directory and read it with
-`std::env::var("MYAPP_HOME")` in the handler. Both lists are required at
-execution time: each declared setting must have a nonempty UTF-8 value.
-Only `pass` values are written into [generated services](rust-operations.md#configure-activity-settings).
-Use `secret` for credentials. Every activity in this app can read them, as
-can processes it starts unless you clear their environment. Keep values out
-of inputs, results, errors, logs and printed output.
+`std::env::var("MYAPP_HOME")` in the handler. `pass` and `secret` are required
+at execution time: each needs a nonempty UTF-8 value. An `optional` setting is
+passed if it is set and absent otherwise, so give it a default in the handler.
+If it is set, it needs a nonempty UTF-8 value too: an empty or invalid one
+stops execution instead of selecting your default.
 
-Use 1–64 distinct names across the two lists; omit either list if unused.
+`pass` values and the `optional` values that are set are written into
+[generated services](rust-operations.md#configure-activity-settings).
+Use `secret` for every credential, never `optional`. Every activity in this
+app can read all of them, as can processes it starts unless you clear their
+environment. Keep values out of inputs, results, errors, logs and printed
+output.
+
+Use 1–64 distinct names across the three lists; omit any list that is unused.
 Choose an app-specific prefix: names match `[A-Z][A-Z0-9]*_[A-Z0-9_]+`
 and are at most 128 characters. Wharfie, loader, runtime and supervisor
 prefixes such as `WHARFIE_`, `LD_`, `DYLD_`, `RUST_` and `SYSTEMD_` are
@@ -291,7 +301,9 @@ reserved.
 `run` and `resume` use their own settings. `start` and `submit` only queue
 work: the worker supplies its settings, including for schedules, webhooks
 and workflows started by MCP. Immediate MCP activities use the MCP server's
-settings. Values aren't stored with a run or pinned by its revision, so
+settings. If one is unusable, the client only sees `Activity failed.`;
+[check the server's environment](rust-operations.md#configure-activity-settings)
+to find its name. Values aren't stored with a run or pinned by its revision, so
 configure the same destination on replacement workers.
 
 ## Handle interruptions

@@ -226,7 +226,7 @@ impl Files {
         ensure!(health.disk_space_ok != Some(false), "low disk space");
         ensure!(
             health.missing_environment.is_empty(),
-            "set required settings for doctor: {}",
+            "set or repair settings for doctor: {}",
             health.missing_environment.join(", ")
         );
         let digest = digest(File::open(source)?)?;
