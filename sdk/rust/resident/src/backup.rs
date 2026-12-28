@@ -11,7 +11,7 @@ use crate::{
     host::Identity,
     ledger::{
         admission::{read_admission, read_authority},
-        check_schema_version, destination,
+        check_schema_version, configure_writer, destination,
         inspect::{
             existing_database_path, read_managed_worker, scan_runs, verify_sqlite_integrity,
         },
@@ -195,6 +195,7 @@ fn snapshot(source_path: &Path, dest_path: &Path) -> Result<(u64, String)> {
             dest_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        configure_writer(&dst)?;
         let backup = Backup::new(&source, &mut dst)?;
         ensure!(
             matches!(backup.step(-1)?, StepResult::Done),
@@ -371,7 +372,8 @@ pub fn backup(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     control_db.busy_timeout(std::time::Duration::from_millis(250))?;
-    control_db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    configure_writer(&control_db)?;
+    control_db.execute_batch("PRAGMA foreign_keys=ON;")?;
     check_schema_version(&control_db)?;
 
     let staging = tempfile::Builder::new()
@@ -803,17 +805,28 @@ mod tests {
             .execute("INSERT INTO destination VALUES (1, ?1)", [store_id])?;
         drop(ledger);
 
-        // Active exclusive lock on control DB must refuse backup.
+        let control_path = src.path().join("rust-demo/app-ops-dest-backup.sqlite3");
+        // An active writer on the control DB must refuse backup.
         {
-            let mut holder =
-                Connection::open(src.path().join("rust-demo/app-ops-dest-backup.sqlite3"))?;
+            let mut holder = Connection::open(&control_path)?;
             let _lock = holder.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let locked_archive = out_dir.path().join("locked.wharfie");
             assert!(backup(src.path(), &locked_archive, &id, true, true).is_err());
             assert!(!locked_archive.exists());
         }
 
-        // Keep a reader pinned before a commit whose bytes are only in WAL.
+        // Pin a reader on each store before a commit whose bytes are only in
+        // WAL. Neither live open nor backup can switch out of WAL here.
+        let control = Connection::open(&control_path)?;
+        control.execute_batch("PRAGMA journal_mode=WAL; BEGIN; SELECT * FROM authority;")?;
+        let reopened = Ledger::open_with_identity(src.path(), false, id.clone(), true)?;
+        let mode: String = reopened
+            .0
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode, "wal");
+        reopened.0.execute("UPDATE authority SET epoch=42", [])?;
+        drop(reopened);
+
         let writer = Connection::open(&state_path)?;
         writer.execute_batch("PRAGMA journal_mode=WAL;")?;
         let reader = Connection::open(&state_path)?;
@@ -841,6 +854,7 @@ mod tests {
             0o700
         );
         assert_eq!(restored["destinationRestored"], true);
+        assert_eq!(restored["authority"]["epoch"], 42);
         let restored_state = good_root
             .canonicalize()?
             .join("rust-demo/state-ops-dest-backup.sqlite3");

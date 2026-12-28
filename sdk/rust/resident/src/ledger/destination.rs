@@ -18,7 +18,7 @@ fn open(control: &Connection, flags: OpenFlags) -> Result<Connection> {
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(super::LOCK_WAIT)?;
     if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        super::configure_writer(&db)?;
     }
     Ok(db)
 }
@@ -295,15 +295,7 @@ pub(crate) fn unbound_is_unused(path: &Path, app: &str) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         found => found?,
     };
-    // As in `bind`, let SQLite roll back a hot journal first and wait out
-    // concurrent commits, then lock down to read-only.
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(super::LOCK_WAIT)?;
-    let _: i64 = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
-    db.execute_batch("PRAGMA query_only=ON;")?;
+    let db = super::open_query_only(path, super::LOCK_WAIT)?;
     if is_empty(&db)? {
         return Ok(true);
     }
@@ -316,15 +308,7 @@ pub(crate) fn unbound_is_unused(path: &Path, app: &str) -> Result<bool> {
 }
 
 pub(crate) fn verify_state_file(path: &Path, app: &str, expected_store_id: &str) -> Result<()> {
-    // Let SQLite roll back any hot crash journal before locking down
-    // query_only, and wait out concurrent commits up to LOCK_WAIT.
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(super::LOCK_WAIT)?;
-    let _: i64 = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
-    db.execute_batch("PRAGMA query_only=ON;")?;
+    let db = super::open_query_only(path, super::LOCK_WAIT)?;
     let integrity: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
     ensure!(
         integrity == "ok",
@@ -352,17 +336,37 @@ pub(crate) fn open_state_rw(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    super::configure_writer(&db)?;
     Ok(db)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::ledger::{self, LOCK_WAIT, durability};
+    use std::time::Duration;
 
     #[test]
-    fn verify_state_file_recovers_a_hot_rollback_journal() -> Result<()> {
+    fn writer_timeouts_and_read_only_probe_survive_durability_setup() -> Result<()> {
+        ledger::identify(crate::Identity {
+            app_id: "effects".into(),
+            revision_id: "revision".into(),
+        });
+        let root = tempfile::tempdir()?;
+        let control = ledger::Ledger::open(root.path(), true)?;
+        bind(&control.0)?;
+        let state = open(&control.0, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        durability::check_rollback_connection(&state, LOCK_WAIT, false)?;
+        let path = state_path_for(&control.0, app_id())?;
+        let backup = open_state_rw(&path)?;
+        durability::check_rollback_connection(&backup, Duration::from_secs(5), false)?;
+        let probe = open(&control.0, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert!(probe.is_readonly("main")?);
+        Ok(())
+    }
+
+    #[test]
+    fn destination_checks_recover_hot_rollback_journals() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         let live = root.join("live.sqlite3");
@@ -378,29 +382,20 @@ mod tests {
                  CREATE TABLE decisions(destination_id TEXT PRIMARY KEY, decision TEXT NOT NULL) STRICT;",
             )?;
             db.execute("INSERT INTO identity VALUES ('demo', ?1)", [store_id])?;
-            db.execute(
-                "INSERT INTO entries VALUES ('committed', '\"ok\"', 'o1', 'd1')",
-                [],
-            )?;
         }
-        // Start an uncommitted transaction that spills a real rollback journal
-        // to disk, then clone both files to simulate a SIGKILL mid-write.
-        let writer = Connection::open(&live)?;
-        writer.execute_batch(
-            "PRAGMA cache_size=1;
-             BEGIN IMMEDIATE;
-             INSERT INTO entries VALUES ('uncommitted', hex(zeroblob(16384)), 'o2', 'd2');",
+        durability::hot_copy(
+            &live,
+            &crashed,
+            "INSERT INTO entries VALUES ('uncommitted', '1', 'o1', 'd1')",
         )?;
-        let live_journal = root.join("live.sqlite3-journal");
-        ensure!(live_journal.exists(), "expected hot rollback journal");
-        fs::copy(&live, &crashed)?;
-        fs::copy(&live_journal, root.join("crashed.sqlite3-journal"))?;
-        writer.execute_batch("ROLLBACK;")?;
+        assert!(unbound_is_unused(&crashed, "demo")?);
 
+        durability::hot_copy(
+            &live,
+            &crashed,
+            "UPDATE identity SET store_id='uncommitted'",
+        )?;
         verify_state_file(&crashed, "demo", store_id)?;
-        let checked = Connection::open(&crashed)?;
-        let count: i64 = checked.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
-        assert_eq!(count, 1, "uncommitted write must be rolled back");
         Ok(())
     }
 }
