@@ -26,6 +26,8 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie service run [--revision REVISION] [--concurrency N]
 <app> wharfie worker-status
 <app> wharfie worker-stop --epoch EPOCH
+<app> wharfie jobs [--after ID]
+<app> wharfie remove-job --id ID
 <app> wharfie trigger-status
 <app> wharfie reset-schedule --schedule ID
 <app> wharfie signal --name NAME --signal ID --delivery-id ID --payload JSON

@@ -156,7 +156,12 @@ pub fn webhook_delivery(webhook_id: &str, delivery_id: &str) -> String {
     id("whd1", "wharfie:webhook-delivery:v1", value)
 }
 
-/// A started invocation is never automatically retried, so generation is one.
+/// Distinct runs for each occurrence and attempt, without exposing the key.
+pub fn job(app_id: &str, key: &str) -> String {
+    id("wj1", "wharfie:runtime-job:v1", json!([app_id, key]))
+}
+
+/// Even a runtime job retry gets its own v4 run, with one physical attempt.
 pub fn attempt(run_id: &str, invocation_id: &str) -> String {
     id(
         "wla",

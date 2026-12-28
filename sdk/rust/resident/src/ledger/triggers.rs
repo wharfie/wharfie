@@ -66,6 +66,10 @@ const SCHEMA: &str = "
 /// use one first, that work would never start.
 pub(super) fn check_name(name: &str) -> Result<()> {
     ensure!(
+        !name.starts_with("wj1_"),
+        "run names that begin with wj1_ are reserved for runtime jobs"
+    );
+    ensure!(
         !["wso_", "whd1_"]
             .iter()
             .any(|prefix| name.starts_with(prefix)),

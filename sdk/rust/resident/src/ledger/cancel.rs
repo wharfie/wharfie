@@ -119,6 +119,8 @@ pub(super) fn request(
     run.cancellation = Cancellation::find(db, &run.request.run_id)?;
     if run.idle() {
         publish(db, run, now)?;
+    } else if matches!(run.phase, Phase::Uncertain) {
+        super::jobs::settled(db, run, now)?;
     }
     Ok(true)
 }

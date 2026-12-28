@@ -242,6 +242,15 @@ impl App {
         self.activities.values().any(|entry| entry.effects)
     }
 
+    /// The handlers that can ask a resident for a managed write.
+    #[doc(hidden)]
+    pub fn managed_activities(&self) -> impl Iterator<Item = &str> {
+        self.activities
+            .iter()
+            .filter(|(_, entry)| entry.effects)
+            .map(|(id, _)| id.as_str())
+    }
+
     /// Take the role that the host selected, or run the CLI. Return the result
     /// from `main` without printing anything first.
     ///

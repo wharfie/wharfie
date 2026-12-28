@@ -77,7 +77,7 @@ impl AdmissionSnapshot {
     }
 }
 
-fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+pub(super) fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],
@@ -223,6 +223,7 @@ pub fn admission_status(
                 "runsQuiescent": true,
                 "readyForHandoff": false,
                 "totalRuns": 0,
+                "scheduledJobs": 0,
                 "openOrUncertain": 0,
                 "nonterminal": 0,
                 "uncertain": 0,
@@ -449,6 +450,10 @@ impl Ledger {
         let _ = inspect::read_managed_worker(&tx, &authority)?;
         let now = crate::now_ms()?;
         let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
+        ensure!(
+            scan.scheduled_jobs == 0,
+            "remove scheduled runtime jobs before revision handoff"
+        );
         let pending_count: usize =
             tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
         ensure!(

@@ -89,6 +89,8 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
         let mut active = Vec::with_capacity(limit);
         let result = coordinate(
             scope,
+            host,
+            root,
             runner.as_ref(),
             &mut db,
             epoch,
@@ -120,6 +122,8 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
 #[allow(clippy::too_many_arguments)]
 fn coordinate<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
+    host: &dyn Host,
+    root: &Path,
     runner: &'scope dyn Runner,
     db: &mut Ledger,
     epoch: i64,
@@ -137,7 +141,9 @@ fn coordinate<'scope>(
             triggers.close();
         }
         if failure.is_none()
-            && let Err(error) = triggers.turn(db, epoch)
+            && let Err(error) = triggers
+                .turn(db, epoch)
+                .and_then(|()| db.turn_job(host, root, epoch, now_ms()?))
         {
             // Activities that have started must still settle, so drain first.
             if db.drain(epoch).is_err() {

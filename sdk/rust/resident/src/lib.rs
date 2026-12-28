@@ -43,7 +43,8 @@ mod warning;
 mod webhook;
 
 pub use host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start};
-pub use native::run;
+pub use ledger::jobs::{Job, JobStatus};
+pub use native::{Jobs, run};
 pub use operator::{drive, operate};
 pub use triggers::{Schedule, Triggers, Webhook};
 

@@ -3,6 +3,7 @@ mod cancel;
 pub(crate) mod destination;
 mod effects;
 pub(crate) mod inspect;
+pub(crate) mod jobs;
 pub(crate) mod logs;
 mod queue;
 mod reconcile;
@@ -945,6 +946,7 @@ fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
     db.execute("DELETE FROM pending WHERE name=?1", [&run.name])?;
     run.publish_writer(db)?;
     if run.stopped() {
+        jobs::settled(db, run, now)?;
         db.execute(
             "UPDATE authority SET mode='IDLE', owner=NULL WHERE owner=?1 AND epoch=?2",
             params![run.name, run.epoch],

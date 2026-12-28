@@ -195,6 +195,12 @@ impl Manifest {
         &self.document.app.id
     }
 
+    pub(super) fn read_only(&self, id: &str) -> bool {
+        self.document.activities.get(id).is_some_and(
+            |activity| matches!(&activity.uncertainty, Policy::Reader(kind) if kind == "read-only"),
+        )
+    }
+
     #[cfg(feature = "mcp")]
     pub(super) fn mcp(&self) -> Option<&super::mcp::Tools> {
         self.document.mcp.as_ref()
