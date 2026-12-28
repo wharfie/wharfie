@@ -43,8 +43,9 @@ const MAX_BYTES = 8 * ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES;
 const SESSION_MS = 30_000;
 
 /**
- * No conversation began, so no identity or placement claim was refused and
- * nothing was claimed. The caller may leave the work queued and try later.
+ * No conversation began, or an accepted worker left before the claim. No
+ * identity or placement was refused and nothing was claimed. The caller may
+ * leave the work queued and try later.
  */
 export class TrustedNodeUnavailableError extends Error {
   /** Never include the endpoint or a socket diagnostic. */

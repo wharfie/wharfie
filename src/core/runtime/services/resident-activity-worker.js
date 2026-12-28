@@ -102,6 +102,13 @@ export const RESIDENT_ACTIVITY_READY_WORK_LIMIT = 50;
 /** @typedef {{kind: 'manual', runId: string, activityId: string} | {kind: 'workflow', runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}} | {kind: 'timer', runId: string, workflowId: string, planId: string, timerId: string, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}}} ResidentRunnableWork */
 
 /**
+ * A placement port may report that its worker could not be reached. No attempt
+ * is live, so the resident serves other ready work and offers this activity's
+ * workflow steps again after `retryAfterMs`.
+ * @typedef {(options: Parameters<typeof runPersistedDurableManifestWorkflowActivity>[0]) => Promise<Awaited<ReturnType<typeof runPersistedDurableManifestWorkflowActivity>> & {readonly retryAfterMs?: number}>} ResidentWorkflowActivityPort
+ */
+
+/**
  * @param {unknown} value - Candidate abort signal.
  * @returns {AbortSignal | undefined} - Validated optional signal.
  */
@@ -983,9 +990,15 @@ async function resolveRunnableLocator(options) {
  * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Ready-work inputs.
  * @param {import('../local-writer-fence.js').LocalWriterFence | undefined} writerFence - Optional uncertainty policy.
  * @param {string | undefined} foregroundRunId - Restrict even recovery and stale locator repair to this workflow.
+ * @param {ReadonlySet<string>} deferredActivities - Workflow activities whose placement is waiting for its next retry.
  * @returns {Promise<ResidentRunnableWork | null>} - Next runnable activation.
  */
-async function findRunnableWork(options, writerFence, foregroundRunId) {
+async function findRunnableWork(
+  options,
+  writerFence,
+  foregroundRunId,
+  deferredActivities,
+) {
   /** @type {string | undefined} */
   let cursor;
   do {
@@ -1022,6 +1035,12 @@ async function findRunnableWork(options, writerFence, foregroundRunId) {
         }
         continue;
       }
+      if (
+        work?.kind === 'workflow' &&
+        deferredActivities.has(work.activityId)
+      ) {
+        continue;
+      }
       if (work) return work;
     }
     cursor = ready.nextCursor;
@@ -1034,7 +1053,7 @@ async function findRunnableWork(options, writerFence, foregroundRunId) {
  * resident owner. It hosts the authenticated submission/cancellation endpoint,
  * consumes exact ready work serially, and drains an active attempt during
  * graceful shutdown.
- * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: typeof runPersistedDurableManifestWorkflowActivity, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
+ * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('../durable-activity-host.js').ManifestActivityExecution, artifactId?: string, foregroundRunId?: string, controlContext: {db: import('../../lib/db/base.js').DBClient, adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string, tableName: string}, owner: Record<string, any>, signal?: AbortSignal, pollIntervalMs?: number, drainTimeoutMs?: number, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, runActivity?: typeof runPersistedDurableManifestActivity, runWorkflowActivity?: ResidentWorkflowActivityPort, fireTimer?: typeof fireWorkflowLedgerTimer, submitActivity?: typeof submitDurableManifestActivity, startWorkflow?: typeof startDurableManifestWorkflow, deliverSignal?: typeof deliverWorkflowLedgerSignal, recoverActivity?: typeof recoverManualLedgerActivity, recoverWorkflowActivity?: typeof recoverWorkflowLedgerActivity, requestWorkflowCancellation?: typeof requestWorkflowLedgerRunCancellation, recoverManagedEffects?: typeof recoverResidentManagedEffects, createCommandServer?: typeof createLocalOwnerCommandServer, runScheduleObserver?: typeof runResidentScheduleObserver, onReady?: () => void | Promise<void>, onStopping?: () => void | Promise<void>}} options - Held service dependencies.
  * @param {NodeJS.ProcessEnv} [webhookEnv] - Host listener configuration.
  * @returns {Promise<Readonly<{processed: number}>>} - Graceful drain summary.
  */
@@ -1111,6 +1130,7 @@ export async function runResidentActivityWorker(
   );
   const runActivity =
     options.runActivity || runPersistedDurableManifestActivity;
+  /** @type {ResidentWorkflowActivityPort} */
   const runWorkflowActivity =
     options.runWorkflowActivity || runPersistedDurableManifestWorkflowActivity;
   const fireTimer = options.fireTimer || fireWorkflowLedgerTimer;
@@ -1147,6 +1167,11 @@ export async function runResidentActivityWorker(
   const wakeListeners = new Set();
   let wakePending = true;
   let processed = 0;
+  // Unreachable placements by activity, with their next retry on the monotonic
+  // clock. Queued runs share one probe instead of each waiting on the network.
+  /** @type {Map<string, number>} */
+  const placementRetries = new Map();
+  let yieldToOtherWork = false;
   const wake = () => {
     wakePending = true;
     for (const listener of [...wakeListeners]) listener();
@@ -1599,6 +1624,15 @@ export async function runResidentActivityWorker(
     }
     while (!signal.aborted) {
       wakePending = false;
+      if (!yieldToOtherWork) {
+        const observedAt = performance.now();
+        for (const [activityId, retryAt] of placementRetries) {
+          if (retryAt <= observedAt) placementRetries.delete(activityId);
+        }
+      }
+      // Probes can outlast their own delay. After one fails, offer everything
+      // else a turn before any retry, even a retry which is already due.
+      yieldToOtherWork = false;
       const work = await findRunnableWork(
         {
           ledger: options.ledger,
@@ -1619,6 +1653,7 @@ export async function runResidentActivityWorker(
         },
         writerFence,
         foregroundRunId,
+        new Set(placementRetries.keys()),
       );
       if (signal?.aborted) break;
       if (work) {
@@ -1695,7 +1730,7 @@ export async function runResidentActivityWorker(
             });
             processed += 1;
           } else {
-            await runWorkflowActivity({
+            const dispatched = await runWorkflowActivity({
               ledger: options.ledger,
               execution: binding.execution,
               runId,
@@ -1726,7 +1761,15 @@ export async function runResidentActivityWorker(
                 };
               },
             });
-            processed += 1;
+            if (dispatched?.retryAfterMs === undefined) {
+              processed += 1;
+            } else {
+              placementRetries.set(
+                work.activityId,
+                performance.now() + dispatched.retryAfterMs,
+              );
+              yieldToOtherWork = true;
+            }
           }
           if (writerFence && !signal.aborted) await writerFence.refresh(runId);
         } finally {
@@ -1740,9 +1783,11 @@ export async function runResidentActivityWorker(
         continue;
       }
       if (wakePending) continue;
+      const nextRetryInMs =
+        Math.min(...placementRetries.values()) - performance.now();
       await waitForNextReadyWorkPoll({
         signal,
-        pollIntervalMs,
+        pollIntervalMs: Math.max(1, Math.min(pollIntervalMs, nextRetryInMs)),
         subscribeWake,
       });
     }

@@ -1,7 +1,6 @@
-import { setTimeout as delay } from 'node:timers/promises';
-
 import { createCoordinatorQuiescenceBarrier } from '../../lib/db/tables/coordinator-quiescence-barrier.js';
 import {
+  ExecutionLedgerConflictError,
   assertExecutionLedgerPayloadStoreScope,
   extendExecutionLedgerTransactionFences,
 } from '../../lib/db/tables/execution-ledger.js';
@@ -58,11 +57,32 @@ const ALLOWED_ACTIVATION_KEYS = new Set([
 ]);
 
 /**
+ * The runner re-reads the exact activation after every failed claim and throws
+ * only while it is still runnable and unclaimed. A lost connection, alone or
+ * after a moved run head, is then an outage. Any other cause stays an error.
+ * @param {unknown} error - Failure from the ordinary workflow runner.
+ * @returns {boolean} - Whether the worker left before anything was claimed.
+ */
+function isLostBeforeClaim(error) {
+  return (
+    error instanceof AggregateError &&
+    error.errors.some(
+      (cause) => cause instanceof TrustedNodeUnavailableError,
+    ) &&
+    error.errors.every(
+      (cause) =>
+        cause instanceof TrustedNodeUnavailableError ||
+        cause instanceof ExecutionLedgerConflictError,
+    )
+  );
+}
+
+/**
  * Opt-in runWorkflowActivity port for runResidentActivityWorker. The ordinary
  * runner owns cursor checks, generation assignment, cancellation, uncertainty
  * and terminal retries. Only the physical Protocol v1 executor is remote.
  * @param {{control: Context, deploymentId: string, grant: import('./registry.js').Grant, credentials: import('./transport.js').Credentials, endpoint: import('./transport.js').Endpoint}} options - One explicitly selected placement.
- * @returns {typeof import('../durable-workflow-host.js').runPersistedDurableManifestWorkflowActivity} - Resident dispatch port.
+ * @returns {import('../services/resident-activity-worker.js').ResidentWorkflowActivityPort} - Resident dispatch port.
  */
 export function createTrustedWorkflowDispatch(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -214,6 +234,27 @@ export function createTrustedWorkflowDispatch(options) {
         activityName: activityId,
         outcome,
       });
+    /**
+     * A worker outage must not stop the coordinator, its schedules or its
+     * command endpoint. Ask the resident to serve other work before retrying.
+     * @param {Record<string, any>} outcome - Current durable workflow outcome.
+     * @returns {Readonly<ReturnType<typeof result> & {retryAfterMs: number}>} - Deferred dispatch result.
+     */
+    const deferred = (outcome) =>
+      Object.freeze({ ...result(outcome), retryAfterMs: RECONNECT_MS });
+    // Nothing was claimed: report the unchanged activation through the
+    // runner's closed gate.
+    const unavailable = async () =>
+      deferred(
+        await runWorkflowLedgerActivity({
+          ...workOptions,
+          ledger,
+          admissionSignal: AbortSignal.abort(),
+          executeAttempt: async () => {
+            throw new Error('Unavailable trusted node cannot execute.');
+          },
+        }),
+      );
     const peer = admissionSignal?.aborted
       ? undefined
       : await connectTrustedNode(
@@ -225,28 +266,7 @@ export function createTrustedWorkflowDispatch(options) {
           if (error instanceof TrustedNodeUnavailableError) return undefined;
           throw error;
         });
-    if (!peer) {
-      // A worker outage must not stop the coordinator, its schedules or its
-      // command endpoint. Nothing was claimed: pace the resident's next look
-      // and report the unchanged activation through the runner's closed gate.
-      if (!admissionSignal?.aborted) {
-        await delay(RECONNECT_MS, undefined, { signal: admissionSignal }).catch(
-          (error) => {
-            if (!admissionSignal?.aborted) throw error;
-          },
-        );
-      }
-      return result(
-        await runWorkflowLedgerActivity({
-          ...workOptions,
-          ledger,
-          admissionSignal: AbortSignal.abort(),
-          executeAttempt: async () => {
-            throw new Error('Unavailable trusted node cannot execute.');
-          },
-        }),
-      );
-    }
+    if (!peer) return await unavailable();
     try {
       const generation = currentGeneration + 1;
       const challenge = peer.challenge;
@@ -260,19 +280,21 @@ export function createTrustedWorkflowDispatch(options) {
       });
       /** @type {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore | undefined} */
       let delivery;
+      let lostBeforeStart = false;
       const outcome = await runWorkflowLedgerActivity({
         ...workOptions,
         createFencingToken: () => fencingToken,
         ledger: {
           ...ledger,
           claimWorkflowActivity: (request) => {
-            if (!peer.connected())
-              throw new Error('Worker disconnected before claim.');
+            if (!peer.connected()) throw new TrustedNodeUnavailableError();
             return placement.claimWorkflowActivity(request);
           },
           markWorkflowActivityStarted: (request) => {
-            if (!peer.connected())
+            if (!peer.connected()) {
+              lostBeforeStart = true;
               throw new Error('Worker disconnected before start.');
+            }
             return placement.markWorkflowActivityStarted(request);
           },
           appendActivityAttemptLog: (request) => {
@@ -317,7 +339,19 @@ export function createTrustedWorkflowDispatch(options) {
           }
         },
       });
-      return result(outcome);
+      // The runner released this claim. Pace the next generation too.
+      return lostBeforeStart && outcome.disposition === 'runnable'
+        ? deferred(outcome)
+        : result(outcome);
+    } catch (error) {
+      // A revoked grant also refuses the claim as a conflict. Keep it fatal.
+      if (
+        !isLostBeforeClaim(error) ||
+        (await registry.inspect(grant)) !== 'ACTIVE'
+      ) {
+        throw error;
+      }
+      return await unavailable();
     } finally {
       peer.close();
     }
