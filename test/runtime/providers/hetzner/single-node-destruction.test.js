@@ -51,6 +51,7 @@ const IMAGE = Object.freeze({
   deprecation: null,
 });
 const IDS = Object.freeze({ firewall: 10, primaryIp: 11, server: 12 });
+const ROLES = /** @type {const} */ (['server', 'primaryIp', 'firewall']);
 
 /** @param {string|Buffer} value */
 function digest(value) {
@@ -341,7 +342,225 @@ function convergenceEffects(provider) {
   };
 }
 
+/** @param {ReturnType<typeof makeProvider>} provider */
+function recoveryEvidence(provider) {
+  const empty = { server: null, primaryIp: null, firewall: null };
+  return {
+    storedDestroyAttempts: {
+      ...empty,
+      ...Object.fromEntries(
+        provider.attempts.map((record) => [record.role, record]),
+      ),
+    },
+    storedDeletionRecords: {
+      ...empty,
+      ...Object.fromEntries(
+        provider.deletions.map((record) => [record.role, record]),
+      ),
+    },
+  };
+}
+
+/** @param {ReturnType<typeof makeProvider>} provider @param {readonly string[]} roles */
+function expectMutations(provider, roles) {
+  expect(provider.api.deleteServer.mock.calls).toEqual(
+    roles.includes('server') ? [[IDS.server]] : [],
+  );
+  expect(provider.api.deletePrimaryIp.mock.calls).toEqual(
+    roles.includes('primaryIp') ? [[IDS.primaryIp]] : [],
+  );
+  expect(provider.api.deleteFirewall.mock.calls).toEqual(
+    roles.includes('firewall') ? [[IDS.firewall]] : [],
+  );
+}
+
 describe('Hetzner single-node destruction convergence', () => {
+  it.each(ROLES)(
+    'refuses a matching %s name and ID with a changed ownership nonce after the fence',
+    async (role) => {
+      const intent = await makeIntent();
+      const provider = makeProvider(intent);
+      const input = {
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      };
+      const conflict = {
+        code: 'HETZNER_DESTRUCTION_CONFLICT',
+        role,
+        reason: 'labels-mismatch',
+      };
+      await expect(
+        convergeHetznerSingleNodeDestruction({
+          ...input,
+          recordDestroyAttempt: async (
+            /** @type {{role: string}} */ attempt,
+          ) => {
+            await provider.recordDestroyAttempt(attempt);
+            if (attempt.role !== role) return;
+            const [resource] = provider.state[role];
+            resource.labels = {
+              ...resource.labels,
+              'wharfie.dev/nonce': 'other-owner',
+            };
+          },
+        }),
+      ).rejects.toMatchObject(conflict);
+      await expect(
+        convergeHetznerSingleNodeDestruction({
+          ...input,
+          ...recoveryEvidence(provider),
+        }),
+      ).rejects.toMatchObject(conflict);
+      const prior = ROLES.slice(0, ROLES.indexOf(role));
+      expectMutations(provider, prior);
+      expect(provider.attempts.map((record) => record.role)).toEqual([
+        ...prior,
+        role,
+      ]);
+      expect(provider.deletions.map((record) => record.role)).toEqual(prior);
+    },
+  );
+
+  it.each([
+    ['look-alike name', 'name-mismatch'],
+    ['copied labels', 'multiple-matches'],
+    ['replacement ID', 'stored-id-mismatch'],
+  ])('refuses conflicting server inventory: %s', async (kind, reason) => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    const [server] = provider.state.server;
+    const copy = { ...server, id: 123, name: `${server.name}-copy` };
+    if (kind === 'look-alike name') server.name = copy.name;
+    if (kind === 'copied labels') provider.state.server.push(copy);
+    if (kind === 'replacement ID') server.id = copy.id;
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      }),
+    ).rejects.toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'server',
+      reason,
+    });
+    expectMutations(provider, []);
+    expect(provider.recordDestroyAttempt).not.toHaveBeenCalled();
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+  });
+
+  it('refuses an address assigned during the journal write even when the ID read still shows it detached', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    const [ip] = provider.state.primaryIp;
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+        recordDestroyAttempt: async (/** @type {{role: string}} */ attempt) => {
+          await provider.recordDestroyAttempt(attempt);
+          if (attempt.role === 'primaryIp') {
+            provider.api.listPrimaryIps.mockResolvedValueOnce([
+              { ...ip, assigneeType: 'server', assigneeId: 123 },
+            ]);
+          }
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'primaryIp',
+      reason: 'unexpected-attachment',
+    });
+    expectMutations(provider, ['server']);
+    expect(provider.deletions.map((record) => record.role)).toEqual(['server']);
+  });
+
+  it.each(ROLES)(
+    'resumes after losing the %s DELETE reply and the first readback',
+    async (role) => {
+      const intent = await makeIntent();
+      const provider = makeProvider(intent, { lostResponseRole: role });
+      const { api } = provider;
+      const input = {
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      };
+      const get = {
+        server: api.getServer,
+        primaryIp: api.getPrimaryIp,
+        firewall: api.getFirewall,
+      }[role];
+      const remove = {
+        server: api.deleteServer,
+        primaryIp: api.deletePrimaryIp,
+        firewall: api.deleteFirewall,
+      }[role];
+      const commit = remove.getMockImplementation();
+      if (!commit) throw new Error('missing DELETE fake');
+      remove.mockImplementationOnce(async (id) => {
+        get.mockRejectedValueOnce(new Error('readback interrupted'));
+        return commit(id);
+      });
+
+      await expect(
+        convergeHetznerSingleNodeDestruction(input),
+      ).rejects.toMatchObject({
+        code: 'HETZNER_DESTRUCTION_READ_FAILED',
+        role,
+      });
+      const prior = ROLES.slice(0, ROLES.indexOf(role));
+      expectMutations(provider, [...prior, role]);
+      expect(provider.attempts.map((record) => record.role)).toEqual([
+        ...prior,
+        role,
+      ]);
+      expect(provider.deletions.map((record) => record.role)).toEqual(prior);
+      expect(provider.state[role]).toEqual([]);
+      get.mockClear();
+
+      await expect(
+        convergeHetznerSingleNodeDestruction({
+          ...input,
+          ...recoveryEvidence(provider),
+        }),
+      ).resolves.toMatchObject({ status: 'destroyed' });
+      expect(get.mock.calls).toEqual([[IDS[role]]]);
+      expectMutations(provider, ROLES);
+      expect(provider.attempts.map((record) => record.role)).toEqual(ROLES);
+      expect(provider.deletions.map((record) => record.role)).toEqual(ROLES);
+      expect(provider.deletions[prior.length].destroyAttemptId).toBe(
+        provider.attempts[prior.length].attemptId,
+      );
+      expect(provider.state).toEqual({
+        server: [],
+        primaryIp: [],
+        firewall: [],
+      });
+    },
+  );
+
+  it('cannot settle a lost DELETE reply while the owned address survives', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    provider.api.deletePrimaryIp.mockRejectedValueOnce(new Error('lost reply'));
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      }),
+    ).rejects.toMatchObject({
+      code: 'HETZNER_DESTRUCTION_MUTATION_UNRESOLVED',
+      role: 'primaryIp',
+    });
+    expectMutations(provider, ['server', 'primaryIp']);
+    expect(provider.deletions.map((record) => record.role)).toEqual(['server']);
+    expect(provider.state.primaryIp).toMatchObject([{ id: IDS.primaryIp }]);
+  });
+
   it('deletes exact persisted IDs in dependency order and durably records every boundary', async () => {
     const intent = await makeIntent();
     const provider = makeProvider(intent);

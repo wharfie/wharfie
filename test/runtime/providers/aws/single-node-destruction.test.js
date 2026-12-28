@@ -17,10 +17,6 @@ const validateAwsSingleNodeProvisioningIntent = jest.fn((value) => {
   return /** @type {Readonly<Record<string, any>>} */ (value);
 });
 
-class AwsSingleNodeEvidenceConflictError extends Error {}
-class AwsSingleNodeEvidenceTransientError extends Error {}
-class AwsSingleNodeEvidenceUnknownError extends Error {}
-
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
 const inspectAwsSingleNodeInstance = jest.fn();
 const inspectAwsSingleNodeEmptyCompute = jest.fn(async () => ({
@@ -34,13 +30,22 @@ const inspectAwsSingleNodeSecurityGroup = jest.fn();
 jest.unstable_mockModule(INTENT_IMPORT, () => ({
   validateAwsSingleNodeProvisioningIntent,
 }));
-jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
+// Keep the real inspectors for tests that inject raw EC2 inventory rather
+// than scripted observations. Both paths use the same evidence error types.
+const evidence = await import(EVIDENCE_IMPORT);
+const {
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+} = evidence;
+const {
+  createAwsSingleNodeResourceIdentity,
+  createAwsSingleNodeRunInstancesClientToken,
+} =
+  await import('../../../../src/core/runtime/providers/aws/resource-identity.js');
+jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
+  ...evidence,
   inspectAwsSingleNodeEmptyCompute,
-  inspectAwsSingleNodeUntrackedCompute: jest.fn(),
-  inspectAwsSingleNodeExpiredInstance: jest.fn(),
   inspectAwsSingleNodeRootVolumeSlot: inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
@@ -63,6 +68,11 @@ const IDS = Object.freeze({
   rootVolume: 'vol-0123456789abcdef0',
   securityGroup: 'sg-0123456789abcdef0',
 });
+const ROLES = /** @type {const} */ ([
+  'instance',
+  'rootVolume',
+  'securityGroup',
+]);
 const EMPTY_EVIDENCE = Object.freeze({
   instance: null,
   rootVolume: null,
@@ -77,11 +87,31 @@ const INTENT = Object.freeze({
     schemaVersion: 1,
     kind: 'awsSingleNodeDeploymentPlan',
     planId: 'wsap1_test-plan',
-    deploymentInstanceId: 'wsndi1_test-deployment',
+    deploymentInstanceId: `wsnd1_${Buffer.alloc(32, 7).toString('base64url')}`,
+    desired: Object.freeze({
+      intent: Object.freeze({
+        access: Object.freeze({
+          allowedIpv4: Object.freeze(['203.0.113.7/32']),
+        }),
+      }),
+    }),
     providerSpec: Object.freeze({
       providerSpecId: 'wsas1_test-provider-spec',
       providerScope: Object.freeze({
         providerScopeId: 'wps1_test-provider-scope',
+        accountId: '123456789012',
+      }),
+      vpc: Object.freeze({ vpcId: 'vpc-0123456789abcdef0' }),
+      subnet: Object.freeze({
+        subnetId: 'subnet-0123456789abcdef0',
+        availabilityZone: 'us-east-2a',
+      }),
+      image: Object.freeze({
+        rootDeviceName: '/dev/sda1',
+        rootBlockDevice: Object.freeze({
+          snapshotId: 'snap-0123456789abcdef0',
+          sizeGiB: 8,
+        }),
       }),
     }),
     actions: Object.freeze([
@@ -416,7 +446,348 @@ function convergenceInput(provider, overrides = {}) {
   };
 }
 
+/** @param {string} DeviceName @param {string} VolumeId @param {boolean} DeleteOnTermination */
+function diskMapping(DeviceName, VolumeId, DeleteOnTermination) {
+  return {
+    DeviceName,
+    Ebs: { VolumeId, DeleteOnTermination, Status: 'attached' },
+  };
+}
+
+/**
+ * Project the mutation fake's state through the real ownership checks.
+ * The retained root becomes available at termination, requiring a separate
+ * DeleteVolume. Only ownership and attachment fields matter here.
+ * @param {ReturnType<typeof makeProvider>} provider
+ */
+function ec2Inventory(provider) {
+  inspectAwsSingleNodeInstance.mockImplementation(
+    evidence.inspectAwsSingleNodeInstance,
+  );
+  inspectAwsSingleNodeRootVolume.mockImplementation(
+    evidence.inspectAwsSingleNodeRootVolume,
+  );
+  inspectAwsSingleNodeSecurityGroup.mockImplementation(
+    evidence.inspectAwsSingleNodeSecurityGroup,
+  );
+
+  const { providerScope, vpc, subnet, image } = INTENT.plan.providerSpec;
+  const group = createAwsSingleNodeResourceIdentity(INTENT, 'securityGroup');
+  const instance = {
+    InstanceId: IDS.instance,
+    ClientToken: createAwsSingleNodeRunInstancesClientToken(INTENT),
+    SubnetId: subnet.subnetId,
+    RootDeviceName: image.rootDeviceName,
+    BlockDeviceMappings: [
+      diskMapping(image.rootDeviceName, IDS.rootVolume, false),
+    ],
+    State: { Name: 'running' },
+    Tags: createAwsSingleNodeResourceIdentity(INTENT, 'instance').tags,
+  };
+  const rootVolume = {
+    VolumeId: IDS.rootVolume,
+    AvailabilityZone: subnet.availabilityZone,
+    Tags: createAwsSingleNodeResourceIdentity(INTENT, 'rootVolume').tags,
+  };
+  const attachment = {
+    InstanceId: IDS.instance,
+    VolumeId: IDS.rootVolume,
+    Device: image.rootDeviceName,
+    DeleteOnTermination: false,
+    State: 'attached',
+  };
+  const securityGroup = {
+    GroupId: /** @type {string} */ (IDS.securityGroup),
+    GroupName: group.name,
+    OwnerId: providerScope.accountId,
+    VpcId: vpc.vpcId,
+    Tags: group.tags,
+  };
+  const { state } = provider;
+  const api = {
+    ...provider.api,
+    describeInstances: jest.fn(async () => {
+      const reservation = {
+        ReservationId: 'r-0123456789abcdef0',
+        OwnerId: providerScope.accountId,
+        Instances: [instance],
+      };
+      return {
+        Reservations: state.instance.status === 'present' ? [reservation] : [],
+      };
+    }),
+    describeInstanceAttribute: async (
+      /** @type {{Attribute: string}} */ { Attribute },
+    ) => ({
+      InstanceId: IDS.instance,
+      [Attribute[0].toUpperCase() + Attribute.slice(1)]: {
+        Value:
+          Attribute === 'instanceInitiatedShutdownBehavior' ? 'stop' : false,
+      },
+    }),
+    describeInstanceCreditSpecifications: async () => ({
+      InstanceCreditSpecifications: [
+        { InstanceId: IDS.instance, CpuCredits: 'standard' },
+      ],
+    }),
+    describeVolumes: jest.fn(async () => {
+      const { status, volumeState } = state.rootVolume;
+      if (status === 'absent') return { Volumes: [] };
+      const volume = {
+        ...rootVolume,
+        State: volumeState,
+        Attachments: status === 'available' ? [] : [attachment],
+      };
+      return { Volumes: [volume] };
+    }),
+    describeSecurityGroups: jest.fn(async () => ({
+      SecurityGroups:
+        state.securityGroup.status === 'absent' ? [] : [securityGroup],
+    })),
+  };
+  return {
+    input: { ...convergenceInput(provider), api },
+    instance,
+    rootVolume,
+    securityGroup,
+  };
+}
+
+/** @param {ReturnType<typeof makeProvider>} provider */
+function recoveryEvidence(provider) {
+  return {
+    storedDestroyAttempts: {
+      ...EMPTY_EVIDENCE,
+      ...Object.fromEntries(
+        provider.attempts.map((record) => [record.role, record]),
+      ),
+    },
+    storedDeletionRecords: {
+      ...EMPTY_EVIDENCE,
+      ...Object.fromEntries(
+        provider.deletions.map((record) => [record.role, record]),
+      ),
+    },
+  };
+}
+
+/** @param {ReturnType<typeof makeProvider>} provider @param {readonly string[]} roles */
+function expectMutations(provider, roles) {
+  expect(provider.api.terminateInstances.mock.calls).toEqual(
+    roles.includes('instance')
+      ? [[{ InstanceIds: [IDS.instance], Force: false, SkipOsShutdown: false }]]
+      : [],
+  );
+  expect(provider.api.deleteVolume.mock.calls).toEqual(
+    roles.includes('rootVolume') ? [[{ VolumeId: IDS.rootVolume }]] : [],
+  );
+  expect(provider.api.deleteSecurityGroup.mock.calls).toEqual(
+    roles.includes('securityGroup') ? [[{ GroupId: IDS.securityGroup }]] : [],
+  );
+}
+
 describe('AWS single-node destruction convergence', () => {
+  it.each(ROLES)(
+    'refuses a matching %s name and ID with a changed ownership nonce after the fence',
+    async (role) => {
+      const provider = makeProvider();
+      const inventory = ec2Inventory(provider);
+      const { recordDestroyAttempt } = provider;
+      const first = provider.converge({
+        ...inventory.input,
+        recordDestroyAttempt: async (/** @type {{role: string}} */ attempt) => {
+          await recordDestroyAttempt(attempt);
+          if (attempt.role === role) {
+            const resource = inventory[role];
+            resource.Tags = resource.Tags.map(
+              (/** @type {{Key: string, Value: string}} */ tag) =>
+                tag.Key === 'wharfie:ownership-nonce'
+                  ? { ...tag, Value: 'other-owner' }
+                  : tag,
+            );
+          }
+        },
+      });
+
+      const conflict = {
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+        role,
+        reason: 'ownership-ambiguity',
+      };
+      await expect(first).rejects.toMatchObject(conflict);
+      await expect(
+        provider.converge({
+          ...inventory.input,
+          ...recoveryEvidence(provider),
+        }),
+      ).rejects.toMatchObject(conflict);
+      const prior = ROLES.slice(0, ROLES.indexOf(role));
+      expectMutations(provider, prior);
+      expect(provider.attempts.map((record) => record.role)).toEqual([
+        ...prior,
+        role,
+      ]);
+      expect(provider.deletions.map((record) => record.role)).toEqual(prior);
+    },
+  );
+
+  it.each(['name collision', 'look-alike name on ID lookup'])(
+    'refuses conflicting security group inventory: %s',
+    async (kind) => {
+      const provider = makeProvider({
+        instance: instanceObservation('absent'),
+        rootVolume: rootObservation('absent'),
+      });
+      const { input, securityGroup } = ec2Inventory(provider);
+      if (kind === 'name collision') {
+        input.api.describeSecurityGroups.mockResolvedValueOnce({
+          SecurityGroups: [
+            { ...securityGroup, GroupId: 'sg-1123456789abcdef0' },
+          ],
+        });
+      } else {
+        input.api.describeSecurityGroups
+          .mockResolvedValueOnce({ SecurityGroups: [securityGroup] })
+          .mockResolvedValueOnce({
+            SecurityGroups: [
+              {
+                ...securityGroup,
+                GroupName: `${securityGroup.GroupName}-copy`,
+              },
+            ],
+          });
+      }
+      await expect(provider.converge(input)).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+        role: 'securityGroup',
+        reason: 'ownership-ambiguity',
+      });
+      expect(input.api.describeSecurityGroups.mock.calls).toMatchObject([
+        [
+          {
+            Filters: [
+              { Name: 'group-name', Values: [securityGroup.GroupName] },
+              { Name: 'vpc-id', Values: [securityGroup.VpcId] },
+            ],
+          },
+        ],
+        [{ Filters: [{ Name: 'group-id', Values: [IDS.securityGroup] }] }],
+      ]);
+      expectMutations(provider, []);
+      expect(provider.recordDestroyAttempt).not.toHaveBeenCalled();
+      expect(provider.deletions.map((record) => record.role)).toEqual([
+        'instance',
+        'rootVolume',
+      ]);
+    },
+  );
+
+  it('blocks an auto-deleting data disk attached during the termination fence', async () => {
+    const provider = makeProvider();
+    const { input, instance } = ec2Inventory(provider);
+    const { recordDestroyAttempt } = provider;
+    await expect(
+      provider.converge({
+        ...input,
+        recordDestroyAttempt: async (
+          /** @type {Record<string, any>} */ attempt,
+        ) => {
+          await recordDestroyAttempt(attempt);
+          instance.BlockDeviceMappings.push(
+            diskMapping('/dev/sdf', 'vol-1123456789abcdef0', true),
+          );
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      role: 'instance',
+      reason: 'ownership-ambiguity',
+    });
+    expect(provider.recordDestroyAttempt).toHaveBeenCalledTimes(1);
+    expectMutations(provider, []);
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+  });
+
+  it.each(ROLES)(
+    'resumes after losing the %s mutation reply and interrupting absence confirmation',
+    async (role) => {
+      const provider = makeProvider({ lostResponses: [role] });
+      const { input } = ec2Inventory(provider);
+      const { now, sleep } = provider;
+      const interrupted = createAwsSingleNodeDestructionConverger({
+        now,
+        sleep: async (/** @type {number} */ delay) => {
+          if (provider.events.includes(`mutate:${role}`))
+            throw new Error('interrupted');
+          await sleep(delay);
+        },
+      });
+      await expect(interrupted(input)).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_TRANSIENT',
+        role,
+        operation: 'sleep',
+      });
+      const prior = ROLES.slice(0, ROLES.indexOf(role));
+      expectMutations(provider, [...prior, role]);
+      expect(provider.attempts.map((record) => record.role)).toEqual([
+        ...prior,
+        role,
+      ]);
+      expect(provider.deletions.map((record) => record.role)).toEqual(prior);
+
+      const read = {
+        instance: input.api.describeInstances,
+        rootVolume: input.api.describeVolumes,
+        securityGroup: input.api.describeSecurityGroups,
+      }[role];
+      read.mockClear();
+      const result = await provider.converge({
+        ...input,
+        ...recoveryEvidence(provider),
+      });
+      expect(result.status).toBe('destroyed');
+      // Two complete empty polls; volumes also require the attachment index.
+      expect(read).toHaveBeenCalledTimes(role === 'rootVolume' ? 6 : 4);
+      expectMutations(provider, ROLES);
+      expect(provider.attempts.map((record) => record.role)).toEqual(ROLES);
+      expect(provider.deletions.map((record) => record.role)).toEqual(ROLES);
+      expect(provider.deletions[prior.length].destroyAttemptId).toBe(
+        provider.attempts[prior.length].attemptId,
+      );
+      expect(provider.state).toMatchObject({
+        instance: { status: 'terminal' },
+        rootVolume: { status: 'absent' },
+        securityGroup: { status: 'absent' },
+      });
+    },
+  );
+
+  it('cannot settle a lost DeleteVolume reply while the owned disk survives', async () => {
+    const provider = makeProvider({
+      lostResponses: ['rootVolume'],
+      noEffect: ['rootVolume'],
+    });
+    const { input } = ec2Inventory(provider);
+    let now = 0;
+    const converge = createAwsSingleNodeDestructionConverger({
+      now: () => now,
+      sleep: async (/** @type {number} */ delay) => {
+        now += provider.api.deleteVolume.mock.calls.length
+          ? AWS_SINGLE_NODE_DESTRUCTION_DEADLINE_MILLISECONDS
+          : delay;
+      },
+    });
+    await expect(converge(input)).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_TIMEOUT',
+      role: 'rootVolume',
+    });
+    expectMutations(provider, ['instance', 'rootVolume']);
+    expect(provider.deletions.map((record) => record.role)).toEqual([
+      'instance',
+    ]);
+    expect(provider.state.rootVolume.status).toBe('available');
+  });
+
   it('fences, deletes, proves absence, and records in strict dependency order', async () => {
     const provider = makeProvider();
     const result = await provider.converge(convergenceInput(provider));
@@ -510,7 +881,7 @@ describe('AWS single-node destruction convergence', () => {
     });
   });
 
-  it.each(['instance', 'rootVolume', 'securityGroup'])(
+  it.each(ROLES)(
     'does not settle %s from one empty inventory pair after the journal write',
     async (role) => {
       const provider = makeProvider();
@@ -820,7 +1191,9 @@ describe('AWS single-node destruction convergence', () => {
 
     const ambiguous = makeProvider();
     inspectAwsSingleNodeInstance.mockRejectedValueOnce(
-      new AwsSingleNodeEvidenceConflictError('unsafe provider detail'),
+      Object.assign(new AwsSingleNodeEvidenceConflictError(), {
+        detail: 'unsafe provider detail',
+      }),
     );
     await expect(
       ambiguous.converge(convergenceInput(ambiguous)),
@@ -885,7 +1258,9 @@ describe('AWS single-node destruction convergence', () => {
       securityGroup: securityGroupObservation('absent'),
     });
     inspectAwsSingleNodeInstance.mockRejectedValueOnce(
-      new AwsSingleNodeEvidenceTransientError('unsafe transient detail'),
+      Object.assign(new AwsSingleNodeEvidenceTransientError(), {
+        detail: 'unsafe transient detail',
+      }),
     );
     await expect(
       transient.converge(convergenceInput(transient)),
@@ -894,7 +1269,9 @@ describe('AWS single-node destruction convergence', () => {
 
     const unknown = makeProvider();
     inspectAwsSingleNodeInstance.mockRejectedValueOnce(
-      new AwsSingleNodeEvidenceUnknownError('unsafe unknown detail'),
+      Object.assign(new AwsSingleNodeEvidenceUnknownError(), {
+        detail: 'unsafe unknown detail',
+      }),
     );
     const failure = await unknown
       .converge(convergenceInput(unknown))
