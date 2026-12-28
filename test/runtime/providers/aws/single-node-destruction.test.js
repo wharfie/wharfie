@@ -708,6 +708,34 @@ describe('AWS single-node destruction convergence', () => {
     expect(provider.recordDeletion).not.toHaveBeenCalled();
   });
 
+  it('blocks termination when a foreign secondary interface would be auto-deleted', async () => {
+    const provider = makeProvider();
+    const { input, instance } = ec2Inventory(provider);
+    // RunInstances creates only device 0. Termination would also delete
+    // device 1, even though it is outside the deployment's authority.
+    Object.assign(instance, {
+      NetworkInterfaces: [0, 1].map((DeviceIndex) => ({
+        NetworkInterfaceId: `eni-${DeviceIndex}123456789abcdef0`,
+        Attachment: {
+          DeviceIndex,
+          NetworkCardIndex: 0,
+          DeleteOnTermination: true,
+          Status: 'attached',
+        },
+      })),
+    });
+
+    const outcome = await provider
+      .converge(input)
+      .catch((/** @type {unknown} */ error) => error);
+    expectMutations(provider, []);
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      role: 'instance',
+    });
+  });
+
   it.each(ROLES)(
     'resumes after losing the %s mutation reply and interrupting absence confirmation',
     async (role) => {

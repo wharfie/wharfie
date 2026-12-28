@@ -477,6 +477,33 @@ describe('Hetzner single-node destruction convergence', () => {
     expect(provider.deletions.map((record) => record.role)).toEqual(['server']);
   });
 
+  it('blocks server deletion when a foreign primary IP would be auto-deleted', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    // The journaled address is detached. The current assignment belongs to
+    // another owner and can be lost as a side effect of deleting the server.
+    const publicIpv4 = { id: 123, ip: '203.0.113.10', blocked: false };
+    provider.state.server[0].publicIpv4 = publicIpv4;
+    provider.state.primaryIp.push({
+      ...publicIpv4,
+      name: 'operator-address',
+      type: 'ipv4',
+      labels: {},
+      autoDelete: true,
+      assigneeType: 'server',
+      assigneeId: IDS.server,
+    });
+
+    const outcome = await convergeHetznerSingleNodeDestruction({
+      intent,
+      storedResourceIds: IDS,
+      ...convergenceEffects(provider),
+    }).catch((/** @type {unknown} */ error) => error);
+    expectMutations(provider, []);
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({ code: 'HETZNER_DESTRUCTION_CONFLICT' });
+  });
+
   it.each(ROLES)(
     'resumes after losing the %s DELETE reply and the first readback',
     async (role) => {
