@@ -351,17 +351,13 @@ export function createExecutionLedgerHistoryCommand(options) {
     )
     .option('--json', 'Write one stable machine-readable page')
     .action(async (commandOptions) => {
-      try {
-        const resolveIdentity = async () =>
-          options.resolveIdentity(
+      const readPage = async () => {
+        const identity = normalizeIdentity(
+          await options.resolveIdentity(
             allowDirectory && commandOptions.dir !== undefined
               ? { dir: commandOptions.dir }
               : {},
-          );
-        const identity = normalizeIdentity(
-          commandOptions.json === true
-            ? await withOperatorStdoutReserved(resolveIdentity)
-            : await resolveIdentity(),
+          ),
         );
         const request = normalizeListRequest({
           appId: identity.appId,
@@ -371,7 +367,7 @@ export function createExecutionLedgerHistoryCommand(options) {
             : { cursor: commandOptions.cursor }),
         });
         const page = projectPage(await listRuns(request), request);
-        const publicPage = {
+        return {
           schemaVersion: EXECUTION_LEDGER_HISTORY_PAGE_SCHEMA_VERSION,
           kind: EXECUTION_LEDGER_HISTORY_PAGE_KIND,
           authority: 'none',
@@ -381,10 +377,14 @@ export function createExecutionLedgerHistoryCommand(options) {
           items: page.items,
           nextCursor: page.nextCursor,
         };
+      };
+      try {
         if (commandOptions.json === true) {
-          output.json(publicPage);
+          const page = await withOperatorStdoutReserved(readPage);
+          output.json(page);
           return;
         }
+        const page = await readPage();
         const rows = createHumanRows(page.items);
         const nextPage =
           page.nextCursor === null

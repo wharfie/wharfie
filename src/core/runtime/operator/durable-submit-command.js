@@ -130,11 +130,10 @@ export function createDurableSubmitCommand(options) {
     .option('--caller-metadata <json>', 'Caller metadata JSON (default: {})')
     .option('--json', 'Write one stable redacted activity-submit receipt')
     .action(async (commandOptions) => {
+      const json = commandOptions.json === true;
       /** @type {DurableSubmitExecutionHandle | undefined} */
       let loaded;
-      /** @type {unknown} */
-      let actionError;
-      try {
+      const execute = async () => {
         if (typeof submit !== 'function') {
           throw new TypeError(
             'The resident activity submission service is unavailable.',
@@ -158,11 +157,7 @@ export function createDurableSubmitCommand(options) {
           throw new Error('Caller metadata JSON must be an object.');
         }
 
-        const loadExecution = async () => options.loadExecution(commandOptions);
-        loaded =
-          commandOptions.json === true
-            ? await withOperatorStdoutReserved(loadExecution)
-            : await loadExecution();
+        loaded = await options.loadExecution(commandOptions);
         if (
           !loaded ||
           typeof loaded !== 'object' ||
@@ -211,28 +206,45 @@ export function createDurableSubmitCommand(options) {
           activityId: activityName,
           idempotencyKey,
         });
-        if (commandOptions.json === true) output.json(receipt);
-        else {
+        if (!json) {
           output.table([formatDurableActivitySubmitHumanRow(receipt)]);
           output.success(`Accepted durable activity run ${runId}.`);
         }
+        return receipt;
+      };
+
+      // A cleanup failure must not discard a durable receipt.
+      /** @type {{error: unknown} | undefined} */
+      let cleanupFailure;
+      const cleanup = async () => {
+        try {
+          if (typeof loaded?.cleanup === 'function') await loaded.cleanup();
+        } catch (error) {
+          cleanupFailure = { error };
+        }
+      };
+      const executeAndCleanup = () => execute().finally(cleanup);
+      /** @type {unknown} */
+      let actionError;
+      try {
+        if (json) {
+          const receipt = await withOperatorStdoutReserved(executeAndCleanup);
+          output.json(receipt);
+        } else {
+          await executeAndCleanup();
+        }
       } catch (error) {
         actionError = error;
-      } finally {
-        if (typeof loaded?.cleanup === 'function') {
-          try {
-            await loaded.cleanup();
-          } catch (cleanupError) {
-            actionError = actionError
-              ? new AggregateError(
-                  [actionError, cleanupError],
-                  'Durable activity submission and cleanup both failed.',
-                )
-              : cleanupError;
-          }
-        }
       }
 
+      if (cleanupFailure) {
+        actionError = actionError
+          ? new AggregateError(
+              [actionError, cleanupFailure.error],
+              'Durable activity submission and cleanup both failed.',
+            )
+          : cleanupFailure.error;
+      }
       if (actionError) {
         output.failure(actionError);
         processRef.exitCode = 1;

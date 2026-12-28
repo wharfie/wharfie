@@ -240,6 +240,67 @@ describe('resident activity operator commands', () => {
     expect(processRef.exitCode).toBeUndefined();
   });
 
+  it('keeps the accepted JSON receipt when noisy submission cleanup fails', async () => {
+    const execution = makeEmbeddedExecution();
+    const { appId, revisionId } = execution.embeddedRevision.runtime;
+    const idempotencyKey = 'submit-cleanup';
+    const runId = createManualLedgerRunId({ appId, idempotencyKey });
+    const cleanupError = new Error('cleanup failed');
+    const failure = jest.fn();
+    const processRef = { exitCode: undefined };
+    const command = createDurableSubmitCommand({
+      loadExecution: () => ({
+        execution,
+        async cleanup() {
+          await Promise.resolve();
+          process.stdout.write('cleanup noise\n');
+          throw cleanupError;
+        },
+      }),
+      async submit() {
+        await Promise.resolve();
+        process.stdout.write('submit noise\n');
+        return {
+          accepted: true,
+          reused: false,
+          runId,
+          appId,
+          revisionId,
+          invocationId: 'manual',
+          activityId: 'greet',
+          runStatus: 'RUNNING',
+          invocationStatus: 'RUNNABLE',
+          idempotencyKey,
+        };
+      },
+      output: {
+        json: (receipt) => process.stdout.write(JSON.stringify(receipt)),
+        failure,
+      },
+      processRef,
+    });
+    const stdout = jest.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      await command.parseAsync(
+        ['--activity', 'greet', '--idempotency-key', idempotencyKey, '--json'],
+        { from: 'user' },
+      );
+      expect(stdout).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(stdout.mock.calls[0][0]))).toMatchObject({
+        runId,
+      });
+      expect(stderr.mock.calls.map(([chunk]) => chunk)).toEqual([
+        'submit noise\n',
+        'cleanup noise\n',
+      ]);
+      expect(failure).toHaveBeenCalledWith(cleanupError);
+      expect(processRef.exitCode).toBe(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
   it('rejects the obsolete projected submission result', async () => {
     const execution = makeEmbeddedExecution();
     const appId = execution.embeddedRevision.runtime.appId;

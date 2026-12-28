@@ -563,6 +563,48 @@ describe('shared durable run command', () => {
     },
   );
 
+  it('keeps noisy cleanup off stdout and reports both run and cleanup failures', async () => {
+    const runError = new Error('host failed');
+    const cleanupError = new Error('cleanup failed');
+    const failure = jest.fn();
+    const json = jest.fn();
+    const processRef = Object.assign(new EventEmitter(), {
+      exitCode: undefined,
+    });
+    const command = createDurableRunCommand({
+      loadExecution: () => ({
+        execution: makeEmbeddedExecution(),
+        async cleanup() {
+          await Promise.resolve();
+          process.stdout.write('cleanup noise\n');
+          throw cleanupError;
+        },
+      }),
+      async runActivity() {
+        throw runError;
+      },
+      output: { json, failure },
+      processRef,
+    });
+    const stdout = jest.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      await command.parseAsync(['--activity', 'greet', '--json'], {
+        from: 'user',
+      });
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr.mock.calls[0]?.[0]).toBe('cleanup noise\n');
+      expect(process.stdout.write).toBe(stdout);
+      expect(json).not.toHaveBeenCalled();
+      expect(failure.mock.calls[0]?.[0]).toMatchObject({
+        errors: [runError, cleanupError],
+      });
+      expect(processRef.exitCode).toBe(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
   it('creates a random manual key and always cleans up after host failure', async () => {
     const execution = makeEmbeddedExecution();
     const cleanup = jest.fn(async () => undefined);

@@ -17,7 +17,7 @@ test.each([
   ['run', 'COMPLETED'],
   ['submit', 'RUNNING'],
 ])(
-  'ops %s, replay and list each emit one JSON value despite manifest diagnostics',
+  'ops %s, replay and list each emit one JSON value despite application diagnostics',
   async (command, status) => {
     const fixture = createIsolatedAuthoredAppFixture(helloWorld);
     const { appDir, root } = fixture;
@@ -33,9 +33,16 @@ test.each([
     const json = async (args) => {
       const result = await runCliAsync(['ops', ...args, '--json'], env, appDir);
       expect(result.code).toBe(0);
+      const receipt = JSON.parse(result.stdout);
       expect(result.stderr).toContain('import noise');
       expect(result.stderr).toContain('manifest noise');
-      return JSON.parse(result.stdout);
+      if (args[0] === 'run' && !receipt.reused) {
+        expect(result.stderr).toContain('activity module noise');
+        expect(result.stderr).toContain('handler noise');
+      } else {
+        expect(result.stderr).not.toContain('handler noise');
+      }
+      return receipt;
     };
 
     try {
@@ -46,6 +53,15 @@ test.each([
       appendFileSync(
         join(appDir, 'wharfie.app.js'),
         "import './diagnostic.js';\nconsole.log('manifest noise');\n",
+      );
+      writeFileSync(
+        join(appDir, 'activities.js'),
+        `console.log('activity module noise');
+         export async function echoEvent() {
+           await new Promise((resolve) => setImmediate(resolve));
+           process.stdout.write('handler noise\\n');
+           return { ok: true };
+         }\n`,
       );
       const args = [command, ...activity];
       const runId = createManualLedgerRunId({
@@ -65,12 +81,14 @@ test.each([
         items: [{ runId, status }],
       });
 
-      const human = await runCliAsync(['ops', ...args], env, appDir);
-      expect(human.code).toBe(0);
-      expect(human.stderr).toBe('');
-      expect(human.stdout).toContain('import noise');
-      expect(human.stdout).toContain('manifest noise');
-      expect(human.stdout).toContain(runId);
+      for (const humanArgs of [args, ['list']]) {
+        const human = await runCliAsync(['ops', ...humanArgs], env, appDir);
+        expect(human.code).toBe(0);
+        expect(human.stderr).toBe('');
+        expect(human.stdout).toContain('import noise');
+        expect(human.stdout).toContain('manifest noise');
+        expect(human.stdout).toContain(runId);
+      }
     } finally {
       fixture.cleanup();
     }

@@ -205,11 +205,12 @@ export function createDurableRunCommand(options) {
     )
     .option('--json', 'Write one stable redacted durable run receipt')
     .action(async (commandOptions) => {
+      const json = commandOptions.json === true;
       /** @type {DurableRunExecutionHandle | undefined} */
       let loaded;
       /** @type {unknown} */
       let actionError;
-      try {
+      const execute = async () => {
         const activityName =
           typeof commandOptions.activity === 'string'
             ? commandOptions.activity
@@ -236,11 +237,7 @@ export function createDurableRunCommand(options) {
           throw new Error('Caller metadata JSON must be an object.');
         }
 
-        const loadExecution = async () => options.loadExecution(commandOptions);
-        loaded =
-          commandOptions.json === true
-            ? await withOperatorStdoutReserved(loadExecution)
-            : await loadExecution();
+        loaded = await options.loadExecution(commandOptions);
         if (
           !loaded ||
           typeof loaded !== 'object' ||
@@ -267,7 +264,7 @@ export function createDurableRunCommand(options) {
           appId: identity.appId,
           idempotencyKey,
         });
-        if (commandOptions.json !== true) {
+        if (!json) {
           output.info(
             `Running activity: app ${identity.appId}, run ${runId}@${identity.revisionId} (${activityName})`,
           );
@@ -304,38 +301,52 @@ export function createDurableRunCommand(options) {
           activityId: activityName,
           idempotencyKey,
         });
-        if (commandOptions.json === true) output.json(receipt);
-        else output.table([formatDurableActivityRunHumanRow(receipt)]);
+        if (!json) output.table([formatDurableActivityRunHumanRow(receipt)]);
         if (receipt.disposition !== 'completed') {
-          throw outcomeError(
+          actionError = outcomeError(
             result.outcome,
             result.appId,
             result.runId,
             operatorPrefix,
           );
-        }
-        if (commandOptions.json !== true) {
+        } else if (!json) {
           output.success(
             `Executed durable activity through attempt ${receipt.attempt?.generation || 0}.`,
           );
         }
+        return receipt;
+      };
+
+      // A cleanup failure must not discard a durable receipt.
+      /** @type {{error: unknown} | undefined} */
+      let cleanupFailure;
+      const cleanup = async () => {
+        try {
+          if (typeof loaded?.cleanup === 'function') await loaded.cleanup();
+        } catch (error) {
+          cleanupFailure = { error };
+        }
+      };
+      const executeAndCleanup = () => execute().finally(cleanup);
+      try {
+        if (json) {
+          const receipt = await withOperatorStdoutReserved(executeAndCleanup);
+          output.json(receipt);
+        } else {
+          await executeAndCleanup();
+        }
       } catch (error) {
         actionError = error;
-      } finally {
-        if (typeof loaded?.cleanup === 'function') {
-          try {
-            await loaded.cleanup();
-          } catch (cleanupError) {
-            actionError = actionError
-              ? new AggregateError(
-                  [actionError, cleanupError],
-                  'Durable activity execution and cleanup both failed.',
-                )
-              : cleanupError;
-          }
-        }
       }
 
+      if (cleanupFailure) {
+        actionError = actionError
+          ? new AggregateError(
+              [actionError, cleanupFailure.error],
+              'Durable activity execution and cleanup both failed.',
+            )
+          : cleanupFailure.error;
+      }
       if (actionError) {
         output.failure(actionError);
         processRef.exitCode = 1;
