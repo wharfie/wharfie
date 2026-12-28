@@ -255,12 +255,14 @@ function makeArtifactStageDocuments(
   return { artifact, intent, receipt };
 }
 
+/** @param {string} resourceKey @returns {string} */
+function maximumProviderResourceId(resourceKey) {
+  return resourceKey.padStart(DEPLOYMENT_PROVIDER_RESOURCE_ID_MAX_BYTES, 'R');
+}
+
 /** @returns {{plan: Readonly<Record<string, any>>, head: Readonly<Record<string, any>>, planEnvelopeBytes: number, headEnvelopeBytes: number}} */
 function makeMaximumDocuments() {
   const { profile, plan: basePlan } = makeDocuments();
-  const providerResourceId = 'R'.repeat(
-    DEPLOYMENT_PROVIDER_RESOURCE_ID_MAX_BYTES,
-  );
   const plan = createDeploymentPlan(
     {
       operation: 'reconcile',
@@ -292,12 +294,12 @@ function makeMaximumDocuments() {
           reason: 'drift',
           before: {
             providerType: resource.providerType,
-            providerResourceId,
+            providerResourceId: maximumProviderResourceId(resource.resourceKey),
             stateDigest: digest(`max-resource-before-${index}`),
           },
           after: {
             providerType: resource.providerType,
-            providerResourceId,
+            providerResourceId: maximumProviderResourceId(resource.resourceKey),
             stateDigest: digest(`max-resource-after-${index}`),
           },
         }),
@@ -1085,6 +1087,14 @@ describe.each(ADAPTERS)('deployment control store on $name', ({ create }) => {
 
       expect(plan.actions).toHaveLength(18);
       expect(head.resourceBindings).toHaveLength(18);
+      expect(
+        new Set(
+          head.resourceBindings.map(
+            (/** @type {Readonly<Record<string, any>>} */ binding) =>
+              binding.providerResourceId,
+          ),
+        ).size,
+      ).toBe(18);
       expect(plan.planId).toMatch(/^wpl3_[A-Za-z0-9_-]{43}$/);
       expect(plan.basis.inspectionId).toMatch(/^win6_[A-Za-z0-9_-]{43}$/);
       expect(head.headId).toMatch(/^wdh2_[A-Za-z0-9_-]{43}$/);
