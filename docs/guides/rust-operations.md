@@ -26,6 +26,13 @@ mean a different revision. The Node host uses a different store.
   stops. It needs an idle store with an empty queue. Use `--workflow ID --input
 JSON` instead of `-- ARG...` to bypass the mapper, or `--activity ID --input
 JSON` to invoke one activity.
+  By default, `run` prints a JSON summary with the completed result under
+  `output`. For scripts, put `--result-only` after `--name NAME` and before
+  `--`, `--workflow` or `--activity`. On completion, stdout contains just
+  one newline-terminated JSON value, including strings, numbers, booleans or
+  `null`. Repeating the same named request returns the recorded value. You
+  can switch formats on replay. Failed, cancelled or uncertain runs exit
+  nonzero with empty stdout and diagnostics on stderr.
 - `start --name NAME -- ARG...` queues a workflow. It also accepts `--workflow
 ID --input JSON`. Use `submit --name NAME --activity ID --input JSON` for a
   direct activity. Repeat the same name, input and plan after a lost response.

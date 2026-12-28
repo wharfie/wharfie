@@ -104,13 +104,15 @@ declared activities.
 cargo run --release -- one two
 export WHARFIE_DATA_ROOT="$(mktemp -d)"
 cargo run --release -- wharfie run --name example -- one two
+cargo run --release -- wharfie run --name example --result-only -- one two
 cargo run --release -- wharfie inspect --name example
 ```
 
-The CLI prints `2`. The durable run prints JSON with `"output":2`. Repeat the
-same run command to read the recorded result. `inspect` shows one completed
-activity and omits its result. Copy the executable from `target/release` to run
-it elsewhere on the same target.
+The CLI prints `2`. The durable run prints a JSON summary with `"output":2`.
+Repeating it with `--result-only` prints just the recorded `2` without
+running the activity again. `inspect` shows one completed activity and omits
+its result. Copy the executable from `target/release` to run it elsewhere on
+the same target.
 
 For the Node builder, use `app.run()` as the final expression instead, omit
 `wharfie-resident`, and supply the target and entrypoints in an external
