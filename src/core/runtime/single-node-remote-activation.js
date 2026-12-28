@@ -32,7 +32,10 @@ import {
   SINGLE_NODE_DEPLOYMENT_ROOT,
   validateSshEd25519PublicKey,
 } from './single-node-cloud-init.js';
-import { assertSingleNodeDeploymentIncarnationId } from './single-node-deployment-identity.js';
+import {
+  assertSingleNodeDeploymentIncarnationId,
+  assertSingleNodeDeploymentInstanceId,
+} from './single-node-deployment-identity.js';
 import { validateSingleNodeDeploymentDesired } from './single-node-deployment-desired.js';
 import { SINGLE_NODE_RUNTIME_ACCOUNT } from './single-node-runtime-account.js';
 
@@ -450,15 +453,17 @@ function expectedBootstrapIdentity(input) {
  * @returns {Readonly<{artifactRoot: string, artifactDirectory: string, remoteArtifactPath: string, temporaryPath: string}>} - Canonical remote paths.
  */
 export function getSingleNodeRemoteArtifactPaths(desired, incarnationId) {
+  const deploymentInstanceId = desired?.deploymentInstanceId;
+  const artifactId = desired?.artifact?.artifactId;
+  assertSingleNodeDeploymentInstanceId(deploymentInstanceId);
+  assertArtifactId(artifactId);
+  assertSingleNodeDeploymentIncarnationId(incarnationId);
   const artifactRoot = posix.join(
     SINGLE_NODE_DEPLOYMENT_ROOT,
-    desired.deploymentInstanceId,
+    deploymentInstanceId,
     'artifacts',
   );
-  const artifactDirectory = posix.join(
-    artifactRoot,
-    desired.artifact.artifactId,
-  );
+  const artifactDirectory = posix.join(artifactRoot, artifactId);
   return Object.freeze({
     artifactRoot,
     artifactDirectory,

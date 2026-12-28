@@ -11,7 +11,10 @@ import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/l
 import { validateSha256Digest } from './application-revision.js';
 import { assertArtifactId } from './artifact-record.js';
 import { validateDrainFence } from './services/systemd-drain-fence.js';
-import { sortCanonicalJsonValue } from './canonical-order.js';
+import {
+  compareCanonicalStrings,
+  sortCanonicalJsonValue,
+} from './canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
   createCanonicalJsonSha256Id,
@@ -47,7 +50,10 @@ import {
   assertSingleNodeDeploymentIncarnationId,
   assertSingleNodeDeploymentInstanceId,
 } from './single-node-deployment-identity.js';
-import { validateSingleNodeRemoteActivationEvidence } from './single-node-remote-activation.js';
+import {
+  getSingleNodeRemoteArtifactPaths,
+  validateSingleNodeRemoteActivationEvidence,
+} from './single-node-remote-activation.js';
 
 export const SINGLE_NODE_DEPLOYMENT_JOURNAL_SCHEMA_VERSION = 3;
 export const SINGLE_NODE_DEPLOYMENT_JOURNAL_KIND =
@@ -340,23 +346,6 @@ function canonicalAbsolutePath(value, label) {
     path.normalize(value) !== value
   ) {
     throw new TypeError(`${label} must be one canonical absolute path.`);
-  }
-  return value;
-}
-
-/** @param {unknown} value @param {string} label @returns {string} */
-function canonicalRemotePath(value, label) {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    Buffer.byteLength(value, 'utf8') > 4096 ||
-    value.includes('\0') ||
-    value.includes('\n') ||
-    value.includes('\r') ||
-    !path.posix.isAbsolute(value) ||
-    path.posix.normalize(value) !== value
-  ) {
-    throw new TypeError(`${label} must be one canonical absolute POSIX path.`);
   }
   return value;
 }
@@ -660,7 +649,9 @@ function validateMutationAttempts(value, authority, valuePath) {
   const attempts = value.map((entry, index) =>
     validateMutationAttempt(entry, authority, `${valuePath}[${index}]`),
   );
-  attempts.sort((left, right) => left.role.localeCompare(right.role));
+  attempts.sort((left, right) =>
+    compareCanonicalStrings(left.role, right.role),
+  );
   if (
     attempts.some(
       (entry, index) => index > 0 && attempts[index - 1].role === entry.role,
@@ -733,7 +724,9 @@ function validateResources(value, provider, valuePath) {
   const resources = value.map((entry, index) =>
     validateResourceEvidence(entry, provider, `${valuePath}[${index}]`),
   );
-  resources.sort((left, right) => left.role.localeCompare(right.role));
+  resources.sort((left, right) =>
+    compareCanonicalStrings(left.role, right.role),
+  );
   if (
     resources.some(
       (entry, index) => index > 0 && resources[index - 1].role === entry.role,
@@ -883,10 +876,11 @@ function validateSshHost(value, valuePath) {
 /**
  * @param {unknown} value - Candidate artifact evidence.
  * @param {Readonly<Record<string, any>>} desired - Exact desired state.
+ * @param {string} incarnationId - Exact deployment incarnation.
  * @param {string} valuePath - Boundary label.
  * @returns {Readonly<Record<string, any>> | null} - Canonical evidence.
  */
-function validateArtifactEvidence(value, desired, valuePath) {
+function validateArtifactEvidence(value, desired, incarnationId, valuePath) {
   if (value === null) return null;
   const artifact = exactDataObject(value, ARTIFACT_KEYS, valuePath);
   assertArtifactId(artifact.artifactId, `${valuePath}.artifactId`);
@@ -895,10 +889,15 @@ function validateArtifactEvidence(value, desired, valuePath) {
     `${valuePath}.byteDigest`,
   );
   const size = positiveSafeInteger(artifact.size, `${valuePath}.size`);
-  const remotePath = canonicalRemotePath(
-    artifact.remotePath,
-    `${valuePath}.remotePath`,
+  const { remoteArtifactPath } = getSingleNodeRemoteArtifactPaths(
+    desired,
+    incarnationId,
   );
+  if (artifact.remotePath !== remoteArtifactPath) {
+    throw new Error(
+      `${valuePath}.remotePath must identify the exact managed artifact path.`,
+    );
+  }
   if (
     artifact.artifactId !== desired.artifact.artifactId ||
     byteDigest.value !== desired.artifact.byteDigest.value ||
@@ -913,7 +912,7 @@ function validateArtifactEvidence(value, desired, valuePath) {
       artifactId: artifact.artifactId,
       byteDigest,
       size,
-      remotePath,
+      remotePath: remoteArtifactPath,
     }),
   );
 }
@@ -963,6 +962,7 @@ function artifactFromActivation(activation, desired, valuePath) {
         remotePath: activation.artifact.remotePath,
       },
       desired,
+      activation.incarnationId,
       valuePath,
     )
   );
@@ -1018,6 +1018,7 @@ function validateRelease(value, context, valuePath) {
   const artifact = validateArtifactEvidence(
     release.artifact,
     desired,
+    context.incarnationId,
     `${valuePath}.artifact`,
   );
   const activation = validateActivationEvidence(
@@ -1709,6 +1710,20 @@ export function validateSingleNodeDeploymentJournal(
     if (Object.hasOwn(document, key)) payload[key] = document[key];
   }
   const sealed = sealPayload(payload, valuePath);
+  // Successors can collect evidence in any order. A serialized record must
+  // already use the role order covered by its journal ID.
+  for (const key of [
+    'mutationAttempts',
+    'resources',
+    'destroyAttempts',
+    'deletionRecords',
+  ]) {
+    for (let i = 0; i < sealed[key].length; i += 1) {
+      if (document[key][i].role !== sealed[key][i].role) {
+        throw new Error(`${valuePath}.${key} must use canonical role order.`);
+      }
+    }
+  }
   if (sealed.journalId !== document.journalId) {
     throw new Error(`${valuePath}.journalId does not match its exact payload.`);
   }
@@ -1923,7 +1938,9 @@ export function prepareSingleNodeDeploymentMutations(prior, values) {
           `singleNodeDeploymentJournal.prepareMutations[${index}]`,
         ),
   );
-  evidenceValues.sort((left, right) => left.role.localeCompare(right.role));
+  evidenceValues.sort((left, right) =>
+    compareCanonicalStrings(left.role, right.role),
+  );
   if (
     evidenceValues.some(
       (evidence, index) =>
@@ -2554,6 +2571,7 @@ export function recordSingleNodeDeploymentArtifact(prior, value) {
   const artifact = validateArtifactEvidence(
     value,
     transition.target.desired,
+    current.incarnationId,
     'singleNodeDeploymentJournal.release.transition.target.artifact',
   );
   if (artifact === null) {

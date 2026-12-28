@@ -100,8 +100,11 @@ function binding(resourceKey, index, overrides = {}) {
     ownershipMode: overrides.ownershipMode || 'direct',
     onDestroy: overrides.onDestroy || 'purge',
     dependencyBindings: overrides.dependencyBindings || [],
-    providerType: resourceKey === 'artifact' ? 's3-object' : 'ec2-instance',
-    providerResourceId: `provider-resource-${resourceKey}`,
+    providerType:
+      overrides.providerType ??
+      (resourceKey === 'artifact' ? 's3-object' : 'ec2-instance'),
+    providerResourceId:
+      overrides.providerResourceId ?? `provider-resource-${resourceKey}`,
     providerScopeId:
       overrides.providerScopeId || PROVIDER_SCOPE.providerScopeId,
     ownershipNonce: nonce(index),
@@ -127,8 +130,9 @@ function externalBinding(resourceKey, overrides = {}) {
     ownershipMode: 'external',
     onDestroy: 'retain',
     dependencyBindings: [],
-    providerType: 'external-resource',
-    providerResourceId: `provider-resource-${resourceKey}`,
+    providerType: overrides.providerType ?? 'external-resource',
+    providerResourceId:
+      overrides.providerResourceId ?? `provider-resource-${resourceKey}`,
     providerScopeId: PROVIDER_SCOPE.providerScopeId,
   });
 }
@@ -565,6 +569,66 @@ describe('deployment head', () => {
         (/** @type {Readonly<Record<string, any>>} */ item) => item.resourceKey,
       ),
     ).toEqual(['network', 'network-relationship']);
+  });
+
+  it('keeps application and control volumes distinct, including external aliases', () => {
+    const volume = {
+      roleKind: 'volume',
+      providerType: 'ebs-volume',
+      onDestroy: 'retain',
+    };
+    const application = binding('application-state', 10, {
+      ...volume,
+      capabilityKind: 'application-state',
+      providerResourceId: 'vol-0123456789abcdef0',
+    });
+    const control = binding('control-state', 11, {
+      ...volume,
+      capabilityKind: 'control-state',
+      providerResourceId: 'vol-0fedcba9876543210',
+    });
+    const head = createDeploymentHead(
+      createHeadInput({ resourceBindings: [control, application] }),
+    );
+    expect(JSON.stringify(validateDeploymentHead(clone(head)))).toBe(
+      JSON.stringify(head),
+    );
+    expect(() =>
+      createDeploymentHead(
+        createHeadInput({
+          resourceBindings: [
+            control,
+            externalBinding('external-volume', {
+              providerType: 'ebs-volume',
+              providerResourceId: control.providerResourceId,
+            }),
+          ],
+        }),
+      ),
+    ).toThrow(/distinct provider resources/);
+    const alias = binding('control-state', 11, {
+      ...volume,
+      capabilityKind: 'control-state',
+      providerResourceId: application.providerResourceId,
+    });
+    expect(() =>
+      validateDeploymentHead({
+        ...head,
+        resourceBindings: [application, alias],
+      }),
+    ).toThrow(/distinct provider resources/);
+    expect(() =>
+      createDeploymentHead(
+        createHeadInput({
+          resourceBindings: [
+            application,
+            externalBinding('other-type', {
+              providerResourceId: application.providerResourceId,
+            }),
+          ],
+        }),
+      ),
+    ).not.toThrow();
   });
 
   it('rejects dangling, inexact, duplicate-role, and unanchored dependency lineage', () => {

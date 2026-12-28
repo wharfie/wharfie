@@ -57,6 +57,7 @@ import {
   advanceSingleNodeDeploymentJournal,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournal,
+  createSingleNodeDeploymentJournalPaths,
   createSingleNodeDeploymentJournalStore,
   getSingleNodeDeploymentCurrentRelease,
   getSingleNodeDeploymentDestructionRecoveryState,
@@ -75,6 +76,7 @@ import {
   recordSingleNodeDeploymentAwsUntrackedIds,
   recordSingleNodeDeploymentAwsVerifiedInstance,
   recordSingleNodeDeploymentActivation,
+  recordSingleNodeDeploymentArtifact,
   recordSingleNodeDeploymentDeletion,
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
@@ -104,6 +106,7 @@ import {
 } from '../../src/core/runtime/single-node-deployment-intent.js';
 import {
   SINGLE_NODE_CLOUD_INIT_CONTRACT_VERSION,
+  SINGLE_NODE_DATA_ROOT,
   SINGLE_NODE_DEPLOYMENT_ROOT,
 } from '../../src/core/runtime/single-node-cloud-init.js';
 import {
@@ -111,6 +114,7 @@ import {
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_ID_PREFIX,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_KIND,
   SINGLE_NODE_REMOTE_ACTIVATION_EVIDENCE_SCHEMA_VERSION,
+  getSingleNodeRemoteArtifactPaths,
 } from '../../src/core/runtime/single-node-remote-activation.js';
 
 const TARGET = Object.freeze({
@@ -1095,6 +1099,73 @@ describe('single-node deployment journal contract', () => {
     expect(() =>
       advanceSingleNodeDeploymentJournal(provisioned, 'provisioning'),
     ).toThrow(/cannot advance/iu);
+  });
+
+  it('requires unique, canonically ordered role evidence across both providers', () => {
+    for (const journal of [createProvisioned(), createAwsProvisioned()]) {
+      const wire = JSON.stringify(journal);
+      expect(
+        JSON.stringify(validateSingleNodeDeploymentJournal(JSON.parse(wire))),
+      ).toBe(wire);
+      for (const key of ['resources', 'mutationAttempts']) {
+        const reversed = clone(journal);
+        reversed[key].reverse();
+        expect(() => validateSingleNodeDeploymentJournal(reversed)).toThrow(
+          /canonical role order/,
+        );
+        const duplicate = clone(journal);
+        duplicate[key][1] = duplicate[key][0];
+        expect(() => validateSingleNodeDeploymentJournal(duplicate)).toThrow(
+          /unique resource roles|one attempt per role/,
+        );
+      }
+    }
+  });
+
+  it('binds even pre-activation evidence to the managed path, never user or control state', () => {
+    const record = advanceSingleNodeDeploymentJournal(
+      recordSingleNodeDeploymentSshHost(createProvisioned(), {
+        address: PUBLIC_IPV4,
+        algorithm: 'ssh-ed25519',
+        fingerprint: SSH_FINGERPRINT,
+      }),
+      'activating',
+    );
+    const { desired } = authority;
+    const paths = createSingleNodeDeploymentJournalPaths({
+      dataRoot: SINGLE_NODE_DATA_ROOT,
+      appId: desired.intent.appId,
+      deploymentInstanceId: desired.deploymentInstanceId,
+    });
+    const { remoteArtifactPath, temporaryPath } =
+      getSingleNodeRemoteArtifactPaths(desired, record.incarnationId);
+    const { artifactId, byteDigest, size } = desired.artifact;
+    const artifact = {
+      artifactId,
+      byteDigest,
+      size,
+      remotePath: remoteArtifactPath,
+    };
+    const staged = recordSingleNodeDeploymentArtifact(record, artifact);
+    expect(validateSingleNodeDeploymentJournal(clone(staged))).toEqual(staged);
+    for (const remotePath of [
+      `${paths.applicationStatePath}/app-sea`,
+      `${paths.controlPath}/app-sea`,
+      temporaryPath,
+      remoteArtifactPath.replace(
+        artifactId,
+        `waf1_${sha256Base64Url('other')}`,
+      ),
+    ]) {
+      expect(() =>
+        recordSingleNodeDeploymentArtifact(record, { ...artifact, remotePath }),
+      ).toThrow(/exact managed artifact path/);
+      const forged = clone(staged);
+      forged.release.transition.target.artifact.remotePath = remotePath;
+      expect(() =>
+        validateSingleNodeDeploymentJournal(resealJournal(forged)),
+      ).toThrow(/exact managed artifact path/);
+    }
   });
 
   it('records pinned host, exact artifact, and durable activation monotonically', () => {

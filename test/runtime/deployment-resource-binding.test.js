@@ -283,4 +283,37 @@ describe('deployment resource binding V2', () => {
       /strictly sorted by unique resourceKey/i,
     );
   });
+
+  it('rejects two dependency keys claiming the same receipt on write and read', () => {
+    const input = managedBindingInput('relationship', 10, {
+      dependencyBindings: ['application-state', 'control-state'].map(
+        (resourceKey) => ({
+          resourceKey,
+          bindingId: semanticId('wrb2', 'wharfie:test:binding', {
+            resourceKey,
+          }),
+        }),
+      ),
+    });
+    const binding = createDeploymentResourceBinding(input);
+    const wire = JSON.stringify(binding);
+    expect(
+      JSON.stringify(validateDeploymentResourceBinding(JSON.parse(wire))),
+    ).toBe(wire);
+    input.dependencyBindings[1].bindingId =
+      input.dependencyBindings[0].bindingId;
+    expect(() => createDeploymentResourceBinding(input)).toThrow(
+      /distinct binding IDs/,
+    );
+    expect(() =>
+      validateDeploymentResourceBinding({
+        ...input,
+        bindingId: semanticId(
+          'wrb2',
+          'wharfie:deployment-resource-binding:v2',
+          input,
+        ),
+      }),
+    ).toThrow(/distinct binding IDs/);
+  });
 });

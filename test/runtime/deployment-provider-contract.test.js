@@ -822,6 +822,12 @@ describe('deployment plans', () => {
   });
 
   it('rejects action or summary tampering', () => {
+    const missingId = clone(makePlan());
+    delete missingId.actions[0].actionId;
+    expect(() => validateDeploymentPlan(missingId)).toThrow(
+      /actionId is required/,
+    );
+
     const changedAction = clone(makePlan());
     changedAction.actions[0].after.stateDigest = digest('substitution');
     expect(() => validateDeploymentPlan(changedAction)).toThrow(
@@ -1519,6 +1525,18 @@ describe('deployment inspections', () => {
     ).toThrow(/current create\/verify action metadata, provider identity/i);
   });
 
+  it('rejects pending control storage that aliases an already bound application volume', () => {
+    const authority = makeActiveInspectionAuthority(2);
+    const input = clone(authority.pendingBinding);
+    delete input.bindingId;
+    input.providerResourceId = providerResourceId('application-state');
+    expect(() =>
+      makeActiveInspection(authority, [], {
+        pendingBinding: createDeploymentResourceBinding(input),
+      }),
+    ).toThrow(/pendingBinding.*distinct provider resources/);
+  });
+
   it('represents confirmed nonexistence without manufacturing an incarnation', () => {
     const inspection = makeInspection('absent');
     const authority = makeInspectionAuthority();
@@ -1615,6 +1633,19 @@ describe('deployment inspections', () => {
       { profile, providerSpec, head: undefined, plan: null },
     );
     expect(conflict.controlState.status).toBe('conflict');
+    const partial = reidentifyInspection({
+      ...conflict,
+      resources: makeActiveInspectionAuthority().resources.slice(1, 3),
+    });
+    expect(validateDeploymentInspection(partial)).toEqual(partial);
+    expect(() =>
+      validateDeploymentInspection(
+        reidentifyInspection({
+          ...partial,
+          resources: [...partial.resources].reverse(),
+        }),
+      ),
+    ).toThrow(/topological apply order/);
     expect(() =>
       validateDeploymentInspectionContext(clone(conflict), {
         profile,
@@ -1720,7 +1751,7 @@ describe('deployment inspections', () => {
     requireResource(wrongRoleBinding, 'runtime-role').bindingId =
       substrateBindingId;
     expect(() => makeInspection('converged', wrongRoleBinding)).toThrow(
-      /runtimeRoleBindingId.*exact inspection authority|exact inspection authority|binding evidence does not match/i,
+      /one binding ID per resourceKey/,
     );
 
     const wrongNodeBinding = makeConvergedResources();
@@ -1730,7 +1761,7 @@ describe('deployment inspections', () => {
     ).bindingId;
     requireResource(wrongNodeBinding, 'substrate').bindingId = roleBindingId;
     expect(() => makeInspection('converged', wrongNodeBinding)).toThrow(
-      /nodeBindingId.*exact inspection authority|exact inspection authority|binding evidence does not match/i,
+      /one binding ID per resourceKey/,
     );
   });
 
@@ -1855,10 +1886,33 @@ describe('deployment inspections', () => {
     );
   });
 
+  it('rejects aliases in a reidentified inspection even without head context', () => {
+    const inspection = clone(makeInspection('converged'));
+    const application = requireResource(
+      inspection.resources,
+      'application-state',
+    );
+    const control = requireResource(inspection.resources, 'control-state');
+    control.providerIdentity = application.providerIdentity;
+    expect(() =>
+      validateDeploymentInspection(reidentifyInspection(inspection)),
+    ).toThrow(/distinct provider resources/);
+
+    const alias = clone(makeInspection('converged'));
+    requireResource(alias.resources, 'control-state-attachment').bindingId =
+      requireResource(
+        alias.resources,
+        'application-state-attachment',
+      ).bindingId;
+    expect(() =>
+      validateDeploymentInspection(reidentifyInspection(alias)),
+    ).toThrow(/distinct binding IDs/);
+  });
+
   it('rejects wrong head binding lineage, attachment retention, and service on a non-substrate role', () => {
     const wrongLineage = makeConvergedResources();
-    requireResource(wrongLineage, 'application-state').bindingId =
-      requireResource(wrongLineage, 'control-state').bindingId;
+    requireResource(wrongLineage, 'application-state-attachment').bindingId =
+      semanticId('wrb2', 'wharfie:test:other-attachment', 1);
     expect(() => makeInspection('converged', wrongLineage)).toThrow(
       /binding evidence does not match the exact head/i,
     );

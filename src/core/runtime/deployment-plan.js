@@ -15,6 +15,7 @@ import {
   DEPLOYMENT_ACTION_ID_PREFIX,
   DEPLOYMENT_CAPABILITIES,
   assertDeploymentIncarnationId,
+  assertDistinctProviderResources,
   validateDeploymentResourceRole,
   validateProviderResourceId as validateExactProviderResourceId,
 } from './deployment-resource-binding.js';
@@ -480,7 +481,7 @@ function assertPlanContext(
 /**
  * @param {Record<string, any>} input - Canonical plan fields.
  * @param {string} path - Human-readable value path.
- * @param {{profile?: unknown}} [context] - Optional exact profile context.
+ * @param {{profile?: unknown, serialized?: boolean}} [context] - Exact profile and serialized-form policy.
  * @returns {Record<string, any>} - Plan payload.
  */
 function createPlanPayload(input, path, context = {}) {
@@ -543,6 +544,7 @@ function createPlanPayload(input, path, context = {}) {
     );
   }
   const seenResourceKeys = new Set();
+  /** @type {Record<string, any>[]} */
   const actions = input.actions.map((candidate, index) => {
     const actionPath = `${path}.actions[${index}]`;
     const hasId =
@@ -550,7 +552,7 @@ function createPlanPayload(input, path, context = {}) {
       typeof candidate === 'object' &&
       Object.prototype.hasOwnProperty.call(candidate, 'actionId');
     const candidateObject = cloneJsonObject(candidate, actionPath);
-    if (hasId) {
+    if (hasId || context.serialized) {
       assertKeys(candidateObject, ACTION_DOCUMENT_KEYS, actionPath);
       delete candidateObject.actionId;
     }
@@ -590,6 +592,11 @@ function createPlanPayload(input, path, context = {}) {
     }
     return { ...action, actionId };
   });
+  // A non-create action must preserve its known ID or delete it.
+  assertDistinctProviderResources(
+    actions.map((action) => action.before ?? action.after),
+    `${path}.actions`,
+  );
   if (context.profile !== undefined) {
     const profile = validateDeploymentProfile(
       context.profile,
@@ -636,7 +643,9 @@ export function createDeploymentPlan(value, context = {}) {
   const input = cloneJsonObject(value, 'deploymentPlan');
   assertKeys(input, PLAN_INPUT_KEYS, 'deploymentPlan');
   const payload = deepFreeze(
-    sortCanonicalJsonValue(createPlanPayload(input, 'deploymentPlan', context)),
+    sortCanonicalJsonValue(
+      createPlanPayload(input, 'deploymentPlan', { profile: context.profile }),
+    ),
   );
   const planId = createCanonicalJsonSha256Id({
     domain: DEPLOYMENT_PLAN_ID_DOMAIN,
@@ -682,6 +691,7 @@ export function validateDeploymentPlan(value, valuePath = 'deploymentPlan') {
           actions: document.actions,
         },
         valuePath,
+        { serialized: true },
       ),
     ),
   );

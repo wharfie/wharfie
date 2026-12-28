@@ -53,6 +53,7 @@ import {
 import {
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
   assertDeploymentIncarnationId,
+  assertDistinctDeploymentBindingIds,
 } from './deployment-resource-binding.js';
 import { DEPLOYMENT_REVISION_ID_PREFIX } from './deployment-revision.js';
 import {
@@ -545,6 +546,18 @@ function validateRequestPayload(value, path) {
       );
     }
   }
+  assertDistinctDeploymentBindingIds(
+    [
+      request.nodeBindingId,
+      request.runtimeRoleBindingId,
+      artifact.bindingId,
+      ...volumes.flatMap((volume) => [
+        volume.volumeBindingId,
+        volume.attachmentBindingId,
+      ]),
+    ],
+    path,
+  );
   const normalized = {
     schemaVersion: AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_SCHEMA_VERSION,
     kind: AWS_SINGLE_NODE_HOST_ACTIVATION_REQUEST_KIND,

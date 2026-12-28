@@ -492,6 +492,15 @@ describe('deployment service-health receipt', () => {
       makeReceipt(fixture, { runtimeRoleId: 'not-an-iam-role-id' }),
     ).toThrow(/runtimeRoleId|IAM RoleId/);
     expect(() =>
+      makeReceipt(fixture, { runtimeRoleBindingId: fixture.node.bindingId }),
+    ).toThrow(/distinct binding IDs/);
+    expect(() =>
+      validateDeploymentServiceHealthReceipt({
+        ...receipt,
+        nodeBindingId: receipt.runtimeRoleBindingId,
+      }),
+    ).toThrow(/distinct binding IDs/);
+    expect(() =>
       makeReceipt(fixture, { runtimeRoleId: 'AIPA1234567890EXAMPLE' }),
     ).toThrow(/runtimeRoleId|IAM RoleId/);
     expect(() =>
@@ -533,7 +542,11 @@ describe('deployment service-health receipt', () => {
     expect(() =>
       validateDeploymentServiceHealthReceiptContext(
         makeReceipt(fixture, {
-          runtimeRoleBindingId: fixture.node.bindingId,
+          runtimeRoleBindingId: semanticId(
+            'wrb2',
+            'wharfie:test:other-role',
+            1,
+          ),
         }),
         context(fixture),
       ),
@@ -987,7 +1000,11 @@ describe('deployment service-health successors', () => {
       validateDeploymentServiceHealthReceiptSuccessor(
         previous,
         successor(previous, {
-          runtimeRoleBindingId: fixture.node.bindingId,
+          runtimeRoleBindingId: semanticId(
+            'wrb2',
+            'wharfie:test:other-role',
+            1,
+          ),
           sequence: 2,
         }),
       ),

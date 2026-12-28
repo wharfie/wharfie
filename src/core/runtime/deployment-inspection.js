@@ -31,6 +31,8 @@ import {
   DEPLOYMENT_CAPABILITIES,
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
   assertDeploymentIncarnationId,
+  assertDistinctDeploymentBindingIds,
+  assertDistinctProviderResources,
   validateDeploymentResourceBinding,
   validateDeploymentResourceRole,
   validateProviderResourceId,
@@ -1053,6 +1055,10 @@ function assertInspectionContext(
       canonicalPendingBinding.resourceKey,
       canonicalPendingBinding,
     );
+    assertDistinctProviderResources(
+      bindingByResourceKey.values(),
+      `${path} context.pendingBinding`,
+    );
   }
 
   const replayAdvice =
@@ -1488,12 +1494,39 @@ function createPayload(value, path) {
     validateResource(resource, `${path}.resources[${index}]`),
   );
   const seenResourceKeys = new Set();
+  const bindingIds = new Map();
   for (const resource of resources) {
     if (seenResourceKeys.has(resource.resourceKey)) {
       throw new Error(`${path}.resources must have unique resourceKey values.`);
     }
     seenResourceKeys.add(resource.resourceKey);
+    // Several roles may depend on the same receipt, even when the dependency
+    // itself is unobservable. All claims must agree on both key and ID.
+    if (resource.bindingId === null) continue;
+    for (const reference of [resource, ...resource.dependencyBindings]) {
+      const prior = bindingIds.get(reference.resourceKey);
+      if (prior !== undefined && prior !== reference.bindingId) {
+        throw new Error(
+          `${path}.resources must reference one binding ID per resourceKey.`,
+        );
+      }
+      bindingIds.set(reference.resourceKey, reference.bindingId);
+    }
   }
+  assertDistinctDeploymentBindingIds(
+    [...bindingIds.values()],
+    `${path}.resources`,
+  );
+  assertDistinctProviderResources(
+    resources
+      .filter(
+        (resource) =>
+          resource.ownership === 'verified' ||
+          resource.ownership === 'external',
+      )
+      .map((resource) => resource.providerIdentity),
+    `${path}.resources`,
+  );
   const replayAdvice = resources.filter(
     (resource) => resource.execution === 'replay-safe-create',
   );
@@ -1507,8 +1540,13 @@ function createPayload(value, path) {
       `${path} replay-safe create execution advice requires in-flight status.`,
     );
   }
-  if (controlState.status === 'present') {
-    const expectedResourceOrder = getAwsSingleNodeResourceApplyOrder();
+  if (controlState.status === 'present' || controlState.status === 'conflict') {
+    const applyOrder = getAwsSingleNodeResourceApplyOrder();
+    // A conflicting head can report a subset, still in graph order.
+    const expectedResourceOrder =
+      controlState.status === 'present'
+        ? applyOrder
+        : applyOrder.filter((key) => seenResourceKeys.has(key));
     if (
       resources.length !== expectedResourceOrder.length ||
       resources.some(
@@ -1517,7 +1555,9 @@ function createPayload(value, path) {
       )
     ) {
       throw new Error(
-        `${path}.resources must report the complete AWS single-node resource graph in topological apply order.`,
+        controlState.status === 'present'
+          ? `${path}.resources must report the complete AWS single-node resource graph in topological apply order.`
+          : `${path}.resources must follow topological apply order.`,
       );
     }
   }

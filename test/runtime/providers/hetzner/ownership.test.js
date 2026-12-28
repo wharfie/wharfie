@@ -134,6 +134,27 @@ describe('Hetzner resource ownership', () => {
     expect(Object.isFrozen(ownership.labels)).toBe(true);
   });
 
+  it('uses the full logical ID before truncating and rejects a same-name foreign owner', () => {
+    const [first, second] = ['a', 'b'].map((suffix) =>
+      makeOwnership({
+        deploymentInstanceId: getSingleNodeDeploymentInstanceId(
+          makeIntent({ deployment: { id: `${'a'.repeat(62)}${suffix}` } }),
+        ),
+      }),
+    );
+    expect(first.name).not.toBe(second.name);
+    expect(first.name).toMatch(/^wharfie-server-[a-f0-9]{24}$/u);
+    expect(
+      classify(first, {
+        matches: [makeMatch(second, { name: first.name })],
+      }),
+    ).toMatchObject({
+      status: 'conflict',
+      reason: 'labels-mismatch',
+      providerResourceId: null,
+    });
+  });
+
   it('keeps a role name stable across action and desired-state retries', () => {
     const ownership = makeOwnership();
     const revised = makeOwnership({
