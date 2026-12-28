@@ -10,6 +10,7 @@ import {
 const diagnostics = channel('wharfie.deployment.aws.iam.retry');
 const debug = debuglog('wharfie-iam');
 
+/* eslint-disable jsdoc/no-undefined-types -- TypeScript resolves the generic reader in the factory's scope; the JSDoc linter only sees module scope. */
 /**
  * Bind one read-only retry window to a fixed graph resource. Neither the
  * mutation nor its authorization check belongs inside a retry callback.
@@ -19,6 +20,7 @@ const debug = debuglog('wharfie-iam');
  * @returns {typeof readWithRetry} Bounded evidence reader.
  */
 export function createAwsIamReadPolicy(options, resourceKey, path) {
+  /* eslint-enable jsdoc/no-undefined-types */
   const maxAttempts = Object.hasOwn(options, 'maxAttempts')
     ? options.maxAttempts
     : AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS;
