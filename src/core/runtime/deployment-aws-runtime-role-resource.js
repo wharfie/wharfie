@@ -24,6 +24,7 @@ import {
   readAwsIamListPages,
   validateAwsIamTags,
 } from './deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from './deployment-aws-iam-retry.js';
 import {
   AWS_SINGLE_NODE_RUNTIME_ROLE_DEFAULT_MAX_ATTEMPTS,
   AWS_SINGLE_NODE_RUNTIME_ROLE_MAX_ATTEMPTS,
@@ -145,12 +146,6 @@ function deepFreeze(value) {
 /** @param {unknown} left @param {unknown} right @returns {boolean} */
 function sameJson(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
-}
-
-/** @param {number} attempt @returns {Promise<void>} */
-async function defaultWaitForRetry(attempt) {
-  const delay = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 30_000);
-  await new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 /** @param {Readonly<Record<string, any>>} authority @returns {Readonly<Array<Readonly<{Key: string, Value: string}>>>} */
@@ -460,34 +455,13 @@ export function createAwsSingleNodeRuntimeRoleResource(options) {
     options.providerScope,
     'awsSingleNodeRuntimeRole providerScope',
   );
-  const maxAttempts =
-    options.maxAttempts ?? AWS_SINGLE_NODE_RUNTIME_ROLE_DEFAULT_MAX_ATTEMPTS;
-  if (
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1 ||
-    maxAttempts > AWS_SINGLE_NODE_RUNTIME_ROLE_MAX_ATTEMPTS
-  ) {
-    throw new TypeError(
-      `awsSingleNodeRuntimeRole maxAttempts must be an integer from 1 through ${AWS_SINGLE_NODE_RUNTIME_ROLE_MAX_ATTEMPTS}.`,
-    );
-  }
-  const waitForRetry = options.waitForRetry ?? defaultWaitForRetry;
-  if (typeof waitForRetry !== 'function') {
-    throw new TypeError(
-      'awsSingleNodeRuntimeRole waitForRetry must be a function.',
-    );
-  }
+  const readWithRetry = createAwsIamReadPolicy(
+    options,
+    'runtime-role',
+    'awsSingleNodeRuntimeRole',
+  );
   /** @type {Set<string>} */
   const claimedCreateAttempts = new Set();
-
-  /** @param {number} attempt @returns {Promise<void>} */
-  async function wait(attempt) {
-    try {
-      await waitForRetry(attempt);
-    } catch {
-      throw new AwsSingleNodeRuntimeRoleResourceUnknownError();
-    }
-  }
 
   /** @param {Readonly<Record<string, any>>} authority @returns {Promise<Readonly<Record<string, any>>|null>} */
   async function readRole(authority) {
@@ -643,7 +617,11 @@ export function createAwsSingleNodeRuntimeRoleResource(options) {
         // ambiguous response through exact ownership readback so a lost
         // success does not turn an already-absent role into an unknown action.
         try {
-          await readRole(authority);
+          await readWithRetry(
+            'recover',
+            () => readRole(authority),
+            (role) => role !== null,
+          );
         } catch (readError) {
           if (
             readError instanceof AwsIamEvidenceConflictError ||
@@ -677,7 +655,11 @@ export function createAwsSingleNodeRuntimeRoleResource(options) {
     // lost, or classified as EntityAlreadyExists, only exact named readback and
     // the atomic ownership tags may prove that this durable intent took effect.
     try {
-      const recovered = await readRole(authority);
+      const { value: recovered } = await readWithRetry(
+        'recover',
+        () => readRole(authority),
+        (role) => role === null,
+      );
       if (recovered !== null) return;
     } catch (error) {
       if (error instanceof AwsIamEvidenceConflictError) {
@@ -694,64 +676,61 @@ export function createAwsSingleNodeRuntimeRoleResource(options) {
   /** @param {unknown} value @returns {Promise<{status: 'converged', binding: Readonly<Record<string, any>>|null}|{status: 'not-converged'}|{status: 'blocked'}>} */
   async function verifySettlement(value) {
     const authority = validateActionContext(value, providerScope);
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const role = await readRole(authority);
-        if (role !== null) {
-          if (authority.action.action === 'delete') {
-            return Object.freeze({ status: 'not-converged' });
-          }
-          const binding =
-            authority.priorBinding ??
-            createDeploymentResourceBinding({
-              schemaVersion: 2,
-              kind: 'deploymentResourceBinding',
-              deploymentInstanceId: authority.plan.deploymentInstanceId,
-              incarnationId: authority.plan.incarnationId,
-              resourceKey: authority.action.resourceKey,
-              capability: authority.action.capability,
-              role: authority.action.role,
-              management: 'managed',
-              ownershipMode: authority.action.ownershipMode,
-              onDestroy: authority.action.onDestroy,
-              dependencyBindings: [],
-              providerType: 'iam-role',
-              providerResourceId: role.providerResourceId,
-              providerScopeId: providerScope.providerScopeId,
-              ownershipNonce: authority.ownershipNonce,
-              createdByActionId: authority.action.actionId,
-            });
-          return deepFreeze({ status: 'converged', binding });
-        }
+    const deleting = authority.action.action === 'delete';
+    try {
+      const { value: role } = await readWithRetry(
+        'settle',
+        () => readRole(authority),
+        (role) => (deleting ? role !== null : role === null),
+      );
+      if (role !== null) {
         if (authority.action.action === 'delete') {
-          return deepFreeze({ status: 'converged', binding: null });
-        }
-        if (authority.action.action === 'noop') {
-          return Object.freeze({ status: 'blocked' });
-        }
-      } catch (error) {
-        if (
-          error instanceof AwsIamEvidenceConflictError ||
-          error instanceof RuntimeRoleDeleteBlockedError
-        ) {
-          return Object.freeze({ status: 'blocked' });
-        }
-        if (
-          !(error instanceof AwsIamEvidenceUnknownError) &&
-          !(error instanceof AwsIamEvidenceTransientError)
-        ) {
-          throw error;
-        }
-        if (attempt === maxAttempts) {
-          if (error instanceof AwsIamEvidenceUnknownError) {
-            throw new AwsSingleNodeRuntimeRoleResourceUnknownError();
-          }
           return Object.freeze({ status: 'not-converged' });
         }
-        await wait(attempt);
-        continue;
+        const binding =
+          authority.priorBinding ??
+          createDeploymentResourceBinding({
+            schemaVersion: 2,
+            kind: 'deploymentResourceBinding',
+            deploymentInstanceId: authority.plan.deploymentInstanceId,
+            incarnationId: authority.plan.incarnationId,
+            resourceKey: authority.action.resourceKey,
+            capability: authority.action.capability,
+            role: authority.action.role,
+            management: 'managed',
+            ownershipMode: authority.action.ownershipMode,
+            onDestroy: authority.action.onDestroy,
+            dependencyBindings: [],
+            providerType: 'iam-role',
+            providerResourceId: role.providerResourceId,
+            providerScopeId: providerScope.providerScopeId,
+            ownershipNonce: authority.ownershipNonce,
+            createdByActionId: authority.action.actionId,
+          });
+        return deepFreeze({ status: 'converged', binding });
       }
-      if (attempt < maxAttempts) await wait(attempt);
+      if (authority.action.action === 'delete') {
+        return deepFreeze({ status: 'converged', binding: null });
+      }
+      if (authority.action.action === 'noop') {
+        return Object.freeze({ status: 'blocked' });
+      }
+    } catch (error) {
+      if (
+        error instanceof AwsIamEvidenceConflictError ||
+        error instanceof RuntimeRoleDeleteBlockedError
+      ) {
+        return Object.freeze({ status: 'blocked' });
+      }
+      if (
+        !(error instanceof AwsIamEvidenceUnknownError) &&
+        !(error instanceof AwsIamEvidenceTransientError)
+      ) {
+        throw error;
+      }
+      if (error instanceof AwsIamEvidenceUnknownError) {
+        throw new AwsSingleNodeRuntimeRoleResourceUnknownError();
+      }
     }
     return Object.freeze({ status: 'not-converged' });
   }

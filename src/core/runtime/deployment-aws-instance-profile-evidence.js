@@ -1,6 +1,8 @@
 /* eslint-disable jsdoc/valid-types, jsdoc/require-param, jsdoc/require-returns, jsdoc/require-returns-description -- Compact immutable provider-evidence contracts are clearer than repeated parser-specific expansions. */
 
 import {
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS,
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS,
   AwsIamEvidenceConflictError,
   AwsIamEvidenceUnknownError,
   decodeAwsIamListPage,
@@ -16,8 +18,10 @@ import {
 } from './deployment-aws-runtime-identity-contract.js';
 import { validateProviderScope } from './deployment-provider-scope.js';
 
-export const AWS_SINGLE_NODE_INSTANCE_PROFILE_DEFAULT_MAX_ATTEMPTS = 3;
-export const AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_ATTEMPTS = 10;
+export const AWS_SINGLE_NODE_INSTANCE_PROFILE_DEFAULT_MAX_ATTEMPTS =
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS;
+export const AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_ATTEMPTS =
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS;
 export const AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_TAG_PAGES = 16;
 export const AWS_SINGLE_NODE_INSTANCE_PROFILE_TAG_PAGE_SIZE = 50;
 export const AWS_SINGLE_NODE_INSTANCE_PROFILE_MAX_TAGS = 50;

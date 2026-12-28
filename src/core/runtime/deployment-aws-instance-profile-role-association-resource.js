@@ -2,6 +2,8 @@
 
 import { compareCanonicalStrings } from './canonical-order.js';
 import {
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS,
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS,
   AWS_IAM_EVIDENCE_MAX_READ_PAGES,
   AWS_IAM_EVIDENCE_MAX_TAGS,
   AWS_IAM_EVIDENCE_READ_MAX_ITEMS,
@@ -13,6 +15,7 @@ import {
   readAwsIamListPages,
   validateAwsIamTags,
 } from './deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from './deployment-aws-iam-retry.js';
 import {
   corroborateAwsSingleNodeInstanceProfileRoleAssociationViews,
   decodeAwsSingleNodeInstanceProfileRoleAssociationProfileView,
@@ -59,8 +62,10 @@ import {
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
 
-export const AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS = 3;
-export const AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS = 10;
+export const AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS =
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS;
+export const AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS =
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS;
 export const AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_READ_PAGES =
   AWS_IAM_EVIDENCE_MAX_READ_PAGES;
 export const AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_TAG_PAGE_SIZE =
@@ -239,12 +244,6 @@ function noSuchEntity(error) {
     errorNamed(error, 'NoSuchEntity') ||
     errorNamed(error, 'NoSuchEntityException')
   );
-}
-
-/** @param {number} attempt @returns {Promise<void>} */
-async function defaultWaitForRetry(attempt) {
-  const delay = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 30_000);
-  await new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 /** @param {Readonly<Record<string, any>>} plan @returns {Readonly<Record<string, string>>} */
@@ -833,33 +832,11 @@ export function createAwsSingleNodeInstanceProfileRoleAssociationResource(
     options.providerScope,
     'awsSingleNodeInstanceProfileRoleAssociation providerScope',
   );
-  const maxAttempts =
-    options.maxAttempts ??
-    AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS;
-  if (
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1 ||
-    maxAttempts > AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS
-  ) {
-    throw new TypeError(
-      `awsSingleNodeInstanceProfileRoleAssociation maxAttempts must be an integer from 1 through ${AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS}.`,
-    );
-  }
-  const waitForRetry = options.waitForRetry ?? defaultWaitForRetry;
-  if (typeof waitForRetry !== 'function') {
-    throw new TypeError(
-      'awsSingleNodeInstanceProfileRoleAssociation waitForRetry must be a function.',
-    );
-  }
-
-  /** @param {number} attempt @returns {Promise<void>} */
-  async function wait(attempt) {
-    try {
-      await waitForRetry(attempt);
-    } catch {
-      throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
-    }
-  }
+  const readWithRetry = createAwsIamReadPolicy(
+    options,
+    RESOURCE_KEY,
+    'awsSingleNodeInstanceProfileRoleAssociation',
+  );
 
   /** @param {Readonly<Record<string, any>>} authority @param {'role'|'profile'} kind @returns {Promise<void>} */
   async function readEndpointTags(authority, kind) {
@@ -1012,31 +989,24 @@ export function createAwsSingleNodeInstanceProfileRoleAssociationResource(
 
   /** @param {Readonly<Record<string, any>>} authority @param {'present'|'absent'} expectedState @param {boolean} mutationFailed @returns {Promise<void>} */
   async function recoverMutation(authority, expectedState, mutationFailed) {
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const state = await readLogicalState(authority);
-        if (state === expectedState) return;
-        if (attempt === maxAttempts) {
-          if (mutationFailed) {
-            throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
-          }
-          return;
-        }
-      } catch (error) {
-        if (error instanceof AwsIamEvidenceConflictError) {
-          throw new AwsSingleNodeInstanceProfileRoleAssociationResourceConflictError();
-        }
-        if (error instanceof AwsIamEvidenceTransientError) {
-          if (attempt === maxAttempts) return;
-        } else if (error instanceof AwsIamEvidenceUnknownError) {
-          if (attempt === maxAttempts) {
-            throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
-          }
-        } else {
-          throw error;
-        }
+    try {
+      const { value: state } = await readWithRetry(
+        'recover',
+        () => readLogicalState(authority),
+        (state) => state !== expectedState,
+      );
+      if (state !== expectedState && mutationFailed) {
+        throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
       }
-      if (attempt < maxAttempts) await wait(attempt);
+    } catch (error) {
+      if (error instanceof AwsIamEvidenceConflictError) {
+        throw new AwsSingleNodeInstanceProfileRoleAssociationResourceConflictError();
+      }
+      if (error instanceof AwsIamEvidenceTransientError) return;
+      if (error instanceof AwsIamEvidenceUnknownError) {
+        throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
+      }
+      throw error;
     }
   }
 
@@ -1085,53 +1055,52 @@ export function createAwsSingleNodeInstanceProfileRoleAssociationResource(
     const authority = validateActionContext(value, providerScope);
     const deleting = authority.action.action === 'delete';
     const desiredState = deleting ? 'absent' : 'present';
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const state = await readLogicalState(authority);
-        if (state === desiredState) {
-          if (deleting) {
-            return deepFreeze({ status: 'converged', binding: null });
-          }
-          const binding =
-            authority.priorBinding ??
-            createDeploymentResourceBinding({
-              schemaVersion: 2,
-              kind: 'deploymentResourceBinding',
-              deploymentInstanceId: authority.plan.deploymentInstanceId,
-              incarnationId: authority.plan.incarnationId,
-              resourceKey: authority.action.resourceKey,
-              capability: authority.action.capability,
-              role: authority.action.role,
-              management: 'managed',
-              ownershipMode: 'derived',
-              onDestroy: 'purge',
-              dependencyBindings: authority.dependencyBindings,
-              providerType: PROVIDER_TYPE,
-              providerResourceId: authority.providerResourceId,
-              providerScopeId: providerScope.providerScopeId,
-              ownershipNonce: authority.ownershipNonce,
-              createdByActionId: authority.action.actionId,
-            });
-          return deepFreeze({ status: 'converged', binding });
+    try {
+      const { value: state } = await readWithRetry(
+        'settle',
+        () => readLogicalState(authority),
+        (state) => state !== desiredState,
+      );
+      if (state === desiredState) {
+        if (deleting) {
+          return deepFreeze({ status: 'converged', binding: null });
         }
-      } catch (error) {
-        if (error instanceof AwsIamEvidenceConflictError) {
-          return Object.freeze({ status: 'blocked' });
-        }
-        if (
-          !(error instanceof AwsIamEvidenceUnknownError) &&
-          !(error instanceof AwsIamEvidenceTransientError)
-        ) {
-          throw error;
-        }
-        if (attempt === maxAttempts) {
-          if (error instanceof AwsIamEvidenceUnknownError) {
-            throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
-          }
-          return Object.freeze({ status: 'not-converged' });
-        }
+        const binding =
+          authority.priorBinding ??
+          createDeploymentResourceBinding({
+            schemaVersion: 2,
+            kind: 'deploymentResourceBinding',
+            deploymentInstanceId: authority.plan.deploymentInstanceId,
+            incarnationId: authority.plan.incarnationId,
+            resourceKey: authority.action.resourceKey,
+            capability: authority.action.capability,
+            role: authority.action.role,
+            management: 'managed',
+            ownershipMode: 'derived',
+            onDestroy: 'purge',
+            dependencyBindings: authority.dependencyBindings,
+            providerType: PROVIDER_TYPE,
+            providerResourceId: authority.providerResourceId,
+            providerScopeId: providerScope.providerScopeId,
+            ownershipNonce: authority.ownershipNonce,
+            createdByActionId: authority.action.actionId,
+          });
+        return deepFreeze({ status: 'converged', binding });
       }
-      if (attempt < maxAttempts) await wait(attempt);
+    } catch (error) {
+      if (error instanceof AwsIamEvidenceConflictError) {
+        return Object.freeze({ status: 'blocked' });
+      }
+      if (
+        !(error instanceof AwsIamEvidenceUnknownError) &&
+        !(error instanceof AwsIamEvidenceTransientError)
+      ) {
+        throw error;
+      }
+      if (error instanceof AwsIamEvidenceUnknownError) {
+        throw new AwsSingleNodeInstanceProfileRoleAssociationResourceUnknownError();
+      }
+      return Object.freeze({ status: 'not-converged' });
     }
     return authority.action.action === 'noop'
       ? Object.freeze({ status: 'blocked' })

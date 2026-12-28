@@ -3,6 +3,8 @@
 import { sortCanonicalJsonValue } from './canonical-order.js';
 
 export const AWS_IAM_EVIDENCE_MAX_DOCUMENT_BYTES = 128 * 1024;
+export const AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS = 3;
+export const AWS_IAM_EVIDENCE_MAX_ATTEMPTS = 10;
 export const AWS_IAM_EVIDENCE_MAX_READ_PAGES = 16;
 export const AWS_IAM_EVIDENCE_READ_MAX_ITEMS = 1000;
 export const AWS_IAM_EVIDENCE_MAX_TAGS = 50;
@@ -449,6 +451,8 @@ export function decodeAwsIamAttachedPolicies(value) {
 }
 
 export default {
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS,
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS,
   AWS_IAM_EVIDENCE_MAX_DOCUMENT_BYTES,
   AWS_IAM_EVIDENCE_MAX_READ_PAGES,
   AWS_IAM_EVIDENCE_READ_MAX_ITEMS,

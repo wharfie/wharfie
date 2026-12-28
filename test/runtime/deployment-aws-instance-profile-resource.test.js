@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { captureIamRetries } from './fixtures/iam-retries.js';
 
 import {
   createCanonicalJsonSha256Id,
@@ -867,6 +868,35 @@ describe('AWS single-node runtime instance profile safe deletion', () => {
       expect(deleteInstanceProfile).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('waits for profile deletion to propagate without repeating delete', async () => {
+    const fixture = makeFixture({ operation: 'destroy' });
+    const getInstanceProfile = jest.fn(async () => ({
+      InstanceProfile: makeInstanceProfile(fixture),
+    }));
+    const { resource, client } = makePorts(fixture, {
+      getInstanceProfile,
+      maxAttempts: 2,
+      waitForRetry: async () => {
+        getInstanceProfile.mockRejectedValueOnce(noSuchEntity());
+      },
+    });
+    await resource.executeAction(fixture.context);
+    const events = await captureIamRetries(async () => {
+      await expect(resource.verifySettlement(fixture.context)).resolves.toEqual(
+        { status: 'converged', binding: null },
+      );
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        resourceKey: 'runtime-identity',
+        phase: 'settle',
+        reason: 'pending',
+        outcome: 'retry',
+      }),
+    ]);
+    expect(client.deleteInstanceProfile).toHaveBeenCalledTimes(1);
+  });
 
   it('deletes only after zero roles and a bounded exact current-region usage fence', async () => {
     const fixture = makeFixture({ operation: 'destroy' });

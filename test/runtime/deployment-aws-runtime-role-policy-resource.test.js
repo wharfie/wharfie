@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { captureIamRetries } from './fixtures/iam-retries.js';
 
 import {
   createCanonicalJsonSha256Id,
@@ -852,6 +853,36 @@ describe('AWS single-node runtime role policy create and recovery', () => {
     expect(putRolePolicy).toHaveBeenCalledTimes(1);
   });
 
+  it('recovers an ambiguous put across list/get propagation without another write', async () => {
+    const fixture = makeFixture();
+    const { resource, client } = makePorts(fixture, {
+      maxAttempts: 2,
+      listRolePolicies: jest
+        .fn(async () => inlinePolicyListResponse(true))
+        .mockResolvedValueOnce(inlinePolicyListResponse(false)),
+      getRolePolicy: jest
+        .fn(async () => policyResponse(fixture))
+        .mockRejectedValueOnce(providerError('NoSuchEntity'))
+        .mockRejectedValueOnce(providerError('NoSuchEntity')),
+      putRolePolicy: jest.fn(async () => {
+        throw providerError('NetworkingError');
+      }),
+    });
+    const events = await captureIamRetries(() =>
+      resource.executeAction(fixture.context),
+    );
+    expect(events).toEqual([
+      expect.objectContaining({
+        resourceKey: 'runtime-role-policy',
+        phase: 'recover',
+        reason: 'transient',
+        outcome: 'retry',
+      }),
+    ]);
+    expect(client.putRolePolicy).toHaveBeenCalledTimes(1);
+    expect(client.getRolePolicy).toHaveBeenCalledTimes(3);
+  });
+
   it('returns not-converged after bounded missing readback', async () => {
     const fixture = makeFixture();
     const getRolePolicy = jest.fn(async (/** @type {AnyRecord} */ _input) => {
@@ -1193,6 +1224,26 @@ describe('AWS single-node runtime role policy authority and errors', () => {
     });
     expect(client.putRolePolicy).not.toHaveBeenCalled();
     expect(client.deleteRolePolicy).not.toHaveBeenCalled();
+  });
+
+  it('never writes through a missing parent or accepts a different RoleId on retry', async () => {
+    const fixture = makeFixture();
+    const { resource, client, waitForRetry } = makePorts(fixture, {
+      maxAttempts: 3,
+      getRole: jest
+        .fn(async () =>
+          roleResponse(fixture, { RoleId: OTHER_RUNTIME_ROLE_ID }),
+        )
+        .mockRejectedValueOnce(providerError('NoSuchEntity'))
+        .mockRejectedValueOnce(providerError('NoSuchEntity')),
+    });
+    await resource.executeAction(fixture.context);
+    await expect(resource.verifySettlement(fixture.context)).resolves.toEqual({
+      status: 'blocked',
+    });
+    expect(waitForRetry.mock.calls).toEqual([[1]]);
+    expect(client.getRolePolicy).not.toHaveBeenCalled();
+    expect(client.putRolePolicy).not.toHaveBeenCalled();
   });
 
   it('uses bounded pagination and retries a temporarily inconsistent list/get view', async () => {

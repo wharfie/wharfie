@@ -10,6 +10,7 @@ import {
   readAwsIamListPages,
   validateAwsIamTags,
 } from './deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from './deployment-aws-iam-retry.js';
 import { createAwsSingleNodeResourceObservationAuthority } from './deployment-aws-resource-observation-authority.js';
 import { validateAwsSingleNodeResourceObservation } from './deployment-aws-resource-observation.js';
 import {
@@ -152,12 +153,6 @@ function isNoSuchEntity(error) {
     isAwsIamErrorNamed(error, 'NoSuchEntity') ||
     isAwsIamErrorNamed(error, 'NoSuchEntityException')
   );
-}
-
-/** @param {number} attempt @returns {Promise<void>} */
-async function defaultWaitForRetry(attempt) {
-  const delay = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 30_000);
-  await new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 /** @param {unknown} authority @returns {Readonly<Record<string, any>>} */
@@ -518,36 +513,11 @@ export function createAwsSingleNodeRuntimeRolePolicyResourceObserver(options) {
     options.providerScope,
     'awsSingleNodeRuntimeRolePolicyResourceObserver providerScope',
   );
-  const maxAttempts = Object.hasOwn(options, 'maxAttempts')
-    ? options.maxAttempts
-    : AWS_SINGLE_NODE_RUNTIME_ROLE_POLICY_DEFAULT_MAX_ATTEMPTS;
-  if (
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1 ||
-    maxAttempts > AWS_SINGLE_NODE_RUNTIME_ROLE_POLICY_MAX_ATTEMPTS
-  ) {
-    throw new TypeError(
-      `awsSingleNodeRuntimeRolePolicyResourceObserver maxAttempts must be an integer from 1 through ${AWS_SINGLE_NODE_RUNTIME_ROLE_POLICY_MAX_ATTEMPTS}.`,
-    );
-  }
-  const waitForRetry = Object.hasOwn(options, 'waitForRetry')
-    ? options.waitForRetry
-    : defaultWaitForRetry;
-  if (typeof waitForRetry !== 'function') {
-    throw new TypeError(
-      'awsSingleNodeRuntimeRolePolicyResourceObserver waitForRetry must be a function.',
-    );
-  }
-
-  /** @param {number} attempt @returns {Promise<boolean>} */
-  async function wait(attempt) {
-    try {
-      await waitForRetry(attempt);
-      return true;
-    } catch {
-      return false;
-    }
-  }
+  const readWithRetry = createAwsIamReadPolicy(
+    options,
+    RESOURCE_KEY,
+    'awsSingleNodeRuntimeRolePolicyResourceObserver',
+  );
 
   /** @param {'listRoleTags'|'listRolePolicies'|'listAttachedRolePolicies'} method @param {string} itemKey @param {Readonly<Record<string, any>>} baseRequest @param {(items: unknown[]) => ReadonlyArray<unknown>} decodeItems @returns {Promise<Readonly<Record<string, any>>>} */
   async function readList(method, itemKey, baseRequest, decodeItems) {
@@ -777,47 +747,40 @@ export function createAwsSingleNodeRuntimeRolePolicyResourceObserver(options) {
       authority.currentAction?.action.action === 'create';
     const isUnboundNoAction =
       authority.binding === null && authority.currentAction === null;
-    let allAttemptsCleanAbsent = true;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const evidence = await observeAttempt(authority, dependencies);
-        if (evidence.state === 'parent-absent' || evidence.state === 'absent') {
-          if (attempt === maxAttempts) {
-            return !isCurrentCreate && allAttemptsCleanAbsent
-              ? absentObservation()
-              : unknownObservation();
-          }
-        } else if (evidence.state === 'present') {
-          allAttemptsCleanAbsent = false;
-          if (isUnboundNoAction || (isCurrentCreate && !evidence.desired)) {
-            return conflictObservation(dependencies.providerResourceId);
-          }
-          return verifiedObservation(
-            dependencies.providerResourceId,
-            evidence.observedDigest,
-          );
-        } else {
-          allAttemptsCleanAbsent = false;
-          throw new AwsIamEvidenceUnknownError();
-        }
-      } catch (error) {
-        allAttemptsCleanAbsent = false;
-        if (error instanceof AwsIamEvidenceConflictError) {
+    try {
+      const { value: evidence, clean } = await readWithRetry(
+        'observe',
+        () => observeAttempt(authority, dependencies),
+        (sample) =>
+          sample.state === 'parent-absent' || sample.state === 'absent',
+      );
+      if (evidence.state === 'parent-absent' || evidence.state === 'absent') {
+        return !isCurrentCreate && clean
+          ? absentObservation()
+          : unknownObservation();
+      } else if (evidence.state === 'present') {
+        if (isUnboundNoAction || (isCurrentCreate && !evidence.desired)) {
           return conflictObservation(dependencies.providerResourceId);
         }
-        if (
-          !(error instanceof AwsIamEvidenceUnknownError) &&
-          !(error instanceof AwsIamEvidenceTransientError)
-        ) {
-          throw error;
-        }
-        if (attempt === maxAttempts) return unknownObservation();
+        return verifiedObservation(
+          dependencies.providerResourceId,
+          evidence.observedDigest,
+        );
+      } else {
+        throw new AwsIamEvidenceUnknownError();
       }
-      if (attempt < maxAttempts && !(await wait(attempt))) {
-        return unknownObservation();
+    } catch (error) {
+      if (error instanceof AwsIamEvidenceConflictError) {
+        return conflictObservation(dependencies.providerResourceId);
       }
+      if (
+        !(error instanceof AwsIamEvidenceUnknownError) &&
+        !(error instanceof AwsIamEvidenceTransientError)
+      ) {
+        throw error;
+      }
+      return unknownObservation();
     }
-    return unknownObservation();
   }
 
   return Object.freeze({ observe });

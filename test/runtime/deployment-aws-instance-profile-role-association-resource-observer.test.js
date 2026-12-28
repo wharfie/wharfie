@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { captureIamRetries } from './fixtures/iam-retries.js';
 
 import { compareCanonicalStrings } from '../../src/core/runtime/canonical-order.js';
 import {
@@ -884,9 +885,29 @@ describe('AWS single-node instance-profile/role association resource observer', 
       })),
     });
 
-    await expect(
-      observerFor(fixture, client).observe(fixture.authority),
-    ).resolves.toEqual(expectedObservation('unknown', 'unknown', null, null));
+    const events = await captureIamRetries(async () => {
+      await expect(
+        observerFor(fixture, client, { maxAttempts: 2 }).observe(
+          fixture.authority,
+        ),
+      ).resolves.toEqual(expectedObservation('unknown', 'unknown', null, null));
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        resourceKey: 'runtime-identity-role-association',
+        phase: 'observe',
+        reason: 'transient',
+        outcome: 'retry',
+        attempt: 1,
+      }),
+      expect.objectContaining({
+        reason: 'transient',
+        outcome: 'limit',
+        attempt: 2,
+        delayMs: 0,
+      }),
+    ]);
+    expect(client.listInstanceProfilesForRole).toHaveBeenCalledTimes(2);
   });
 
   it('treats repeated complete role-endpoint loss plus empty profile membership as absence', async () => {

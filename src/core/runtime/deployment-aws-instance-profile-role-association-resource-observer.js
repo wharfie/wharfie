@@ -13,6 +13,7 @@ import {
   readAwsIamListPages,
   validateAwsIamTags,
 } from './deployment-aws-iam-evidence.js';
+import { createAwsIamReadPolicy } from './deployment-aws-iam-retry.js';
 import {
   AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS,
   AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS,
@@ -182,12 +183,6 @@ function noSuchEntity(error) {
     isAwsIamErrorNamed(error, 'NoSuchEntity') ||
     isAwsIamErrorNamed(error, 'NoSuchEntityException')
   );
-}
-
-/** @param {number} attempt @returns {Promise<void>} */
-async function defaultWaitForRetry(attempt) {
-  const delay = Math.min(2000 * 2 ** Math.max(0, attempt - 1), 30_000);
-  await new Promise((resolve) => setTimeout(resolve, delay));
 }
 
 /** @param {unknown} authority @returns {Readonly<Record<string, any>>} */
@@ -601,36 +596,11 @@ export function createAwsSingleNodeInstanceProfileRoleAssociationResourceObserve
     options.providerScope,
     'awsSingleNodeInstanceProfileRoleAssociationResourceObserver providerScope',
   );
-  const maxAttempts = Object.hasOwn(options, 'maxAttempts')
-    ? options.maxAttempts
-    : AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_DEFAULT_MAX_ATTEMPTS;
-  if (
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1 ||
-    maxAttempts > AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS
-  ) {
-    throw new TypeError(
-      `awsSingleNodeInstanceProfileRoleAssociationResourceObserver maxAttempts must be an integer from 1 through ${AWS_SINGLE_NODE_INSTANCE_PROFILE_ROLE_ASSOCIATION_MAX_ATTEMPTS}.`,
-    );
-  }
-  const waitForRetry = Object.hasOwn(options, 'waitForRetry')
-    ? options.waitForRetry
-    : defaultWaitForRetry;
-  if (typeof waitForRetry !== 'function') {
-    throw new TypeError(
-      'awsSingleNodeInstanceProfileRoleAssociationResourceObserver waitForRetry must be a function.',
-    );
-  }
-
-  /** @param {number} attempt @returns {Promise<boolean>} */
-  async function wait(attempt) {
-    try {
-      await waitForRetry(attempt);
-      return true;
-    } catch {
-      return false;
-    }
-  }
+  const readWithRetry = createAwsIamReadPolicy(
+    options,
+    RESOURCE_KEY,
+    'awsSingleNodeInstanceProfileRoleAssociationResourceObserver',
+  );
 
   /**
    * Read a complete bounded IAM Marker list. A first-page endpoint NotFound
@@ -1048,50 +1018,42 @@ export function createAwsSingleNodeInstanceProfileRoleAssociationResourceObserve
       authority.currentAction?.action.action === 'create';
     const isUnboundNoAction =
       authority.binding === null && authority.currentAction === null;
-    let allAttemptsCleanAbsent = true;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const evidence = await observeAttempt(authority, endpoints);
-        if (evidence.state === 'present') {
-          allAttemptsCleanAbsent = false;
-          if (
-            isUnboundNoAction ||
-            (isCurrentCreate && !evidence.dependenciesDesired)
-          ) {
-            return conflictObservation(endpoints.providerResourceId);
-          }
-          return verifiedObservation(
-            endpoints.providerResourceId,
-            endpoints.expectedDigest,
-          );
-        }
-        if (evidence.state !== 'absent') {
-          allAttemptsCleanAbsent = false;
-          throw new AwsIamEvidenceUnknownError();
-        }
-        if (attempt === maxAttempts) {
-          return !isCurrentCreate && allAttemptsCleanAbsent
-            ? absentObservation()
-            : unknownObservation();
-        }
-      } catch (error) {
-        allAttemptsCleanAbsent = false;
-        if (error instanceof AwsIamEvidenceConflictError) {
+    try {
+      const { value: evidence, clean } = await readWithRetry(
+        'observe',
+        () => observeAttempt(authority, endpoints),
+        (sample) => sample.state === 'absent',
+      );
+      if (evidence.state === 'present') {
+        if (
+          isUnboundNoAction ||
+          (isCurrentCreate && !evidence.dependenciesDesired)
+        ) {
           return conflictObservation(endpoints.providerResourceId);
         }
-        if (
-          !(error instanceof AwsIamEvidenceUnknownError) &&
-          !(error instanceof AwsIamEvidenceTransientError)
-        ) {
-          throw error;
-        }
-        if (attempt === maxAttempts) return unknownObservation();
+        return verifiedObservation(
+          endpoints.providerResourceId,
+          endpoints.expectedDigest,
+        );
       }
-      if (attempt < maxAttempts && !(await wait(attempt))) {
-        return unknownObservation();
+      if (evidence.state !== 'absent') {
+        throw new AwsIamEvidenceUnknownError();
       }
+      return !isCurrentCreate && clean
+        ? absentObservation()
+        : unknownObservation();
+    } catch (error) {
+      if (error instanceof AwsIamEvidenceConflictError) {
+        return conflictObservation(endpoints.providerResourceId);
+      }
+      if (
+        !(error instanceof AwsIamEvidenceUnknownError) &&
+        !(error instanceof AwsIamEvidenceTransientError)
+      ) {
+        throw error;
+      }
+      return unknownObservation();
     }
-    return unknownObservation();
   }
 
   return Object.freeze({ observe });

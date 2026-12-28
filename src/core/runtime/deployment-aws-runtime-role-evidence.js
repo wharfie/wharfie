@@ -3,6 +3,8 @@
 import { sortCanonicalJsonValue } from './canonical-order.js';
 import { sha256Base64Url } from './content-id.js';
 import {
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS,
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS,
   AwsIamEvidenceConflictError,
   AwsIamEvidenceUnknownError,
   decodeAwsIamJsonDocument,
@@ -16,8 +18,10 @@ import {
   createAwsSingleNodeRuntimeIdentityTags,
 } from './deployment-aws-runtime-identity-contract.js';
 
-export const AWS_SINGLE_NODE_RUNTIME_ROLE_DEFAULT_MAX_ATTEMPTS = 3;
-export const AWS_SINGLE_NODE_RUNTIME_ROLE_MAX_ATTEMPTS = 10;
+export const AWS_SINGLE_NODE_RUNTIME_ROLE_DEFAULT_MAX_ATTEMPTS =
+  AWS_IAM_EVIDENCE_DEFAULT_MAX_ATTEMPTS;
+export const AWS_SINGLE_NODE_RUNTIME_ROLE_MAX_ATTEMPTS =
+  AWS_IAM_EVIDENCE_MAX_ATTEMPTS;
 
 const IAM_NAME_PATTERN = /^[\w+=,.@-]{1,128}$/u;
 const ROLE_EVIDENCE_AUTHORITY_KEYS = new Set([

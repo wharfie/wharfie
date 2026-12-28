@@ -638,6 +638,35 @@ random ownership nonce. External references, when a later contract admits
 them, are verify-only and carry no manufactured ownership. Names and tags by
 themselves do not authorize update or deletion.
 
+### Runtime IAM propagation uses one read policy
+
+The runtime role, inline policy, instance profile and role/profile association
+share `deployment-aws-iam-retry.js`. Each observation, post-mutation recovery
+read and settlement check gets its own window of **three complete samples**
+by default, including the first. The assembled provider accepts 2–10 attempts;
+individual resource ports also accept 1. Wait 2 seconds after the first
+inconclusive sample, then double up to 30 seconds per wait. There is no wait
+after the last sample: 6 seconds of scheduled delay by default, at most 180
+seconds per window, excluding provider I/O. Existing pagination limits apply
+to each sample.
+
+Retry incomplete evidence (including one-sided membership and policy views),
+unreadable evidence and pending state. A conflict such as an immutable ID
+mismatch stops the read immediately. An observer can report absence only
+where its binding rules allow it and the entire window was clean. A failed
+wait or unresolved read cannot establish ownership. The pre-mutation check
+is single-shot: propagation disagreement defers to settlement without a
+write. The retry loop never issues or replays a mutation.
+
+Set `NODE_DEBUG=wharfie-iam` for stderr diagnostics or subscribe to the Node
+diagnostics channel `wharfie.deployment.aws.iam.retry`. Events contain only
+the graph resource key, phase (`observe`, `recover`, `settle`), one-based
+attempt, maximum attempts, scheduled delay in milliseconds, reason (`pending`,
+`transient`, `unknown`) and outcome (`retry`, `limit`, `wait-failed`). `limit`
+marks the last inconclusive or negative sample; a full clean negative window
+can be expected during inspection. Provider responses, identifiers, credential
+values and raw errors are excluded.
+
 ### The managed artifact is one stable current object with bounded history authority
 
 The fixed artifact role owns exactly one incarnation-scoped S3 key:
