@@ -441,6 +441,31 @@ describe('LMDB holder lock across processes', () => {
     }
   }, 30_000);
 
+  test('names a holder whose executable name contains a space', async () => {
+    const dbRoot = join(await createStore(), 'lmdb');
+    const originalArgv = process.argv;
+    process.argv = [
+      process.execPath,
+      '/deployment/Example Worker',
+      'wharfie',
+      'recover',
+    ];
+    let held;
+    try {
+      held = tryAcquireLmdbHolderLock(dbRoot, {
+        exclusive: true,
+        readOnly: false,
+      });
+      expect(readLmdbHolderRecord(dbRoot)).toMatchObject({ pid: process.pid });
+      expect(() =>
+        tryAcquireLmdbHolderLock(dbRoot, { exclusive: false, readOnly: true }),
+      ).toThrow(`held by pid ${process.pid}`);
+    } finally {
+      held?.release();
+      process.argv = originalArgv;
+    }
+  }, 30_000);
+
   (process.geteuid?.() === 0 ? test : test.skip)(
     "root is refused on a user's store and changes nothing in it",
     async () => {

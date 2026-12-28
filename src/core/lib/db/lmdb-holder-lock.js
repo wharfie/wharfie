@@ -44,7 +44,8 @@ export const LMDB_HOLDER_RECORD_FILE = 'wharfie-holder.json';
 
 const SQLITE_BUSY = 5;
 const MAX_HOLDER_RECORD_BYTES = 1024;
-const RECORDED_COMMAND = /^[A-Za-z0-9._-]{1,160}( [a-z][a-z0-9-]{0,39}){0,2}$/;
+const RECORDED_COMMAND =
+  /^[A-Za-z0-9._-](?:[A-Za-z0-9._ -]{0,158}[A-Za-z0-9._-])?( [a-z][a-z0-9-]{0,39}){0,2}$/;
 const MAX_COMMAND_WORDS = 2;
 const COMMAND_WORD = /^[a-z][a-z0-9-]{0,39}$/;
 
