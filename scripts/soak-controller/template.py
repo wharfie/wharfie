@@ -193,10 +193,12 @@ timeout 3600 bash /opt/wharfie-soak/ops/bootstrap.sh
                 'Input': {'Fn::Sub': '{"InstanceIds":["${Controller}"],"Force":true}'},
                 'RetryPolicy': {'MaximumEventAgeInSeconds': 3600, 'MaximumRetryAttempts': 3}}}},
     }
+    # A 32-byte digest has two zero pad bits in the final base64url digit.
+    deployment_id = r'wsnd1_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]'
     return {'AWSTemplateFormatVersion': '2010-09-09',
         'Description': 'Exact bounded Wharfie soak campaign ' + campaign,
         'Parameters': {'GuestDeploymentIds': {'Type': 'String', 'Default': 'UNAUTHORIZED',
-            'AllowedPattern': r'UNAUTHORIZED|wsnd1_[A-Za-z0-9_-]{43}(,wsnd1_[A-Za-z0-9_-]{43})?'}},
+            'AllowedPattern': f'UNAUTHORIZED|{deployment_id}(,{deployment_id})?'}},
         'Conditions': {'GuestAuthorized': {'Fn::Not': [{'Fn::Equals': [
             {'Ref': 'GuestDeploymentIds'}, 'UNAUTHORIZED']}] }},
         'Resources': resources,

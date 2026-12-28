@@ -412,7 +412,7 @@ export function liveDeploymentFailureDiagnostic(phase, durationMs, error) {
         ? diagnostic.signal
         : null,
     timedOut: diagnostic.timedOut === true,
-    aborted: diagnostic.aborted === true,
+    aborted: diagnostic.aborted === true || error?.name === 'AbortError',
     outputLimitExceeded: diagnostic.outputLimitExceeded === true,
     ...(LIVE_DEPLOYMENT_ACTIVATION_FAULT_CODES.includes(
       diagnostic.activationFaultCode,

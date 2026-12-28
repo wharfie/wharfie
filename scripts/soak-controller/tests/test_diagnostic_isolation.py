@@ -139,6 +139,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
 
     def operator_fixture(self, diagnostics):
         operator = ops.Operator.__new__(ops.Operator)
+        operator.ownership = {'guestDeploymentIds': []}
         operator.root, operator.config = self.root, {**self.config, 'operationsFiles': {
             name: ops.sha256(ops.HERE / name) for name in [
                 *template.RUNTIME_FILES, 'wharfie-soak.service', 'policy.py', 'template.py', 'ops.py']}}
@@ -164,6 +165,11 @@ class DiagnosticIsolationTests(unittest.TestCase):
                 raise diagnostics
             return diagnostics
         def aws(service, action, request, **options):
+            if action == 'list-objects-v2':
+                self.assertEqual(options['extra'], ('--no-paginate',))
+                keys = [key for key in self.client.objects if key.startswith(request['Prefix'])]
+                return {'KeyCount': len(keys[:1]), 'IsTruncated': len(keys) > 1,
+                        'Contents': [{'Key': key} for key in keys[:1]]}
             self.assertEqual((service, action), ('s3api', 'get-object'))
             if request['Key'] not in files:
                 # A corrupt downloaded diagnostic must not become evidence.
@@ -173,6 +179,251 @@ class DiagnosticIsolationTests(unittest.TestCase):
             return {}
         operator.remote_json, operator.aws = remote, Mock(side_effect=aws)
         return operator
+
+    def campaign_operator(self):
+        operator = self.operator_fixture(None)
+        def remote(suffix, optional=False):
+            data = self.client.objects.get('fixture-campaign/' + suffix)
+            if data is None:
+                if optional:
+                    return None
+                raise ops.AwsError('s3api', 'get-object', 254)
+            return json.loads(data)
+        original = operator.aws
+        def download(service, action, request, **options):
+            if action != 'get-object':
+                return original(service, action, request, **options)
+            self.assertEqual(service, 's3api')
+            Path(options['extra'][0]).write_bytes(self.client.objects[request['Key']])
+            return {}
+        operator.remote_json, operator.aws = remote, download
+        return operator
+
+    def refused_soak(self):
+        self.campaign.deadline = time.time() + 72 * 3600
+        with patch.object(self.campaign, 'invoke') as invoke:
+            result = self.campaign.run_one(self.label)
+        invoke.assert_not_called()
+        self.assertIs(result['neverLaunched'], True)
+        self.assertEqual(result['status'], 'failed')
+        self.assertNotIn('proofExported', result)
+        self.assertEqual(self.campaign.finish(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        return self.campaign_operator()
+
+    def test_prelaunch_refusal_survives_replay_and_allows_audited_teardown(self):
+        operator = self.refused_soak()
+        replay = supervisor.Campaign(self.config, self.campaign.evidence, None, creator=False)
+        with patch.object(replay, 'invoke') as invoke:
+            self.assertEqual(replay.run(), 0)
+            with self.assertRaisesRegex(RuntimeError, 'repair-requires-launched-run'):
+                replay.repair_cleanup(self.label)
+        replay.diagnostic_thread.join(2)
+        invoke.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        self.assertEqual(ops.read_json(self.root / 'collection.json')['files'], [])
+        self.assertEqual(replay.state['status'], 'failed')
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=set())
+
+    def test_credential_refusal_still_collects_and_audits_the_launched_rehearsal(self):
+        self.config.update(controllerIpv4='192.0.2.15', sourceCommit='b' * 40)
+        label = 'rehearsal-aws'
+        run_dir = supervisor.safe_relative_run(label)
+        run_dir.mkdir(parents=True)
+        for name, value in absence_files('aws').items():
+            supervisor.atomic_json(run_dir / name, value)
+        supervisor.atomic_json(run_dir / 'soak-progress.json', {'complete': True})
+        self.campaign.token_source = Mock(side_effect=TimeoutError('private failure'))
+        with patch.object(supervisor.subprocess, 'Popen') as popen:
+            self.assertEqual(self.campaign.run(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        popen.assert_not_called()
+        summary = self.campaign.state
+        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['runs'][label]['status'], 'passed')
+        self.assertIs(summary['runs']['rehearsal-hetzner']['neverLaunched'], True)
+        self.assertNotIn('private failure', json.dumps(summary))
+        operator = self.campaign_operator()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
+        (self.root / 'collected' / label / 'retirement.json').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'independent-guest-audit-not-absent'):
+            operator.teardown()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
+
+    def test_any_local_approval_entry_contradicts_a_prelaunch_refusal(self):
+        operator = self.refused_soak()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        receipt = self.root / (self.label + '-approval.json')
+        for data in (b'{"campaignId":"fixture-campaign"}', b'{', None):
+            with self.subTest(data=data):
+                if data is None:
+                    receipt.symlink_to(self.root / 'missing')
+                else:
+                    receipt.write_bytes(data)
+                for action in (operator.collect, operator.teardown):
+                    with self.assertRaisesRegex(RuntimeError, 'invalid-never-launched-evidence'):
+                        action()
+                receipt.unlink()
+        operator.delete_controller.assert_not_called()
+
+    def test_never_launched_aws_rehearsal_refuses_pending_or_authorized_ownership(self):
+        supervisor.request_stop('signal-SIGTERM', 15)
+        self.assertEqual(self.campaign.run(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        self.assertTrue(self.campaign.state['runs']['rehearsal-aws']['neverLaunched'])
+        operator = self.campaign_operator()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        for field in ('guestDeploymentIds', 'pendingGuestDeploymentIds'):
+            with self.subTest(field=field):
+                operator.ownership = {'guestDeploymentIds': [], field: ['wsnd1_' + 'A' * 43]}
+                for action in (operator.collect, operator.teardown):
+                    with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
+                        action()
+        operator.delete_controller.assert_not_called()
+
+    def test_never_launched_soak_refuses_unattributed_ids_even_without_approval(self):
+        operator = self.refused_soak()
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        for field in ('guestDeploymentIds', 'pendingGuestDeploymentIds'):
+            for ids in (['wsnd1_' + 'A' * 43], ['wsnd1_' + 'B' * 43], None, 'invalid'):
+                with self.subTest(field=field, ids=ids):
+                    operator.ownership = {'guestDeploymentIds': [], field: ids}
+                    for action in (operator.collect, operator.teardown):
+                        with self.assertRaises(ops.Refusal):
+                            action()
+        operator.delete_controller.assert_not_called()
+
+    def refused_soak_after_rehearsal(self):
+        label = 'rehearsal-aws'
+        directory = supervisor.safe_relative_run(label)
+        directory.mkdir(parents=True)
+        files = absence_files('aws')
+        for name, value in files.items():
+            supervisor.atomic_json(directory / name, value)
+        supervisor.atomic_json(directory / 'soak-progress.json', {'complete': True})
+        self.assertEqual(self.campaign.run_one(label)['status'], 'passed')
+        operator = self.refused_soak()
+        rehearsal = files['run.json']['deploymentInstanceId']
+        return operator, rehearsal
+
+    def test_refused_soak_allows_only_the_hash_listed_aws_rehearsal_id(self):
+        operator, rehearsal = self.refused_soak_after_rehearsal()
+        other = 'wsnd1_' + 'A' * 42 + 'E'
+        matching = {'guestDeploymentIds': [rehearsal], 'pendingGuestDeploymentIds': [rehearsal]}
+        operator.ownership = matching
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids={rehearsal})
+        operator.delete_controller.reset_mock()
+        for field in matching:
+            for ids in ([other], [rehearsal, other], [rehearsal, rehearsal]):
+                with self.subTest(field=field, ids=ids):
+                    operator.ownership = {**matching, field: ids}
+                    for action in (operator.collect, operator.teardown):
+                        with self.assertRaises(ops.Refusal):
+                            action()
+        # A matching file left by the previous collection is no authority.
+        operator.ownership = matching
+        key = 'fixture-campaign/runs/rehearsal-aws/export.json'
+        export = json.loads(self.client.objects[key])
+        export['files'] = [item for item in export['files'] if not item['key'].endswith('/retirement.json')]
+        self.client.objects[key] = json.dumps(export).encode()
+        with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
+            operator.collect()
+        operator.delete_controller.assert_not_called()
+
+    def deletion_fixture(self, operator):
+        """Exercise the real deletion gate, stopping at the first fake delete request."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        del operator.delete_controller
+        operator.ownership.update(stackId='fixture-stack', outputs={}, controllerVolumeIds=['vol-test'])
+        original = operator.aws
+        def aws(service, action, request, **options):
+            if (service, action) == ('cloudformation', 'delete-stack'):
+                raise RuntimeError('fixture-delete-dispatched')
+            return original(service, action, request, **options)
+        operator.aws = Mock(side_effect=aws)
+
+    def stack_with_ids(self, *values):
+        return {'StackStatus': 'UPDATE_COMPLETE', 'Parameters': [
+            {'ParameterKey': 'GuestDeploymentIds', 'ParameterValue': value} for value in values]}
+
+    def test_never_launched_rehearsal_reconciles_stack_even_with_empty_local_ids(self):
+        supervisor.request_stop('signal-SIGTERM', 15)
+        self.assertEqual(self.campaign.run(), 0)
+        self.campaign.diagnostic_thread.join(2)
+        operator = self.campaign_operator()
+        self.deletion_fixture(operator)
+        empty = self.stack_with_ids('UNAUTHORIZED')
+        authorized = self.stack_with_ids('wsnd1_' + 'A' * 43)
+        for stacks in ([authorized], [empty, authorized], [self.stack_with_ids()],
+                       [self.stack_with_ids('UNAUTHORIZED', 'UNAUTHORIZED')],
+                       [self.stack_with_ids('wsnd1_' + 'B' * 43)], [self.stack_with_ids(None)]):
+            with self.subTest(stacks=stacks):
+                operator.stack = Mock(side_effect=stacks)
+                with self.assertRaises(ops.Refusal):
+                    operator.teardown()
+                self.assertFalse(any(call.args[1] == 'delete-stack' for call in operator.aws.call_args_list))
+        operator.stack = Mock(return_value=empty)
+        with self.assertRaisesRegex(RuntimeError, 'fixture-delete-dispatched'):
+            operator.teardown()
+
+    def test_never_launched_soak_checks_stack_against_retired_rehearsal_at_delete(self):
+        operator, rehearsal = self.refused_soak_after_rehearsal()
+        self.deletion_fixture(operator)
+        other = 'wsnd1_' + 'A' * 42 + 'E'
+        matching = self.stack_with_ids(rehearsal)
+        for value in (other, rehearsal + ',' + other):
+            with self.subTest(value=value):
+                operator.stack = Mock(side_effect=[matching, self.stack_with_ids(value)])
+                with self.assertRaisesRegex(ops.Refusal, 'conflicting-never-launched-evidence'):
+                    operator.teardown()
+                self.assertFalse(any(call.args[1] == 'delete-stack' for call in operator.aws.call_args_list))
+        operator.stack = Mock(return_value=matching)
+        with self.assertRaisesRegex(RuntimeError, 'fixture-delete-dispatched'):
+            operator.teardown()
+
+    def test_missing_export_needs_exact_uncontradicted_prelaunch_evidence(self):
+        operator = self.refused_soak()
+        key = 'fixture-campaign/supervisor.json'
+        original = self.client.objects[key]
+        for change in (None, {'neverLaunched': 1}, {'provider': 'hetzner'}, {'label': 'rehearsal-aws'},
+                       {'status': 'passed'}, {'proofExported': True}, {'observerExitCode': 1},
+                       {'manualInventoryRequired': True}, {'failureReason': 'outcome-not-saved'}):
+            with self.subTest(change=change):
+                summary = json.loads(original)
+                outcome = summary['runs'][self.label]
+                if change is None:
+                    outcome.pop('neverLaunched')
+                else:
+                    outcome.update(change)
+                self.client.objects[key] = json.dumps(summary).encode()
+                with self.assertRaises((ops.Refusal, ops.AwsError)):
+                    operator.collect()
+                self.assertFalse((self.root / 'collection.json').exists())
+        self.client.objects[key] = original
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        for conflict in ('runs/soak-aws/recovery.tar.gz', 'gates/soak-aws/request.json'):
+            self.client.objects['fixture-campaign/' + conflict] = b'{}'
+            for action in (operator.collect, operator.teardown):
+                with self.assertRaisesRegex(RuntimeError, 'conflicting-never-launched-evidence'):
+                    action()
+            del self.client.objects['fixture-campaign/' + conflict]
+        operator.aws = Mock(return_value={})
+        with self.assertRaisesRegex(RuntimeError, 'conflicting-never-launched-evidence'):
+            operator.teardown()
+        operator.delete_controller.assert_not_called()
 
     def test_missing_failed_or_foreign_optional_diagnostics_do_not_block_collect_or_teardown(self):
         for diagnostics in (None, OSError('fixture-download-failure'), {'campaignId': 'foreign'}):
@@ -187,7 +438,7 @@ class DiagnosticIsolationTests(unittest.TestCase):
                 self.assertEqual(collection['optionalDiagnosticsUnavailable'],
                     ['soak-aws/diagnostics.tar.gz', 'supervisor-diagnostics.json'])
                 self.assertFalse((self.root / 'collected/soak-aws/diagnostics.tar.gz').exists())
-                operator.delete_controller.assert_called_once_with()
+                operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
 
     def test_present_valid_health_diagnostics_are_hashed(self):
         operator = self.operator_fixture({'campaignId': 'fixture-campaign', 'diskAvailableBytes': 1})

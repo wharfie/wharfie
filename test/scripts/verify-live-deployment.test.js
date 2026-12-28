@@ -1536,6 +1536,26 @@ describe('resumable bounded soak orchestration', () => {
     expect(setup.lockIds[0]).toBe(setup.lockIds[1]);
   });
 
+  test('cancellation between observations reports the abort and cleans up', async () => {
+    const controller = new AbortController();
+    const setup = soakFixture();
+    setup.ports.wait = async (/** @type {any[]} */ ...[, , options]) => {
+      controller.abort();
+      options.signal.throwIfAborted();
+    };
+    const result = await runLiveDeploymentAcceptance(
+      { ...setup.options, step: false, signal: controller.signal },
+      setup.ports,
+    );
+    expect(result).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'soak-wait', aborted: true },
+      cleanup: { status: 'absent' },
+      workspaceRemoved: true,
+    });
+    expect(setup.events).toContain('audit');
+  });
+
   test('cancellation during checkpoint save destroys instead of returning a retained host', async () => {
     const abortAfterTick = new AbortController();
     const setup = soakFixture({ abortAfterTick });

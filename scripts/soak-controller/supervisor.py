@@ -1,12 +1,15 @@
 #!/usr/bin/python3
 """Finite, restartable campaign supervisor. No IAM or controller-delete calls."""
+import base64
 import concurrent.futures
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import re
@@ -38,6 +41,7 @@ STOP_RECORD = None
 STOP_RECORD_FAILED = False
 # Cleanup attempts per run across all activations; proof exports are separate.
 CLEANUP_ATTEMPTS = 3
+CLEANUP_RESERVE = 2400
 REPORT_NAMES = (
     'run.json', 'report.json', 'cleanup-report.json', 'retirement.json',
     'failure.json', 'soak-progress.json', 'soak.json', 'preview.json',
@@ -46,11 +50,13 @@ REPORT_NAMES = (
 )
 SOAK_HOURS = (48, 72)
 LABELS = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner')
-# Observation exports retried after a failure, and the first backoff in seconds.
+# Observation and intermediate summary exports share a retry budget.
 # No retry starts once EXPORT_RETRY_ALLOWANCE has passed since the first attempt.
 EXPORT_ATTEMPTS = 4
 EXPORT_BACKOFF = 15
 EXPORT_RETRY_ALLOWANCE = 600
+MAX_POLL_FAILURES = 10
+MAX_POLL_FAILURE_SECONDS = 900
 # A resumed observation, including the final one and the runner's teardown, may
 # use this budget. Its child limit is also capped at the campaign deadline, so a
 # full soak must end early enough for that budget, five minutes of scheduling
@@ -81,6 +87,11 @@ def request_stop(cause, signum=None):
     with STOP_LOCK:
         first = STOP_REASON is None
         if first:
+            # A handler may already have run while its watcher is still asleep.
+            # In particular, do not let the build deadline win that race.
+            if FIRST_SIGNAL is not None:
+                signum = int(FIRST_SIGNAL)
+                cause = SIGNAL_CAUSES.get(signum, 'signal')
             STOP_REASON = {'cause': cause, 'signal': signum, 'at': time.time(),
                            'monotonicAt': time.monotonic()}
     # Launches are inhibited before the record's I/O, which may be slow.
@@ -154,6 +165,21 @@ def consume_creator_token(spec):
     except OSError:
         pass
     return True
+
+
+@contextmanager
+def service_lock():
+    """Serialize the entire claim and campaign, including cleanup-only starts.
+
+    Lock the existing state directory itself: a full disk must not prevent
+    reaching the in-boot latch and consuming the creator token.
+    """
+    descriptor = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def startup_creator(spec):
@@ -272,6 +298,12 @@ def consume_signal():
     request_stop(SIGNAL_CAUSES.get(signum, 'signal'), None if signum is None else int(signum))
 
 
+def reconcile_pending_signal():
+    # The main thread can reach conclusion before the self-pipe watcher runs.
+    if FIRST_SIGNAL is not None and STOP_REASON is None:
+        request_stop(stop_cause(), int(FIRST_SIGNAL))
+
+
 def install_signal_handlers():
     """A self-pipe and one watcher thread turn signals into a fixed stop cause."""
     global SIGNAL_PIPE
@@ -297,23 +329,44 @@ def install_signal_handlers():
 
 class CampaignStopped(RuntimeError):
     """A campaign stop or deadline ended a run; `cause` is a fixed string."""
-    def __init__(self, message, cause):
+    def __init__(self, message, cause, before_spawn=False):
         super().__init__(message)
         self.cause = cause
+        self.before_spawn = before_spawn
+
+
+class LaunchCredentialsUnavailable(RuntimeError):
+    """A Hetzner lookup failed before the initial Popen was attempted."""
 
 
 class CampaignTimeRefused(RuntimeError):
     """The remaining campaign time cannot hold a full soak and its final teardown."""
 
 
-def read_json(path):
+class CleanupDeferred(RuntimeError):
+    """The external stop reserve was reached before a cleanup spawn."""
+
+
+class GateTransferFailed(RuntimeError):
+    """A transient S3 fault during request publication or approval polling."""
+
+
+def evidence_bytes(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON:
         raise RuntimeError('invalid-evidence-file')
-    return json.loads(path.read_bytes())
+    with path.open('rb') as source:
+        data = source.read(MAX_JSON + 1)
+    if len(data) > MAX_JSON:
+        raise RuntimeError('invalid-evidence-file')
+    return data
 
 
-def atomic_json(path, value):
+def read_json(path):
+    return json.loads(evidence_bytes(path))
+
+
+def atomic_json(path, value, *, can_publish=None):
     data = json.dumps(value, separators=(',', ':'), sort_keys=True).encode()
     if len(data) > MAX_JSON:
         raise RuntimeError('evidence-limit')
@@ -323,12 +376,17 @@ def atomic_json(path, value):
         target.write(data)
         target.flush()
         os.fsync(target.fileno())
+    # A blocking fsync must not turn an on-time gate read into a late grant.
+    if can_publish is not None and not can_publish():
+        temporary.unlink()
+        return False
     os.replace(temporary, path)
     descriptor = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+    return True
 
 
 def safe_relative_run(label):
@@ -383,6 +441,60 @@ def workspace_removed(run_dir):
     return False
 
 
+def run_state_id(run):
+    """Runner createCanonicalJsonSha256Id for persisted v1 run authority.
+
+    JSON.stringify emits array-index keys first, then the other keys in the
+    runner's UTF-16 sort order. Run numbers are integer sizes, versions and
+    millisecond times. Reject unsupported numbers rather than round authority.
+    """
+    def order(key):
+        if re.fullmatch(r'0|[1-9][0-9]{0,9}', key) and int(key) < 2**32 - 1:
+            return (0, int(key))
+        return (1, key.encode('utf-16-be'))
+
+    def canonical(value):
+        if isinstance(value, dict):
+            return {key: canonical(value[key]) for key in sorted(value, key=order)}
+        if isinstance(value, list):
+            return [canonical(item) for item in value]
+        if isinstance(value, float) or (type(value) is int and abs(value) >= 2**53):
+            raise ValueError('unsupported-run-number')
+        return value
+
+    payload = json.dumps(canonical(run), separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    digest = hashlib.sha256(b'wharfie:live-deployment-run:v1\0' + payload).digest()
+    return 'wlrs1_' + base64.urlsafe_b64encode(digest).rstrip(b'=').decode('ascii')
+
+
+def bound_retirement(run, retirement):
+    """Match the runner's complete retirementBinding, including pre-apply runs."""
+    if retirement.get('format') != 'wharfie.live-deployment.retirement.v1':
+        return False
+    try:
+        expected = {key: run[key] for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider')}
+        expected['runStateId'] = run_state_id(run)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
+    return (isinstance(run['runId'], str) and bool(run['runId'])
+            and run['deploymentId'] == 'acceptance-' + run['runId']
+            and retirement.get('binding') == expected)
+
+
+def valid_deployment_id(value):
+    """Match the runner's canonical, unpadded base64url spelling of 32 bytes."""
+    if not isinstance(value, str) or not re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', value):
+        return False
+    encoded = value[len('wsnd1_'):]
+    raw = base64.urlsafe_b64decode(encoded + '=')
+    return len(raw) == 32 and base64.urlsafe_b64encode(raw).decode('ascii') == encoded + '='
+
+
+def valid_policy_ids(ids):
+    return (isinstance(ids, list) and 1 <= len(ids) <= 2
+            and all(valid_deployment_id(value) for value in ids) and len(set(ids)) == len(ids))
+
+
 def verified_absence(run_dir, report):
     """A lost workspace and a status string cannot supersede a missing journal."""
     if (not isinstance(report, dict) or not isinstance(report.get('cleanup'), dict)
@@ -395,7 +507,6 @@ def verified_absence(run_dir, report):
         return False
     if not isinstance(run, dict) or not isinstance(retirement, dict) or run_dir.name not in LABELS:
         return False
-    binding = retirement.get('binding')
     cleanup = report['cleanup']
     provider = run_dir.name.split('-')[-1]
     roles = (('instance', 'rootVolume', 'securityGroup') if provider == 'aws'
@@ -414,12 +525,8 @@ def verified_absence(run_dir, report):
                 return False
         if len({entry['role'] for entry in entries}) != len(roles):
             return False
-    return (run.get('applyAttempted') is True and isinstance(binding, dict)
-            and retirement.get('format') == 'wharfie.live-deployment.retirement.v1'
-            and all(isinstance(run.get(key), str) and run[key] and run[key] == binding.get(key)
-                    for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider'))
-            and run['deploymentId'] == 'acceptance-' + run['runId']
-            and re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', run['deploymentInstanceId']) is not None
+    return (run.get('applyAttempted') is True and bound_retirement(run, retirement)
+            and valid_deployment_id(run['deploymentInstanceId'])
             and run['provider'] == report.get('provider') == cleanup.get('provider') == provider
             and cleanup.get('deploymentInstanceId') == run['deploymentInstanceId']
             and cleanup.get('kind') == 'wharfie.live-deployment.cleanup'
@@ -472,17 +579,12 @@ def never_created_evidence(provider, run, report, retirement, cleanup):
         return False
     if not all(isinstance(value, dict) for value in (run, report, retirement, cleanup)):
         return False
-    binding = retirement.get('binding')
     phases = report.get('phases')
     failure = report.get('failure')
-    run_id = run.get('runId')
     return (run.get('applyAttempted') is False
             and run.get('deploymentInstanceId') is None
-            and isinstance(run_id, str) and len(run_id) > 0
-            and isinstance(binding, dict)
-            and binding.get('provider') == run.get('provider') == report.get('provider') == provider
-            and binding.get('runId') == run_id
-            and binding.get('deploymentInstanceId') is None
+            and bound_retirement(run, retirement)
+            and run.get('provider') == report.get('provider') == provider
             and retirement.get('cleanup') == {'status': 'not-created'}
             and report.get('status') == 'failed'
             and isinstance(failure, dict) and failure.get('phase') in PRE_APPLY_PHASES
@@ -511,6 +613,28 @@ def cleanup_settled(outcome):
     """Guest cleanup is finished: verified absent, or proven never created."""
     return (not outcome.get('manualInventoryRequired')
             and (outcome.get('cleanupVerifiedAbsent') is True or outcome.get('neverCreated') is True))
+
+
+def never_launched_evidence(label, outcome):
+    """Exact supervisor refusal, not a conclusion drawn from missing files.
+
+    No observer, cleanup or export fields can coexist with this disposition.
+    Only the initial launch path can write it, never replay or repair.
+    """
+    if (label not in LABELS or outcome.get('neverLaunched') is not True
+            or outcome.get('label') != label or outcome.get('provider') != label.split('-')[-1]
+            or outcome.get('status') != 'failed'):
+        return False
+    fields = {'label', 'provider', 'status', 'neverLaunched', 'failureType'}
+    if outcome.get('failureType') == 'CampaignStopped':
+        return (set(outcome) == fields | {'stopReason'}
+                and outcome['stopReason'] in (*SIGNAL_CAUSES.values(), 'full-build-start-deadline',
+                                              'campaign-deadline', 'campaign-stop'))
+    if outcome.get('failureType') == 'CampaignTimeRefused':
+        return (set(outcome) == fields | {'failureReason'} and label.startswith('soak-')
+                and outcome['failureReason'] == 'insufficient-campaign-time-for-full-soak-and-final-teardown')
+    return (set(outcome) == fields and label.endswith('-hetzner')
+            and outcome['failureType'] == 'LaunchCredentialsUnavailable')
 
 
 def recovery_archive(run_dir, destination):
@@ -543,9 +667,41 @@ def recovery_archive(run_dir, destination):
     return {'files': len(paths), 'uncompressedBytes': total}
 
 
+def unique_approval_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise RuntimeError('ambiguous-gate-approval')
+    return result
+
+
+def valid_approval(campaign, gate, approval):
+    """Accept exactly the operator's approval for the pending request."""
+    keys = ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId', 'campaignId')
+    if (not isinstance(approval, dict)
+            or set(approval) != {*keys, 'controllerRole', 'approvedAt', 'policyDeploymentIds'}
+            or any(not isinstance(gate.get(key), str) or not gate[key] or approval[key] != gate[key]
+                   for key in keys)):
+        return False
+    ids = approval['policyDeploymentIds']
+    approved_at = approval['approvedAt']
+    return (gate['campaignId'] == campaign and approval['controllerRole'] == campaign + '-controller'
+            and type(approved_at) in (int, float) and math.isfinite(approved_at) and approved_at > 0
+            and valid_policy_ids(ids) and gate['deploymentInstanceId'] in ids)
+
+
 class Evidence:
-    def __init__(self, config, client):
+    def __init__(self, config, client, transport_errors=()):
         self.config, self.client = config, client
+        self.transport_errors = (TimeoutError, ConnectionError, *transport_errors)
+
+    def transient_error(self, error):
+        if isinstance(error, self.transport_errors):
+            return True
+        # S3 may still return a transient service error after SDK retries.
+        response = getattr(error, 'response', None)
+        return (isinstance(response, dict)
+                and (response.get('ResponseMetadata', {}).get('HTTPStatusCode') in (429, 500, 502, 503, 504)
+                     or response.get('Error', {}).get('Code') in ('RequestTimeout', 'SlowDown', 'Throttling')))
 
     def key(self, suffix):
         if '..' in suffix or suffix.startswith('/'):
@@ -562,24 +718,26 @@ class Evidence:
                 digest.update(chunk)
         expected = digest.hexdigest()
         with path.open('rb') as source:
-            self.client.put_object(Bucket=self.config['bucket'], Key=self.key(suffix),
-                                   Body=source, ContentLength=info.st_size,
-                                   ServerSideEncryption='AES256',
-                                   Metadata={'sha256': expected})
+            return self.put_verified(suffix, source, info.st_size, expected, limit)
+
+    def put_verified(self, suffix, source, size, expected, limit=MAX_JSON):
+        self.client.put_object(Bucket=self.config['bucket'], Key=self.key(suffix),
+                               Body=source, ContentLength=size, ServerSideEncryption='AES256',
+                               Metadata={'sha256': expected})
         # A success response alone is insufficient for retirement authority.
         received = self.client.get_object(Bucket=self.config['bucket'], Key=self.key(suffix))
         digest = hashlib.sha256()
-        size = 0
+        received_size = 0
         deadline = time.monotonic() + 600
         try:
             for chunk in received['Body'].iter_chunks(1048576):
-                size += len(chunk)
-                if size > limit or time.monotonic() > deadline:
+                received_size += len(chunk)
+                if received_size > limit or time.monotonic() > deadline:
                     raise RuntimeError('proof-readback-limit')
                 digest.update(chunk)
         finally:
             received['Body'].close()
-        if size != info.st_size or digest.hexdigest() != expected:
+        if received_size != size or received.get('ContentLength', size) != size or digest.hexdigest() != expected:
             raise RuntimeError('proof-readback-mismatch')
         return {'key': self.key(suffix), 'sha256': expected, 'size': size}
 
@@ -591,7 +749,10 @@ class Evidence:
         # Explicitly list only the one allowed approval prefix instead.
         listed = self.client.list_objects_v2(Bucket=self.config['bucket'], Prefix=key, MaxKeys=2)
         entries = listed.get('Contents', [])
-        if listed.get('IsTruncated') or any(entry['Key'] != key for entry in entries) or len(entries) > 1:
+        if (listed.get('IsTruncated') is not False or not isinstance(entries, list)
+                or len(entries) > 1 or type(listed.get('KeyCount', len(entries))) is not int
+                or listed.get('KeyCount', len(entries)) != len(entries)
+                or any(not isinstance(entry, dict) or entry.get('Key') != key for entry in entries)):
             raise RuntimeError('ambiguous-gate-approval')
         if not entries:
             return None
@@ -602,7 +763,13 @@ class Evidence:
             result['Body'].close()
         if len(body) > MAX_JSON:
             raise RuntimeError('oversized-approval')
-        return json.loads(body)
+        if result.get('ContentLength', len(body)) != len(body):
+            raise RuntimeError('incomplete-gate-approval')
+        approval = json.loads(body, object_pairs_hook=unique_approval_fields)
+        # A JSON null is not an empty listing.
+        if not isinstance(approval, dict):
+            raise RuntimeError('invalid-gate-approval')
+        return approval
 
 
 class Campaign:
@@ -647,9 +814,19 @@ class Campaign:
         self.terminations = {}
         # Per label, what to run once a cleanup child has started.
         self.spawn_hooks = {}
+        # One immutable request per AWS run, including across an ambiguous PUT.
+        self.gate_requests = {}
 
     def deadline_reached(self):
         return time.time() >= self.deadline or time.monotonic() >= self.monotonic_deadline
+
+    def check_launch_time(self, label, *, initial):
+        """Check both campaign clocks, reserving final teardown for a new full soak."""
+        remaining = min(self.deadline - time.time(), self.monotonic_deadline - time.monotonic())
+        if stop_observed() or remaining <= 0:
+            raise CampaignStopped('run-launch-refused', self.campaign_cause(), before_spawn=True)
+        if initial and label.startswith('soak-') and remaining < self.soak_hours * 3600 + FINAL_OBSERVATION_MARGIN:
+            raise CampaignTimeRefused('insufficient-campaign-time-for-full-soak-and-final-teardown')
 
     def campaign_cause(self):
         """Why the campaign can no longer continue a run: a stop, else its deadline."""
@@ -858,23 +1035,68 @@ class Campaign:
                 if STOP.wait(backoff):
                     raise CampaignStopped('campaign-stop-during-export', stop_cause()) from None
 
-    def transfer_gate(self, label):
+    def transfer_gate(self, label, retry_deadline, *, wall_limit, mono_limit):
+        # Both child limits are already capped by the campaign's clocks.
+        def child_active():
+            return time.time() < wall_limit and time.monotonic() < mono_limit and not stop_observed()
+
         run_dir = safe_relative_run(label)
         request = run_dir / 'gate-request.json'
         approval_path = run_dir / 'gate-approved.json'
-        if request.exists() and not approval_path.exists():
-            gate = read_json(request)
-            if not (run_dir / 'gate-exported.json').exists():
-                self.evidence.put_file('gates/' + label + '/request.json', request)
-                atomic_json(run_dir / 'gate-exported.json', {'runId': gate['runId']})
-            approval = self.evidence.get_optional('gates/' + label + '/approved.json')
-            if approval is not None:
-                for key in ('runId', 'runSha256', 'previewSha256', 'deploymentInstanceId', 'campaignId'):
-                    if approval.get(key) != gate[key]:
-                        raise RuntimeError('gate-approval-mismatch')
-                atomic_json(approval_path, approval)
+        if path_present(approval_path):
+            return
+        if not path_present(request):
+            if label in self.gate_requests:
+                raise RuntimeError('gate-request-disappeared')
+            return
+        data = evidence_bytes(request)
+        if self.gate_requests.setdefault(label, data) != data:
+            raise RuntimeError('gate-request-changed')
+        gate = json.loads(data, object_pairs_hook=unique_approval_fields)
+        if (not label.endswith('-aws') or not isinstance(gate, dict)
+                or gate.get('campaignId') != self.config['campaignId']
+                or not valid_deployment_id(gate.get('deploymentInstanceId'))
+                or not all(isinstance(gate.get(key), str) and gate[key] for key in
+                           ('runId', 'runSha256', 'previewSha256'))):
+            raise RuntimeError('invalid-gate-request')
 
-    def invoke(self, label, arguments, cleanup=False):
+        def transfer(operation, *args):
+            # Only the network operations are retryable. Local file failures,
+            # changed evidence, readback mismatches and denials fail immediately.
+            if time.monotonic() >= retry_deadline:
+                raise RuntimeError('gate-transfer-failures')
+            try:
+                result = operation(*args)
+            except Exception as error:
+                if not self.evidence.transient_error(error):
+                    raise
+                raise GateTransferFailed('gate-transfer-failed') from error
+            if time.monotonic() >= retry_deadline:
+                raise RuntimeError('gate-transfer-failures')
+            return result
+
+        exported = run_dir / 'gate-exported.json'
+        if not child_active():
+            return
+        if not path_present(exported):
+            # Always send the bytes we validated, never reopen a mutable path
+            # between hashing and PUT. Mark only a verified round trip.
+            transfer(self.evidence.put_verified, 'gates/' + label + '/request.json',
+                     io.BytesIO(data), len(data), hashlib.sha256(data).hexdigest())
+            atomic_json(exported, {'runId': gate['runId']})
+        if not child_active():
+            return
+        approval = transfer(self.evidence.get_optional, 'gates/' + label + '/approved.json')
+        if approval is not None:
+            if not valid_approval(self.config['campaignId'], gate, approval):
+                raise RuntimeError('gate-approval-mismatch')
+            if child_active():
+                published = atomic_json(approval_path, approval, can_publish=lambda:
+                                        child_active() and time.monotonic() < retry_deadline)
+                if not published and time.monotonic() >= retry_deadline:
+                    raise RuntimeError('gate-transfer-failures')
+
+    def invoke(self, label, arguments, cleanup=False, *, post_stop_repair=False):
         provider = label.split('-')[-1]
         logger = logging.getLogger(label)
         logger.propagate = False
@@ -886,15 +1108,40 @@ class Campaign:
                 logger.addHandler(handler)
         except Exception:
             logger = None
-        environment = provider_environment(provider, self.token_for(provider))
-        # The only gate on new work, checked after any blocking lookup and
-        # immediately before the spawn: only the creator, with no stop seen.
-        if not cleanup and (not self.creator or stop_observed()):
-            raise CampaignStopped('run-launch-refused', stop_cause() if stop_observed() else 'supervisor-restarted')
+        try:
+            token = self.token_for(provider)
+        except Exception:
+            if provider == 'hetzner' and '--output-dir' in arguments and not cleanup:
+                raise LaunchCredentialsUnavailable('launch-token-unavailable') from None
+            raise
+        environment = provider_environment(provider, token)
+        if cleanup:
+            # State fsync, logger setup and credentials can all block. Only
+            # explicit operator repair can run after the one-shot stop has
+            # passed and the controller has been restarted for recovery.
+            remaining = self.config['stopAt'] - time.time()
+            if remaining < CLEANUP_RESERVE and not (post_stop_repair and remaining < 0):
+                raise CleanupDeferred('external-stop-close-preserve-authority')
+        else:
+            if not self.creator:
+                raise CampaignStopped('run-launch-refused', 'supervisor-restarted', before_spawn=True)
+            # The launching save and credential lookup can consume the margin
+            # after run_one's initial check. No blocking work before Popen.
+            self.check_launch_time(label, initial='--output-dir' in arguments)
         child = subprocess.Popen([NODE, RUNNER, *arguments], cwd=HARNESS, env=environment,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
+            # Charge post-spawn saves and logging to the child's operation.
+            operation_budget = 1200 if cleanup else RESUME_BUDGET if '--resume' in arguments else 7200
+            wall_limit = time.time() + operation_budget
+            mono_limit = time.monotonic() + operation_budget
+            if not cleanup:
+                wall_limit = min(self.deadline, wall_limit)
+                mono_limit = min(self.monotonic_deadline, mono_limit)
+            if not cleanup and '--output-dir' in arguments:
+                # Another soak can publish the summary before this one ends.
+                self.put_outcome(label, {'label': label, 'provider': provider, 'status': 'running'})
             # A cleanup attempt is counted here, once a child exists.
             hook = self.spawn_hooks.pop(label, None)
             if hook is not None:
@@ -918,16 +1165,32 @@ class Campaign:
                             pass
             pump = threading.Thread(target=drain, daemon=True)
             pump.start()
-            operation_budget = 1200 if cleanup else RESUME_BUDGET if '--resume' in arguments else 7200
-            wall_limit = time.time() + operation_budget if cleanup else min(self.deadline, time.time() + operation_budget)
-            mono_limit = time.monotonic() + operation_budget if cleanup else min(self.monotonic_deadline, time.monotonic() + operation_budget)
             term_at = None
             next_gate = 0
+            gate_failures = 0
+            retry_deadline = None
             next_diagnostics = 0
             while child.poll() is None:
                 now = time.monotonic()
-                if not cleanup and now >= next_gate:
-                    self.transfer_gate(label)
+                if (not cleanup and term_at is None and not stop_observed()
+                        and next_gate <= now < mono_limit and time.time() < wall_limit):
+                    if retry_deadline is not None and now >= retry_deadline:
+                        raise RuntimeError('gate-transfer-failures')
+                    try:
+                        self.transfer_gate(label, retry_deadline or now + MAX_POLL_FAILURE_SECONDS,
+                                           wall_limit=wall_limit, mono_limit=mono_limit)
+                    except GateTransferFailed as error:
+                        gate_failures += 1
+                        if retry_deadline is None:
+                            retry_deadline = now + MAX_POLL_FAILURE_SECONDS
+                        self.event(label, 'gate-transfer-failed', attempt=gate_failures,
+                                   failureType=type(error.__cause__).__name__)
+                        if gate_failures >= MAX_POLL_FAILURES or time.monotonic() >= retry_deadline:
+                            raise RuntimeError('gate-transfer-failures') from None
+                    else:
+                        gate_failures = 0
+                        retry_deadline = None
+                    now = time.monotonic()
                     next_gate = now + 5
                 if now >= next_diagnostics:
                     self.schedule_diagnostics()
@@ -1000,18 +1263,22 @@ class Campaign:
                 return self.settle(label, dict(previous))
             return previous
         outcome = {'provider': provider, 'label': label, 'status': 'failed'}
+        fresh = False
         try:
-            if stop_observed() or time.time() >= self.deadline:
-                raise CampaignStopped('campaign-stop-before-run', self.campaign_cause())
-            if not run_dir.exists():
-                if label.startswith('soak-') and time.time() + self.soak_hours * 3600 + FINAL_OBSERVATION_MARGIN > self.deadline:
-                    raise CampaignTimeRefused('insufficient-campaign-time-for-full-soak-and-final-teardown')
+            existing = path_present(run_dir)
+            fresh = self.creator and not existing
+            self.check_launch_time(label, initial=not existing)
+            if not existing:
                 placement = ['--region', 'us-east-2'] if provider == 'aws' else ['--location', 'fsn1']
+                # A crash around Popen must leave an uncertain outcome even
+                # if the runner never managed to write its first receipt.
+                self.put_outcome(label, dict(outcome, status='launching'))
                 code = self.invoke(label, ['--provider', provider, *placement,
                     '--allow-ssh-from', self.config['controllerIpv4'] + '/32',
                     '--soak-hours', '0.25' if label.startswith('rehearsal-') else str(self.soak_hours),
                     '--artifact-dir', CANDIDATE, '--expected-commit', self.config['sourceCommit'],
                     '--output-dir', str(run_dir), '--step'])
+                fresh = False
                 self.note_termination(label, code, outcome)
             else:
                 # Never create a replacement when a response or process was lost.
@@ -1047,6 +1314,10 @@ class Campaign:
                 # A fixed reason, never a raw exception string.
                 outcome['failureReason'] = str(error)
                 self.event(label, 'campaign-time-refused', reason=str(error), deadline=self.deadline)
+            refused = (isinstance(error, (CampaignTimeRefused, LaunchCredentialsUnavailable))
+                       or isinstance(error, CampaignStopped) and error.before_spawn)
+            if fresh and refused and not path_present(run_dir):
+                outcome['neverLaunched'] = True
         finally:
             outcome = self.settle(label, outcome)
         return outcome
@@ -1063,28 +1334,38 @@ class Campaign:
             self.save()
 
     def unsettled(self, label):
-        # The runner creates the run directory before any provider work, so a
-        # run without one has nothing to clean up or export.
-        if not safe_relative_run(label).exists():
-            return False
         outcome = self.state['runs'][label]
+        if 'neverLaunched' in outcome:
+            return not never_launched_evidence(label, outcome) or path_present(safe_relative_run(label))
         return not (cleanup_settled(outcome) and outcome.get('proofExported'))
 
     def cleanup_attempt(self, label):
         """One cleanup attempt, counted against the cap and saved locally first."""
         outcome = dict(self.state['runs'][label])
         run_dir = safe_relative_run(label)
-        if (not run_dir.exists() or cleanup_settled(outcome)
-                or outcome.get('settlementAttempts', 0) >= CLEANUP_ATTEMPTS):
+        if 'neverLaunched' in outcome and path_present(run_dir):
+            # A directory contradicts the refusal. Require normal settlement.
+            outcome.pop('neverLaunched')
+            outcome.update(status='failed', proofExported=False)
+            self.put_outcome(label, outcome)
+        # A saved flag alone cannot authorize a fresh export. Recheck the
+        # current run against retirement even when no cleanup attempts remain.
+        if not run_dir.exists() or (cleanup_settled(outcome) and outcome.get('proofExported')):
             return
         try:
             has_run = (run_dir / 'run.json').exists()
             if has_run:
                 record_cleanup(run_dir, outcome)
                 if cleanup_settled(outcome):
+                    # Receipts can outlive the supervisor that started even the
+                    # last cleanup child. Export those receipts, not an older set.
+                    outcome['proofExported'] = False
                     self.put_outcome(label, outcome)
                     return
-            if self.config['stopAt'] - time.time() < 2400:
+            if outcome.get('settlementAttempts', 0) >= CLEANUP_ATTEMPTS:
+                self.put_outcome(label, outcome)
+                return
+            if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
                 outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                 self.put_outcome(label, outcome)
                 return
@@ -1112,7 +1393,7 @@ class Campaign:
         backoff = 5
         while True:
             # Rechecked after every wait, immediately before any dispatch.
-            if self.config['stopAt'] - time.time() < 2400:
+            if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
                 outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                 self.put_outcome(label, outcome)
                 return False
@@ -1131,7 +1412,7 @@ class Campaign:
                 outcome['credentialFailures'] = outcome.get('credentialFailures', 0) + 1
             else:
                 # A slow lookup may have used the reserve; recheck before spawning.
-                if self.config['stopAt'] - time.time() < 2400:
+                if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
                     outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
                     self.put_outcome(label, outcome)
                     return False
@@ -1141,6 +1422,10 @@ class Campaign:
                 self.spawn_hooks[label] = counted
                 try:
                     outcome['cleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+                except CleanupDeferred:
+                    outcome['settlementDeferred'] = 'external-stop-close-preserve-authority'
+                    self.put_outcome(label, outcome)
+                    return False
                 except Exception as error:
                     if started:
                         raise
@@ -1154,7 +1439,7 @@ class Campaign:
                     return True
                 finally:
                     self.spawn_hooks.pop(label, None)
-            if self.config['stopAt'] - time.time() - backoff < 2400 or backoff > 60:
+            if self.config['stopAt'] - time.time() - backoff < CLEANUP_RESERVE or backoff > 60:
                 self.put_outcome(label, outcome)
                 return False
             time.sleep(backoff)
@@ -1166,7 +1451,7 @@ class Campaign:
         run_dir = safe_relative_run(label)
         if outcome.get('proofExported') or not (run_dir / 'run.json').exists():
             return
-        if self.config['stopAt'] - time.time() < 2400:
+        if self.config['stopAt'] - time.time() < CLEANUP_RESERVE:
             return
         outcome['exportAttempts'] = outcome.get('exportAttempts', 0) + 1
         try:
@@ -1207,8 +1492,37 @@ class Campaign:
         with self.lock:
             self.state['runs'][label] = dict(outcome)
             self.save()
-            self.evidence.put_file('supervisor.json', self.state_path)
+        self.export_settlement_summary(label)
         return outcome
+
+    def export_settlement_summary(self, label):
+        # The run deadline can already have passed. Settlement may use the
+        # remaining time before the external stop's cleanup reserve.
+        cutoff = self.config['stopAt'] - CLEANUP_RESERVE
+        retry_until = time.monotonic() + min(EXPORT_RETRY_ALLOWANCE, cutoff - time.time())
+
+        def can_retry(delay):
+            return (not stop_observed() and time.monotonic() + delay < retry_until
+                    and time.time() + delay < cutoff)
+
+        # Serialize each readback with local summary changes, but never hold
+        # the state lock over backoff: the other soak may need to settle.
+        failure = None
+        for attempt in range(EXPORT_ATTEMPTS):
+            with self.lock:
+                if failure is not None and not can_retry(0):
+                    raise failure
+                try:
+                    self.evidence.put_file('supervisor.json', self.state_path)
+                    return
+                except Exception as error:
+                    failure = error
+            backoff = EXPORT_BACKOFF * 2 ** attempt
+            if attempt + 1 == EXPORT_ATTEMPTS or not can_retry(backoff):
+                raise failure
+            self.event(label, 'summary-retry', attempt=attempt + 1, failureType=type(failure).__name__)
+            if not can_retry(backoff) or STOP.wait(backoff):
+                raise failure
 
     def run(self):
         if not self.creator:
@@ -1224,7 +1538,7 @@ class Campaign:
             until = time.monotonic() + 3600
             while not first.done() and not (safe_relative_run('soak-aws') / 'soak-progress.json').exists():
                 if stop_observed() or time.monotonic() >= until:
-                    request_stop('full-build-start-deadline')
+                    request_stop(stop_cause() if stop_observed() else 'full-build-start-deadline')
                     self.record_stop()
                     break
                 time.sleep(2)
@@ -1237,30 +1551,37 @@ class Campaign:
     def conclude(self):
         """Settle every run that exists on disk, then finish; never create a run.
 
-        Every path ends here. A run directory without a settled, exported
+        A run directory without a settled, exported
         outcome, including one whose outcome was never saved because the
         process died, gets cleanup and export attempts first. The exit stays
         non-zero while any remains outstanding, so systemd restarts the
         supervisor and retries. `finish` keeps the first finish time and status.
         """
+        reconcile_pending_signal()
         if not self.creator and 'finishedAt' not in self.state:
             # A restart ends the campaign: keep the first recorded cause, or
             # record the restart itself.
             with self.lock:
-                self.state['stopReason'] = (self.state.get('stopReason') or self.recorded_stop()
+                self.state['stopReason'] = (self.state.get('stopReason') or self.recorded_stop() or STOP_REASON
                                             or {'cause': 'supervisor-restarted', 'signal': None, 'at': time.time()})
                 self.state['restarted'] = True
                 self.save()
+        self.record_stop()
         saved = self.state.get('stopReason')
         pending = []
         for label in LABELS:
-            if label not in self.state['runs']:
-                if not safe_relative_run(label).exists():
+            previous = self.state['runs'].get(label)
+            if (previous is None or previous.get('status') in ('launching', 'running')
+                    or previous.get('failureReason') == 'launch-outcome-unknown'):
+                exists = path_present(safe_relative_run(label))
+                if previous is None and not exists:
                     continue
-                outcome = {'provider': label.split('-')[-1], 'label': label, 'status': 'failed',
-                           'failureReason': 'outcome-not-saved'}
+                # A dispatch record is not a runner outcome. Recover the
+                # original stop cause without inferring absence from a lost run.
+                outcome = dict(previous or {}, provider=label.split('-')[-1], label=label, status='failed',
+                               failureReason='outcome-not-saved' if exists else 'launch-outcome-unknown')
                 if saved:
-                    outcome['stopReason'] = saved['cause']
+                    outcome.setdefault('stopReason', saved['cause'])
                 self.put_outcome(label, outcome)
             if self.unsettled(label):
                 pending.append(label)
@@ -1277,17 +1598,19 @@ class Campaign:
         return 0
 
     def finish(self):
+        reconcile_pending_signal()
         required = set(LABELS)
         passed = set(self.state['runs']) == required and all(
             x.get('status') == 'passed' and x.get('complete') and x.get('cleanupVerifiedAbsent')
-            and not x.get('manualInventoryRequired') and x.get('proofExported') for x in self.state['runs'].values())
+            and 'neverLaunched' not in x and not x.get('manualInventoryRequired') and x.get('proofExported')
+            for x in self.state['runs'].values())
         if 'finishedAt' in self.state:
             # A restarted supervisor keeps the first terminal time, status and
             # stopReason, even a null one; its own signals go to diagnostics.
             self.state['replays'] = self.state.get('replays', 0) + 1
         else:
             # A campaign a restarted process finishes is failed, whatever its runs show.
-            passed = passed and not self.state.get('restarted')
+            passed = passed and not self.state.get('restarted') and not stop_observed() and not self.state.get('stopReason')
             self.state.update(status='passed' if passed else 'failed', finishedAt=time.time())
             self.state['stopReason'] = self.state.get('stopReason') or STOP_REASON
         self.save()
@@ -1297,25 +1620,35 @@ class Campaign:
         # restart an already failed proof. Its JSON status remains failed.
         return 0
 
-    def repair_cleanup(self, label):
+    def repair_cleanup(self, label, started_at=None):
         """One explicit operator cleanup after automatic attempts are exhausted.
 
         Preserves failed proof and its automatic-attempt counter. This command
         is never invoked by the unattended systemd service.
         """
+        if started_at is None:
+            started_at = time.time()
         run_dir = safe_relative_run(label)
         outcome = dict(self.state['runs'][label])
         if outcome.get('status') != 'failed' or self.state.get('status') != 'failed':
             raise RuntimeError('repair-requires-terminal-failed-proof')
+        if 'neverLaunched' in outcome or not path_present(run_dir):
+            raise RuntimeError('repair-requires-launched-run')
         if outcome.get('manualCleanupAttempts', 0) >= 32:
             raise RuntimeError('manual-cleanup-report-limit')
+        # Check receipts even inside the reserve; only dispatch needs time.
+        record_cleanup(run_dir, outcome)
+        post_stop = started_at > self.config['stopAt']
+        remaining = self.config['stopAt'] - time.time()
+        if not cleanup_settled(outcome) and remaining < CLEANUP_RESERVE and not (post_stop and remaining < 0):
+            raise CleanupDeferred('external-stop-close-preserve-authority')
         outcome['manualCleanupAttempts'] = outcome.get('manualCleanupAttempts', 0) + 1
         outcome['proofExported'] = False
         self.state['runs'][label] = dict(outcome)
         self.save()
-        record_cleanup(run_dir, outcome)
         if not cleanup_settled(outcome):
-            outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+            outcome['manualCleanupExitCode'] = self.invoke(label, ['--cleanup', str(run_dir)],
+                                                           cleanup=True, post_stop_repair=post_stop)
             cause = self.terminations.pop(label, None)
             if outcome['manualCleanupExitCode'] == 124 and cause is not None:
                 outcome['cleanupStopReason'] = cause
@@ -1334,9 +1667,9 @@ class Campaign:
 
 
 def main():
+    # Capture initiation before parsing, local I/O and SDK initialization.
+    started_at = time.time()
     import argparse
-    import boto3
-    from botocore.config import Config
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument('--repair-cleanup', choices=[
@@ -1344,16 +1677,19 @@ def main():
     options = parser.parse_args()
     ROOT.mkdir(mode=0o700, exist_ok=True)
     config = read_json(Path('/etc/wharfie-soak/campaign.json'))
-    # Before anything else: is this the first process ever started for this
-    # campaign? Only that process may create runs. A manual cleanup repair
-    # never claims either latch.
-    creator = not options.repair_cleanup and startup_creator(config['specSha256'])
-    # The stop record is bound, then signals are handled, before any lock,
-    # network or credential work, so a stop during startup is never lost.
-    bind_stop_record(config['specSha256'])
-    install_signal_handlers()
-    lock = open(ROOT / 'supervisor.lock', 'a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with service_lock():
+        # A competing start cannot race the claim to a cleanup-only finish.
+        # Manual repair shares the lock but never claims either latch.
+        creator = not options.repair_cleanup and startup_creator(config['specSha256'])
+        bind_stop_record(config['specSha256'])
+        install_signal_handlers()
+        return run_service(config, creator=creator, repair=options.repair_cleanup, started_at=started_at)
+
+
+def run_service(config, creator, repair, started_at):
+    import boto3
+    from botocore.config import Config
+    from botocore import exceptions as sdk
     sdk_config = Config(connect_timeout=10, read_timeout=30, retries={'max_attempts': 2})
     ssm = boto3.client('ssm', region_name=config['region'], config=sdk_config)
 
@@ -1363,9 +1699,10 @@ def main():
         return ssm.get_parameter(Name=config['tokenParameter'], WithDecryption=True)['Parameter']['Value']
 
     client = boto3.client('s3', region_name=config['region'], config=sdk_config)
-    campaign = Campaign(config, Evidence(config, client), fetch_token, creator=creator)
-    if options.repair_cleanup:
-        return campaign.repair_cleanup(options.repair_cleanup)
+    transport_errors = (sdk.ConnectionError, sdk.HTTPClientError, sdk.IncompleteReadError)
+    campaign = Campaign(config, Evidence(config, client, transport_errors), fetch_token, creator=creator)
+    if repair:
+        return campaign.repair_cleanup(repair, started_at=started_at)
     return campaign.run()
 
 
