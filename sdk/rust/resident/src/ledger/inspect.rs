@@ -125,9 +125,9 @@ fn redacted_blocker(run: &Run) -> Value {
     });
     if let Some(step) = run.step() {
         match step {
-            Step::Activity { id, attempt_id, .. } => {
+            Step::Activity { id, .. } => {
                 item["step"] = json!(id);
-                item["attemptId"] = json!(attempt_id);
+                item["attemptId"] = json!(run.attempt_id());
             }
             Step::Timer { id, timer_id, .. } => {
                 item["step"] = json!(id);
@@ -142,6 +142,9 @@ fn redacted_blocker(run: &Run) -> Value {
                 item["signalWaitId"] = json!(signal_wait_id);
             }
         }
+    }
+    if let Some(at) = run.retry_at() {
+        item["retryAtUnixMs"] = json!(at);
     }
     if run.has_unsettled_effect() {
         item["unsettledEffects"] = json!(true);

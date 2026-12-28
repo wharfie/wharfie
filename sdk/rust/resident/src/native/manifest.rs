@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Triggers,
-    ledger::{Binding, MAX_DELAY_MS, McpCaller, Request, Step, normalize_payload},
+    ledger::{Binding, MAX_DELAY_MS, McpCaller, Request, RetryPolicy, Step, normalize_payload},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -96,6 +96,9 @@ struct Activity {
     uncertainty: Policy,
     #[serde(default, deserialize_with = "present")]
     durable: Option<bool>,
+    /// Whether a durable run or job may consist of this activity alone.
+    #[serde(default, deserialize_with = "present")]
+    direct: Option<bool>,
 }
 
 // Missing means no opt-in. In particular an explicit null is not read-only.
@@ -109,15 +112,31 @@ enum Policy {
     Writer {
         #[serde(rename = "writerGroup")]
         group: String,
+        /// The author's promise that repeating an attempt is safe, whatever
+        /// an interrupted one had already written.
+        #[serde(default, deserialize_with = "present")]
+        repeatable: Option<bool>,
     },
 }
 
 impl Activity {
     fn writer_group(&self) -> Option<String> {
         match &self.uncertainty {
-            Policy::Writer { group } => Some(group.clone()),
+            Policy::Writer { group, .. } => Some(group.clone()),
             _ => None,
         }
+    }
+
+    fn repeatable(&self) -> bool {
+        match &self.uncertainty {
+            Policy::Absent => false,
+            Policy::Reader(kind) => kind == "read-only",
+            Policy::Writer { repeatable, .. } => *repeatable == Some(true),
+        }
+    }
+
+    fn direct(&self) -> bool {
+        self.direct.unwrap_or(true)
     }
 }
 
@@ -141,6 +160,8 @@ enum Declared {
         input: Binding,
         #[serde(default, deserialize_with = "present")]
         timeout_ms: Option<u64>,
+        #[serde(default, deserialize_with = "present")]
+        retry_interrupted: Option<RetryPolicy>,
     },
     Timer {
         id: String,
@@ -214,10 +235,35 @@ impl Manifest {
         &self.document.app.id
     }
 
-    pub(super) fn read_only(&self, id: &str) -> bool {
-        self.document.activities.get(id).is_some_and(
-            |activity| matches!(&activity.uncertainty, Policy::Reader(kind) if kind == "read-only"),
-        )
+    /// Whether this activity expressly allows repeating it: a reader, or a
+    /// writer that says so. A writer group alone never does.
+    pub(super) fn repeatable(&self, id: &str) -> bool {
+        let activity = self.document.activities.get(id);
+        activity.is_some_and(Activity::repeatable)
+    }
+
+    /// Only a managed write's own receipt says whether it was applied. No
+    /// declaration may repeat one instead of settling it.
+    pub(super) fn check_managed(&self, managed: &BTreeSet<String>) -> Result<()> {
+        for id in managed {
+            let activity = self.document.activities.get(id);
+            ensure!(
+                activity.is_none_or(|a| a.writer_group().is_none() || !a.repeatable()),
+                "activity {id}: repeatable is not available with managed writes"
+            );
+        }
+        let workflows = self.document.workflows.iter();
+        for (id, step) in workflows.flat_map(|(id, w)| w.steps.iter().map(move |s| (id, s))) {
+            let repeats = matches!(step, Declared::Activity {
+                activity, retry_interrupted: Some(_), ..
+            } if managed.contains(activity));
+            ensure!(
+                !repeats,
+                "workflow {id}: step {}: retryInterrupted is not available with managed writes",
+                step.id()
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn environment(&self) -> &crate::Environment {
@@ -304,6 +350,7 @@ impl Manifest {
                     activity,
                     input,
                     timeout_ms,
+                    retry_interrupted,
                     ..
                 } => {
                     let invocation_id = activation.invocation(activity);
@@ -315,6 +362,7 @@ impl Manifest {
                         invocation_id,
                         input: input.clone(),
                         timeout_ms: *timeout_ms,
+                        retry: *retry_interrupted,
                     }
                 }
                 Declared::Timer { delay_ms, .. } => Step::Timer {
@@ -341,6 +389,10 @@ impl Manifest {
         input: Value,
     ) -> Result<Request> {
         let activity = self.document.durable_activity(activity_id)?;
+        ensure!(
+            activity.direct(),
+            "activity {activity_id} runs only as a step of a workflow"
+        );
         let run_id = ids::direct_run(self.app_id(), name);
         let step = Step::Activity {
             id: activity_id.to_owned(),
@@ -350,6 +402,7 @@ impl Manifest {
             attempt_id: ids::attempt(&run_id, "manual"),
             input: Binding::WorkflowInput {},
             timeout_ms: None,
+            retry: None,
         };
         self.request(revision_id, None, run_id, input, vec![step], None)
     }
@@ -427,11 +480,16 @@ impl Document {
             let valid = match &activity.uncertainty {
                 Policy::Absent => !opted_in,
                 Policy::Reader(kind) => kind == "read-only",
-                Policy::Writer { group } => logical_id(group),
+                Policy::Writer { group, .. } => logical_id(group),
             };
             ensure!(
                 valid,
                 "activity {id}: declare read-only or a valid writerGroup on every activity"
+            );
+            // Without durable execution there is nothing for it to decide.
+            ensure!(
+                activity.direct.is_none() || activity.durable.unwrap_or(true),
+                "activity {id}: direct needs durable execution"
             );
         }
         let declared: BTreeSet<_> = self.activities.keys().map(String::as_str).collect();
@@ -465,6 +523,10 @@ impl Document {
                             activity.writer_group().is_none(),
                             "tool {name}: use a workflow for a writer-group activity"
                         );
+                        ensure!(
+                            activity.direct(),
+                            "tool {name}: activity {id} runs only as a step of a workflow"
+                        );
                     }
                     Target::Workflow(id) => ensure!(
                         self.workflows.contains_key(id),
@@ -496,15 +558,25 @@ impl Workflow {
                     activity,
                     input,
                     timeout_ms,
+                    retry_interrupted,
                     ..
                 } => {
                     ensure!(
                         timeout_ms.is_none_or(|limit| (1..=MAX_DELAY_MS).contains(&limit)),
                         "step {id}: timeoutMs must be from 1 to {MAX_DELAY_MS}"
                     );
-                    document
+                    let declared = document
                         .durable_activity(activity)
                         .with_context(|| format!("step {id}"))?;
+                    if let Some(retry) = retry_interrupted {
+                        retry
+                            .check()
+                            .with_context(|| format!("step {id}: retryInterrupted"))?;
+                        ensure!(
+                            declared.repeatable(),
+                            "step {id}: retryInterrupted needs an activity that is read-only or a repeatable writer"
+                        );
+                    }
                     if let Binding::StepOutput { step } = input {
                         ensure!(
                             earlier.contains(step.as_str()),
@@ -804,6 +876,131 @@ mod tests {
     }
 
     #[test]
+    fn a_step_only_activity_has_no_direct_start_but_stays_in_its_workflow() -> Result<()> {
+        let mut value = valid();
+        let parse = |value: &Value| Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+        let direct = parse(&value)?.start_activity("v", "named", "b", Value::Null)?;
+        value["activities"]["b"] = json!({"direct": true, "durable": true});
+        let allowed = parse(&value)?.start_activity("v", "named", "b", Value::Null)?;
+        assert_eq!(allowed, direct);
+
+        value["activities"]["b"] = json!({"direct": false});
+        let restricted = parse(&value)?;
+        let error = restricted.start_activity("v", "private-name", "b", json!("private-input"));
+        assert_eq!(
+            format!("{:#}", error.unwrap_err()),
+            "activity b runs only as a step of a workflow"
+        );
+        restricted.start_activity("v", "named", "a", Value::Null)?;
+        let run = restricted.start_workflow("v", "named", "work", Value::Null)?;
+        assert_eq!(run.steps.len(), 4);
+        assert_ne!(
+            ids::revision(&parse(&valid())?.value, "exe"),
+            ids::revision(&restricted.value, "exe")
+        );
+
+        // Neither value means anything for an activity that is never durable.
+        value["workflows"]["work"]["steps"][2]["activity"] = json!("a");
+        for direct in [true, false] {
+            value["activities"]["b"] = json!({"durable": false, "direct": direct});
+            let refused = refusal(&value.to_string());
+            assert_eq!(refused, "activity b: direct needs durable execution");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_step_only_activity_is_no_immediate_tool() -> Result<()> {
+        let mut value = valid();
+        value["activities"]["b"] = json!({"direct": false});
+        let mut tool = json!({
+            "description": "Check", "activity": "b", "inputSchema": {"type": "object"},
+        });
+        value["mcp"] = json!({"tools": {"check": tool}});
+        let refused = refusal(&value.to_string());
+        assert!(refused.contains("tool check: activity b runs only as a step"));
+        tool.as_object_mut().unwrap().remove("activity");
+        tool["workflow"] = json!("work");
+        value["mcp"] = json!({"tools": {"check": tool}});
+        Manifest::parse(&value.to_string(), ["a", "b"].into_iter())?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_expressly_repeatable_activity_can_retry_an_interruption() -> Result<()> {
+        let mut value = valid();
+        let step = "/workflows/work/steps/0";
+        value.pointer_mut(step).unwrap()["retryInterrupted"] =
+            json!({"attempts": 2.0, "backoffMs": 60000.0});
+        assert!(refusal(&value.to_string()).contains("step one: retryInterrupted needs"));
+        for (policy, accepted) in [
+            (json!("read-only"), true),
+            (json!({"writerGroup": "g", "repeatable": true}), true),
+            (json!({"writerGroup": "g", "repeatable": false}), false),
+            (json!({"writerGroup": "g"}), false),
+            (json!({"writerGroup": "g", "repeatable": null}), false),
+            (json!({"writerGroup": "g", "repeatable": "true"}), false),
+            (json!({"repeatable": true}), false),
+        ] {
+            value["activities"] = json!({
+                "a": {"uncertainty": policy}, "b": {"uncertainty": "read-only"},
+            });
+            let parsed = Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+            assert_eq!(parsed.is_ok(), accepted, "{policy}");
+        }
+
+        let writer = json!({"writerGroup": "g", "repeatable": true});
+        value["activities"]["a"]["uncertainty"] = writer;
+        let parsed = Manifest::parse(&value.to_string(), ["a", "b"].into_iter())?;
+        assert!(parsed.repeatable("a") && parsed.repeatable("b"));
+        assert!(!parsed.repeatable("missing"));
+        let none = BTreeSet::new();
+        parsed.check_managed(&none)?;
+        let error = parsed.check_managed(&BTreeSet::from(["a".into()]));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "activity a: repeatable is not available with managed writes"
+        );
+        // It is part of the plan, so no other revision or policy replays it.
+        let plan = |parsed: &Manifest| {
+            let run = parsed.start_workflow("v", "named", "work", Value::Null);
+            Ok::<_, anyhow::Error>(run?.plan_id)
+        };
+        let original = plan(&parsed)?;
+        value.pointer_mut(step).unwrap()["retryInterrupted"]["attempts"] = json!(3);
+        let changed = Manifest::parse(&value.to_string(), ["a", "b"].into_iter())?;
+        assert_ne!(plan(&changed)?, original);
+
+        // A reader with managed writes is no exception.
+        value["activities"]["a"]["uncertainty"] = json!("read-only");
+        let reader = Manifest::parse(&value.to_string(), ["a", "b"].into_iter())?;
+        reader.check_managed(&BTreeSet::from(["b".into()]))?;
+        let error = reader.check_managed(&BTreeSet::from(["a".into()]));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "workflow work: step one: retryInterrupted is not available with managed writes"
+        );
+
+        for policy in [
+            Value::Null,
+            json!(3),
+            json!({}),
+            json!({"attempts": 2}),
+            json!({"backoffMs": 1}),
+            json!({"attempts": 1, "backoffMs": 1}),
+            json!({"attempts": 33, "backoffMs": 1}),
+            json!({"attempts": 2, "backoffMs": 0}),
+            json!({"attempts": 2, "backoffMs": MAX_DELAY_MS + 1}),
+            json!({"attempts": 2, "backoffMs": 1, "onFailure": true}),
+        ] {
+            value.pointer_mut(step).unwrap()["retryInterrupted"] = policy;
+            refusal(&value.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn writer_policies_are_complete_and_strict() -> Result<()> {
         let mut manifest = valid();
         manifest["activities"]["a"]["uncertainty"] = json!("read-only");
@@ -927,6 +1124,8 @@ mod tests {
                 "expected a boolean",
             ),
             ("/activities/a/durable", json!(0), "expected a boolean"),
+            ("/activities/a/direct", Value::Null, "expected a boolean"),
+            ("/activities/a/direct", json!("false"), "expected a boolean"),
             (
                 "/workflows/work/steps/0/timeoutMs",
                 json!(0),

@@ -164,6 +164,22 @@ fn an_idle_recurring_read_goes_on_in_the_next_revision_and_after_rollback() -> R
 }
 
 #[test]
+fn a_repeatable_writer_never_crosses_a_revision_boundary() -> Result<()> {
+    let writer = json!({"read":{"uncertainty":{"writerGroup":"catalog","repeatable":true}}});
+    for (before, after) in [(&writer, &reader()), (&reader(), &writer)] {
+        let root = tempfile::tempdir()?;
+        let a = revision(root.path(), "a", before)?;
+        let b = revision(root.path(), "b", after)?;
+        a.put("page:42", recurring())?;
+        a.pause(0)?;
+        assert_eq!(b.admission()?["quiescence"]["blockedJobs"], 1);
+        assert!(b.take_over(&a, 1).is_err());
+        assert_eq!(a.status()?.due_at_unix_ms, Some(100));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_handoff_names_what_it_cant_carry_and_changes_nothing() -> Result<()> {
     let writer = json!({"read":{"uncertainty":{"writerGroup":"catalog"}}});
     let undeclared = json!({"read":{}});

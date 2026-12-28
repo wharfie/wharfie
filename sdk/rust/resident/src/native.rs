@@ -115,12 +115,16 @@ impl Native {
     ) -> Result<Self> {
         let manifest = Manifest::parse(manifest, activities)
             .context("invalid wharfie.app.json in this program")?;
+        let managed_effects = managed.map(str::to_owned).collect();
+        manifest
+            .check_managed(&managed_effects)
+            .context("invalid wharfie.app.json in this program")?;
         let program = Program::open().context("read this program")?;
         Ok(Self {
             revision_id: ids::revision(&manifest.value, &program.digest),
             program: Arc::new(program),
             manifest,
-            managed_effects: managed.map(str::to_owned).collect(),
+            managed_effects,
         })
     }
 
@@ -217,7 +221,7 @@ impl Host for Native {
     }
 
     fn repeatable_job(&self, activity: &str) -> bool {
-        self.manifest.read_only(activity) && !self.managed_effects.contains(activity)
+        self.manifest.repeatable(activity) && !self.managed_effects.contains(activity)
     }
 
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
@@ -241,6 +245,16 @@ impl Host for Native {
         match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
             Ok(transcript) => Ok(guard::is_shared(&transcript)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("open the transcript of this attempt"),
+        }
+    }
+
+    fn stopped(&self, root: &Path, fence: &str) -> Result<bool> {
+        match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
+            Ok(transcript) => Ok(guard::is_released(&transcript)),
+            // It gets this name before the activity gets its start frame, so
+            // without one no handler has run.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(error) => Err(error).context("open the transcript of this attempt"),
         }
     }
@@ -429,6 +443,7 @@ impl Runner for Attempts {
             input: Input::new(),
             ledger,
             transcript: Some(transcript),
+            lock: None,
             _scratch: scratch,
         };
         waiting.guard = Some(Guard::start(
@@ -457,6 +472,9 @@ struct Waiting<'a> {
     input: Input,
     ledger: PathBuf,
     transcript: Option<NamedTempFile>,
+    /// Shares the lock on the claimed transcript for as long as anything in
+    /// the activity's group may still be running.
+    lock: Option<fs::File>,
     _scratch: TempDir,
 }
 
@@ -481,6 +499,17 @@ impl Launch for Waiting<'_> {
                 }),
                 logs: vec![],
             }),
+            Err(error) => {
+                // The whole group has been killed, but a process can take a
+                // while to end. Until then nothing may repeat this attempt.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.guard = None;
+                if confirm_exit(Pid::from_child(&self.child), PATIENCE).is_err() {
+                    std::mem::forget(self.lock.take());
+                }
+                Err(error)
+            }
             outcome => outcome,
         }
     }
@@ -495,6 +524,7 @@ impl Waiting<'_> {
         let name = transcript_name(fence);
         let path = self.attempts.directory.join(&name);
         let mut transcript = transcript.persist(&path)?;
+        self.lock = Some(transcript.try_clone()?);
         write_frame(&mut transcript, &frame)?;
         // Only a guard that somebody killed can refuse this. It matters once
         // this resident is killed too, and not to the outcome.
@@ -562,6 +592,23 @@ fn verify_interruption(event: &Event, deadline: Option<u64>, cancelled: bool) ->
 fn write_frame(out: &mut impl Write, frame: &[u8]) -> io::Result<()> {
     let length = u32::try_from(frame.len()).map_err(io::Error::other)?;
     out.write_all(&[&length.to_be_bytes(), frame].concat())
+}
+
+/// Read a start frame, if all of it was written.
+fn read_first_frame(mut file: fs::File) -> Result<Option<Value>> {
+    let mut length = [0; 4];
+    let read = file.read_exact(&mut length).and_then(|()| {
+        let length = u64::from(u32::from_be_bytes(length)).min(MAX_FRAME + 1);
+        let mut frame = Vec::new();
+        file.take(length).read_to_end(&mut frame)?;
+        Ok((frame.len() as u64 == length).then_some(frame))
+    });
+    match read {
+        Ok(Some(frame)) => Ok(Some(decode(&frame).context("invalid start frame")?)),
+        Ok(None) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Read a start frame and everything after it. A partial frame is an error.

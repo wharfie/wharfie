@@ -54,7 +54,7 @@ pub(super) fn verify_holders(db: &Connection, app: &str) -> Result<()> {
         "SELECT name FROM writers WHERE held=1
          UNION SELECT e.name FROM events e WHERE json_extract(e.event,'$.type')='uncertain'
          AND NOT EXISTS (SELECT 1 FROM events later WHERE later.name=e.name
-             AND later.seq>e.seq AND json_extract(later.event,'$.type') IN ('retired','reconciled'))",
+             AND later.seq>e.seq AND json_extract(later.event,'$.type') IN ('retired','reconciled','retried'))",
     )?;
     for name in statement.query_map([], |row| row.get::<_, String>(0))? {
         super::load_for_app(db, &name?, app)?.context("writer fence without a retained run")?;

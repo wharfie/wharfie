@@ -121,6 +121,7 @@ pub(super) fn request(
         publish(db, run, now)?;
     } else if matches!(run.phase, Phase::Uncertain) {
         super::jobs::settled(db, run, now)?;
+        run.publish_retry(db)?;
     }
     Ok(true)
 }

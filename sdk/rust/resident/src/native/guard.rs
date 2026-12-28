@@ -145,6 +145,12 @@ pub fn is_shared(transcript: &File) -> bool {
     flock(transcript, FlockOperation::NonBlockingLockExclusive) == Err(Errno::WOULDBLOCK)
 }
 
+/// Whether this lock proves that none is left. A filesystem without locks
+/// proves nothing.
+pub fn is_released(transcript: &File) -> bool {
+    flock(transcript, FlockOperation::NonBlockingLockExclusive).is_ok()
+}
+
 /// The guard's side.
 pub fn run() -> ExitCode {
     let group = getpgrp();

@@ -8,6 +8,7 @@ mod interruption;
 mod jobs;
 mod operations;
 mod recovery;
+mod retries;
 mod service;
 mod steady_file;
 mod support;
