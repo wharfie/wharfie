@@ -9,7 +9,7 @@ use super::{
 use crate::host::{HostHealth, Identity};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -439,15 +439,10 @@ pub(crate) fn open_read_only_app_for(root: &Path, expected: &Identity) -> Result
     let Some(db_path) = existing_database_path(root, &expected.app_id)? else {
         return Ok(None);
     };
-    let db = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(super::LOCK_WAIT)?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    let db = super::open_query_only(&db_path, super::LOCK_WAIT)?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
     check_schema_version(&db)?;
     let _ = read_authority(&db)?;
-    db.execute_batch("PRAGMA query_only=ON;")?;
     Ok(Some(Ledger(db, expected.clone(), None)))
 }
 

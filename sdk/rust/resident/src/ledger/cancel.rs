@@ -4,7 +4,7 @@
 //! still needs a verified transcript.
 use super::{Event, Ledger, Phase, Run, append, load_for_app, publish};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 
@@ -136,12 +136,7 @@ impl Requests {
 
     fn look(&mut self) -> Result<bool> {
         if self.db.is_none() {
-            // Reading can require the rollback of an interrupted transaction.
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-            let db = Connection::open_with_flags(&self.path, flags)?;
-            db.busy_timeout(Duration::ZERO)?;
-            db.execute_batch("PRAGMA query_only=ON;")?;
-            self.db = Some(db);
+            self.db = Some(super::open_query_only(&self.path, Duration::ZERO)?);
         }
         let db = self.db.as_ref().context("not connected")?;
         Ok(Cancellation::find(db, &self.run_id)?.is_some())
@@ -151,7 +146,7 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{Request, Resolution, Session, Step, Work, database_path};
+    use crate::ledger::{Request, Resolution, Session, Step, Work, database_path, durability};
     use anyhow::bail;
     use std::path::Path;
 
@@ -193,6 +188,30 @@ mod tests {
             Work::Attempt(session, frame) => Ok((*session, frame)),
             _ => bail!("nothing to claim"),
         }
+    }
+
+    #[test]
+    fn cancellation_poll_recovers_a_hot_journal_but_never_waits_for_a_writer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut ledger = open(root.path())?;
+        ledger.enqueue("job", request("job")?)?;
+        ledger.cancel("job", "stop")?;
+        drop(ledger);
+        let live = database_path(root.path())?;
+        let path = live.with_file_name("interrupted.sqlite3");
+        durability::hot_copy(&live, &path, "DELETE FROM cancellations")?;
+        let mut requests = Requests::new(path.clone(), "run-job".into());
+        assert!(requests.requested());
+        durability::check_rollback_connection(requests.db.as_ref().unwrap(), Duration::ZERO, true)?;
+
+        let holder = Connection::open(path)?;
+        holder.execute_batch("BEGIN EXCLUSIVE")?;
+        assert!(!requests.requested());
+        assert!(requests.db.is_none());
+        assert!(!requests.requested());
+        holder.execute_batch("ROLLBACK")?;
+        assert!(requests.requested());
+        Ok(())
     }
 
     #[test]

@@ -53,6 +53,50 @@ fn app_id() -> &'static str {
 /// lock. A worker that gave up sooner would exit and lose its live attempts.
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(60);
 
+// Set the caller's busy timeout first. Even PRAGMA synchronous can read the
+// schema and recover a hot journal. On macOS request F_FULLFSYNC for the
+// restored database before that read. SQLite still uses plain fsync for
+// the hot journal itself during replay.
+fn durable_sync(db: &Connection) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    db.execute_batch("PRAGMA fullfsync=ON;")?;
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    Ok(())
+}
+
+pub(crate) fn configure_writer(db: &Connection) -> Result<()> {
+    durable_sync(db)?;
+    #[cfg(target_os = "macos")]
+    {
+        // SQLite never full-flushes a directory after unlinking the journal.
+        // TRUNCATE commits by flushing the emptied journal instead. This is
+        // per connection; switching out of WAL would need an exclusive lock.
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if mode == "delete" {
+            let selected: String =
+                db.query_row("PRAGMA journal_mode=TRUNCATE", [], |row| row.get(0))?;
+            ensure!(
+                selected == "truncate",
+                "SQLite kept journal mode {selected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Logical readers need write access for SQLite crash recovery, but must
+// never create a store, migrate its schema or change its contents.
+fn open_query_only(path: &Path, timeout: Duration) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(timeout)?;
+    durable_sync(&db)?;
+    db.execute_batch("PRAGMA query_only=ON;")?;
+    Ok(db)
+}
+
 /// Half of the integers that JavaScript can count, so that a deadline is one.
 pub(crate) const MAX_DELAY_MS: u64 = 1 << 52;
 
@@ -967,7 +1011,8 @@ impl Ledger {
         let mut db =
             Connection::open_with_flags(database_path_for(root, &expected.app_id)?, flags)?;
         db.busy_timeout(timeout)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        configure_writer(&db)?;
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
         if create {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let empty: bool = tx.query_row(
@@ -1217,6 +1262,113 @@ impl Ledger {
         publish(&tx, &mut run, now)?;
         tx.commit()?;
         session.run = run;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod durability {
+    use super::*;
+
+    pub(super) fn check_rollback_connection(
+        db: &Connection,
+        timeout: Duration,
+        query_only: bool,
+    ) -> Result<()> {
+        let pragma = |name| db.pragma_query_value(None, name, |r| r.get::<_, u64>(0));
+        assert_eq!(pragma("busy_timeout")?, timeout.as_millis() as u64);
+        assert_eq!(pragma("query_only")?, u64::from(query_only));
+        assert_eq!(pragma("synchronous")?, 2);
+        assert_eq!(pragma("fullfsync")?, u64::from(cfg!(target_os = "macos")));
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let truncate = cfg!(target_os = "macos") && !query_only;
+        assert_eq!(mode, if truncate { "truncate" } else { "delete" });
+        Ok(())
+    }
+
+    // Clone a spilled, uncommitted transaction, as if the writer died.
+    // Prove recovery is actually required before exercising the reader.
+    pub(super) fn hot_copy(live: &Path, crashed: &Path, change: &str) -> Result<()> {
+        let writer = Connection::open(live)?;
+        writer.execute_batch("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE;")?;
+        writer.execute_batch(change)?;
+        writer.cache_flush()?;
+        fs::copy(live, crashed)?;
+        fs::copy(
+            live.with_extension("sqlite3-journal"),
+            crashed.with_extension("sqlite3-journal"),
+        )?;
+        writer.execute_batch("ROLLBACK;")?;
+        let probe = Connection::open_with_flags(crashed, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let error = probe
+            .execute_batch("SELECT * FROM sqlite_schema")
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ReadOnly)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn new_and_existing_ledgers_keep_durability_local_to_each_connection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let id = Identity {
+            app_id: "durability".into(),
+            revision_id: "v1".into(),
+        };
+        let path = database_path_for(root.path(), &id.app_id)?;
+        let ledger = Ledger::open_with_identity(root.path(), true, id.clone(), true)?;
+        check_rollback_connection(&ledger.0, LOCK_WAIT, false)?;
+        drop(ledger);
+
+        // A previous build can still commit with DELETE, even after TRUNCATE.
+        let old = Connection::open(&path)?;
+        let mode: String = old.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode, "delete");
+        old.execute("UPDATE authority SET epoch=7", [])?;
+        drop(old);
+
+        let reader = inspect::open_read_only_app_for(root.path(), &id)?.unwrap();
+        check_rollback_connection(&reader.0, LOCK_WAIT, true)?;
+        assert!(reader.0.execute("DELETE FROM authority", []).is_err());
+        // MCP checks for cancellation between short admission waits.
+        let slice = Duration::from_millis(100);
+        let reopened = Ledger::open_with_timeout(root.path(), false, id, true, slice)?;
+        check_rollback_connection(&reopened.0, slice, false)?;
+        let foreign_keys: bool = reopened
+            .0
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert!(foreign_keys);
+        assert_eq!(
+            reopened
+                .0
+                .execute("UPDATE authority SET epoch=8 WHERE epoch=7", [])?,
+            1
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn full_flush_is_enabled_before_the_first_schema_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("locked.sqlite3");
+        let holder = Connection::open(&path)?;
+        holder.execute_batch("CREATE TABLE t(x); BEGIN EXCLUSIVE;")?;
+        let db = Connection::open(&path)?;
+        db.busy_timeout(Duration::ZERO)?;
+        // The lock stops setup at its first recovery-capable read.
+        let error = configure_writer(&db).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        let full: bool = db.query_row("PRAGMA fullfsync", [], |r| r.get(0))?;
+        assert!(full);
         Ok(())
     }
 }
