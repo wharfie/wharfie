@@ -7,7 +7,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { getAdapterMatrix } from '../helpers/db-adapters.js';
+import {
+  createMockedDynamoDB,
+  getAdapterMatrix,
+} from '../helpers/db-adapters.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import {
@@ -29,6 +32,7 @@ import {
   getAttemptProjectionSortKey,
   getEventSortKey,
   getInvocationProjectionSortKey,
+  getRunHeadSortKey,
   getRunProjectionSortKey,
   getTransitionSortKey,
 } from '../../src/core/lib/ledger/record-key.js';
@@ -593,6 +597,131 @@ function createClock() {
     return time;
   };
 }
+
+describe('execution ledger DynamoDB run snapshots', () => {
+  const tableName = 'execution-ledger-commit-between-pages';
+
+  test.each([1, 2])(
+    'restarts at the first page when a commit follows %i records',
+    async (limit) => {
+      const { db, fakeDocClient } = await createMockedDynamoDB();
+      try {
+        const ledger = createExecutionLedger({
+          db,
+          tableName,
+          now: createClock(),
+        });
+        const created = await ledger.createManualRun(manualRun());
+        const query = fakeDocClient.query;
+        let claiming = false;
+        let starts = 0;
+        fakeDocClient.query = async (/** @type {any} */ request) => {
+          if (claiming) return await query(request);
+          if (!request.ExclusiveStartKey) starts += 1;
+          const page = await query({ ...request, Limit: limit });
+          // Page one ends immediately before or after the original head.
+          if (starts === 1 && !request.ExclusiveStartKey) {
+            claiming = true;
+            await ledger.claimInvocation({
+              runId: RUN_ID,
+              invocationId: INVOCATION_ID,
+              fencingToken: 'between-pages',
+              expectedGeneration: 0,
+              expectedVersion: created.run.version,
+              transitionId: 'claim-between-pages',
+            });
+            claiming = false;
+          }
+          return page;
+        };
+        await expect(ledger.getRun(RUN_ID)).resolves.toMatchObject({
+          runId: RUN_ID,
+          version: created.run.version + 1,
+          lastSequence: 2,
+        });
+        expect(starts).toBe(2);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  test('a transient empty query can recover but cannot hide a known head', async () => {
+    const { db, fakeDocClient } = await createMockedDynamoDB();
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName,
+        now: createClock(),
+      });
+      const created = await ledger.createManualRun(manualRun());
+      fakeDocClient.__queueQueryResponses([{ Items: [] }]);
+      await expect(ledger.getRun(RUN_ID)).resolves.toEqual(created.run);
+
+      fakeDocClient.__queueQueryResponses(Array(3).fill({ Items: [] }));
+      await expect(ledger.getRun(RUN_ID)).rejects.toBeInstanceOf(
+        ExecutionLedgerProjectionError,
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
+  test('a stable missing receipt is corruption, not a retryable race', async () => {
+    const { db, fakeDocClient } = await createMockedDynamoDB();
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName,
+        now: createClock(),
+      });
+      await ledger.createManualRun(manualRun());
+      await db.remove({
+        tableName,
+        keyName: 'run_id',
+        keyValue: RUN_ID,
+        sortKeyName: 'sort_key',
+        sortKeyValue: getTransitionSortKey('create-run'),
+      });
+      fakeDocClient.__queryCalls.length = 0;
+      await expect(ledger.getRun(RUN_ID)).rejects.toBeInstanceOf(
+        ExecutionLedgerProjectionError,
+      );
+      expect(fakeDocClient.__queryCalls).toHaveLength(1);
+    } finally {
+      await db.close();
+    }
+  });
+
+  test('continuous head changes cause a bounded read conflict', async () => {
+    const { db, fakeDocClient } = await createMockedDynamoDB();
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName,
+        now: createClock(),
+      });
+      await ledger.createManualRun(manualRun());
+      const get = fakeDocClient.get;
+      let version = 0;
+      fakeDocClient.get = async (/** @type {any} */ request) => {
+        const response = await get(request);
+        if (request.Key.sort_key === getRunHeadSortKey()) {
+          expect(request.ConsistentRead).toBe(true);
+          if (++version > 10) throw new Error('unbounded retries');
+          response.Item.version = version;
+        }
+        return response;
+      };
+      await expect(ledger.getRun(RUN_ID)).rejects.toBeInstanceOf(
+        ExecutionLedgerConflictError,
+      );
+      expect(version).toBeGreaterThan(2);
+    } finally {
+      await db.close();
+    }
+  });
+});
 
 for (const adapter of getAdapterMatrix()) {
   describe(`${adapter.name} execution ledger contract`, () => {

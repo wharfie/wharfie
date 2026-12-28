@@ -1,5 +1,6 @@
 import envPaths from 'env-paths';
 import { promises } from 'node:fs';
+import { assertMayCreateLocalStore } from './db/lmdb-holder-lock.js';
 
 const paths = envPaths('wharfie');
 const PRIVATE_DIRECTORY_MODE = 0o700;
@@ -17,27 +18,22 @@ function getConfigDir() {
 }
 
 /**
- *
+ * Check every destination before starting any recursive mkdir. Otherwise a
+ * privileged first invocation can create its own apparent owner boundary
+ * under someone else's home before the control store checks its ancestors.
+ * @returns {Promise<void>} - The private CLI directories are ready.
  */
 async function createWharfiePaths() {
-  await Promise.all([
-    promises.mkdir(paths.data, {
-      recursive: true,
-      mode: PRIVATE_DIRECTORY_MODE,
-    }),
-    promises.mkdir(getConfigDir(), {
-      recursive: true,
-      mode: PRIVATE_DIRECTORY_MODE,
-    }),
-    promises.mkdir(paths.log, {
-      recursive: true,
-      mode: PRIVATE_DIRECTORY_MODE,
-    }),
-    promises.mkdir(paths.temp, {
-      recursive: true,
-      mode: PRIVATE_DIRECTORY_MODE,
-    }),
-  ]);
+  const directories = [paths.data, getConfigDir(), paths.log, paths.temp];
+  for (const directory of directories) assertMayCreateLocalStore(directory);
+  await Promise.all(
+    directories.map((directory) =>
+      promises.mkdir(directory, {
+        recursive: true,
+        mode: PRIVATE_DIRECTORY_MODE,
+      }),
+    ),
+  );
 }
 
 export default {

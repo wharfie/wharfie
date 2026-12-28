@@ -158,7 +158,14 @@ import {
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
 } from '../../ledger/workflow-execution-contract.js';
-import { CONDITION_TYPE, KEY_TYPE, validateTransactionWrite } from '../base.js';
+import {
+  CONDITION_TYPE,
+  DB_ADAPTER_IDENTITY,
+  DB_ADAPTER_NAMES,
+  KEY_TYPE,
+  readDBClientAdapterIdentity,
+  validateTransactionWrite,
+} from '../base.js';
 import { comparePortablePageKeys } from '../utils.js';
 import {
   assertCoordinatorAuthorityCurrent,
@@ -240,6 +247,7 @@ const RUN_DIRECTORY_CURSOR_SCHEMA_VERSION = 8;
 const RUN_DIRECTORY_DEFAULT_PAGE_SIZE = 50;
 const RUN_DIRECTORY_MAX_PAGE_SIZE = 100;
 const RUN_DIRECTORY_MAX_ROW_RETRIES = 10;
+const RUN_READ_MAX_ATTEMPTS = 3;
 const READY_WORK_DEFAULT_PAGE_SIZE = 50;
 const READY_WORK_MAX_PAGE_SIZE = 100;
 const READY_WORK_CURSOR_SCHEMA_VERSION = 1;
@@ -9393,10 +9401,16 @@ async function applyEvent(
  * @param {DBClient} db - Backing database client.
  * @param {string} tableName - One-table ledger namespace.
  * @param {string} runId - Run identity.
+ * @param {number} [maxAttempts] - Limit complete queries when the head moves.
  * @returns {Promise<Record<string, any>[]>} - All records for the run.
  */
-async function readRunRecords(db, tableName, runId) {
-  return await db.query({
+async function readRunRecords(
+  db,
+  tableName,
+  runId,
+  maxAttempts = RUN_READ_MAX_ATTEMPTS,
+) {
+  const query = {
     tableName,
     consistentRead: true,
     // A custom V10 table may deliberately retain older or lifecycle rows in the
@@ -9406,7 +9420,45 @@ async function readRunRecords(db, tableName, runId) {
       pkEq(KEY_NAME, runId),
       skBegins(SORT_KEY_NAME, EXECUTION_LEDGER_SORT_KEY_PREFIX),
     ],
-  });
+  };
+  // Local adapters scan synchronously in one snapshot, including when the
+  // resident performs the scan for a remote facade.
+  const adapter = Object.hasOwn(db, DB_ADAPTER_IDENTITY)
+    ? readDBClientAdapterIdentity(db)
+    : undefined;
+  if (adapter === DB_ADAPTER_NAMES.LMDB || adapter === DB_ADAPTER_NAMES.VANILLA)
+    return await db.query(query);
+
+  // DynamoDB's consistent reads don't isolate successive pages. Every append
+  // advances the head atomically with the projections. Fence the entire query:
+  // the head *in* the result may itself come from either side of a commit.
+  const headKey = {
+    tableName,
+    keyName: KEY_NAME,
+    keyValue: runId,
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: getRunHeadSortKey(),
+    consistentRead: true,
+  };
+  let before = await db.get(headKey);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const records = await db.query(query);
+    const after = await db.get(headKey);
+    if (hasSameCanonicalJson(before, after)) {
+      const head = records.find(
+        (record) => record?.[SORT_KEY_NAME] === headKey.sortKeyValue,
+      );
+      if (!hasSameCanonicalJson(head, after)) {
+        // A lost admission response can leave the first run query empty
+        // during reconciliation. Never report absence against a known head.
+        if (!records.length && attempt + 1 < maxAttempts) continue;
+        throw new ExecutionLedgerProjectionError(runId, 'run head mismatch');
+      }
+      return records;
+    }
+    before = after;
+  }
+  throw new ExecutionLedgerConflictError(runId, 'run changed during read');
 }
 
 /**
@@ -11386,14 +11438,16 @@ export function createExecutionLedger({
   /**
    * @param {string} runId - Run identity.
    * @param {ReturnType<typeof createLedgerPayloadReader>} [payloadReader] - Unused reader the caller keeps for this one fold.
+   * @param {number} [maxAttempts] - Limit complete run queries for this fold.
    * @returns {Promise<ReturnType<typeof foldAndVerifyRun>>} - Verified run state.
    */
   async function readFoldedRun(
     runId,
     payloadReader = createLedgerPayloadReader(payloadStore, runId),
+    maxAttempts,
   ) {
     return await foldAndVerifyRun(
-      await readRunRecords(db, resolvedTableName, runId),
+      await readRunRecords(db, resolvedTableName, runId, maxAttempts),
       runId,
       payloadReader,
       effectVerifierRegistry,
@@ -11966,10 +12020,11 @@ export function createExecutionLedger({
   /**
    * @param {string} runId - Run identity.
    * @param {ReturnType<typeof createLedgerPayloadReader>} [payloadReader] - Unused reader the caller keeps for this one fold.
+   * @param {number} [maxAttempts] - Limit complete run queries for this fold.
    * @returns {Promise<ReturnType<typeof foldAndVerifyRun>>} - Fully verified run state.
    */
-  async function readVerifiedRun(runId, payloadReader) {
-    const state = await readFoldedRun(runId, payloadReader);
+  async function readVerifiedRun(runId, payloadReader, maxAttempts) {
+    const state = await readFoldedRun(runId, payloadReader, maxAttempts);
     if (state) {
       await verifyManagedEffectSuccessorLinks(state);
       await verifyWorkflowSignalDeliveryLinks(state);
@@ -22915,40 +22970,53 @@ export function createExecutionLedger({
     const runId = listed.ledger_run_id;
     let directory = listed;
     for (let retry = 1; ; retry += 1) {
+      if (retry > 1) {
+        const row = await db.get({
+          tableName: resolvedTableName,
+          keyName: KEY_NAME,
+          keyValue: listed[KEY_NAME],
+          sortKeyName: SORT_KEY_NAME,
+          sortKeyValue: listed[SORT_KEY_NAME],
+          consistentRead: true,
+        });
+        if (!row) {
+          throw new ExecutionLedgerProjectionError(
+            runId,
+            'run directory row missing',
+          );
+        }
+        directory = normalizeRunDirectoryRecord(row, listed.app_id);
+      }
       const payloadReader = createLedgerPayloadReader(payloadStore, runId);
-      const state = await readVerifiedRun(runId, payloadReader);
+      let state;
+      try {
+        // A commit during the paged query also invalidates the directory row.
+        // Refresh both within the same retry budget, without nested retries.
+        state = await readVerifiedRun(runId, payloadReader, 1);
+      } catch (error) {
+        if (
+          !(error instanceof ExecutionLedgerConflictError) ||
+          error.runId !== runId ||
+          retry >= RUN_DIRECTORY_MAX_ROW_RETRIES
+        ) {
+          throw error;
+        }
+        continue;
+      }
       if (!state) {
         throw new ExecutionLedgerProjectionError(
           runId,
           'directory run missing',
         );
       }
-      let matches = true;
       try {
         assertRunDirectoryMatchesRun(directory, state.run);
       } catch (error) {
         if (retry >= RUN_DIRECTORY_MAX_ROW_RETRIES) throw error;
-        matches = false;
+        continue;
       }
-      if (matches) {
-        await observeWorkloadState(workloads, state, payloadReader);
-        return directory;
-      }
-      const row = await db.get({
-        tableName: resolvedTableName,
-        keyName: KEY_NAME,
-        keyValue: listed[KEY_NAME],
-        sortKeyName: SORT_KEY_NAME,
-        sortKeyValue: listed[SORT_KEY_NAME],
-        consistentRead: true,
-      });
-      if (!row) {
-        throw new ExecutionLedgerProjectionError(
-          runId,
-          'run directory row missing',
-        );
-      }
-      directory = normalizeRunDirectoryRecord(row, listed.app_id);
+      await observeWorkloadState(workloads, state, payloadReader);
+      return directory;
     }
   }
 

@@ -395,11 +395,18 @@ export async function openControlLmdb(options, ledgerTable) {
   const open = () =>
     createLMDB({ ...options, existingOnly: ledgerTable !== undefined });
   // A reviewed deployment must never take the initialization path.
-  if (
-    reviewedLmdbVolume(dbRoot) ||
-    lstatSync(dbRoot, { throwIfNoEntry: false })
-  )
-    return open();
+  if (reviewedLmdbVolume(dbRoot)) return open();
+  let existing;
+  try {
+    existing = lstatSync(dbRoot, { throwIfNoEntry: false });
+  } catch (error) {
+    // The volume probe can encounter an unsearchable parent before the
+    // creation check gets a chance to explain who owns it.
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'EACCES')
+      assertMayCreateLocalStore(dbRoot);
+    throw error;
+  }
+  if (existing) return open();
   assertMayCreateLocalStore(dbRoot);
   mkdirSync(gate, { recursive: true, mode: 0o700 });
   const lock = tryAcquireLmdbHolderLock(gate, {
@@ -706,11 +713,9 @@ export default function createLMDB(options = {}) {
         ? `${basePrefix}${skPrefixFromCondition(sk)}`
         : basePrefix;
 
-    // Bound the iterator so we don't rely on early-break to release cursors.
-    // Any key starting with scanPrefix will be < scanPrefix + "\uffff" in lexicographic order.
-    const end = `${scanPrefix}\uffff`;
-
-    for (const { value } of table.getRange({ start: scanPrefix, end })) {
+    // As in queryPage, U+FFFF is not an upper bound for a Unicode suffix.
+    for (const { key, value } of table.getRange({ start: scanPrefix })) {
+      if (!key.startsWith(scanPrefix)) break;
       if (filters.length === 0) {
         out.push(deepClone(value));
       } else {

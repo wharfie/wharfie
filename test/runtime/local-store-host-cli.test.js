@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -235,6 +236,40 @@ async function waitForReady(fixture, worker) {
 }
 
 describe('operator reads while a resident hosts its control store', () => {
+  (process.geteuid?.() ? test : test.skip)(
+    'a worker reports the private ancestor and stops automatic relaunch',
+    () => {
+      const fixture = createFixture();
+      const parent = mkdtempSync(join(fixture.root, 'private-'));
+      const controlPath = join(parent, 'control');
+      try {
+        chmodSync(parent, 0);
+        const result = spawnSync(
+          process.execPath,
+          [BIN_PATH, 'ops', 'worker', '--dir', fixture.appDir],
+          {
+            cwd: REPO_ROOT,
+            encoding: 'utf8',
+            timeout: WAIT_TIMEOUT_MS,
+            env: { ...fixture.env, WHARFIE_CONTROL_PATH: controlPath },
+          },
+        );
+        expect(result.status).toBe(78);
+        expect(result.stderr).toContain('recovery-required');
+        expect(result.stderr).toContain(
+          `belongs to uid ${process.geteuid?.()}`,
+        );
+        expect(result.stderr).not.toContain('EACCES');
+        chmodSync(parent, 0o700);
+        expect(existsSync(controlPath)).toBe(false);
+      } finally {
+        chmodSync(parent, 0o700);
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
   testOnUnix(
     'status reads through the resident, then treats retained READY and STARTED as history after a crash',
     async () => {

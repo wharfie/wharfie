@@ -103,7 +103,7 @@ function validatePersistedDatabase(value) {
  * Immutability contract:
  * - put/batchWrite store deep clones (caller mutations after write do not affect DB)
  * - get/query return deep clones (caller mutations after read do not affect DB)
- * - update performs copy-on-write (updates do not mutate stored object identity in-place)
+ * - updates copy both the stored record and incoming values, including in transactions
  *
  * Storage layout:
  *   tableName -> pkToken -> skToken -> record
@@ -327,7 +327,7 @@ export default function createVanillaDB(options = {}) {
     Object.defineProperty(cur, path[path.length - 1], {
       configurable: true,
       enumerable: true,
-      value,
+      value: deepClone(value),
       writable: true,
     });
   }

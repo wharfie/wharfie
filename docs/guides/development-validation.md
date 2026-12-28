@@ -171,9 +171,12 @@ application-state store) open in at most one process at a time:
   record; `lsof lmdb/wharfie-holder.lock` lists them.
 - A store is opened only by the user who owns it; run commands as that user.
   Any other user, root included, is refused before anything in the store is
-  touched, and no store is created inside a directory that belongs to another
-  user (a root-owned directory such as `/tmp` is fine). Never delete or replace the lock file while any Wharfie process
-  uses the store: a second file is a second, independent lock.
+  touched. Before creating missing store or CLI directories, Wharfie checks
+  the nearest existing parent. It must be yours or a root-owned directory
+  that is sticky (like `/tmp`) or not writable by group or others. A directory
+  you cannot search is refused even if root owns it. Check permissions or use
+  a path you own. Never delete or replace the lock file while any Wharfie
+  process uses the store: a second file is a second, independent lock.
 
 Test and verifier code follows the same rule: read through the product path,
 take the holder lock when opening an installed store directly, and read

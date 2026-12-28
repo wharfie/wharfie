@@ -8,6 +8,7 @@ import {
   resolveApplicationStateStorePath,
   resolveApplicationStateTableName,
 } from '../lib/config/db.js';
+import { assertMayCreateLocalStore } from '../lib/db/lmdb-holder-lock.js';
 
 const CONFIGURATION_KEYS = new Set(['adapterName', 'storePath', 'tableName']);
 const ACCESS_OPTION_KEYS = new Set(['configuration', 'readOnly']);
@@ -36,13 +37,10 @@ function canonicalProspectivePath(value, visitedLinks = new Set()) {
     try {
       stats = lstatSync(cursor);
     } catch (error) {
-      if (
-        !error ||
-        typeof error !== 'object' ||
-        /** @type {{code?: unknown}} */ (error).code !== 'ENOENT'
-      ) {
-        throw error;
-      }
+      // A worker checks isolation before it can acquire the store host.
+      const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
+      if (code === 'EACCES') assertMayCreateLocalStore(cursor);
+      if (code !== 'ENOENT') throw error;
       const parent = dirname(cursor);
       if (parent === cursor) return resolve(value);
       missing.push(basename(cursor));

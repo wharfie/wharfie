@@ -593,6 +593,73 @@ function runLocalDBContract(adapter) {
       }
     });
 
+    test('updates and transactional updates detach caller-owned values', async () => {
+      tmpDir = makeTmpDir();
+      db = await adapter.create(tmpDir);
+      const tableName = 'items';
+      const key = { keyName: 'pk', sortKeyName: 'sk' };
+      const target = { ...key, keyValue: 'p', sortKeyValue: 's' };
+      await db.put({ tableName, ...key, record: { pk: 'p', sk: 's' } });
+
+      const data = { counts: [1] };
+      await db.update({
+        tableName,
+        ...target,
+        updates: [{ property: ['data'], propertyValue: data }],
+      });
+      data.counts[0] = 999;
+      const nested = [{ count: 2 }];
+      await db.transactionWrite({
+        tableName,
+        updateRequests: [
+          {
+            ...target,
+            updates: [{ property: ['data', 'nested'], propertyValue: nested }],
+          },
+        ],
+      });
+      nested[0].count = 999;
+      expect(await db.get({ tableName, ...target })).toEqual({
+        pk: 'p',
+        sk: 's',
+        data: { counts: [1], nested: [{ count: 2 }] },
+      });
+    });
+
+    test('prefix queries include Unicode suffixes through the last matching key', async () => {
+      tmpDir = makeTmpDir();
+      db = await adapter.create(tmpDir);
+      const tableName = 'items';
+      const records = [
+        { pk: 'p', sk: 'item#' },
+        { pk: 'p', sk: 'item#\ufffftail' },
+        { pk: 'p', sk: 'item#😀' },
+        { pk: 'p', sk: 'item#😁', visible: 'no' },
+        { pk: 'p', sk: 'item$' },
+        { pk: 'q', sk: 'item#😀' },
+      ];
+      for (const record of records) {
+        await db.put({
+          tableName,
+          keyName: 'pk',
+          sortKeyName: 'sk',
+          record: { visible: 'yes', ...record },
+        });
+      }
+      const rows = await db.query({
+        tableName,
+        consistentRead: true,
+        keyConditions: [
+          keyEquals('PRIMARY', 'pk', 'p'),
+          beginsWith('SORT', 'sk', 'item#'),
+          fieldEquals('visible', 'yes'),
+        ],
+      });
+      expect(rows.map((row) => row.sk).sort()).toEqual(
+        ['item#', 'item#\ufffftail', 'item#😀'].sort(),
+      );
+    });
+
     test('supports put/get/update/query/remove and batchWrite semantics', async () => {
       tmpDir = makeTmpDir();
       db = await adapter.create(tmpDir);

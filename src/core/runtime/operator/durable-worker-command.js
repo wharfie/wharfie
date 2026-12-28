@@ -50,6 +50,12 @@ function recoveryRequired(error) {
       return 'Coordinator ownership is unresolved.';
     }
     if (
+      item instanceof LocalStoreLockError &&
+      Number.isSafeInteger(item.ownerUid)
+    ) {
+      return `Access denied under a local store directory that belongs to uid ${item.ownerUid}. Check directory search permissions or use a directory you own.`;
+    }
+    if (
       item instanceof LedgerServiceOwnershipConflictError ||
       item instanceof LedgerServiceOwnershipRecordError ||
       item instanceof ResidentScheduleOwnershipLostError ||
