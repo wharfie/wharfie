@@ -23,6 +23,9 @@ class AwsSingleNodeEvidenceUnknownError extends Error {}
 
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
 const inspectAwsSingleNodeInstance = jest.fn();
+const inspectAwsSingleNodeEmptyCompute = jest.fn(async () => ({
+  status: 'absent',
+}));
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
 const inspectAwsSingleNodeRootVolume = jest.fn();
 /** @type {jest.Mock<(value: unknown) => Promise<Readonly<Record<string, any>>>>} */
@@ -35,6 +38,10 @@ jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
   AwsSingleNodeEvidenceConflictError,
   AwsSingleNodeEvidenceTransientError,
   AwsSingleNodeEvidenceUnknownError,
+  inspectAwsSingleNodeEmptyCompute,
+  inspectAwsSingleNodeUntrackedCompute: jest.fn(),
+  inspectAwsSingleNodeExpiredInstance: jest.fn(),
+  inspectAwsSingleNodeRootVolumeSlot: inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
   inspectAwsSingleNodeSecurityGroup,
@@ -204,6 +211,7 @@ function makeProvider(options = {}) {
   const noEffect = new Set(options.noEffect ?? []);
 
   inspectAwsSingleNodeInstance.mockClear();
+  inspectAwsSingleNodeEmptyCompute.mockClear();
   inspectAwsSingleNodeRootVolume.mockClear();
   inspectAwsSingleNodeSecurityGroup.mockClear();
   inspectAwsSingleNodeInstance.mockImplementation(
@@ -366,7 +374,11 @@ function makeProvider(options = {}) {
       current += options.sleepToDeadline
         ? AWS_SINGLE_NODE_DESTRUCTION_DEADLINE_MILLISECONDS
         : milliseconds;
-      if (options.releaseRootOnSleep && state.rootVolume.status !== 'absent') {
+      if (
+        options.releaseRootOnSleep &&
+        deletions.some((record) => record.role === 'instance') &&
+        state.rootVolume.status !== 'absent'
+      ) {
         state.rootVolume = rootObservation('available');
       }
     },
@@ -391,6 +403,10 @@ function convergenceInput(provider, overrides = {}) {
   return {
     intent: INTENT,
     storedResourceIds: IDS,
+    observedRootVolumeId: null,
+    recordComputeObservation: jest.fn(async () => {}),
+    recordUntrackedIds: jest.fn(async () => {}),
+    untrackedIds: [],
     storedDestroyAttempts: EMPTY_EVIDENCE,
     storedDeletionRecords: EMPTY_EVIDENCE,
     api: provider.api,
@@ -408,17 +424,27 @@ describe('AWS single-node destruction convergence', () => {
     expect(provider.events).toEqual([
       'inspect:instance',
       'attempt:instance',
+      'inspect:instance',
+      'inspect:rootVolume',
       'mutate:instance',
+      'inspect:instance',
+      'sleep:5000',
       'inspect:instance',
       'deletion:instance',
       'inspect:rootVolume',
       'attempt:rootVolume',
+      'inspect:rootVolume',
       'mutate:rootVolume',
+      'inspect:rootVolume',
+      'sleep:5000',
       'inspect:rootVolume',
       'deletion:rootVolume',
       'inspect:securityGroup',
       'attempt:securityGroup',
+      'inspect:securityGroup',
       'mutate:securityGroup',
+      'inspect:securityGroup',
+      'sleep:5000',
       'inspect:securityGroup',
       'deletion:securityGroup',
     ]);
@@ -444,7 +470,7 @@ describe('AWS single-node destruction convergence', () => {
     expect(JSON.stringify(result)).not.toMatch(/secret|credential/iu);
   });
 
-  it('does nothing for null never-created IDs and returns null deletions', async () => {
+  it('confirms empty compute for never-created IDs without recording deletions', async () => {
     const provider = makeProvider();
     const result = await provider.converge(
       convergenceInput(provider, {
@@ -464,7 +490,7 @@ describe('AWS single-node destruction convergence', () => {
     expect(provider.api.terminateInstances).not.toHaveBeenCalled();
     expect(provider.api.deleteVolume).not.toHaveBeenCalled();
     expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
-    expect(provider.now).not.toHaveBeenCalled();
+    expect(inspectAwsSingleNodeEmptyCompute).toHaveBeenCalledTimes(2);
     expect(result.resources).toEqual({
       instance: {
         providerResourceId: null,
@@ -482,6 +508,87 @@ describe('AWS single-node destruction convergence', () => {
         deletionId: null,
       },
     });
+  });
+
+  it.each(['instance', 'rootVolume', 'securityGroup'])(
+    'does not settle %s from one empty inventory pair after the journal write',
+    async (role) => {
+      const provider = makeProvider();
+      const persist = provider.recordDestroyAttempt.getMockImplementation();
+      provider.recordDestroyAttempt.mockImplementation(async (attempt) => {
+        await persist?.(attempt);
+        if (attempt.role !== role) return;
+        if (role === 'instance')
+          inspectAwsSingleNodeInstance.mockResolvedValueOnce(
+            instanceObservation('absent'),
+          );
+        if (role === 'rootVolume')
+          inspectAwsSingleNodeRootVolume.mockResolvedValueOnce(
+            rootObservation('absent'),
+          );
+        if (role === 'securityGroup')
+          inspectAwsSingleNodeSecurityGroup.mockResolvedValueOnce(
+            securityGroupObservation('absent'),
+          );
+      });
+      await expect(
+        provider.converge(convergenceInput(provider)),
+      ).resolves.toMatchObject({ status: 'destroyed' });
+      expect(provider.api.terminateInstances).toHaveBeenCalledTimes(1);
+      expect(provider.api.deleteVolume).toHaveBeenCalledTimes(1);
+      expect(provider.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+      expect(provider.events.indexOf(`deletion:${role}`)).toBeGreaterThan(
+        provider.events.indexOf(`mutate:${role}`),
+      );
+      expect(provider.state.rootVolume.status).toBe('absent');
+      expect(provider.state.securityGroup.status).toBe('absent');
+    },
+  );
+
+  it('requires consecutive empty observations across a failed confirmation and a lost delete reply', async () => {
+    const provider = makeProvider({
+      instance: instanceObservation('terminal'),
+      rootVolume: rootObservation('available'),
+    });
+    provider.api.deleteVolume.mockImplementationOnce(async () => {
+      inspectAwsSingleNodeRootVolume
+        .mockResolvedValueOnce(rootObservation('absent'))
+        .mockRejectedValueOnce(new AwsSingleNodeEvidenceTransientError())
+        .mockResolvedValueOnce(rootObservation('absent'));
+      throw new Error('lost response without effect');
+    });
+    await expect(
+      provider.converge(convergenceInput(provider)),
+    ).resolves.toMatchObject({ status: 'destroyed' });
+    expect(provider.api.deleteVolume).toHaveBeenCalledTimes(2);
+    expect(provider.state.rootVolume.status).toBe('absent');
+  });
+
+  it('does not trust one empty lookup on restart when a stored deletion conflicts with live evidence', async () => {
+    const provider = makeProvider();
+    inspectAwsSingleNodeInstance.mockResolvedValueOnce(
+      instanceObservation('absent'),
+    );
+    await expect(
+      provider.converge(
+        convergenceInput(provider, {
+          storedDeletionRecords: {
+            ...EMPTY_EVIDENCE,
+            instance: createAwsDeletionRecord(
+              INTENT,
+              'instance',
+              IDS.instance,
+              null,
+            ),
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({
+      role: 'instance',
+      reason: 'resource-reappeared',
+    });
+    expect(provider.api.deleteVolume).not.toHaveBeenCalled();
+    expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
   });
 
   it('records terminal and already auto-deleted resources without new fences', async () => {
@@ -523,6 +630,31 @@ describe('AWS single-node destruction convergence', () => {
     );
   });
 
+  it('waits through a stale running poll after shutdown without repeating termination', async () => {
+    const provider = makeProvider();
+    const terminate = provider.api.terminateInstances.getMockImplementation();
+    if (!terminate) throw new Error('missing termination fake');
+    provider.api.terminateInstances.mockImplementationOnce(async (request) => {
+      const result = await terminate(request);
+      inspectAwsSingleNodeInstance
+        .mockResolvedValueOnce(
+          instanceObservation('terminal', { instanceState: 'shutting-down' }),
+        )
+        .mockResolvedValueOnce(instanceObservation('present'));
+      return result;
+    });
+    await expect(
+      provider.converge(convergenceInput(provider)),
+    ).resolves.toMatchObject({ status: 'destroyed' });
+    expect(provider.api.terminateInstances).toHaveBeenCalledTimes(1);
+    expect(provider.events.indexOf('deletion:instance')).toBeGreaterThan(
+      provider.events.indexOf(
+        'inspect:instance',
+        provider.events.indexOf('mutate:instance'),
+      ),
+    );
+  });
+
   it('recovers every lost mutation response only through exact readback', async () => {
     const provider = makeProvider({
       lostResponses: ['instance', 'rootVolume', 'securityGroup'],
@@ -543,12 +675,15 @@ describe('AWS single-node destruction convergence', () => {
 
     await provider.converge(convergenceInput(provider));
 
-    const sleepIndex = provider.events.findIndex((event) =>
-      event.startsWith('sleep:'),
+    const firstRootRead = provider.events.indexOf(
+      'inspect:rootVolume',
+      provider.events.indexOf('deletion:instance'),
     );
-    expect(sleepIndex).toBeGreaterThan(
-      provider.events.indexOf('inspect:rootVolume'),
+    expect(firstRootRead).toBeGreaterThan(0);
+    const sleepIndex = provider.events.findIndex(
+      (event, index) => index > firstRootRead && event.startsWith('sleep:'),
     );
+    expect(sleepIndex).toBeGreaterThan(firstRootRead);
     expect(provider.events.indexOf('attempt:rootVolume')).toBeGreaterThan(
       sleepIndex,
     );
@@ -565,16 +700,70 @@ describe('AWS single-node destruction convergence', () => {
         attachmentStatus: 'unexpected',
       }),
     });
-    provider.api.terminateInstances.mockImplementationOnce(async () => {
-      provider.events.push('mutate:instance');
-      provider.state.instance = instanceObservation('terminal');
+    await expect(
+      provider.converge(convergenceInput(provider)),
+    ).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      role: 'rootVolume',
+      reason: 'unexpected-attachment',
+    });
+    expect(provider.api.deleteVolume).not.toHaveBeenCalled();
+    expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    expect(provider.api.terminateInstances).not.toHaveBeenCalled();
+  });
+
+  it.each(['unowned', 'detached', 'missing'])(
+    'will not terminate over an %s live root',
+    async (kind) => {
+      const provider = makeProvider({ sleepToDeadline: true });
+      provider.recordDestroyAttempt.mockImplementationOnce(async () => {
+        provider.state.rootVolume =
+          kind === 'unowned'
+            ? rootObservation('present', { ownershipStatus: 'absent' })
+            : rootObservation(kind === 'missing' ? 'absent' : 'available');
+      });
+      await expect(
+        provider.converge(convergenceInput(provider)),
+      ).rejects.toMatchObject({ role: 'rootVolume' });
+      expect(provider.api.terminateInstances).not.toHaveBeenCalled();
+      expect(provider.recordDeletion).not.toHaveBeenCalled();
+      expect(provider.api.deleteVolume).not.toHaveBeenCalled();
+      expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([null, 'vol-0aaaaaaaaaaaaaaa0'])(
+    'blocks a changed live root mapping (%s) after persisting the termination fence',
+    async (rootVolumeId) => {
+      const provider = makeProvider();
+      provider.recordDestroyAttempt.mockImplementationOnce(async () => {
+        provider.state.instance = instanceObservation('present', {
+          rootVolumeId,
+        });
+      });
+      await expect(
+        provider.converge(convergenceInput(provider)),
+      ).rejects.toMatchObject({
+        code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+        role: 'rootVolume',
+        reason: 'mapping-mismatch',
+      });
+      expect(provider.api.terminateInstances).not.toHaveBeenCalled();
+      expect(provider.api.deleteVolume).not.toHaveBeenCalled();
+      expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks for a new attachment after persisting the root delete fence', async () => {
+    const provider = makeProvider({
+      instance: instanceObservation('terminal'),
+      rootVolume: rootObservation('available'),
+    });
+    provider.recordDestroyAttempt.mockImplementationOnce(async () => {
       provider.state.rootVolume = rootObservation('present', {
-        specStatus: 'conflict',
         attachmentStatus: 'unexpected',
       });
-      return { unsafeProviderDetail: 'ignored' };
     });
-
     await expect(
       provider.converge(convergenceInput(provider)),
     ).rejects.toMatchObject({
@@ -589,7 +778,7 @@ describe('AWS single-node destruction convergence', () => {
   it('allows exactly owned fixed-spec drift to be purged', async () => {
     const provider = makeProvider({
       instance: instanceObservation('present', { specStatus: 'conflict' }),
-      rootVolume: rootObservation('available', { specStatus: 'conflict' }),
+      rootVolume: rootObservation('present', { specStatus: 'conflict' }),
       securityGroup: securityGroupObservation('present', {
         specStatus: 'conflict',
       }),
@@ -701,7 +890,7 @@ describe('AWS single-node destruction convergence', () => {
     await expect(
       transient.converge(convergenceInput(transient)),
     ).resolves.toMatchObject({ status: 'destroyed' });
-    expect(transient.sleep).toHaveBeenCalledTimes(1);
+    expect(transient.sleep).toHaveBeenCalledTimes(4);
 
     const unknown = makeProvider();
     inspectAwsSingleNodeInstance.mockRejectedValueOnce(
@@ -718,7 +907,7 @@ describe('AWS single-node destruction convergence', () => {
     expect(JSON.stringify(failure)).not.toContain('unsafe unknown detail');
   });
 
-  it('times out bounded dependency retries without a real wait', async () => {
+  it('times out before deleting the group if compute absence cannot be confirmed', async () => {
     const provider = makeProvider({
       instance: instanceObservation('absent'),
       rootVolume: rootObservation('absent'),
@@ -736,7 +925,24 @@ describe('AWS single-node destruction convergence', () => {
     await expect(provider.converge(input)).rejects.toBeInstanceOf(
       AwsSingleNodeDestructionTimeoutError,
     );
-    expect(provider.api.deleteSecurityGroup).toHaveBeenCalledTimes(1);
+    expect(inspectAwsSingleNodeEmptyCompute).toHaveBeenCalledTimes(1);
+    expect(provider.api.deleteSecurityGroup).not.toHaveBeenCalled();
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+  });
+
+  it('bounds dependency retries when the group remains after deletion', async () => {
+    const provider = makeProvider({ noEffect: ['securityGroup'] });
+    await expect(
+      provider.converge(
+        convergenceInput(provider, {
+          storedResourceIds: {
+            ...EMPTY_EVIDENCE,
+            securityGroup: IDS.securityGroup,
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(AwsSingleNodeDestructionTimeoutError);
+    expect(provider.api.deleteSecurityGroup).toHaveBeenCalled();
     expect(provider.recordDeletion).not.toHaveBeenCalled();
   });
 

@@ -119,6 +119,47 @@ afterEach(async () => {
 });
 
 describe('frozen dependency closure planning', () => {
+  it.each([
+    'devDependencies',
+    'dependencies',
+    'optionalDependencies',
+    'peerDependencies',
+  ])('ignores unrelated root %s only during selection', async (field) => {
+    const lock = createLock(
+      { dependencies: { alpha: '1.0.0' } },
+      { 'node_modules/alpha': registryPackage('alpha', '1.0.0') },
+    );
+    const original = await plan(lock);
+    const root = lock.packages[''];
+    root[field] = { ...root[field], JSONStream: '^1.3.5', tool: '' };
+    if (field === 'peerDependencies') {
+      root.peerDependenciesMeta = { JSONStream: { optional: true } };
+    }
+    // Even the physical nodes of unselected roots must not be resolved.
+    lock.packages['node_modules/tool'] = null;
+
+    const result = await plan(lock);
+    expect(result.plan.roots).toEqual(original.plan.roots);
+    expect(result.plan.packages).toEqual(original.plan.packages);
+    expect(result.plan.lock).not.toEqual(original.plan.lock);
+    expect(result.digest).not.toEqual(original.digest);
+  });
+
+  it.each([
+    [{ dependencies: { alpha: '' } }, /canonical string/],
+    [{ optionalDependencies: { alpha: ' 1.0.0' } }, /canonical string/],
+    [{ dependencies: { alpha: '^2.0.0' } }, /valid frozen lock node/],
+    [{ devDependencies: { alpha: '1.0.0' } }, /production or optional/],
+    [{ peerDependenciesMeta: { alpha: {} } }, /declared peer dependency/],
+    [{ optionalDependencies: [] }, /must be an object/],
+  ])('rejects invalid selected root declarations: %j', async (extra, error) => {
+    const lock = createLock(
+      { dependencies: { alpha: '1.0.0' }, ...extra },
+      { 'node_modules/alpha': registryPackage('alpha', '1.0.0') },
+    );
+    await expect(plan(lock)).rejects.toThrow(error);
+  });
+
   it('selects exact physical transitive and peer nodes without unrelated roots', async () => {
     const lock = createLock(
       {
@@ -658,6 +699,25 @@ describe('frozen dependency closure planning', () => {
     ]);
   });
 
+  it('does not accept inherited names as peers in a serialized plan', async () => {
+    const lock = createLock(
+      { dependencies: { alpha: '1.0.0' } },
+      {
+        'node_modules/alpha': registryPackage('alpha', '1.0.0', {
+          peerDependencies: { adapter: '1.0.0' },
+          peerDependenciesMeta: { adapter: { optional: true } },
+        }),
+      },
+    );
+    const candidate = structuredClone((await plan(lock)).plan);
+    candidate.packages[0].manifestContract.peerDependenciesMeta.constructor = {
+      optional: true,
+    };
+    expect(() =>
+      validateFrozenDependencyClosurePlan(sortCanonicalJsonValue(candidate)),
+    ).toThrow(/must name a declared peer dependency/);
+  });
+
   it('rejects a required package that is incompatible with the target', async () => {
     const lock = createLock(
       { dependencies: { alpha: '1.0.0' } },
@@ -780,6 +840,11 @@ describe('frozen dependency closure planning', () => {
       'malformed dependency map',
       { dependencies: ['not-a-map'] },
       'dependencies must be an object',
+    ],
+    [
+      'a noncanonical transitive dependency',
+      { dependencies: { JSONStream: '^1.3.5' } },
+      'invalid package name',
     ],
     [
       'peer metadata for an undeclared peer',

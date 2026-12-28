@@ -176,6 +176,36 @@ describe('single-node remote application execution', () => {
     ]);
   });
 
+  it.each([254, 255])(
+    'separates definite application exits from possible SSH failure (%s)',
+    async (exitCode) => {
+      const fixture = await createSingleNodeStatusAuthorityFixture();
+      const outcome = createProcessOutcome({
+        exitCode,
+        stdout: 'partial',
+        stderr: 'diagnostic',
+      });
+      const harness = makeHarness(fixture, successfulRun(fixture, outcome));
+      await expect(
+        harness.executor.execute({
+          journal: createSingleNodeStatusActiveJournal(fixture),
+          dataRoot: DATA_ROOT,
+          argv: [],
+        }),
+      ).resolves.toEqual(
+        exitCode === 255
+          ? {
+              ...outcome,
+              status: 'ambiguous',
+              exitCode: null,
+              stdout: Buffer.alloc(0),
+              stderr: Buffer.alloc(0),
+            }
+          : outcome,
+      );
+    },
+  );
+
   it('preserves an exact ambiguous bounded application outcome', async () => {
     const fixture = await createSingleNodeStatusAuthorityFixture();
     const outcome = {

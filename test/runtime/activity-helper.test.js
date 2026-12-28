@@ -343,6 +343,115 @@ describe('activity helper status', () => {
 });
 
 describe('activity helper containment', () => {
+  it.each([
+    ['keeps the result of a command that ended', 'ended'],
+    ['reports a command timeout', 'timeout'],
+    ['gives up sooner after an interruption', 'running'],
+    ['gives up sooner if interrupted during that wait', 'probing'],
+  ])(
+    '%s when its group takes ten seconds to disappear',
+    async (_label, mode) => {
+      const kill = process.kill;
+      const now = performance.now.bind(performance);
+      let probes = 0;
+      let elapsed = 0;
+      jest.spyOn(performance, 'now').mockImplementation(() => now() + elapsed);
+      jest.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        // The first probe authorizes the launch. The second follows the stop.
+        if (pid < 0 && ++probes === 2) {
+          if (mode === 'probing') helper.stop();
+          elapsed = 10_000;
+          throw Object.assign(new Error('exiting'), { code: 'EPERM' });
+        }
+        return kill(pid, signal);
+      });
+      const helper = startProgram(
+        mode === 'running' || mode === 'timeout'
+          ? `setInterval(() => {}, 1000);
+             require('node:fs').writeFileSync('running', String(process.pid));`
+          : `process.stdout.write('done');`,
+        { timeoutMs: mode === 'timeout' ? 500 : TEST_TIMEOUT_MS },
+      );
+      const closed = helper.closed.catch((error) => error.message);
+      if (mode === 'running') {
+        await waitForFile('running');
+        helper.stop();
+      }
+      await expect(closed).resolves.toEqual(
+        mode === 'ended'
+          ? { ok: true, stdout: 'done' }
+          : mode === 'timeout'
+            ? { ok: false, reason: 'timeout' }
+            : 'Activity helper group exit unconfirmed.',
+      );
+      expect(probes).toBeGreaterThanOrEqual(2);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'brings the close limit forward if interrupted before the leader exits',
+    async () => {
+      const start = globalThis.setTimeout;
+      /** @type {number[]} */
+      const limits = [];
+      jest.spyOn(globalThis, 'setTimeout').mockImplementation(
+        /** @type {any} */ (
+          (/** @type {() => void} */ callback, /** @type {number} */ ms) => {
+            limits.push(ms);
+            if (ms === 60_000) queueMicrotask(() => helper.stop());
+            return start(callback, ms);
+          }
+        ),
+      );
+      const helper = startProgram(`process.stdout.write('done');`);
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'interrupted',
+      });
+      expect(limits.filter((ms) => ms === 60_000 || ms === 5_000)).toEqual([
+        60_000, 5_000,
+      ]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'uses the five-second shutdown limit when beforeStart fails',
+    async () => {
+      const start = globalThis.setTimeout;
+      /** @type {number[]} */
+      const limits = [];
+      jest.spyOn(globalThis, 'setTimeout').mockImplementation(
+        /** @type {any} */ (
+          (/** @type {() => void} */ callback, /** @type {number} */ ms) => {
+            limits.push(ms);
+            return start(callback, ms);
+          }
+        ),
+      );
+      const helper = startActivityHelper(
+        {
+          executable: process.execPath,
+          args: ['-e', `process.stdout.write('done');`],
+          env: {},
+          timeoutMs: TEST_TIMEOUT_MS,
+        },
+        root,
+        async () => {
+          throw new Error('pin failed');
+        },
+      );
+      await expect(helper.closed).rejects.toThrow(
+        'Helper supervision could not be established.',
+      );
+      expect(limits.filter((ms) => ms === 60_000 || ms === 5_000)).toEqual([
+        5_000,
+      ]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
   it(
     'reaps a TERM-resistant descendant after the command signals its group',
     async () => {
@@ -397,6 +506,49 @@ describe('activity helper containment', () => {
       await expect(helper.closed).resolves.toEqual({
         ok: false,
         reason: 'timeout',
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it.each(['USR1', 'HUP', 'ALRM'])(
+    'survives a command signalling its own group with %s and reaps it on timeout',
+    async (signal) => {
+      const helper = startProgram('', {
+        executable: '/bin/sh',
+        args: [
+          '-c',
+          `trap "" ${signal}; printf '%d' "$$" > running; kill -${signal} 0; /bin/sleep 30`,
+        ],
+        timeoutMs: 500,
+      });
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'timeout',
+      });
+      await expectGone('running');
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'reaps a command whose process group is suspended with SIGSTOP',
+    async () => {
+      const helper = startProgram('', {
+        executable: '/bin/sh',
+        args: [
+          '-c',
+          'printf "%d" "$$" > stopped; kill -STOP 0; printf resumed > resumed',
+        ],
+        timeoutMs: 500,
+      });
+      await expect(helper.closed).resolves.toEqual({
+        ok: false,
+        reason: 'timeout',
+      });
+      await expectGone('stopped');
+      await expect(fsp.stat(path.join(root, 'resumed'))).rejects.toMatchObject({
+        code: 'ENOENT',
       });
     },
     TEST_TIMEOUT_MS,

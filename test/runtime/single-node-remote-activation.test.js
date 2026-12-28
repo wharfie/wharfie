@@ -10,6 +10,10 @@ import { createApplicationRevision } from '../../src/core/runtime/application-re
 import { createArtifactRecord } from '../../src/core/runtime/artifact-record.js';
 import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
 import {
+  drainRelease,
+  nextDrainId,
+} from '../../src/core/runtime/services/systemd-drain-fence.js';
+import {
   createSingleNodeCloudInit,
   SINGLE_NODE_BOOTSTRAP_COMPLETE_PATH,
   SINGLE_NODE_BOOTSTRAP_IDENTITY_PATH,
@@ -229,7 +233,7 @@ function outcome({
 
 /**
  * @param {Awaited<ReturnType<typeof makeFixture>>} fixture
- * @param {{drain?: 'pending'|'closed'|'lost', drainReceipt?: Record<string, any>, readinessFailures?: number, bootstrapIdentity?: unknown, corruptDigest?: boolean, convergeArtifactId?: string, linkAmbiguousExact?: boolean, staleUploadBytes?: Buffer, artifactEntries?: {name: string, type: string}[], cachedArtifactBytes?: Buffer, cachedExecutable?: boolean, cachedType?: string, cachedMode?: string, cachedUid?: number, cachedLinks?: number, artifactInspectionFailure?: boolean, artifactEntryOutput?: string|Buffer}} [options]
+ * @param {{guardedStatus?:Record<string,any>,drain?: 'pending'|'closed'|'lost', drainReceipt?: Record<string, any>, readinessFailures?: number, bootstrapIdentity?: unknown, corruptDigest?: boolean, convergeArtifactId?: string, linkAmbiguousExact?: boolean, staleUploadBytes?: Buffer, artifactEntries?: {name: string, type: string}[], cachedArtifactBytes?: Buffer, cachedExecutable?: boolean, cachedType?: string, cachedMode?: string, cachedUid?: number, cachedLinks?: number, artifactInspectionFailure?: boolean, artifactEntryOutput?: string|Buffer}} [options]
  */
 function makeRemote(fixture, options = {}) {
   /** @type {Map<string, Buffer>} */
@@ -459,6 +463,9 @@ function makeRemote(fixture, options = {}) {
             schemaVersion: 1,
             kind: 'wharfie.service.result',
             action: argv[3],
+            ...(options.guardedStatus
+              ? { drainTransitionId: JSON.parse(argv[8]).transitionId }
+              : {}),
             ...(argv[3] === 'update'
               ? {
                   admission: {
@@ -489,10 +496,12 @@ function makeRemote(fixture, options = {}) {
         });
       }
       if (argv[0] === installedPath && argv[3] === 'status') {
-        const release = {
+        const invocation = {
           artifactId: fixture.desired.artifact.artifactId,
           revisionId: fixture.desired.artifact.revisionId,
         };
+        const release =
+          options.guardedStatus?.activation?.selected ?? invocation;
         const unit = `wharfie-${fixture.desired.intent.appId}.service`;
         return outcome({
           stdout: JSON.stringify({
@@ -528,9 +537,12 @@ function makeRemote(fixture, options = {}) {
             },
             activation: {
               phase: 'ACTIVE',
+              action: null,
+              lastOutcome: 'target-active',
               desired: release,
               selected: release,
             },
+            ...options.guardedStatus,
             integrity: { status: 'verified', ...release },
             persistence: {
               linger: true,
@@ -542,9 +554,10 @@ function makeRemote(fixture, options = {}) {
               kind: 'wharfie.service.desired-convergence',
               appId: fixture.desired.intent.appId,
               unit,
-              desired: release,
+              desired: invocation,
               disposition: 'authorized',
               basis: 'durable-active',
+              ...options.guardedStatus?.desiredConvergence,
             },
           }),
         });
@@ -616,6 +629,241 @@ function evidenceContext(fixture, evidence, overrides = {}) {
 }
 
 describe('single-node remote activation', () => {
+  it.each([
+    'manual-pause',
+    'resumed',
+    'resumed-wrong-pid',
+    'lost-reopen',
+    'not-retired',
+    'dead',
+    'stale',
+    'wrong-source',
+  ])(
+    'settles independent admission only with a verified healthy retired source (%s)',
+    async (fault) => {
+      const fixture = await makeFixture();
+      const source = {
+        artifactId: artifactId('source'),
+        revisionId: `wrv1_${sha256Base64Url('source')}`,
+      };
+      const target = drainRelease(fixture.desired.artifact);
+      const transitionId = nextDrainId(
+        fixture.desired.intent.appId,
+        { recordVersion: 5, selectionGeneration: 1 },
+        source,
+        target,
+      );
+      const open = fault.startsWith('resumed');
+      const state = open ? 'OPEN' : 'CLOSED';
+      const version = open ? 2 : fault === 'lost-reopen' ? 3 : 1;
+      const remote = makeRemote(fixture, {
+        drainReceipt: {
+          reason: open ? 'admission-changed' : 'independent-pause',
+          admission: { state, version },
+          drainTransitionId: transitionId,
+          activeRevisionId: source.revisionId,
+        },
+        guardedStatus: {
+          health: open ? 'healthy' : 'degraded',
+          activation: {
+            phase: 'ACTIVE',
+            action: null,
+            desired: source,
+            selected: fault === 'wrong-source' ? target : source,
+            lastOutcome: 'source-retained',
+          },
+          admission: {
+            state,
+            version: fault === 'stale' ? 3 : version,
+            revisionId: source.revisionId,
+            drain: null,
+          },
+          retainedTransition: { last: transitionId, pending: null },
+          drainGeneration: {
+            recordVersion:
+              fault === 'not-retired' ? 5 : fault === 'lost-reopen' ? 7 : 6,
+            selectionGeneration: 1,
+            managedClose: null,
+            residentHealth: fault === 'dead' ? 'failed' : 'healthy',
+          },
+          runtime: {
+            ...source,
+            ownerKind: 'resident',
+            status: 'READY',
+            session: 'active',
+            processId: fault === 'resumed-wrong-pid' ? 43 : 42,
+            currentOwner: true,
+          },
+          systemd: {
+            loadState: 'loaded',
+            unitFileState: 'enabled',
+            activeState: 'active',
+            subState: 'running',
+            mainPid: 42,
+            result: 'success',
+          },
+          ...(!open
+            ? { desiredConvergence: { disposition: 'conflict', basis: null } }
+            : {}),
+        },
+      });
+      const { activator, input } = makeActivator(fixture, remote);
+      const error = await activator
+        .activate({
+          ...input,
+          drainFromArtifactId: source.artifactId,
+          drainGuard: { source, target, transitionId, admissionVersion: 0 },
+        })
+        .catch((/** @type {unknown} */ error) => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error instanceof SingleNodeRemoteDrainRefusedError).toBe(
+        ['manual-pause', 'resumed', 'lost-reopen'].includes(fault),
+      );
+    },
+  );
+
+  it.each([
+    'retired',
+    'unstarted',
+    'unhealthy',
+    'later-generation',
+    'wrong-receipt',
+  ])(
+    'clears a guarded refusal only after an independent retirement proof (%s)',
+    async (fault) => {
+      const fixture = await makeFixture();
+      const source = {
+        artifactId: artifactId('source'),
+        revisionId: `wrv1_${sha256Base64Url('source')}`,
+      };
+      const target = drainRelease(fixture.desired.artifact);
+      const transitionId = nextDrainId(
+        fixture.desired.intent.appId,
+        { recordVersion: 5, selectionGeneration: 1 },
+        source,
+        target,
+      );
+      const remote = makeRemote(fixture, {
+        drainReceipt: {
+          reason: 'source-rejected-drain',
+          admission: { state: 'OPEN', version: 0 },
+          drainTransitionId: fault === 'wrong-receipt' ? null : transitionId,
+          activeRevisionId: source.revisionId,
+        },
+        guardedStatus: {
+          health: fault === 'unhealthy' ? 'stopped' : 'healthy',
+          activation: {
+            phase: 'ACTIVE',
+            action: null,
+            desired: source,
+            selected: source,
+            lastOutcome: 'source-retained',
+          },
+          admission: {
+            state: 'OPEN',
+            version: fault === 'later-generation' ? 2 : 0,
+            revisionId: fault === 'later-generation' ? source.revisionId : null,
+            drain: null,
+          },
+          retainedTransition: {
+            last:
+              fault === 'unstarted'
+                ? `wlat_${sha256Base64Url('previous')}`
+                : transitionId,
+            pending: null,
+          },
+          drainGeneration: {
+            recordVersion: fault === 'unstarted' ? 5 : 6,
+            selectionGeneration: 1,
+            managedClose: null,
+          },
+        },
+      });
+      const { activator, input } = makeActivator(fixture, remote);
+      const error = await activator
+        .activate({
+          ...input,
+          drainFromArtifactId: source.artifactId,
+          drainGuard: { source, target, transitionId, admissionVersion: 0 },
+        })
+        .catch((/** @type {unknown} */ failure) => failure);
+      expect(error).toBeInstanceOf(Error);
+      expect(error instanceof SingleNodeRemoteDrainRefusedError).toBe(
+        fault === 'retired',
+      );
+      expect(remote.calls.some((c) => c.argv[3] === 'status')).toBe(
+        fault !== 'wrong-receipt',
+      );
+    },
+  );
+
+  it.each(['confirmed', 'later-resume', 'different-activation', 'wrong-pause'])(
+    'requires a matching independent generation after a guarded guest response (%s)',
+    async (fault) => {
+      const fixture = await makeFixture();
+      const source = {
+        artifactId: artifactId('source'),
+        revisionId: `wrv1_${sha256Base64Url('source')}`,
+      };
+      const target = drainRelease(fixture.desired.artifact);
+      const transitionId = nextDrainId(
+        fixture.desired.intent.appId,
+        { recordVersion: 5, selectionGeneration: 1 },
+        source,
+        target,
+      );
+      const drainGuard = { source, target, transitionId, admissionVersion: 0 };
+      const remote = makeRemote(fixture, {
+        guardedStatus: {
+          admission: {
+            state: 'OPEN',
+            version: fault === 'later-resume' ? 5 : 3,
+            revisionId: target.revisionId,
+            drain: null,
+          },
+          retainedTransition: { last: transitionId, pending: null },
+          drainGeneration: {
+            recordVersion: fault === 'different-activation' ? 11 : 10,
+            selectionGeneration: 2,
+            managedClose: {
+              transitionId,
+              target,
+              revisionId: source.revisionId,
+              admissionVersion: fault === 'wrong-pause' ? 1 : 0,
+            },
+          },
+        },
+      });
+      const { activator, input } = makeActivator(fixture, remote);
+      const result = activator.activate({
+        ...input,
+        drainFromArtifactId: source.artifactId,
+        drainGuard,
+      });
+      if (fault === 'confirmed')
+        await expect(result).resolves.toMatchObject({
+          artifact: { artifactId: target.artifactId },
+        });
+      else await expect(result).rejects.toThrow(/generation|guarded/);
+      const commands = remote.calls
+        .filter((c) => c.argv[2] === 'service')
+        .map((c) => c.argv.slice(3));
+      expect(commands[0].slice(0, 5)).toEqual([
+        'update',
+        '--drain',
+        '--drain-from',
+        source.artifactId,
+        '--drain-guard',
+      ]);
+      expect(JSON.parse(commands[0][5])).toEqual(drainGuard);
+      expect(commands[1]).toEqual([
+        'status',
+        '--retained-transition',
+        '--json',
+      ]);
+    },
+  );
+
   it('uses the authenticated guest update, then independently verifies healthy status', async () => {
     const fixture = await makeFixture();
     const remote = makeRemote(fixture);

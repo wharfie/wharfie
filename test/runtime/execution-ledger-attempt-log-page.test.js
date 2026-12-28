@@ -20,7 +20,10 @@ import {
   getExecutionLedgerAttemptLogEntrySortKey,
 } from '../../src/core/lib/ledger/attempt-log.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
-import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
+import {
+  ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+  ActivityProtocolTranscriptValidator,
+} from '../../src/core/runtime/activity-protocol.js';
 import { encodeCanonicalJsonPayload } from '../../src/core/runtime/execution-payload.js';
 
 const APP_ID = 'demo';
@@ -282,6 +285,61 @@ async function readLogRows(baseDb, attemptResult) {
 }
 
 describe('execution ledger activity-attempt log page reader', () => {
+  test('pages through a maximum-size frame between smaller entries without relaxing append limits', async () => {
+    await withHarness(async ({ ledger }) => {
+      const started = await createStartedAttempt(ledger);
+      const { attemptId } = started.attempt;
+      const frame = logFrame(attemptId, 2, {
+        message: 'é'.repeat(40_000),
+        fields: { detail: '' },
+      });
+      frame.fields.detail = 'x'.repeat(
+        ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES -
+          Buffer.byteLength(JSON.stringify(frame)),
+      );
+      expect(Buffer.byteLength(JSON.stringify(frame))).toBe(
+        ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+      );
+      await ledger.appendActivityAttemptLog(
+        appendInput(started, logFrame(attemptId, 1)),
+      );
+      await expect(
+        ledger.appendActivityAttemptLog(
+          appendInput(started, {
+            ...frame,
+            message: `${frame.message}!`,
+          }),
+        ),
+      ).rejects.toThrow(/encoded JSON size/);
+      await ledger.appendActivityAttemptLog(appendInput(started, frame));
+      await ledger.appendActivityAttemptLog(
+        appendInput(started, logFrame(attemptId, 3)),
+      );
+      const read = { ...readInput(started), limit: 1 };
+      const first = await ledger.readActivityAttemptLogPage(read);
+      const middle = await ledger.readActivityAttemptLogPage({
+        ...read,
+        cursor: first?.nextCursor,
+      });
+      const last = await ledger.readActivityAttemptLogPage({
+        ...read,
+        cursor: middle?.nextCursor,
+      });
+      expect(first?.items[0].sequence).toBe(1);
+      expect(middle?.items).toEqual([
+        expect.objectContaining({
+          sequence: 2,
+          message: frame.message,
+          fields: frame.fields,
+        }),
+      ]);
+      expect(middle?.snapshot).toEqual(first?.snapshot);
+      expect(last?.items[0].sequence).toBe(3);
+      expect(last?.snapshot).toEqual(first?.snapshot);
+      expect(last?.nextCursor).toBeUndefined();
+    });
+  }, 30_000);
+
   test('freezes an ascending prefix across later appends and never mutates normal history', async () => {
     await withHarness(async ({ baseDb, ledger, getTransactionWriteCount }) => {
       const started = await createStartedAttempt(ledger);

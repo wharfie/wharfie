@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 
 import { prepareApplicationRevision } from './compile-application-revision.js';
 import { loadApp } from './load-app.js';
+import { importModuleNamespace } from '../../core/lib/module-namespace.js';
 import {
   assertSourceRuntimeResolution,
   getManifestActivityNames,
@@ -40,10 +41,7 @@ export async function loadPreparedDurableExecution(options = {}) {
     }
   }
 
-  const prepared = await prepareApplicationRevision({
-    appDir: loadedApp.appDir,
-    manifest: loadedApp.manifest,
-  });
+  const prepared = await prepareApplicationRevision(loadedApp);
   try {
     // Fail sealed-source drift before a durable command opens control state.
     // Physical source executors repeat this check around activity dispatch.
@@ -70,7 +68,7 @@ export async function loadPreparedDurableExecution(options = {}) {
  * The runtime lock is checked around the import so the adapter and eventual
  * durable work are both bound to the same immutable revision.
  * @param {import('../../core/runtime/durable-activity-host.js').ManifestActivityExecution} execution - Prepared source execution.
- * @returns {Promise<Record<string, any>>} - Developer CLI module namespace.
+ * @returns {Promise<Readonly<{namespace: Record<string, any>}>>} - Boxed developer CLI module namespace.
  */
 export async function loadPreparedDurableCliModule(execution) {
   if (
@@ -97,21 +95,18 @@ export async function loadPreparedDurableCliModule(execution) {
   await prepared.verifyRuntime();
   const entrypointPath = path.resolve(prepared.appDir, cliEntrypoint.path);
   assertSourceRuntimeResolution(entrypointPath, 'Source CLI entrypoint');
-  /** @type {Record<string, any> | undefined} */
   let moduleLike;
-  let importFailed = false;
   /** @type {unknown} */
   let importError;
   try {
-    moduleLike = await import(pathToFileURL(entrypointPath).href);
+    moduleLike = await importModuleNamespace(pathToFileURL(entrypointPath));
   } catch (error) {
-    importFailed = true;
     importError = error;
   }
   try {
     await prepared.verifyRuntime();
   } catch (verificationError) {
-    if (importFailed) {
+    if (!moduleLike) {
       throw new AggregateError(
         [importError, verificationError],
         'The sealed CLI module import and runtime verification both failed.',
@@ -119,8 +114,8 @@ export async function loadPreparedDurableCliModule(execution) {
     }
     throw verificationError;
   }
-  if (importFailed) throw importError;
-  return /** @type {Record<string, any>} */ (moduleLike);
+  if (!moduleLike) throw importError;
+  return moduleLike;
 }
 
 export default loadPreparedDurableExecution;

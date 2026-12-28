@@ -136,6 +136,10 @@ resume the way the source ran. Normal startup acquires fresh authority.
   `rollbackArtifactId`, first run `service install` from that rollback
   executable. It copies itself into the restored root, starts nothing and exits
   unsuccessfully with the next step. Then run it from `./app`.
+  If that first install is interrupted during reload or startup, retry
+  `service install` from the exact selected executable. A restored manual
+  pause stays closed. The retry is tied to that selection and pause watermark
+  and ends once installation is verified healthy.
 
 ## Interrupted operations
 

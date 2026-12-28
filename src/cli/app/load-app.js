@@ -2,6 +2,7 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { importModuleNamespace } from '../../core/lib/module-namespace.js';
 import {
   APP_MANIFEST_SCHEMA_VERSION,
   validateAppManifest,
@@ -9,6 +10,7 @@ import {
 import { compareCanonicalStrings } from '../../core/runtime/canonical-order.js';
 import { cloneJsonObject } from '../../core/runtime/json-value.js';
 import { assertLogicalId } from '../../core/runtime/logical-id.js';
+import { loadNativeAppIfPresent } from './native-app.js';
 
 const SOURCE_TOP_LEVEL_KEYS = new Set([
   'schemaVersion',
@@ -19,6 +21,7 @@ const SOURCE_TOP_LEVEL_KEYS = new Set([
   'workflows',
   'schedules',
   'webhooks',
+  'mcp',
 ]);
 const SOURCE_APP_KEYS = new Set(['id']);
 const SOURCE_CLI_KEYS = new Set(['entrypoint', 'durable']);
@@ -33,7 +36,7 @@ const SOURCE_EXTERNAL_PACKAGE_KEYS = new Set(['name', 'version']);
 
 /**
  * @typedef LoadAppOptions
- * @property {string} [dir] - Directory containing `wharfie.app.js`.
+ * @property {string} [dir] - Directory containing the authored manifest.
  */
 
 /**
@@ -326,6 +329,9 @@ export async function compileAppManifest(sourceValue, options) {
   if (Object.hasOwn(source, 'webhooks')) {
     manifest.webhooks = source.webhooks;
   }
+  if (Object.hasOwn(source, 'mcp')) {
+    manifest.mcp = source.mcp;
+  }
 
   return validateAppManifest(manifest);
 }
@@ -344,22 +350,28 @@ function createFreshImportUrl(appPath) {
 }
 
 /**
- * Load and compile `<dir>/wharfie.app.js`.
+ * Load one data-only native app or the authored v4 JavaScript module.
  * @param {LoadAppOptions} [options] - Loader options.
- * @returns {Promise<{ appDir: string, manifest: Record<string, any> }>} - Loaded canonical manifest.
+ * @returns {Promise<{ appDir: string, manifest: Record<string, any>, native?: import('./native-inputs.js').NativeInputs }>} - Loaded canonical manifest and any captured native inputs.
  */
 export async function loadApp(options = {}) {
   const appDir = path.resolve(options.dir ?? process.cwd());
+  const native = await loadNativeAppIfPresent(appDir);
+  if (native) return native;
   const appPath = path.join(appDir, 'wharfie.app.js');
 
   try {
     const stat = await fsp.stat(appPath);
     if (!stat.isFile()) throw new Error('not a file');
   } catch {
-    throw new Error(`Could not find wharfie.app.js in: ${appDir}`);
+    throw new Error(
+      `Could not find wharfie.app.js or wharfie.app.json in: ${appDir}`,
+    );
   }
 
-  const mod = await import(createFreshImportUrl(appPath));
+  const { namespace: mod } = await importModuleNamespace(
+    createFreshImportUrl(appPath),
+  );
   if (!Object.prototype.hasOwnProperty.call(mod, 'default')) {
     throw new Error(
       'wharfie.app.js must default-export one schemaVersion 4 app definition.',

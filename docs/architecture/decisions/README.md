@@ -8,7 +8,7 @@ These records capture product-level decisions that should survive implementation
 | [0002 — One recoverable authoritative coordinator](0002-one-recoverable-active-coordinator.md)                                           | Accepted; automatic replacement amended by 0037    |
 | [0003 — Capability fulfillment, not general IaC](0003-capability-fulfillment.md)                                                         | Accepted                                           |
 | [0004 — One authoritative terminal outcome and explicit effects](0004-logical-outcomes-and-effects.md)                                   | Accepted                                           |
-| [0005 — TypeScript control plane with a component boundary](0005-typescript-and-component-boundary.md)                                   | Accepted                                           |
+| [0005 — TypeScript control plane with a component boundary](0005-typescript-and-component-boundary.md)                                   | Accepted; amended by 0051                          |
 | [0006 — One strict version 2 application manifest](0006-strict-v2-app-manifest.md)                                                       | Superseded by 0026                                 |
 | [0007 — Atomic, fenced operation snapshots](0007-atomic-operation-snapshots.md)                                                          | Superseded by 0011                                 |
 | [0008 — Immutable revision, artifact, and deployment-profile identities](0008-immutable-identity-spine.md)                               | Accepted; profile V1 superseded by 0021            |
@@ -46,11 +46,14 @@ These records capture product-level decisions that should survive implementation
 | [0040 — Provisioned replacement input and replicated execution payloads](0040-provisioned-replacement-input-and-payload-distribution.md) | Accepted; receipt v1 amended by 0041               |
 | [0041 — Sealed LMDB application-state snapshot transport](0041-sealed-lmdb-application-state-snapshot-transport.md)                      | Accepted; internal cold-checkpoint slice complete  |
 | [0042 — Successor-authority partial-hydration repair](0042-successor-authority-partial-hydration-repair.md)                              | Accepted; internal stale-receipt repair complete   |
-| [0043 — Opt-in workflow activity deadlines](0043-workflow-activity-deadlines.md)                                                          | Proposed; implemented in the candidate             |
-| [0044 — Supervised local activity helpers](0044-supervised-local-activity-helpers.md)                                                      | Proposed; implemented in the candidate             |
-| [0045 — Retiring unknown workflow attempts and fencing later writers](0045-retiring-unknown-workflow-attempts.md)                         | Proposed; implemented in the candidate             |
-| [0046 — Supervised local resident replacement](0046-supervised-local-resident-replacement.md)                                              | Proposed; implemented in the candidate             |
-| [0047 — Local admission and scheduled revision handoff](0047-local-admission-and-scheduled-revision-handoff.md)                           | Proposed; implemented in the candidate             |
-| [0048 — Calendar and login observation](0048-calendar-and-login-observation.md)                                                           | Proposed; implemented in the candidate             |
+| [0043 — Opt-in workflow activity deadlines](0043-workflow-activity-deadlines.md)                                                         | Proposed; implemented in the candidate             |
+| [0044 — Supervised local activity helpers](0044-supervised-local-activity-helpers.md)                                                    | Proposed; implemented in the candidate             |
+| [0045 — Retiring unknown workflow attempts and fencing later writers](0045-retiring-unknown-workflow-attempts.md)                        | Proposed; implemented in the candidate             |
+| [0046 — Supervised local resident replacement](0046-supervised-local-resident-replacement.md)                                            | Proposed; implemented in the candidate             |
+| [0047 — Local admission and scheduled revision handoff](0047-local-admission-and-scheduled-revision-handoff.md)                          | Proposed; implemented in the candidate             |
+| [0048 — Calendar and login observation](0048-calendar-and-login-observation.md)                                                          | Proposed; implemented in the candidate             |
+| [0049 — Start a workflow activity worker before claiming its run](0049-worker-start-before-claim.md)                                     | Proposed; implemented in the candidate             |
+| [0050 — Let a finished attempt close on a busy host](0050-finishing-attempts-on-a-busy-host.md)                                          | Proposed; implemented in the candidate             |
+| [0051 — Rust application authoring](0051-rust-application-authoring.md)                                                                  | Accepted; amends 0005                              |
 
 The canonical product scope is [PROJECT.md](../../../PROJECT.md). The delivery order is [ROADMAP.md](../../../ROADMAP.md).

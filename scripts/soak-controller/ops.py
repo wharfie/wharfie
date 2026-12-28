@@ -19,15 +19,13 @@ import time
 from datetime import datetime, timezone
 
 from template import render, runtime_bundle, RUNTIME_FILES
-from supervisor import (atomic_json, read_json, LABELS, MAX_JSON, never_created_evidence, soak_hours,
-                        latest_start, SETUP_BUDGET, verified_absence)
+from supervisor import (atomic_json, bound_retirement, read_json, LABELS, MAX_JSON, never_created_evidence,
+                        never_launched_evidence, path_present, soak_hours, latest_start, MAX_POLL_FAILURES,
+                        MAX_POLL_FAILURE_SECONDS, SETUP_BUDGET, valid_deployment_id, valid_policy_ids,
+                        verified_absence)
 
 HERE = Path(__file__).resolve().parent
 ACCOUNT = '411430101559'
-# Consecutive watch cycles with a failed read before `authorize` stops, and the
-# longest period without a fully successful cycle.
-MAX_POLL_FAILURES = 10
-MAX_POLL_FAILURE_SECONDS = 900
 # Least time `prepare` must leave before `latest_start` for apply, bootstrap,
 # token, and start. Measured: 9 min on 2026-11-05 and 46 min on 2026-11-19.
 PROVISION_BUDGET = 3600
@@ -43,6 +41,26 @@ def asset_names(version):
     return {'preview-release.json', 'SHA256SUMS', f'wharfie-aws-{version}.tgz',
             f'wharfie-wharfie-{version}.tgz', f'wharfie-v{version}-linux-x64',
             f'wharfie-v{version}-linux-x64.artifact.json'}
+
+
+class Refusal(RuntimeError):
+    """An operator action code. Only fixed literals, never remote or user input."""
+
+
+def stack_guest_ids(stack):
+    """Require one unambiguous CloudFormation guest authorization parameter."""
+    parameters = stack.get('Parameters')
+    if not isinstance(parameters, list) or not all(isinstance(item, dict) for item in parameters):
+        raise Refusal('invalid-guest-deployment-ids')
+    values = [item.get('ParameterValue') for item in parameters if item.get('ParameterKey') == 'GuestDeploymentIds']
+    if len(values) != 1 or not isinstance(values[0], str):
+        raise Refusal('invalid-guest-deployment-ids')
+    if values[0] == 'UNAUTHORIZED':
+        return []
+    ids = values[0].split(',')
+    if not valid_policy_ids(ids):
+        raise Refusal('invalid-guest-deployment-ids')
+    return ids
 
 
 class AwsError(RuntimeError):
@@ -93,9 +111,9 @@ def frozen_operations(head):
         try:
             committed = git('cat-file', 'blob', head + ':./' + name)
         except (OSError, subprocess.SubprocessError):
-            raise RuntimeError('controller-checkout-commit-unavailable') from None
+            raise Refusal('controller-checkout-commit-unavailable') from None
         if data != committed:
-            raise RuntimeError('controller-operations-differ-from-commit')
+            raise Refusal('controller-operations-differ-from-commit')
         contents[name] = data
     return contents
 
@@ -111,11 +129,11 @@ def controller_commit():
         git('ls-files', '--error-unmatch', '--', *OPERATIONS_FILES)
         changes = git('status', '--porcelain', '--untracked-files=no')
     except (OSError, subprocess.SubprocessError, UnicodeError):
-        raise RuntimeError('controller-checkout-commit-unavailable') from None
+        raise Refusal('controller-checkout-commit-unavailable') from None
     if not re.fullmatch(r'[0-9a-f]{40}', head):
-        raise RuntimeError('controller-checkout-commit-unavailable')
+        raise Refusal('controller-checkout-commit-unavailable')
     if changes:
-        raise RuntimeError('controller-checkout-has-uncommitted-changes')
+        raise Refusal('controller-checkout-has-uncommitted-changes')
     return head
 
 
@@ -174,7 +192,7 @@ def prepare(options):
     # With the current constants latest_start is 75 min after createdAt, so this
     # cannot fire; it guards future changes to the supervisor's constants.
     if latest_start(config) - created < PROVISION_BUDGET:
-        raise RuntimeError('campaign-window-cannot-hold-setup-and-full-soak')
+        raise Refusal('campaign-window-cannot-hold-setup-and-full-soak')
     atomic_json(root / 'campaign.json', config)
     template = render(config, contents=operations)
     atomic_json(root / 'cloudformation.json', template)
@@ -269,7 +287,7 @@ class Operator:
         if sha256(self.root / 'cloudformation.json') != self.ownership['templateSha256']:
             raise RuntimeError('reviewed-template-changed')
         if time.time() > latest_start(self.config):
-            raise RuntimeError('campaign-start-window-passed-prepare-new-campaign')
+            raise Refusal('campaign-start-window-passed-prepare-new-campaign')
 
     def identity(self):
         account = self.aws('sts', 'get-caller-identity')['Account']
@@ -320,7 +338,7 @@ class Operator:
         if remaining < APPLY_START_MARGIN:
             print(json.dumps({'status': 'apply-refused', 'secondsBeforeStartBy': remaining,
                               'requiredSeconds': APPLY_START_MARGIN}), file=sys.stderr)
-            raise RuntimeError('campaign-start-too-close-for-apply-prepare-new-campaign')
+            raise Refusal('campaign-start-too-close-for-apply-prepare-new-campaign')
 
     def apply(self):
         self.verify_local_bundle()
@@ -350,9 +368,9 @@ class Operator:
                 if self.ownership.get('createAttempted'):
                     bucket = self.bucket_state()
                     if bucket == 'present':
-                        raise RuntimeError('campaign-bucket-exists-without-stack-prepare-new-campaign')
+                        raise Refusal('campaign-bucket-exists-without-stack-prepare-new-campaign')
                     if bucket != 'absent':
-                        raise RuntimeError('campaign-bucket-absence-unverified-rerun-apply')
+                        raise Refusal('campaign-bucket-absence-unverified-rerun-apply')
                 self.ownership['createAttempted'] = True
                 self.save()
                 template = (self.root / 'cloudformation.json').read_text()
@@ -370,7 +388,7 @@ class Operator:
                     found = self.existing_stack()
                     if found is None:
                         # Nothing was created; rerunning `apply` retries the create.
-                        raise RuntimeError('campaign-stack-create-failed-rerun-apply') from None
+                        raise Refusal('campaign-stack-create-failed-rerun-apply') from None
             self.ownership['stackId'] = found['StackId']
             self.save()
         self.wait_stack({'CREATE_COMPLETE', 'UPDATE_COMPLETE'})
@@ -431,7 +449,7 @@ class Operator:
         # secret, in ~/.aws/cli/history/history.db, and no option disables it
         # for one command.
         if self.cli_history_possible():
-            raise RuntimeError('aws-cli-history-must-be-disabled-for-token')
+            raise Refusal('aws-cli-history-must-be-disabled-for-token')
         token = sys.stdin.read(4097).strip()
         if not 20 <= len(token) <= 4096 or '\n' in token:
             raise RuntimeError('token-input-invalid')
@@ -452,7 +470,7 @@ class Operator:
             current = self.stored_token()
             if current is None:
                 # Nothing was stored; rerunning `token` retries the put.
-                raise RuntimeError('campaign-token-not-stored-rerun-token')
+                raise Refusal('campaign-token-not-stored-rerun-token')
         if current['Value'] != token or current['Type'] != 'SecureString':
             raise RuntimeError('existing-campaign-token-mismatch')
         # get-parameter does not report the KMS key; only the AWS-managed SSM
@@ -497,7 +515,10 @@ class Operator:
                     'Range': 'bytes=0-' + str(MAX_JSON)}, extra=(str(target),))
                 if result.get('ContentLength', 0) > MAX_JSON or target.stat().st_size > MAX_JSON:
                     raise RuntimeError('remote-proof-limit')
-                return read_json(target)
+                value = read_json(target)
+                if value is None:
+                    raise RuntimeError('invalid-null-proof')
+                return value
             except AwsError:
                 if not optional:
                     raise
@@ -533,7 +554,7 @@ class Operator:
             raise RuntimeError('external-stop-deadline-invalid')
         # Starting later guarantees the full soak is refused after both rehearsals.
         if time.time() > latest_start(self.config):
-            raise RuntimeError('campaign-start-window-passed-prepare-new-campaign')
+            raise Refusal('campaign-start-window-passed-prepare-new-campaign')
         if schedule['State'] != 'ENABLED' or schedule['ScheduleExpression'] != 'at(' + expected + ')':
             raise RuntimeError('external-stop-authority-mismatch')
         if json.loads(schedule['Target']['Input']) != {'InstanceIds': [outputs['ControllerId']], 'Force': True}:
@@ -590,7 +611,7 @@ class Operator:
         assert gate['campaignId'] == config['campaignId']
         assert gate['controllerCommit'] == config['controllerCommit'] and gate['sourceCommit'] == config['sourceCommit']
         assert re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', gate['runId'])
-        assert re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', gate['deploymentInstanceId'])
+        assert valid_deployment_id(gate['deploymentInstanceId'])
         assert gate['runDir'] == '/var/lib/wharfie-soak/runs/' + label
         if require_fresh:
             assert -5 <= time.time() - gate['requestedAt'] / 1000 < 1800
@@ -627,14 +648,14 @@ class Operator:
         existing = self.remote_json('gates/' + label + '/approved.json', optional=True)
         self.validate_gate(gate, label, require_fresh=existing is None)
         current = self.stack()
-        parameters = {x['ParameterKey']: x['ParameterValue'] for x in current['Parameters']}
-        ids = [x for x in parameters['GuestDeploymentIds'].split(',') if x != 'UNAUTHORIZED']
+        ids = stack_guest_ids(current)
         selected = gate['deploymentInstanceId']
         if existing is not None:
             for key in ('campaignId', 'runId', 'runSha256', 'previewSha256', 'deploymentInstanceId'):
                 if existing.get(key) != gate[key]:
                     raise RuntimeError('retained-gate-approval-mismatch')
-            if selected not in ids or selected not in existing.get('policyDeploymentIds', []):
+            if (selected not in ids or not valid_policy_ids(existing.get('policyDeploymentIds'))
+                    or selected not in existing['policyDeploymentIds']):
                 raise RuntimeError('retained-gate-no-longer-authorized')
             if existing.get('controllerRole') != self.ownership['outputs']['RoleName']:
                 raise RuntimeError('retained-gate-role-mismatch')
@@ -693,21 +714,73 @@ class Operator:
             if healthy:
                 last_healthy = time.monotonic()
             if failures >= MAX_POLL_FAILURES or time.monotonic() - last_healthy >= MAX_POLL_FAILURE_SECONDS:
-                raise RuntimeError('local-gate-watch-read-failures')
+                raise Refusal('local-gate-watch-read-failures')
             time.sleep(5)
-        raise RuntimeError('local-gate-watch-deadline')
+        raise Refusal('local-gate-watch-deadline')
 
     def poll_json(self, suffix, deadline):
         """One watch read. A failed read is only retried later, never treated as
         absence or approval; approval itself still fails closed in `approve`."""
         if time.monotonic() >= deadline:
-            raise RuntimeError('local-gate-watch-deadline')
+            raise Refusal('local-gate-watch-deadline')
         try:
             return self.remote_json(suffix, optional=True), True
         except (AwsError, subprocess.TimeoutExpired) as error:
             print(json.dumps({'status': 'watch-read-failed', 'object': suffix, 'error': type(error).__name__,
                               'at': datetime.now(timezone.utc).isoformat()}), file=sys.stderr, flush=True)
             return None, False
+
+    def refused_before_launch(self, summary, label):
+        outcome = summary['runs'][label]
+        if 'neverLaunched' not in outcome:
+            return False
+        if (summary.get('format') != 'wharfie.soak.supervisor.v1' or summary.get('status') != 'failed'
+                or summary.get('campaignId') != self.config['campaignId']
+                or summary.get('specSha256') != self.config['specSha256']
+                or not never_launched_evidence(label, outcome)
+                or path_present(self.root / 'collected' / label)
+                # Written after the IAM update, before the approval upload.
+                # Even an unreadable entry or dangling link conflicts.
+                or path_present(self.root / (label + '-approval.json'))):
+            raise Refusal('invalid-never-launched-evidence')
+        # The summary is the positive evidence. Conflicting runner or gate
+        # authority (or an unreadable object) must still block the exemption.
+        for folder in ('runs', 'gates') if label.endswith('-aws') else ('runs',):
+            prefix = self.config['campaignId'] + '/' + folder + '/' + label + '/'
+            listing = self.aws('s3api', 'list-objects-v2', {
+                'Bucket': self.config['bucket'], 'Prefix': prefix, 'MaxKeys': 1}, extra=('--no-paginate',))
+            if (listing.get('IsTruncated') is not False or type(listing.get('KeyCount')) is not int
+                    or listing['KeyCount'] != 0 or listing.get('Contents', []) != []):
+                raise Refusal('conflicting-never-launched-evidence')
+        return True
+
+    def check_refusal_ownership(self, summary, files):
+        """Return the IDs explained by this collection, or None without an AWS refusal."""
+        rehearsal = summary['runs'].get('rehearsal-aws', {})
+        if not (rehearsal.get('neverLaunched') or summary['runs'].get('soak-aws', {}).get('neverLaunched')):
+            return
+        authorized = self.ownership.get('guestDeploymentIds')
+        pending = self.ownership.get('pendingGuestDeploymentIds', [])
+        if any(ids != [] and not valid_policy_ids(ids) for ids in (authorized, pending)):
+            raise Refusal('invalid-guest-deployment-ids')
+        # Before the first AWS run no guest ID can be explained. Before the
+        # full soak, only the exact, retired rehearsal can explain one. Use
+        # this collection's hash-checked files, never leftovers from an old one.
+        # Derive this even with empty local lists: the stack can disagree.
+        allowed = set()
+        names = [entry['name'] for entry in files if entry['label'] == 'rehearsal-aws']
+        if (not rehearsal.get('neverLaunched') and rehearsal.get('proofExported') is True
+                and names.count('run.json') == 1 and names.count('retirement.json') == 1):
+            directory = self.root / 'collected' / 'rehearsal-aws'
+            run = read_json(directory / 'run.json')
+            retirement = read_json(directory / 'retirement.json')
+            if (isinstance(run, dict) and isinstance(retirement, dict)
+                    and run.get('provider') == 'aws' and run.get('applyAttempted') is True
+                    and valid_deployment_id(run.get('deploymentInstanceId')) and bound_retirement(run, retirement)):
+                allowed.add(run['deploymentInstanceId'])
+        if not set(authorized + pending) <= allowed:
+            raise Refusal('conflicting-never-launched-evidence')
+        return allowed
 
     def collect(self):
         self.verify_operations_files()
@@ -722,8 +795,10 @@ class Operator:
         collected = []
         optional_diagnostics_unavailable = []
         for label in summary['runs']:
-            if label not in ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner'):
+            if label not in LABELS:
                 raise RuntimeError('foreign-export-label')
+            if self.refused_before_launch(summary, label):
+                continue
             export = self.remote_json('runs/' + label + '/export.json')
             assert export['label'] == label and export['campaignId'] == self.config['campaignId']
             if len(export['files']) > 20:
@@ -753,6 +828,7 @@ class Operator:
                     continue
                 collected.append({'label': label, 'name': name, 'sha256': entry['sha256'], 'size': entry['size']})
             atomic_json(target_root / label / 'export.json', export)
+        self.check_refusal_ownership(summary, collected)
         atomic_json(target_root / 'supervisor.json', summary)
         diagnostics_sha256 = None
         diagnostics_path = target_root / 'supervisor-diagnostics.json'
@@ -790,7 +866,11 @@ class Operator:
                 raise RuntimeError('foreign-export-label')
             if outcome.get('manualInventoryRequired'):
                 raise RuntimeError('manual-inventory-required-before-controller-deletion')
-            if not outcome.get('proofExported'):
+            if self.refused_before_launch(summary, label):
+                if any(owner == label for owner, _ in listed):
+                    raise Refusal('conflicting-never-launched-evidence')
+                continue
+            if outcome.get('proofExported') is not True:
                 raise RuntimeError('recover-guest-authority-before-controller-deletion')
             directory = self.root / 'collected' / label
             cleanup_file = directory / 'cleanup-report.json'
@@ -820,15 +900,15 @@ class Operator:
         for entry in collection['files']:
             path = self.root / 'collected' / entry['label'] / entry['name']
             assert path.stat().st_size == entry['size'] and sha256(path) == entry['sha256']
-        self.delete_controller()
+        allowed = self.check_refusal_ownership(summary, collection['files'])
+        self.delete_controller(allowed_guest_ids=allowed)
 
     def abort_setup(self):
         self.verify_operations_files()
         self.identity()
         stack = self.stack()
-        parameters = {x['ParameterKey']: x['ParameterValue'] for x in stack['Parameters']}
-        if parameters.get('GuestDeploymentIds') != 'UNAUTHORIZED':
-            raise RuntimeError('guest-writes-authorized-use-run-cleanup-and-collection')
+        if stack_guest_ids(stack):
+            raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
         # The default role genuinely has no EC2 writes. The pinned supervisor
         # cannot start Hetzner until its AWS rehearsal passes, which requires
         # that external gate. No credentials or journals may be discarded after
@@ -839,18 +919,26 @@ class Operator:
         if actual != read_json(self.root / 'cloudformation.json'):
             raise RuntimeError('unlaunched-stack-template-changed')
         self.ownership['stackId'] = stack['StackId']
-        self.ownership['abortBeforeGuestAuthorization'] = True
         self.save()
         self.delete_controller(allow_setup_failure=True)
 
-    def delete_controller(self, allow_setup_failure=False):
-        stack = self.stack()
+    def delete_controller(self, allow_setup_failure=False, *, allowed_guest_ids=None):
         eligible = {'CREATE_COMPLETE', 'UPDATE_COMPLETE', 'DELETE_FAILED',
                     'DELETE_IN_PROGRESS', 'DELETE_COMPLETE'}
         if allow_setup_failure:
             eligible.add('CREATE_FAILED')
-        if stack['StackStatus'] not in eligible:
-            raise RuntimeError('controller-stack-not-ready-for-deletion')
+
+        def checked_stack():
+            stack = self.stack()
+            if stack['StackStatus'] not in eligible:
+                raise Refusal('controller-stack-not-ready-for-deletion')
+            if allow_setup_failure and stack_guest_ids(stack):
+                raise Refusal('guest-writes-authorized-use-run-cleanup-and-collection')
+            if allowed_guest_ids is not None and not set(stack_guest_ids(stack)) <= allowed_guest_ids:
+                raise Refusal('conflicting-never-launched-evidence')
+            return stack
+
+        stack = checked_stack()
         if 'outputs' not in self.ownership or not self.ownership.get('controllerVolumeIds'):
             resources = self.aws('cloudformation', 'describe-stack-resources', {
                 'StackName': self.ownership['stackId']})['StackResources']
@@ -869,6 +957,11 @@ class Operator:
             self.save()
         self.ownership['status'] = 'deletion-requested'
         self.save()
+        # Resource discovery and the durable ownership write may both block.
+        # Reconcile authorization on the exact stack again at dispatch.
+        if (allow_setup_failure or allowed_guest_ids is not None) and stack['StackStatus'] not in (
+                'DELETE_IN_PROGRESS', 'DELETE_COMPLETE'):
+            stack = checked_stack()
         if stack['StackStatus'] not in ('DELETE_IN_PROGRESS', 'DELETE_COMPLETE'):
             try:
                 self.aws('cloudformation', 'delete-stack', {'StackName': self.ownership['stackId'],
@@ -949,6 +1042,9 @@ class Operator:
             self.aws('s3api', 'put-bucket-policy', {'Bucket': bucket, 'Policy': json.dumps(policy)})
             actual = self.aws('s3api', 'get-bucket-policy', {'Bucket': bucket})
             assert json.loads(actual['Policy']) == policy
+        # Only a completed, unauthorized setup abort exempts a later purge.
+        # Commit this with the terminal status; normal teardown clears stale flags.
+        self.ownership['abortBeforeGuestAuthorization'] = allow_setup_failure
         self.ownership['status'] = 'controller-cleaned-proofs-retained'
         self.ownership['cleanedAt'] = time.time()
         self.ownership['iamAndSchedulerAbsenceVerified'] = True
@@ -1055,5 +1151,6 @@ if __name__ == '__main__':
         main()
     except Exception as error:
         # Do not print SDK/CLI payloads, token-bearing input, or arbitrary exceptions.
-        print('Campaign operation failed: ' + type(error).__name__, file=sys.stderr)
+        code = str(error) if isinstance(error, Refusal) else type(error).__name__
+        print('Campaign operation failed: ' + code, file=sys.stderr)
         raise SystemExit(1)

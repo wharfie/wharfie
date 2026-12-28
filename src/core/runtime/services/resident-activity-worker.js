@@ -59,6 +59,7 @@ import {
   recoverStoppedManagedEffectsAtOperatorBoundary,
 } from '../operator/execution-ledger-operator.js';
 import {
+  isMissingReadOnlyStore,
   resolveExecutionLedgerStoreConfiguration,
   withExecutionLedger,
   withExecutionLedgerCoordinatorAuthority,
@@ -1899,6 +1900,14 @@ export async function runLocalResidentActivityService(
           coordinatorId: owner.sessionId,
           ledger,
           context: controlContext,
+          ...(foregroundRunId === undefined
+            ? {
+                residentRelease: {
+                  revisionId: binding.identity.revisionId,
+                  artifactId,
+                },
+              }
+            : {}),
           ...(predecessor ? { predecessor } : {}),
           handler: async (boundLedger, authority) => {
             if (signal?.aborted) return Object.freeze({ processed: 0 });
@@ -1911,6 +1920,15 @@ export async function runLocalResidentActivityService(
                   configuration: applicationStateConfiguration,
                   ...(signal === undefined ? {} : { signal }),
                 });
+              if (supervision && !signal?.aborted) {
+                await reconstructResidentExecutionHistory({
+                  ledger: boundLedger,
+                  appId: binding.identity.appId,
+                  currentRevisionId: binding.identity.revisionId,
+                  coordinatorAuthority: authority,
+                  signal,
+                });
+              }
             } catch (error) {
               if (signal?.aborted && error === signal.reason) {
                 return Object.freeze({ processed: 0 });
@@ -1919,14 +1937,6 @@ export async function runLocalResidentActivityService(
             }
             if (signal?.aborted) return Object.freeze({ processed: 0 });
             if (supervision) {
-              await reconstructResidentExecutionHistory({
-                ledger: boundLedger,
-                appId: binding.identity.appId,
-                currentRevisionId: binding.identity.revisionId,
-                coordinatorAuthority: authority,
-                signal,
-              });
-              if (signal?.aborted) return Object.freeze({ processed: 0 });
               await supervision.arm(
                 authority,
                 applicationStateReadiness,
@@ -2042,12 +2052,7 @@ export async function routeLocalResidentMutation(options) {
         { readOnly: true, configuration: options.configuration },
       );
     } catch (error) {
-      if (
-        error &&
-        typeof error === 'object' &&
-        /** @type {{code?: unknown}} */ (error).code ===
-          'WHARFIE_READ_ONLY_STORE_NOT_FOUND'
-      ) {
+      if (isMissingReadOnlyStore(error)) {
         return { observed: undefined, hosted: false };
       }
       throw error;
@@ -2143,7 +2148,13 @@ export async function routeLocalResidentMutation(options) {
   } catch (directError) {
     // Cover the opposite race: a resident may acquire ownership after the
     // first read but before the short-lived manual claim.
-    ({ observed } = await readOwnership());
+    try {
+      ({ observed } = await readOwnership());
+    } catch {
+      // Readback is only a chance to find a new resident. If it fails we
+      // have no authority to retry, and must preserve the mutation failure.
+      observed = undefined;
+    }
     if (observed?.ownerKind === LedgerServiceOwnerKind.RESIDENT) {
       try {
         return await mutateThroughResident(observed);

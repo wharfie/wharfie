@@ -9,6 +9,10 @@ import {
   createCoordinatorAuthority,
 } from '../../lib/db/tables/coordinator-authority.js';
 import { createLedgerServiceOwnership } from '../../lib/db/tables/ledger-service-lifecycle.js';
+import {
+  getLocalApplicationServiceStartFence,
+  getLocalApplicationWriterFence,
+} from '../../lib/db/tables/local-application-activation.js';
 import { createLocalExecutionPayloadStore } from '../../lib/payload-store/local.js';
 import { assertReplicatedExecutionPayloadStore } from '../../lib/payload-store/replicated.js';
 import {
@@ -60,6 +64,23 @@ import { acquireLocalLedgerServiceSession } from '../services/ledger-service.js'
 import { createResidentCoordinatorAuthoritySupervisor } from '../services/resident-coordinator-authority.js';
 import { reconstructResidentExecutionHistory } from '../services/resident-execution-reconstruction.js';
 import { validateResidentReplacementInputReceipt } from '../resident-replacement-input.js';
+
+/**
+ * Only the native open can establish absence. A missing table, a damaged
+ * volume or an error relayed by a live store host is not an empty history.
+ * @param {unknown} error - Read-only store error.
+ * @returns {boolean} - Whether the control volume was verifiably absent.
+ */
+export function isMissingReadOnlyStore(error) {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'WHARFIE_READ_ONLY_STORE_NOT_FOUND' &&
+    'volumeAbsent' in error &&
+    error.volumeAbsent === true
+  );
+}
 
 /**
  * @typedef {import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore} ExecutionLedgerStore
@@ -405,6 +426,9 @@ export async function withExecutionLedger(handler, options = {}) {
     db = await createControlDBClient(configuration.adapterName, {
       path: configuration.controlPath,
       readOnly,
+      ...(localLmdb && !readOnly
+        ? { ledgerTable: configuration.tableName }
+        : {}),
       ...(configuration.region === undefined
         ? {}
         : { region: configuration.region }),
@@ -466,6 +490,7 @@ export async function withExecutionLedger(handler, options = {}) {
         async () =>
           await createControlDBClient('lmdb', {
             path: configuration.controlPath,
+            ledgerTable: configuration.tableName,
           }),
       );
     }
@@ -530,7 +555,7 @@ export async function withExecutionLedger(handler, options = {}) {
  * perspective; every earlier or concurrent mutation was still fenced in the
  * same durable transaction.
  * @template T
- * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean}, predecessor?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
+ * @param {{appId: string, coordinatorId: string, ledger: ExecutionLedgerStore, context: {db: import('../../lib/db/base.js').DBClient, tableName: string, readOnly: boolean, adapterName?: string}, residentRelease?: {revisionId: string, artifactId?: string}, predecessor?: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot, handler: (ledger: ExecutionLedgerStore, authority: import('../../lib/db/tables/coordinator-authority.js').CoordinatorAuthoritySnapshot) => Promise<T>}} options - Authority-scoped operation.
  * @returns {Promise<T>} - Handler result after graceful authority release.
  */
 export async function withExecutionLedgerCoordinatorAuthority(options) {
@@ -555,9 +580,24 @@ export async function withExecutionLedgerCoordinatorAuthority(options) {
     );
   }
 
+  const { db, tableName } = options.context;
+  let acquisitionFence;
+  if (options.context.adapterName === 'lmdb') {
+    // A resident may have paused since publishing STARTING. Only the
+    // exact selected service can enter ACTIVATING, never a delayed A.
+    const control = { db, tableName, appId: options.appId };
+    acquisitionFence = options.residentRelease
+      ? await getLocalApplicationServiceStartFence({
+          ...control,
+          revisionId: options.residentRelease.revisionId,
+          artifactId: options.residentRelease.artifactId,
+        })
+      : await getLocalApplicationWriterFence({ ...control, resident: false });
+  }
   const authorityStore = createCoordinatorAuthority({
-    db: options.context.db,
-    tableName: options.context.tableName,
+    db,
+    tableName,
+    acquisitionFence,
   });
   const predecessor = options.predecessor;
   let acquisition;

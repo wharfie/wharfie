@@ -2,10 +2,12 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
@@ -43,6 +45,15 @@ const emptySeaEvidence = () => ({
   functionAssetEvidence: {},
 });
 
+/** @param {string} bundle - Generated SEA bundle. */
+function readInlineSourceMap(bundle) {
+  const prefix = '//# sourceMappingURL=data:application/json;base64,';
+  const start = bundle.lastIndexOf(prefix);
+  if (start === -1) throw new Error('Expected one inline SEA source map.');
+  const encoded = bundle.slice(start + prefix.length).trimEnd();
+  return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+}
+
 describe('SeaBuild', () => {
   afterEach(() => {
     jest.unstable_unmockModule('../../../src/core/lib/esbuild.js');
@@ -51,11 +62,14 @@ describe('SeaBuild', () => {
   });
 
   it('keeps activity maps out while emitting inline SEA inspector maps', async () => {
+    const marker = '//# sourceMappingURL=data:application/json;base64,';
+    const code = `const example = "${marker}AA==";\n`;
+    const source = 'a'.repeat(4 * 1024 * 1024);
     const inlineMap = Buffer.from(
       JSON.stringify({
         version: 3,
-        sources: ['index.js'],
-        sourcesContent: ['void 0;'],
+        sources: ['index.js', 'large.js'],
+        sourcesContent: ['void 0;', source],
         mappings: '',
       }),
     ).toString('base64');
@@ -66,7 +80,7 @@ describe('SeaBuild', () => {
         warnings: [],
         outputFiles: [
           {
-            text: `bundled-code\n//# sourceMappingURL=data:application/json;base64,${inlineMap}\n`,
+            text: `${code}${marker}${inlineMap}\r\n`,
           },
         ],
       }),
@@ -77,6 +91,7 @@ describe('SeaBuild', () => {
         EMBED_IF_AVAILABLE: 'embed-if-available',
       }),
       build: buildBundle,
+      isSourceError: () => false,
       withEmbeddedAwsProvider: async (
         /** @type {import('esbuild').BuildOptions} */ options,
       ) => options,
@@ -130,6 +145,23 @@ describe('SeaBuild', () => {
       expect(buildBundle).toHaveBeenNthCalledWith(
         2,
         expect.objectContaining({ sourcemap: 'inline', write: false }),
+      );
+      const bundle = await fsp.readFile(
+        path.join(seaBuildDir, 'esbundle.js'),
+        'utf8',
+      );
+      expect(bundle.startsWith(code + marker)).toBe(true);
+      expect(bundle.endsWith('\r\n')).toBe(true);
+      const payload = bundle.slice(code.length + marker.length, -2);
+      const map = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+      expect(map.sourcesContent).toEqual([null, source]);
+      buildBundle.mockResolvedValueOnce({
+        errors: [],
+        warnings: [],
+        outputFiles: [{ text: `${bundle}trailing code` }],
+      });
+      await expect(seaBuild.esbuild(seaBuildDir)).rejects.toThrow(
+        'terminal inline source map',
       );
     } finally {
       await fsp.rm(seaBuildDir, { recursive: true, force: true });
@@ -187,6 +219,61 @@ describe('SeaBuild', () => {
       await fsp.rm(buildDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('canonicalizes a large source map after V8 stops optimizing regular expressions', async () => {
+    const root = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-large-source-map-'),
+    );
+    try {
+      const source = `export default 'built'; // ${'x'.repeat(5_000_000)}\n`;
+      await fsp.writeFile(path.join(root, 'large.js'), source);
+      const seaBuildUrl = pathToFileURL(
+        path.resolve('src/core/resources/builds/sea-build.js'),
+      ).href;
+      const script = `
+        import SeaBuild from ${JSON.stringify(seaBuildUrl)};
+        const build = new SeaBuild({
+          name: 'large-source-map',
+          properties: {
+            entryCode: "import value from './large.js'; console.log(value);",
+            resolveDir: process.cwd(),
+            nodeBinaryPath: process.execPath,
+            nodeVersion: process.versions.node,
+            platform: process.platform,
+            architecture: process.arch,
+          },
+        });
+        await build.esbuild(process.cwd());
+      `;
+      /** @param {string[]} args */
+      const node = (...args) =>
+        spawnSync(process.execPath, args, {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 60_000,
+        });
+      // A process that has compiled many expressions gets here without the flag.
+      const built = node(
+        '--no-warnings',
+        '--no-regexp-optimization',
+        '--input-type=module',
+        '--eval',
+        script,
+      );
+      expect(built.stderr).toBe('');
+      expect(built.status).toBe(0);
+      // Returning the original bundle on stack overflow would also run, but
+      // would expose the synthetic entry source in the inspector map.
+      const { sourcesContent } = readInlineSourceMap(
+        await fsp.readFile(path.join(root, 'esbundle.js'), 'utf8'),
+      );
+      expect(sourcesContent.includes(null)).toBe(true);
+      expect(sourcesContent.includes(source)).toBe(true);
+      expect(node('esbundle.js').stdout).toBe('built\n');
+    } finally {
+      await fsp.rm(root, { force: true, recursive: true });
+    }
+  }, 120_000);
 
   it('canonicalizes private snapshot paths without weakening inspector source binding', async () => {
     const { default: ActorSystem } =
@@ -253,14 +340,7 @@ describe('SeaBuild', () => {
         path.join(buildDir, 'esbundle.js'),
         'utf8',
       );
-      const match = bundle.match(
-        /sourceMappingURL=data:application\/json;base64,([^\n]+)/,
-      );
-      if (!match) throw new Error('Expected one inline SEA source map.');
-      return {
-        bundle,
-        sourceMap: JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')),
-      };
+      return { bundle, sourceMap: readInlineSourceMap(bundle) };
     };
 
     try {
@@ -1323,31 +1403,85 @@ describe('SeaBuild', () => {
 
     try {
       await build.build();
-      const unsignedBytes = await fsp.readFile(build.get('binaryPath'));
+      const binaryPath = build.get('binaryPath');
+      const unsignedBytes = await fsp.readFile(binaryPath);
       const signedBytes = Buffer.from('signed-sea-bytes');
+      const stagedPath = path.join(tmpRoot, 'signed');
+      await fsp.writeFile(stagedPath, signedBytes);
+      const files = {
+        binaryPath,
+        stagedPath,
+        original: await fsp.lstat(binaryPath, { bigint: true }),
+        signed: await fsp.lstat(stagedPath, { bigint: true }),
+        verifiedDigest: createHash('sha256')
+          .update(signedBytes)
+          .digest('base64url'),
+      };
 
-      expect(() =>
+      const open = jest.spyOn(fsp, 'open');
+      await expect(
         build.advanceSuccessfulBuildEvidence(
           Buffer.from('wrong-unsigned-bytes'),
-          signedBytes,
           { mode: 'ad-hoc' },
+          files,
         ),
-      ).toThrow(/artifact bytes do not match.*build generation/i);
-      build.advanceSuccessfulBuildEvidence(unsignedBytes, signedBytes, {
-        mode: 'ad-hoc',
-      });
+      ).rejects.toThrow(/artifact bytes do not match.*build generation/i);
+      const parked = `${stagedPath}.parked`;
+      await fsp.rename(stagedPath, parked);
+      const commit = () =>
+        build.advanceSuccessfulBuildEvidence(
+          unsignedBytes,
+          { mode: 'ad-hoc' },
+          files,
+        );
+      await expect(commit()).rejects.toThrow(/changed during macOS signing/);
+      await fsp.symlink(parked, stagedPath);
+      await expect(commit()).rejects.toThrow(/changed during macOS signing/);
+      await fsp.unlink(stagedPath);
+      if (process.platform !== 'win32') {
+        expect(spawnSync('mkfifo', [stagedPath]).status).toBe(0);
+        await expect(commit()).rejects.toThrow(/changed during macOS signing/);
+        await fsp.unlink(stagedPath);
+      }
+      expect(open).not.toHaveBeenCalled();
+      open.mockRestore();
+      await fsp.rename(parked, stagedPath);
+      files.signed = await fsp.lstat(stagedPath, { bigint: true });
+      await expect(
+        build.advanceSuccessfulBuildEvidence(
+          unsignedBytes,
+          { mode: 'ad-hoc' },
+          {
+            ...files,
+            verifiedDigest: evidenceFor('different verified bytes').digest
+              .value,
+          },
+        ),
+      ).rejects.toThrow(/changed during macOS signing/);
+      expect(await fsp.readFile(binaryPath)).toEqual(unsignedBytes);
+      await build.advanceSuccessfulBuildEvidence(
+        unsignedBytes,
+        { mode: 'ad-hoc' },
+        files,
+      );
 
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
+      expect(existsSync(stagedPath)).toBe(false);
       expect(() => build.getSuccessfulBuildEvidence(unsignedBytes)).toThrow(
         /artifact bytes do not match.*build generation/i,
       );
       expect(build.getSuccessfulBuildEvidence(signedBytes).signing).toEqual({
         mode: 'ad-hoc',
       });
-      expect(() =>
-        build.advanceSuccessfulBuildEvidence(signedBytes, signedBytes, {
-          mode: 'ad-hoc',
-        }),
-      ).toThrow(/already been signed/i);
+      await expect(commit()).rejects.toThrow(/already been signed/i);
+      await expect(
+        build.advanceSuccessfulBuildEvidence(
+          signedBytes,
+          { mode: 'ad-hoc' },
+          files,
+        ),
+      ).rejects.toThrow(/already been signed/i);
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
     } finally {
       SeaBuild.BUILD_DIR = originalBuildDir;
       SeaBuild.BINARIES_DIR = originalBinariesDir;

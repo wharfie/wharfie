@@ -602,26 +602,6 @@ function ownershipLabelSelector(labels) {
 }
 
 /**
- * @param {any[]} observations - Provider observations.
- * @returns {any[]} - ID-deduplicated observations.
- */
-function deduplicateObservations(observations) {
-  const byId = new Map();
-  for (const observation of observations) {
-    if (
-      observation === null ||
-      typeof observation !== 'object' ||
-      Array.isArray(observation)
-    ) {
-      throw new TypeError('invalid inventory');
-    }
-    const id = providerId(observation.id, 'hetznerDestruction.inventory.id');
-    byId.set(id, observation);
-  }
-  return [...byId.values()];
-}
-
-/**
  * Read one exact ID, converting only provider 404 to absence.
  * @param {string} role - Resource role.
  * @param {number} id - Exact ID.
@@ -687,31 +667,51 @@ async function classifyCurrent(role, intent, id, api) {
       `Hetzner ${role} ownership inventory failed.`,
     );
   }
-  let observations;
+  // The server must already be absent before either dependency can be
+  // deleted. A selector is an attachment even if it currently matches zero
+  // servers. Never let the last copy of an ID hide an unsafe earlier read.
   try {
-    observations = deduplicateObservations([
-      ...byName,
-      ...byLabels,
-      ...(byId === null ? [] : [byId]),
-    ]);
-  } catch {
-    throw safeRoleError(
-      'HETZNER_DESTRUCTION_READ_FAILED',
-      role,
-      `Hetzner ${role} ownership inventory failed.`,
+    let result = null;
+    for (const batch of [byName, byLabels, byId === null ? [] : [byId]]) {
+      if (batch.length === 0) continue;
+      const match = classifyHetznerOwnershipMatches({
+        ownership,
+        storedResourceId: id,
+        matches: batch.map(({ id, name, labels }) => ({ id, name, labels })),
+      });
+      if (match.status !== 'exact') return match;
+      if (
+        result !== null &&
+        result.providerResourceId !== match.providerResourceId
+      ) {
+        throw new HetznerDestructionConflictError(role, 'multiple-matches');
+      }
+      const [resource] = batch;
+      if (
+        (role === 'firewall' &&
+          (!Array.isArray(resource.appliedTo) ||
+            resource.appliedTo.length !== 0)) ||
+        (role === 'primaryIp' &&
+          (resource.assigneeId !== null ||
+            !['server', 'unassigned'].includes(resource.assigneeType)))
+      ) {
+        throw new HetznerDestructionConflictError(
+          role,
+          'unexpected-attachment',
+        );
+      }
+      result = match;
+    }
+    return (
+      result ??
+      classifyHetznerOwnershipMatches({
+        ownership,
+        storedResourceId: id,
+        matches: [],
+      })
     );
-  }
-  try {
-    return classifyHetznerOwnershipMatches({
-      ownership,
-      storedResourceId: id,
-      matches: observations.map((observation) => ({
-        id: observation.id,
-        name: observation.name,
-        labels: observation.labels,
-      })),
-    });
-  } catch {
+  } catch (error) {
+    if (error instanceof HetznerDestructionConflictError) throw error;
     throw safeRoleError(
       'HETZNER_DESTRUCTION_READ_FAILED',
       role,
@@ -901,6 +901,15 @@ async function destroyResource(
     storedAttempt ?? createHetznerDestructionAttempt(intent, role, id);
   if (storedAttempt === null) {
     await persistAttempt(attempt, recordDestroyAttempt);
+    // The journal write yielded. Recheck ownership and detachments before
+    // sending a DELETE, just as we do when resuming a durable attempt.
+    if (
+      !requireExactOrAbsent(role, await classifyCurrent(role, intent, id, api))
+    ) {
+      const deletion = createHetznerDeletionRecord(intent, role, id, attempt);
+      await persistDeletion(deletion, recordDeletion);
+      return deletion;
+    }
   }
 
   let response;

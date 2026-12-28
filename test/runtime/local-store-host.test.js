@@ -57,6 +57,26 @@ function createRoot() {
   return root;
 }
 
+function gate() {
+  /** @type {() => void} */
+  let release = () => undefined;
+  const promise = new Promise((resolve) => {
+    release = () => resolve(undefined);
+  });
+  return { promise, release };
+}
+
+/** @param {string} sk */
+function recordKey(sk) {
+  return {
+    tableName: 'records',
+    keyName: 'pk',
+    keyValue: 'item',
+    sortKeyName: 'sk',
+    sortKeyValue: sk,
+  };
+}
+
 /** @param {string} storePath @param {number} [serveDelayMs] @param {string[]} [nodeArgs] @param {number} [bulkRecords] */
 async function startHostChild(
   storePath,
@@ -355,10 +375,13 @@ describeOnUnix('local store host', () => {
   test('bounds one read across its reroutes by a total deadline', async () => {
     const storePath = join(createRoot(), 'control');
     const host = await startHostChild(storePath);
-    // The host goes away mid-session and its replacement never answers, so
-    // without a total bound the read would wait on every attempt in turn.
-    /** @type {any} */
-    const reopen = jest.fn(() => new Promise(() => undefined));
+    // A hung replacement must not hold close() past the reader's deadline.
+    const late = gate();
+    const close = jest.fn(async () => undefined);
+    const reopen = jest.fn(async () => {
+      await late.promise;
+      return /** @type {any} */ ({ close });
+    });
     const client = await connectLocalStoreHost({
       storePath,
       readDeadlineMs: 1_000,
@@ -383,6 +406,9 @@ describeOnUnix('local store host', () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(reopen).toHaveBeenCalledTimes(1);
     await client?.close();
+    late.release();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(close).toHaveBeenCalledTimes(1);
   }, 15_000);
 
   test('rejects read parameters that are not plain JSON before sending them', async () => {
@@ -478,18 +504,26 @@ describeOnUnix('local store host', () => {
     await client?.close();
   }, 30_000);
 
-  test('refuses to write through a host from before writable connections, without sending the write', async () => {
-    const storePath = join(createRoot(), 'control');
+  /**
+   * @param {string} storePath
+   * @param {(request: Record<string, any>, reply: (response: Record<string, any>) => void, socket: net.Socket) => void} handle
+   */
+  async function serveTestTransport(storePath, handle) {
     const real = await startHostChild(storePath);
     const endpoint = real.endpoint;
     await real.stop();
-    // A #181-era host: it ignores `writable` and opens a read-only facade.
-    /** @type {Record<string, any>[]} */
-    const received = [];
     /** @type {Set<import('node:net').Socket>} */
     const accepted = new Set();
-    const legacy = net.createServer((socket) => {
+    const server = net.createServer((socket) => {
       accepted.add(socket);
+      socket.on('close', () => accepted.delete(socket));
+      /** @param {Record<string, any>} response */
+      const reply = (response) => {
+        const body = v8.serialize({ version: 1, ...response });
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(body.byteLength, 0);
+        socket.write(Buffer.concat([header, body]));
+      };
       let buffered = Buffer.alloc(0);
       socket.on('data', (chunk) => {
         buffered = Buffer.concat([buffered, chunk]);
@@ -500,28 +534,293 @@ describeOnUnix('local store host', () => {
             buffered.subarray(4, 4 + length).toString('utf8'),
           );
           buffered = buffered.subarray(4 + length);
-          received.push(request);
-          if (request.kind === 'open') {
-            const body = v8.serialize({
-              version: 1,
-              kind: 'opened',
-              processId: 4242,
-            });
-            const header = Buffer.alloc(4);
-            header.writeUInt32BE(body.byteLength, 0);
-            socket.write(Buffer.concat([header, body]));
-          } else {
-            socket.destroy();
-          }
+          handle(request, reply, socket);
         }
       });
     });
     await new Promise((resolve) =>
-      legacy.listen(endpoint, () => resolve(undefined)),
+      server.listen(endpoint, () => resolve(undefined)),
     );
     cleanups.push(async () => {
       for (const socket of accepted) socket.destroy();
-      await new Promise((resolve) => legacy.close(() => resolve(undefined)));
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+    });
+  }
+
+  test('a control reader has three reroutes total across replacement sockets; writes are never replayed', async () => {
+    const storePath = join(createRoot(), 'control');
+    /** @type {string[]} */
+    const calls = [];
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      if (request.kind === 'open') {
+        reply({ kind: 'opened', processId: 4242, writable: request.writable });
+      } else {
+        calls.push(request.method);
+        if (calls.length <= 5) socket.destroy();
+        else reply({ kind: 'result', id: request.id, value: { sk: 's-a' } });
+      }
+    });
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    try {
+      await expect(reader.get(recordKey('s-a'))).rejects.toBeInstanceOf(
+        LocalStoreHostReadError,
+      );
+      expect(calls).toEqual(['get', 'get', 'get', 'get']);
+    } finally {
+      await reader.close();
+    }
+    const writer = await createControlDBClient('lmdb', {
+      path: storePath,
+      routeWrites: true,
+    });
+    try {
+      await expect(
+        writer.put({
+          tableName: 'records',
+          keyName: 'pk',
+          record: { pk: 'item' },
+        }),
+      ).rejects.toThrow(/may or may not have been applied/);
+      expect(calls.slice(4)).toEqual(['put']);
+    } finally {
+      await writer.close();
+    }
+  }, 15_000);
+
+  test('a replacement handshake can serve a later waiter without dispatching the expired control read', async () => {
+    const storePath = join(createRoot(), 'control');
+    const opening = gate();
+    const release = gate();
+    let time = Date.now();
+    const start = time;
+    let opens = 0;
+    /** @type {string[]} */
+    const calls = [];
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      if (request.kind === 'open') {
+        opens += 1;
+        const answer = () => reply({ kind: 'opened', processId: 4242 });
+        if (opens === 2) time = start + 15_000;
+        if (opens === 3) {
+          opening.release();
+          release.promise.then(answer);
+        } else answer();
+      } else {
+        calls.push(request.params.sortKeyValue);
+        if (opens < 3) socket.destroy();
+        else
+          reply({
+            kind: 'result',
+            id: request.id,
+            value: { sk: request.params.sortKeyValue },
+          });
+      }
+    });
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const first = reader.get(recordKey('s-a'));
+      await opening.promise;
+      const second = reader.get(recordKey('s-b'));
+      time = start + 35_000;
+      release.release();
+      const results = await Promise.allSettled([first, second]);
+      expect(calls).toEqual(['s-a', 's-a', 's-b']);
+      expect(results).toMatchObject([
+        { status: 'rejected', reason: { timedOut: true } },
+        { status: 'fulfilled', value: { sk: 's-b' } },
+      ]);
+    } finally {
+      now.mockRestore();
+      release.release();
+      await reader.close();
+    }
+  }, 15_000);
+
+  function useTransportClock() {
+    // Leave filesystem and socket I/O real; advance only the reader clocks.
+    jest.useFakeTimers({
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'queueMicrotask',
+      ],
+    });
+  }
+
+  test.each(['initial', 'replacement'])(
+    'expiry on the %s control socket only rejects that reader and consumes its late reply',
+    async (route) => {
+      const storePath = join(createRoot(), 'control');
+      const started = gate();
+      const disconnect = gate();
+      const ready = gate();
+      const release = gate();
+      const bothSent = gate();
+      const replacement = route === 'replacement';
+      let opens = 0;
+      /** @type {Array<() => void>} */
+      const replies = [];
+      await serveTestTransport(storePath, (request, reply, socket) => {
+        if (request.kind === 'open') {
+          opens += 1;
+          const answer = () => reply({ kind: 'opened', processId: 4242 });
+          if (opens === 2) {
+            ready.release();
+            release.promise.then(answer);
+          } else answer();
+          return;
+        }
+        started.release();
+        if (replacement && opens === 1) {
+          disconnect.promise.then(() => socket.destroy());
+          return;
+        }
+        const answer = () =>
+          reply({
+            kind: 'result',
+            id: request.id,
+            value: { sk: request.params.sortKeyValue },
+          });
+        replies.push(answer);
+        if (replies.length === 1) ready.release();
+        if (replies.length === 2) bothSent.release();
+        if (replies.length === 3) answer();
+      });
+      const reader = await createControlDBClient('lmdb', {
+        path: storePath,
+        readOnly: true,
+      });
+      useTransportClock();
+      const read = (/** @type {string} */ sk) =>
+        reader.get(recordKey(sk)).catch((error) => error);
+      try {
+        const first = read('s-a');
+        await started.promise;
+        await jest.advanceTimersByTimeAsync(28_000);
+        disconnect.release();
+        await ready.promise;
+        const second = read('s-b');
+        await jest.advanceTimersByTimeAsync(1_900);
+        release.release();
+        await bothSent.promise;
+        await jest.advanceTimersByTimeAsync(100);
+        await expect(first).resolves.toMatchObject({ timedOut: true });
+        // Only the first read's budget has elapsed. Its response still has
+        // a valid id on this serial connection, followed by the live result.
+        replies[0]();
+        replies[1]();
+        await expect(second).resolves.toEqual({ sk: 's-b' });
+        await expect(read('s-c')).resolves.toEqual({ sk: 's-c' });
+        expect(opens).toBe(replacement ? 2 : 1);
+        expect(replies).toHaveLength(3);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        disconnect.release();
+        release.release();
+        await reader.close();
+        jest.useRealTimers();
+      }
+    },
+    15_000,
+  );
+
+  test('the transport timeout bounds a missing late reply without replaying a pending write', async () => {
+    const storePath = join(createRoot(), 'control');
+    const writing = gate();
+    /** @type {string[]} */
+    const methods = [];
+    await serveTestTransport(storePath, (request, reply) => {
+      if (request.kind === 'open') {
+        reply({ kind: 'opened', processId: 4242, writable: true });
+        return;
+      }
+      methods.push(request.method);
+      if (request.method === 'put') writing.release();
+    });
+    const writer = await createControlDBClient('lmdb', {
+      path: storePath,
+      routeWrites: true,
+    });
+    useTransportClock();
+    try {
+      const read = writer.get(recordKey('s-a')).catch((error) => error);
+      await jest.advanceTimersByTimeAsync(30_000);
+      await expect(read).resolves.toMatchObject({ timedOut: true });
+      const write = writer
+        .put({ tableName: 'records', keyName: 'pk', record: { pk: 'item' } })
+        .catch((error) => error);
+      await writing.promise;
+      // The original call never answered. At 60s its transport timeout
+      // closes the socket, leaving the later mutation's outcome unknown.
+      await jest.advanceTimersByTimeAsync(30_000);
+      await expect(write).resolves.toMatchObject({
+        message: expect.stringContaining('may or may not have been applied'),
+      });
+      expect(methods).toEqual(['get', 'put']);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      await writer.close();
+      jest.useRealTimers();
+    }
+  }, 15_000);
+
+  test('close drains a second control reopen on the original deadline even if the handshake stalls', async () => {
+    const storePath = join(createRoot(), 'control');
+    const stalled = gate();
+    const disconnected = gate();
+    const release = gate();
+    const start = Date.now();
+    let time = start;
+    let opens = 0;
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      if (request.kind !== 'open') return socket.destroy();
+      opens += 1;
+      if (opens === 2) time = start + 29_750;
+      if (opens < 3) return reply({ kind: 'opened', processId: 4242 });
+      socket.once('close', disconnected.release);
+      stalled.release();
+      // Answer only after the caller has drained the read and closed.
+      release.promise.then(() => reply({ kind: 'opened', processId: 4242 }));
+    });
+    const reader = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      const read = reader.get(recordKey('s-a'));
+      await stalled.promise;
+      await Promise.all([
+        expect(read).rejects.toMatchObject({ timedOut: true }),
+        reader.close(),
+      ]);
+      expect(opens).toBe(3);
+      release.release();
+      await disconnected.promise;
+    } finally {
+      now.mockRestore();
+      release.release();
+      await reader.close();
+    }
+  }, 8_000);
+
+  test('refuses to write through a host from before writable connections, without sending the write', async () => {
+    const storePath = join(createRoot(), 'control');
+    // A #181-era host: it ignores `writable` and opens a read-only facade.
+    /** @type {Record<string, any>[]} */
+    const received = [];
+    await serveTestTransport(storePath, (request, reply, socket) => {
+      received.push(request);
+      if (request.kind === 'open') reply({ kind: 'opened', processId: 4242 });
+      else socket.destroy();
     });
     await expect(
       connectLocalStoreHost({ storePath, writable: true }),
@@ -595,6 +894,262 @@ describeOnUnix('local store host', () => {
     expect(await read()).toEqual({ pk: 'item', sk: 's-c', n: 99 });
     await client.close();
   }, 30_000);
+
+  test('parallel readers share the native replacement and release the writer lock', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const client = await createControlDBClient('lmdb', {
+      path: storePath,
+      readOnly: true,
+    });
+    expect(isLocalStoreHostClient(client)).toBe(true);
+    await host.stop();
+    try {
+      const records = await Promise.all([
+        client.get(recordKey('s-b')),
+        client.get(recordKey('s-c')),
+      ]);
+      expect(records.map((record) => record?.sk)).toEqual(['s-b', 's-c']);
+    } finally {
+      await client.close();
+    }
+    const writer = await createControlDBClient('lmdb', {
+      path: storePath,
+      lockWaitMs: 500,
+    });
+    await writer.close();
+  }, 30_000);
+
+  test('close drains a shared reopen once, without dispatching a late read or retrying a write', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const entered = gate();
+    const release = gate();
+    const replacement = {
+      get: jest.fn(),
+      put: jest.fn(),
+      close: jest.fn(async () => undefined),
+    };
+    const reopen = jest.fn(async () => {
+      entered.release();
+      await release.promise;
+      return /** @type {any} */ (replacement);
+    });
+    const client = await connectLocalStoreHost({
+      storePath,
+      writable: true,
+      reopen,
+    });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    const reads = Promise.allSettled([
+      client.get(recordKey('s-a')),
+      client.get(recordKey('s-b')),
+    ]);
+    await entered.promise;
+    const write = client.put({
+      tableName: 'records',
+      keyName: 'pk',
+      sortKeyName: 'sk',
+      record: { pk: 'item', sk: 's-a' },
+    });
+    await expect(write).rejects.toThrow(/may or may not have been applied/);
+    const done = jest.fn();
+    const closes = [client.close().then(done), client.close().then(done)];
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(done).not.toHaveBeenCalled();
+    release.release();
+    await Promise.all(closes);
+    expect(await reads).toMatchObject([
+      { status: 'rejected' },
+      { status: 'rejected' },
+    ]);
+    expect(reopen).toHaveBeenCalledTimes(1);
+    expect(replacement.close).toHaveBeenCalledTimes(1);
+    expect(replacement.get).not.toHaveBeenCalled();
+    expect(replacement.put).not.toHaveBeenCalled();
+    await expect(client.get(recordKey('s-a'))).rejects.toThrow(/closed/);
+  }, 15_000);
+
+  test('a waiter skips synchronously lost replacements without spending its own retries', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const lost = [1, 2, 3].map((n) => ({
+      get: jest.fn(() => {
+        throw new LocalStoreHostReadError(`lost replacement ${n}`);
+      }),
+      close: jest.fn(async () => undefined),
+    }));
+    const live = {
+      get: jest.fn(async (/** @type {ReturnType<typeof recordKey>} */ key) => ({
+        sk: key.sortKeyValue,
+      })),
+      close: jest.fn(async () => undefined),
+    };
+    const routes = [...lost, live];
+    const reopen = jest.fn(async () => /** @type {any} */ (routes.shift()));
+    const client = await connectLocalStoreHost({ storePath, reopen });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    try {
+      // The first reader spends its three reroutes. The second only observes
+      // those rotations while waiting, so it can still open the live route.
+      const results = await Promise.allSettled([
+        client.get(recordKey('s-a')),
+        client.get(recordKey('s-b')),
+      ]);
+      expect(results).toMatchObject([
+        { status: 'rejected', reason: { message: 'lost replacement 3' } },
+        { status: 'fulfilled', value: { sk: 's-b' } },
+      ]);
+      expect(reopen).toHaveBeenCalledTimes(4);
+      expect(live.get).toHaveBeenCalledWith(recordKey('s-b'));
+    } finally {
+      await client.close();
+    }
+    for (const route of [...lost, live])
+      expect(route.close).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
+  test('a disconnect observed at the read deadline never starts a reopen', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const reopen = jest.fn(async () => {
+      throw new Error('Unexpected reopen');
+    });
+    const client = await connectLocalStoreHost({
+      storePath,
+      reopen,
+      readDeadlineMs: 1000,
+    });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      const read = client.get(recordKey('s-a'));
+      now.mockReturnValue(2000);
+      await expect(read).rejects.toMatchObject({ timedOut: true });
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+      await client.close();
+    }
+  }, 15_000);
+
+  test.each([false, true])(
+    'after a slow close, reopen only for a later live waiter (joined: %s)',
+    async (joined) => {
+      const storePath = join(createRoot(), 'control');
+      const host = await startHostChild(storePath);
+      const retiring = gate();
+      const release = gate();
+      const lost = {
+        get: async () => {
+          throw new LocalStoreHostReadError('lost replacement');
+        },
+        close: async () => {
+          retiring.release();
+          await release.promise;
+        },
+      };
+      const live = {
+        get: jest.fn(async () => ({ sk: 's-b' })),
+        close: jest.fn(async () => undefined),
+      };
+      const reopen = jest
+        .fn(async () => /** @type {any} */ (live))
+        .mockResolvedValueOnce(lost);
+      const client = await connectLocalStoreHost({
+        storePath,
+        reopen,
+        readDeadlineMs: 1000,
+      });
+      if (!client) throw new Error('Expected hosted client.');
+      await host.stop();
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+      try {
+        const first = client.get(recordKey('s-a'));
+        await retiring.promise;
+        now.mockReturnValue(1500);
+        const second = joined ? client.get(recordKey('s-b')) : undefined;
+        now.mockReturnValue(2000);
+        release.release();
+        await expect(first).rejects.toMatchObject({ timedOut: true });
+        if (second) await expect(second).resolves.toEqual({ sk: 's-b' });
+        expect(reopen).toHaveBeenCalledTimes(joined ? 2 : 1);
+        expect(live.get).toHaveBeenCalledTimes(joined ? 1 : 0);
+      } finally {
+        now.mockRestore();
+        release.release();
+        await client.close();
+      }
+    },
+    15_000,
+  );
+
+  test('a failed close of the lost route rejects the read before another open', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const failure = new Error('Cannot release the lost route');
+    const route = {
+      get: async () => {
+        throw new LocalStoreHostReadError('lost replacement');
+      },
+      close: async () => {
+        throw failure;
+      },
+    };
+    const reopen = jest.fn(async () => /** @type {any} */ (route));
+    const client = await connectLocalStoreHost({ storePath, reopen });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    try {
+      await expect(client.get(recordKey('s-a'))).rejects.toBe(failure);
+      expect(reopen).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+    }
+  }, 15_000);
+
+  test('a stale read failure cannot retire the newer socket', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const late = gate();
+    const arrived = gate();
+    const previous = {
+      get: jest.fn(async () => {
+        arrived.release();
+        await late.promise;
+        throw new LocalStoreHostReadError('same lost host');
+      }),
+      close: jest.fn(async () => undefined),
+    };
+    const replacement = {
+      get: jest.fn(async () => ({ found: true })),
+      close: jest.fn(async () => undefined),
+    };
+    const reopen = jest
+      .fn(async () => /** @type {any} */ (replacement))
+      .mockResolvedValueOnce(previous);
+    const client = await connectLocalStoreHost({ storePath, reopen });
+    if (!client) throw new Error('Expected hosted client.');
+    await host.stop();
+    const first = client.get(recordKey('s-a'));
+    await arrived.promise;
+    previous.get.mockRejectedValueOnce(
+      new LocalStoreHostReadError('lost host'),
+    );
+    await expect(client.get(recordKey('s-b'))).resolves.toEqual({
+      found: true,
+    });
+    late.release();
+    await expect(first).resolves.toEqual({ found: true });
+    expect(reopen).toHaveBeenCalledTimes(2);
+    expect(previous.close).toHaveBeenCalledTimes(1);
+    expect(replacement.close).not.toHaveBeenCalled();
+    await client.close();
+    expect(replacement.close).toHaveBeenCalledTimes(1);
+  }, 15_000);
 
   test('a long read yields to a waiting replacement after its own host is lost', async () => {
     const storePath = join(createRoot(), 'control');
@@ -723,13 +1278,9 @@ describeOnUnix('local store host', () => {
     expect(mutateDirect).not.toHaveBeenCalled();
   }, 40_000);
 
-  /**
-   * @param {string} storePath
-   * @param {'read'|'close'} step
-   */
-  async function readerAgainstFrozenHost(storePath, step) {
-    const host = await startHostChild(storePath);
-    const reader = spawn(process.execPath, [READER, storePath, '500'], {
+  /** @param {string} storePath @param {string} mode */
+  async function startReader(storePath, mode) {
+    const reader = spawn(process.execPath, [READER, storePath, mode], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'inherit'],
     });
@@ -738,11 +1289,37 @@ describeOnUnix('local store host', () => {
         reader.kill('SIGKILL');
       }
     });
+    const exited = once(reader, 'close');
     const lines = createInterface({
       input: /** @type {import('node:stream').Readable} */ (reader.stdout),
     })[Symbol.asyncIterator]();
     const nextLine = async () => String((await lines.next()).value);
     expect(JSON.parse(await nextLine())).toEqual({ ready: true });
+    return { reader, nextLine, exited };
+  }
+
+  test('parallel reads through a replacement host leave no socket keeping the reader alive', async () => {
+    const storePath = join(createRoot(), 'control');
+    const host = await startHostChild(storePath);
+    const { reader, nextLine, exited } = await startReader(
+      storePath,
+      'reroute',
+    );
+    await host.stop();
+    const replacement = await startHostChild(storePath);
+    reader.stdin?.write('parallel\n');
+    expect(JSON.parse(await nextLine())).toEqual({ found: 2 });
+    await expect(exited).resolves.toEqual([0, null]);
+    await replacement.stop();
+  }, 20_000);
+
+  /**
+   * @param {string} storePath
+   * @param {'read'|'close'} step
+   */
+  async function readerAgainstFrozenHost(storePath, step) {
+    const host = await startHostChild(storePath);
+    const { reader, nextLine, exited } = await startReader(storePath, '500');
     process.kill(host.child.pid ?? 0, 'SIGSTOP');
     cleanups.push(async () => {
       process.kill(host.child.pid ?? 0, 'SIGCONT');
@@ -750,7 +1327,7 @@ describeOnUnix('local store host', () => {
     const started = Date.now();
     reader.stdin?.write(`${step}\n`);
     const outcome = step === 'read' ? JSON.parse(await nextLine()) : undefined;
-    const [code, signal] = await once(reader, 'close');
+    const [code, signal] = await exited;
     return { outcome, code, signal, elapsed: Date.now() - started };
   }
 

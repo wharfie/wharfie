@@ -277,6 +277,28 @@ class RecoverableAttemptTests(unittest.TestCase):
     def missing_stack(self, _value):
         raise ops.AwsError('cloudformation', 'describe-stacks', 254, 'StackNotFound')
 
+    def test_cli_prints_fixed_refusals_but_not_arbitrary_error_payloads(self):
+        root = self.operator.root
+        c = config()
+        c['stopAt'] += int(time.time()) - 60 - ops.latest_start(c)
+        c.pop('specSha256')
+        c['specSha256'] = ops.canonical_digest(c)
+        ops.atomic_json(root / 'campaign.json', c)
+        ops.atomic_json(root / 'ownership.json', {
+            'specSha256': c['specSha256'], 'stackId': None, 'status': 'prepared',
+            'templateSha256': ops.sha256(root / 'cloudformation.json')})
+
+        def apply():
+            result = subprocess.run([sys.executable, '-B', str(ops.HERE / 'ops.py'), 'apply', '--state', str(root)],
+                                    env={'PATH': '', 'HOME': str(root)}, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            return result.stderr.strip()
+
+        self.assertEqual(apply(), 'Campaign operation failed: campaign-start-window-passed-prepare-new-campaign')
+        (root / 'cloudformation.json').unlink()
+        self.assertEqual(apply(), 'Campaign operation failed: FileNotFoundError')
+
     def test_genuine_create_failure_is_recoverable_by_rerunning_apply(self):
         def rejected(_value):
             raise ops.AwsError('cloudformation', 'create-stack', 254)

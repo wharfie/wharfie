@@ -198,7 +198,18 @@ describe('LMDB open choke point', () => {
     expect(countBySourceFile(/\bcreateLMDB\(/g)).toEqual({
       // General DB, state DB, and openHeldLmdb (control and app-state).
       'src/core/lib/config/db.js': 3,
+      // Definition, control read, read after probing a first writer, and
+      // writable control open. All three control paths inherit the lock.
+      'src/core/lib/db/adapters/lmdb.js': 4,
+    });
+    expect(countBySourceFile(/\bopenControlLmdb\(/g)).toEqual({
+      'src/core/lib/config/db.js': 1,
       'src/core/lib/db/adapters/lmdb.js': 1,
+    });
+    // Only the published facade and a private, unpublished first ledger
+    // can acquire a native root. A new caller needs a holder-lock review.
+    expect(countBySourceFile(/\bacquireSharedLmdbEnvironment\(/g)).toEqual({
+      'src/core/lib/db/adapters/lmdb.js': 3,
     });
   });
 
@@ -208,8 +219,20 @@ describe('LMDB open choke point', () => {
       source.indexOf('export async function createControlDBClient('),
       source.indexOf('export async function createApplicationStateDBClient('),
     );
+    expect(branch).toContain(
+      'const writable = !readOnly && options.routeWrites === true;',
+    );
     expect(branch).toMatch(
-      /const route =\s+\(readOnly \|\| options\.routeWrites === true\) &&\s+!hasOpenLmdbEnvironment\(controlPath\)\s+\? async \(\) => \{\s+const \{ connectLocalStoreHost \} =\s+await import\('\.\.\/\.\.\/runtime\/local-store-host\.js'\);\s+return await connectLocalStoreHost\(\{\s+storePath: controlPath,[\s\S]*?const hosted = await route\?\.\(\);\s+if \(hosted\) return hosted;\s+return await openHeldLmdb\(/,
+      /const route =\s+\(readOnly \|\| writable\) &&\s+!hasOpenLmdbEnvironment\(controlPath\)\s+\? async \(\) => \{\s+const \{ connectLocalStoreHost \} =\s+await import\('\.\.\/\.\.\/runtime\/local-store-host\.js'\);\s+return await connectLocalStoreHost\(\{\s+storePath: controlPath,\s+writable,/,
+    );
+    expect(branch).toMatch(
+      /const hosted = await route\?\.\(\);\s+if \(hosted\) return hosted;\s+return await openHeldLmdb\(/,
+    );
+    // The initial read owns the budget. Replacement sockets and writable
+    // facades cannot start independent retry loops.
+    expect(branch).toContain('return await open(readOnly);');
+    expect(branch).toMatch(
+      /reroute \? \{ reopen: \(\) => open\(false\) \} : \{\}/,
     );
   });
 
@@ -224,20 +247,40 @@ describe('LMDB open choke point', () => {
         'async function openHeldLmdb(',
         '/**\n * Create the dedicated durable control-store DB client.',
       ),
-    ).toMatch(/return createLMDB\(\{ \.\.\.options, holderLock: true \}\);/);
-    for (const branch of [
-      section(
-        'export async function createControlDBClient(',
-        'export async function createApplicationStateDBClient(',
+    ).toMatch(
+      /return await createLMDB\(\{ \.\.\.options, holderLock: true \}\);/,
+    );
+    const control = section(
+      'export async function createControlDBClient(',
+      'export async function createApplicationStateDBClient(',
+    );
+    const application = section(
+      'export async function createApplicationStateDBClient(',
+      'export async function createStateDBClient(',
+    );
+    expect(control + application).not.toMatch(/\bcreateLMDB\(/);
+    expect(control).toMatch(
+      /return await openHeldLmdb\(\s+\(native\) => openControlLmdb\(native, options\.ledgerTable\),/,
+    );
+    expect(application).toMatch(/return await openHeldLmdb\(\s+createLMDB,/);
+    const adapter = readFileSync(
+      join(SRC, 'core/lib/db/adapters/lmdb.js'),
+      'utf8',
+    );
+    const native = codeOnly(
+      adapter.slice(
+        adapter.indexOf('export async function openControlLmdb('),
+        adapter.indexOf('export default function createLMDB('),
       ),
-      section(
-        'export async function createApplicationStateDBClient(',
-        'export async function createStateDBClient(',
-      ),
-    ]) {
-      expect(branch).not.toMatch(/\bcreateLMDB\(/);
-      expect(branch).toMatch(/return await openHeldLmdb\(\s+createLMDB,/);
-    }
+    );
+    expect(native.match(/\bcreateLMDB\(options\)/g)).toHaveLength(2);
+    expect(native).toContain(
+      'createLMDB({ ...options, existingOnly: ledgerTable !== undefined })',
+    );
+    expect(native).not.toMatch(/\bholderLock\b/);
+    expect(adapter).toMatch(
+      /acquireSharedLmdbEnvironment\(\s+dbRoot,\s+readOnly,\s+options\.holderLock === true,/,
+    );
     expect(countBySourceFile(/\bholderLock: true\b/g)).toEqual({
       'src/core/lib/config/db.js': 1,
     });
@@ -299,6 +342,14 @@ describe('LMDB open choke point', () => {
     expect(adapter).toMatch(
       /if \(options\.holderLock === true\) assertMayCreateLocalStore\(dbRoot\);\s+mkdirSync\(dbRoot, /,
     );
+    // The only unlocked environment is newly allocated under the exclusive
+    // initialization lock and must be closed before publication.
+    expect(adapter).toMatch(
+      /assertMayCreateLocalStore\(dbRoot\);\s+mkdirSync\(gate,[^;]+;\s+const lock = tryAcquireLmdbHolderLock\(gate, \{\s+exclusive: true,\s+readOnly: false,[\s\S]*?await publishEmptyLedger\(gate, dbRoot, ledgerTable\);[\s\S]*?finally \{\s+lock\?\.release\(\);/,
+    );
+    expect(adapter).toMatch(
+      /const stage = mkdtempSync\(join\(gate, 'new-'\)\);[\s\S]*?acquireSharedLmdbEnvironment\(stage, false, false\);[\s\S]*?await releaseSharedLmdbEnvironment\(stage, shared\);[\s\S]*?renameSync\(stage, dbRoot\);/,
+    );
     const host = readFileSync(
       join(SRC, 'core/runtime/local-store-host.js'),
       'utf8',
@@ -329,14 +380,16 @@ describe('LMDB open choke point', () => {
     // - execution-ledger-store host facades (read-only and writable): in the
     //   hosting process only, sharing its environment.
     // - coordinator-authority-command: inspect routes through the host; the
-    //   takeover writes through a live holder (routeWrites), and opens
-    //   natively only under the exclusive holder lock when none is live.
+    //   ordinary takeover can route writes through a live holder. Guarded
+    //   drain takeover requires the exclusive holder lock to write.
     // - systemd-user-service-manager: activation snapshot and purge scan are
     //   read-only and route; withLockedActivation resolves the store per call
     //   (through a live resident, writes included, or natively under the
     //   exclusive lock between stop and start) and drops it before every
     //   systemctl stop and start.
     // - systemd-user-service-manager readRuntimeState: read-only, routes.
+    // - readyRollbackResident: replay the original acquisition through the
+    //   live resident's read-only host and close before stopping it.
     // - cold-checkpoint-history: read-only on a private copy, never on
     //   the source (which is copied under an exclusive holder lock).
     expect(
@@ -344,12 +397,34 @@ describe('LMDB open choke point', () => {
         /\b(?:createControlDBClient|createControlDB|createDB)\((?!\s*\))/g,
       ),
     ).toEqual({
-      // The definition, plus the reroute after a lost host (read-only).
-      'src/core/lib/config/db.js': 2,
+      // Definition only. Rerouting must not recurse through the factory.
+      'src/core/lib/config/db.js': 1,
       'src/core/runtime/cold-checkpoint-history.js': 1,
       'src/core/runtime/operator/coordinator-authority-command.js': 1,
       'src/core/runtime/operator/execution-ledger-store.js': 3,
-      'src/core/runtime/services/systemd-user-service-manager.js': 4,
+      'src/core/runtime/services/systemd-user-service-manager.js': 5,
+    });
+    // Only activation may write. Pin all four observation handles, including
+    // the rollback proof, to read-only control-store opens.
+    const manager = readFileSync(
+      join(SRC, 'core/runtime/services/systemd-user-service-manager.js'),
+      'utf8',
+    );
+    expect(
+      manager.match(
+        /\bcreate(?:Control)?DB\('lmdb', \{\s+path: (?:options\.|context\.)?layout\.controlPath,\s+readOnly: true,\s+\}\)/g,
+      ),
+    ).toHaveLength(4);
+    // Every production writer, including activation's createControlDB
+    // alias, must request publication of the configured ledger table.
+    expect(
+      countBySourceFile(
+        /\bledgerTable: (?:configuration\.tableName|context\.layout\.executionLedgerTable)\b/g,
+      ),
+    ).toEqual({
+      'src/core/runtime/operator/coordinator-authority-command.js': 1,
+      'src/core/runtime/operator/execution-ledger-store.js': 2,
+      'src/core/runtime/services/systemd-user-service-manager.js': 1,
     });
   });
 

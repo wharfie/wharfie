@@ -7,11 +7,13 @@ import {
   promises,
   existsSync,
   realpathSync,
+  renameSync,
   writeFileSync,
 } from 'node:fs';
 import {
   AWS_PROVIDER_EMBEDDING_POLICY,
   build as _build,
+  isSourceError,
   withEmbeddedAwsProvider,
 } from '../../lib/esbuild.js';
 import paths from '../../lib/paths.js';
@@ -20,6 +22,10 @@ import { inject } from 'postject';
 import BaseResource from '../base-resource.js';
 import NodeBinary from './node-binary.js';
 import { assertSeaNodeVersionCompatible } from './lib/sea-node-version.js';
+import {
+  assertSigningFile,
+  digestSigningFile,
+} from './lib/sea-signing-file.js';
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
@@ -36,6 +42,8 @@ import { compareCanonicalStrings } from '../../runtime/canonical-order.js';
 const LIEF_SECTION_NAME_WARNING =
   "Can't find string offset for section name '.note";
 const WHARFIE_PUBLIC_APP_SPECIFIER = '@wharfie/wharfie/app';
+// Keep the private snapshot path out of the wrapper's data URL and source map.
+export const PACKAGED_CLI_SPECIFIER = 'wharfie:developer-cli';
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const NODE_SEA_SENTINEL_FUSE = Buffer.from(
   'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
@@ -44,8 +52,8 @@ const NODE_SEA_SENTINEL_FUSE = Buffer.from(
 const FILE_SEQUENCE_SCAN_CHUNK_SIZE = 1024 * 1024;
 const FUSE_MARKER_GENERATION_ATTEMPTS = 16;
 const FUSE_MARKER_DOMAIN = 'wharfie.sea.nested-fuse-mask.v1\0';
-const INLINE_SOURCE_MAP_PATTERN =
-  /(\/\/# sourceMappingURL=data:application\/json;base64,)([A-Za-z0-9+/=]+)(\r?\n)?$/;
+const INLINE_SOURCE_MAP_PREFIX =
+  '//# sourceMappingURL=data:application/json;base64,';
 
 /**
  * Render one sealed build input as a canonical path relative to the private
@@ -87,8 +95,14 @@ function canonicalizeInlineSourceMap(
   entryCode,
   applicationSourceRoot,
 ) {
-  const match = bundle.match(INLINE_SOURCE_MAP_PATTERN);
-  if (!match) {
+  // Capturing a multi-megabyte base64 run in a terminal regexp can exhaust
+  // V8's regexp stack. Only the last marker can introduce the terminal map.
+  const marker = bundle.lastIndexOf(INLINE_SOURCE_MAP_PREFIX);
+  const start = marker + INLINE_SOURCE_MAP_PREFIX.length;
+  let end = bundle.length;
+  if (bundle.endsWith('\n')) end -= bundle.endsWith('\r\n') ? 2 : 1;
+  const payload = bundle.slice(start, end);
+  if (marker < 0 || !payload || /[^A-Za-z0-9+/=]/.test(payload)) {
     throw new Error(
       'SEA bundle must contain one terminal inline source map for canonicalization.',
     );
@@ -96,7 +110,7 @@ function canonicalizeInlineSourceMap(
   /** @type {Record<string, any>} */
   let sourceMap;
   try {
-    sourceMap = JSON.parse(Buffer.from(match[2], 'base64').toString('utf8'));
+    sourceMap = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
   } catch (error) {
     throw new Error('SEA bundle contains an invalid inline source map.', {
       cause: error,
@@ -168,10 +182,7 @@ function canonicalizeInlineSourceMap(
   const encoded = Buffer.from(JSON.stringify(sourceMap), 'utf8').toString(
     'base64',
   );
-  return bundle.replace(
-    INLINE_SOURCE_MAP_PATTERN,
-    `${match[1]}${encoded}${match[3] || ''}`,
-  );
+  return bundle.slice(0, start) + encoded + bundle.slice(end);
 }
 
 /**
@@ -950,6 +961,7 @@ async function captureNodeArchiveEvidence(
  * @typedef SeaBuildProperties
  * @property {string | function(): string} entryCode - entryCode.
  * @property {string | function(): string} resolveDir - resolveDir.
+ * @property {function(): string | null} [developerCliEntrypoint] - CLI bundled through the lazy namespace wrapper.
  * @property {'provider-free'|'embed-if-available'} [awsProviderEmbeddingPolicy] - Explicit fixed-provider capability for this SEA generation.
  * @property {string} [sourceMapApplicationRoot] - Private immutable application source root canonicalized out of inline SEA maps.
  * @property {string | function(): string} nodeBinaryPath - nodeBinaryPath.
@@ -1043,7 +1055,7 @@ class SeaBuild extends BaseResource {
       );
     }
     const actualDigest = createHash('sha256')
-      .update(Buffer.from(artifactBytes))
+      .update(artifactBytes)
       .digest('base64url');
     if (actualDigest !== evidence.binaryDigest.value) {
       throw new Error(
@@ -1054,21 +1066,21 @@ class SeaBuild extends BaseResource {
   }
 
   /**
-   * Authorize the in-place macOS signing transition performed by this build's
-   * dependent signing resource.
+   * Commit a verified private signing copy and its evidence together.
    * @param {Buffer | Uint8Array} beforeBytes - Exact pre-sign SEA bytes.
-   * @param {Buffer | Uint8Array} afterBytes - Exact post-sign SEA bytes.
    * @param {{mode: 'ad-hoc'} | {mode: 'identity', signer: string}} signing - Verified result.
-   * @returns {void}
+   * @param {{binaryPath: string, stagedPath: string, original: import('node:fs').BigIntStats, signed: import('node:fs').BigIntStats, verifiedDigest: string}} files - Identities and digest observed before verification.
+   * @returns {Promise<void>}
    */
-  advanceSuccessfulBuildEvidence(beforeBytes, afterBytes, signing) {
-    const evidence = this.getSuccessfulBuildEvidence(beforeBytes);
+  async advanceSuccessfulBuildEvidence(beforeBytes, signing, files) {
     if (this.get('platform') !== 'darwin') {
       throw new Error('Only a Darwin SEA build may advance through signing.');
     }
-    if (evidence.signing?.mode !== 'unsigned') {
+    const current = successfulBuildEvidence.get(this);
+    if (current && current.signing.mode !== 'unsigned') {
       throw new Error('SEA build generation has already been signed.');
     }
+    const evidence = this.getSuccessfulBuildEvidence(beforeBytes);
     if (
       !signing ||
       (signing.mode !== 'ad-hoc' &&
@@ -1082,19 +1094,57 @@ class SeaBuild extends BaseResource {
         'SEA signing transition requires a canonical result.',
       );
     }
-    successfulBuildEvidence.set(
-      this,
-      freezeJsonSnapshot({
-        ...evidence,
-        binaryDigest: {
-          algorithm: 'sha256',
-          value: createHash('sha256')
-            .update(Buffer.from(afterBytes))
-            .digest('base64url'),
-        },
-        signing: { ...signing },
-      }),
-    );
+    const { binaryPath, stagedPath, original, signed, verifiedDigest } = files;
+    if (
+      binaryPath !== evidence.binaryPath ||
+      (original.dev === signed.dev && original.ino === signed.ino) ||
+      typeof verifiedDigest !== 'string' ||
+      !verifiedDigest
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    assertSigningFile(binaryPath, original);
+    assertSigningFile(stagedPath, signed);
+    const next = freezeJsonSnapshot({
+      ...evidence,
+      binaryDigest: {
+        algorithm: /** @type {'sha256'} */ ('sha256'),
+        value: verifiedDigest,
+      },
+      signing: { ...signing },
+    });
+    // Compare bytes as well as identities, including on filesystems with
+    // coarse timestamp precision. Do not trust a later file at the same path.
+    if (
+      (await digestSigningFile(stagedPath, signed)) !== verifiedDigest ||
+      (await digestSigningFile(binaryPath, original)) !==
+        evidence.binaryDigest.value
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    // No await between checking the generation, replacing its private file
+    // and committing the matching evidence. A competing signer must lose
+    // before rename, and a failed rename leaves the unsigned generation valid.
+    if (
+      successfulBuildEvidence.get(this) !== evidence ||
+      this.get('binaryPath') !== binaryPath ||
+      this.get('platform') !== 'darwin'
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    assertSigningFile(binaryPath, original);
+    assertSigningFile(stagedPath, signed);
+    try {
+      renameSync(stagedPath, binaryPath);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        throw new Error('SEA executable changed during macOS signing.', {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    successfulBuildEvidence.set(this, next);
   }
 
   async build() {
@@ -1324,6 +1374,7 @@ class SeaBuild extends BaseResource {
     if (typeof entryCode !== 'string') {
       throw new TypeError('SEA build entryCode must resolve to a string.');
     }
+    const developerCliEntrypoint = this.get('developerCliEntrypoint');
     const { outputFiles, errors, warnings } = await _build({
       stdin: {
         contents: entryCode,
@@ -1346,6 +1397,9 @@ class SeaBuild extends BaseResource {
       external: ['esbuild', 'node-gyp/bin/node-gyp.js', 'lmdb'],
       alias: {
         [WHARFIE_PUBLIC_APP_SPECIFIER]: getWharfiePublicAppEntrypoint(),
+        ...(developerCliEntrypoint
+          ? { [PACKAGED_CLI_SPECIFIER]: developerCliEntrypoint }
+          : {}),
       },
       define: {
         __WILLEM_BUILD_RECONCILE_TERMINATOR: '1', // injects this variable definition into the global scope
@@ -1676,6 +1730,16 @@ class SeaBuild extends BaseResource {
       coreRuntimeDependencyEvidence:
         preparedAssets.coreRuntimeDependencyEvidence,
     };
+  }
+
+  /**
+   * @param {unknown} error - Why the attempt failed.
+   * @returns {boolean} - Whether to try again.
+   */
+  _retriesReconcile(error) {
+    // If cleanup failed too, build() lists the build's own error first.
+    const failure = error instanceof AggregateError ? error.errors[0] : error;
+    return !isSourceError(failure);
   }
 
   async _reconcile() {

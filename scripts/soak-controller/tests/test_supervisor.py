@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / 'supervisor.py'
@@ -36,8 +36,10 @@ LABELS_FOR_TEST = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzn
 def absence_files(provider, run=None):
     """Model the runner's durable removal authority after a successful audit."""
     run = run or {'provider': provider, 'runId': 'fixture-run', 'deploymentId': 'acceptance-fixture-run',
+                  'placement': 'us-east-2' if provider == 'aws' else 'fsn1',
                   'applyAttempted': True, 'deploymentInstanceId': 'wsnd1_' + 'A' * 43}
     binding = {key: run[key] for key in ('runId', 'deploymentId', 'deploymentInstanceId', 'provider')}
+    binding['runStateId'] = supervisor.run_state_id(run)
     roles = (('instance', 'rootVolume', 'securityGroup') if run['provider'] == 'aws'
              else ('firewall', 'primaryIp', 'server'))
     cleanup = {'kind': 'wharfie.live-deployment.cleanup', 'schemaVersion': 1, 'status': 'absent',
@@ -120,6 +122,17 @@ class SupervisorTests(unittest.TestCase):
             supervisor.subprocess, 'Popen', side_effect=AssertionError('unexpected subprocess'))
         self.process_patch.start()
         self.addCleanup(self.process_patch.stop)
+        self.addCleanup(self.close_logs)
+
+    def close_logs(self):
+        # Python caches named loggers across tests. Detach this fixture's
+        # handlers before its temporary controller directory disappears.
+        for label in LABELS_FOR_TEST:
+            logger = supervisor.logging.getLogger(label)
+            for handler in list(logger.handlers):
+                if getattr(handler, 'baseFilename', None) == str(self.root / (label + '.log')):
+                    logger.removeHandler(handler)
+                    handler.close()
 
     def campaign(self, creator=True):
         # The first process for this state directory; restarts pass creator=False.
@@ -203,6 +216,36 @@ class SupervisorTests(unittest.TestCase):
                 supervisor.stop_for_signal(signal.SIGINT if signum != signal.SIGINT else signal.SIGTERM, None)
                 self.assertEqual(supervisor.STOP_REASON['cause'], cause)
         self.assertIn('install_signal_handlers()', inspect.getsource(supervisor.main))
+
+    def test_signal_during_full_build_wait_wins_before_watcher_runs(self):
+        campaign = self.campaign()
+
+        def run_one(label):
+            if label != 'soak-aws':
+                return {'status': 'passed'}
+            supervisor.stop_for_signal(signal.SIGTERM)
+            supervisor.STOP.wait(5)
+            return {'status': 'failed'}
+
+        with self.signal_handlers(), patch.object(supervisor, 'consume_signal'), \
+             patch.object(campaign, 'run_one', side_effect=run_one), patch.object(supervisor.time, 'sleep'):
+            self.assertEqual(campaign.run(), 0)
+        summary = supervisor.read_json(campaign.state_path)
+        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['stopReason']['cause'], 'signal-SIGTERM')
+        self.assertEqual(summary['stopReason']['signal'], int(signal.SIGTERM))
+
+    def test_signal_just_before_finish_is_reconciled_without_the_watcher(self):
+        campaign = self.campaign()
+        for label in LABELS_FOR_TEST:
+            self.saved_outcome(campaign, label, passed=True, settled=True)
+        with self.signal_handlers(), patch.object(supervisor, 'consume_signal'), \
+             patch.object(campaign, 'settle_labels', side_effect=lambda _: supervisor.stop_for_signal(signal.SIGTERM)):
+            self.assertEqual(campaign.conclude(), 0)
+        summary = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['stopReason']['cause'], 'signal-SIGTERM')
+        self.assertEqual(summary['stopReason']['signal'], int(signal.SIGTERM))
 
     def test_first_of_two_signals_before_consumption_is_the_cause(self):
         read_fd, write_fd = os.pipe()
@@ -455,6 +498,82 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(saved_at_cleanup[0]['cause'], 'signal-SIGTERM')
         self.assertTrue(outcome['proofExported'])
 
+    def test_one_failed_settlement_summary_upload_preserves_a_passing_campaign(self):
+        campaign = self.campaign()
+        for label in LABELS_FOR_TEST:
+            self.run_fixture(label, passed=True, workspace=False)
+        self.client.fail_once_suffix = '/supervisor.json'
+        with patch.object(supervisor.STOP, 'wait', return_value=False) as wait:
+            self.assertEqual(campaign.run(), 0)
+        wait.assert_called_once_with(15)
+        key = 'fixture-campaign/supervisor.json'
+        self.assertEqual(self.client.puts.count(key), 6)
+        self.assertEqual(json.loads(self.client.objects[key])['status'], 'passed')
+
+    def test_summary_readback_retries_are_bounded_and_terminal_export_is_mandatory(self):
+        campaign = self.campaign()
+        label = 'rehearsal-aws'
+        self.run_fixture(label, passed=True, workspace=False)
+        original = self.client.get_object
+        def corrupt(**request):
+            if request['Key'].endswith('/supervisor.json'):
+                return {'Body': MemoryBody(b'wrong')}
+            return original(**request)
+
+        with patch.object(self.client, 'get_object', side_effect=corrupt), \
+             patch.object(supervisor.STOP, 'wait', return_value=False) as wait:
+            with self.assertRaisesRegex(RuntimeError, 'proof-readback-mismatch'):
+                campaign.run()
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [15, 30, 60])
+            self.assertEqual(self.client.puts.count('fixture-campaign/supervisor.json'), 4)
+            with self.assertRaisesRegex(RuntimeError, 'proof-readback-mismatch'):
+                campaign.finish()
+        self.assertEqual(supervisor.read_json(campaign.state_path)['status'], 'failed')
+
+    def test_summary_retries_after_run_deadline_release_lock_and_export_latest_state(self):
+        campaign = self.campaign()
+        campaign.deadline = time.time() - 1
+        campaign.monotonic_deadline = time.monotonic() - 1
+        original = self.client.get_object
+        def readback(**request):
+            if len(self.client.puts) < 4:
+                raise TimeoutError()
+            return original(**request)
+
+        def wait(seconds):
+            self.assertFalse(campaign.lock.locked())
+            campaign.put_outcome('soak-hetzner', {'status': 'failed', 'completedRuns': seconds})
+            return False
+
+        with patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(supervisor.STOP, 'wait', side_effect=wait) as waits:
+            campaign.export_settlement_summary('soak-aws')
+        self.assertEqual([call.args[0] for call in waits.call_args_list], [15, 30, 60])
+        summary = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(summary['runs']['soak-hetzner']['completedRuns'], 60)
+
+    def test_summary_retry_cannot_start_inside_reserve_after_delay_or_past_allowance(self):
+        campaign = self.campaign()
+        for case in ('reserve', 'delayed-wake', 'slow-request', 'signal'):
+            wall, mono = [1800000000], [100]
+            self.config['stopAt'] = wall[0] + supervisor.CLEANUP_RESERVE + (10 if case == 'reserve' else 700)
+            def upload(*args):
+                if case == 'slow-request':
+                    mono[0] += supervisor.EXPORT_RETRY_ALLOWANCE - 10
+                raise TimeoutError('summary upload failed')
+            def wait(_seconds):
+                if case == 'delayed-wake':
+                    wall[0] += 701
+                return case == 'signal'
+            with self.subTest(case=case), patch.object(supervisor.time, 'time', side_effect=lambda: wall[0]), \
+                 patch.object(supervisor.time, 'monotonic', side_effect=lambda: mono[0]), \
+                 patch.object(self.evidence, 'put_file', side_effect=upload) as put, \
+                 patch.object(supervisor.STOP, 'wait', side_effect=wait) as waits, \
+                 self.assertRaisesRegex(TimeoutError, 'summary upload failed'):
+                campaign.export_settlement_summary('soak-aws')
+            put.assert_called_once()
+            self.assertEqual(waits.call_count, 1 if case in ('delayed-wake', 'signal') else 0)
+
     def test_stop_during_the_final_export_survives_a_failed_summary_upload(self):
         # A passed rehearsal; the stop arrives during its final export, after
         # settlement began, and the summary upload then fails.
@@ -652,6 +771,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertFalse(supervisor.safe_relative_run('rehearsal-hetzner').exists())
         hetzner = supervisor.read_json(campaign.state_path)['runs']['rehearsal-hetzner']
         self.assertEqual((hetzner['failureType'], hetzner['stopReason']), ('CampaignStopped', 'signal-SIGINT'))
+        self.assertIs(hetzner['neverLaunched'], True)
 
     def test_signal_before_the_campaign_exists_still_prevents_a_launch(self):
         # SIGTERM arrived during startup, before Campaign existed. The stop
@@ -682,9 +802,61 @@ class SupervisorTests(unittest.TestCase):
         def runner(label, arguments, cleanup=False):
             calls.append((label, arguments[0], cleanup, '--output-dir' in arguments))
             return 1
-        with patch.object(campaign, 'invoke', side_effect=runner), patch.object(supervisor.time, 'sleep'):
+        # This child returned without leaving *any* evidence. It launched,
+        # so the missing directory cannot by itself authorize settlement.
+        with patch.object(campaign, 'invoke', side_effect=runner), patch.object(supervisor.time, 'sleep'), \
+             self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
             campaign.run()
         self.assertEqual(calls[0], ('rehearsal-aws', '--provider', False, True))
+        self.assertNotIn('neverLaunched', campaign.state['runs']['rehearsal-aws'])
+
+    def test_spawn_exception_and_lost_outcome_do_not_prove_no_child_started(self):
+        label = 'rehearsal-aws'
+        campaign = self.campaign()
+        with patch.object(supervisor.subprocess, 'Popen', side_effect=OSError('uncertain spawn')), \
+             patch.object(supervisor.time, 'sleep'), patch.object(campaign, 'settle', side_effect=SystemExit), \
+             self.assertRaises(SystemExit):
+            campaign.run_one(label)
+        restarted = self.campaign(creator=False)
+        with patch.object(supervisor.time, 'sleep'), self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+            restarted.run()
+        outcome = restarted.state['runs'][label]
+        self.assertNotIn('neverLaunched', outcome)
+        self.assertEqual(outcome['failureReason'], 'launch-outcome-unknown')
+        self.assertEqual(restarted.state['status'], 'failed')
+
+    def test_restart_without_a_directory_stays_uncertain_even_after_spawn(self):
+        label = 'soak-hetzner'
+        campaign = self.campaign()
+        campaign.put_outcome(label, {'label': label, 'provider': 'hetzner', 'status': 'running'})
+        supervisor.request_stop('signal-SIGINT', 2)
+        self.reset_process()
+        for _ in range(2):
+            restarted = self.campaign(creator=False)
+            with patch.object(supervisor.time, 'sleep'), patch.object(restarted, 'invoke') as invoke, \
+                 self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+                restarted.run()
+            invoke.assert_not_called()
+            outcome = json.loads(self.client.objects['fixture-campaign/supervisor.json'])['runs'][label]
+            self.assertEqual(outcome['failureReason'], 'launch-outcome-unknown')
+            self.assertEqual(outcome['stopReason'], 'signal-SIGINT')
+            self.assertEqual(outcome['status'], 'failed')
+            self.assertNotIn('neverLaunched', outcome)
+            self.assertFalse(supervisor.cleanup_settled(outcome))
+
+    def test_prior_directory_cannot_be_exempted_by_a_stop_or_later_disappearance(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign()
+        def stopped():
+            shutil.rmtree(run_dir)
+            return 'campaign-stop'
+        with patch.object(supervisor, 'stop_observed', return_value=True), \
+             patch.object(campaign, 'campaign_cause', side_effect=stopped), \
+             patch.object(supervisor.time, 'sleep'):
+            result = campaign.run_one(label)
+        self.assertNotIn('neverLaunched', result)
+        self.assertTrue(campaign.unsettled(label))
 
     def test_only_the_first_start_claims_the_campaign(self):
         spec = self.config['specSha256']
@@ -928,6 +1100,62 @@ class SupervisorTests(unittest.TestCase):
         results = [process.communicate(timeout=60)[0].strip() for process in processes]
         self.assertEqual(sorted(results), ['False'] * 7 + ['True'])
 
+    def test_competing_start_cannot_finish_between_token_unlink_and_creator_claim(self):
+        self.runtime_latch()
+        self.creator_token()
+        consume = supervisor.consume_creator_token
+
+        def pause_after_unlink(spec):
+            self.assertTrue(consume(spec))
+            # A second entry to main opens a separate file description and
+            # competes for the real nonblocking lock at exactly this point.
+            with self.assertRaises(BlockingIOError):
+                supervisor.main()
+            self.assertFalse((self.root / 'supervisor.json').exists())
+            return True
+
+        def run_service(config, creator, repair, started_at):
+            self.assertTrue(creator)
+            self.assertIsNone(repair)
+            with self.assertRaises(BlockingIOError), supervisor.service_lock():
+                self.fail('lock released before campaign exit')
+            return 0
+
+        with patch.object(sys, 'argv', ['supervisor.py']), patch.object(os, 'umask'), \
+             patch.object(supervisor, 'read_json', return_value=self.config), \
+             patch.object(supervisor, 'consume_creator_token', side_effect=pause_after_unlink), \
+             patch.object(supervisor, 'install_signal_handlers'), \
+             patch.object(supervisor, 'run_service', side_effect=run_service) as service:
+            self.assertEqual(supervisor.main(), 0)
+        service.assert_called_once()
+        with supervisor.service_lock():
+            self.assertFalse(supervisor.startup_creator(self.config['specSha256']))
+
+    def test_reserve_is_checked_after_the_last_state_save_at_spawn(self):
+        clock = [1900000000.0]
+        self.config['stopAt'] = clock[0] + 2407
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        outcome = self.saved_outcome(campaign, label)
+        save = campaign.save
+
+        def slow_save():
+            save()
+            clock[0] += 10
+
+        with patch.object(supervisor.time, 'time', side_effect=lambda: clock[0]), \
+             patch.object(campaign, 'save', side_effect=slow_save), \
+             patch.object(supervisor.subprocess, 'Popen') as popen:
+            self.assertFalse(campaign.start_cleanup(label, outcome))
+        popen.assert_not_called()
+        result = supervisor.read_json(campaign.state_path)['runs'][label]
+        self.assertEqual(result['settlementDeferred'], 'external-stop-close-preserve-authority')
+        self.assertEqual(result['settlementAttempts'], 0)
+        self.assertNotIn('spawnFailures', result)
+        self.assertTrue((run_dir / 'workspace').is_dir())
+        self.assertFalse(campaign.spawn_hooks)
+
     def test_reserve_is_rechecked_after_a_slow_credential_lookup(self):
         clock = [1900000000.0]
         self.config['stopAt'] = clock[0] + 2407
@@ -1080,6 +1308,59 @@ class SupervisorTests(unittest.TestCase):
                 campaign.token_source = lookup
                 with self.assertRaisesRegex(supervisor.CampaignStopped, 'run-launch-refused'):
                     campaign.invoke('rehearsal-hetzner', ['--provider', 'hetzner', '--output-dir', 'x'])
+
+    def test_launch_save_or_lookup_can_spend_the_last_full_soak_margin(self):
+        for label, clock in (('soak-aws', 'wall'), ('soak-hetzner', 'mono')):
+            with self.subTest(label=label):
+                campaign = self.campaign()
+                now = {'wall': time.time(), 'mono': time.monotonic()}
+                required = campaign.soak_hours * 3600 + supervisor.FINAL_OBSERVATION_MARGIN
+                campaign.deadline = now['wall'] + required + 5
+                campaign.monotonic_deadline = now['mono'] + required + 5
+                save = campaign.save
+                def slow_save():
+                    save()
+                    if campaign.state['runs'][label]['status'] == 'launching':
+                        now[clock] += 6
+                def slow_lookup():
+                    self.assertEqual(supervisor.read_json(campaign.state_path)['runs'][label]['status'], 'launching')
+                    now[clock] += 6
+                    return TOKEN
+                campaign.token_source = slow_lookup
+                with patch.object(supervisor.time, 'time', side_effect=lambda: now['wall']), \
+                     patch.object(supervisor.time, 'monotonic', side_effect=lambda: now['mono']), \
+                     patch.object(campaign, 'save', side_effect=slow_save if clock == 'wall' else save), \
+                     patch.object(supervisor.subprocess, 'Popen', side_effect=AssertionError('late spawn')) as popen:
+                    outcome = campaign.run_one(label)
+                popen.assert_not_called()
+                self.assertTrue(supervisor.never_launched_evidence(label, outcome))
+                self.assertEqual(outcome['failureReason'], 'insufficient-campaign-time-for-full-soak-and-final-teardown')
+                self.assertEqual(json.loads(self.client.objects['fixture-campaign/supervisor.json'])['runs'][label],
+                                 outcome)
+
+    def test_campaign_clock_expiry_during_lookup_refuses_creation_and_resume(self):
+        for initial, clock in ((True, 'wall'), (False, 'mono')):
+            with self.subTest(initial=initial):
+                campaign = self.campaign()
+                now = {'wall': time.time(), 'mono': time.monotonic()}
+                campaign.deadline, campaign.monotonic_deadline = now['wall'] + 5, now['mono'] + 5
+                def slow_lookup():
+                    now[clock] += 5
+                    return TOKEN
+                campaign.token_source = slow_lookup
+                label = 'rehearsal-hetzner'
+                with patch.object(supervisor.time, 'time', side_effect=lambda: now['wall']), \
+                     patch.object(supervisor.time, 'monotonic', side_effect=lambda: now['mono']), \
+                     patch.object(supervisor.subprocess, 'Popen', side_effect=AssertionError('late spawn')) as popen:
+                    if initial:
+                        outcome = campaign.run_one(label)
+                        self.assertTrue(supervisor.never_launched_evidence(label, outcome))
+                        self.assertEqual(outcome['stopReason'], 'campaign-deadline')
+                    else:
+                        with self.assertRaises(supervisor.CampaignStopped) as refused:
+                            campaign.invoke(label, ['--resume', str(supervisor.safe_relative_run(label)), '--step'])
+                        self.assertEqual(refused.exception.cause, 'campaign-deadline')
+                popen.assert_not_called()
 
     def restart_must_not_create(self, prepare):
         """Run `prepare` as the first process, then any second start: never a create."""
@@ -1308,6 +1589,38 @@ class SupervisorTests(unittest.TestCase):
             stopper.join(10)
         self.assertEqual(outcome['stopReason'], 'signal-SIGTERM')
 
+    def test_running_dispatch_is_visible_then_reconciled_with_the_durable_signal(self):
+        label = 'soak-aws'
+        campaign = self.campaign()
+        child = Mock(pid=4242, stdout=open(os.devnull, 'rb'))
+        def spawn(*args, **kwargs):
+            self.assertEqual(supervisor.read_json(campaign.state_path)['runs'][label]['status'], 'launching')
+            self.running_rehearsal(label)
+            return child
+        def interrupted():
+            # Another soak exports the summary while this child is running.
+            self.evidence.put_file('supervisor.json', campaign.state_path)
+            supervisor.request_stop('signal-SIGTERM', 15)
+            raise SystemExit(143)
+        child.poll.side_effect = interrupted
+        with patch.object(supervisor.subprocess, 'Popen', side_effect=spawn), \
+             patch.object(supervisor.os, 'killpg'), patch.object(campaign, 'settle', side_effect=SystemExit), \
+             self.assertRaises(SystemExit):
+            campaign.run_one(label)
+        exported = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(exported['runs'][label], {'label': label, 'provider': 'aws', 'status': 'running'})
+        self.reset_process()
+        restarted = self.campaign(creator=False)
+        calls = []
+        with patch.object(restarted, 'invoke', side_effect=self.cleanup_recorder(calls)):
+            self.assertEqual(restarted.run(), 0)
+        self.assertEqual(calls, [(label, '--cleanup', True)])
+        result = restarted.state['runs'][label]
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['failureReason'], 'outcome-not-saved')
+        self.assertEqual(result['stopReason'], 'signal-SIGTERM')
+        self.assertTrue(result['cleanupVerifiedAbsent'])
+
     def test_run_interrupted_before_its_outcome_was_saved_is_settled_never_resumed(self):
         label = 'rehearsal-aws'
         run_dir = self.running_rehearsal(label)
@@ -1333,6 +1646,280 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(outcome['failureReason'], 'outcome-not-saved')
         self.assertEqual(outcome['stopReason'], 'signal-SIGTERM')
         self.assertEqual(outcome['status'], 'failed')
+
+    def waiting_gate(self):
+        label = 'rehearsal-aws'
+        run_dir = supervisor.safe_relative_run(label)
+        gate = {'campaignId': self.config['campaignId'], 'runId': 'a7dc5d08-44bf-4e60-8e06-321e76a97fde',
+                'deploymentInstanceId': 'wsnd1_' + 'A' * 43, 'runSha256': 'b' * 64, 'previewSha256': 'c' * 64}
+        self.write(run_dir / 'gate-request.json', gate)
+        self.write(run_dir / 'gate-exported.json', {'runId': gate['runId']})
+        approval = dict(gate, policyDeploymentIds=[gate['deploymentInstanceId']], approvedAt=time.time(),
+                        controllerRole=gate['campaignId'] + '-controller')
+        return run_dir / 'gate-approved.json', approval
+
+    @contextlib.contextmanager
+    def polling_child(self, campaign, approval_path):
+        clock = [100.0]
+        def advance(seconds):
+            clock[0] += seconds
+            if clock[0] > 1100:
+                raise AssertionError('unbounded gate polling')
+        child = Mock(pid=12345, stdout=open(os.devnull, 'rb'), returncode=0)
+        child.poll.side_effect = lambda: 0 if approval_path.exists() else None
+        with patch.object(supervisor.subprocess, 'Popen', return_value=child), \
+             patch.object(campaign, 'schedule_diagnostics'), \
+             patch.object(supervisor.os, 'killpg') as kill, \
+             patch.object(supervisor.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(supervisor.time, 'sleep', side_effect=advance), \
+             patch.object(supervisor.STOP, 'wait', return_value=False):
+            yield child, kill
+        self.assertTrue(child.stdout.closed)
+
+    def test_transient_gate_transport_faults_retry_without_approval_or_termination(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        reads = []
+        def poll(_key):
+            self.assertFalse(path.exists())
+            reads.append(time.monotonic())
+            if len(reads) in (1, 3):
+                raise TimeoutError('private failure')
+            if len(reads) == 2:
+                return None  # a healthy empty listing resets the budget
+            return approval
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(supervisor, 'MAX_POLL_FAILURES', 2), \
+             patch.object(self.evidence, 'get_optional', side_effect=poll):
+            self.assertEqual(campaign.invoke('rehearsal-aws', ['--provider', 'aws']), 0)
+        self.assertEqual(reads, [100, 105, 110, 115])
+        self.assertEqual(supervisor.read_json(path), approval)
+        self.assertNotIn('private failure', (self.root / 'rehearsal-aws-observer.json').read_text())
+        kill.assert_not_called()
+        child.wait.assert_not_called()
+
+    def test_gate_retries_the_identical_request_after_put_and_readback_timeouts(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        marker = path.with_name('gate-exported.json')
+        marker.unlink()
+        data = path.with_name('gate-request.json').read_bytes()
+        key = self.evidence.key('gates/rehearsal-aws/request.json')
+        attempts = []
+        original_put, original_get = self.client.put_object, self.client.get_object
+
+        def upload(**request):
+            self.assertFalse(path.exists() or marker.exists())
+            original_put(**request)
+            attempts.append((time.monotonic(), request['Key'], self.client.objects[request['Key']]))
+            if len(attempts) == 1:
+                raise TimeoutError('ambiguous PUT')
+
+        def readback(**request):
+            self.assertFalse(path.exists() or marker.exists())
+            if len(attempts) == 2:
+                raise TimeoutError('readback timeout')
+            return original_get(**request)
+
+        def poll(_key):
+            self.assertEqual(supervisor.read_json(marker), {'runId': approval['runId']})
+            return approval
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(self.client, 'put_object', side_effect=upload), \
+             patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(self.evidence, 'get_optional', side_effect=poll) as reads:
+            self.assertEqual(campaign.invoke('rehearsal-aws', ['--provider', 'aws']), 0)
+        self.assertEqual(attempts, [(t, key, data) for t in (100, 105, 110)])
+        reads.assert_called_once()
+        kill.assert_not_called()
+        child.wait.assert_not_called()
+        self.assertEqual(supervisor.read_json(path), approval)
+
+    def test_gate_upload_and_approval_share_one_failure_budget(self):
+        campaign = self.campaign()
+        path, _ = self.waiting_gate()
+        marker = path.with_name('gate-exported.json')
+        marker.unlink()
+        original = self.client.get_object
+        def readback(**request):
+            if len(self.client.puts) == 1:
+                raise TimeoutError()
+            return original(**request)
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(supervisor, 'MAX_POLL_FAILURES', 2), \
+             patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(self.evidence, 'get_optional', side_effect=ConnectionError()) as poll, \
+             self.assertRaisesRegex(RuntimeError, 'gate-transfer-failures'):
+            campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+        self.assertEqual(len(self.client.puts), 2)
+        self.assertTrue(marker.exists())
+        self.assertFalse(path.exists())
+        poll.assert_called_once()
+        kill.assert_called_once_with(child.pid, signal.SIGTERM)
+        child.wait.assert_called_once_with(timeout=900)
+
+    def test_late_verified_gate_readback_does_not_admit_an_approval_poll(self):
+        campaign = self.campaign()
+        path, _ = self.waiting_gate()
+        marker = path.with_name('gate-exported.json')
+        marker.unlink()
+        original = self.client.get_object
+        def readback(**request):
+            if len(self.client.puts) == 1:
+                raise TimeoutError()
+            supervisor.time.sleep(896)  # already waited five seconds before this retry
+            return original(**request)
+
+        with self.polling_child(campaign, path) as (child, kill), \
+             patch.object(self.client, 'get_object', side_effect=readback), \
+             patch.object(self.evidence, 'get_optional') as poll, \
+             self.assertRaisesRegex(RuntimeError, 'gate-transfer-failures'):
+            campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+        self.assertEqual(len(self.client.puts), 2)
+        poll.assert_not_called()
+        self.assertFalse(marker.exists() or path.exists())
+        kill.assert_called_once_with(child.pid, signal.SIGTERM)
+
+    def test_gate_cannot_publish_after_either_child_clock_expires_during_read_or_fsync(self):
+        label = 'rehearsal-aws'
+        path, approval = self.waiting_gate()
+        temporary = path.with_name('gate-approved.json.tmp')
+        for stage in ('read', 'fsync'):
+            for clock in ('wall', 'mono'):
+                with self.subTest(stage=stage, clock=clock):
+                    campaign = self.campaign()
+                    now = {'wall': time.time(), 'mono': time.monotonic()}
+                    child = Mock(pid=12345, stdout=open(os.devnull, 'rb'), returncode=-15)
+                    def poll():
+                        if child.poll.call_count == 1:
+                            # Poll at 7,198 s of the 7,200 s initial child budget.
+                            now['wall'] += 7198
+                            now['mono'] += 7198
+                            return None
+                        return child.returncode
+                    child.poll.side_effect = poll
+                    def read(_key):
+                        if stage == 'read':
+                            now[clock] += 5
+                        return approval
+                    original = supervisor.os.fsync
+                    def fsync(fd):
+                        original(fd)
+                        if stage == 'fsync' and temporary.exists():
+                            now[clock] += 5
+
+                    with patch.object(supervisor.subprocess, 'Popen', return_value=child), \
+                         patch.object(campaign, 'schedule_diagnostics'), \
+                         patch.object(supervisor.os, 'killpg') as kill, \
+                         patch.object(supervisor.time, 'time', side_effect=lambda: now['wall']), \
+                         patch.object(supervisor.time, 'monotonic', side_effect=lambda: now['mono']), \
+                         patch.object(supervisor.time, 'sleep'), patch.object(supervisor.STOP, 'wait'), \
+                         patch.object(supervisor.os, 'fsync', side_effect=fsync), \
+                         patch.object(self.evidence, 'get_optional', side_effect=read) as get:
+                        self.assertEqual(campaign.invoke(label, ['--provider', 'aws']), 124)
+                    get.assert_called_once()
+                    kill.assert_called_once_with(child.pid, signal.SIGTERM)
+                    self.assertEqual(campaign.terminations[label], 'child-operation-timeout')
+                    self.assertFalse(path.exists() or temporary.exists())
+
+    def test_gate_does_not_retry_denied_or_corrupt_writes_or_publish_a_changed_request(self):
+        for case, message in (('deny', 'denied'), ('mismatch', 'proof-readback-mismatch'),
+                              ('changed', 'gate-request-changed')):
+            campaign = self.campaign()
+            path, _ = self.waiting_gate()
+            marker = path.with_name('gate-exported.json')
+            marker.unlink()
+            def readback(**request):
+                if case == 'deny':
+                    denied = RuntimeError('denied')
+                    denied.response = {'ResponseMetadata': {'HTTPStatusCode': 403}}
+                    raise denied
+                if case == 'changed':
+                    # Semantically identical JSON still isn't the same request.
+                    local = path.with_name('gate-request.json')
+                    local.write_bytes(local.read_bytes() + b'\n')
+                    raise TimeoutError()
+                return {'Body': MemoryBody(b'wrong')}
+            with self.subTest(case=case), self.polling_child(campaign, path) as (child, kill), \
+                 patch.object(self.client, 'put_object', wraps=self.client.put_object) as put, \
+                 patch.object(self.client, 'get_object', side_effect=readback), \
+                 patch.object(self.evidence, 'get_optional') as poll, \
+                 self.assertRaisesRegex(RuntimeError, message):
+                campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+            put.assert_called_once()
+            poll.assert_not_called()
+            self.assertFalse(marker.exists() or path.exists())
+            kill.assert_called_once_with(child.pid, signal.SIGTERM)
+            child.wait.assert_called_once_with(timeout=900)
+
+    def test_gate_transport_failures_exhaust_count_or_time_and_reap_the_child(self):
+        campaign = self.campaign()
+        path, _ = self.waiting_gate()
+        for seconds, expected in ((900, 10), (9, 2)):
+            with self.subTest(seconds=seconds), self.polling_child(campaign, path) as (child, kill), \
+                 patch.object(supervisor, 'MAX_POLL_FAILURE_SECONDS', seconds), \
+                 patch.object(self.evidence, 'get_optional', side_effect=ConnectionError()) as poll:
+                with self.assertRaisesRegex(RuntimeError, 'gate-transfer-failures'):
+                    campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+                self.assertEqual(poll.call_count, expected)
+                self.assertFalse(path.exists())
+                kill.assert_called_once_with(child.pid, signal.SIGTERM)
+                child.wait.assert_called_once_with(timeout=900)
+
+    def test_gate_retries_s3_service_outage_but_not_denial_or_incomplete_body(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        key = self.evidence.key('gates/rehearsal-aws/approved.json')
+        self.client.list_objects_v2 = Mock(return_value={
+            'IsTruncated': False, 'KeyCount': 1, 'Contents': [{'Key': key}]})
+        data = json.dumps(approval).encode()
+        denied = RuntimeError('denied')
+        denied.response = {'ResponseMetadata': {'HTTPStatusCode': 403}}
+        unavailable = RuntimeError('unavailable')
+        unavailable.response = {'ResponseMetadata': {'HTTPStatusCode': 503}}
+        self.client.get_object = Mock(side_effect=[
+            denied, {'Body': MemoryBody(data), 'ContentLength': len(data) + 1},
+            unavailable, {'Body': MemoryBody(data), 'ContentLength': len(data)}])
+        for expected in ('denied', 'incomplete-gate-approval'):
+            with self.polling_child(campaign, path), self.assertRaisesRegex(RuntimeError, expected):
+                campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+            self.assertFalse(path.exists())
+        with self.polling_child(campaign, path) as (_, kill):
+            self.assertEqual(campaign.invoke('rehearsal-aws', ['--provider', 'aws']), 0)
+        kill.assert_not_called()
+        self.assertEqual(supervisor.read_json(path), approval)
+
+    def test_invalid_or_ambiguous_gate_evidence_is_fatal_on_the_first_poll(self):
+        campaign = self.campaign()
+        path, approval = self.waiting_gate()
+        key = self.evidence.key('gates/rehearsal-aws/approved.json')
+        listing = {'IsTruncated': False, 'Contents': [{'Key': key}]}
+        body = json.dumps(approval).encode()
+        for response, data, message in (
+                (dict(listing, IsTruncated=True), body, 'ambiguous-gate-approval'),
+                (dict(listing, Contents=[{'Key': key + '.bak'}]), body, 'ambiguous-gate-approval'),
+                (dict(listing, Contents=[{'Key': key}] * 2), body, 'ambiguous-gate-approval'),
+                (listing, b'{"runId":"other",' + body[1:], 'ambiguous-gate-approval'),
+                (listing, b' ' * (supervisor.MAX_JSON + 1), 'oversized-approval'),
+                (listing, b'null', 'invalid-gate-approval'), (listing, b'{', 'Expecting'),
+                (listing, b'{}', 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, unexpected=True)).encode(), 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, policyDeploymentIds=[])).encode(), 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, policyDeploymentIds=[
+                    approval['deploymentInstanceId'], 'wsnd1_' + 'B' * 43])).encode(), 'gate-approval-mismatch'),
+                (listing, json.dumps(dict(approval, runId='other')).encode(), 'gate-approval-mismatch')):
+            self.client.objects[key] = data
+            self.client.list_objects_v2 = Mock(return_value=response)
+            with self.subTest(message=message), self.polling_child(campaign, path) as (child, kill):
+                with self.assertRaisesRegex((RuntimeError, ValueError), message):
+                    campaign.invoke('rehearsal-aws', ['--provider', 'aws'])
+                self.client.list_objects_v2.assert_called_once()
+                self.assertFalse(path.exists())
+                kill.assert_called_once_with(child.pid, signal.SIGTERM)
+                child.wait.assert_called_once_with(timeout=900)
 
     def fixture_runner(self, seconds):
         runner = self.root / 'fixture-runner.py'
@@ -1592,6 +2179,42 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(again.run_one(label), result)
         invoke_again.assert_not_called()
 
+    def test_last_cleanup_child_finishes_before_supervisor_can_record_it(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        original = self.campaign()
+        outcome = self.saved_outcome(original, label)
+        outcome.update(settlementAttempts=supervisor.CLEANUP_ATTEMPTS, proofExported=True)
+        original.put_outcome(label, outcome)
+        self.cleanup_success(run_dir)
+        restarted = self.campaign(creator=False)
+        with patch.object(restarted, 'invoke') as invoke:
+            self.assertEqual(restarted.run(), 0)
+        invoke.assert_not_called()
+        result = restarted.state['runs'][label]
+        self.assertTrue(result['cleanupVerifiedAbsent'])
+        self.assertEqual(result['settlementAttempts'], supervisor.CLEANUP_ATTEMPTS)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('fixture-campaign/runs/soak-hetzner/cleanup-report.json', self.client.objects)
+
+    def test_last_cleanup_receipt_for_different_placement_cannot_settle_after_restart(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        original = self.campaign()
+        outcome = self.saved_outcome(original, label)
+        original.put_outcome(label, dict(outcome, settlementAttempts=supervisor.CLEANUP_ATTEMPTS))
+        self.cleanup_success(run_dir)
+        run = supervisor.read_json(run_dir / 'run.json')
+        self.write(run_dir / 'run.json', dict(run, placement='nbg1'))
+        restarted = self.campaign(creator=False)
+        with patch.object(restarted, 'invoke') as invoke, patch.object(supervisor.time, 'sleep'), \
+             self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+            restarted.run()
+        invoke.assert_not_called()
+        result = restarted.state['runs'][label]
+        self.assertFalse(result['cleanupVerifiedAbsent'])
+        self.assertEqual(result['status'], 'failed')
+
     def test_failed_cleanup_has_three_total_attempts_across_restarts_and_exports_recovery(self):
         label = 'soak-hetzner'
         run_dir = self.run_fixture(label)
@@ -1685,6 +2308,69 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result['settlementAttempts'], 0)
         self.assertTrue((run_dir / 'workspace').is_dir())
 
+    def test_repair_reconciles_already_valid_receipts_inside_the_reserve(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        self.saved_outcome(campaign, label)
+        campaign.state['status'] = 'failed'
+        self.cleanup_success(run_dir)
+        self.config['stopAt'] = time.time() + 100
+        with patch.object(campaign, 'invoke') as invoke:
+            self.assertEqual(campaign.repair_cleanup(label), 0)
+        invoke.assert_not_called()
+        state = json.loads(self.client.objects['fixture-campaign/supervisor.json'])
+        self.assertEqual(state['status'], 'failed')
+        self.assertIs(state['runs'][label]['cleanupVerifiedAbsent'], True)
+        self.assertIn('fixture-campaign/runs/soak-hetzner/cleanup-report.json', self.client.objects)
+
+    def test_slow_sdk_initialization_cannot_authorize_post_stop_repair(self):
+        label = 'soak-hetzner'
+        self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        self.saved_outcome(campaign, label)
+        campaign.state['status'] = 'failed'
+        campaign.save()
+        now = [1900000000.0]
+        self.config.update(stopAt=now[0] + 5, region='us-east-2')
+        read = supervisor.read_json
+        def local_json(path):
+            return self.config if path.name == 'campaign.json' else read(path)
+        def slow_client(*args, **kwargs):
+            now[0] += 10
+            return Mock()
+        sdk = Mock(client=Mock(side_effect=slow_client))
+        with patch.dict(sys.modules, {'boto3': sdk, 'botocore': Mock(), 'botocore.config': Mock()}), \
+             patch.object(sys, 'argv', ['supervisor.py', '--repair-cleanup', label]), \
+             patch.object(supervisor, 'read_json', side_effect=local_json), \
+             patch.object(supervisor, 'install_signal_handlers'), patch.object(os, 'umask'), \
+             patch.object(supervisor.time, 'time', side_effect=lambda: now[0]), \
+             patch.object(supervisor.Campaign, 'invoke') as invoke, self.assertRaises(supervisor.CleanupDeferred):
+            supervisor.main()
+        self.assertGreater(now[0], self.config['stopAt'])
+        invoke.assert_not_called()
+        self.assertNotIn('manualCleanupAttempts', read(campaign.state_path)['runs'][label])
+
+    def test_only_explicit_post_stop_repair_can_spawn_after_the_scheduled_stop(self):
+        label = 'soak-hetzner'
+        run_dir = self.run_fixture(label)
+        campaign = self.campaign(creator=False)
+        self.saved_outcome(campaign, label)
+        campaign.state['status'] = 'failed'
+        campaign.save()
+        with patch.object(supervisor.subprocess, 'Popen', side_effect=OSError('spawn attempted')) as popen:
+            self.config['stopAt'] = time.time() + 1800
+            with self.assertRaises(supervisor.CleanupDeferred):
+                campaign.repair_cleanup(label)
+            self.assertNotIn('manualCleanupAttempts', campaign.state['runs'][label])
+            self.config['stopAt'] = time.time() - 1800
+            with self.assertRaises(supervisor.CleanupDeferred):
+                campaign.invoke(label, ['--cleanup', str(run_dir)], cleanup=True)
+            popen.assert_not_called()
+            with self.assertRaisesRegex(OSError, 'spawn attempted'):
+                campaign.repair_cleanup(label)
+            popen.assert_called_once()
+
     def test_manual_cleanup_repairs_evidence_without_changing_failed_work_or_automatic_budget(self):
         label = 'soak-hetzner'
         run_dir = self.run_fixture(label)
@@ -1696,7 +2382,8 @@ class SupervisorTests(unittest.TestCase):
         campaign.save()
         persisted_export_flags = []
 
-        def clean(request_label, arguments, cleanup=False):
+        def clean(request_label, arguments, cleanup=False, *, post_stop_repair=False):
+            self.assertFalse(post_stop_repair)
             self.assertEqual(request_label, label)
             self.assertEqual(arguments, ['--cleanup', str(run_dir)])
             self.assertTrue(cleanup)
@@ -1756,7 +2443,8 @@ class SupervisorTests(unittest.TestCase):
         campaign.save()
         self.client.fail_once_suffix = '/export.json'
 
-        def clean(request_label, arguments, cleanup=False):
+        def clean(request_label, arguments, cleanup=False, *, post_stop_repair=False):
+            self.assertFalse(post_stop_repair)
             self.assertEqual(request_label, label)
             self.assertEqual(arguments, ['--cleanup', str(run_dir)])
             self.assertTrue(cleanup)

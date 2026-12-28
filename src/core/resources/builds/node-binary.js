@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import https, { get } from 'node:https';
-import http from 'node:http';
+import https from 'node:https';
 import {
   createReadStream,
   createWriteStream,
@@ -25,9 +24,34 @@ import paths from '../../lib/paths.js';
 import BaseResource from '../base-resource.js';
 
 const INTEGRITY_RECEIPT_VERSION = 1;
+const MAX_METADATA_BYTES = 16 * 1024 * 1024;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 const EXACT_NODE_VERSION_PATTERN =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/**
+ * With Node 24's environment proxy, the request doesn't own the connection
+ * until CONNECT and TLS both finish. Abort that pending tunnel too, using a
+ * one-request agent so a late failure can never close a pooled connection.
+ * @param {AbortSignal} signal - Lifetime of this download.
+ * @returns {https.Agent | undefined} - Dedicated proxy agent or default routing.
+ */
+function downloadProxyAgent(signal) {
+  const { options } = https.globalAgent;
+  if (!options?.proxyEnv || https.globalAgent.constructor !== https.Agent) {
+    return undefined;
+  }
+  const agent = new https.Agent({ ...options, keepAlive: false });
+  const connect = agent.createConnection.bind(agent);
+  agent.createConnection = (config, callback) => {
+    const tunnel = connect(config, callback);
+    if (tunnel) {
+      signal.addEventListener('abort', () => tunnel.destroy(), { once: true });
+    }
+    return tunnel;
+  };
+  return agent;
+}
 
 /**
  * @typedef DownloadedArchive
@@ -171,21 +195,30 @@ class NodeBinary extends BaseResource {
    */
   static async getVersions() {
     if (NodeBinary.versions) return NodeBinary.versions;
-    return new Promise((resolve, reject) => {
-      get(`https://nodejs.org/dist/index.json`, (response) => {
-        let data = '';
-        response.on('data', (chunk) => {
-          data += chunk;
-        });
-        response.on('end', () => {
-          const versions = JSON.parse(data);
-          NodeBinary.versions = versions;
-          resolve(versions);
-        });
-      }).on('error', (error) => {
-        reject(error);
-      });
-    });
+    const url = 'https://nodejs.org/dist/index.json';
+    const body = await NodeBinary.fetchText(url);
+    let versions;
+    try {
+      versions = JSON.parse(body);
+    } catch {
+      // Rejected below. The parser's own message would quote the response.
+    }
+    if (
+      !Array.isArray(versions) ||
+      versions.length === 0 ||
+      !versions.every(
+        (entry) =>
+          typeof entry?.version === 'string' &&
+          Array.isArray(entry.files) &&
+          entry.files.every(
+            (/** @type {unknown} */ file) => typeof file === 'string',
+          ),
+      )
+    ) {
+      throw new Error(`Invalid Node.js release index: ${url}`);
+    }
+    NodeBinary.versions = versions;
+    return versions;
   }
 
   /**
@@ -347,53 +380,112 @@ class NodeBinary extends BaseResource {
   }
 
   /**
-   * @param {string} url - HTTP(S) URL.
-   * @returns {Promise<import('node:http').IncomingMessage>} - Response stream.
+   * Run one GET request. The idle limit also covers connecting and waiting for
+   * headers. A failure closes the connection and names the URL.
+   * @template T
+   * @param {string} url - HTTPS URL.
+   * @param {number} timeoutMs - Limit for the whole request, body included.
+   * @param {(response: import('node:http').IncomingMessage) => Promise<T>} read - Reads the whole body.
+   * @returns {Promise<T>} - Result of `read`.
    */
-  async requestUrl(url) {
-    const request = url.startsWith('https:') ? https : http;
-    return await new Promise((resolve, reject) => {
-      const pendingRequest = request.get(url, resolve);
-      pendingRequest.on('error', reject);
-    });
+  static async request(url, timeoutMs, read) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const idleMs = NodeBinary.IDLE_TIMEOUT_MS;
+    const idle = () => controller.abort(new Error(`no data for ${idleMs}ms`));
+    const headers = setTimeout(idle, idleMs);
+    const deadline = setTimeout(
+      () => controller.abort(new Error(`timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+    try {
+      /** @type {import('node:http').IncomingMessage} */
+      const response = await new Promise((resolve, reject) => {
+        // While a proxy tunnel is opening, an aborted request emits no error.
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+        const agent = downloadProxyAgent(signal);
+        https
+          .get(url, { signal, timeout: idleMs, agent }, resolve)
+          .on('timeout', idle)
+          .on('error', reject);
+      });
+      clearTimeout(headers);
+      if (response.statusCode !== 200) {
+        throw new Error(`HTTP ${response.statusCode}`);
+      }
+      const result = await read(response);
+      // An abort discards unread data, so a late one can end the body early.
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      // Close an unfinished response instead of draining it. The first reason
+      // wins, so a timeout isn't reported as the disconnect it causes.
+      // A proxy rejection can include its credentials and arbitrary status text.
+      const proxyFailure =
+        error &&
+        typeof error === 'object' &&
+        'code' in error &&
+        error.code === 'ERR_PROXY_TUNNEL';
+      controller.abort(proxyFailure ? new Error('proxy tunnel failed') : error);
+      const code = signal.reason?.code;
+      const message = String(signal.reason?.message ?? 'request failed');
+      const detail =
+        !code || message.includes(code) ? message : `${message} ${code}`.trim();
+      throw new Error(`Download failed (${detail}): ${url}`, {
+        cause: signal.reason,
+      });
+    } finally {
+      clearTimeout(headers);
+      clearTimeout(deadline);
+    }
   }
 
   /**
-   * @param {string} url - HTTP(S) URL.
+   * @param {string} url - HTTPS URL.
    * @returns {Promise<string>} - UTF-8 response body.
    */
-  async fetchText(url) {
-    const response = await this.requestUrl(url);
-    if (response.statusCode !== 200) {
-      response.resume();
-      throw new Error(`Download failed: ${response.statusCode} ${url}`);
-    }
-
-    const chunks = [];
-    for await (const chunk of response) {
-      chunks.push(Buffer.from(chunk));
-    }
-    return Buffer.concat(chunks).toString('utf8');
+  static async fetchText(url) {
+    return await NodeBinary.request(
+      url,
+      NodeBinary.TEXT_TIMEOUT_MS,
+      async (response) => {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of response) {
+          size += chunk.length;
+          if (size > MAX_METADATA_BYTES)
+            throw new Error('metadata exceeds 16 MiB');
+          chunks.push(chunk);
+        }
+        return Buffer.concat(chunks).toString('utf8');
+      },
+    );
   }
 
   /**
-   * @param {string} url - HTTP(S) URL.
+   * @param {string} url - HTTPS URL.
    * @param {string} destinationPath - Temporary destination path.
    * @returns {Promise<void>}
    */
   async downloadUrlToFile(url, destinationPath) {
-    const response = await this.requestUrl(url);
-    if (response.statusCode !== 200) {
-      response.resume();
-      throw new Error(`Download failed: ${response.statusCode} ${url}`);
-    }
+    await NodeBinary.request(url, NodeBinary.ARCHIVE_TIMEOUT_MS, (response) =>
+      this.writeArchive(response, destinationPath),
+    );
+  }
 
+  /**
+   * @param {import('node:http').IncomingMessage} response - Archive response.
+   * @param {string} destinationPath - Temporary destination path.
+   * @returns {Promise<void>}
+   */
+  async writeArchive(response, destinationPath) {
     const contentType = String(
       response.headers['content-type'] || '',
     ).toLowerCase();
     if (!/zip|tar|gzip|octet-stream/.test(contentType)) {
-      response.resume();
-      throw new Error(`Unexpected content-type '${contentType}' from ${url}`);
+      throw new Error(`unexpected content-type '${contentType}'`);
     }
 
     const reportProgress = this.onDownloadProgress;
@@ -475,7 +567,7 @@ class NodeBinary extends BaseResource {
    */
   async getExpectedArchiveChecksum(fileName) {
     const checksumsUrl = await this.getChecksumsUrl();
-    const manifest = await this.fetchText(checksumsUrl);
+    const manifest = await NodeBinary.fetchText(checksumsUrl);
     return NodeBinary.findChecksum(manifest, fileName);
   }
 
@@ -812,6 +904,13 @@ class NodeBinary extends BaseResource {
  * @type {NodeVersionDescription[] | undefined}
  */
 NodeBinary.versions = undefined;
+
+NodeBinary.IDLE_TIMEOUT_MS = 30_000;
+
+NodeBinary.TEXT_TIMEOUT_MS = 2 * 60_000;
+
+// Allows about 30 KB/s. A stalled archive hits the idle limit long before this.
+NodeBinary.ARCHIVE_TIMEOUT_MS = 30 * 60_000;
 
 NodeBinary.BINARIES_DIR = join(paths.data, 'node_binaries');
 

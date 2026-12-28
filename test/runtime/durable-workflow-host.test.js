@@ -64,8 +64,39 @@ const ACTIVITY_STEP = Object.freeze({
 
 /** @type {{activityName: string, start: Readonly<Record<string, any>>, options: Record<string, any>}[]} */
 const physicalAttempts = [];
+/** @type {(Error | ((options: Record<string, any>) => Promise<never>))[]} */
+const bootFailures = [];
+/** @type {Error[]} */
+const attemptFailures = [];
+let liveWorkers = 0;
 
 class MockWharfieFunction {
+  /**
+   * @param {string} activityName - Manifest activity identity.
+   * @param {Record<string, any>} [options] - Host stop options.
+   */
+  static async bootActivityAttempt(activityName, options = {}) {
+    const failure = bootFailures.shift();
+    if (typeof failure === 'function') await failure(options);
+    else if (failure) throw failure;
+    liveWorkers += 1;
+    let live = true;
+    return {
+      run: (
+        /** @type {Readonly<Record<string, any>>} */ start,
+        /** @type {Record<string, any>} */ options,
+      ) =>
+        MockWharfieFunction.runActivityAttempt(activityName, start, {
+          ...options,
+          prebooted: live,
+        }),
+      release: async () => {
+        if (live) liveWorkers -= 1;
+        live = false;
+      },
+    };
+  }
+
   /**
    * @param {string} activityName - Manifest activity identity.
    * @param {Readonly<Record<string, any>>} start - Durable host start frame.
@@ -74,6 +105,8 @@ class MockWharfieFunction {
    */
   static async runActivityAttempt(activityName, start, options = {}) {
     physicalAttempts.push({ activityName, start, options });
+    const failure = attemptFailures.shift();
+    if (failure) throw failure;
     const transcript = new ActivityProtocolTranscriptValidator();
     const acceptedStart = transcript.acceptHostFrame(start);
     const terminal = transcript.acceptComponentFrame({
@@ -100,6 +133,9 @@ jest.unstable_mockModule(FUNCTION_IMPORT, () => ({
 
 beforeEach(() => {
   physicalAttempts.length = 0;
+  bootFailures.length = 0;
+  attemptFailures.length = 0;
+  liveWorkers = 0;
 });
 
 /** @param {string} value - Stable fixture input. */
@@ -746,6 +782,8 @@ describe('durable workflow host', () => {
         },
       });
       expect(physicalAttempts).toHaveLength(1);
+      expect(physicalAttempts[0].options.prebooted).toBe(true);
+      expect(liveWorkers).toBe(0);
       expect(physicalAttempts[0]).toMatchObject({
         activityName: ACTIVITY_ID,
         start: {
@@ -777,6 +815,278 @@ describe('durable workflow host', () => {
         }),
       ).resolves.toEqual({ items: [] });
     } finally {
+      await db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the run unclaimed while its worker cannot start, then completes it once', async () => {
+    const { runPersistedDurableManifestWorkflowActivity } = await loadHost();
+    const { ActivityWorkerStartError } =
+      await import('../../src/core/runtime/activity-worker-guard.js');
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const root = mkdtempSync(join(tmpdir(), 'wharfie-workflow-boot-'));
+    const fixture = bindingFixture();
+    const db = createVanillaDB({ path: join(root, 'db') });
+    const ledger = createExecutionLedger({
+      db,
+      tableName: 'durable-workflow-boot-test',
+      payloadStore: createLocalExecutionPayloadStore({
+        path: join(root, 'payloads'),
+        storeId: 'durable-workflow-boot-test',
+      }),
+    });
+    const runId = createWorkflowRunId({
+      appId: APP_ID,
+      idempotencyKey: 'worker-start-retry',
+    });
+    try {
+      const created = await ledger.createWorkflowRun({
+        runId,
+        appId: APP_ID,
+        revisionId: fixture.identity.revisionId,
+        workflowId: WORKFLOW_ID,
+        definition: fixture.planPayload.definition,
+        input: { name: 'Ada' },
+        callerMetadata: {},
+        transitionId: 'create-worker-start-retry',
+        actor: ACTOR,
+        observedAt: OBSERVED_AT,
+      });
+      const activate = () =>
+        runPersistedDurableManifestWorkflowActivity(
+          hostOptions(fixture, ledger, {
+            runId,
+            invocationId: created.invocation.invocationId,
+            generation: created.invocation.generation,
+            cursor: {
+              version: created.workflowCursor.version,
+              continuationId: created.workflowCursor.continuationId,
+              stepId: created.workflowCursor.stepId,
+              stepIndex: created.workflowCursor.stepIndex,
+            },
+            actor: ACTOR,
+          }),
+        );
+      const before = await ledger.rebuildRun(runId);
+      bootFailures.push(new ActivityWorkerStartError(new Error('private')));
+      await expect(activate()).resolves.toMatchObject({
+        outcome: {
+          disposition: 'runnable',
+          run: { status: RunStatus.RUNNING, version: 1 },
+          invocation: { status: InvocationStatus.RUNNABLE, generation: 0 },
+        },
+      });
+      expect(physicalAttempts).toEqual([]);
+      await expect(ledger.rebuildRun(runId)).resolves.toEqual(before);
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(logged.mock.calls)).not.toContain('private');
+
+      await expect(activate()).resolves.toMatchObject({
+        outcome: {
+          disposition: 'completed',
+          run: { status: RunStatus.COMPLETED },
+          attempt: { status: AttemptStatus.COMPLETED, generation: 1 },
+        },
+      });
+      expect(physicalAttempts).toHaveLength(1);
+      expect(physicalAttempts[0].options.prebooted).toBe(true);
+      expect(liveWorkers).toBe(0);
+    } finally {
+      logged.mockRestore();
+      await db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it('records non-start preparation failures as blocked instead of retrying forever', async () => {
+    const { runPersistedDurableManifestWorkflowActivity } = await loadHost();
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const root = mkdtempSync(join(tmpdir(), 'wharfie-workflow-prep-'));
+    const fixture = bindingFixture();
+    const db = createVanillaDB({ path: join(root, 'db') });
+    const ledger = createExecutionLedger({
+      db,
+      tableName: 'durable-workflow-prep-test',
+      payloadStore: createLocalExecutionPayloadStore({
+        path: join(root, 'payloads'),
+        storeId: 'durable-workflow-prep-test',
+      }),
+    });
+    const runId = createWorkflowRunId({
+      appId: APP_ID,
+      idempotencyKey: 'prep-failure-blocks',
+    });
+    try {
+      const created = await ledger.createWorkflowRun({
+        runId,
+        appId: APP_ID,
+        revisionId: fixture.identity.revisionId,
+        workflowId: WORKFLOW_ID,
+        definition: fixture.planPayload.definition,
+        input: { name: 'Ada' },
+        callerMetadata: {},
+        transitionId: 'create-prep-failure-blocks',
+        actor: ACTOR,
+        observedAt: OBSERVED_AT,
+      });
+      bootFailures.push(new Error('corrupt external archive'));
+      attemptFailures.push(new Error('corrupt external archive'));
+      const startedAt = performance.now();
+      await expect(
+        runPersistedDurableManifestWorkflowActivity(
+          hostOptions(fixture, ledger, {
+            runId,
+            invocationId: created.invocation.invocationId,
+            generation: created.invocation.generation,
+            cursor: {
+              version: created.workflowCursor.version,
+              continuationId: created.workflowCursor.continuationId,
+              stepId: created.workflowCursor.stepId,
+              stepIndex: created.workflowCursor.stepIndex,
+            },
+            actor: ACTOR,
+          }),
+        ),
+      ).resolves.toMatchObject({
+        outcome: {
+          disposition: 'blocked',
+          run: { status: RunStatus.BLOCKED },
+          attempt: { status: AttemptStatus.ABANDONED, generation: 1 },
+        },
+      });
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      expect(logged).not.toHaveBeenCalled();
+      expect(liveWorkers).toBe(0);
+    } finally {
+      logged.mockRestore();
+      await db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skips retry logging and delay when admissionSignal aborts during boot, and releases unused workers on cancelled runs', async () => {
+    const { runPersistedDurableManifestWorkflowActivity } = await loadHost();
+    const { ActivityWorkerStartError } =
+      await import('../../src/core/runtime/activity-worker-guard.js');
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const root = mkdtempSync(join(tmpdir(), 'wharfie-workflow-abort-'));
+    const fixture = bindingFixture();
+    const db = createVanillaDB({ path: join(root, 'db') });
+    const ledger = createExecutionLedger({
+      db,
+      tableName: 'durable-workflow-abort-test',
+      payloadStore: createLocalExecutionPayloadStore({
+        path: join(root, 'payloads'),
+        storeId: 'durable-workflow-abort-test',
+      }),
+    });
+    const runId = createWorkflowRunId({
+      appId: APP_ID,
+      idempotencyKey: 'abort-boot-and-cancel-release',
+    });
+    try {
+      const created = await ledger.createWorkflowRun({
+        runId,
+        appId: APP_ID,
+        revisionId: fixture.identity.revisionId,
+        workflowId: WORKFLOW_ID,
+        definition: fixture.planPayload.definition,
+        input: { name: 'Ada' },
+        callerMetadata: {},
+        transitionId: 'create-abort-boot-and-cancel-release',
+        actor: ACTOR,
+        observedAt: OBSERVED_AT,
+      });
+      const stop = new AbortController();
+      bootFailures.push(
+        (options) =>
+          new Promise((_resolve, reject) => {
+            expect(options.signal).toBe(stop.signal);
+            options.signal.addEventListener(
+              'abort',
+              () => reject(new ActivityWorkerStartError(options.signal.reason)),
+              { once: true },
+            );
+            queueMicrotask(() => stop.abort(new Error('shutdown')));
+          }),
+      );
+      const startedAt = performance.now();
+      await expect(
+        runPersistedDurableManifestWorkflowActivity(
+          hostOptions(fixture, ledger, {
+            runId,
+            invocationId: created.invocation.invocationId,
+            generation: created.invocation.generation,
+            cursor: {
+              version: created.workflowCursor.version,
+              continuationId: created.workflowCursor.continuationId,
+              stepId: created.workflowCursor.stepId,
+              stepIndex: created.workflowCursor.stepIndex,
+            },
+            actor: ACTOR,
+            admissionSignal: stop.signal,
+          }),
+        ),
+      ).resolves.toMatchObject({
+        outcome: {
+          disposition: 'runnable',
+          run: { status: RunStatus.RUNNING, version: 1 },
+          invocation: { status: InvocationStatus.RUNNABLE, generation: 0 },
+        },
+      });
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      expect(logged).not.toHaveBeenCalled();
+
+      // Cancel the unclaimed run directly; a booted worker must be released unused.
+      await ledger.requestWorkflowRunCancellation({
+        runId,
+        cursor: {
+          version: created.workflowCursor.version,
+          continuationId: created.workflowCursor.continuationId,
+          stepId: created.workflowCursor.stepId,
+          stepIndex: created.workflowCursor.stepIndex,
+        },
+        expectedVersion: created.run.version,
+        transitionId: 'cancel-unclaimed-run',
+        requestId: 'cancel-unclaimed-req',
+        reason: {
+          code: 'operator-cancel-requested',
+          name: 'CancellationRequested',
+          message: 'Cancelled before claim.',
+          details: {},
+        },
+        actor: ACTOR,
+        invocationId: created.invocation.invocationId,
+        expectedGeneration: created.invocation.generation,
+        coordinatorEpoch: 0,
+      });
+      await expect(
+        runPersistedDurableManifestWorkflowActivity(
+          hostOptions(fixture, ledger, {
+            runId,
+            invocationId: created.invocation.invocationId,
+            generation: created.invocation.generation,
+            cursor: {
+              version: created.workflowCursor.version,
+              continuationId: created.workflowCursor.continuationId,
+              stepId: created.workflowCursor.stepId,
+              stepIndex: created.workflowCursor.stepIndex,
+            },
+            actor: ACTOR,
+          }),
+        ),
+      ).resolves.toMatchObject({
+        outcome: {
+          disposition: 'cancelled',
+          dispatched: false,
+          run: { status: RunStatus.CANCELLED },
+        },
+      });
+      expect(physicalAttempts).toEqual([]);
+      expect(liveWorkers).toBe(0);
+    } finally {
+      logged.mockRestore();
       await db.close();
       rmSync(root, { recursive: true, force: true });
     }

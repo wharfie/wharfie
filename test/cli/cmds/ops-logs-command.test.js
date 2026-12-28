@@ -20,6 +20,7 @@ import createVanillaDB from '../../../src/core/lib/db/adapters/vanilla.js';
 import { resolveExecutionPayloadStoreId } from '../../../src/core/lib/config/db.js';
 import { createExecutionLedger } from '../../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../../src/core/lib/payload-store/local.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES } from '../../../src/core/runtime/activity-protocol.js';
 
 const REPOSITORY_ROOT = path.resolve(
   fileURLToPath(new URL('../../..', import.meta.url)),
@@ -36,6 +37,7 @@ const SAFE_FAILURE =
   'Sensitive durable activity logs could not be read safely. No partial page was emitted.';
 const CLI_TIMEOUT_MS = 15_000;
 const SEEDED_COMMAND_TEST_TIMEOUT_MS = 45_000;
+const WIDE_MESSAGE = `${'é'.repeat(36_000)}\u202eend`;
 
 /**
  * @param {string} label
@@ -84,7 +86,7 @@ function snapshotDirectory(root) {
 
 /**
  * @param {string} controlRoot
- * @returns {Promise<{attemptId: string, generation: number, coordinatorEpoch: number}>}
+ * @returns {Promise<{attemptId: string, generation: number, coordinatorEpoch: number, wideField: string}>}
  */
 async function seedStartedAttempt(controlRoot) {
   const db = createVanillaDB({ path: controlRoot });
@@ -130,8 +132,33 @@ async function seedStartedAttempt(controlRoot) {
       transitionId: 'start',
       actor: { kind: 'local', id: 'source-logs-fixture' },
     });
+    let wideField = '';
     for (const [index, level] of ['info', 'warn', 'error'].entries()) {
       const sequence = index + 1;
+      const frame = {
+        protocol: 'wharfie.activity',
+        protocolVersion: 1,
+        type: 'log',
+        attemptId: started.attempt.attemptId,
+        sequence,
+        level,
+        message: sequence === 2 ? WIDE_MESSAGE : `raw source log ${sequence}`,
+        fields: {
+          sequence,
+          credential: `unredacted-log-secret-${sequence}`,
+          ...(sequence === 2 ? { detail: '\nend' } : {}),
+        },
+      };
+      if (sequence === 2) {
+        const remaining =
+          ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES -
+          Buffer.byteLength(JSON.stringify(frame));
+        wideField = `${'x'.repeat(remaining)}\nend`;
+        frame.fields.detail = wideField;
+        expect(Buffer.byteLength(JSON.stringify(frame))).toBe(
+          ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
+        );
+      }
       await ledger.appendActivityAttemptLog({
         appId: APP_ID,
         revisionId: REVISION_ID,
@@ -142,25 +169,14 @@ async function seedStartedAttempt(controlRoot) {
         fencingToken: started.attempt.fencingToken,
         generation: started.attempt.generation,
         coordinatorEpoch: started.attempt.coordinatorEpoch,
-        frame: {
-          protocol: 'wharfie.activity',
-          protocolVersion: 1,
-          type: 'log',
-          attemptId: started.attempt.attemptId,
-          sequence,
-          level,
-          message: `raw source log ${sequence}`,
-          fields: {
-            sequence,
-            credential: `unredacted-log-secret-${sequence}`,
-          },
-        },
+        frame,
       });
     }
     return {
       attemptId: started.attempt.attemptId,
       generation: started.attempt.generation,
       coordinatorEpoch: started.attempt.coordinatorEpoch,
+      wideField,
     };
   } finally {
     await db.close();
@@ -192,6 +208,8 @@ function runLogs(root, controlRoot, cwd, args) {
   return spawnSync(process.execPath, [BIN_PATH, 'ops', 'logs', ...args], {
     cwd,
     encoding: 'utf8',
+    // The complete page also contains the first log, scope and cursor.
+    maxBuffer: 2 * ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES,
     timeout: CLI_TIMEOUT_MS,
     env: {
       PATH: process.env.PATH,
@@ -235,17 +253,19 @@ function exactScope(attempt) {
 /**
  * @param {number} sequence
  * @param {'trace'|'debug'|'info'|'warn'|'error'} level
+ * @param {string} [detail]
  * @returns {Record<string, any>}
  */
-function logItem(sequence, level) {
+function logItem(sequence, level, detail) {
   return {
     sequence,
     acceptedAt: expect.any(Number),
     level,
-    message: `raw source log ${sequence}`,
+    message: sequence === 2 ? WIDE_MESSAGE : `raw source log ${sequence}`,
     fields: {
       sequence,
       credential: `unredacted-log-secret-${sequence}`,
+      ...(detail === undefined ? {} : { detail }),
     },
   };
 }
@@ -293,11 +313,12 @@ describe('source sensitive activity-log command', () => {
             cumulativePayloadBytes: expect.any(Number),
             lastSequence: 3,
           },
-          items: [logItem(1, 'info'), logItem(2, 'warn')],
+          items: [logItem(1, 'info'), logItem(2, 'warn', attempt.wideField)],
           nextCursor: expect.any(String),
         });
         expect(first.stdout).toContain('unredacted-log-secret-1');
         expect(first.stdout).not.toContain(FENCING_TOKEN);
+        expect(first.stdout).not.toContain('\u202e');
 
         const second = runLogs(root, controlRoot, authoredApp, [
           ...commonArguments,
@@ -319,6 +340,18 @@ describe('source sensitive activity-log command', () => {
           items: [logItem(3, 'error')],
           nextCursor: null,
         });
+        const human = runLogs(
+          root,
+          controlRoot,
+          authoredApp,
+          commonArguments.filter((argument) => argument !== '--json'),
+        );
+        expect(human.status).toBe(0);
+        expect(human.stdout).not.toContain('\u202e');
+        const wide = human.stdout.split('\n')[2].split('\t');
+        expect(JSON.parse(wide[3])).toBe(WIDE_MESSAGE);
+        expect(JSON.parse(wide[4]).detail).toBe(attempt.wideField);
+        expect(human.stdout).toContain(firstPage.nextCursor);
         expect(snapshotDirectory(controlRoot)).toEqual(durableBefore);
       } finally {
         rmSync(root, { recursive: true, force: true });

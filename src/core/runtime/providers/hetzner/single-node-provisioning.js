@@ -890,26 +890,6 @@ function ownershipLabelSelector(labels) {
 }
 
 /**
- * @param {any[]} observations - Provider observations.
- * @returns {any[]} - ID-deduplicated observations.
- */
-function deduplicateObservations(observations) {
-  const byId = new Map();
-  for (const observation of observations) {
-    if (
-      observation === null ||
-      typeof observation !== 'object' ||
-      Array.isArray(observation)
-    ) {
-      throw new TypeError('Hetzner provisioning inventory is invalid.');
-    }
-    const id = providerId(observation.id, 'hetznerProvisioning.inventory.id');
-    byId.set(id, observation);
-  }
-  return [...byId.values()];
-}
-
-/**
  * Inventory by both exact name and exact ownership labels, including a held
  * exact ID when available so drift cannot disappear between filters.
  * @param {string} role - Resource role.
@@ -943,20 +923,33 @@ async function inventory(role, resourceIntent, storedId, api) {
     if (!Array.isArray(reads[0]) || !Array.isArray(reads[1])) {
       throw new TypeError('invalid list');
     }
-    const observations = deduplicateObservations([
-      ...reads[0],
-      ...reads[1],
-      ...(reads[2] === null ? [] : [reads[2]]),
-    ]);
-    const classification = classifyHetznerOwnershipMatches({
+    // A later GET may have fresher spec fields, but it cannot erase a
+    // contradictory ID, name or reserved label from either list.
+    let classification = classifyHetznerOwnershipMatches({
       ownership,
       storedResourceId: storedId,
-      matches: observations.map((observation) => ({
-        id: observation.id,
-        name: observation.name,
-        labels: observation.labels,
-      })),
+      matches: [],
     });
+    let observations = [];
+    for (const batch of [
+      reads[0],
+      reads[1],
+      reads[2] === null ? [] : [reads[2]],
+    ]) {
+      if (batch.length === 0) continue;
+      classification = classifyHetznerOwnershipMatches({
+        ownership,
+        storedResourceId: storedId ?? classification.providerResourceId,
+        matches: batch.map((/** @type {any} */ { id, name, labels }) => ({
+          id,
+          name,
+          labels,
+        })),
+      });
+      if (classification.status !== 'exact')
+        return { classification, observations: [] };
+      observations = batch;
+    }
     return { classification, observations };
   } catch (error) {
     if (error instanceof HetznerProvisioningConflictError) throw error;
@@ -1086,7 +1079,9 @@ export async function reconcileHetznerPreparedCreateForDestroy(value) {
  */
 async function readback(role, id, api) {
   try {
-    return await api[ROLE_CONFIG[role].get](id);
+    const observed = await api[ROLE_CONFIG[role].get](id);
+    if (observed.id !== id) throw new Error('Unexpected resource ID.');
+    return observed;
   } catch {
     throw safeRoleError(
       'HETZNER_PROVISIONING_READBACK_FAILED',
@@ -1154,6 +1149,29 @@ function canonicalEqual(left, right) {
 }
 
 /**
+ * Apply the same reserved-label and name checks to individual GETs as to
+ * inventory. Operator labels are not part of the desired resource spec.
+ * @param {any} observed - Exact ID readback.
+ * @param {Readonly<Record<string, any>>} ownership - Durable ownership.
+ * @returns {boolean} - Whether this is the expected resource.
+ */
+function matchesOwnership(observed, ownership) {
+  try {
+    return (
+      classifyHetznerOwnershipMatches({
+        ownership,
+        storedResourceId: observed.id,
+        matches: [
+          { id: observed.id, name: observed.name, labels: observed.labels },
+        ],
+      }).status === 'exact'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * @param {any} observed - Firewall readback.
  * @param {Readonly<Record<string, any>>} resourceIntent - Intent.
  * @param {number|null} expectedServerId - Exact attached server, or none.
@@ -1173,8 +1191,7 @@ function verifyFirewall(observed, resourceIntent, expectedServerId) {
           },
         ];
   if (
-    observed.name !== resourceIntent.ownership.name ||
-    !canonicalEqual(observed.labels, resourceIntent.ownership.labels) ||
+    !matchesOwnership(observed, resourceIntent.ownership) ||
     !canonicalEqual(observed.rules, expected.rules)
   ) {
     throw safeRoleError(
@@ -1203,8 +1220,7 @@ function verifyFirewall(observed, resourceIntent, expectedServerId) {
 function verifyPrimaryIp(observed, resourceIntent, expectedAssigneeId) {
   const expected = resourceIntent.desiredSpec;
   if (
-    observed.name !== resourceIntent.ownership.name ||
-    !canonicalEqual(observed.labels, resourceIntent.ownership.labels) ||
+    !matchesOwnership(observed, resourceIntent.ownership) ||
     observed.type !== 'ipv4' ||
     observed.location?.id !== expected.location.id ||
     observed.location?.name !== expected.location.name ||
@@ -1260,8 +1276,7 @@ function verifyPrimaryIp(observed, resourceIntent, expectedAssigneeId) {
 function verifyServer(observed, resourceIntent, dependencies) {
   const expected = resourceIntent.desiredSpec;
   if (
-    observed.name !== resourceIntent.ownership.name ||
-    !canonicalEqual(observed.labels, resourceIntent.ownership.labels) ||
+    !matchesOwnership(observed, resourceIntent.ownership) ||
     observed.location?.id !== expected.location.id ||
     observed.location?.name !== expected.location.name ||
     observed.serverType?.id !== expected.serverType.id ||

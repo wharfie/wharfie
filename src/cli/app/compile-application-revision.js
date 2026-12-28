@@ -19,6 +19,7 @@ import { sha256Base64Url } from '../../core/runtime/content-id.js';
 import { cloneJsonObject } from '../../core/runtime/json-value.js';
 import { assertLogicalId } from '../../core/runtime/logical-id.js';
 import { build as esbuild } from '../../core/lib/esbuild.js';
+import { writeNativeSources } from './native-adapters.js';
 
 const compileApplicationRevisionMetaUrl =
   typeof import.meta.url === 'string' ? import.meta.url : '';
@@ -175,7 +176,7 @@ async function readStableHandleBytes(handle, size) {
  * @param {string} valuePath - Human-readable path label.
  * @returns {Promise<Buffer>} - Stable exact bytes.
  */
-async function readStableRegularFile(filePath, valuePath) {
+export async function readStableRegularFile(filePath, valuePath) {
   const noFollow =
     typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
   let handle;
@@ -295,16 +296,63 @@ async function describeFileTree(rootPath, options = {}) {
  * Build the exact top-level and caller-specific source exclusions shared by
  * source hashing and immutable snapshot creation.
  * @param {string} appDir - Application root.
- * @param {{ outputDir?: string, assetPaths?: string[] }} [options] - Exclusion inputs.
- * @returns {Set<string>} - Canonical app-relative paths.
+ * @param {{ outputDir?: string, operatorOutputDir?: string, assetPaths?: string[] }} [options] - Exclusion inputs.
+ * @returns {Promise<Set<string>>} - Canonical app-relative paths.
  */
-function createSourceExcludedPaths(appDir, options = {}) {
+async function createSourceExcludedPaths(appDir, options = {}) {
   const root = path.resolve(appDir);
   const excludedPaths = new Set(SOURCE_ALWAYS_EXCLUDED_PATHS);
-  const candidates = [
-    ...(typeof options.outputDir === 'string' ? [options.outputDir] : []),
-    ...(Array.isArray(options.assetPaths) ? options.assetPaths : []),
-  ];
+  const candidates = Array.isArray(options.assetPaths)
+    ? [...options.assetPaths]
+    : [];
+  const realRoot = await fsp.realpath(root);
+  for (const output of [options.outputDir, options.operatorOutputDir]) {
+    if (!output) continue;
+    // The walker sees names as stored on disk. Resolve both roots so case
+    // variants and aliases such as /var and /private/var name the same tree.
+    const destination = path.resolve(output);
+    let realOutput;
+    try {
+      realOutput = await fsp.realpath(destination);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT') {
+        throw error;
+      }
+      // The operator directory may not exist yet in the deployment pass.
+      candidates.push(destination);
+      continue;
+    }
+    if (!isWithin(realRoot, realOutput)) {
+      // An explicitly selected in-app link to an external output directory
+      // is generated state. Skip just that name, never traverse the link.
+      if (
+        isWithin(root, destination) &&
+        (await fsp.lstat(destination)).isSymbolicLink() &&
+        (await fsp.lstat(realOutput)).isDirectory()
+      ) {
+        candidates.push(destination);
+      }
+      continue;
+    }
+    const relative = path.relative(realRoot, realOutput);
+    // An alias above the app root is harmless. A link below it could turn
+    // a source directory into an exclusion, even under an ignored parent.
+    let directory = destination;
+    for (let depth = relative.split(path.sep).length; depth > 0; depth--) {
+      if (!(await fsp.lstat(directory)).isDirectory()) {
+        throw new TypeError(
+          'Package output inside the app must be a distinct, non-symbolic directory.',
+        );
+      }
+      directory = path.dirname(directory);
+    }
+    if (!relative || (await fsp.realpath(directory)) !== realRoot) {
+      throw new TypeError(
+        'Package output inside the app must be a distinct, non-symbolic directory.',
+      );
+    }
+    excludedPaths.add(toLogicalPath(relative));
+  }
 
   for (const candidate of candidates) {
     const absolutePath = path.resolve(candidate);
@@ -501,7 +549,7 @@ export function forEachJavaScriptAstChild(node, visit) {
  * @param {(node: Record<string, any>, parent: Record<string, any> | null) => void} visit - Node visitor.
  * @param {Record<string, any> | null} [parent] - Parent AST node.
  */
-function walkJavaScriptAst(node, visit, parent = null) {
+export function walkJavaScriptAst(node, visit, parent = null) {
   visit(node, parent);
   forEachJavaScriptAstChild(node, (child) =>
     walkJavaScriptAst(child, visit, node),
@@ -539,7 +587,7 @@ function addJavaScriptBinding(scope, name, kind = 'local') {
  * @param {string} name - Binding name.
  * @returns {{ kind: 'local'|'node-module-namespace'|'node-create-require'|'native-loader' } | undefined} - Nearest binding.
  */
-function resolveJavaScriptBinding(scope, name) {
+export function resolveJavaScriptBinding(scope, name) {
   /** @type {JavaScriptScope | null} */
   let current = scope;
   for (; current; current = current.parent) {
@@ -621,7 +669,7 @@ const JAVASCRIPT_BLOCK_SCOPE_NODE_TYPES = new Set([
  * @param {Record<string, any>} ast - Babel file AST.
  * @returns {{ scopeByNode: WeakMap<Record<string, any>, JavaScriptScope>, rootScope: JavaScriptScope }} - Scope index.
  */
-function indexJavaScriptScopes(ast) {
+export function indexJavaScriptScopes(ast) {
   const rootScope = createJavaScriptScope(null, 'program');
   const scopeByNode = new WeakMap();
 
@@ -1363,12 +1411,12 @@ export function getTargetIndependentAppContract(manifest) {
 
 /**
  * @param {string} appDir - Application root.
- * @param {{ outputDir?: string, assetPaths?: string[] }} [options] - Exclusions represented by other revision inputs.
+ * @param {{ outputDir?: string, operatorOutputDir?: string, assetPaths?: string[] }} [options] - Exclusions represented by other revision inputs.
  * @returns {Promise<{ format: string, digest: Sha256Digest }>} - Source lock descriptor.
  */
 export async function createSourceTreeInput(appDir, options = {}) {
   const root = path.resolve(appDir);
-  const excludedPaths = createSourceExcludedPaths(root, options);
+  const excludedPaths = await createSourceExcludedPaths(root, options);
 
   const files = await describeFileTree(root, { excludedPaths });
   return {
@@ -1676,7 +1724,7 @@ function hasSameDigest(left, right) {
  * Prepare one immutable source/asset snapshot and derive its logical revision.
  * Both packaging and durable source execution must consume the returned paths,
  * never the mutable authored tree used to create them.
- * @param {{ appDir: string, manifest: unknown, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string, trustInstalledRuntimeGraph?: boolean }} options - Revision preparation inputs. The trusted graph escape is reserved for Wharfie's installed-package self-host build.
+ * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, operatorOutputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string, trustInstalledRuntimeGraph?: boolean }} options - Revision preparation inputs. The trusted graph escape is reserved for Wharfie's installed-package self-host build.
  * @returns {Promise<PreparedApplicationRevision>} - Sealed snapshot handle.
  */
 export async function prepareApplicationRevision(options) {
@@ -1684,8 +1732,9 @@ export async function prepareApplicationRevision(options) {
   const manifest = validateAppManifest(options.manifest);
   const contract = getTargetIndependentAppContract(manifest);
   const authoredAssets = options.assets || {};
-  const excludedPaths = createSourceExcludedPaths(authoredAppDir, {
+  const excludedPaths = await createSourceExcludedPaths(authoredAppDir, {
     outputDir: options.outputDir,
+    operatorOutputDir: options.operatorOutputDir,
     assetPaths: Object.values(authoredAssets),
   });
   assertEntrypointsIncluded(manifest, excludedPaths);
@@ -1717,7 +1766,11 @@ export async function prepareApplicationRevision(options) {
   const snapshotAppDir = path.join(snapshotRoot, 'app');
 
   try {
-    await copyBehaviorTree(authoredAppDir, snapshotAppDir, excludedPaths);
+    if (options.native) {
+      await writeNativeSources(snapshotAppDir, options.native);
+    } else {
+      await copyBehaviorTree(authoredAppDir, snapshotAppDir, excludedPaths);
+    }
     const snapshotAssets = await snapshotBehaviorAssets(
       authoredAssets,
       snapshotRoot,
@@ -1726,7 +1779,9 @@ export async function prepareApplicationRevision(options) {
     const authoredLockPath =
       typeof options.dependencyLockPath === 'string'
         ? path.resolve(options.dependencyLockPath)
-        : await findDependencyLockPath(authoredAppDir);
+        : options.native
+          ? undefined
+          : await findDependencyLockPath(authoredAppDir);
     const snapshotLockPath = path.join(snapshotRoot, 'package-lock.json');
     if (authoredLockPath) {
       await fsp.writeFile(
@@ -1819,7 +1874,7 @@ export async function prepareApplicationRevision(options) {
  * Compile a revision for inspection without leaking its temporary source
  * snapshot. Callers that execute or package behavior must use
  * prepareApplicationRevision instead.
- * @param {{ appDir: string, manifest: unknown, outputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string }} options - Revision compilation inputs.
+ * @param {{ appDir: string, manifest: unknown, native?: import('./native-inputs.js').NativeInputs, outputDir?: string, operatorOutputDir?: string, assets?: Record<string, string>, dependencyLockPath?: string, runtimeRoot?: string }} options - Revision compilation inputs.
  * @returns {Promise<import('../../core/runtime/application-revision.js').ApplicationRevision>} - Immutable logical revision.
  */
 export async function compileApplicationRevision(options) {

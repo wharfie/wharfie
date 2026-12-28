@@ -83,6 +83,169 @@ const SYSTEMD_STATUS_PROPERTIES = Object.freeze({
 });
 
 /**
+ * A Type=exec process may be running before it publishes its first STARTING
+ * record. A killed predecessor can also leave a lifecycle and resident claim
+ * behind. The guest must prove that exact claim abandoned independently of
+ * the unit's current PID. This is permission to try recovery, not to switch.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Local ownership observation.
+ * @param {Readonly<Record<string, any>>} source - Selected source identity.
+ * @returns {boolean} - Whether a guarded rollback can await startup.
+ */
+export function isPreLifecycleSource(systemd, runtime, source) {
+  if (runtime !== null) {
+    if (
+      runtime?.artifactId !== source.artifactId ||
+      runtime.revisionId !== source.revisionId ||
+      !Number.isSafeInteger(runtime.generation) ||
+      runtime.generation < 1 ||
+      runtime.session !== 'absent' ||
+      runtime.processId !== undefined
+    )
+      return false;
+    const clean =
+      runtime.status === 'STOPPED' &&
+      runtime.currentOwner === false &&
+      runtime.ownerKind === undefined &&
+      runtime.ownerGeneration === undefined &&
+      runtime.absentResidentOwner === undefined;
+    const abandoned =
+      ['STARTING', 'READY', 'STOPPING'].includes(runtime.status) &&
+      runtime.currentOwner === true &&
+      runtime.ownerKind === 'resident' &&
+      Number.isSafeInteger(runtime.ownerGeneration) &&
+      runtime.ownerGeneration > 0 &&
+      runtime.absentResidentOwner === true;
+    if (!clean && !abandoned) return false;
+  }
+  if (systemd?.activeState === 'active')
+    return (
+      systemd.subState === 'running' &&
+      systemd.result === 'success' &&
+      systemd.execMainStatus === 0 &&
+      Number.isSafeInteger(systemd.mainPid) &&
+      systemd.mainPid > 0
+    );
+  return (
+    systemd?.mainPid === 0 &&
+    ((systemd.activeState === 'activating' &&
+      ['auto-restart', 'auto-restart-queued'].includes(systemd.subState)) ||
+      (systemd.activeState === 'inactive' && systemd.subState === 'dead') ||
+      (systemd.activeState === 'failed' && systemd.subState === 'failed'))
+  );
+}
+
+/**
+ * An enabled unit can run again after reboot while the rollback still
+ * fences startup. This only permits a locked stop preflight: a live or
+ * uncertain owner is never evidence of a pre-lifecycle restart.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
+ * @param {Readonly<Record<string, any>>} source - Durable transition source.
+ * @returns {boolean} - Whether the manager and owner allow stop preflight.
+ */
+export function canStopRestartedRollbackUnit(systemd, runtime, source) {
+  return (
+    ['active', 'activating', 'failed'].includes(systemd?.activeState) &&
+    systemd.loadState === 'loaded' &&
+    systemd.unitFileState === 'enabled' &&
+    systemd.needDaemonReload === false &&
+    systemd.dropInPaths === '' &&
+    isPreLifecycleSource(systemd, runtime, source)
+  );
+}
+
+/**
+ * Older sources could still start while QUIESCING. Only a fully ready,
+ * selected B can qualify for a graceful stop, never a partial startup.
+ * @param {string} phase - Pending target-only rollback phase.
+ * @param {Readonly<Record<string, any>>} systemd - Managed unit.
+ * @param {Readonly<Record<string, any>> | null} runtime - Observed resident.
+ * @param {Readonly<Record<string, any>>} source - Original B.
+ * @returns {boolean} - Whether to check the exact live owner and authority.
+ */
+export function canStopReadyRollbackSource(phase, systemd, runtime, source) {
+  return (
+    phase === 'QUIESCING' &&
+    systemd?.loadState === 'loaded' &&
+    systemd.unitFileState === 'enabled' &&
+    systemd.needDaemonReload === false &&
+    systemd.dropInPaths === '' &&
+    runtime?.status === 'READY' &&
+    Number.isSafeInteger(runtime.generation) &&
+    runtime.generation > 0 &&
+    Number.isSafeInteger(runtime.ownerGeneration) &&
+    runtime.ownerGeneration > 0 &&
+    runtime.absentResidentOwner === undefined &&
+    isRunningRollbackResident(systemd, runtime, source)
+  );
+}
+
+/**
+ * Target-only rollback intent records a previously stopped source. A replay
+ * must prove the unit and that source's session are stopped before selection.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
+ * @param {Readonly<Record<string, any>>} source - Durable transition source.
+ * @returns {boolean} - Whether a selection may proceed to the remaining fences.
+ */
+export function isStoppedRollbackSource(systemd, runtime, source) {
+  return (
+    systemd?.activeState === 'inactive' &&
+    systemd.result !== 'failed' &&
+    systemd.loadState === 'loaded' &&
+    systemd.unitFileState === 'enabled' &&
+    systemd.needDaemonReload === false &&
+    systemd.dropInPaths === '' &&
+    isPreLifecycleSource(systemd, runtime, source)
+  );
+}
+
+/**
+ * ACTIVATING can mean that the first start has not run, that the target
+ * exited, or that its response was lost. Only a live target with a matching
+ * resident PID may bypass the stopped-owner proof. Never start over a PID.
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Current session observation.
+ * @param {Readonly<Record<string, any>>} source - Original rollback source.
+ * @param {Readonly<Record<string, any>>} target - Selected rollback target.
+ * @returns {boolean} - Whether the session evidence allows activation recovery.
+ */
+export function canResumeRollbackActivation(systemd, runtime, source, target) {
+  if (systemd?.mainPid === 0)
+    return (
+      isPreLifecycleSource(systemd, runtime, source) ||
+      isPreLifecycleSource(systemd, runtime, target)
+    );
+  return isRunningRollbackResident(systemd, runtime, target);
+}
+
+/**
+ * @param {Readonly<Record<string, any>>} systemd - Unit observation.
+ * @param {Readonly<Record<string, any>> | null} runtime - Resident observation.
+ * @param {Readonly<Record<string, any>>} release - Expected running release.
+ * @returns {boolean} - Whether this resident owns the running unit's PID.
+ */
+function isRunningRollbackResident(systemd, runtime, release) {
+  return (
+    systemd?.activeState === 'active' &&
+    systemd.subState === 'running' &&
+    systemd.result === 'success' &&
+    systemd.execMainStatus === 0 &&
+    Number.isSafeInteger(systemd.mainPid) &&
+    systemd.mainPid > 0 &&
+    !!runtime &&
+    runtime.artifactId === release.artifactId &&
+    runtime.revisionId === release.revisionId &&
+    ['STARTING', 'READY'].includes(runtime.status) &&
+    runtime.session === 'active' &&
+    runtime.ownerKind === 'resident' &&
+    runtime.currentOwner === true &&
+    runtime.processId === systemd.mainPid
+  );
+}
+
+/**
  * @param {Record<string, any>} value - Object to inspect.
  * @param {Set<string>} keys - Exact supported keys.
  * @param {string} label - Boundary label.
@@ -348,7 +511,22 @@ export function validateSystemdUserServiceInstallation(
   label = 'systemd user service installation',
 ) {
   const installation = cloneJsonObject(value, label);
-  assertExactKeys(installation, INSTALLATION_KEYS, label);
+  const restoring = Object.hasOwn(installation, 'pausedRestore');
+  assertExactKeys(
+    installation,
+    restoring
+      ? new Set([...INSTALLATION_KEYS, 'pausedRestore'])
+      : INSTALLATION_KEYS,
+    label,
+  );
+  if (
+    restoring &&
+    (installation.state !== 'installed' ||
+      typeof installation.pausedRestore !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(installation.pausedRestore))
+  ) {
+    throw new TypeError(`${label}.pausedRestore is invalid.`);
+  }
   if (installation.schemaVersion !== SYSTEMD_USER_SERVICE_SCHEMA_VERSION) {
     throw new TypeError(`${label}.schemaVersion must be 1.`);
   }
@@ -437,11 +615,12 @@ export function validateSystemdUserServiceInstallation(
     previous,
     installedAt,
     updatedAt,
+    ...(restoring ? { pausedRestore: installation.pausedRestore } : {}),
   });
 }
 
 /**
- * @param {{layout: unknown, uid: number, current: unknown, previous?: unknown, state?: 'installed'|'uninstalled', installedAt: number, updatedAt: number}} input - Installation fields.
+ * @param {{layout: unknown, uid: number, current: unknown, previous?: unknown, state?: 'installed'|'uninstalled', installedAt: number, updatedAt: number, pausedRestore?: string}} input - Installation fields.
  * @returns {Readonly<Record<string, any>>} - Strict installation record.
  */
 export function createSystemdUserServiceInstallation(input) {
@@ -456,6 +635,7 @@ export function createSystemdUserServiceInstallation(input) {
     layout,
     current: input.current,
     previous: input.previous ?? null,
+    ...(input.pausedRestore ? { pausedRestore: input.pausedRestore } : {}),
     installedAt: input.installedAt,
     updatedAt: input.updatedAt,
   });

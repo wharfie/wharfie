@@ -1,10 +1,17 @@
 import { assertLocalApplicationActivationTransitionId } from '../lib/db/tables/local-application-activation.js';
 import { cloneBoundedJsonObject } from './json-value.js';
 import {
+  canResumeRollbackActivation,
+  canStopReadyRollbackSource,
+  canStopRestartedRollbackUnit,
+  isStoppedRollbackSource,
+} from './services/systemd-user-service.js';
+import {
   assertConvergeResult,
   assertRemoteDigest,
   decodeRemoteArtifactEntry,
   getSingleNodeRemoteArtifactPaths,
+  validateSingleNodeRemoteRollbackStart,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from './single-node-remote-activation.js';
@@ -43,15 +50,75 @@ function matches(actual, desired) {
 }
 
 /**
+ * At QUIESCENT the durable selection still names B. Its retained wrapper
+ * independently verifies the physical selector and both immutable records.
+ * Only the selector-first ordering can explain a temporary mismatch.
+ * @param {Document} status - Locked status from the retained wrapper.
+ * @param {Document} source - Original B.
+ * @param {Document} target - Retained A.
+ * @returns {boolean} - Whether to dispatch a locked stop preflight.
+ */
+function hasRestartedRollbackProjection(status, source, target) {
+  const {
+    activation,
+    retainedTransition,
+    wiring,
+    integrity,
+    installation,
+    persistence,
+  } = status;
+  const step = retainedTransition.publication;
+  const quiescent = activation.phase === 'QUIESCENT';
+  if (
+    quiescent
+      ? !['source', 'selector', 'receipt'].includes(step)
+      : step !== undefined
+  )
+    return false;
+  const partial = quiescent && step !== 'source';
+  const split = step === 'selector';
+  const reversed = activation.phase === 'SELECTED' || step === 'receipt';
+  const current = reversed ? target : source;
+  const previous = reversed ? source : target;
+  return (
+    wiring?.state === (split ? 'conflicting' : 'managed') &&
+    wiring.selection === (split ? 'conflicting' : 'managed') &&
+    wiring.unitFile === 'managed' &&
+    wiring.effectiveUnit === 'managed' &&
+    wiring.cleanupPending === false &&
+    persistence?.bootEnabled === true &&
+    persistence.linger === true &&
+    persistence.unitEnabled === true &&
+    (partial
+      ? integrity?.status === 'invalid'
+      : integrity?.status === 'verified' && matches(integrity, current)) &&
+    installation?.state === 'installed' &&
+    installation.activeArtifactId === current.artifact.artifactId &&
+    installation.activeRevisionId === current.artifact.revisionId &&
+    installation.previousArtifactId === previous.artifact.artifactId &&
+    installation.previousRevisionId === previous.artifact.revisionId
+  );
+}
+
+/**
  * Bind the observation to both releases. Liveness is separate: a killed resident
  * makes the convergence decision conflict without changing either release.
  * @param {Document} status - Pinned guest observation.
  * @param {Document} current - Expected active release.
  * @param {Document} previous - Expected rollback candidate.
  * @param {Document} invocation - Verified wrapper used for the observation.
+ * @param {'disabled'|'await-start'} [repair] - Preflight only, before guarded repair.
  */
-function assertPair(status, current, previous, invocation) {
-  validateSingleNodeRemoteServiceIdentity(status, current, invocation);
+function assertPair(status, current, previous, invocation, repair) {
+  if (repair === 'await-start')
+    validateSingleNodeRemoteRollbackStart(status, current, invocation);
+  else
+    validateSingleNodeRemoteServiceIdentity(
+      status,
+      current,
+      invocation,
+      repair === 'disabled',
+    );
   if (
     status.activation.action !== null ||
     status.retainedTransition?.pending !== null ||
@@ -217,14 +284,26 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
 
   /** @param {Document} status - Guest observation with the target selected. */
   function confirmTarget(status) {
+    const repairDisabled = settled && !options.verifyOnly && status === before;
     if (settled && status.retainedTransition?.last !== requestId) {
       // A later refused or restored update records its own guest transition,
       // and may replace the guest's rollback slot, but still selects this
       // release. Recovery repairs that selection and never changes it.
-      validateSingleNodeRemoteServiceIdentity(status, target);
+      validateSingleNodeRemoteServiceIdentity(
+        status,
+        target,
+        target,
+        repairDisabled,
+      );
       return;
     }
-    assertPair(status, target, source, target);
+    assertPair(
+      status,
+      target,
+      source,
+      target,
+      repairDisabled ? 'disabled' : undefined,
+    );
     if (
       status.retainedTransition?.last !== requestId ||
       status.activation.lastOutcome !== 'target-active'
@@ -303,6 +382,64 @@ export async function inspectRetainedRollback(journal, run, options = {}) {
     ) {
       throw new Error('Remote transition conflicts with pending rollback.');
     }
+    // A target-only retry must not consume a generic conflict as permission
+    // to leave B. Once ACTIVATING, A may already be live after a lost reply.
+    if (before.retainedTransition.retryTarget === true) {
+      const activating = before.activation.phase === 'ACTIVATING';
+      const selected =
+        activating || before.activation.phase === 'SELECTED' ? target : source;
+      // Older B could also publish READY before the QUIESCENT barrier.
+      // Never dispatch its graceful stop on a generic conflict.
+      const readySource =
+        before.retainedTransition.readySource === true &&
+        proof.disposition === 'authorized' &&
+        before.drainGeneration?.residentHealth === 'healthy' &&
+        canStopReadyRollbackSource(
+          before.activation.phase,
+          before.systemd,
+          before.runtime,
+          source.artifact,
+        );
+      const restarted =
+        !activating &&
+        (readySource ||
+          canStopRestartedRollbackUnit(
+            before.systemd,
+            before.runtime,
+            source.artifact,
+          )) &&
+        hasRestartedRollbackProjection(before, source, target);
+      if (
+        paused ||
+        (before.admission.revisionId !== null &&
+          before.admission.revisionId !== target.artifact.revisionId) ||
+        !matches(before.activation.desired, target) ||
+        !matches(before.activation.selected, selected) ||
+        !(activating
+          ? canResumeRollbackActivation(
+              before.systemd,
+              before.runtime,
+              source.artifact,
+              target.artifact,
+            )
+          : restarted ||
+            isStoppedRollbackSource(
+              before.systemd,
+              before.runtime,
+              source.artifact,
+            ))
+      )
+        throw new Error('Cannot verify the source of the pending rollback.');
+    }
+  } else if (
+    before.retainedTransition?.awaitingStart === true &&
+    before.retainedTransition.last !== requestId
+  ) {
+    // The guest verified both immutable releases and isolated this single
+    // conflict. A controller crash before dispatch leaves the same next ID.
+    if (!neverBegan(before))
+      throw new Error('Guest selection changed since rollback was requested.');
+    assertPair(before, source, target, target, 'await-start');
   } else if (
     transition &&
     neverBegan(before) &&

@@ -1,10 +1,13 @@
 # Wharfie Application Structure Guide
 
 This guide follows the development checkout. The published v0.0.17 preview
-rejects `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
+rejects `mcp`, `webhooks`, `uncertainty`, `timeoutMs`, `timeZone`, `runAtLogin` and
 `overlap: 'coalesce'` in a manifest, and doesn't provide `runtime.helpers`.
 
-A Wharfie application is a normal TypeScript or JavaScript CLI plus a small
+For Rust, start with the [Rust SDK](rust-applications.md). For other compiled
+programs or mixed applications, see [native applications](native-applications.md).
+
+A TypeScript or JavaScript application is an ordinary CLI plus a small
 `wharfie.app.js` manifest. Wharfie does not impose a generated project tree.
 Inside an ESM npm project where `@wharfie/wharfie` is installed, the smallest
 application-specific surface is two files:
@@ -50,7 +53,7 @@ behavior:
 - shorthand activity entries use only `path`, `export`, `uncertainty`, and
   `externalPackages`; `defineApp()` expands them into the full Node entrypoint
   shape; and
-- `workflows`, `schedules`, and `targets` keep the same strict data contracts as
+- `workflows`, `schedules`, `webhooks`, `mcp`, and `targets` keep the same strict data contracts as
   the expanded manifest. `activityModule` requires a nonempty `activities` map,
   but it remains valid when every declared activity supplies its own `path`.
 
@@ -121,7 +124,7 @@ export default {
 
 `schemaVersion`, `app`, and `cli` are required in the expanded v4 object;
 the compact `defineApp({ id, main })` form supplies them mechanically.
-`activities`, `workflows`, `schedules`, `webhooks`, and `targets` are optional,
+`activities`, `workflows`, `schedules`, `webhooks`, `mcp`, and `targets` are optional,
 although every declared map and the packaging target list must be nonempty.
 All entrypoints currently use
 `{ kind: 'node', path, export }`; both `path` and the named `export` are
@@ -271,6 +274,11 @@ with the JSON body as input. The resident serves only explicitly enabled routes.
 See [Start a workflow with a webhook](./workflow-webhooks.md) for authentication,
 HTTPS, and retry semantics.
 
+`mcp.tools` selects which activities and workflows a local Model Context
+Protocol client can call. The tool names, descriptions, input schemas and
+targets are part of the application revision. See
+[Serve local MCP tools](cli-reference.md#serve-local-mcp-tools) for a runnable example.
+
 The schema does not accept application- or activity-level `resources`; those
 are unknown fields. A property named `resources` inside caller metadata remains
 ordinary cloned JSON and does not request injection. Managed effects are a
@@ -369,6 +377,9 @@ the [workflow step budget](cli-reference.md#limit-one-workflow-activity).
 An interrupted helper can already have made external writes. Check the
 destination under exclusion before deciding what may run next. A helper does
 not supply a managed-effect receipt or retry permission.
+
+A program can also be the whole activity, with its own logs, result and
+cancellation. See the [native activity protocol](native-activity-protocol.md).
 
 ### Build and run
 

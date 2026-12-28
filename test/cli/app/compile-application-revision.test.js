@@ -10,6 +10,7 @@ import {
   compileApplicationRevision,
   createBehaviorAssetInputs,
   createDependencyLockInput,
+  createSourceTreeInput,
   getTargetIndependentAppContract,
   prepareApplicationRevision,
 } from '../../../src/cli/app/compile-application-revision.js';
@@ -403,6 +404,88 @@ export function greet(input) {
     await expect(
       compileApplicationRevision({ appDir, manifest, runtimeRoot }),
     ).rejects.toThrow(/excluded from immutable application revisions/i);
+  });
+
+  it('excludes the physical output directory through parent and case aliases in both passes', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const alias = await makeDirectory('wharfie-output-alias-');
+    const parent = path.join(alias, 'parent');
+    await fsp.symlink(path.dirname(appDir), parent, 'dir');
+    const options = { appDir, manifest: makeManifest(), runtimeRoot };
+    const baseline = await compileApplicationRevision(options);
+    const actual = path.join(appDir, 'Build');
+    await fsp.mkdir(actual);
+    await fsp.writeFile(path.join(actual, 'previous'), 'previous artifact');
+    const caseInsensitive = await fsp.stat(path.join(appDir, 'build')).then(
+      () => true,
+      () => false,
+    );
+    const outputDir = path.join(
+      parent,
+      path.basename(appDir),
+      caseInsensitive ? 'build' : 'Build',
+    );
+    const deployment = await prepareApplicationRevision({
+      ...options,
+      outputDir: alias,
+      operatorOutputDir: outputDir,
+    });
+    try {
+      expect(deployment.revision).toEqual(baseline);
+      expect(await fsp.readdir(deployment.appDir)).not.toContain('Build');
+    } finally {
+      await deployment.cleanup();
+    }
+    expect(await compileApplicationRevision({ ...options, outputDir })).toEqual(
+      baseline,
+    );
+    expect(await createSourceTreeInput(appDir, { outputDir })).toEqual(
+      baseline.inputs.source,
+    );
+    if (!caseInsensitive) {
+      await fsp.mkdir(path.join(appDir, 'build'));
+      await fsp.writeFile(path.join(appDir, 'build', 'source.js'), 'void 0;');
+      expect(await createSourceTreeInput(appDir, { outputDir })).not.toEqual(
+        baseline.inputs.source,
+      );
+    }
+  });
+
+  it('excludes only the selected output link to an external directory', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const options = { appDir, runtimeRoot, manifest: makeManifest() };
+    const baseline = await compileApplicationRevision(options);
+    const external = await makeDirectory('wharfie-output-external-');
+    await fsp.writeFile(path.join(external, 'previous'), 'prior artifact');
+    const outputDir = path.join(appDir, 'out');
+    await fsp.symlink(external, outputDir, 'dir');
+    expect(await compileApplicationRevision({ ...options, outputDir })).toEqual(
+      baseline,
+    );
+    expect(
+      await compileApplicationRevision({
+        ...options,
+        operatorOutputDir: outputDir,
+      }),
+    ).toEqual(baseline);
+    await fsp.symlink(external, path.join(appDir, 'other'), 'dir');
+    await expect(
+      compileApplicationRevision({ ...options, outputDir }),
+    ).rejects.toThrow(/'other' must not be a symbolic link/);
+  });
+
+  it('refuses to exclude the app root or follow an output link into source', async () => {
+    const appDir = await makeAppFixture();
+    const link = path.join(appDir, 'dist');
+    await fsp.symlink('src', link, 'dir');
+    await fsp.mkdir(path.join(appDir, 'src', 'nested'));
+    for (const outputDir of [appDir, link, path.join(link, 'nested')]) {
+      await expect(
+        createSourceTreeInput(appDir, { outputDir }),
+      ).rejects.toThrow(/distinct, non-symbolic directory/);
+    }
   });
 
   it('keeps target and output changes out while fencing source changes', async () => {

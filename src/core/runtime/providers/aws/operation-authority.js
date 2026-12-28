@@ -6,6 +6,11 @@ import {
   createAwsProviderScope,
   validateProviderScope,
 } from '../../deployment-provider-scope.js';
+import { classifyAwsLaunchRejection } from './launch-rejection.js';
+import {
+  AwsInstanceNotFoundError,
+  isAwsInstanceNotFound,
+} from './instance-not-found.js';
 
 export const AWS_SINGLE_NODE_OPERATION_AUTHORITY_SCHEMA_VERSION = 1;
 export const AWS_SINGLE_NODE_OPERATION_AUTHORITY_KIND =
@@ -374,7 +379,25 @@ export function createAwsSingleNodeOperationAuthorityFactory(dependencies) {
         assertOpen();
         try {
           return await Reflect.apply(ec2[method], undefined, [request]);
-        } catch {
+        } catch (error) {
+          if (
+            method === 'describeInstances' &&
+            isAwsInstanceNotFound(error) &&
+            isPlainObject(request)
+          ) {
+            const ids = Object.getOwnPropertyDescriptor(
+              request,
+              'InstanceIds',
+            )?.value;
+            if (
+              Reflect.ownKeys(request).length === 1 &&
+              Array.isArray(ids) &&
+              ids.length === 1
+            ) {
+              await resolveScope();
+              throw new AwsInstanceNotFoundError();
+            }
+          }
           throw new AwsSingleNodeOperationReadError(method);
         }
       }
@@ -389,7 +412,11 @@ export function createAwsSingleNodeOperationAuthorityFactory(dependencies) {
         assertOpen();
         try {
           return await Reflect.apply(ec2[method], undefined, [request]);
-        } catch {
+        } catch (error) {
+          if (method === 'runInstances') {
+            const refusal = classifyAwsLaunchRejection(error);
+            if (refusal !== null) throw refusal;
+          }
           throw new AwsSingleNodeOperationMutationError(method);
         }
       }

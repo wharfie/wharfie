@@ -5,6 +5,12 @@ import path from 'node:path';
 import { validateProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
 import { createAwsSingleNodeReadAuthority } from '../src/core/runtime/providers/aws/authority.js';
 import { getAwsSingleNodeDeploymentInventoryFilters } from '../src/core/runtime/providers/aws/ownership.js';
+import { createAwsSingleNodeRunInstancesClientToken } from '../src/core/runtime/providers/aws/resource-identity.js';
+import {
+  AWS_UNTRACKED_ID_LIMIT,
+  createAwsSingleNodeRootInventory,
+  isAwsSingleNodeUnrelatedDataDisk,
+} from '../src/core/runtime/providers/aws/single-node-inventory.js';
 import {
   HetznerApiError,
   createHetznerStatusApiClient,
@@ -113,9 +119,10 @@ function records(value) {
  * @param {Record<string, Function>} api
  * @param {(typeof AWS_ROLES)[number]} role
  * @param {ReadonlyArray<Readonly<{Name: string, Values: readonly string[]}>>} filters
+ * @param {(item: Record<string, any>, filter: Readonly<{Name: string, Values: readonly string[]}>) => void} observe
  * @returns {Promise<Record<string, any>[]>}
  */
-async function awsRecords(api, role, filters) {
+async function awsRecords(api, role, filters, observe) {
   /** @type {Record<string, any>[]} */
   const result = [];
   const tokens = new Set();
@@ -130,7 +137,25 @@ async function awsRecords(api, role, filters) {
         ...(nextToken === undefined ? {} : { NextToken: nextToken }),
       }),
     );
-    const outer = records(response[role.collection]);
+    // Save usable constraints before validating the rest of the page. A
+    // malformed sibling or continuation must not erase a one-off mapping.
+    const raw = response[role.collection];
+    if (Array.isArray(raw)) {
+      let invalid = false;
+      for (const entry of raw) {
+        const items = role.role === 'instance' ? entry?.Instances : [entry];
+        if (!Array.isArray(items)) continue;
+        for (const item of items) {
+          try {
+            observe(object(item), filters[0]);
+          } catch {
+            invalid = true;
+          }
+        }
+      }
+      if (invalid) throw new AuditError();
+    }
+    const outer = records(raw);
     outerCount += outer.length;
     if (outerCount > MAX_RECORDS) throw new AuditError();
     const items =
@@ -166,13 +191,43 @@ async function awsRecords(api, role, filters) {
   throw new AuditError('provider-pagination-limit');
 }
 
+/**
+ * Audit discoveries can only add exact reads, never authorize a mutation.
+ * The final slot means the list may be incomplete, even on a later retry.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function checkedAwsSearchIds(value) {
+  if (
+    !Array.isArray(value) ||
+    !value.length ||
+    value.length > AWS_UNTRACKED_ID_LIMIT ||
+    value.some(
+      (id, i) =>
+        typeof id !== 'string' ||
+        !/^(i|vol)-[0-9a-f]{8,32}$/u.test(id) ||
+        (i > 0 && id <= value[i - 1]),
+    )
+  )
+    throw new AuditError();
+  return [...value];
+}
+
 /** @param {Record<string, any>} journal @param {string} role @returns {string|number|null} */
-function resourceId(journal, role) {
-  return (
-    journal.resources.find(
-      (/** @type {Record<string, any>} */ entry) => entry.role === role,
-    )?.providerResourceId ?? null
+export function cleanupResourceId(journal, role) {
+  const resource = journal.resources.find(
+    (/** @type {Record<string, any>} */ entry) => entry.role === role,
   );
+  if (resource) return resource.providerResourceId;
+  if (journal.providerIntent.provider !== 'aws') return null;
+  // A partial launch observation is not deletion authority, but its ID
+  // still needs an independent read even if the tags have disappeared.
+  const observed = journal.mutationAttempts.find(
+    (/** @type {Record<string, any>} */ entry) => entry.role === 'rootVolume',
+  )?.observedCompute;
+  if (role === 'instance') return observed?.instanceId ?? null;
+  if (role === 'rootVolume') return observed?.rootVolumeId ?? null;
+  return null;
 }
 
 /** @param {Record<string, any>} report @returns {Record<string, any>} */
@@ -209,6 +264,7 @@ async function auditAws(journal, report, ports) {
       if (expired) await authority.close();
     })
     .catch(() => {});
+  /** @type {Record<string, any>} */
   let authority;
   try {
     authority = await bounded(opening, ports.timeoutMs);
@@ -233,19 +289,109 @@ async function auditAws(journal, report, ports) {
     const filters = getAwsSingleNodeDeploymentInventoryFilters(
       journal.deploymentInstanceId,
     );
-    const checks = AWS_ROLES.flatMap((role, index) => {
-      const id = resourceId(journal, role.role);
+    const instanceId = cleanupResourceId(journal, 'instance');
+    const token = createAwsSingleNodeRunInstancesClientToken(
+      journal.providerIntent.intent,
+    );
+    // A saturated journal may have omitted other IDs. Untracked resources
+    // belong in the inventory, never in the owned resource slots.
+    const rootId = cleanupResourceId(journal, 'rootVolume');
+    const known = new Set([instanceId, rootId]);
+    const search = new Set(/** @type {string[]} */ (report.awsSearchIds ?? []));
+    if (search.size >= AWS_UNTRACKED_ID_LIMIT) throw new AuditError();
+    const spec = journal.providerIntent.intent.plan.providerSpec;
+    const rootDevice = spec.image.rootDeviceName;
+    const roots = createAwsSingleNodeRootInventory(rootDevice, MAX_RECORDS);
+    let invalidId = false;
+    /** @param {unknown} id @param {RegExp} pattern */
+    function remember(id, pattern) {
+      // Finish collecting the page before rejecting it: a later mapping
+      // on this same instance may be the last observation of a root ID.
+      if (typeof id !== 'string' || !pattern.test(id)) {
+        invalidId = true;
+        return;
+      }
+      if (known.has(id) || search.has(id)) return;
+      if (search.size < AWS_UNTRACKED_ID_LIMIT) {
+        search.add(id);
+        report.awsSearchIds = [...search].sort();
+      }
+      if (search.size >= AWS_UNTRACKED_ID_LIMIT) throw new AuditError();
+    }
+    /** @param {(typeof AWS_ROLES)[number]} role @param {number} index */
+    function checks(role, index) {
+      const id = cleanupResourceId(journal, role.role);
+      const ids = [...search];
+      const instances = ids.filter((value) => value.startsWith('i-'));
+      const disks = ids.filter((value) => value.startsWith('vol-'));
+      const attachments = new Set(instances);
+      if (instanceId !== null) attachments.add(String(instanceId));
+      /** @param {Record<string, any>} item @param {Readonly<{Name: string, Values: readonly string[]}>} filter */
+      function observe(item, filter) {
+        if (role.role === 'instance') {
+          remember(item.InstanceId, role.pattern);
+          roots.observe(item, (id) => remember(id, AWS_ROLES[1].pattern));
+          if (item.BlockDeviceMappings !== undefined)
+            records(item.BlockDeviceMappings);
+        } else if (role.role === 'rootVolume') {
+          if (
+            filter.Name === 'attachment.instance-id' &&
+            isAwsSingleNodeUnrelatedDataDisk(item, {
+              instanceIds: filter.Values,
+              rootDeviceName: rootDevice,
+              reportedRoots: roots.reportedRoots,
+              availabilityZone: spec.subnet.availabilityZone,
+              pinnedVolumeIds:
+                rootId === null ? disks : [...disks, String(rootId)],
+            })
+          )
+            return;
+          remember(item.VolumeId, role.pattern);
+          if (Array.isArray(item.Attachments))
+            for (const attachment of item.Attachments)
+              if (attachment?.VolumeId !== undefined)
+                remember(attachment.VolumeId, role.pattern);
+        }
+      }
       return [
         async () => {
-          const found = await awsRecords(authority.api, role, filters);
-          const present = found.filter(
-            (entry) =>
-              role.role !== 'instance' || entry.State.Name !== 'terminated',
-          );
+          const found = await awsRecords(authority.api, role, filters, observe);
+          // Tags and root mappings can disappear before an instance's disk
+          // detaches. Neither an empty tag query nor a tombstone covers it.
+          const searches = [];
+          if (role.role === 'instance') {
+            searches.push({ Name: 'client-token', Values: [token] });
+            if (instances.length)
+              searches.push({ Name: 'instance-id', Values: instances });
+          } else if (role.role === 'rootVolume') {
+            if (attachments.size)
+              searches.push({
+                Name: 'attachment.instance-id',
+                Values: [...attachments],
+              });
+            if (disks.length)
+              searches.push({ Name: 'volume-id', Values: disks });
+          }
+          for (const search of searches)
+            found.push(
+              ...(await awsRecords(authority.api, role, [search], observe)),
+            );
+          const present = new Set();
+          for (const entry of found) {
+            // Only the pinned tombstone is covered by the attachment check.
+            if (
+              role.role === 'instance' &&
+              entry.State.Name === 'terminated' &&
+              entry.InstanceId === instanceId
+            )
+              continue;
+            present.add(entry[role.id]);
+          }
+          if (present.size > MAX_RECORDS) throw new AuditError();
           report.inventory[index] = {
             role: role.role,
-            status: present.length === 0 ? 'absent' : 'present',
-            count: present.length,
+            status: present.size === 0 ? 'absent' : 'present',
+            count: present.size,
           };
         },
         async () => {
@@ -257,9 +403,12 @@ async function auditAws(journal, report, ports) {
             };
             return;
           }
-          const found = await awsRecords(authority.api, role, [
-            { Name: role.filter, Values: [String(id)] },
-          ]);
+          const found = await awsRecords(
+            authority.api,
+            role,
+            [{ Name: role.filter, Values: [String(id)] }],
+            observe,
+          );
           if (found.some((entry) => entry[role.id] !== id) || found.length > 1)
             throw new AuditError();
           const absent =
@@ -272,13 +421,22 @@ async function auditAws(journal, report, ports) {
           };
         },
       ];
-    });
-    const outcomes = await bounded(
-      Promise.allSettled(checks.map((check) => check())),
-      ports.timeoutMs,
-    );
-    const failed = outcomes.find((entry) => entry.status === 'rejected');
-    if (failed?.status === 'rejected') throw failed.reason;
+    }
+    // Finish both instance projections before choosing the disk filters:
+    // a terminated instance can be the last place a detached root is named.
+    const deadline = performance.now() + ports.timeoutMs;
+    for (const wave of [[0, 2], [1]]) {
+      const reads = wave.flatMap((index) => checks(AWS_ROLES[index], index));
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new AuditError('provider-read-timeout');
+      const outcomes = await bounded(
+        Promise.allSettled(reads.map((read) => read())),
+        remaining,
+      );
+      const failed = outcomes.find((entry) => entry.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+      if (invalidId) throw new AuditError();
+    }
   } catch (error) {
     readError = error;
   }
@@ -335,7 +493,7 @@ async function auditHetzner(journal, dataRoot, report, ports) {
     journal.deploymentInstanceId,
   );
   const checks = HETZNER_ROLES.flatMap((role, index) => {
-    const id = resourceId(journal, role.role);
+    const id = cleanupResourceId(journal, role.role);
     return [
       async () => {
         const found = records(await api[role.list]({ labelSelector }));
@@ -388,7 +546,7 @@ async function auditHetzner(journal, dataRoot, report, ports) {
  * never returned a resource ID. The caller owns polling and retains recovery
  * authority whenever this observation is present or unknown.
  * @param {{createAwsReadAuthority?: Function, readHetznerToken?: Function, requireHetznerBinding?: Function, createHetznerReadClient?: Function, timeoutMs?: number}} [dependencies]
- * @returns {(input: {journal: unknown, dataRoot?: string}) => Promise<Record<string, any>>}
+ * @returns {(input: {journal: unknown, dataRoot?: string, awsSearchIds?: string[]}) => Promise<Record<string, any>>}
  */
 export function createLiveDeploymentCleanupAuditor(dependencies = {}) {
   const ports = {
@@ -414,19 +572,26 @@ export function createLiveDeploymentCleanupAuditor(dependencies = {}) {
       'Cleanup audit timeout must be between 1 and 30000 milliseconds.',
     );
 
-  return async ({ journal: input, dataRoot }) => {
+  return async ({ journal: input, dataRoot, awsSearchIds }) => {
     const journal = validateSingleNodeDeploymentJournal(input);
     const provider = journal.providerIntent.provider;
+    if (provider !== 'aws' && awsSearchIds !== undefined)
+      throw new AuditError();
+    const search = new Set(/** @type {string[]} */ (journal.awsUntrackedIds));
+    if (awsSearchIds !== undefined)
+      for (const id of checkedAwsSearchIds(awsSearchIds)) search.add(id);
+    if (search.size > AWS_UNTRACKED_ID_LIMIT) throw new AuditError();
     const roles = provider === 'aws' ? AWS_ROLES : HETZNER_ROLES;
     const report = {
       schemaVersion: 1,
       kind: 'wharfie.live-deployment.cleanup',
       provider,
       deploymentInstanceId: journal.deploymentInstanceId,
+      ...(search.size ? { awsSearchIds: [...search].sort() } : {}),
       status: 'unknown',
       resources: roles.map(({ role }) => ({
         role,
-        id: resourceId(journal, role),
+        id: cleanupResourceId(journal, role),
         status: 'unknown',
       })),
       inventory: roles.map(({ role }) => ({

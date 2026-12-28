@@ -1,7 +1,10 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
 import { createAwsProviderScope } from '../../../../src/core/runtime/deployment-provider-scope.js';
-import { AwsSingleNodeEvidenceTransientError } from '../../../../src/core/runtime/providers/aws/single-node-evidence.js';
+import {
+  AwsSingleNodeEvidenceConflictError,
+  AwsSingleNodeEvidenceTransientError,
+} from '../../../../src/core/runtime/providers/aws/single-node-evidence.js';
 
 const JOURNAL_IMPORT =
   '../../../../src/core/runtime/single-node-deployment-journal.js';
@@ -233,18 +236,29 @@ function makePorts(options = {}) {
           ])
         : exactRootVolume(),
   );
+  const inspectRootVolumeSlot = jest.fn(
+    async (/** @type {unknown} */ _input) =>
+      /** @type {Record<string, any>} */ ({ status: 'absent' }),
+  );
+  const inspectUntrackedCompute = jest.fn(
+    async (/** @type {unknown} */ _input) => ({ status: 'absent' }),
+  );
   return {
     dependencies: {
       createReadAuthority,
       inspectSecurityGroup,
       inspectInstance,
       inspectRootVolume,
+      inspectRootVolumeSlot,
+      inspectUntrackedCompute,
     },
     spies: {
       createReadAuthority,
       inspectSecurityGroup,
       inspectInstance,
       inspectRootVolume,
+      inspectRootVolumeSlot,
+      inspectUntrackedCompute,
       resolveScope,
       close,
       mutationCapabilityWasRead: () => mutationCapabilityRead,
@@ -253,6 +267,189 @@ function makePorts(options = {}) {
 }
 
 describe('AWS single-node deployment status', () => {
+  it('checks untracked disk IDs without projecting an owned disk', async () => {
+    const { dependencies, spies } = makePorts({
+      inspectInstance: absentInstance,
+    });
+    const journal = {
+      ...makeJournal({
+        phase: 'destroying',
+        resources: [presentResources()[0]],
+        mutationAttempts: [],
+      }),
+      awsUntrackedIds: [IDS.rootVolume],
+    };
+    spies.inspectUntrackedCompute.mockRejectedValueOnce(
+      new AwsSingleNodeEvidenceConflictError(),
+    );
+    await expect(
+      createAwsSingleNodeStatusFactory(dependencies)({ journal }),
+    ).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          id: null,
+          state: 'conflict',
+        }),
+      ]),
+    });
+    expect(spies.inspectUntrackedCompute).toHaveBeenCalledWith(
+      expect.objectContaining({ ids: [IDS.rootVolume] }),
+    );
+    expect(spies.mutationCapabilityWasRead()).toBe(false);
+  });
+
+  it.each(['provisioning', 'destroyed'])(
+    'checks for unmapped disks with only a security group in a %s journal',
+    async (phase) => {
+      // A refused first launch removes both compute attempts from the journal.
+      const journal = makeJournal({
+        phase,
+        resources: [
+          {
+            ...presentResources()[0],
+            state: phase === 'destroyed' ? 'absent' : 'present',
+          },
+        ],
+        mutationAttempts: [{ role: 'securityGroup', state: 'succeeded' }],
+      });
+      const { dependencies, spies } = makePorts({
+        inspectSecurityGroup: () =>
+          phase === 'destroyed' ? absentSecurityGroup() : exactSecurityGroup(),
+        inspectInstance: absentInstance,
+      });
+      const inspect = createAwsSingleNodeStatusFactory(dependencies);
+      spies.inspectRootVolumeSlot.mockResolvedValueOnce({
+        status: 'present',
+        volumeId: IDS.rootVolume,
+        attachedInstanceId: null,
+      });
+      await expect(inspect({ journal })).resolves.toMatchObject({
+        status: 'degraded',
+        resources: expect.arrayContaining([
+          expect.objectContaining({
+            role: 'root-volume',
+            state: 'conflict',
+            id: null,
+          }),
+        ]),
+      });
+      await expect(inspect({ journal })).resolves.toMatchObject({
+        status: 'exact',
+        resources: expect.arrayContaining([
+          expect.objectContaining({
+            role: 'root-volume',
+            state: 'absent',
+            id: null,
+          }),
+        ]),
+      });
+      expect(spies.inspectRootVolumeSlot).toHaveBeenCalledTimes(2);
+      expect(spies.inspectRootVolume).not.toHaveBeenCalled();
+      expect(spies.mutationCapabilityWasRead()).toBe(false);
+    },
+  );
+
+  it.each(['absent', 'exact'])(
+    'preserves an independently %s root when instance evidence conflicts',
+    async (state) => {
+      const { dependencies, spies } = makePorts({
+        inspectInstance: async () => {
+          throw new AwsSingleNodeEvidenceConflictError();
+        },
+        inspectRootVolume:
+          state === 'absent' ? absentRootVolume : exactRootVolume,
+      });
+      await expect(
+        createAwsSingleNodeStatusFactory(dependencies)({
+          journal: makeJournal(),
+        }),
+      ).resolves.toMatchObject({
+        status: 'degraded',
+        resources: expect.arrayContaining([
+          expect.objectContaining({
+            role: 'instance',
+            state: 'conflict',
+            publicIpv4: null,
+          }),
+          expect.objectContaining({
+            role: 'root-volume',
+            state,
+            id: IDS.rootVolume,
+          }),
+        ]),
+      });
+      expect(spies.inspectRootVolume).toHaveBeenCalledWith(
+        expect.objectContaining({
+          instanceId: IDS.instance,
+          rootVolumeId: IDS.rootVolume,
+        }),
+      );
+    },
+  );
+
+  it('does not hide a changed mapping behind an empty read of the replacement disk', async () => {
+    const { dependencies } = makePorts({
+      inspectInstance: async () => ({
+        ...terminalInstance('terminated'),
+        rootVolumeId: 'vol-0aaaaaaaaaaaaaaa0',
+      }),
+      inspectRootVolume: async () => absentRootVolume(),
+    });
+    await expect(
+      createAwsSingleNodeStatusFactory(dependencies)({
+        journal: makeJournal({ phase: 'destroying' }),
+      }),
+    ).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          state: 'conflict',
+          id: IDS.rootVolume,
+        }),
+      ]),
+    });
+  });
+
+  it('independently inventories an absent root after the instance mapping disappears', async () => {
+    const journal = makeJournal({
+      phase: 'destroyed',
+      resources: presentResources()
+        .slice(0, 2)
+        .map((resource) => ({ ...resource, state: 'absent' })),
+      mutationAttempts: [{ role: 'rootVolume', state: 'absent' }],
+    });
+    const { dependencies, spies } = makePorts({
+      inspectSecurityGroup: async () => absentSecurityGroup(),
+      inspectInstance: async () => absentInstance(),
+    });
+    const inspect = createAwsSingleNodeStatusFactory(dependencies);
+    spies.inspectRootVolumeSlot.mockResolvedValueOnce({ status: 'present' });
+    await expect(inspect({ journal })).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          state: 'conflict',
+          id: null,
+        }),
+      ]),
+    });
+    await expect(inspect({ journal })).resolves.toMatchObject({
+      status: 'exact',
+    });
+    spies.inspectRootVolumeSlot.mockRejectedValueOnce(
+      new AwsSingleNodeEvidenceTransientError(),
+    );
+    await expect(inspect({ journal })).rejects.toBeInstanceOf(
+      AwsSingleNodeStatusReadError,
+    );
+    expect(spies.inspectRootVolumeSlot).toHaveBeenCalledTimes(3);
+    expect(spies.inspectRootVolume).not.toHaveBeenCalled();
+  });
+
   it('reports exact active state through only the five read capabilities', async () => {
     const { dependencies, spies } = makePorts();
     const inspect = createAwsSingleNodeStatusFactory(dependencies);
@@ -412,7 +609,10 @@ describe('AWS single-node deployment status', () => {
     const journal = makeJournal({
       phase: 'provisioning',
       resources: [presentResources()[0]],
-      mutationAttempts: [{ role: 'instance', state: 'prepared' }],
+      mutationAttempts: [
+        { role: 'instance', state: 'prepared' },
+        { role: 'rootVolume', state: 'prepared' },
+      ],
     });
 
     await expect(
@@ -429,7 +629,7 @@ describe('AWS single-node deployment status', () => {
         {
           role: 'root-volume',
           id: null,
-          state: 'absent',
+          state: 'settling',
           publicIpv4: null,
         },
         {
@@ -443,7 +643,141 @@ describe('AWS single-node deployment status', () => {
     expect(spies.inspectSecurityGroup).toHaveBeenCalledTimes(1);
     expect(spies.inspectInstance).toHaveBeenCalledTimes(1);
     expect(spies.inspectRootVolume).not.toHaveBeenCalled();
+    expect(spies.inspectRootVolumeSlot).toHaveBeenCalledTimes(1);
     expect(spies.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an early disk settling without adopting it and degrades a conflicting prepared root', async () => {
+    const { dependencies, spies } = makePorts({
+      inspectInstance: async () => absentInstance(),
+    });
+    const journal = makeJournal({
+      phase: 'provisioning',
+      resources: [presentResources()[0]],
+      mutationAttempts: [
+        { role: 'instance', state: 'prepared' },
+        { role: 'rootVolume', state: 'prepared' },
+      ],
+    });
+    const inspect = createAwsSingleNodeStatusFactory(dependencies);
+    spies.inspectRootVolumeSlot.mockResolvedValue({
+      status: 'present',
+      volumeId: IDS.rootVolume,
+      attachedInstanceId: IDS.instance,
+    });
+    await expect(inspect({ journal })).resolves.toMatchObject({
+      status: 'converging',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          state: 'settling',
+          id: null,
+        }),
+      ]),
+    });
+    spies.inspectInstance.mockResolvedValue({
+      ...terminalInstance('terminated'),
+      rootVolumeId: null,
+    });
+    await expect(inspect({ journal })).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          state: 'conflict',
+          id: null,
+        }),
+      ]),
+    });
+    expect(spies.inspectRootVolumeSlot).toHaveBeenCalledTimes(2);
+    expect(spies.inspectRootVolumeSlot).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instanceId: IDS.instance, rootVolumeId: null }),
+    );
+  });
+
+  it('checks a disk-only observation by ID without requiring or inventing an instance ID', async () => {
+    const { dependencies, spies } = makePorts({
+      inspectInstance: absentInstance,
+    });
+    const journal = makeJournal({
+      phase: 'provisioning',
+      resources: [presentResources()[0]],
+      mutationAttempts: [
+        { role: 'instance', state: 'prepared' },
+        {
+          role: 'rootVolume',
+          state: 'prepared',
+          observedCompute: { instanceId: null, rootVolumeId: IDS.rootVolume },
+        },
+      ],
+    });
+    spies.inspectRootVolumeSlot.mockRejectedValueOnce(
+      new AwsSingleNodeEvidenceConflictError(),
+    );
+    await expect(
+      createAwsSingleNodeStatusFactory(dependencies)({ journal }),
+    ).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          id: null,
+          state: 'conflict',
+        }),
+      ]),
+    });
+    expect(spies.inspectRootVolumeSlot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instanceId: null,
+        rootVolumeId: IDS.rootVolume,
+      }),
+    );
+    expect(spies.mutationCapabilityWasRead()).toBe(false);
+  });
+
+  it('checks a stripped mapping against a partial journal ID without adopting the disk', async () => {
+    const { dependencies, spies } = makePorts({
+      inspectInstance: async () => ({
+        ...terminalInstance('terminated'),
+        rootVolumeId: null,
+      }),
+    });
+    const journal = makeJournal({
+      phase: 'provisioning',
+      resources: [presentResources()[0]],
+      mutationAttempts: [
+        { role: 'instance', state: 'prepared' },
+        {
+          role: 'rootVolume',
+          state: 'prepared',
+          observedCompute: {
+            instanceId: IDS.instance,
+            rootVolumeId: IDS.rootVolume,
+          },
+        },
+      ],
+    });
+    const inspect = createAwsSingleNodeStatusFactory(dependencies);
+    await expect(inspect({ journal })).resolves.toMatchObject({
+      status: 'degraded',
+      resources: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'root-volume',
+          id: null,
+          state: 'conflict',
+        }),
+      ]),
+    });
+    expect(spies.inspectInstance).toHaveBeenCalledWith(
+      expect.objectContaining({ storedResourceId: IDS.instance }),
+    );
+    expect(spies.inspectRootVolume).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instanceId: IDS.instance,
+        rootVolumeId: IDS.rootVolume,
+      }),
+    );
+    expect(spies.inspectRootVolumeSlot).not.toHaveBeenCalled();
   });
 
   it('keeps exact effects ahead of prepared journal records exact', async () => {

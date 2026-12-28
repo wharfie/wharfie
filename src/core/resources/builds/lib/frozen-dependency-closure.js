@@ -339,7 +339,11 @@ function normalizePeerDependenciesMeta(value, peers, valuePath) {
     compareCanonicalStrings(left, right),
   );
   for (const [name, metadata] of entries) {
-    if (!NPM_PACKAGE_NAME_PATTERN.test(name) || !peers?.[name]) {
+    if (
+      !NPM_PACKAGE_NAME_PATTERN.test(name) ||
+      !peers ||
+      !Object.hasOwn(peers, name)
+    ) {
       throw new TypeError(
         `${valuePath}.${name} must name a declared peer dependency.`,
       );
@@ -731,9 +735,10 @@ function validateExternals(value) {
  * its requestor is invalid, even when another copy exists higher in the tree.
  * No filesystem, registry, workspace expansion, or package metadata is read.
  * @param {Record<string, any>} lock - Already authenticated package lock.
+ * @param {ExternalDependency[]} externals - Exact roots requested by this activity.
  * @returns {any} - Locked root with lazily resolved dependency edges.
  */
-function loadExactLockedTree(lock) {
+function loadExactLockedTree(lock, externals) {
   /** @type {Map<string, any>} */
   const nodes = new Map();
 
@@ -807,12 +812,34 @@ function loadExactLockedTree(lock) {
   function readEdges(node) {
     const entry = node.package;
     const valuePath = `Locked package '${node.location}'`;
+    /**
+     * Project declarations outside this activity can use npm syntax the
+     * closure does not support. Keep all declarations for each requested
+     * name (including dev conflicts), and every edge of selected packages.
+     * @param {Record<string, unknown>} map - Lockfile declaration map.
+     * @returns {unknown} - Selected entries or the original value for validation.
+     */
+    function selected(map) {
+      if (
+        node.location ||
+        !map ||
+        typeof map !== 'object' ||
+        Array.isArray(map)
+      ) {
+        return map;
+      }
+      return Object.fromEntries(
+        externals
+          .filter(({ name }) => Object.hasOwn(map, name))
+          .map(({ name }) => [name, map[name]]),
+      );
+    }
     const peers = normalizeDependencyMap(
-      entry.peerDependencies,
+      selected(entry.peerDependencies),
       `${valuePath}.peerDependencies`,
     );
     const peerMeta = normalizePeerDependenciesMeta(
-      entry.peerDependenciesMeta,
+      selected(entry.peerDependenciesMeta),
       peers,
       `${valuePath}.peerDependenciesMeta`,
     );
@@ -823,12 +850,15 @@ function loadExactLockedTree(lock) {
       ['peer', peers],
       [
         'prod',
-        normalizeDependencyMap(entry.dependencies, `${valuePath}.dependencies`),
+        normalizeDependencyMap(
+          selected(entry.dependencies),
+          `${valuePath}.dependencies`,
+        ),
       ],
       [
         'optional',
         normalizeDependencyMap(
-          entry.optionalDependencies,
+          selected(entry.optionalDependencies),
           `${valuePath}.optionalDependencies`,
         ),
       ],
@@ -838,7 +868,7 @@ function loadExactLockedTree(lock) {
         'dev',
         node.location === ''
           ? normalizeDependencyMap(
-              entry.devDependencies,
+              selected(entry.devDependencies),
               `${valuePath}.devDependencies`,
             )
           : undefined,
@@ -908,7 +938,7 @@ export async function createFrozenDependencyClosurePlan(options) {
   const target = validateBuildTarget(options.buildTarget, 'buildTarget');
   const externals = validateExternals(options.externals);
   const consumed = await consumeDependencyLock(options.dependencyLock);
-  const tree = loadExactLockedTree(consumed.lock);
+  const tree = loadExactLockedTree(consumed.lock, externals);
 
   /** @type {Array<{name: string, version: string, location: string}>} */
   const roots = [];

@@ -10,6 +10,7 @@ import {
   jest,
 } from '@jest/globals';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,19 +44,80 @@ function createGenerationBuild(binaryPath) {
       property === 'binaryPath' ? binaryPath : undefined,
     ),
     getSuccessfulBuildEvidence: jest.fn(
-      /** @param {Buffer | Uint8Array} _artifactBytes */ (
-        _artifactBytes,
-      ) => ({}),
+      /** @param {Buffer | Uint8Array} _artifactBytes */ (_artifactBytes) => ({
+        signing: { mode: 'unsigned' },
+      }),
     ),
     advanceSuccessfulBuildEvidence: jest.fn(
       /**
        * @param {Buffer | Uint8Array} _beforeBytes - Unsigned bytes.
-       * @param {Buffer | Uint8Array} _afterBytes - Signed bytes.
        * @param {object} _signing - Canonical signing result.
+       * @param {{stagedPath: string}} files - Verified private signing copy.
        */
-      (_beforeBytes, _afterBytes, _signing) => {},
+      async (_beforeBytes, _signing, files) => {
+        await fsp.rename(files.stagedPath, binaryPath);
+      },
     ),
   };
+}
+
+/**
+ * Exercise the real SEA generation/commit boundary with a tiny unsigned
+ * executable. Only compilation, injection and the OS commands are stand-ins.
+ * @param {string} root
+ * @param {boolean} [pinned]
+ */
+async function prepareSigningAttempt(root, pinned = false) {
+  const { default: SeaBuild } =
+    await import('../../../src/core/resources/builds/sea-build.js');
+  const { default: MacOSBinarySignature } = await import(SIGNATURE_IMPORT);
+  const binaries = path.join(root, 'binaries');
+  jest.replaceProperty(SeaBuild, 'BUILD_DIR', path.join(root, 'builds'));
+  jest.replaceProperty(SeaBuild, 'BINARIES_DIR', binaries);
+  const source = path.join(root, 'node');
+  const unsigned = Buffer.from('original SEA');
+  await fsp.writeFile(source, unsigned);
+  const build = new SeaBuild({
+    name: 'tiny-sea',
+    properties: {
+      entryCode: 'void 0;',
+      resolveDir: root,
+      nodeBinaryPath: source,
+      nodeVersion: process.versions.node,
+      platform: 'darwin',
+      architecture: 'arm64',
+    },
+  });
+  jest.spyOn(build, 'assertSeaBuildSupported').mockImplementation(() => {});
+  jest.spyOn(build, 'esbuild').mockResolvedValue(undefined);
+  const evidence = {
+    digest: {
+      algorithm: /** @type {const} */ ('sha256'),
+      value: createHash('sha256').update(unsigned).digest('base64url'),
+    },
+    size: unsigned.length,
+  };
+  jest.spyOn(build, 'seaBuild').mockResolvedValue({
+    assetEvidence: {},
+    functionAssetEvidence: {},
+    codeBundleEvidence: evidence,
+    seaBlobEvidence: evidence,
+    coreRuntimeDependencyEvidence: null,
+  });
+  await build.build();
+  build.setStatus(SeaBuild.Status.STABLE);
+  const binaryPath = build.get('binaryPath');
+  const signer = () =>
+    new MacOSBinarySignature({
+      name: 'sign',
+      properties: { binaryPath, appId: 'demo' },
+      dependsOn: [build],
+      credentials: pinned ? { identityHash: IDENTITY_HASH } : undefined,
+    });
+  execFileOutput.mockResolvedValue({
+    stdout: `1) ${IDENTITY_HASH} "Test"\n`,
+  });
+  return { build, binaryPath, binaries, unsigned, signer };
 }
 
 beforeEach(() => {
@@ -63,17 +125,277 @@ beforeEach(() => {
   runCmd = jest.fn(async () => {});
   execFileOutput = jest.fn(async () => ({ stdout: '', stderr: '' }));
   jest.unstable_mockModule(CMD_IMPORT, () => ({
+    execFile: jest.fn(),
     execFileOutput,
     runCmd,
   }));
 });
 
 afterEach(() => {
+  jest.unstable_unmockModule('node:fs');
   jest.restoreAllMocks();
   jest.resetModules();
 });
 
 describe('MacOSBinarySignature', () => {
+  it.each(['sign', 'replace then exit 1', 'verify', 'ad-hoc verify'])(
+    'retries from original bytes and preserves a mutating %s failure',
+    async (fault) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-retry-'));
+      try {
+        const { build, binaryPath, binaries, unsigned, signer } =
+          await prepareSigningAttempt(root, fault === 'verify');
+        const signature = signer();
+        signature._MAX_RETRIES = 3;
+        signature._MAX_RETRY_TIMEOUT_SECONDS = 0;
+        jest.spyOn(console, 'trace').mockImplementation(() => {});
+        const failure = new Error(`codesign ${fault} failed`);
+        const copies = new Set();
+        runCmd.mockImplementation(async (_cmd, args) => {
+          const file = args.at(-1);
+          if (args.includes('--sign')) {
+            expect(path.dirname(path.dirname(file))).toBe(binaries);
+            expect((await fsp.stat(path.dirname(file))).mode & 0o777).toBe(
+              0o700,
+            );
+            copies.add(file);
+            expect(await fsp.readFile(file)).toEqual(unsigned);
+            if (fault === 'replace then exit 1') {
+              await fsp.writeFile(`${file}.new`, 'failed signer output');
+              await fsp.rename(`${file}.new`, file);
+              throw failure;
+            }
+            await fsp.appendFile(file, 'partial signature');
+            if (fault === 'sign') throw failure;
+          } else {
+            expect(copies.has(file)).toBe(true);
+            expect(args).toEqual([
+              '--verify',
+              '--strict',
+              fault === 'verify'
+                ? `-R=identifier "io.wharfie.app.demo" and certificate leaf = H"${IDENTITY_HASH}"`
+                : `-R=identifier "${expectedCodeSigningIdentifier(unsigned)}"`,
+              file,
+            ]);
+            throw failure;
+          }
+        });
+        await expect(signature.reconcile()).rejects.toBe(failure);
+        expect(copies.size).toBe(3);
+        expect(signature.has('signingResult')).toBe(false);
+        expect(await fsp.readdir(binaries)).toEqual([
+          path.basename(binaryPath),
+        ]);
+        expect(await fsp.readFile(binaryPath)).toEqual(unsigned);
+        expect(build.getSuccessfulBuildEvidence(unsigned).signing.mode).toBe(
+          'unsigned',
+        );
+
+        runCmd.mockImplementation(async (_cmd, args) => {
+          if (args.includes('--sign')) await fsp.appendFile(args.at(-1), 'ok');
+        });
+        await signature.reconcile();
+        const final = await fsp.readFile(binaryPath);
+        expect(final.toString()).toBe('original SEAok');
+        expect(build.getSuccessfulBuildEvidence(final).signing).toEqual(
+          signature.get('signingResult'),
+        );
+        expect((await fsp.stat(binaryPath)).mode & 0o777).toBe(0o700);
+        expect(await fsp.readdir(binaries)).toEqual([
+          path.basename(binaryPath),
+        ]);
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['replace', 'rewrite', 'replace after reread'])(
+    'refuses a staging change before codesign (%s)',
+    async (action) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-swap-'));
+      try {
+        const { build, binaryPath, unsigned, signer } =
+          await prepareSigningAttempt(root);
+        const signature = signer();
+        const open = fsp.open;
+        let swapped = '';
+        jest.spyOn(fsp, 'open').mockImplementation(async (...args) => {
+          const file = await open(...args);
+          const staged = String(args[0]);
+          const onWrite = action !== 'replace after reread';
+          if (
+            !path.basename(path.dirname(staged)).startsWith('.wharfie-sign-') ||
+            onWrite !== (args[1] === 'wx')
+          ) {
+            return file;
+          }
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            swapped = staged;
+            if (action === 'rewrite') {
+              await fsp.writeFile(staged, 'modified SEA');
+            } else {
+              const other = path.join(root, 'replacement');
+              // Even an identical copy under a new inode is not ours.
+              await fsp.writeFile(other, onWrite ? 'modified SEA' : unsigned);
+              await fsp.rename(other, staged);
+            }
+          };
+          return file;
+        });
+
+        await expect(signature.signBinary()).rejects.toThrow(
+          /replaced|changed/,
+        );
+        expect(swapped).not.toBe('');
+        expect(runCmd).not.toHaveBeenCalled();
+        expect(await fsp.readFile(binaryPath)).toEqual(unsigned);
+        expect(build.getSuccessfulBuildEvidence(unsigned).signing.mode).toBe(
+          'unsigned',
+        );
+        if (action === 'rewrite') {
+          await expect(fsp.stat(swapped)).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+        } else {
+          expect(await fsp.readFile(swapped, 'utf8')).toBe(
+            action === 'replace' ? 'modified SEA' : 'original SEA',
+          );
+        }
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['original', 'verified copy', 'ad-hoc copy'])(
+    'refuses to commit if a concurrent writer changes the %s',
+    async (target) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-change-'));
+      try {
+        const { build, binaryPath, binaries, unsigned, signer } =
+          await prepareSigningAttempt(root, target !== 'ad-hoc copy');
+        const signature = signer();
+        runCmd.mockImplementation(async (_cmd, args) => {
+          if (args.includes('--sign')) {
+            await fsp.appendFile(args.at(-1), 'signed');
+          } else {
+            const file = target === 'original' ? binaryPath : args.at(-1);
+            await fsp.writeFile(file, 'replaced by a concurrent writer');
+          }
+        });
+        await expect(signature.signBinary()).rejects.toThrow(
+          /changed during macOS signing/,
+        );
+        expect(signature.has('signingResult')).toBe(false);
+        expect(await fsp.readFile(binaryPath, 'utf8')).toBe(
+          target === 'original'
+            ? 'replaced by a concurrent writer'
+            : 'original SEA',
+        );
+        expect(build.getSuccessfulBuildEvidence(unsigned).signing.mode).toBe(
+          'unsigned',
+        );
+        expect(await fsp.readdir(binaries)).toEqual([
+          path.basename(binaryPath),
+        ]);
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('leaves a foreign replacement alone after strict verification', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-foreign-'));
+    try {
+      const { binaryPath, unsigned, signer } =
+        await prepareSigningAttempt(root);
+      let foreign = '';
+      runCmd.mockImplementation(async (_cmd, args) => {
+        const file = args.at(-1);
+        if (args.includes('--sign')) {
+          await fsp.appendFile(file, 'signed');
+        } else {
+          foreign = file;
+          await fsp.writeFile(`${file}.new`, 'foreign unsigned copy');
+          await fsp.rename(`${file}.new`, file);
+        }
+      });
+      await expect(signer().signBinary()).rejects.toThrow(
+        /changed during macOS signing/,
+      );
+      expect(await fsp.readFile(foreign, 'utf8')).toBe('foreign unsigned copy');
+      expect(await fsp.readFile(binaryPath)).toEqual(unsigned);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves the original and cleans the stage when committing the rename fails', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-rename-'));
+    const failure = new Error('failed signing rename');
+    const renameSync = jest.fn(() => {
+      throw failure;
+    });
+    jest.unstable_mockModule('node:fs', () => ({ ...fs, renameSync }));
+    try {
+      const { build, binaryPath, binaries, unsigned, signer } =
+        await prepareSigningAttempt(root);
+      runCmd.mockImplementation(async (_cmd, args) => {
+        if (args.includes('--sign'))
+          await fsp.appendFile(args.at(-1), 'signed');
+      });
+      await expect(signer().signBinary()).rejects.toBe(failure);
+      expect(renameSync).toHaveBeenCalledTimes(1);
+      expect(await fsp.readFile(binaryPath)).toEqual(unsigned);
+      expect(build.getSuccessfulBuildEvidence(unsigned).signing.mode).toBe(
+        'unsigned',
+      );
+      expect(await fsp.readdir(binaries)).toEqual([path.basename(binaryPath)]);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('commits exactly one competing signature and its matching evidence', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-race-'));
+    try {
+      const { build, binaryPath, binaries, signer } =
+        await prepareSigningAttempt(root);
+      const competitors = [signer(), signer()];
+      /** @type {(value?: unknown) => void} */
+      let release = () => {};
+      const ready = new Promise((resolve) => {
+        release = resolve;
+      });
+      let count = 0;
+      runCmd.mockImplementation(async (_cmd, args) => {
+        if (!args.includes('--sign')) return;
+        const index = ++count;
+        await fsp.appendFile(args.at(-1), ` signature ${index}`);
+        if (index === 2) release();
+        await ready;
+      });
+      const results = await Promise.allSettled(
+        competitors.map((signature) => signature.signBinary()),
+      );
+      expect(results.map((result) => result.status).sort()).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+      const final = await fsp.readFile(binaryPath);
+      expect(final.toString()).toMatch(/^original SEA signature [12]$/);
+      expect(build.getSuccessfulBuildEvidence(final).signing.mode).toBe(
+        'ad-hoc',
+      );
+      expect(await fsp.readdir(binaries)).toEqual([path.basename(binaryPath)]);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('parses security codesigning identities without retaining the summary', async () => {
     const { parseCodeSigningIdentities } = await import(SIGNATURE_IMPORT);
     const secondHash = '89abcdef0123456789abcdef0123456789abcdef';
@@ -133,8 +455,13 @@ describe('MacOSBinarySignature', () => {
     const signedBytes = Buffer.from('signed-binary');
     await fsp.writeFile(binaryPath, unsignedBytes);
     const generationBuild = createGenerationBuild(binaryPath);
-    runCmd.mockImplementation(async (command) => {
-      if (command === 'codesign') await fsp.writeFile(binaryPath, signedBytes);
+    runCmd.mockImplementation(async (command, args) => {
+      if (command !== 'codesign' || !args.includes('--sign')) return;
+      const staged = args.at(-1);
+      expect(staged).not.toBe(binaryPath);
+      expect(await fsp.readFile(staged)).toEqual(unsignedBytes);
+      await fsp.writeFile(staged, signedBytes);
+      expect(await fsp.readFile(binaryPath)).toEqual(unsignedBytes);
     });
 
     try {
@@ -156,7 +483,13 @@ describe('MacOSBinarySignature', () => {
       );
       expect(
         generationBuild.advanceSuccessfulBuildEvidence,
-      ).toHaveBeenCalledWith(unsignedBytes, signedBytes, { mode: 'ad-hoc' });
+      ).toHaveBeenCalledWith(
+        unsignedBytes,
+        { mode: 'ad-hoc' },
+        expect.objectContaining({ binaryPath }),
+      );
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
+      expect(await fsp.readdir(sourceDir)).toEqual(['app']);
     } finally {
       await fsp.rm(sourceDir, { recursive: true, force: true });
     }
@@ -194,7 +527,7 @@ describe('MacOSBinarySignature', () => {
       }
 
       const codesignCalls = runCmd.mock.calls.filter(
-        ([command]) => command === 'codesign',
+        ([command, args]) => command === 'codesign' && args.includes('--sign'),
       );
       expect(codesignCalls).toHaveLength(inputs.length);
       const identifiers = codesignCalls.map(([, args]) => {
@@ -304,11 +637,15 @@ describe('MacOSBinarySignature', () => {
         stdout: `1) ${IDENTITY_HASH} "Test"\n`,
       });
       runCmd.mockImplementation(async (_cmd, args) => {
+        if (args.includes('--sign'))
+          await fsp.appendFile(args.at(-1), 'signed');
         if (args[0] === '--verify')
           throw new Error('post-sign requirement mismatch');
       });
       await expect(sign(IDENTITY_HASH)).rejects.toThrow(/requirement mismatch/);
       expect(build.advanceSuccessfulBuildEvidence).not.toHaveBeenCalled();
+      expect(await fsp.readFile(binaryPath, 'utf8')).toBe('demo');
+      expect(await fsp.readdir(sourceDir)).toEqual(['app']);
     } finally {
       await fsp.rm(sourceDir, { recursive: true, force: true });
     }
@@ -438,7 +775,7 @@ describe('MacOSBinarySignature', () => {
       });
 
       await expect(signature.signBinary()).rejects.toThrow(
-        /macOS signing failed.*cleanup was incomplete/i,
+        /macOS signing failed.*cleanup was incomplete.*codesign-failure-sentinel/i,
       );
 
       expect(signingDir).toEqual(
@@ -523,6 +860,9 @@ describe('MacOSBinarySignature', () => {
       stderr: '',
     });
     runCmd.mockImplementation(async (command, args) => {
+      if (command === 'codesign' && args.includes('--sign')) {
+        await fsp.appendFile(args.at(-1), 'signed');
+      }
       if (command === 'security' && args[0] === 'delete-keychain') {
         throw new Error('cleanup-failure-sentinel');
       }
@@ -544,6 +884,11 @@ describe('MacOSBinarySignature', () => {
       await expect(signature.signBinary()).rejects.toThrow(
         /signing completed.*cleanup was incomplete/i,
       );
+      expect(await fsp.readFile(binaryPath, 'utf8')).toBe('binary');
+      expect(await fsp.readdir(sourceDir)).toEqual(['app']);
+      expect(
+        generationBuild.advanceSuccessfulBuildEvidence,
+      ).not.toHaveBeenCalled();
     } finally {
       await fsp.rm(sourceDir, { recursive: true, force: true });
     }

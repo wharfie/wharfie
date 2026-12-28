@@ -10,6 +10,7 @@ import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
 import { resolveManifestScheduleBindings } from '../manifest-schedule-binding.js';
 import { sendResidentAdmissionChange } from '../operator/local-admission-command.js';
 import { inspectLocalApplicationQuiescence } from './local-application-quiescence.js';
+import { identifyDrain, managedClose } from './systemd-drain-fence.js';
 
 /**
  * @typedef {{artifactId: string, revisionId: string}} Release
@@ -23,7 +24,7 @@ import { inspectLocalApplicationQuiescence } from './local-application-quiescenc
 /** A drain refused before the service or its admission could change. */
 export class ServiceDrainRefusedError extends Error {
   /**
-   * @param {'independent-pause'|'source-rejected-drain'} reason - Stable refusal.
+   * @param {'independent-pause'|'source-rejected-drain'|'admission-changed'} reason - Stable refusal.
    * @param {Activation} activation - Unchanged ACTIVE selection.
    * @param {string} message - Operator guidance.
    * @param {{cause?: unknown}} [options] - Underlying refusal.
@@ -93,7 +94,7 @@ async function followBlockers(options, blockers, remaining) {
  * ordinary QUIESCING transition *with* the pause. The ordinary activation
  * coordinator owns every stop, selection, start and restoration thereafter.
  * ACTIVE alone is insufficient: a crash can leave the admission half closed.
- * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, retainedTransition?: string, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
+ * @param {{runtime: DrainRuntime, pair: Pair, sessionRoot: string, target: Release, fromArtifactId?: string, retainedTransition?: string, drainGuard?:import('./systemd-drain-fence.js').DrainGuard, recover: boolean, timeoutMs: number, pollIntervalMs: number, now: () => number, wait: (ms: number) => Promise<void>, send?: typeof sendResidentAdmissionChange}} options - Locked update.
  * @returns {Promise<Activation>} - Activation result, including pending blockers.
  */
 export async function drainSystemdService(options) {
@@ -105,6 +106,7 @@ export async function drainSystemdService(options) {
     fromArtifactId,
     recover,
     retainedTransition,
+    drainGuard,
   } = options;
   const { control, activation, driver, coordinator, ledger } = runtime;
   const { appId } = pair.runtime;
@@ -115,6 +117,73 @@ export async function drainSystemdService(options) {
   let generation = await barrier.get({ appId });
   let pause = localPause(generation);
   const resuming = !!pause;
+  let retire = false;
+  if (drainGuard) {
+    const forward = same(target, drainGuard.target);
+    const state = identifyDrain(
+      {
+        appId,
+        activation: {
+          ...current,
+          action: current?.transition?.action ?? null,
+          lastOutcome: current?.lastTransition?.outcome,
+        },
+        retainedTransition: {
+          pending: current?.transition?.transitionId ?? null,
+          last: current?.lastTransition?.transitionId ?? null,
+        },
+        admission: {
+          state: generation?.state ?? 'OPEN',
+          version: generation?.version ?? 0,
+          revisionId: pause?.revisionId ?? selectedLocalRevision(generation),
+          drain: pause?.drain ?? null,
+        },
+        drainGeneration: {
+          recordVersion: current?.recordVersion,
+          selectionGeneration: current?.selectionGeneration,
+          managedClose: await managedClose(control, generation),
+        },
+      },
+      drainGuard,
+    );
+    if (
+      (!forward && !same(target, drainGuard.source)) ||
+      fromArtifactId !==
+        (forward ? drainGuard.source : drainGuard.target).artifactId ||
+      (forward && (state === 'reopened' || state === 'retired')) ||
+      (!forward && state === 'selected')
+    )
+      throw new Error('Stale or mismatched deployment drain request.');
+    if (state === 'superseded' || state === 'superseded-unstarted') {
+      // Manual admission is never ours to change. Only a currently healthy
+      // source can retire an obsolete request; do not start or stop it here.
+      await driver.verifyActiveRelease({ appId, release: drainGuard.source });
+      if (state === 'superseded-unstarted') {
+        current = (
+          await activation.retireDrain({
+            appId,
+            transitionId: drainGuard.transitionId,
+            target: drainGuard.target,
+            barrier: generation,
+          })
+        ).activation;
+      }
+      if (pause || forward)
+        throw new ServiceDrainRefusedError(
+          pause ? 'independent-pause' : 'admission-changed',
+          current,
+          'Independent admission change superseded the managed drain.',
+        );
+      return {
+        operation,
+        activation: current,
+        requestStatus: 'fulfilled',
+        settledOutcome: 'target-active',
+        reason: null,
+      };
+    }
+    retire = !forward && state === 'unstarted';
+  }
   if (!current || (pause && !pause.drain)) {
     const message =
       'Drain requires an installed service without an independent admission pause.';
@@ -169,6 +238,16 @@ export async function drainSystemdService(options) {
         throw new Error('Retained drain no longer has its exact source.');
       }
       await ensureHealthy(source);
+      if (retire && drainGuard) {
+        current = (
+          await activation.retireDrain({
+            appId,
+            transitionId: drainGuard.transitionId,
+            target: drainGuard.target,
+            barrier: generation,
+          })
+        ).activation;
+      }
       return {
         operation,
         activation: current,
@@ -228,9 +307,19 @@ export async function drainSystemdService(options) {
         retained.recordVersion !== current.recordVersion
       )
         throw error;
+      const refused = drainGuard
+        ? (
+            await activation.retireDrain({
+              appId,
+              transitionId,
+              target,
+              barrier: before,
+            })
+          ).activation
+        : retained;
       throw new ServiceDrainRefusedError(
         'source-rejected-drain',
-        retained,
+        refused,
         'The installed release rejected a managed drain. It may predate managed drains.',
         { cause: error },
       );
@@ -278,21 +367,27 @@ export async function drainSystemdService(options) {
   let reason = null;
   const beforeStop =
     current.phase === 'QUIESCING' && same(current.desired, drain.target);
+  // A refusal can be interrupted after A is retained but before it reopens.
+  // The paused schedules and sealed target have not changed, so review them
+  // again: callers need the reason to tell a refusal from an unknown outcome.
+  const retained =
+    current.phase === 'ACTIVE' &&
+    current.lastTransition?.outcome === 'source-retained';
+  if (forward && (beforeStop || retained)) {
+    const bindings = resolveManifestScheduleBindings({
+      kind: 'embedded',
+      manifest: pair.revision.contract,
+      embeddedRevision: pair,
+    });
+    const review = await inspectScheduleHandoff(
+      control,
+      appId,
+      pause,
+      bindings,
+    );
+    if (review.resetSchedules.length) reason = 'schedule-reset-required';
+  }
   if (beforeStop) {
-    if (forward) {
-      const bindings = resolveManifestScheduleBindings({
-        kind: 'embedded',
-        manifest: pair.revision.contract,
-        embeddedRevision: pair,
-      });
-      const review = await inspectScheduleHandoff(
-        control,
-        appId,
-        pause,
-        bindings,
-      );
-      if (review.resetSchedules.length) reason = 'schedule-reset-required';
-    }
     if (!forward || reason) {
       // Source recovery is explicit and possible only while selection still
       // belongs to A. Prove it healthy before releasing either fence.
@@ -304,7 +399,7 @@ export async function drainSystemdService(options) {
         })
       ).activation;
     } else {
-      const deadline = options.now() + options.timeoutMs;
+      let deadline = options.now() + options.timeoutMs;
       const remaining = () => deadline - options.now();
       let checkSource = resuming;
       for (;;) {
@@ -326,7 +421,9 @@ export async function drainSystemdService(options) {
           (run) =>
             run.status === 'BLOCKED' || run.revisionId !== source.revisionId,
         );
-        if (blocked || remaining() <= 0) {
+        // A long first scan can exhaust every retry. The deadline bounds
+        // polling, not restarting A so its accepted work can make progress.
+        if (blocked || (!checkSource && remaining() <= 0)) {
           await runtime.suspendControl();
           return {
             operation,
@@ -339,8 +436,11 @@ export async function drainSystemdService(options) {
         }
         // A previous updater may have gone away while A was stopped. Start
         // only its proven projection when there is still work to dispatch.
+        // The wait is for accepted work, so starting A does not use it up.
         if (checkSource) {
+          const startedAt = options.now();
           await ensureHealthy(source);
+          deadline += options.now() - startedAt;
           checkSource = false;
           continue;
         }

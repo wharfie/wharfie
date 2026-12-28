@@ -1,16 +1,17 @@
 """Read-only EC2 authorization probe. No resource can be created: DryRun=True."""
 import json
-import re
 import sys
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from supervisor import valid_deployment_id
 
 if __name__ == '__main__':
     try:
         config = json.load(open('/etc/wharfie-soak/campaign.json'))
         deployment = sys.argv[1]
-        assert re.fullmatch(r'wsnd1_[A-Za-z0-9_-]{43}', deployment)
+        if not valid_deployment_id(deployment):
+            sys.exit(1)
         tags = {
             'wharfie:managed-by': 'wharfie', 'wharfie:single-node-schema': '1',
             'wharfie:deployment-instance-id': deployment,

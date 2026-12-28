@@ -22,7 +22,10 @@ import {
   EXECUTION_LEDGER_RUN_OUTPUT_MAX_BYTES,
   EXECUTION_LEDGER_RUN_OUTPUT_SCHEMA_VERSION,
 } from '../../lib/ledger/run-output.js';
-import { withExecutionLedger } from './execution-ledger-store.js';
+import {
+  isMissingReadOnlyStore,
+  withExecutionLedger,
+} from './execution-ledger-store.js';
 import {
   renderBoundedTerminalSafeJson,
   renderTerminalSafeJson,
@@ -88,14 +91,6 @@ function normalizeReadRequest(value) {
     appId: /** @type {string} */ (value.appId),
     runId: assertLedgerOpaqueId(value.runId, 'run-output request.runId'),
   };
-}
-
-/**
- * @param {unknown} error - Candidate adapter error.
- * @returns {boolean} - Whether the read-only local store is absent.
- */
-function isMissingReadOnlyStore(error) {
-  return isObject(error) && error.code === 'WHARFIE_READ_ONLY_STORE_NOT_FOUND';
 }
 
 /**

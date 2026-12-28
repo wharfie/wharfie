@@ -1,0 +1,667 @@
+//! Runs an application from its own executable. The CLI, the argument mapper
+//! and every activity are roles of one program, with no other runtime.
+mod exchange;
+mod guard;
+pub(crate) mod ids;
+pub(crate) mod manifest;
+mod program;
+mod triggers;
+mod watch;
+
+use crate::{
+    host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start},
+    ledger::{Event, Request, Requests, database_path},
+    now_ms,
+    operator::operate,
+    transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
+    triggers::Triggers,
+    warning,
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use guard::{Guard, Lease};
+use manifest::Manifest;
+use program::{FileId, Program, confirm_exit, limit, supervise};
+use rustix::{fs::statvfs, process::Pid};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, Read, Seek, Write},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::DirBuilderExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::{Path, PathBuf, absolute},
+    process::{Child, ExitCode, Stdio},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc::Receiver},
+    time::Duration,
+};
+use tempfile::{NamedTempFile, TempDir};
+use watch::{Input, PATIENCE, Watch};
+use wharfie_app::{
+    App,
+    host::{ACTIVITY_EFFECTS_MODE, MODE, decode, encode},
+};
+
+/// Return this from `main` to make `app` durable without any other program.
+///
+/// `<app> wharfie …` is Wharfie's. Every other command line goes to the
+/// application's CLI, which starts without reading `manifest`.
+///
+/// `manifest` is the application's `wharfie.app.json`. It must declare exactly
+/// the activities that `app` registers. Its `target` and entrypoints may be
+/// left out, because this program is both.
+pub fn run(app: App, manifest: &str) -> ExitCode {
+    if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
+        return guard::run();
+    }
+    let mut args = env::args_os().skip(1);
+    // A host has already chosen a role, whatever the arguments are.
+    if env::var_os(MODE).is_some() || args.next().is_none_or(|word| word != "wharfie") {
+        return app.run();
+    }
+    let result = args
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| anyhow!("expected UTF-8, not {arg:?}"))
+        })
+        .collect::<Result<Vec<_>>>()
+        .and_then(|args| operate(&Native::open(&app, manifest)?, &args));
+    result.unwrap_or_else(|error| {
+        warning::warn(format_args!("Error: {error:?}"));
+        warning::flush();
+        ExitCode::FAILURE
+    })
+}
+
+struct Native {
+    program: Arc<Program>,
+    manifest: Manifest,
+    revision_id: String,
+    managed_effects: bool,
+}
+
+impl Native {
+    fn open(app: &App, manifest: &str) -> Result<Self> {
+        let manifest = Manifest::parse(manifest, app.activities())
+            .context("invalid wharfie.app.json in this program")?;
+        let program = Program::open().context("read this program")?;
+        Ok(Self {
+            revision_id: ids::revision(&manifest.value, &program.digest),
+            program: Arc::new(program),
+            manifest,
+            managed_effects: app.has_managed_effects(),
+        })
+    }
+
+    /// Let the application turn its CLI arguments into one JSON input. It
+    /// runs in the caller's directory and environment, and explains a usage
+    /// error on stderr itself.
+    fn map(&self, args: &[String]) -> Result<Value> {
+        let mut reply = tempfile::tempfile()?;
+        let mut mapper = self.program.role("map");
+        mapper
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(reply.try_clone()?);
+        let mut child = self.program.spawn(&mut mapper, self.program.check()?)?;
+        let status = supervise(&mut child, false, limit(Duration::from_secs(10)), || {})?;
+        ensure!(status.success(), "{status}");
+        let mut bytes = Vec::new();
+        reply.rewind()?;
+        reply.take(MAX_FRAME + 1).read_to_end(&mut bytes)?;
+        decode(&bytes).context("expected one JSON value")
+    }
+}
+
+/// Start this program as an activity, which then waits for its start frame.
+fn activity(
+    program: &Program,
+    file: FileId,
+    directory: &Path,
+    transcript: &fs::File,
+    mode: &str,
+) -> Result<Child> {
+    let mut activity = program.role(mode);
+    activity
+        .env_clear()
+        .env(MODE, mode)
+        .current_dir(directory)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(transcript.try_clone()?);
+    program.spawn(&mut activity, file)
+}
+
+/// Deliver the start frame, wait for the process and read its transcript.
+/// `input` stays empty unless the whole frame was accepted. The SDK reads all
+/// of it before it calls a handler, so without it none has run.
+fn exchange(
+    child: &mut Child,
+    mut transcript: fs::File,
+    frame: &[u8],
+    input: &Input,
+    lease: &Lease,
+    watch: impl FnOnce(&Receiver<()>) -> Option<String> + Send,
+) -> Result<Vec<Value>> {
+    let stdin = child.stdin.take().context("missing stdin")?;
+    let mut stdin = fs::File::from(OwnedFd::from(stdin));
+    let status = supervise(child, true, watch, || {
+        // If the program has gone, its status and transcript say so.
+        if write_frame(&mut stdin, frame).is_ok() {
+            let _ = input.set(Mutex::new(stdin));
+            lease.sent();
+        }
+    })?;
+    ensure!(status.success(), "the activity ended with {status}");
+    transcript.rewind()?;
+    read_frames(transcript)
+}
+
+impl Host for Native {
+    fn identity(&self) -> Identity {
+        Identity {
+            app_id: self.manifest.app_id().into(),
+            revision_id: self.revision_id.clone(),
+        }
+    }
+
+    fn prepare(&self, name: &str, start: Start) -> Result<Request> {
+        let revision = &self.revision_id;
+        match start {
+            Start::Arguments(args) => {
+                let workflow = self.manifest.durable_workflow()?;
+                let input = self.map(&args);
+                let input =
+                    input.context("the arguments were not accepted; nothing was started")?;
+                self.manifest
+                    .start_workflow(revision, name, workflow, input)
+            }
+            Start::Workflow(id, input) => self.manifest.start_workflow(revision, name, &id, input),
+            Start::Activity(id, input) => self.manifest.start_activity(revision, name, &id, input),
+        }
+    }
+
+    fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
+        let attempts = Attempts {
+            program: self.program.clone(),
+            revision_id: self.revision_id.clone(),
+            root: absolute(root)?,
+            directory: root.join(ATTEMPTS),
+            managed_effects: self.managed_effects,
+            rehearsed: Mutex::default(),
+        };
+        // The store creates a data root that doesn't exist yet.
+        let root = &attempts.root;
+        let existing = root.ancestors().find(|path| path.is_dir());
+        attempts.rehearse(existing.context("missing data root")?)?;
+        Ok(Box::new(attempts))
+    }
+
+    fn running(&self, root: &Path, fence: &str) -> Result<bool> {
+        match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
+            Ok(transcript) => Ok(guard::is_shared(&transcript)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("open the transcript of this attempt"),
+        }
+    }
+
+    fn triggers(&self) -> Result<Triggers> {
+        self.manifest.triggers(&self.revision_id)
+    }
+
+    fn evidence(&self, path: &Path) -> Result<Value> {
+        let file = fs::File::open(path)?;
+        ensure!(file.metadata()?.is_file(), "expected a transcript file");
+        let frames = read_frames(file)?;
+        let [start, .., terminal] = frames.as_slice() else {
+            bail!("missing activity terminal");
+        };
+        transcript::verify_evidence(start, &frames[1..])?;
+        Ok(json!({
+            "status": terminal["type"], "start": start, "terminal": terminal, "frames": frames,
+        }))
+    }
+
+    fn health(&self, root: &Path) -> HostHealth {
+        let program_intact = Some(self.program.check().is_ok());
+        let disk_space_ok = absolute(root).ok().and_then(|abs| {
+            let existing = abs.ancestors().find(|path| path.is_dir())?;
+            let disk = statvfs(existing).ok()?;
+            let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+            Some(disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT)
+        });
+        HostHealth {
+            program_intact,
+            disk_space_ok,
+        }
+    }
+}
+
+/// In the data root.
+const ATTEMPTS: &str = "rust-demo/attempts";
+
+/// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
+fn transcript_name(fence: &str) -> String {
+    let (_, attempt) = fence.split_once(':').unwrap_or_default();
+    format!("{}.frames", attempt.replace(':', "-"))
+}
+
+/// Starts one activity and its guard for each attempt.
+struct Attempts {
+    program: Arc<Program>,
+    revision_id: String,
+    root: PathBuf,
+    directory: PathBuf,
+    managed_effects: bool,
+    /// The file that can run an activity.
+    rehearsed: Mutex<Option<FileId>>,
+}
+
+impl Attempts {
+    fn activity_mode(&self) -> &'static str {
+        if self.managed_effects {
+            ACTIVITY_EFFECTS_MODE
+        } else {
+            "activity"
+        }
+    }
+
+    /// Go through an attempt that is over before it starts, so that the SDK
+    /// runs no handler. A program that fails here would lose every attempt,
+    /// and each run with it.
+    ///
+    /// Do this again for every new file, even one with the same bytes: macOS
+    /// won't run a program that was overwritten in place.
+    fn rehearse(&self, parent: &Path) -> Result<FileId> {
+        let file = self.program.check()?;
+        let mut rehearsed = self.rehearsed.lock().unwrap_or_else(|e| e.into_inner());
+        if *rehearsed != Some(file) {
+            let scratch = tempfile::Builder::new()
+                .prefix(".wharfie-rehearsal-")
+                .tempdir_in(parent)?;
+            self.attempt_nothing(file, scratch.path()).context(
+                "this program can't run an activity, so nothing was started. An activity runs \
+                 `main` again, with an empty environment and without printing before `run`",
+            )?;
+            *rehearsed = Some(file);
+        }
+        Ok(file)
+    }
+
+    fn attempt_nothing(&self, file: FileId, scratch: &Path) -> Result<()> {
+        let id = "rehearsal";
+        let start = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "start",
+            "runId": id,
+            "revisionId": self.revision_id,
+            "activityId": id,
+            "invocationId": id,
+            "attemptId": id,
+            "fencingToken": id,
+            "deadlineUnixMs": 1,
+            "caller": {"metadata": {}},
+            "input": null,
+        });
+        let transcript = tempfile::tempfile_in(scratch)?;
+        let mut child = activity(
+            &self.program,
+            file,
+            scratch,
+            &transcript,
+            self.activity_mode(),
+        )?;
+        let frame = encode(&start).context("a rehearsal frame")?;
+        let allowed = || limit(Duration::from_secs(30));
+        let frames = exchange(
+            &mut child,
+            transcript.try_clone()?,
+            &frame,
+            &Input::new(),
+            &Lease::default(),
+            allowed(),
+        )?;
+        ensure!(
+            matches!(&frames[..], [end] if end["type"] == "deadline-exceeded"),
+            "it did not answer a rehearsal"
+        );
+
+        let mode = self.activity_mode();
+        // Another one must not outlive a resident that ends before the start.
+        // Then every pipe from the resident closes. Without a guard, that alone
+        // would make the activity give up by itself.
+        let mut child = activity(&self.program, file, scratch, &transcript, mode)?;
+        let mut guard = Guard::start(&self.program, file, &child, scratch, scratch)?;
+        child.stdin = None;
+        guard.abandon();
+        let status = supervise(&mut child, true, allowed(), || {})?;
+        ensure!(
+            status.signal() == Some(9),
+            "its guard did not end an activity, which ended with {status} instead"
+        );
+        Ok(())
+    }
+
+    /// A full disk would lose the outcome of any activity that runs now.
+    fn check_space(&self) -> Result<()> {
+        let disk = statvfs(&self.directory)?;
+        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+        // A filesystem without a size of its own reports no blocks at all.
+        ensure!(
+            disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT,
+            "less than 10 MiB is free in {}",
+            self.directory.display()
+        );
+        Ok(())
+    }
+}
+
+impl Runner for Attempts {
+    fn launch(&self) -> Result<Box<dyn Launch + '_>> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)
+            .with_context(|| format!("create {}", self.directory.display()))?;
+        self.check_space()?;
+        let file = self.rehearse(&self.directory)?;
+        let transcript = tempfile::Builder::new()
+            .prefix("unclaimed-")
+            .append(true)
+            .tempfile_in(&self.directory)?;
+        // The activity shares this lock through its stdout, unlike anything
+        // that it starts.
+        guard::share(transcript.as_file());
+        let scratch = tempfile::Builder::new()
+            .prefix("scratch-")
+            .tempdir_in(&self.directory)?;
+        let ledger = database_path(&self.root)?;
+        let child = activity(
+            &self.program,
+            file,
+            scratch.path(),
+            transcript.as_file(),
+            self.activity_mode(),
+        )?;
+        // From here on, dropping this ends the activity.
+        let mut waiting = Waiting {
+            attempts: self,
+            child,
+            guard: None,
+            input: Input::new(),
+            ledger,
+            transcript: Some(transcript),
+            _scratch: scratch,
+        };
+        waiting.guard = Some(Guard::start(
+            &self.program,
+            file,
+            &waiting.child,
+            &waiting.ledger,
+            &self.directory,
+        )?);
+        Ok(Box::new(waiting))
+    }
+
+    fn committed(&self, fence: &str) {
+        // Only a duplicate of the ledger is left if this fails.
+        let _ = fs::remove_file(self.directory.join(transcript_name(fence)));
+    }
+}
+
+/// A process that waits for its start frame. It writes to a file in the data
+/// root, not to this resident, so that it can finish and leave its whole
+/// transcript behind after the resident is killed.
+struct Waiting<'a> {
+    attempts: &'a Attempts,
+    child: Child,
+    guard: Option<Guard>,
+    input: Input,
+    ledger: PathBuf,
+    transcript: Option<NamedTempFile>,
+    _scratch: TempDir,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // Both do nothing if the process has already been waited for.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Launch for Waiting<'_> {
+    fn attempt(mut self: Box<Self>, start: &Value, effects: Effects) -> Result<Event> {
+        match self.run(start, effects) {
+            // The handler did not run, so this outcome is known.
+            Err(error) if self.input.get().is_none() => Ok(Event::Failed {
+                error: json!({
+                    "code": "activity-not-started",
+                    "name": "ActivityLaunchError",
+                    "message": format!("{error:#}"),
+                    "details": {},
+                }),
+                logs: vec![],
+            }),
+            outcome => outcome,
+        }
+    }
+}
+
+impl Waiting<'_> {
+    fn run(&mut self, start: &Value, effects: Effects) -> Result<Event> {
+        // An earlier output can leave no room for the identities around it.
+        let frame = encode(start).context("the input does not fit in a 1 MiB start frame")?;
+        let fence = start["fencingToken"].as_str().context("missing fence")?;
+        let transcript = self.transcript.take().context("already claimed")?;
+        let name = transcript_name(fence);
+        let path = self.attempts.directory.join(&name);
+        let mut transcript = transcript.persist(&path)?;
+        write_frame(&mut transcript, &frame)?;
+        // Only a guard that somebody killed can refuse this. It matters once
+        // this resident is killed too, and not to the outcome.
+        let guard = self.guard.as_mut();
+        let lease = guard.and_then(|guard| guard.arm(start, &name).ok());
+        let lease = lease.unwrap_or_default();
+        let deadline = start["deadlineUnixMs"].as_u64();
+        let run_id = start["runId"].as_str().context("missing run ID")?;
+        let watch = Watch::new(
+            &self.input,
+            start["attemptId"].as_str().context("missing attempt")?,
+            deadline,
+            Requests::new(self.ledger.clone(), run_id.to_owned()),
+        )
+        .telling(&lease);
+        let cancelled = watch.cancelled_flag();
+        let watch = |exited: &Receiver<()>| watch.wait(exited);
+        let (mut frames, exchanges) =
+            if self.attempts.managed_effects && start["invocationId"] == "manual" {
+                exchange::manual(
+                    &mut self.child,
+                    transcript,
+                    &path,
+                    start,
+                    &frame,
+                    &self.input,
+                    &cancelled,
+                    &lease,
+                    watch,
+                    effects,
+                )?
+            } else {
+                let frames = exchange(
+                    &mut self.child,
+                    transcript,
+                    &frame,
+                    &self.input,
+                    &lease,
+                    watch,
+                )?;
+                (frames, vec![])
+            };
+        // The guard is in the same group, so wait for it first.
+        self.guard = None;
+        confirm_exit(Pid::from_child(&self.child), PATIENCE)?;
+        ensure!(frames.first() == Some(start), "the start frame changed");
+        let event = transcript::outcome(start, frames.split_off(1), &exchanges)?;
+        verify_interruption(&event, deadline, cancelled.load(Ordering::Acquire))?;
+        Ok(event)
+    }
+}
+
+fn verify_interruption(event: &Event, deadline: Option<u64>, cancelled: bool) -> Result<()> {
+    match event {
+        Event::DeadlineExceeded { .. } => {
+            let now = now_ms()?;
+            ensure!(deadline.is_some_and(|at| now >= at), "it stopped too early");
+        }
+        Event::Cancelled { .. } => ensure!(cancelled, "it claimed cancellation without a request"),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn write_frame(out: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(frame.len()).map_err(io::Error::other)?;
+    out.write_all(&[&length.to_be_bytes(), frame].concat())
+}
+
+/// Read a start frame and everything after it. A partial frame is an error.
+fn read_frames(file: fs::File) -> Result<Vec<Value>> {
+    // Every frame also has a length prefix.
+    let limit = MAX_FRAME + MAX_TRANSCRIPT + 4 * 512;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "oversized transcript");
+    let mut frames = Vec::new();
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let (length, tail) = rest.split_first_chunk().context("truncated transcript")?;
+        let length = u32::from_be_bytes(*length) as usize;
+        let (frame, tail) = tail
+            .split_at_checked(length)
+            .context("truncated transcript")?;
+        frames.push(decode(frame).context("invalid activity frame")?);
+        rest = tail;
+    }
+    Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::Ledger;
+    use std::process::Command;
+
+    #[test]
+    fn a_spurious_cancelled_terminal_is_rejected_before_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_path = dir.path().canonicalize()?;
+        let ledger_path = dir_path.join("ledger.sqlite3");
+        rusqlite::Connection::open(&ledger_path)?.execute_batch(
+            "CREATE TABLE cancellations(run_id TEXT PRIMARY KEY, name TEXT, request_id TEXT, observed_ms INTEGER);",
+        )?;
+        let script = dir.path().join("rogue.sh");
+        // Read the start frame, emit a valid-looking `cancelled` terminal
+        // without any host cancel frame, and exit 0.
+        let reply = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "cancelled",
+            "attemptId": "attempt-1",
+            "sequence": 1,
+            "error": {
+                "code": "cancelled",
+                "name": "ActivityError",
+                "message": "Attempt cancelled.",
+                "details": {},
+            },
+        })
+        .to_string();
+        let mut frame = Vec::new();
+        write_frame(&mut frame, reply.as_bytes())?;
+        let reply_file = dir.path().join("reply.bin");
+        fs::write(&reply_file, &frame)?;
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nhead -c 1 >/dev/null\nexec /bin/cat '{}'\n",
+                reply_file.display()
+            ),
+        )?;
+        let transcript_file = tempfile::Builder::new()
+            .append(true)
+            .tempfile_in(dir.path())?;
+        let mut child = Command::new("/bin/sh")
+            .arg(&script)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(transcript_file.as_file().try_clone()?)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = json!({
+            "protocol": "wharfie.activity",
+            "protocolVersion": 1,
+            "type": "start",
+            "runId": "run-1",
+            "revisionId": "wrv1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "activityId": "a",
+            "invocationId": "inv-1",
+            "attemptId": "attempt-1",
+            "fencingToken": "1:attempt-1:00000000000000000000000000000000",
+            "caller": {"metadata": {}},
+            "input": null,
+        });
+        let start_bytes = encode(&start).context("start frame")?;
+        let mut transcript = transcript_file.into_file();
+        write_frame(&mut transcript, &start_bytes)?;
+        let input = Input::new();
+        let watch = Watch::new(
+            &input,
+            "attempt-1",
+            None,
+            Requests::new(ledger_path, "run-1".into()),
+        );
+        let cancelled = watch.cancelled_flag();
+        let frames = exchange(
+            &mut child,
+            transcript,
+            &start_bytes,
+            &input,
+            &Lease::default(),
+            |exited| watch.wait(exited),
+        )?;
+        confirm_exit(Pid::from_child(&child), PATIENCE)?;
+        let event = transcript::outcome(&start, frames[1..].to_vec(), &[])?;
+        assert!(matches!(event, Event::Cancelled { .. }));
+        assert!(verify_interruption(&event, None, cancelled.load(Ordering::Acquire)).is_err());
+
+        // Prove that committing this directly would fail the ledger, while
+        // rejecting it in native.rs turns it into a clean per-run abandonment.
+        crate::ledger::identify(Identity {
+            app_id: "effects".into(),
+            revision_id: "revision".into(),
+        });
+        let store = tempfile::tempdir()?;
+        let mut db = Ledger::open(store.path(), true)?;
+        let req = serde_json::from_value(json!({
+            "version": 4, "appId": "effects", "revisionId": "revision",
+            "workflowId": "w", "planId": "p", "runId": "run-1", "input": null,
+            "steps": [{
+                "kind": "activity", "id": "s", "activity": "a",
+                "invocationId": "inv-1", "attemptId": "attempt-1",
+                "input": {"kind": "workflow-input"},
+            }],
+        }))?;
+        let mut session = db.start("rogue", req)?;
+        db.begin_attempt(&mut session, 1)?;
+        assert!(db.commit(&mut session, event, 2).is_err());
+        db.abandon(&mut session, 2)?;
+        assert_eq!(session.run.status(), "UNCERTAIN");
+        Ok(())
+    }
+}

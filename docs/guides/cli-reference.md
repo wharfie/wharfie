@@ -8,7 +8,9 @@ since the [published v0.0.17 preview](recipient-preview.md).
 operates durable work from source. In a packaged executable, ordinary arguments
 belong to your application. `<app> wharfie …` selects its operator commands.
 
-- [Create an app](#create-an-app) or [package it](#package-the-app).
+- [Create an app](#create-an-app), [package it](#package-the-app) or [package a native program](native-applications.md).
+- [Build a Rust executable without Node](rust-applications.md) and use the [Rust resident operator commands](rust-operations.md). The commands below describe the Node host.
+- [Serve local MCP tools](#serve-local-mcp-tools) from a packaged app.
 - [Start a workflow](#start-a-durable-workflow), [trigger one from a webhook](workflow-webhooks.md), or [run a local resident](#run-a-local-resident).
 - [Inspect work and schedules with `status`](operator-status.md) or [check resident health with `doctor`](operator-status.md#check-an-unattended-worker).
 - [Manage a Linux service](#manage-a-linux-service) or [recover its coordinator](../../src/cli/README.md#recover-a-local-coordinator).
@@ -232,6 +234,15 @@ wharfie app manifest ./path/to/app
 wharfie app run <activity-id> --dir ./path/to/app --input '{"who":"cli-user"}'
 ```
 
+With `--input`, `app run` leaves stdin alone. Otherwise it reads one UTF-8
+JSON value from a pipe or redirected file until EOF. A terminal or empty
+input defaults to `{}`. If you spawn the CLI with a pipe, close the writer
+after sending the JSON or pass `--input` to run without waiting for EOF.
+
+```bash
+printf '%s\n' '{"who":"Zoë"}' | wharfie app run greet --dir ./path/to/app
+```
+
 To create one durable local manual run for an activity, use `wharfie ops` with
 an operator-chosen idempotency identity:
 
@@ -260,6 +271,123 @@ briefly acquires the local owner and appends the same `RUNNABLE` invocation
 while offline. The receipt contains the exact app revision and derived run ID;
 reuse the idempotency key only with the identical activity, input, and caller
 metadata. It does not imply that physical execution has begun.
+
+## Serve local MCP tools
+
+Add `mcp.tools` to `defineApp` to let a Model Context Protocol client launch
+the packaged executable as a local stdio server. For example, an app with a
+`greet` activity and a `save-greeting` workflow can expose two tools:
+
+```js
+import { defineApp } from '@wharfie/wharfie/app';
+
+const inputSchema = /** @type {const} */ ({
+  type: 'object',
+  properties: { name: { type: 'string', minLength: 1, maxLength: 80 } },
+  required: ['name'],
+  additionalProperties: false,
+});
+
+export default defineApp({
+  id: 'mcp-greetings',
+  main: './greetings.js',
+  activityModule: './greetings.js',
+  activities: { greet: {}, archive: {} },
+  workflows: {
+    'save-greeting': {
+      steps: [
+        {
+          id: 'save',
+          kind: 'activity',
+          activity: 'archive',
+          input: { kind: 'workflow-input' },
+        },
+      ],
+    },
+  },
+  mcp: {
+    tools: {
+      hello: {
+        description: 'Return a greeting now.',
+        inputSchema,
+        activity: 'greet',
+      },
+      'queue-hello': {
+        description: 'Start a durable greeting and return its run receipt.',
+        inputSchema,
+        workflow: 'save-greeting',
+      },
+    },
+  },
+});
+```
+
+Declare 1–64 tools using Wharfie logical IDs. Each needs a description,
+a self-contained JSON Schema 2020-12 with `type: 'object'`, and exactly one
+declared activity or workflow. The encoded JSON limits are 64 KiB per schema
+and 1 MiB for the entire `mcp` section. Packaging checks schemas in strict
+mode. To reuse a schema, put it in `$defs` and refer to it with a local JSON
+Pointer such as `"$ref": "#/$defs/address"`. A recursive reference must
+descend into a child value. Nested `$id`, dynamic or external references
+and asynchronous schemas are unsupported.
+
+Manifest secret checks also apply to tool and property names. For example,
+use `cursor` instead of `pageToken` for pagination.
+
+Arguments are validated without coercion and passed directly as JSON input.
+Use `additionalProperties: false` to reject unexpected fields. The key
+`__proto__` is reserved at every depth. Arguments are limited to 960 KiB of
+encoded JSON. For workflows, the start request and its metadata must fit
+within that limit.
+
+The [example handlers](../../examples/mcp-greetings/greetings.js) implement
+both activities. Clients can call `hello` and `queue-hello`; `archive` is
+only a workflow step. Build the example from the development checkout:
+
+```bash
+node ./bin/wharfie app package ./examples/mcp-greetings --json
+```
+
+Use a stdio client that supports the MCP `initialize` handshake. Set its
+command to the absolute `artifacts[0].path` from the receipt. For clients
+using `mcpServers`, the configuration looks like this:
+
+```json
+{
+  "mcpServers": {
+    "greetings": {
+      "command": "/absolute/path/to/the/executable",
+      "args": ["wharfie", "mcp"]
+    }
+  }
+}
+```
+
+Only `<app> wharfie mcp` starts the server. `<app> mcp` still goes to your CLI.
+Apps that omit `mcp` have no server command. Discovery returns only the listed
+tools. The server reserves stdout for MCP and exposes no operator commands,
+raw logs, resources, prompts or network listener.
+
+Call `hello` with `{"name":"Ada"}` to get `{"message":"Hello, Ada!"}`.
+Activity results are returned as JSON text, with object results also available
+as `structuredContent`. Choose short activities whose results are safe to share
+with the client. Cancelling a call or closing the connection requests
+cancellation of the running activity.
+
+`queue-hello` returns a redacted start receipt with a `runId`. Each call
+requests a new run. Within one session, the server admits workflow calls
+one at a time. Cancelling a call while it waits prevents that start.
+If admission is unconfirmed, inspect the run ID in the
+error before retrying. If the connection dropped before a reply, check
+`<app> wharfie list`. An admitted workflow survives cancellation or disconnect.
+Run the matching worker if one is not already running, then inspect the run in
+another terminal using the same local account and data root:
+
+```bash
+<app> wharfie worker
+<app> wharfie inspect --run-id <run-id>
+<app> wharfie output --run-id <run-id> --confirm-sensitive-output
+```
 
 ## Start a durable workflow
 
@@ -305,8 +433,8 @@ attempt a budget. For example:
 ```
 
 The budget is a positive safe integer in milliseconds. It starts at the
-durable `STARTED` event, includes worker startup and excludes time spent in
-the queue. The sealed plan fixes the budget. Handlers can check
+durable `STARTED` event and includes loading the activity. It excludes time
+spent in the queue or starting a packaged worker before the claim. The sealed plan fixes the budget. Handlers can check
 `runtime.invocation.deadlineUnixMs` and pass `runtime.signal` to cooperative
 operations. Grace, worker termination and cleanup can extend past the deadline.
 Omitting `timeoutMs` keeps the existing behavior.
@@ -700,6 +828,9 @@ use that same value for every foreground and service-management invocation,
 and the generated unit pins it for the resident. Retired per-store overrides
 are rejected for every packaged invocation, even when `WHARFIE_DATA_ROOT` is
 unset. Wharfie does not automatically migrate a legacy split-store layout.
+`service stop` and `service uninstall` clear a lingering systemd failure
+only on the exact managed unit with no main process, then check inactivity
+again. That cleanup does not replace a retained coordinator.
 Uninstall disables the unit and removes the executable selector while preserving
 immutable releases, ledger data, payloads, and application state. It retains
 both an installation identity tombstone and
@@ -889,9 +1020,16 @@ fence. For an abandoned attempt, `inspect --json` can include an optional
   "stage": "startup",
   "startFrame": "not-sent",
   "terminalFrame": "none",
-  "elapsedMs": 5032
+  "elapsedMs": 60012
 }
 ```
+
+A resident starts the worker for a packaged workflow activity before it
+claims the step. If the worker does not start within 60 seconds, the step stays
+runnable, stderr gets a `[workflow]` line and the resident tries again. See
+[ADR 0049](../architecture/decisions/0049-worker-start-before-claim.md).
+`ready-timeout` then covers loading the bundle, which has its own 60 seconds.
+Manual activities have five seconds for both.
 
 `startFrame` describes the host send, not handler execution. A bundle can run
 initializers before `ready`, and `sent` does not establish receipt. Likewise,
@@ -917,11 +1055,17 @@ Removal has a five-second wait limit of its own and may finish later.
 `worker-termination-failed` and `worker-termination-timeout` mean the host
 could not confirm worker exit. If a different failure came first, the diagnostic
 keeps its original category and adds `termination: "failed"` or `"timeout"`.
-After an unsuccessful stop or five seconds without confirmation, the local
-resident stops accepting work and reports a failure to its supervisor. The
-local coordinator stays `ACTIVE` even if the thread later exits. A native call
-may keep the process alive. Stop the old process and its helpers, then use
-the inspected coordinator takeover procedure before starting a replacement.
+Runner close and worker exit each get 60 seconds after an uninterrupted
+terminal, including a normal handler exception. A forced stop gets five
+seconds per step, including when the handler cooperates with cancellation,
+deadline expiry or drain expiry. A drain that expires after terminal
+acceptance does not shorten these local waits. See
+[ADR 0050](../architecture/decisions/0050-finishing-attempts-on-a-busy-host.md).
+If the exit is still unconfirmed, the local resident stops accepting work and
+reports a failure to its supervisor. The local coordinator stays `ACTIVE`
+even if the thread later exits. A native call may keep the process alive.
+Stop the old process and its helpers, then use the inspected coordinator
+takeover procedure before starting a replacement.
 Takeover alone does not resolve an uncertain attempt.
 
 For [supervised helpers](application-structure.md#run-a-supervised-local-helper)
@@ -932,6 +1076,11 @@ lost worker exit. `helper-launch-failed`, `helper-delivery-failed` and
 status of a program. After host death verify group exit and reacquire the
 application's own write lock before an inspected handoff. A killed parent
 alone does not exclude a writing descendant.
+
+`native-program-failed` means a
+[native activity](native-activity-protocol.md) crashed, exited with a nonzero
+status or did not finish after its terminal. `protocol-invalid` covers a
+malformed reply. Neither shows whether the program did its work.
 
 Pass the exact app/run/attempt IDs to source `logs`, or the run/attempt
 IDs to the packaged command. Source log inspection does not load current app
@@ -1243,6 +1392,11 @@ rejected. On a matching supported host, that step is a copy-pasteable command:
 wharfie app package ./path/to/app
 ```
 
+The directory holds either `wharfie.app.js` or, for a compiled program, the
+data-only [`wharfie.app.json`](native-applications.md). `app manifest`, `app run`
+and `ops --dir` accept both. A native application builds only for its host, so
+the multi-target and `--self-deployable` options below don't apply to it.
+
 Declare targets when producing artifacts for other machines. Targets use a
 complete Node version and one supported platform/architecture pair:
 
@@ -1271,6 +1425,11 @@ need a preinstalled Node runtime, container runtime, or hosted Wharfie service.
 Add `--self-deployable` when the operator SEA should carry an authenticated
 Linux x64 glibc SEA for the packaged deployment command.
 
+Keep generated files in a dedicated output directory. Both self-deployable
+builds exclude that directory from the source snapshot, including a custom
+`--output-dir ./build` inside the app. If application source changes between
+the two builds, Wharfie stops before publishing the operator executable.
+
 For consistent macOS identity across releases, pass
 `--macos-signing-identity <fingerprint>` to `wharfie app package`. Use the
 full 40-hex certificate fingerprint from `security find-identity -v -p codesigning`,
@@ -1279,6 +1438,8 @@ The exact matching identity signs `io.wharfie.app.<app-id>`. A missing or
 ambiguous identity, a failed signature check or a mismatched artifact record
 stops publication. There is no ad-hoc fallback for a pin. Without this option
 the signing identifier remains derived from the unsigned executable bytes.
+Each attempt signs a private copy of the verified build. A signing or
+verification failure leaves the unsigned executable intact for the next attempt.
 Keep credentials out of the manifest. Compare `codesign -d -r-` on the old,
 new and rollback binaries and test actual access in the intended login session.
 
@@ -1396,6 +1557,11 @@ inspect an older journal-bound deployment.
 
 For a busy guest, see [graceful updates](graceful-updates.md) for
 `deployment update --drain` and the recovery commands.
+During a pending drain, `deployment coordinator takeover` requires a
+guard-capable installed source, including for legacy journals.
+`service status --retained-transition` alone is insufficient. If the source
+rejects the guard, preserve the journal and follow the
+[pending-drain recovery procedure](remote-recovery.md#recover-a-source-killed-during-a-pending-drain).
 
 Invoke `deployment update` through the new SEA. Its authenticated embedded
 Linux payload is the only new release authority; provider, placement, machine,
@@ -1407,6 +1573,10 @@ unresolved transition. `deployment exec` runs only the committed current
 artifact and fails closed if the guest advanced before local settlement. Its
 argv may be ordinary application arguments or the artifact's reserved
 `wharfie ...` operator namespace; it is not a remote shell.
+It relays confirmed exit statuses 0–254. SSH also uses 255 for transport
+failure, so even a genuine application exit 255 is treated as unconfirmed:
+the controller exits 1 and withholds partial output. Inspect the run and
+any external effects before retrying a command that may have executed.
 
 `deployment rollback` selects the one prior release retained by a settled
 deployment. It verifies that release on the pinned guest without a local copy
@@ -1458,8 +1628,12 @@ and ambient dependency resolution are not accepted. Multiple entries must use
 lowercase npm registry names, be unique, and be sorted by name.
 
 Wharfie resolves those packages from the application's npm v3 lockfile, not
-from its ambient `node_modules`. Dependencies must ship usable bytes for the
-target: packaging does not run package lifecycle scripts or create `bin`
-links. Private registries, workspace lockfile selection, and musl Linux are
-unsupported. See [application structure](application-structure.md) for a
-manifest example.
+from its ambient `node_modules`. Each external must be a root production or
+optional dependency. Wharfie checks the requested roots and their dependencies
+without resolving unrelated root declarations, including development tools.
+The entire lockfile still contributes to the application revision.
+
+Dependencies must ship usable bytes for the target: packaging does not run
+package lifecycle scripts or create `bin` links. Private registries, workspace
+lockfile selection, and musl Linux are unsupported. See
+[application structure](application-structure.md) for a manifest example.

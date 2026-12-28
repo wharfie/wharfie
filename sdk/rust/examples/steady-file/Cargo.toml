@@ -1,0 +1,27 @@
+[package]
+name = "steady-file-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "steady-file-rs"
+
+[[bin]]
+name = "steady-file-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "steady-file"
+path = "src/bin/steady-file.rs"
+required-features = ["resident"]
+
+[features]
+resident = ["dep:wharfie-resident"]
+
+[dependencies]
+# O_NONBLOCK, so that opening a FIFO can't hang.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+wharfie-app = { path = "../.." }
+wharfie-resident = { path = "../../resident", optional = true }

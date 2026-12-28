@@ -200,6 +200,13 @@ preserves the workspace, controller executable, deployment journal, and SSH
 identity. These files are the authority needed to continue cleanup. Keep that
 directory private and do not remove it while cloud cleanup is unconfirmed.
 
+On AWS, keep `cleanup.json` with the journal. The independent audit can
+discover a root disk ID on a terminated instance after destruction has
+finished. It carries these IDs and conflicting inventory forward as
+`awsSearchIds` on retries, even when tags or mappings disappear. They
+require further reads and never authorize deletion. If this list reaches
+128 IDs, retain the run for manual reconciliation.
+
 `manual-inventory-required` with reason `apply-journal-missing` means apply
 was attempted but the runner found no journal to authorize destruction. Even
 an immediate command failure can hide a delayed provider operation. Keep the

@@ -2944,38 +2944,42 @@ describe('packaged deployment command adapter', () => {
     expect(harness.processRef.exitCode).toBe(1);
   });
 
-  it('does not expose partial output when remote execution has no exact exit', async () => {
-    const journal = STATUS_HETZNER_ACTIVE_JOURNAL;
-    const executeRemote = jest.fn(async () => ({
-      status: 'ambiguous',
-      exitCode: null,
-      signal: 'SIGKILL',
-      timedOut: true,
-      stdout: Buffer.from('partial stdout'),
-      stderr: Buffer.from('partial stderr'),
-    }));
-    const harness = makeStatusHarness(journal, { executeRemote });
+  it.each([null, 255])(
+    'does not expose partial output when remote execution has no exact exit (%s)',
+    async (exitCode) => {
+      const journal = STATUS_HETZNER_ACTIVE_JOURNAL;
+      const executeRemote = jest.fn(async () => ({
+        status: exitCode === null ? 'ambiguous' : 'exited',
+        exitCode,
+        signal: exitCode === null ? 'SIGKILL' : null,
+        timedOut: exitCode === null,
+        stdout: Buffer.from('partial stdout'),
+        stderr: Buffer.from('partial stderr'),
+      }));
+      const harness = makeStatusHarness(journal, { executeRemote });
 
-    await parse(harness.command, [
-      'exec',
-      '--deployment-instance',
-      journal.deploymentInstanceId,
-      '--',
-      'workflow',
-      'inspect',
-    ]);
+      await parse(harness.command, [
+        'exec',
+        '--deployment-instance',
+        journal.deploymentInstanceId,
+        '--',
+        'workflow',
+        'inspect',
+      ]);
 
-    expect(executeRemote).toHaveBeenCalledTimes(1);
-    expect(harness.output.failure).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message:
-          'Packaged deployment exec did not observe an exact remote exit.',
-      }),
-    );
-    expect(harness.output.stdout).not.toHaveBeenCalled();
-    expect(harness.output.stderr).not.toHaveBeenCalled();
-    expect(harness.processRef.exitCode).toBe(1);
-  });
+      expect(executeRemote).toHaveBeenCalledTimes(1);
+      expect(harness.output.failure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringMatching(
+            /did not observe an exact remote exit.*Check its effects before retrying/,
+          ),
+        }),
+      );
+      expect(harness.output.stdout).not.toHaveBeenCalled();
+      expect(harness.output.stderr).not.toHaveBeenCalled();
+      expect(harness.processRef.exitCode).toBe(1);
+    },
+  );
 
   it('derives Hetzner destroy authority from the journal without reading the deployment payload', async () => {
     const journal = STATUS_HETZNER_ACTIVE_JOURNAL;

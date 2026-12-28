@@ -41,6 +41,8 @@ try {
         assert.equal(run.allowedIpv4, config.controllerIpv4 + '/32');
         assert.match(run.runId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
         assert.match(run.deploymentInstanceId, /^wsnd1_[A-Za-z0-9_-]{43}$/);
+        const encoded = run.deploymentInstanceId.slice('wsnd1_'.length);
+        assert.equal(Buffer.from(encoded, 'base64url').toString('base64url'), encoded);
         assert.equal(preview.deployment.deploymentInstanceId, run.deploymentInstanceId);
         assert.equal(run.deploymentId, 'acceptance-' + run.runId);
         assert.equal(preview.status, 'actionable');

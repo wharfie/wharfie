@@ -12,9 +12,14 @@ import {
   createSingleNodeDeploymentJournalStore,
   getSingleNodeDeploymentDestructionRecoveryState,
   getSingleNodeDeploymentEffectiveDesired,
+  getSingleNodeDeploymentMutationAttempt,
   getSingleNodeDeploymentProvisioningRecoveryState,
   prepareSingleNodeDeploymentDestruction,
   prepareSingleNodeDeploymentMutations,
+  recordSingleNodeDeploymentAbsentAwsRootVolume,
+  recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
+  recordSingleNodeDeploymentAwsVerifiedInstance,
   recordSingleNodeDeploymentDeletion,
   validateSingleNodeDeploymentJournal,
 } from '../../single-node-deployment-journal.js';
@@ -608,6 +613,25 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
             journal = committed;
           }
 
+          /**
+           * @param {unknown} observation
+           * @param {unknown} [extra]
+           */
+          async function recordComputeObservation(observation, extra) {
+            await commit(
+              recordSingleNodeDeploymentAwsComputeObservation(
+                journal,
+                observation,
+                extra,
+              ),
+            );
+          }
+          /** @param {unknown} ids */
+          async function recordUntrackedIds(ids) {
+            await commit(
+              recordSingleNodeDeploymentAwsUntrackedIds(journal, ids),
+            );
+          }
           const prepared = journal.mutationAttempts.filter(
             (/** @type {Record<string, any>} */ attempt) =>
               attempt.state === 'prepared',
@@ -646,13 +670,28 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
             }
             const provisioningRecovery =
               getSingleNodeDeploymentProvisioningRecoveryState(journal);
+            const verifiedInstanceId =
+              getSingleNodeDeploymentMutationAttempt(journal, 'instance')
+                ?.verifiedInstanceId ?? null;
             const reconciled = await invoke(ports.reconcilePreparedCreates, {
               intent,
               cloudInitBytes,
               storedResourceIds: provisioningRecovery.storedResourceIds,
               storedMutationAttempts:
                 provisioningRecovery.storedMutationAttempts,
+              storedComputeObservation:
+                getSingleNodeDeploymentMutationAttempt(journal, 'rootVolume')
+                  ?.observedCompute ?? null,
+              verifiedInstanceId,
+              untrackedIds: journal.awsUntrackedIds ?? [],
+              recordVerifiedInstance: async (/** @type {unknown} */ id) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsVerifiedInstance(journal, id),
+                );
+              },
               api: authority.api,
+              recordComputeObservation,
+              recordUntrackedIds,
               recordMutationAttempts: async (
                 /** @type {unknown} */ attempts,
               ) => {
@@ -660,7 +699,24 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
                   prepareSingleNodeDeploymentMutations(journal, attempts),
                 );
               },
+              recordAbsentRootVolume: async (
+                /** @type {unknown} */ attempt,
+              ) => {
+                await authenticateAuthorityScope(authority, providerScope);
+                const destroying =
+                  journal.phase === 'destroying'
+                    ? journal
+                    : advanceSingleNodeDeploymentJournal(journal, 'destroying');
+                const settled = recordSingleNodeDeploymentAbsentAwsRootVolume(
+                  destroying,
+                  attempt,
+                );
+                await commit(destroying);
+                await commit(settled);
+              },
               recordResource: async (/** @type {unknown} */ resourceRecord) => {
+                if (verifiedInstanceId !== null)
+                  await authenticateAuthorityScope(authority, providerScope);
                 await commit(
                   completeSingleNodeDeploymentMutation(journal, resourceRecord),
                 );
@@ -690,9 +746,15 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
           const destroyed = await invoke(ports.convergeDestruction, {
             intent,
             storedResourceIds: destructionRecovery.storedResourceIds,
+            observedRootVolumeId:
+              getSingleNodeDeploymentMutationAttempt(journal, 'rootVolume')
+                ?.observedCompute?.rootVolumeId ?? null,
             storedDestroyAttempts: destructionRecovery.storedDestroyAttempts,
             storedDeletionRecords: destructionRecovery.storedDeletionRecords,
             api: authority.api,
+            recordComputeObservation,
+            recordUntrackedIds,
+            untrackedIds: journal.awsUntrackedIds ?? [],
             recordDestroyAttempt: async (/** @type {unknown} */ attempt) => {
               await commit(
                 prepareSingleNodeDeploymentDestruction(journal, attempt),

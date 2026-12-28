@@ -78,6 +78,11 @@ class Reconcilable {
      * @type {Error[]}
      */
     this._destroyErrors = [];
+    /**
+     * Set when the latest reconcile gave up, so dependents stop waiting.
+     * @type {{ error: unknown } | null}
+     */
+    this._reconcileFailure = null;
 
     this.setStatus(status);
   }
@@ -165,7 +170,29 @@ class Reconcilable {
     };
   }
 
+  /**
+   * A group never retries because its members already do. A step says no to an
+   * error that would come back every time.
+   * @param {unknown} _error - Why the attempt failed.
+   * @returns {boolean} - Whether to try again.
+   */
+  _retriesReconcile(_error) {
+    return true;
+  }
+
   async reconcile() {
+    // Clear this before the first await. A group starts all of its members
+    // together, so none of them can see a failure from an earlier run.
+    this._reconcileFailure = null;
+    try {
+      await this._reconcileUntilStable();
+    } catch (error) {
+      this._reconcileFailure = { error };
+      throw error;
+    }
+  }
+
+  async _reconcileUntilStable() {
     if ([Status.DESTROYING].includes(this.status)) {
       await this.destroy();
       return;
@@ -183,11 +210,16 @@ class Reconcilable {
     await this._pre_reconcile();
     this.reconcile_start = Date.now();
     while (reconcile_attempts < this._MAX_RETRIES) {
+      const pending = this.dependsOn.filter(
+        (dependency) => !dependency.isStable(),
+      );
+      const failed = pending.find((dependency) => dependency._reconcileFailure);
+      if (failed?._reconcileFailure) throw failed._reconcileFailure.error;
+      if (pending.length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
       try {
-        if (this.dependsOn.find((dependency) => !dependency.isStable())) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          continue;
-        }
         await this._reconcile();
         this.reconcile_end = Date.now();
         this.setStatus(Status.STABLE);
@@ -201,6 +233,8 @@ class Reconcilable {
         });
         // @ts-ignore
         this._reconcileErrors.push(error);
+        if (!this._retriesReconcile(error)) throw error;
+        if (reconcile_attempts + 1 >= this._MAX_RETRIES) throw error;
         await new Promise((resolve) =>
           setTimeout(
             resolve,
@@ -251,6 +285,7 @@ class Reconcilable {
         });
         // @ts-ignore
         this._destroyErrors.push(error);
+        if (destroy_attempts + 1 >= this._MAX_RETRIES) throw error;
         await new Promise((resolve) =>
           setTimeout(
             resolve,

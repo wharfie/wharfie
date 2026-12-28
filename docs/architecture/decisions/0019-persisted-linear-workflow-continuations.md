@@ -282,6 +282,15 @@ Repeated due observations, concurrent cancellation, response loss, and process
 restart return or observe the one retained decision rather than creating
 another firing.
 
+If the next activity's selected input and caller metadata together exceed
+983,040 encoded JSON bytes, or the next timer's due time would exceed the
+safe integer range, the same fire commits `FAILED` with cursor disposition
+`TIMER_SUCCESSOR_FAILED`. The timer output remains readable, the ready row
+is removed, and no successor or attempt is created. `ops output` identifies
+the unrepresentable step. Replay checks the same limit against the verified
+values, including for waits admitted before this behavior was introduced.
+Storage, integrity and fence failures do not authorize this decision.
+
 This local single-node timer uses wall-clock time only to establish
 eligibility. It does not claim exact firing time or solve clock trust across
 machines. Store-authoritative time, leases, and coordinator epochs remain part

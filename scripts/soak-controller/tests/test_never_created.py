@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +31,7 @@ def evidence(provider='hetzner'):
     """Runner files for a soak that failed at preview, modelled on November."""
     run = {
         'format': 'wharfie.live-deployment.run.v1', 'runId': RUN_ID, 'provider': provider,
+        'placement': 'us-east-2' if provider == 'aws' else 'fsn1',
         'deploymentId': 'acceptance-' + RUN_ID, 'deploymentInstanceId': None,
         'applyAttempted': False,
     }
@@ -45,7 +47,8 @@ def evidence(provider='hetzner'):
     retirement = {
         'format': 'wharfie.live-deployment.retirement.v1',
         'binding': {'runId': RUN_ID, 'deploymentId': 'acceptance-' + RUN_ID,
-                    'deploymentInstanceId': None, 'provider': provider},
+                    'deploymentInstanceId': None, 'provider': provider,
+                    'runStateId': supervisor.run_state_id(run)},
         'cleanup': {'status': 'not-created'},
     }
     cleanup = {
@@ -95,6 +98,25 @@ def operations_files():
 
 
 class NeverCreatedEvidenceTests(unittest.TestCase):
+    def test_run_state_identity_matches_the_real_js_canonicalizer(self):
+        runs = [evidence()['run.json'], absence_files('aws')['run.json']]
+        runs.append(dict(runs[1], artifactRecord={'size': 175639744, 'label': 'é\n"☃',
+                                                 'z': [None, True, False, {'b': 0, 'a': 'nested'}],
+                                                 '10': 10, '2': 2, '🌎': 1, '\ue000': 2},
+                         soak={'startedAt': 1800000000000, 'durationMs': 172800000}))
+        script = '''
+import { readFileSync } from 'node:fs';
+import { createCanonicalJsonSha256Id } from './src/core/runtime/content-id.js';
+const runs = JSON.parse(readFileSync(0, 'utf8'));
+console.log(JSON.stringify(runs.map(value => createCanonicalJsonSha256Id({
+  domain: 'wharfie:live-deployment-run:v1', prefix: 'wlrs1', value,
+}))));
+'''
+        actual = subprocess.run(['node', '--input-type=module', '-e', script], check=True,
+                                cwd=Path(__file__).resolve().parents[3], input=json.dumps(runs),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual([supervisor.run_state_id(run) for run in runs], json.loads(actual.stdout))
+
     def test_accepts_exact_pre_apply_failure_evidence(self):
         self.assertTrue(accepted(evidence()))
         files = evidence()
@@ -118,6 +140,11 @@ class NeverCreatedEvidenceTests(unittest.TestCase):
                 cleanup={'status': 'absent'}),
             'retained workspace': lambda f: f['cleanup-report.json'].update(workspaceRemoved=False),
             'foreign retirement run': lambda f: f['retirement.json']['binding'].update(runId='other'),
+            'missing state id': lambda f: f['retirement.json']['binding'].pop('runStateId'),
+            'wrong format': lambda f: f['retirement.json'].update(format='other'),
+            'changed placement': lambda f: f['run.json'].update(placement='other'),
+            'extra binding': lambda f: f['retirement.json']['binding'].update(unexpected=True),
+            'unsafe integer': lambda f: f['run.json'].update(size=2**53),
             'foreign provider': lambda f: f['retirement.json']['binding'].update(provider='aws'),
             'extra cleanup detail': lambda f: f['retirement.json']['cleanup'].update(reason='lost'),
             'empty phases': lambda f: f['report.json'].update(phases=[]),
@@ -171,8 +198,8 @@ class NeverCreatedSupervisorTests(unittest.TestCase):
                 logger.removeHandler(handler)
                 handler.close()
 
-    def campaign(self):
-        campaign = supervisor.Campaign(self.config, supervisor.Evidence(self.config, self.client), TOKEN, creator=True)
+    def campaign(self, creator=True):
+        campaign = supervisor.Campaign(self.config, supervisor.Evidence(self.config, self.client), TOKEN, creator=creator)
         def settle_diagnostics():
             if campaign.diagnostic_thread is not None:
                 campaign.diagnostic_thread.join(2)
@@ -212,6 +239,31 @@ class NeverCreatedSupervisorTests(unittest.TestCase):
             self.assertEqual(restarted.run_one(label), result)
         invoke_again.assert_not_called()
         export_again.assert_not_called()
+
+    def test_stale_pre_apply_retirement_cannot_settle_after_the_last_attempt(self):
+        label = 'rehearsal-hetzner'
+        files = evidence()
+        self.assertIs(files['run.json']['applyAttempted'], False)
+        run_dir = self.write_run(label, files)
+        campaign = self.campaign()
+        outcome = {'label': label, 'provider': 'hetzner', 'status': 'failed',
+                   'settlementAttempts': supervisor.CLEANUP_ATTEMPTS, 'proofExported': False}
+        supervisor.record_cleanup(run_dir, outcome)
+        self.assertIs(outcome['neverCreated'], True)
+        campaign.put_outcome(label, outcome)
+        # The saved flag predates a change to run.json; no matching retirement
+        # was written for the new authority, even though applyAttempted is false.
+        supervisor.atomic_json(run_dir / 'run.json', dict(files['run.json'], placement='nbg1'))
+        restarted = self.campaign(creator=False)
+        with patch.object(restarted, 'invoke') as invoke, patch.object(supervisor.time, 'sleep'), \
+             self.assertRaisesRegex(RuntimeError, 'settlement-incomplete'):
+            restarted.run()
+        invoke.assert_not_called()
+        result = restarted.state['runs'][label]
+        self.assertIs(result['neverCreated'], False)
+        self.assertIs(result['cleanupVerifiedAbsent'], False)
+        self.assertEqual(result['settlementAttempts'], supervisor.CLEANUP_ATTEMPTS)
+        self.assertEqual(result['status'], 'failed')
 
     def test_retained_workspace_or_attempted_apply_still_requires_packaged_cleanup(self):
         for name, files, workspace in (('workspace', evidence('aws'), True),
@@ -490,7 +542,7 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         operator = self.operator({'rehearsal-aws': self.absent_aws(),
                                   'rehearsal-hetzner': self.never_created_hetzner()})
         operator.teardown()
-        operator.delete_controller.assert_called_once_with()
+        operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
 
     def test_manual_inventory_cannot_authorize_teardown_even_with_stale_absent_flag(self):
         outcome = {'status': 'failed', 'proofExported': True, 'manualInventoryRequired': True,
@@ -518,9 +570,14 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         operator.delete_controller.assert_not_called()
 
     def test_teardown_requires_collected_bound_absence_and_complete_inventory(self):
-        for case in ('unlisted', 'missing role', 'late resource', 'foreign identity'):
+        for case in ('unlisted', 'missing role', 'late resource', 'foreign identity',
+                     'changed placement', 'missing state id', 'extra binding', 'noncanonical identity'):
             with self.subTest(case):
                 outcome, files = self.absent_aws()
+                if case == 'noncanonical identity':
+                    # Re-bind every receipt to the same noncanonical spelling.
+                    run = dict(files['run.json'], deploymentInstanceId='wsnd1_' + 'A' * 42 + 'B')
+                    files = absence_files('aws', run)
                 inventory = files['report.json']['cleanup']['inventory']
                 if case == 'missing role':
                     inventory.pop()
@@ -528,6 +585,12 @@ class NeverCreatedTeardownTests(unittest.TestCase):
                     inventory[0]['count'] = 1
                 if case == 'foreign identity':
                     files['run.json']['deploymentInstanceId'] = 'other'
+                if case == 'changed placement':
+                    files['run.json']['placement'] = 'us-east-1'
+                if case == 'missing state id':
+                    files['retirement.json']['binding'].pop('runStateId')
+                if case == 'extra binding':
+                    files['retirement.json']['binding']['unexpected'] = None
                 operator = self.operator({'rehearsal-aws': (outcome, files)},
                                          [('rehearsal-aws', 'retirement.json')] if case == 'unlisted' else [])
                 with self.assertRaisesRegex(RuntimeError, 'independent-guest-audit-not-absent'):
@@ -540,12 +603,18 @@ class NeverCreatedTeardownTests(unittest.TestCase):
         identity['retirement.json']['binding']['deploymentInstanceId'] = 'wsnd1_' + 'A' * 43
         missing = evidence()
         del missing['retirement.json']
+        stale = evidence()
+        stale['run.json']['placement'] = 'nbg1'
+        unbound = evidence()
+        del unbound['retirement.json']['binding']['runStateId']
         passed_claim = self.never_created_hetzner()
         passed_claim[0]['status'] = 'passed'
         foreign_outcome = self.never_created_hetzner()
         foreign_outcome[0]['provider'] = 'aws'
         cases = {
             'deployment identity': (self.never_created_hetzner(identity), 'not-never-created'),
+            'stale pre-apply retirement': (self.never_created_hetzner(stale), 'not-never-created'),
+            'unbound pre-apply retirement': (self.never_created_hetzner(unbound), 'not-never-created'),
             'apply attempted': (self.never_created_hetzner(apply_failure(evidence())), 'not-never-created'),
             'uncollected retirement': (self.never_created_hetzner(missing), 'not-collected'),
             'passed outcome': (passed_claim, 'not-never-created'),

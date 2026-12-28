@@ -56,17 +56,5 @@ export async function main(argv = process.argv) {
     return;
   }
 
-  const initializing = argv[2] === 'app' && argv[3] === 'init';
-  if (!initializing && !process.stdin.isTTY) {
-    process.env.stdin = '';
-    process.stdin.on('readable', () => {
-      const chunk = process.stdin.read();
-      if (chunk !== null) {
-        process.env.stdin += chunk;
-      }
-    });
-    await new Promise((resolve) => process.stdin.on('end', resolve));
-  }
-
   await program.parseAsync(argv);
 }

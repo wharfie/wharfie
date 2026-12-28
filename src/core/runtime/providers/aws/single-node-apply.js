@@ -21,9 +21,14 @@ import {
   getSingleNodeDeploymentCurrentRelease,
   getSingleNodeDeploymentEffectiveDesired,
   getSingleNodeDeploymentEffectiveTargetRelease,
+  getSingleNodeDeploymentMutationAttempt,
   getSingleNodeDeploymentProvisioningRecoveryState,
   getSingleNodeDeploymentReleaseTransition,
   prepareSingleNodeDeploymentMutations,
+  rejectSingleNodeDeploymentMutation,
+  recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
+  recordSingleNodeDeploymentAwsVerifiedInstance,
   recordSingleNodeDeploymentResource,
   recordSingleNodeDeploymentSshHost,
   recordSingleNodeDeploymentTransitionActivation,
@@ -39,6 +44,7 @@ import { acquireSingleNodeDeploymentOperationLock } from '../../single-node-depl
 import { validateProviderScope } from '../../deployment-provider-scope.js';
 import { createAwsSingleNodeReadAuthority } from './authority.js';
 import { createAwsSingleNodeOperationAuthority } from './operation-authority.js';
+import { validateAwsProvisioningMutationAttempt } from './single-node-journal-evidence.js';
 import {
   convergeAwsSingleNodeProvisioning,
   verifyAwsSingleNodeProvisioning,
@@ -937,6 +943,10 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
         /** @type {Readonly<Record<string, any>>} */
         let provisioned;
         if (currentJournal.phase === 'provisioning') {
+          if (currentJournal.awsUntrackedIds)
+            throw new Error(
+              'awsSingleNodeApply cannot launch over conflicting EC2 inventory.',
+            );
           const recovery =
             getSingleNodeDeploymentProvisioningRecoveryState(currentJournal);
           provisioned = validateProvisioningResult(
@@ -945,7 +955,45 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
               cloudInitBytes: cloudInit.bytes,
               storedResourceIds: recovery.storedResourceIds,
               storedMutationAttempts: recovery.storedMutationAttempts,
+              storedComputeObservation:
+                getSingleNodeDeploymentMutationAttempt(
+                  currentJournal,
+                  'rootVolume',
+                )?.observedCompute ?? null,
+              verifiedInstanceId:
+                getSingleNodeDeploymentMutationAttempt(
+                  currentJournal,
+                  'instance',
+                )?.verifiedInstanceId ?? null,
+              recordVerifiedInstance: async (/** @type {unknown} */ id) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsVerifiedInstance(
+                    currentJournal,
+                    id,
+                  ),
+                );
+              },
               api: authority.api,
+              recordUntrackedIds: async (/** @type {unknown} */ ids) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsUntrackedIds(
+                    currentJournal,
+                    ids,
+                  ),
+                );
+              },
+              recordComputeObservation: async (
+                /** @type {unknown} */ observation,
+                /** @type {unknown} */ extra,
+              ) => {
+                await commit(
+                  recordSingleNodeDeploymentAwsComputeObservation(
+                    currentJournal,
+                    observation,
+                    extra,
+                  ),
+                );
+              },
               recordMutationAttempts: async (
                 /** @type {unknown} */ attempts,
               ) => {
@@ -954,6 +1002,21 @@ export function createAwsSingleNodeApplyCoordinator(dependencies) {
                     currentJournal,
                     attempts,
                   ),
+                );
+              },
+              recordLaunchRejection: async (/** @type {unknown} */ attempt) => {
+                if (recovery.storedMutationAttempts.instance !== null) {
+                  throw new Error(
+                    'Cannot reject a previously fenced EC2 launch.',
+                  );
+                }
+                const launch = validateAwsProvisioningMutationAttempt(
+                  attempt,
+                  providerIntent,
+                  'instance',
+                );
+                await commit(
+                  rejectSingleNodeDeploymentMutation(currentJournal, launch),
                 );
               },
               recordResource: async (/** @type {unknown} */ resourceRecord) => {

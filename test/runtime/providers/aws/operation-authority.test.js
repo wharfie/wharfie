@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import { AwsInstanceNotFoundError } from '../../../../src/core/runtime/providers/aws/instance-not-found.js';
 
 import {
   AWS_SINGLE_NODE_OPERATION_MAX_ATTEMPTS,
@@ -206,6 +207,106 @@ describe('AWS single-node operation authority', () => {
       undefined,
     );
 
+    await authority.close();
+  });
+
+  it.each([
+    ['VcpuLimitExceeded', 400],
+    ['UnauthorizedOperation', 403],
+  ])(
+    'passes only a safe %s refusal for a single launch attempt',
+    async (name, httpStatusCode) => {
+      const harness = makeHarness();
+      const authority = await harness.open({ region: REGION });
+      const error = Object.assign(new Error('provider-secret'), {
+        name,
+        $metadata: {
+          httpStatusCode,
+          attempts: 1,
+          requestId: 'provider-secret',
+        },
+      });
+      harness.ec2.runInstances.mockRejectedValue(error);
+      harness.ec2.deleteVolume.mockRejectedValue(error);
+      const rejected = await authority.api
+        .runInstances({})
+        .catch((/** @type {Error} */ failure) => failure);
+      expect(rejected).toMatchObject({
+        code: 'AWS_SINGLE_NODE_LAUNCH_REJECTED',
+        reason: name,
+      });
+      expect(rejected.message).toContain(name);
+      expect(rejected).not.toHaveProperty('cause');
+      expect(JSON.stringify(rejected)).not.toContain('provider-secret');
+      await expect(authority.api.deleteVolume({})).rejects.toBeInstanceOf(
+        AwsSingleNodeOperationMutationError,
+      );
+    },
+  );
+
+  it.each([
+    { name: 'VcpuLimitExceeded' },
+    { name: 'VcpuLimitExceeded', $metadata: { httpStatusCode: 500 } },
+    {
+      name: 'VcpuLimitExceeded',
+      $metadata: { httpStatusCode: 400 },
+      $fault: 'server',
+    },
+    {
+      name: 'UnauthorizedOperation',
+      $metadata: { httpStatusCode: 403, attempts: 2 },
+    },
+    { name: 'IdempotentParameterMismatch', $metadata: { httpStatusCode: 400 } },
+    { name: 'RequestLimitExceeded', $metadata: { httpStatusCode: 400 } },
+  ])('preserves ambiguity for %j', async (error) => {
+    const harness = makeHarness();
+    const authority = await harness.open({ region: REGION });
+    harness.ec2.runInstances.mockRejectedValue(error);
+    await expect(authority.api.runInstances({})).rejects.toBeInstanceOf(
+      AwsSingleNodeOperationMutationError,
+    );
+  });
+
+  it('preserves only scope-checked explicit single-ID instance not-found evidence', async () => {
+    const harness = makeHarness();
+    const authority = await harness.open({ region: REGION });
+    const request = { InstanceIds: ['i-0123456789abcdef0'] };
+    const missing = {
+      name: 'InvalidInstanceID.NotFound',
+      $metadata: { httpStatusCode: 400, attempts: 1 },
+      message: 'private',
+    };
+    harness.ec2.describeInstances.mockRejectedValue(missing);
+    const failure = await authority.api
+      .describeInstances(request)
+      .catch((/** @type {unknown} */ error) => error);
+    expect(failure).toBeInstanceOf(AwsInstanceNotFoundError);
+    expect(JSON.stringify(failure)).not.toContain('private');
+    expect(harness.sts.getCallerIdentity).toHaveBeenCalledTimes(2);
+    for (const input of [
+      { Filters: [] },
+      { InstanceIds: [...request.InstanceIds, 'i-0aaaaaaaaaaaaaaa0'] },
+    ]) {
+      await expect(
+        authority.api.describeInstances(input),
+      ).rejects.toBeInstanceOf(AwsSingleNodeOperationReadError);
+    }
+    for (const failure of [
+      { ...missing, name: 'UnauthorizedOperation' },
+      { ...missing, $metadata: { httpStatusCode: 500 } },
+      { ...missing, $metadata: { httpStatusCode: 400, attempts: 2 } },
+    ]) {
+      harness.ec2.describeInstances.mockRejectedValueOnce(failure);
+      await expect(
+        authority.api.describeInstances(request),
+      ).rejects.toBeInstanceOf(AwsSingleNodeOperationReadError);
+    }
+    harness.sts.getCallerIdentity.mockResolvedValueOnce(
+      identity('999999999999'),
+    );
+    await expect(
+      authority.api.describeInstances(request),
+    ).rejects.toBeInstanceOf(AwsSingleNodeOperationScopeChangedError);
     await authority.close();
   });
 

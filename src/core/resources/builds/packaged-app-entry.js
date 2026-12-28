@@ -1,3 +1,5 @@
+import { unwrapModuleNamespace } from '../../lib/module-namespace.js';
+
 /**
  * The one top-level word reserved by packaged applications for Wharfie-owned
  * operator commands. All other argv belongs to the application.
@@ -77,7 +79,7 @@ function getRuntimeArgs(environment = process.env) {
  * @returns {{ kind: 'command' | 'function', value: any } | undefined} - Result.
  */
 function resolveCliHandler(moduleLike, cliExportName) {
-  const candidate = moduleLike || {};
+  const candidate = unwrapModuleNamespace(moduleLike) || {};
 
   if (typeof cliExportName === 'string' && cliExportName.trim()) {
     const requestedExport = cliExportName.trim();

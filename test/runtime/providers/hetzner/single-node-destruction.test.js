@@ -203,11 +203,14 @@ function makeProvider(intent, options = {}) {
       id: IDS.firewall,
       name: intent.resources.firewall.ownership.name,
       labels: intent.resources.firewall.ownership.labels,
+      appliedTo: [],
     },
     primaryIp: {
       id: IDS.primaryIp,
       name: intent.resources.primaryIp.ownership.name,
       labels: intent.resources.primaryIp.ownership.labels,
+      assigneeId: null,
+      assigneeType: 'unassigned',
     },
     server: {
       id: IDS.server,
@@ -570,6 +573,109 @@ describe('Hetzner single-node destruction convergence', () => {
       role: 'server',
     });
     expect(provider.recordDestroyAttempt).not.toHaveBeenCalled();
+    expect(provider.api.deleteServer).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'servers',
+    'label selector',
+    'contradictory list',
+    'attached during journal write',
+    'missing targets',
+  ])(
+    'refuses to delete a firewall with %s after the owned server disappears',
+    async (kind) => {
+      const intent = await makeIntent();
+      const provider = makeProvider(intent);
+      provider.state.server = [];
+      provider.state.primaryIp = [];
+      const [firewall] = provider.state.firewall;
+      const targets = Array.from({ length: 6 }, (_, i) => ({
+        type: 'server',
+        serverId: 100 + i,
+        labelSelector: null,
+        appliedToResources: [],
+      }));
+      if (kind === 'contradictory list') {
+        provider.api.listFirewalls.mockResolvedValueOnce([
+          { ...firewall, appliedTo: targets },
+        ]);
+      } else if (kind === 'attached during journal write') {
+        provider.recordDestroyAttempt.mockImplementationOnce(async () => {
+          firewall.appliedTo = targets;
+        });
+      } else if (kind === 'missing targets') {
+        delete firewall.appliedTo;
+      } else {
+        firewall.appliedTo =
+          kind === 'servers'
+            ? targets
+            : [
+                {
+                  type: 'label_selector',
+                  serverId: null,
+                  labelSelector: 'team=other',
+                  appliedToResources: [],
+                },
+              ];
+      }
+      await expect(
+        convergeHetznerSingleNodeDestruction({
+          intent,
+          storedResourceIds: IDS,
+          ...convergenceEffects(provider),
+        }),
+      ).rejects.toMatchObject({
+        code: 'HETZNER_DESTRUCTION_CONFLICT',
+        role: 'firewall',
+        reason: 'unexpected-attachment',
+      });
+      expect(provider.api.deleteFirewall).not.toHaveBeenCalled();
+      expect(provider.deletions.map((record) => record.role)).not.toContain(
+        'firewall',
+      );
+    },
+  );
+
+  it('refuses to delete an address assigned to another server', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    provider.state.server = [];
+    Object.assign(provider.state.primaryIp[0], {
+      assigneeId: 123,
+      assigneeType: 'server',
+    });
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      }),
+    ).rejects.toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'primaryIp',
+      reason: 'unexpected-attachment',
+    });
+    expect(provider.api.deletePrimaryIp).not.toHaveBeenCalled();
+    expect(provider.api.deleteFirewall).not.toHaveBeenCalled();
+  });
+
+  it('rejects conflicting ownership even when a later exact ID read matches', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    provider.api.listServers.mockResolvedValueOnce([
+      { ...provider.state.server[0], labels: {} },
+    ]);
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      }),
+    ).rejects.toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'server',
+    });
     expect(provider.api.deleteServer).not.toHaveBeenCalled();
   });
 

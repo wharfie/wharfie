@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 
 import { Command } from 'commander';
 
+import { unwrapModuleNamespace } from '../../lib/module-namespace.js';
+
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
 import { resolveManifestWorkflowStartBinding } from '../durable-workflow-host.js';
 import {
@@ -149,7 +151,8 @@ export async function withOperatorStdoutReserved(operation) {
  * @returns {Promise<any>} - Bounded JSON workflow input.
  */
 async function projectDurableCliInput(options) {
-  const mapper = options.moduleLike?.[options.exportName];
+  const moduleLike = unwrapModuleNamespace(options.moduleLike);
+  const mapper = moduleLike?.[options.exportName];
   if (typeof mapper !== 'function') {
     throw new TypeError(
       `cli.durable.export '${options.exportName}' is not a callable export of cli.entrypoint.path.`,
@@ -209,6 +212,36 @@ export async function projectVerifiedDurableCliInput(options) {
 }
 
 /**
+ * Admit a named workflow and verify the redacted receipt against this revision.
+ * @param {ReturnType<typeof resolveManifestActivityExecutionIdentity>} identity - Bound application.
+ * @param {Parameters<DurableWorkflowStarter>[0]} request - Trusted admission request.
+ * @param {DurableWorkflowStarter} [startWorkflow] - Local admission service.
+ * @returns {Promise<Readonly<Record<string, any>>>} - Validated start receipt.
+ */
+export async function startWorkflowWithReceipt(
+  identity,
+  request,
+  startWorkflow = startLocalDurableManifestWorkflow,
+) {
+  const { workflowId, idempotencyKey } = request;
+  const workflow = resolveManifestWorkflowStartBinding({
+    identity,
+    workflowId,
+  });
+  const runId = createWorkflowRunId({ appId: identity.appId, idempotencyKey });
+  const result = await startWorkflow(request);
+  return createDurableWorkflowStartReceipt(result, {
+    runId,
+    appId: identity.appId,
+    revisionId: identity.revisionId,
+    workflowId,
+    idempotencyKey,
+    planId: workflow.planId,
+    definition: workflow.planPayload.definition,
+  });
+}
+
+/**
  * Create the shared source or packaged workflow-start command. The loader is
  * the only host-specific seam; all mutation and response validation is shared.
  * @param {{loadExecution: (options: Record<string, any>) => Promise<DurableWorkflowStartExecutionHandle> | DurableWorkflowStartExecutionHandle, loadCliModule?: DurableWorkflowCliModuleLoader, includeDirOption?: boolean, output?: Partial<DurableWorkflowStartCommandOutput>, startWorkflow?: DurableWorkflowStarter, processRef?: DurableWorkflowStartProcess}} options - Host behavior.
@@ -237,7 +270,7 @@ export function createDurableWorkflowStartCommand(options) {
       typeof processRef.cwd === 'function' ? processRef.cwd() : process.cwd();
     command.option(
       '--dir <dir>',
-      'Directory containing wharfie.app.js',
+      'Directory containing wharfie.app.js or wharfie.app.json',
       defaultDir,
     );
   }
@@ -264,8 +297,6 @@ export function createDurableWorkflowStartCommand(options) {
       let actionError;
       /** @type {Record<string, any> | undefined} */
       let receipt;
-      /** @type {string | undefined} */
-      let runId;
       try {
         const hasAppArgs = appArgs.length > 0;
         const hasWorkflowOverride = typeof commandOptions.workflow === 'string';
@@ -364,34 +395,21 @@ export function createDurableWorkflowStartCommand(options) {
             input = hasInputOverride ? explicitInput : {};
           }
 
-          const workflow = resolveManifestWorkflowStartBinding({
+          receipt = await startWorkflowWithReceipt(
             identity,
-            workflowId,
-          });
-          runId = createWorkflowRunId({
-            appId: identity.appId,
-            idempotencyKey,
-          });
-          const result = await startWorkflow({
-            execution: loaded.execution,
-            workflowId,
-            idempotencyKey,
-            input,
-            callerMetadata,
-            actor: {
-              kind: 'workflow-operator',
-              id: identity.revisionId,
+            {
+              execution: loaded.execution,
+              workflowId,
+              idempotencyKey,
+              input,
+              callerMetadata,
+              actor: {
+                kind: 'workflow-operator',
+                id: identity.revisionId,
+              },
             },
-          });
-          receipt = createDurableWorkflowStartReceipt(result, {
-            runId,
-            appId: identity.appId,
-            revisionId: identity.revisionId,
-            workflowId,
-            idempotencyKey,
-            planId: workflow.planId,
-            definition: workflow.planPayload.definition,
-          });
+            startWorkflow,
+          );
         });
       } catch (error) {
         actionFailed = true;
@@ -416,11 +434,11 @@ export function createDurableWorkflowStartCommand(options) {
           }
         }
       }
-      if (receipt && runId) {
+      if (receipt) {
         if (commandOptions.json === true) output.json(receipt);
         else {
           output.table([formatDurableWorkflowStartHumanRow(receipt)]);
-          output.success(`Accepted durable workflow run ${runId}.`);
+          output.success(`Accepted durable workflow run ${receipt.runId}.`);
         }
       } else if (!actionFailed) {
         output.failure(

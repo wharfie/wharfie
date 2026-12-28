@@ -5547,6 +5547,27 @@ async function readVerifiedRunOutputTerminal(state, outputs, payloadReader) {
       }
       return { type: 'completed', result: finalOutput.payload.value };
     }
+    const cursor = state.workflowCursor;
+    if (
+      cursor?.disposition === WorkflowCursorDisposition.TIMER_SUCCESSOR_FAILED
+    ) {
+      // The fold re-derived this failure from the immutable plan and values.
+      // No successor invocation or Activity Protocol terminal ever existed.
+      const plan = await payloadReader.readWorkflowPlan(cursor.planRef);
+      const successor = plan.definition.steps[cursor.stepIndex + 1];
+      return {
+        type: 'failed',
+        error: {
+          code: 'workflow-timer-successor-failed',
+          name: 'WorkflowTimerSuccessorError',
+          message:
+            successor.kind === 'activity'
+              ? 'The activity input and caller metadata exceed the workflow request byte limit.'
+              : 'The next timer due time exceeds the safe integer limit.',
+          details: { stepId: successor.id },
+        },
+      };
+    }
     const invocationId = state.workflowCursor?.invocationId;
     const invocation = invocationId
       ? state.invocations.get(invocationId)
@@ -5614,6 +5635,15 @@ function selectWorkflowStepOutput(step, outputs, label) {
 }
 
 /**
+ * @param {Record<string, any>} materialized - Pure timer fire decision.
+ * @returns {string} - Aggregate state shared by commit and replay.
+ */
+function workflowTimerFireStatus(materialized) {
+  if (materialized.failed) return RunStatus.FAILED;
+  return materialized.completed ? RunStatus.COMPLETED : RunStatus.RUNNING;
+}
+
+/**
  * Verify exactly one materialized successor projection, or no projection for
  * a terminal workflow. Payload-backed activity requests are rehashed here.
  * @param {{materialized: Record<string, any>, nextInvocation?: Record<string, any>, nextTimer?: Record<string, any>, nextSignalWait?: Record<string, any>, run: Record<string, any>, cursor: Record<string, any>, sequence: number, observedAt: number, state: Record<string, any>, payloadReader: ReturnType<typeof createLedgerPayloadReader>, label: string}} input - Successor verification inputs.
@@ -5625,7 +5655,7 @@ async function assertWorkflowSuccessorProjection(input) {
     input.nextTimer,
     input.nextSignalWait,
   ].filter(Boolean).length;
-  if (input.materialized.completed) {
+  if (input.materialized.completed || input.materialized.failed) {
     if (actualCount !== 0) {
       throw new ExecutionLedgerProjectionError(
         input.run.runId,
@@ -6383,9 +6413,7 @@ async function applyEvent(
       !hasSameCanonicalJson(workflowCursor, materialized.cursor) ||
       !hasSameCanonicalJson(run, {
         ...cloneJsonObject(currentRun, 'prior workflow run'),
-        status: materialized.completed
-          ? RunStatus.COMPLETED
-          : RunStatus.RUNNING,
+        status: workflowTimerFireStatus(materialized),
         version: currentRun.version + 1,
         lastSequence: event.sequence,
         updatedAt: event.observed_at,
@@ -14367,7 +14395,7 @@ export function createExecutionLedger({
     );
     const nextRun = {
       ...cloneJsonObject(state.run, 'current workflow run'),
-      status: materialized.completed ? RunStatus.COMPLETED : RunStatus.RUNNING,
+      status: workflowTimerFireStatus(materialized),
       version: state.run.version + 1,
       lastSequence: sequence,
       updatedAt: observedAt,

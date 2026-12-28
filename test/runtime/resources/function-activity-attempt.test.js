@@ -7,7 +7,7 @@ import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { MessagePort } from 'node:worker_threads';
+import { MessagePort, Worker } from 'node:worker_threads';
 
 import { getActivityAttemptProtocolSymbol } from '../../../src/core/runtime/activity-attempt.js';
 import { transportDiagnosticFields } from '../../../src/core/runtime/activity-transport-diagnostic.js';
@@ -116,7 +116,7 @@ async function expectDiagnostic(
 
 /**
  * @param {(message: any) => boolean} matches - One host control to reject.
- * @param {boolean} [drop] - Simulate a successful post with no delivery.
+ * @param {boolean} [drop] - Simulate a successful post with no delivery, and expire the wait for its reply.
  */
 function rejectControl(matches, drop = false) {
   const post = MessagePort.prototype.postMessage;
@@ -124,7 +124,17 @@ function rejectControl(matches, drop = false) {
     /** @this {MessagePort} */
     function (/** @type {any} */ message, ...args) {
       if (matches(message)) {
-        if (drop) return;
+        if (drop) {
+          const start = globalThis.setTimeout;
+          jest
+            .spyOn(globalThis, 'setTimeout')
+            .mockImplementationOnce(
+              /** @type {any} */ (
+                (/** @type {() => void} */ callback) => start(callback, 1)
+              ),
+            );
+          return;
+        }
         throw new Error('private-delivery-sentinel');
       }
       return Reflect.apply(post, this, [message, ...args]);
@@ -478,6 +488,72 @@ describe('Function Activity Protocol v1 attempt execution', () => {
           await fsp.rm(dir, { recursive: true, force: true });
       }
       await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('names the helper if an interrupted worker exits before it', async () => {
+    const controller = new AbortController();
+    const exited = deferred();
+    const terminate = Worker.prototype.terminate;
+    jest.spyOn(Worker.prototype, 'terminate').mockImplementationOnce(
+      /** @this {Worker} */
+      async function () {
+        const code = await terminate.call(this);
+        exited.resolve();
+        return code;
+      },
+    );
+    const guard = Object.assign(new AbortController(), {
+      beforeHelperStart: async () => {
+        controller.abort();
+        await exited.promise;
+        throw new Error('private publication failure');
+      },
+    });
+    const name = 'helper-after-worker';
+    const symbol = getActivityAttemptProtocolSymbol(name);
+    const codeString = `
+      const execute = async ({ transport, startFrame }) => {
+        transport.runHelper({
+          executable: process.execPath, args: ['-e', ''], env: {}, timeoutMs: 5000,
+        }).catch(() => {});
+        await new Promise((resolve) =>
+          transport.signal.addEventListener('abort', resolve));
+        await transport.onComponentFrame({
+          protocol: 'wharfie.activity', protocolVersion: 1,
+          type: 'cancelled', attemptId: startFrame.attemptId, sequence: 1,
+          error: { name: 'Stop', code: 'stop', message: 'stop', details: {} },
+        });
+      };
+      execute.supportsHelpers = true;
+      globalThis[Symbol.for(${JSON.stringify(symbol)})] = execute;
+    `;
+    const before = new Set(worker._getOwnedSandboxRoots());
+    try {
+      await expectDiagnostic(
+        localActivityWorkerGuard.run(guard, () =>
+          WharfieFunction.runPreparedActivityAttempt(
+            name,
+            { codeString },
+            startFrame(name),
+            { signal: controller.signal, cancellationGraceMs: 5_000 },
+          ),
+        ),
+        {
+          category: 'helper-termination-failed',
+          stage: 'cleanup',
+          startFrame: 'sent',
+          terminalFrame: 'accepted',
+          termination: 'failed',
+        },
+      );
+      expect(guard.signal.reason.code).toBe('worker-termination-unconfirmed');
+      expect(worker._getOwnedSandboxRoots()).toHaveLength(before.size + 1);
+    } finally {
+      for (const dir of worker._getOwnedSandboxRoots()) {
+        if (!before.has(dir))
+          await fsp.rm(dir, { recursive: true, force: true });
+      }
     }
   });
 
@@ -1512,41 +1588,86 @@ describe('Function Activity Protocol v1 attempt execution', () => {
     expect(handleEffect).not.toHaveBeenCalled();
   });
 
-  it('treats a terminal without runner closure as transport uncertainty', async () => {
-    expect.hasAssertions();
-    const activityId = `terminal-without-close-${Date.now()}-${Math.floor(
-      Math.random() * 1e9,
-    )}`;
-    const privateSymbol = getActivityAttemptProtocolSymbol(activityId);
-    const codeString = `
+  it.each([
+    ['completed', 60_000],
+    ['cancelled', 5_000],
+  ])(
+    'treats a %s terminal without runner closure as transport uncertainty after %i ms',
+    async (type, closeMs) => {
+      expect.hasAssertions();
+      const controller = new AbortController();
+      const activityId = `terminal-without-close-${Date.now()}-${Math.floor(
+        Math.random() * 1e9,
+      )}`;
+      const privateSymbol = getActivityAttemptProtocolSymbol(activityId);
+      const codeString = `
       globalThis[Symbol.for(${JSON.stringify(privateSymbol)})] =
         async ({ startFrame, transport }) => {
-          await transport.onComponentFrame({
-            protocol: 'wharfie.activity',
-            protocolVersion: 1,
-            type: 'completed',
+          const cancelled = ${type === 'cancelled'};
+          const base = {
+            protocol: 'wharfie.activity', protocolVersion: 1,
             attemptId: startFrame.attemptId,
-            sequence: 1,
-            result: { prematurelyReported: true },
+          };
+          if (cancelled) {
+            const stopped = new Promise((resolve) =>
+              transport.signal.addEventListener('abort', resolve));
+            await transport.onComponentFrame({
+              ...base, type: 'log', sequence: 1, level: 'info', message: 'ready', fields: {},
+            });
+            await stopped;
+          }
+          await transport.onComponentFrame({
+            ...base,
+            type: ${JSON.stringify(type)},
+            sequence: cancelled ? 2 : 1,
+            ...(cancelled
+              ? { error: { name: 'Stop', code: 'stop', message: 'stop', details: {} } }
+              : { result: { prematurelyReported: true } }),
           });
           await new Promise(() => {});
         };
     `;
-
-    await expectDiagnostic(
-      WharfieFunction.runPreparedActivityAttempt(
-        activityId,
-        { codeString },
-        startFrame(activityId),
-      ),
-      {
-        category: 'post-terminal-close-timeout',
-        stage: 'closing',
-        startFrame: 'sent',
-        terminalFrame: 'accepted',
-      },
-    );
-  }, 15_000);
+      const start = globalThis.setTimeout;
+      /** @type {number[]} */
+      const limits = [];
+      jest.spyOn(globalThis, 'setTimeout').mockImplementation(
+        /** @type {any} */ (
+          (
+            /** @type {() => void} */ callback,
+            /** @type {number} */ limitMs,
+          ) => {
+            // Only the first is the close watchdog. Leave the worker's own exit alone.
+            const first = limitMs === closeMs && !limits.includes(closeMs);
+            limits.push(limitMs);
+            return start(callback, first ? 1 : limitMs);
+          }
+        ),
+      );
+      await expectDiagnostic(
+        WharfieFunction.runPreparedActivityAttempt(
+          activityId,
+          { codeString },
+          startFrame(activityId),
+          {
+            signal: controller.signal,
+            readyTimeoutMs: 14_000,
+            cancellationGraceMs: 14_000,
+            onComponentFrame(frame) {
+              if (frame.type === 'log') controller.abort();
+            },
+          },
+        ),
+        {
+          category: 'post-terminal-close-timeout',
+          stage: 'closing',
+          startFrame: 'sent',
+          terminalFrame: 'accepted',
+        },
+      );
+      expect(limits).toContain(closeMs);
+    },
+    15_000,
+  );
 
   it('terminates an uncooperative one-shot worker without affecting a concurrent attempt', async () => {
     const root = await fsp.mkdtemp(

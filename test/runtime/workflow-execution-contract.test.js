@@ -273,6 +273,7 @@ describe('workflow execution contract', () => {
       FAILED: 'FAILED',
       PROTOCOL_FAILED: 'PROTOCOL_FAILED',
       TIMER_WAITING: 'TIMER_WAITING',
+      TIMER_SUCCESSOR_FAILED: 'TIMER_SUCCESSOR_FAILED',
       SIGNAL_WAITING: 'SIGNAL_WAITING',
     });
     expect(Object.isFrozen(WorkflowCursorDisposition)).toBe(true);
@@ -648,6 +649,7 @@ describe('workflow execution contract', () => {
     ).cursor;
     const invalidCases = [
       { ...clone(cursor), disposition: 'TIMER_WAITING' },
+      { ...clone(cursor), disposition: 'TIMER_SUCCESSOR_FAILED' },
       { ...clone(cursor), outputs: [{ stepId: 'prior' }] },
       { ...clone(cursor), continuationId: cursor.invocationId },
       { ...clone(cursor), updatedAt: cursor.createdAt - 1 },

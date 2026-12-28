@@ -108,6 +108,7 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
 /**
  * @typedef LoadedAppForCommand
  * @property {string} [appDir] - Source application directory.
+ * @property {import('./native-inputs.js').NativeInputs} [native] - Captured data-only app inputs.
  * @property {any} manifest - manifest.
  * @property {'disk' | 'embedded'} source - source.
  * @property {import('../../core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair} [embeddedRevision] - SEA revision/runtime identity.
@@ -138,6 +139,7 @@ const PACKAGE_BUILD_STATE_STORE = Object.freeze({
  * @typedef PackageLocalAppOptions
  * @property {string} dir - dir.
  * @property {string} [outputDir] - outputDir.
+ * @property {string} [operatorOutputDir] - Also exclude the public output when preparing the private deployment SEA.
  * @property {string[]} [targetFilters] - targetFilters.
  * @property {PackageArtifactTarget[]} [targetOverrides] - Internal exact targets that bypass manifest target declaration and public filter selection.
  * @property {LocalAppBuildConfig} [build] - Ephemeral build request; never embedded in the app manifest.
@@ -596,6 +598,7 @@ function toPackageableActorSystem(loaded) {
 
   const properties = /** @type {any} */ ({
     targets: Array.isArray(manifest.targets) ? manifest.targets : [],
+    ...(manifest.mcp ? { includeMcp: true } : {}),
     cli: {
       entrypoint: cliEntrypoint,
       export: cliExportName,
@@ -1542,6 +1545,7 @@ export async function runLocalApp(options) {
   const preparedRevision = await prepareApplicationRevision({
     appDir: loaded.appDir,
     manifest,
+    native: loaded.native,
   });
   try {
     const result = await invokeManifestActivity({
@@ -1575,6 +1579,11 @@ async function packageLocalAppInternal(options, preparation = {}) {
   );
   const loaded = await loadApp({ dir: options.dir });
   const manifest = cloneJson(loaded.manifest);
+  if (loaded.native && options.targetOverrides !== undefined) {
+    throw new TypeError(
+      'A native application can be packaged only for the host that builds it. --self-deployable is not supported.',
+    );
+  }
 
   const targetFilters = Array.isArray(options.targetFilters)
     ? options.targetFilters
@@ -1657,9 +1666,9 @@ async function packageLocalAppInternal(options, preparation = {}) {
     manifest: loaded.manifest,
   });
   const preparedRevision = await prepareApplicationRevision({
-    appDir: loaded.appDir,
-    manifest: loaded.manifest,
+    ...loaded,
     outputDir,
+    operatorOutputDir: options.operatorOutputDir,
     ...(typeof preparation.dependencyLockPath === 'string'
       ? { dependencyLockPath: preparation.dependencyLockPath }
       : {}),

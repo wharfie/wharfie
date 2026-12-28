@@ -24,10 +24,18 @@ import {
   validateSingleNodeDeploymentJournal,
 } from './single-node-deployment-journal.js';
 import {
+  isSingleNodeRemoteResidentStopped,
+  prepareRemoteDrainFence,
+  validateSingleNodeRemoteDrainSource,
   validateSingleNodeRemoteServiceIdentity,
   validateSingleNodeRemoteServiceStatus,
 } from './single-node-remote-activation.js';
 import { inspectRetainedRollback } from './single-node-remote-rollback.js';
+import {
+  drainRelease,
+  identifyDrain,
+  validateTakeoverGuard,
+} from './services/systemd-drain-fence.js';
 import {
   COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
   COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
@@ -57,6 +65,12 @@ const COORDINATOR_TAKEOVER_KEYS = new Set([
   'coordinatorId',
   'requestId',
   'confirmAuthorityReplacement',
+]);
+const COORDINATOR_INSPECT_ARGV = Object.freeze([
+  'wharfie',
+  'coordinator',
+  'inspect',
+  '--json',
 ]);
 const DEPENDENCY_KEYS = new Set([
   'readIdentity',
@@ -299,7 +313,12 @@ function validateProcessOutcome(
  * @returns {boolean} - Whether the command exited successfully.
  */
 function succeeded(outcome) {
-  return outcome.status === 'exited' && outcome.exitCode === 0;
+  return (
+    outcome.status === 'exited' &&
+    outcome.exitCode === 0 &&
+    !outcome.timedOut &&
+    outcome.signal === null
+  );
 }
 
 /**
@@ -366,7 +385,7 @@ function transportRunner(value) {
 /**
  * Create a provider-free, journal-bound remote application executor.
  * @param {unknown} dependencies - Exact local identity and SSH ports.
- * @returns {Readonly<{execute(value: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>, inspectCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, takeoverCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, prepareRollback(value: unknown): ReturnType<typeof inspectRetainedRollback>}>} - Strict application and coordinator operations.
+ * @returns {Readonly<{execute(value: unknown): Promise<import('./bounded-process.js').BoundedProcessOutcome>, inspectCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, takeoverCoordinator(value: unknown): Promise<Readonly<Record<string, any>>>, prepareDrain(value:unknown):Promise<import('./services/systemd-drain-fence.js').DrainFence>, prepareRollback(value: unknown): ReturnType<typeof inspectRetainedRollback>}>} - Strict application and coordinator operations.
  */
 export function createSingleNodeRemoteExecutor(dependencies) {
   const ports = snapshotExactObject(
@@ -531,12 +550,119 @@ export function createSingleNodeRemoteExecutor(dependencies) {
   }
 
   /**
+   * Refuse a coordinator command while the drain source has a resident, unless
+   * the inspected predecessor was already replaced. systemd can restart the
+   * source as soon as a takeover releases authority, before its receipt
+   * arrives. The guest compares the exact predecessor, so from then on the
+   * same request can only replay its receipt or conflict. It cannot fence the
+   * new resident.
+   * @param {ReturnType<typeof transportRunner>} runRemoteArgv - Pinned transport.
+   * @param {Readonly<Record<string, any>>} release - Committed drain source.
+   * @param {Readonly<Record<string, any>> | null} predecessor - Inspected authority, or null for an inspection.
+   * @returns {Promise<void>} - Resolves only when the predecessor is no longer current.
+   */
+  async function assertPredecessorReplaced(
+    runRemoteArgv,
+    release,
+    predecessor,
+  ) {
+    let current = predecessor;
+    if (predecessor !== null) {
+      try {
+        const outcome = validateProcessOutcome(
+          await Reflect.apply(runRemoteArgv, undefined, [
+            {
+              argv: [
+                release.activation.artifact.remotePath,
+                ...COORDINATOR_INSPECT_ARGV,
+              ],
+              stdin: null,
+              timeoutMilliseconds: 2 * 60 * 1000,
+              maximumStdoutBytes: COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
+              maximumStderrBytes: 16 * 1024,
+            },
+          ]),
+          COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
+          16 * 1024,
+          'singleNodeRemoteExec coordinator comparison',
+        );
+        current = validateCoordinatorAuthorityInspectionDocument(
+          coordinatorDocument(
+            outcome,
+            COORDINATOR_AUTHORITY_INSPECTION_MAX_BYTES,
+          ),
+          release.desired.intent.appId,
+        ).observedAuthority;
+      } catch {
+        throw new Error(
+          'Remote coordinator takeover was not attempted: the source of the pending drain is running or starting, and its current authority could not be read.',
+        );
+      }
+    }
+    if (
+      predecessor === null ||
+      current === null ||
+      current.authorityId === predecessor.authorityId ||
+      current.epoch <= predecessor.epoch ||
+      current.recordVersion <= predecessor.recordVersion
+    ) {
+      throw new Error(
+        'Remote coordinator operation was not attempted: the source of the pending drain is running or starting. If systemd keeps restarting a crashed source, repeat the same command.',
+      );
+    }
+  }
+
+  /**
+   * @param {ReturnType<typeof transportRunner>} runRemoteArgv - Pinned transport.
+   * @param {string} remoteArtifactPath - Committed source.
+   * @param {boolean} retained - Include generation evidence.
+   * @returns {Promise<Record<string,any>>} - Complete status.
+   */
+  async function readStatus(runRemoteArgv, remoteArtifactPath, retained) {
+    try {
+      const outcome = validateProcessOutcome(
+        await runRemoteArgv({
+          argv: [
+            remoteArtifactPath,
+            'wharfie',
+            'service',
+            'status',
+            ...(retained ? ['--retained-transition'] : []),
+            '--json',
+          ],
+          stdin: null,
+          timeoutMilliseconds: 2 * 60 * 1000,
+          maximumStdoutBytes: MAX_SERVICE_STATUS_BYTES,
+          maximumStderrBytes: 16 * 1024,
+        }),
+        MAX_SERVICE_STATUS_BYTES,
+        16 * 1024,
+        'singleNodeRemoteExec service status',
+      );
+      if (succeeded(outcome))
+        return decodeJsonObject(
+          outcome.stdout,
+          MAX_SERVICE_STATUS_BYTES,
+          'singleNodeRemoteExec service status',
+        );
+    } catch {
+      // No partial SSH output is service evidence.
+    }
+    throw new Error(
+      'Remote application execution could not verify durable service status.',
+    );
+  }
+
+  /**
    * Re-prove an already-active deployment, then execute its exact artifact
    * with an application command or one internally constructed coordinator command.
+   * A coordinator command also accepts one unsettled state: the journal's own
+   * managed drain, while its committed source is still selected and has died.
    * @param {unknown} value - Existing journal, data root, and app argv.
    * @param {boolean} [coordinator] - Require installed authority independently of health.
    * @param {Buffer|null} [stdin] - Bounded coordinator inspection, never arbitrary application input.
    * @param {number} [maximumStdoutBytes] - Exact operation output bound.
+   * @param {Readonly<Record<string, any>> | null} [predecessor] - Inspected authority a takeover would replace.
    * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact bounded application outcome.
    */
   async function run(
@@ -544,6 +670,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     coordinator = false,
     stdin = null,
     maximumStdoutBytes = SINGLE_NODE_REMOTE_EXEC_MAX_STDOUT_BYTES,
+    predecessor = null,
   ) {
     const input = snapshotExactObject(
       value,
@@ -551,10 +678,20 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       'singleNodeRemoteExec',
     );
     const journal = activeJournal(input);
-    if (
-      coordinator &&
-      getSingleNodeDeploymentReleaseTransition(journal) !== null
-    ) {
+    if (!coordinator && journal.release.transition?.drain)
+      throw new Error(
+        'Remote application execution requires a settled healthy active release. Recover the pending drain first.',
+      );
+    const transition = coordinator
+      ? getSingleNodeDeploymentReleaseTransition(journal)
+      : null;
+    const drainTarget =
+      transition?.kind === 'update' &&
+      transition.drain === true &&
+      transition.target.activation === null
+        ? transition.target.desired
+        : null;
+    if (transition !== null && drainTarget === null) {
       throw new Error(
         'Remote coordinator operations require a settled deployment release; recover the deployment update first.',
       );
@@ -564,55 +701,67 @@ export function createSingleNodeRemoteExecutor(dependencies) {
     const remoteArtifactPath = currentRelease.activation.artifact.remotePath;
     encodePosixArgv([remoteArtifactPath, ...argv]);
     const runRemoteArgv = await connect(journal, input.dataRoot);
-    let serviceOutcome;
-    try {
-      serviceOutcome = validateProcessOutcome(
-        await Reflect.apply(runRemoteArgv, undefined, [
-          {
-            argv: [
-              remoteArtifactPath,
-              'wharfie',
-              'service',
-              'status',
-              '--json',
-            ],
-            stdin: null,
-            timeoutMilliseconds: 2 * 60 * 1000,
-            maximumStdoutBytes: MAX_SERVICE_STATUS_BYTES,
-            maximumStderrBytes: 16 * 1024,
-          },
-        ]),
-        MAX_SERVICE_STATUS_BYTES,
-        16 * 1024,
-        'singleNodeRemoteExec service status',
+    const status = await readStatus(
+      runRemoteArgv,
+      remoteArtifactPath,
+      drainTarget !== null,
+    );
+    /** @type {import('./services/systemd-drain-fence.js').TakeoverGuard | undefined} */
+    let guard = transition?.drainFence
+      ? {
+          ...transition.drainFence,
+          source: drainRelease(currentRelease.desired.artifact),
+          target: drainRelease(drainTarget.artifact),
+        }
+      : undefined;
+    const legacyTakeover =
+      drainTarget !== null && predecessor !== null && !guard;
+    if (legacyTakeover && !status.drainGeneration)
+      throw new Error(
+        'Pending drain takeover requires a guard-capable installed source with managed close evidence. Preserve the journal and inspect the host.',
       );
+    let stopped = false;
+    try {
+      if (drainTarget !== null) {
+        // Legacy journals have no OPEN preflight. Pin only this exact managed
+        // close for a second check under A's service lock.
+        if (legacyTakeover) {
+          const close = status.drainGeneration.managedClose;
+          guard = validateTakeoverGuard({
+            source: drainRelease(currentRelease.desired.artifact),
+            target: drainRelease(drainTarget.artifact),
+            transitionId: close.transitionId,
+            admissionVersion: close.admissionVersion,
+            closedVersion: status.admission.version,
+          });
+        }
+        validateSingleNodeRemoteDrainSource(
+          status,
+          currentRelease.desired,
+          drainTarget,
+          guard,
+        );
+        stopped = isSingleNodeRemoteResidentStopped(status);
+      } else {
+        const validateStatus = coordinator
+          ? validateSingleNodeRemoteServiceIdentity
+          : validateSingleNodeRemoteServiceStatus;
+        validateStatus(status, currentRelease.desired);
+      }
     } catch {
       throw new Error(
-        'Remote application execution could not verify durable service status.',
+        drainTarget !== null
+          ? 'Remote coordinator operation could not prove that the installed release is still the source of this pending drain. If status was inconclusive, retry the same command (for takeover, use the same inspection and IDs). If this persists, check deployment status before recovery.'
+          : coordinator
+            ? 'Remote coordinator operation could not prove the exact installed release.'
+            : 'Remote application execution service is not the exact healthy active release.',
       );
     }
-    if (!succeeded(serviceOutcome)) {
-      throw new Error(
-        'Remote application execution could not verify durable service status.',
-      );
-    }
-    try {
-      const validateStatus = coordinator
-        ? validateSingleNodeRemoteServiceIdentity
-        : validateSingleNodeRemoteServiceStatus;
-      validateStatus(
-        decodeJsonObject(
-          serviceOutcome.stdout,
-          MAX_SERVICE_STATUS_BYTES,
-          'singleNodeRemoteExec service status',
-        ),
-        currentRelease.desired,
-      );
-    } catch {
-      throw new Error(
-        coordinator
-          ? 'Remote coordinator operation could not prove the exact installed release.'
-          : 'Remote application execution service is not the exact healthy active release.',
+    if (drainTarget !== null && !stopped) {
+      await assertPredecessorReplaced(
+        runRemoteArgv,
+        currentRelease,
+        predecessor,
       );
     }
 
@@ -620,7 +769,13 @@ export function createSingleNodeRemoteExecutor(dependencies) {
       return validateProcessOutcome(
         await Reflect.apply(runRemoteArgv, undefined, [
           {
-            argv: [remoteArtifactPath, ...argv],
+            argv: [
+              remoteArtifactPath,
+              ...argv,
+              ...(guard && predecessor
+                ? ['--drain-guard', JSON.stringify(guard)]
+                : []),
+            ],
             stdin,
             timeoutMilliseconds: SINGLE_NODE_REMOTE_EXEC_TIMEOUT_MILLISECONDS,
             maximumStdoutBytes,
@@ -647,7 +802,13 @@ export function createSingleNodeRemoteExecutor(dependencies) {
    */
   function coordinatorDocument(outcome, maximumBytes) {
     if (!succeeded(outcome)) {
-      if (outcome.status === 'exited' && outcome.exitCode !== null) {
+      if (
+        outcome.status === 'exited' &&
+        outcome.exitCode !== null &&
+        outcome.exitCode !== 255 &&
+        !outcome.timedOut &&
+        outcome.signal === null
+      ) {
         const detail = renderTerminalSafeJson(
           outcome.stderr.subarray(0, 4096).toString('utf8').trim(),
         );
@@ -668,11 +829,60 @@ export function createSingleNodeRemoteExecutor(dependencies) {
 
   return Object.freeze({
     /**
+     * Pin the imminent pause, before journalling and before uploading B.
+     * Never rebase a pending intent on an unrelated OPEN observation.
+     * @param {unknown} value - Pinned deployment and desired artifact.
+     * @returns {Promise<import('./services/systemd-drain-fence.js').DrainFence>} - Next or still-current exact intent.
+     */
+    async prepareDrain(value) {
+      const input = snapshotExactObject(
+        value,
+        new Set(['journal', 'dataRoot', 'target']),
+        'singleNodeRemoteDrain',
+      );
+      const journal = activeJournal(input);
+      const release = journal.release.current;
+      const pending = journal.release.transition;
+      const source = drainRelease(release.desired.artifact);
+      const target = drainRelease(input.target);
+      if (
+        pending &&
+        (!pending.drainFence ||
+          !sameJson(target, drainRelease(pending.target.desired.artifact)))
+      )
+        throw new Error('Conflicting deployment drain preflight.');
+      const runRemoteArgv = await connect(journal, input.dataRoot);
+      const status = await readStatus(
+        runRemoteArgv,
+        release.activation.artifact.remotePath,
+        true,
+      );
+      if (pending) {
+        const state = identifyDrain(status, {
+          ...pending.drainFence,
+          source,
+          target,
+        });
+        if (state !== 'retired' && state !== 'reopened')
+          return pending.drainFence;
+      }
+      return prepareRemoteDrainFence(status, release.desired, target);
+    },
+    /**
      * @param {unknown} value - Existing journal, data root, and application argv.
      * @returns {Promise<import('./bounded-process.js').BoundedProcessOutcome>} - Exact application outcome.
      */
     async execute(value) {
-      return await run(value);
+      const outcome = await run(value);
+      return outcome.exitCode === 255
+        ? Object.freeze({
+            ...outcome,
+            status: /** @type {const} */ ('ambiguous'),
+            exitCode: null,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+          })
+        : outcome;
     },
     /**
      * @param {unknown} value - Exact active journal and controller root.
@@ -747,7 +957,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         {
           ...input,
           journal,
-          argv: ['wharfie', 'coordinator', 'inspect', '--json'],
+          argv: [...COORDINATOR_INSPECT_ARGV],
         },
         true,
         null,
@@ -814,6 +1024,7 @@ export function createSingleNodeRemoteExecutor(dependencies) {
         true,
         bytes,
         COORDINATOR_AUTHORITY_TAKEOVER_RECEIPT_MAX_BYTES,
+        inspection.observedAuthority,
       );
       return validateCoordinatorAuthorityTakeoverReceipt(
         coordinatorDocument(

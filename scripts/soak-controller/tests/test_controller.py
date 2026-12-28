@@ -153,6 +153,24 @@ class GateTests(unittest.TestCase):
     def test_accepts_exact_pinned_gate(self):
         self.operator.validate_gate(fake_gate(config()), 'rehearsal-aws')
 
+    def test_only_canonical_digest_spellings_reach_guest_authorization(self):
+        pattern = template.render(config())['Parameters']['GuestDeploymentIds']['AllowedPattern']
+        valid = 'wsnd1_' + 'A' * 43
+        for last in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_':
+            value = 'wsnd1_' + 'A' * 42 + last
+            raw = base64.urlsafe_b64decode(value[6:] + '=')
+            canonical = 'wsnd1_' + base64.urlsafe_b64encode(raw).decode().rstrip('=')
+            with self.subTest(last=last):
+                self.assertEqual(bool(re.fullmatch(pattern, value)), value == canonical)
+                self.assertEqual(bool(re.fullmatch(pattern, valid + ',' + value)), value == canonical)
+                self.assertEqual(supervisor.valid_deployment_id(value), value == canonical)
+        gate = fake_gate(config())
+        invalid = 'wsnd1_' + 'A' * 42 + 'B'
+        for record in (gate, gate['run'], gate['preview']['deployment']):
+            record['deploymentInstanceId'] = invalid
+        with self.assertRaises(AssertionError):
+            self.operator.validate_gate(gate, 'rehearsal-aws')
+
     def test_rejects_changed_authority(self):
         mutations = [
             lambda x: x.update(sourceCommit='e' * 40),
@@ -197,6 +215,12 @@ class GateTests(unittest.TestCase):
         self.operator.aws = mock.Mock(side_effect=AssertionError('must not mutate retained approval'))
         self.operator.approve(gate, 'rehearsal-aws')
         self.operator.aws.assert_not_called()
+        approval['policyDeploymentIds'].append('wsnd1_' + 'B' * 43)
+        with self.assertRaisesRegex(RuntimeError, 'retained-gate-no-longer-authorized'):
+            self.operator.approve(gate, 'rehearsal-aws')
+        self.operator.stack.return_value['Parameters'][0]['ParameterValue'] = 'wsnd1_' + 'B' * 43
+        with self.assertRaisesRegex(ops.Refusal, 'invalid-guest-deployment-ids'):
+            self.operator.approve(gate, 'rehearsal-aws')
         self.operator.remote_json.return_value = None
         with self.assertRaises(AssertionError):
             self.operator.approve(gate, 'rehearsal-aws')
@@ -224,6 +248,7 @@ class OperatorLifecycleTests(unittest.TestCase):
         self.assertFalse((self.operator.root / 'download.tmp.json').exists())
 
     def test_resumes_after_controller_deletion_and_token_already_absent(self):
+        self.operator.ownership['abortBeforeGuestAuthorization'] = True
         self.operator.stack = mock.Mock(return_value={'StackStatus': 'DELETE_COMPLETE'})
         calls = []
         def aws(service, action, value, **kwargs):
@@ -245,6 +270,22 @@ class OperatorLifecycleTests(unittest.TestCase):
         self.assertNotIn('delete-parameter', actions)
         self.assertIn('describe-volumes', actions)
         self.assertEqual(self.operator.ownership['status'], 'controller-cleaned-proofs-retained')
+        self.assertFalse(self.operator.ownership['abortBeforeGuestAuthorization'])
+
+    def test_refused_abort_never_exempts_a_later_purge_from_proof_checks(self):
+        self.operator.identity = mock.Mock()
+        (self.operator.root / 'cloudformation.json').write_text('{}')
+        self.operator.stack = mock.Mock(return_value={
+            'StackId': 'arn:aws:cloudformation:exact', 'StackStatus': 'CREATE_IN_PROGRESS',
+            'Parameters': [{'ParameterKey': 'GuestDeploymentIds', 'ParameterValue': 'UNAUTHORIZED'}]})
+        self.operator.aws = mock.Mock(return_value={'TemplateBody': {}})
+        with self.assertRaisesRegex(RuntimeError, 'controller-stack-not-ready-for-deletion'):
+            self.operator.abort_setup()
+        self.operator.ownership['status'] = 'controller-cleaned-proofs-retained'
+        self.operator.aws = mock.Mock(side_effect=AssertionError('purged without checking local proofs'))
+        with self.assertRaises(FileNotFoundError):
+            self.operator.purge_proofs()
+        self.operator.aws.assert_not_called()
 
     def test_refuses_abort_after_guest_authorization(self):
         self.operator.identity = mock.Mock()
