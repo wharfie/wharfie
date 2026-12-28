@@ -235,6 +235,10 @@ impl Host for Native {
         self.manifest.triggers(&self.revision_id)
     }
 
+    fn backup_sqlite(&self) -> &[String] {
+        self.manifest.backup_sqlite()
+    }
+
     fn evidence(&self, path: &Path) -> Result<Value> {
         let file = fs::File::open(path)?;
         ensure!(file.metadata()?.is_file(), "expected a transcript file");

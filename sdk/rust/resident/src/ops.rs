@@ -60,8 +60,14 @@ pub(crate) fn try_dispatch(
         }
         "backup" => {
             let (file, confirm_stopped, confirm_sensitive) = parse_backup(rest)?;
-            let receipt =
-                backup::backup(root, &file, &identity, confirm_stopped, confirm_sensitive)?;
+            let receipt = backup::backup(
+                root,
+                &file,
+                &identity,
+                host.backup_sqlite(),
+                confirm_stopped,
+                confirm_sensitive,
+            )?;
             println!("{receipt}");
             Ok(Some(ExitCode::SUCCESS))
         }
@@ -72,6 +78,7 @@ pub(crate) fn try_dispatch(
                 &file,
                 &manifest_sha256,
                 &identity,
+                host.backup_sqlite(),
                 confirm_source_fenced,
             )?;
             println!("{receipt}");

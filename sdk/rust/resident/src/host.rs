@@ -53,6 +53,12 @@ pub trait Host {
         Ok(Triggers::default())
     }
 
+    /// Additional SQLite databases, relative to the data root, that this
+    /// revision requires in every offline backup and restore.
+    fn backup_sqlite(&self) -> &[String] {
+        &[]
+    }
+
     /// Read one complete transcript and check it as strictly as a live one.
     fn evidence(&self, path: &Path) -> Result<Value>;
 
