@@ -8,6 +8,14 @@ use wharfie_app::host::{decode, encode, logical_id};
 
 const MAX_CLIENT_BYTES: usize = 4096;
 
+pub(crate) fn reserved(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key("__proto__") || map.values().any(reserved),
+        Value::Array(items) => items.iter().any(reserved),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct McpCaller {
     tool: String,
@@ -15,9 +23,12 @@ pub(crate) struct McpCaller {
 }
 
 impl McpCaller {
+    pub(crate) const MAX_KEYS: usize = 16;
+
     pub(crate) fn new(tool: &str, mut selected: Value) -> Result<Self> {
         ensure!(logical_id(tool), "invalid MCP tool");
         normalize_payload(&mut selected)?;
+        ensure!(!reserved(&selected), "reserved key in MCP metadata");
         ensure!(
             encode(&selected).is_some_and(|bytes| bytes.len() <= MAX_CLIENT_BYTES),
             "oversized MCP metadata"
@@ -25,6 +36,7 @@ impl McpCaller {
         let Value::Object(client) = selected else {
             anyhow::bail!("invalid MCP metadata")
         };
+        ensure!(client.len() <= Self::MAX_KEYS, "too many MCP metadata keys");
         Ok(Self {
             tool: tool.to_owned(),
             client,
@@ -64,7 +76,9 @@ impl McpCaller {
             None
         };
         let selected = match client {
-            Some(text) => decode(text.as_bytes()).context("invalid MCP metadata")?,
+            Some(text) => decode(text.as_bytes())
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                .context("invalid MCP metadata")?,
             None => json!({}),
         };
         Self::new(&tool, selected).map(Some)

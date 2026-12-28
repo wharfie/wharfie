@@ -2,6 +2,7 @@
 //! mcp-input-schema.js, index only schema positions, never annotation data.
 use super::super::triggers::present;
 use crate::ledger::McpCaller;
+pub(super) use crate::ledger::mcp::reserved;
 use anyhow::{Context, Result, bail, ensure};
 use jsonschema::Validator;
 use percent_encoding::percent_decode_str;
@@ -35,7 +36,6 @@ impl Tool {
             let fields = meta.as_object().context("expected metadata object")?;
             for key in &self.caller_metadata {
                 if let Some(value) = fields.get(key) {
-                    ensure!(!reserved(value), "reserved key in caller metadata");
                     selected[key] = value.clone();
                 }
             }
@@ -99,10 +99,22 @@ impl TryFrom<Value> for Tools {
         );
         ensure!(encode(&value).is_some(), "mcp exceeds 1 MiB");
         ensure!(!reserved(&value), "reserved __proto__ in MCP declaration");
-        check_public(&value)?;
         let mut tools = BTreeMap::new();
         for (name, raw) in declarations {
-            ensure!(logical_id(name) && raw.is_object(), "invalid MCP tool");
+            ensure!(logical_id(name), "invalid MCP tool");
+            ensure!(!secret_name(name), "secret-like MCP field");
+            for (field, value) in raw.as_object().context("invalid MCP tool")? {
+                ensure!(!secret_name(field), "secret-like MCP field");
+                // Codes such as `token-expired` are private identifiers.
+                // Only messages are public. Keep checking all schema keys.
+                if field == "publicErrors"
+                    && let Value::Object(messages) = value
+                {
+                    messages.values().try_for_each(check_public)?;
+                } else {
+                    check_public(value)?;
+                }
+            }
             let declaration: Declaration = serde_json::from_value(raw.clone())?;
             let Declaration {
                 description,
@@ -135,7 +147,7 @@ impl TryFrom<Value> for Tools {
                 );
             }
             ensure!(
-                caller_metadata.len() <= 16
+                caller_metadata.len() <= McpCaller::MAX_KEYS
                     && caller_metadata.iter().all(|key| client_key(key))
                     && caller_metadata.iter().collect::<BTreeSet<_>>().len()
                         == caller_metadata.len(),
@@ -157,14 +169,6 @@ impl TryFrom<Value> for Tools {
             );
         }
         Ok(Self { tools })
-    }
-}
-
-pub(super) fn reserved(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map.contains_key("__proto__") || map.values().any(reserved),
-        Value::Array(items) => items.iter().any(reserved),
-        _ => false,
     }
 }
 
@@ -414,6 +418,22 @@ mod tests {
             assert!(parse(json!({"activity":"a","publicErrors":errors})).is_err());
         }
         assert!(parse(json!({"workflow":"w","publicErrors":{"bad":"Retry."}})).is_err());
+        let policy = json!({"activity":"a","publicErrors":{"token-expired":"Sign in again."}});
+        let parsed = parse(policy).unwrap();
+        assert_eq!(
+            parsed.tools["read"].public,
+            json!({"name":"read","description":"Read","inputSchema":{"type":"object"}})
+        );
+        assert!(
+            parse(json!({"activity":"a","publicErrors":{"token-expired":"Bearer sentinel"}}))
+                .is_err()
+        );
+        assert!(
+            parse(json!({"activity":"a","inputSchema":{
+                "type":"object","properties":{"publicErrors":{"properties":{"token":{}}}}
+            }}))
+            .is_err()
+        );
         for keys in [
             Value::Null,
             json!("com.example/tenant"),

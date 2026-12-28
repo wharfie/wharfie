@@ -4,7 +4,7 @@ pub(crate) mod destination;
 mod effects;
 pub(crate) mod inspect;
 pub(crate) mod logs;
-mod mcp;
+pub(crate) mod mcp;
 mod queue;
 mod reconcile;
 mod retire;

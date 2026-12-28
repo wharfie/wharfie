@@ -273,6 +273,10 @@ mod tests {
             failure("Build a snapshot.")
         );
         assert_eq!(reply(&tools.tools["plain"], vec![failed.clone()]), generic);
+        assert_eq!(
+            activity_reply(tool, Err(anyhow::anyhow!("/private/path crash"))),
+            generic
+        );
         assert_eq!(reply(tool, vec![]), generic);
         assert_eq!(reply(tool, vec![failed.clone(), failed.clone()]), generic);
         for (field, value) in [
