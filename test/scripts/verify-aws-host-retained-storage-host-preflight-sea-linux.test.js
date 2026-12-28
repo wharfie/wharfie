@@ -824,9 +824,15 @@ describe('AWS retained-storage host preflight SEA Linux guest verifier', () => {
   it('rejects within a second deadline when a killed child leaves an escaped pipe holder', async () => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'guest-pipes-'));
     const ready = path.join(root, 'ready');
+    // Keep the pipes open until fixture cleanup, even if the verifier is
+    // descheduled after seeing readiness. Bound the orphan if the test dies.
     const holder = `
-      require('node:fs').writeFileSync(process.env.READY, 'ready');
-      setTimeout(() => {}, 400);
+      const fs = require('node:fs');
+      fs.writeFileSync(process.env.READY, 'ready');
+      const hold = setInterval(() => {
+        if (!fs.existsSync(process.env.READY)) clearInterval(hold);
+      }, 20);
+      setTimeout(() => clearInterval(hold), 30_000).unref();
     `;
     const escapedPipeHolder = [
       "const {spawn}=process.getBuiltinModule('node:child_process');",
