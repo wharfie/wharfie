@@ -4,10 +4,13 @@ Wharfie's merge authority starts from a clean checkout with the exact Node pin
 in `.nvmrc`/`package.json#devEngines` and npm pin in
 `package.json#packageManager`:
 
-1. GitHub Actions runs `npm ci`, `npm run test:ci`, the preview release dry run,
-   and the separate `npm run verify:package:sea` Linux portability proof. The
-   SEA step uses `always()` so its result remains visible when another gate
-   fails.
+1. GitHub Actions runs four independent Linux jobs, each with its own `npm ci`:
+   `npm run test:ci`, the packed-install and real Linux SEA proof
+   (`npm run verify:package:sea`), the Python soak-controller tests, and the
+   preview dry run (`npm run verify:release:preview`). A failure in one job
+   cannot hide the others' results. The aggregate `build` check runs with
+   `always()` and passes only when all four jobs succeed. A failed, skipped,
+   or cancelled job makes `build` fail.
 2. RWX independently clones the proposed commit, runs `npm ci`, and runs lint,
    the ordinary test suite, and all four TypeScript programs.
 3. `test:ci` means lint, all four TypeScript programs, coverage thresholds,
@@ -269,7 +272,7 @@ seam that requires them.
 | Native external test | `test/cli/app/kitchen-sink-native-externals.test.js` is opt-in during the ordinary Jest run and is authoritative through `npm run test:native`. | Fold it into the ordinary suite when every supported hosted runner can rebuild, load, close, and reopen the target-native dependency without host-specific process failure. |
 | Platform-conditioned tests | The conditional cases in `test/run-jest.test.js`, `test/cli/cmds/ops-resident-worker-command.test.js`, `test/cli/cmds/ops-workflow-sigkill.test.js`, `test/runtime/application-state-readiness-crash-subprocess.test.js`, `test/runtime/core-runtime-dependencies.test.js`, `test/runtime/deployment-aws-host-activation-persistence.test.js`, `test/runtime/local-service-session.test.js`, `test/runtime/managed-effect-crash-subprocess.test.js`, `test/runtime/managed-effect-settlement-crash.test.js`, `test/runtime/managed-effect-successor-crash-subprocess.test.js`, and `test/runtime/services/systemd-user-service-manager.test.js` run only on the POSIX or Linux hosts whose kernel behavior they assert. GitHub's Linux gate is authoritative for Linux cases. | Remove a condition when the behavior becomes platform-independent; add that platform to hosted CI before claiming its conditioned behavior. |
 | Coverage boundary | Jest collects coverage from `src/**/*.js`. Declarations, tests, examples, the extensionless `bin/wharfie` wrapper, and repository-only verification scripts do not count toward runtime coverage thresholds; their behavior is covered by their direct gates. | Expand the pattern or move code under `src/` before any additional JavaScript becomes part of the shipped runtime. |
-| Separate SEA proof | `verify:package:sea` is outside `test:ci` because it installs a packed tarball, constructs native executables, and runs long crash matrices. It is still an unconditional GitHub merge result. | It may be folded into `test:ci` only if the separate timeout, failure visibility, clean packed install, and real Linux execution remain intact. |
+| Separate SEA proof | `verify:package:sea` is outside `test:ci` because it installs a packed tarball, constructs native executables, and runs long crash matrices. Its result counts toward the aggregate `build` check. | It may be folded into `test:ci` only if the separate timeout, failure visibility, clean packed install, and real Linux execution remain intact. |
 
 The repository-wide lint exceptions are `jsdoc/check-types`, `camelcase`, and
 `no-template-curly-in-string`. The `test/**` override additionally names
