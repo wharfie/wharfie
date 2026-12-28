@@ -617,6 +617,57 @@ function expectMutations(provider, roles) {
 
 describe('AWS single-node destruction convergence', () => {
   it.each(ROLES)(
+    'never deletes a %s look-alike with missing, foreign or copied ownership tags',
+    async (role) => {
+      for (const key of [
+        'missing',
+        'wharfie:incarnation-id',
+        'wharfie:resource-role',
+        'copied',
+      ]) {
+        // Keep the root attached: its ownership must block even implicit
+        // deletion by termination. Reach the group with compute already gone.
+        const provider = makeProvider(
+          role === 'securityGroup'
+            ? {
+                instance: instanceObservation('absent'),
+                rootVolume: rootObservation('absent'),
+              }
+            : {},
+        );
+        const inventory = ec2Inventory(provider);
+        const resource = inventory[role];
+        if (key === 'copied') {
+          Object.assign(
+            resource,
+            {
+              instance: { InstanceId: 'i-1123456789abcdef0' },
+              rootVolume: { VolumeId: 'vol-1123456789abcdef0' },
+              securityGroup: { GroupId: 'sg-1123456789abcdef0' },
+            }[role],
+          );
+        } else {
+          resource.Tags =
+            key === 'missing'
+              ? []
+              : resource.Tags.map(
+                  (/** @type {{Key: string, Value: string}} */ tag) =>
+                    tag.Key === key ? { ...tag, Value: 'foreign' } : tag,
+                );
+        }
+        await expect(provider.converge(inventory.input)).rejects.toMatchObject({
+          code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+          role,
+        });
+        expectMutations(provider, []);
+        expect(provider.deletions.map((record) => record.role)).not.toContain(
+          role,
+        );
+      }
+    },
+  );
+
+  it.each(ROLES)(
     'refuses a matching %s name and ID with a changed ownership nonce after the fence',
     async (role) => {
       const provider = makeProvider();

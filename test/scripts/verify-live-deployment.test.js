@@ -261,9 +261,15 @@ function fixture(settings = {}) {
         return output(value);
       }
       if (request.phase === 'destroy') {
+        expect(request.args.slice(-3)).toEqual([
+          '--confirm-data-loss',
+          journal?.incarnationId,
+          '--json',
+        ]);
         journal = {
           ...journal,
           phase: 'destroyed',
+          rootDiskPolicy: 'purge',
           journalId: 'journal-destroyed',
         };
         return output({
@@ -1105,22 +1111,32 @@ describe('live acceptance orchestration without cloud calls', () => {
     ).toEqual(['audit', 'wait', 'audit']);
   });
 
-  test.each(['changedHost', 'changedJournal'])(
-    'fresh-controller %s mismatch fails acceptance but still destroys resources',
-    async (changed) => {
-      const setup = fixture({ [changed]: true });
-      const report = await setup.run();
-      expect(report).toMatchObject({
-        status: 'failed',
-        failure: { phase: 'fresh-controller' },
-        cleanup: { status: 'absent' },
-        workspaceRemoved: true,
-      });
-      expect(setup.commands.some((call) => call.phase === 'destroy')).toBe(
-        true,
-      );
-    },
-  );
+  test('fresh-controller host mismatch fails acceptance but still destroys the same incarnation', async () => {
+    const setup = fixture({ changedHost: true });
+    expect(await setup.run()).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'fresh-controller' },
+      cleanup: { status: 'absent' },
+      workspaceRemoved: true,
+    });
+    expect(setup.events).toContain('destroy');
+  });
+
+  test('refuses to authorize purge for a substituted incarnation even on a fresh cleanup attempt', async () => {
+    const setup = fixture({ changedJournal: true });
+    expect(await setup.run()).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'fresh-controller' },
+      cleanup: { status: 'unknown' },
+      workspaceRemoved: false,
+    });
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: setup.runDir },
+      setup.ports,
+    );
+    expect(retry.workspaceRemoved).toBe(false);
+    expect(setup.events).not.toContain('destroy');
+  });
 
   test('cancellation stops acceptance while cleanup receives no aborted signal', async () => {
     const controller = new AbortController();

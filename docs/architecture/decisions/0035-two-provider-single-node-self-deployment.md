@@ -161,6 +161,26 @@ The first preview stores application state on the node's root disk. Destroy is
 therefore explicitly data-destructive and removes every owned cost-bearing
 resource. Retained volumes and node replacement are a later capability.
 
+Treat the root as nonempty even before activation settles. Refuse destroy
+unless the operator confirms loss of **this incarnation** with
+`--confirm-data-loss <incarnation-id>`. The stable deployment instance ID can
+outlive a host and is not confirmation. This policy covers both EC2 termination
+and explicit cleanup of the exact surviving root, and deletion of the Hetzner
+server with its disk. It grants no authority over other volumes, attachments
+or external references. It does not change the separate retained-volume policy
+in ADR 0021.
+
+The controller rechecks consent under the operation lock and records
+`rootDiskPolicy: "purge"` in the same v3 journal generation that enters
+`destroying`, before even replaying a prepared create. The policy stays with
+the immutable provider intent and incarnation through `destroyed`. A retry or
+`deployment recover` can continue that decision, subject to the usual live
+ownership checks. Older v3 records without the field keep their original
+content IDs. An unfinished legacy destroy requires fresh confirmation via
+`deployment destroy`, recorded in its own generation before continuing; even
+a prepared delete does not substitute for consent. An already destroyed
+journal remains a no-op.
+
 ### Credentials stay local
 
 AWS uses the SDK's ordinary credential chain and resolves the exact account,

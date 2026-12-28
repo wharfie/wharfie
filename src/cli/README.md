@@ -287,7 +287,7 @@ coordinator, and destroy:
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
 <app> wharfie deployment coordinator inspect --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment coordinator takeover --deployment-instance <id> [--data-root <absolute>] --inspection-file <local-path> --coordinator-id <stable-id> --request-id <stable-id> --confirm-authority-replacement [--json]
-<app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment destroy --deployment-instance <id> --confirm-data-loss <incarnation-id> [--data-root <absolute>] [--json]
 ```
 
 The SEA reads the authenticated embedded Linux payload and application
@@ -353,7 +353,10 @@ AWS requires an existing usable default-VPC public-network path. Hetzner uses
 its public network; Wharfie creates no private network. AWS owns one security
 group, instance, and encrypted root volume. Hetzner owns one firewall, primary
 IPv4, and server. Destroy deletes those resources and the application/control
-data currently held on the node's root disk.
+data currently held on the node's root disk. Confirm permanent loss with the
+exact `journal.incarnationId` from `deployment status --json`. Destroy refuses
+to start without it. Recovery resumes only a journaled purge decision; see
+[confirm cloud data loss](../../docs/guides/cli-reference.md#confirm-cloud-data-loss).
 
 Packaged `deployment inspect` and `deployment reconcile` are not exposed yet.
 AWS has completed a live packaged apply/activate/adopt/restart/destroy slice
