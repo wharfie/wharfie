@@ -143,8 +143,10 @@ absolute paths (`/private/tmp`, not `/tmp`).
 - The top-level `helpers` list compares the programs outside the package that
   the app runs, each with `name`, `installed` and `candidate` paths. Include
   every bound program with its exact profile name and the same bound path
-  for both releases, since they share a launcher. Changes to packaged assets
-  are found automatically.
+  for both releases, since they share a launcher. Use canonical paths (the
+  output of `realpath`) in both the profile and plan. A link or a linked
+  parent directory fails verification. Changes to packaged assets are found
+  automatically.
 - `otherJobs` lists every other launchd job that could do the same work, each
   with its `plist` path and whether it is `loaded`. Check this yourself: the
   preflight can't tell you about a job you leave out. An empty list means you

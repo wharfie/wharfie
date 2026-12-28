@@ -336,6 +336,23 @@ describe('application modules', () => {
     expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
   });
 
+  test('resolves a module directory computed directly from its URL', async () => {
+    project.write(
+      'src/cli.ts',
+      `
+      import { readFileSync } from 'node:fs';
+      import { dirname, join } from 'node:path';
+      import { fileURLToPath } from 'node:url';
+      const __dirname = dirname(fileURLToPath(import.meta.url));
+      export function main() {
+        console.log(readFileSync(join(__dirname, '../sql/query.sql'), 'utf8').trim());
+      }
+    `,
+    );
+    await prepare('prepared');
+    expect(runStaged('')).toBe('select 1;\n');
+  });
+
   test('read assets in the forms that also work without packaging', async () => {
     const binary = Buffer.from([0, 255, 128, 10]);
     project.write('sql/raw.bin', binary);

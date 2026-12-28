@@ -766,7 +766,8 @@ and signature but allows ad-hoc builds. Those do not establish a stable
 If the app declares [helpers](package-inputs.md#provide-helpers-on-each-host),
 add `helpers` with the absolute path of each one, for example
 `helpers: { renderer: '/usr/local/bin/renderer' }`. The launcher passes no
-other `WHARFIE_HELPER_` variables to the worker.
+other `WHARFIE_HELPER_` variables to the worker. Bind the canonical path from
+`realpath`; macOS upgrade preflight rejects links.
 
 Load the reviewed plist in the user's `gui/<uid>` domain. It requests a
 90-second shutdown allowance and leaves the job stopped on exit. Run

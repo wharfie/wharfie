@@ -127,23 +127,32 @@ function indexAssetBindings(ast) {
       }
     }
   });
+  /**
+   * @param {AstNode} node - Initializer or dirname argument.
+   * @returns {boolean} - Whether it denotes this module's filename.
+   */
+  function isModuleFile(node) {
+    return (
+      resolve(node) === '__filename' ||
+      metaProperty(node) === 'filename' ||
+      (node.type === 'CallExpression' &&
+        node.arguments.length === 1 &&
+        resolve(node.callee) === 'url.fileURLToPath' &&
+        metaProperty(node.arguments[0]) === 'url')
+    );
+  }
   walkJavaScriptAst(ast, (node) => {
     if (node.type !== 'VariableDeclaration' || node.kind !== 'const') return;
     for (const { id, init } of node.declarations) {
       if (!init || !['__filename', '__dirname'].includes(id.name)) continue;
-      const call =
-        init.type === 'CallExpression' && init.arguments.length === 1
-          ? resolve(init.callee)
-          : undefined;
       if (
         id.name === '__filename'
-          ? metaProperty(init) === 'filename' ||
-            (call === 'url.fileURLToPath' &&
-              metaProperty(init.arguments[0]) === 'url')
+          ? isModuleFile(init)
           : metaProperty(init) === 'dirname' ||
-            (call === 'path.dirname' &&
-              (resolve(init.arguments[0]) === '__filename' ||
-                metaProperty(init.arguments[0]) === 'filename'))
+            (init.type === 'CallExpression' &&
+              init.arguments.length === 1 &&
+              resolve(init.callee) === 'path.dirname' &&
+              isModuleFile(init.arguments[0]))
       ) {
         mark(id, id.name);
       }

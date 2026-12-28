@@ -102,7 +102,7 @@ const CATALOG = {
   ],
   'helper-unverified': [
     'A listed helper could not be verified.',
-    'Check both helper paths. Each file must be regular and writable only by its owner.',
+    'Use canonical paths without links in the profile and plan. Each helper must be a regular file writable only by its owner.',
   ],
   'calendar-reset-unreviewed': [
     'A changed calendar needs an explicit new boundary.',

@@ -157,7 +157,9 @@ not `verified`:
 
 Get a digest with `shasum -a 256 /usr/local/bin/renderer`. `sha256` can also be
 a list, with one digest for each platform or release you accept. The bound path
-can be a link. The digest decides whether it is accepted.
+can be a link for a direct run. For a macOS login profile, use the canonical
+path printed by `realpath /usr/local/bin/renderer` instead. Upgrade preflight
+rejects links, including links in parent directories.
 
 An installed service doesn't see variables from your shell. For a Linux user
 service, put them in a file under `~/.config/environment.d/`, run
