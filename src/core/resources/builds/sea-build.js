@@ -31,6 +31,7 @@ import BaseResource from '../base-resource.js';
 import NodeBinary from './node-binary.js';
 import { assertSeaNodeVersionCompatible } from './lib/sea-node-version.js';
 import { VOLUME_SUPERVISION_BANNER } from './lib/sea-supervision.js';
+import { NATIVE_PROGRAM_SOURCE_MAP } from './lib/native-program-source-map.js';
 import {
   assertSigningFile,
   digestSigningFile,
@@ -230,7 +231,15 @@ function createStripInputSourceMapCommentsPlugin() {
           const extension = extname(args.path).toLowerCase();
           if (!INPUT_SOURCE_MAP_JS_EXTENSIONS.has(extension)) return null;
           const contents = await promises.readFile(args.path, 'utf8');
-          if (!INPUT_SOURCE_MAP_DIRECTIVE_PATTERN.test(contents)) return null;
+          const first = contents.search(INPUT_SOURCE_MAP_DIRECTIVE_PATTERN);
+          if (first < 0) return null;
+          // Preserve only the exact, sole native adapter map. It has no
+          // external references and avoids parsing a multi-MiB program.
+          if (
+            first === contents.length - NATIVE_PROGRAM_SOURCE_MAP.length &&
+            contents.endsWith(NATIVE_PROGRAM_SOURCE_MAP)
+          )
+            return null;
           const { parse: parseJavaScript } = await import('@babel/parser');
           /** @type {import('@babel/parser').ParserPlugin[]} */
           const basePlugins = [

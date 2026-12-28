@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { deflateRawSync } from 'node:zlib';
 import { existsSync, promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1562,6 +1563,47 @@ describe('SeaBuild', () => {
     } finally {
       process.chdir(originalCwd);
       await fsp.rm(tmpRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('embeds the native program once without duplicating it in the SEA source map', async () => {
+    const { default: SeaBuild } =
+      await import('../../../src/core/resources/builds/sea-build.js');
+    const { writeNativeSources } =
+      await import('../../../src/cli/app/native-adapters.js');
+    const root = await fsp.mkdtemp(
+      path.join(os.tmpdir(), 'wharfie-native-map-'),
+    );
+    try {
+      const app = path.join(root, 'app');
+      const output = path.join(root, 'build');
+      const bytes = Buffer.from('sentinel native executable for SEA map test');
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      const payload = deflateRawSync(bytes).toString('base64');
+      await writeNativeSources(app, {
+        modules: new Map(),
+        programs: new Map([[digest, { bytes, roles: new Set() }]]),
+      });
+      await fsp.mkdir(output);
+      const build = new SeaBuild({
+        name: 'native-source-map',
+        properties: {
+          entryCode: `import program from './wharfie-native/${digest}.mjs'; console.log(program.data);`,
+          resolveDir: app,
+          nodeBinaryPath: process.execPath,
+          nodeVersion: process.versions.node,
+          platform: process.platform,
+          architecture: process.arch,
+        },
+      });
+      await build.esbuild(output);
+      const bundle = await fsp.readFile(build.get('codeBundlePath'), 'utf8');
+      expect(bundle).toContain(payload);
+      expect(JSON.stringify(readInlineSourceMap(bundle))).not.toContain(
+        payload,
+      );
+    } finally {
+      await fsp.rm(root, { force: true, recursive: true });
     }
   });
 
