@@ -239,6 +239,7 @@ fn invoke(
         &transcript,
         "activity",
         &host.manifest.environment().settings()?,
+        host.tools.server_environment()?,
     )?;
     command.stderr(std::process::Stdio::null());
     let mut child = host.program.spawn(&mut command, file)?;

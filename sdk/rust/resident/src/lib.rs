@@ -46,7 +46,7 @@ mod webhook;
 pub use environment::Environment;
 pub use host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start};
 pub use ledger::jobs::{Job, JobStatus};
-pub use native::{Jobs, run};
+pub use native::{Jobs, Tool, ToolHealth, ToolStatus, run};
 pub use operator::{drive, operate};
 pub use triggers::{Schedule, Triggers, Webhook};
 

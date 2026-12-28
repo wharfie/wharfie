@@ -1,0 +1,28 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "external-tools" },
+  "environment": { "secret": ["MYAPP_TOKEN"] },
+  "activities": { "ask": {} },
+  "tools": {
+    "test-vendor": {
+      "version": "1.0.0",
+      "sources": {
+        "darwin-arm64": {
+          "url": "https://downloads.invalid/test-vendor",
+          "sha256": "TEST_VENDOR_SHA256"
+        },
+        "linux-arm64": {
+          "url": "https://downloads.invalid/test-vendor",
+          "sha256": "TEST_VENDOR_SHA256"
+        },
+        "linux-x64": {
+          "url": "https://downloads.invalid/test-vendor",
+          "sha256": "TEST_VENDOR_SHA256"
+        }
+      },
+      "login": ["auth", "login"],
+      "check": ["auth", "status"]
+    }
+  }
+}

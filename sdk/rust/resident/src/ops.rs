@@ -1,13 +1,14 @@
 //! CLI dispatch for operational safety commands: `status`, `list`, `doctor`,
 //! `prune`, `admission`, `backup`, and `restore`.
 use crate::{
-    backup,
+    ToolHealth, backup,
     host::Host,
     ledger::{self, Ledger, ListQuery},
     now_ms,
     operator::USAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -73,8 +74,18 @@ pub(crate) fn try_dispatch(
         "doctor" => {
             let require_worker = parse_doctor(rest)?;
             let health = host.health(root);
-            let (report, healthy) =
+            let (mut report, mut healthy) =
                 ledger::inspect::doctor(root, &identity, health, now_ms()?, require_worker)?;
+            let tools = host.tools(root, true);
+            if !tools.iter().all(ToolHealth::ok) {
+                healthy = false;
+                report["healthy"] = json!(false);
+                let issues = report["issues"].as_array_mut();
+                issues
+                    .context("missing issues")?
+                    .push(json!("tool-not-ready"));
+            }
+            report["checks"]["tools"] = json!(tools);
             println!("{report}");
             Ok(Some(if healthy {
                 ExitCode::SUCCESS

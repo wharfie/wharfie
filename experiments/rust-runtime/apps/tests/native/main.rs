@@ -11,6 +11,7 @@ mod recovery;
 mod service;
 mod steady_file;
 mod support;
+mod tools;
 mod triggers;
 mod writers;
 
