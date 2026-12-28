@@ -1,3 +1,5 @@
+import { isIPv4 } from 'node:net';
+
 import { sortCanonicalJsonValue } from '../../canonical-order.js';
 import {
   assertDomainSeparatedSha256Id,
@@ -613,12 +615,20 @@ async function getById(role, id, api) {
     return await api[ROLE_CONFIG[role].get](id);
   } catch (error) {
     if (isNotFound(error)) return null;
-    throw safeRoleError(
-      'HETZNER_DESTRUCTION_READ_FAILED',
-      role,
-      `Hetzner ${role} ownership readback failed.`,
-    );
+    // The inventory boundary sanitizes failures from all three reads.
+    throw error;
   }
+}
+
+/**
+ * @param {Record<string, any>} resource - Primary IP readback.
+ * @returns {boolean} - Whether the IP is explicitly unassigned.
+ */
+function isDetachedPrimaryIp(resource) {
+  return (
+    resource.assigneeId === null &&
+    ['server', 'unassigned'].includes(resource.assigneeType)
+  );
 }
 
 /**
@@ -628,9 +638,10 @@ async function getById(role, id, api) {
  * @param {Readonly<Record<string, any>>} intent - Exact intent.
  * @param {number|null} id - Persisted ID, or null.
  * @param {Readonly<Record<string, Function>>} api - API methods.
+ * @param {(resource: Record<string, any>) => boolean} [serverAttachment] - Check each side of a live server assignment before deleting the server.
  * @returns {Promise<Readonly<Record<string, any>>>} - Safe classification.
  */
-async function classifyCurrent(role, intent, id, api) {
+async function classifyCurrent(role, intent, id, api, serverAttachment) {
   const ownership = validateHetznerOwnership(
     resourceIntent(intent, role).ownership,
     `hetznerDestruction.${role}.ownership`,
@@ -644,15 +655,7 @@ async function classifyCurrent(role, intent, id, api) {
       }),
       id === null ? Promise.resolve(null) : getById(role, id, api),
     ]);
-  } catch (error) {
-    if (
-      error !== null &&
-      typeof error === 'object' &&
-      /** @type {{code?: unknown}} */ (error).code ===
-        'HETZNER_DESTRUCTION_READ_FAILED'
-    ) {
-      throw error;
-    }
+  } catch {
     throw safeRoleError(
       'HETZNER_DESTRUCTION_READ_FAILED',
       role,
@@ -691,9 +694,10 @@ async function classifyCurrent(role, intent, id, api) {
         (role === 'firewall' &&
           (!Array.isArray(resource.appliedTo) ||
             resource.appliedTo.length !== 0)) ||
+        (serverAttachment && !serverAttachment(resource)) ||
         (role === 'primaryIp' &&
-          (resource.assigneeId !== null ||
-            !['server', 'unassigned'].includes(resource.assigneeType)))
+          !serverAttachment &&
+          !isDetachedPrimaryIp(resource))
       ) {
         throw new HetznerDestructionConflictError(
           role,
@@ -701,6 +705,13 @@ async function classifyCurrent(role, intent, id, api) {
         );
       }
       result = match;
+    }
+    if (
+      serverAttachment &&
+      result &&
+      (byId === null || !byName.length || !byLabels.length)
+    ) {
+      throw new HetznerDestructionConflictError(role, 'unexpected-attachment');
     }
     return (
       result ??
@@ -718,6 +729,67 @@ async function classifyCurrent(role, intent, id, api) {
       `Hetzner ${role} ownership inventory failed.`,
     );
   }
+}
+
+/**
+ * Deleting a server can implicitly delete its addresses. Only one journaled
+ * IPv4 is managed. Require consistent server projections and independently
+ * verify ownership, assignment and retention on the address itself.
+ * @param {Readonly<Record<string, any>>} intent - Exact intent.
+ * @param {number} serverId - Persisted server ID.
+ * @param {number|null} primaryIpId - Persisted Primary IP ID.
+ * @param {Readonly<Record<string, Function>>} api - API methods.
+ * @returns {Promise<Readonly<Record<string, any>>>} - Server classification.
+ */
+async function classifyServerForDelete(intent, serverId, primaryIpId, api) {
+  /** @type {string|null|undefined} */
+  let address;
+  const server = await classifyCurrent(
+    'server',
+    intent,
+    serverId,
+    api,
+    (resource) => {
+      const ipv4 = resource.publicIpv4;
+      if (
+        resource.publicIpv6 !== null ||
+        resource.publicIpv4Unidentified ||
+        (ipv4 !== null &&
+          (primaryIpId === null ||
+            ipv4?.id !== primaryIpId ||
+            !isIPv4(ipv4.ip)))
+      )
+        return false;
+      const observed = ipv4?.ip ?? null;
+      if (address !== undefined && address !== observed) return false;
+      address = observed;
+      return true;
+    },
+  );
+  if (server.status === 'exact' && primaryIpId !== null) {
+    // An empty server slot must also agree with the IP's own assignment.
+    const ip = await classifyCurrent(
+      'primaryIp',
+      intent,
+      primaryIpId,
+      api,
+      address === null
+        ? isDetachedPrimaryIp
+        : (resource) =>
+            resource.type === 'ipv4' &&
+            resource.ip === address &&
+            resource.autoDelete === false &&
+            resource.assigneeType === 'server' &&
+            resource.assigneeId === serverId,
+    );
+    if (!requireExactOrAbsent('primaryIp', ip) && address !== null) {
+      throw new HetznerDestructionConflictError(
+        'primaryIp',
+        'unexpected-attachment',
+      );
+    }
+  }
+  return server;
 }
 
 /**
@@ -842,7 +914,7 @@ async function establishAbsence(
  * Destroy one exact owned resource, safely resuming prior evidence.
  * @param {string} role - Resource role.
  * @param {Readonly<Record<string, any>>} intent - Exact intent.
- * @param {number|null} id - Persisted provider ID.
+ * @param {Readonly<Record<string, number|null>>} ids - Persisted provider IDs.
  * @param {Readonly<Record<string, any>>|null} storedAttempt - Prior attempt.
  * @param {Readonly<Record<string, any>>|null} storedDeletion - Prior deletion.
  * @param {Readonly<Record<string, Function>>} api - API methods.
@@ -855,7 +927,7 @@ async function establishAbsence(
 async function destroyResource(
   role,
   intent,
-  id,
+  ids,
   storedAttempt,
   storedDeletion,
   api,
@@ -864,7 +936,12 @@ async function destroyResource(
   recordDeletion,
   wait,
 ) {
-  const initial = await classifyCurrent(role, intent, id, api);
+  const id = ids[role];
+  const inspect = () =>
+    role === 'server' && id !== null && storedDeletion === null
+      ? classifyServerForDelete(intent, id, ids.primaryIp, api)
+      : classifyCurrent(role, intent, id, api);
+  const initial = await inspect();
   const exists = requireExactOrAbsent(role, initial);
   if (id === null) {
     if (exists) {
@@ -903,9 +980,7 @@ async function destroyResource(
     await persistAttempt(attempt, recordDestroyAttempt);
     // The journal write yielded. Recheck ownership and detachments before
     // sending a DELETE, just as we do when resuming a durable attempt.
-    if (
-      !requireExactOrAbsent(role, await classifyCurrent(role, intent, id, api))
-    ) {
+    if (!requireExactOrAbsent(role, await inspect())) {
       const deletion = createHetznerDeletionRecord(intent, role, id, attempt);
       await persistDeletion(deletion, recordDeletion);
       return deletion;
@@ -1040,7 +1115,7 @@ export async function convergeHetznerSingleNodeDestruction(value) {
     finalDeletions[role] = await destroyResource(
       role,
       intent,
-      ids[role],
+      ids,
       attempts[role],
       deletions[role],
       api,

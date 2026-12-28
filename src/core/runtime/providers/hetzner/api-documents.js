@@ -309,7 +309,7 @@ function serverFirewall(value) {
 
 /**
  * @param {unknown} value - Candidate server.
- * @returns {Readonly<{id: number, name: string, status: string, location: ReturnType<typeof decodeHetznerLocation>, publicIpv4: Readonly<{id: number, ip: string, blocked: boolean}>|null, publicIpv6: Readonly<{id: number, ip: string, blocked: boolean}>|null, firewalls: Readonly<ReturnType<typeof serverFirewall>[]>, serverType: Readonly<{id: number, name: string|null}>|null, image: Readonly<{id: number, name: string|null}>|null, labels: Readonly<Record<string, string>>, locked: boolean, deleteProtected: boolean}>} - Server.
+ * @returns {Readonly<{id: number, name: string, status: string, location: ReturnType<typeof decodeHetznerLocation>, publicIpv4: Readonly<{id: number, ip: string, blocked: boolean}>|null, publicIpv4Unidentified?: boolean, publicIpv6: Readonly<{id: number, ip: string, blocked: boolean}>|null, firewalls: Readonly<ReturnType<typeof serverFirewall>[]>, serverType: Readonly<{id: number, name: string|null}>|null, image: Readonly<{id: number, name: string|null}>|null, labels: Readonly<Record<string, string>>, locked: boolean, deleteProtected: boolean}>} - Server.
  */
 export function decodeHetznerServer(value) {
   const publicIpv4 =
@@ -347,6 +347,9 @@ export function decodeHetznerServer(value) {
     name: nonEmptyString(value.name),
     status: nonEmptyString(value.status),
     location: decodeHetznerLocation(value.location),
+    // Provisioning waits for an ID. Destroy must distinguish that transient
+    // projection from an explicitly empty IPv4 slot.
+    ...(publicIpv4HasNoIdentifier ? { publicIpv4Unidentified: true } : {}),
     publicIpv4:
       publicIpv4 === null || publicIpv4HasNoIdentifier
         ? null
