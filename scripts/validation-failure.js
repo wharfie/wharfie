@@ -17,6 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_DIRECTORY = fileURLToPath(
@@ -87,6 +88,9 @@ const SAMPLE_NAME = /^command-sample-[0-9a-f-]{36}\.txt$/;
 const MAX_SAMPLES = 10;
 /** How long before a bounded command's deadline its children are sampled. */
 const SAMPLE_LEAD_MS = 6_000;
+// On a loaded Mac, sample can still be writing the stack at the deadline.
+const SAMPLE_FINISH_WAIT_MS = 5_000;
+const SAMPLE_START_WAIT_MS = 1_000;
 // spawnSync only returns the command PID after it exits. Exclude pre-existing
 // children, stage by PID and keep only the actual command's file. Never ask ps
 // for argv, even for descendants of the command.
@@ -110,24 +114,29 @@ for pid in $(pgrep -P "$parent"); do
       fi
     else
       for task in /proc/$pid/task/*; do
+        [ -d "$task" ] || continue
         echo "-- task \${task##*/} state=$(awk '/^State:/ {print $2}' "$task/status" 2>/dev/null) wchan=$(cat "$task/wchan" 2>/dev/null)"
         cat "$task/stack" 2>/dev/null
       done
     fi
   } > "$staging/$pid" 2>/dev/null
+  : > "$staging/$pid.done"
 done
-: > "$staging/done"
 `;
 
 /**
  * Sample a bounded command shortly before its deadline. Settle synchronously
  * on every exit path, passing the command PID only on timeout.
  * @param {number} timeoutMs - The command's deadline.
- * @param {{directory?: string}} [options] - Sample destination.
+ * @param {{directory?: string, stagingParent?: string}} [options] - Sample destination and optional private scratch root.
  * @returns {{settle: (timedOutPid?: number) => string | undefined} | undefined} - Sampler, or undefined when the deadline is too short or sampling is unavailable.
  */
 export function startTimeoutSampler(timeoutMs, options = {}) {
-  if (process.platform === 'win32' || timeoutMs < 2 * SAMPLE_LEAD_MS) {
+  if (
+    process.platform === 'win32' ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 2 * SAMPLE_LEAD_MS
+  ) {
     return undefined;
   }
   /** @type {string | undefined} */
@@ -135,12 +144,16 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
   /** @type {number | undefined} */
   let group;
   const cleanup = () => {
+    // Never signal this numeric group again once its PID can be reused.
+    const pid = group;
+    group = undefined;
     try {
-      if (group) process.kill(-group, 'SIGKILL');
+      if (pid && pid > 1) process.kill(-pid, 'SIGKILL');
     } catch {}
     try {
       if (staging) rmSync(staging, { recursive: true, force: true });
     } catch {}
+    staging = undefined;
   };
   try {
     const env = { PATH: '/usr/bin:/bin', LC_ALL: 'C' };
@@ -156,9 +169,10 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
     const directory =
       options.directory ?? path.join(DEFAULT_DIRECTORY, 'samples');
     // Staged privately; only a timeout moves it into the reports directory.
-    staging = mkdtempSync(path.join(tmpdir(), 'wharfie-command-sample-'));
+    staging = mkdtempSync(
+      path.join(options.stagingParent ?? tmpdir(), 'wharfie-command-sample-'),
+    );
     const name = `command-sample-${randomUUID()}.txt`;
-    const done = path.join(staging, 'done');
     const sampler = spawn(
       '/bin/sh',
       [
@@ -174,21 +188,38 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
     );
     sampler.on('error', () => {});
     group = sampler.pid;
+    if (!group) {
+      cleanup();
+      return undefined;
+    }
     sampler.unref();
     return {
       settle: (timedOutPid) => {
         // A diagnostic never replaces the command's own failure.
         try {
-          if (!timedOutPid || !group || !staging) return undefined;
+          if (
+            !timedOutPid ||
+            !Number.isSafeInteger(timedOutPid) ||
+            timedOutPid < 1 ||
+            !group ||
+            !staging
+          )
+            return undefined;
           // Node can't reap the async sampler during spawnSync, so kill -0
-          // would still see a zombie. Give a late writer one second, then
-          // keep any partial evidence and stop the entire sampler group.
+          // would still see a zombie. Wait only for this command's marker,
+          // keeping partial evidence if the writer exceeds its grace period.
+          const file = path.join(staging, String(timedOutPid));
+          const started = performance.now();
           const pause = new Int32Array(new SharedArrayBuffer(4));
-          for (let i = 0; i < 40 && !existsSync(done); i++) {
+          while (!existsSync(`${file}.done`)) {
+            const limit = existsSync(file)
+              ? SAMPLE_FINISH_WAIT_MS
+              : SAMPLE_START_WAIT_MS;
+            if (performance.now() - started >= limit) break;
             Atomics.wait(pause, 0, 0, 25);
           }
-          const file = path.join(staging, String(timedOutPid));
-          if (!existsSync(file)) return undefined;
+          const stat = lstatSync(file);
+          if (!stat.isFile() || !stat.size) return undefined;
           ensureRealDirectory(path.dirname(path.dirname(directory)));
           ensureRealDirectory(path.dirname(directory));
           ensureRealDirectory(directory);

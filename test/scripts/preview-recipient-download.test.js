@@ -362,8 +362,12 @@ test('checks a previous public tag by exact commit without making it a checkout 
   );
 });
 
-test.each([{ draft: true, token: TOKEN }, { expectedCommit: undefined }])(
-  'rejects an older draft or unpinned public download before any request: %j',
+test.each([
+  { draft: true, token: TOKEN },
+  { token: TOKEN },
+  { expectedCommit: undefined },
+])(
+  'rejects a draft, authenticated or unpinned older download before any request: %j',
   async (extra) => {
     const candidate = fixture({ version: '0.0.17', draft: extra.draft });
     const { calls, failure } = await rejectsDownload(
@@ -376,12 +380,16 @@ test.each([{ draft: true, token: TOKEN }, { expectedCommit: undefined }])(
   },
 );
 
-test.each(['version', 'tag', 'commit'])(
+test.each(['version', 'tag', 'commit', 'core-version'])(
   'rejects inconsistent %s on an older public release even with matching digests',
   async (field) => {
     const candidate = fixture({
       version: '0.0.17',
+      mutateCore(core) {
+        if (field === 'core-version') core.version = packageMetadata.version;
+      },
       mutateManifest(manifest) {
+        if (field === 'core-version') return;
         if (field === 'commit') manifest.source.commit = 'b'.repeat(40);
         else
           manifest[field] = field === 'version' ? packageMetadata.version : TAG;

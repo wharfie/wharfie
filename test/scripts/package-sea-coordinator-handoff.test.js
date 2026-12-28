@@ -22,6 +22,7 @@ import { runCommand } from '../../scripts/package-verification.js';
 import {
   getCommandFailure,
   recordCommandFailure,
+  retainFailureDiagnostic,
 } from '../../scripts/validation-failure.js';
 import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
@@ -666,11 +667,17 @@ describe('package SEA coordinator handoff', () => {
   it.each([0, 1, 2, 3])(
     'preserves command failure at step %i as the cause and never retries',
     (failAt) => {
-      const sample = 'command-sample-00000000-0000-4000-8000-000000000000.txt';
+      const sample =
+        failAt < 2
+          ? 'command-sample-00000000-0000-4000-8000-000000000000.txt'
+          : undefined;
+      const metadata = sample
+        ? { status: null, signal: 'SIGKILL' }
+        : { status: 23, signal: null };
       const failure = recordCommandFailure(
         new Error(`command failure ${failAt}`),
         'relocated-app',
-        { status: null, signal: 'SIGKILL' },
+        metadata,
         { sample },
       );
       const value = fixture({ failAt, failure });
@@ -681,9 +688,23 @@ describe('package SEA coordinator handoff', () => {
       expect(error).toHaveProperty('cause', failure);
       expect(getCommandFailure(error)).toEqual({
         command: 'packaged-app',
-        status: null,
-        signal: 'SIGKILL',
-        sample,
+        ...metadata,
+        ...(sample ? { sample } : {}),
+      });
+      const report = retainFailureDiagnostic(
+        {
+          runner: 'package-sea',
+          phase: 'coordinator-handoff',
+          durationMs: 42,
+          command: 'package-sea',
+          ...getCommandFailure(error),
+        },
+        { directory: join(value.root, 'reports'), log() {} },
+      );
+      expect(JSON.parse(readFileSync(String(report), 'utf8'))).toMatchObject({
+        command: 'packaged-app',
+        ...metadata,
+        ...(sample ? { sample: `samples/${sample}` } : {}),
       });
       expect(error).toHaveProperty(
         'message',

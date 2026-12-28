@@ -117,8 +117,10 @@ is sampled six seconds before that deadline. Only a timeout keeps the sample
 under `validation-failures/samples/` (up to ten files). The JSON report names
 it when available, including for coordinator inspection and takeover. Samples
 contain process state and may include stack frames and local paths. They omit
-command arguments and unrelated verifier children. A slow sampler gets one
-extra second to finish; its sample may be partial.
+command arguments and unrelated verifier children. A finished sample adds no
+wait. The verifier waits up to one second for a missing sample or up to five
+seconds total for a recording in progress, then keeps any partial evidence
+and stops the sampler.
 
 Reports are at most 2 KiB, with at most ten retained per runner. Publication
 prunes only recognized report files, leaves unrelated files and links alone,

@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -36,7 +37,20 @@ describeOnUnix('a bounded command that times out', () => {
     roots.push(root);
     const samples = path.join(root, 'validation-failures', 'samples');
     const pidPath = path.join(root, 'pid');
-    const hang = 'setInterval(() => {}, 1000)';
+    const childPidPath = path.join(root, 'child-pid');
+    const hang = 'setTimeout(() => {}, 30_000)';
+    // The descendant exits at EOF when the target dies. On Linux the process
+    // title also exercises the task name, which can contain private argv.
+    const target = `
+      const { writeFileSync } = require('node:fs');
+      const child = require('node:child_process').spawn(
+        process.execPath, ['-e', 'process.stdin.resume()', 'private-descendant'],
+        { stdio: ['pipe', 'ignore', 'ignore'] },
+      );
+      writeFileSync(process.argv[2], String(child.pid));
+      writeFileSync(process.argv[1], String(process.pid));
+      process.title = 'private-target';
+      ${hang}`;
     const sibling = spawn(process.execPath, ['-e', hang, 'private-sibling'], {
       stdio: 'ignore',
     });
@@ -45,12 +59,7 @@ describeOnUnix('a bounded command that times out', () => {
     try {
       runCommand(
         process.execPath,
-        [
-          '-e',
-          `require('node:fs').writeFileSync(process.argv[1], String(process.pid)); ${hang}`,
-          pidPath,
-          'private-target',
-        ],
+        ['-e', target, pidPath, childPidPath, 'private-target'],
         {
           timeoutMs: 12_000,
           killSignal: 'SIGKILL',
@@ -78,21 +87,73 @@ describeOnUnix('a bounded command that times out', () => {
     ]);
     expect(text).not.toContain('private-sibling');
     expect(text).not.toContain('private-target');
+    expect(text).not.toContain('private-descendant');
+    expect(text).toMatch(
+      new RegExp(
+        `^\\s*${readFileSync(childPidPath, 'utf8')}\\s+${readFileSync(pidPath, 'utf8')}\\s`,
+        'm',
+      ),
+    );
     expect(text).toMatch(/=== pid \d+\n\s*\d+\s+\d+\s+\S+/);
     expect(text).toMatch(
       process.platform === 'linux' ? /-- task \d+/ : /=== sample of pid \d+/,
     );
   }, 60_000);
 
+  test('keeps a late stack and ignores another PID’s completion marker', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'wharfie-timeout-sample-'));
+    roots.push(root);
+    const directory = path.join(root, 'validation-failures', 'samples');
+    // The real sampler stays asleep while a temporary writer simulates a
+    // stack arriving after the target has already timed out.
+    const sampler = startTimeoutSampler(60_000, {
+      directory,
+      stagingParent: root,
+    });
+    const staging = path.join(root, readdirSync(root)[0]);
+    const file = path.join(staging, '42');
+    writeFileSync(file, 'state\n');
+    writeFileSync(path.join(staging, '43.done'), '');
+    spawn(
+      '/bin/sh',
+      ['-c', 'sleep 2; echo stack >> "$1"; : > "$1.done"', 'writer', file],
+      { stdio: 'ignore' },
+    );
+    const sample = sampler?.settle(42);
+    expect(readFileSync(path.join(directory, String(sample)), 'utf8')).toBe(
+      'state\nstack\n',
+    );
+    expect(existsSync(staging)).toBe(false);
+  }, 10_000);
+
   test('bounds the wait and hard-kills the group even if the sampler is still asleep', () => {
     const kill = jest.spyOn(process, 'kill');
     const sampler = startTimeoutSampler(30_000);
     const started = performance.now();
     expect(sampler?.settle(process.pid)).toBeUndefined();
+    expect(sampler?.settle(process.pid)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(4_000);
     expect(kill.mock.calls).toEqual([[expect.any(Number), 'SIGKILL']]);
     expect(kill.mock.calls[0][0]).toBeLessThan(-1);
   }, 10_000);
+
+  test('cleans up the sampler even if the destination is unavailable', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'wharfie-timeout-sample-'));
+    roots.push(root);
+    const kill = jest.spyOn(process, 'kill');
+    const sampler = startTimeoutSampler(60_000, {
+      directory: path.join(root, 'blocked', 'samples'),
+      stagingParent: root,
+    });
+    const staging = path.join(root, readdirSync(root)[0]);
+    writeFileSync(path.join(staging, '42'), 'state');
+    writeFileSync(path.join(staging, '42.done'), '');
+    writeFileSync(path.join(root, 'blocked'), 'keep');
+    expect(sampler?.settle(42)).toBeUndefined();
+    expect(kill.mock.calls).toEqual([[expect.any(Number), 'SIGKILL']]);
+    expect(kill.mock.calls[0][0]).toBeLessThan(-1);
+    expect(readdirSync(root)).toEqual(['blocked']);
+  });
 
   test('stops the sampler if spawn throws before returning a child result', () => {
     const kill = jest.spyOn(process, 'kill');
