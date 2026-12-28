@@ -436,7 +436,14 @@ export async function runPreflight(input, dependencies = {}) {
               ? null
               : undefined;
         }
-      const scope = { label, digest, osBuild: deployed.osBuild, notBefore };
+      const scope = {
+        label,
+        digest,
+        storeBindingId,
+        accessCommandId: deployed.profile.accessCommandId,
+        osBuild: deployed.osBuild,
+        notBefore,
+      };
       return {
         required: planned.permissions,
         read: (/** @type {string} */ name) =>

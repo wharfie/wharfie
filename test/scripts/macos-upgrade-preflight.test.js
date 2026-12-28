@@ -28,7 +28,7 @@ import {
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { main } from '../../scripts/macos-upgrade-preflight.js';
+import { main } from '../../scripts/macos-upgrade/cli.js';
 import { renderMacOSLoginAgent } from '../../scripts/macos-login-agent.js';
 import { FileReader } from '../../scripts/macos-upgrade/files.js';
 import { formatPreflight } from '../../scripts/macos-upgrade/format.js';
@@ -956,6 +956,51 @@ describeAsUser('macOS upgrade preflight', () => {
       none.plan.candidate.permissions = [];
       none.plan.installed.permissions = [];
       expect(codes((await none.handoff()).report)).toEqual([]);
+    });
+
+    it('rejects a grant copied from the same job and bytes on another deployment', async () => {
+      const d = deploy();
+      const other = deploy();
+      const { previousPath } = await d.replace();
+      d.select(d.candidate);
+      other.system.now = d.system.now;
+      const input = { ...d.observe('ready'), previousPath };
+      const granted = { calendar: 'granted' };
+      const path = d.answerAccess(d.candidate, granted);
+      expect((await d.check('handoff', input)).cleared).toBe(true);
+      const foreign = other.answerAccess(other.candidate, granted);
+      copyFileSync(foreign, path);
+      const report = await d.check('handoff', input);
+      expect(codes(report)).toEqual(['permission-unconfirmed']);
+      expect(report.permissions[0].candidate).toEqual({
+        status: 'unverified',
+        answer: null,
+        observedAt: null,
+      });
+      expect(JSON.stringify(report)).not.toContain(other.root);
+    });
+
+    it('requires the reviewed store and exact argument vector even for a local grant', async () => {
+      const d = deploy({ profile: { accessCheck: ['check-access', 'a b'] } });
+      const { previousPath } = await d.replace();
+      d.select(d.candidate);
+      const other = renderMacOSLoginAgent({
+        ...d.profile,
+        accessCheck: ['check-access', 'a', 'b'],
+      });
+      expect(other.storeBindingId).toBe(d.rendered.storeBindingId);
+      const input = { ...d.observe('ready'), previousPath };
+      for (const fields of [
+        { accessCommandId: other.accessCommandId },
+        { storeBindingId: deploy().rendered.storeBindingId },
+        { accessCommandId: undefined, storeBindingId: undefined },
+      ]) {
+        d.answerAccess(d.candidate, { calendar: 'granted' }, fields);
+        const report = await d.check('handoff', input);
+        expect(codes(report)).toEqual(['permission-unconfirmed']);
+        expect(report.permissions[0].candidate.status).toBe('unverified');
+        expect(JSON.stringify(report)).not.toContain('check-access');
+      }
     });
 
     it('blocks a fast rollback or handoff that reuses an access answer from before replacement', async () => {
@@ -2028,6 +2073,12 @@ describeAsUser('command', () => {
     const result = run('review', '--force');
     expect(result).toMatchObject({ status: 1, stdout: '' });
     expect(result.stderr).toMatch(/--force/);
+  }, 60_000);
+
+  it('never silently clears replace when invoked without a plan', () => {
+    const result = run('replace');
+    expect(result).toMatchObject({ status: 1, stdout: '' });
+    expect(result.stderr).toMatch(/--plan is required/);
   }, 60_000);
 
   it('runs the entrypoint through a symlinked checkout', () => {

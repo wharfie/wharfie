@@ -20,8 +20,10 @@ blocks the step and names what to do next.
 
 Keep a private copy of **both** executables and their `.artifact.json` records,
 outside the deployment directory. Rollback needs the old pair. Both releases
-must support local supervision: each needs at least one activity, and every
-activity must declare `uncertainty`.
+must support volume-bound local supervision for upgrade and rollback. Each
+needs at least one activity, and every activity must declare `uncertainty`.
+An older worker that accepts only a plain supervisor path will refuse the
+two-release launch. Check both builds before stopping the installed worker.
 
 ### Let the profile run both releases
 
@@ -56,11 +58,12 @@ Leave out `accessCheck` and the second file if neither release needs protected
 access. Keep `launch.sh` at mode `0700`.
 
 The two-release launcher pins the existing control and application-state
-directories, LMDB data files and holder locks. It checks those pins before
-each start, including supervised replacement. `capture` runs a read-only
-operator command, checks the pins again and wraps the JSON output with a
-timestamp and an opaque binding to this profile and its stores. Use these
-captures for preflight; ordinary `ops` output lacks the binding.
+directories, LMDB data files and holder locks. It passes their identity to
+the worker on each start, including supervised replacement. The worker checks
+both stores under their holder locks before it can admit work. `capture` runs
+a read-only operator command, checks the pins again and wraps the JSON output
+with a timestamp and an opaque binding to this profile and its stores. Use
+these captures for preflight; ordinary `ops` output lacks the binding.
 
 A profile from an older checkout can differ in other files, or lack the
 `.doctor` plist, which is checked even if you don't load it. If `review` reports
@@ -90,9 +93,11 @@ launchctl kickstart "gui/$(id -u)/<label>.access"
 
 The job goes through the same pinned launcher as the worker. It saves the
 answer as `access.<sha256>.json` in the deployment directory, with the exact
-executable digest, macOS build and time. It replaces the previous answer for
-that executable, including after a failure. The command runs while the worker
-is paused, so it must not write application data. Respond to any macOS prompt.
+executable digest, macOS build, start time and opaque identifiers for the
+reviewed profile, stores and command arguments. It replaces the previous
+answer for that executable, including after a failure. The command runs while
+the worker is paused, so it must not write application data. Respond to any
+macOS prompt.
 
 ### Write the plan
 
@@ -159,9 +164,9 @@ profile's `launch.sh` and `out` to the private directory that holds your plan.
 3. **Replace the executable** once `replace` is cleared. Copy the candidate
    beside the old file with mode `0700`, then rename it over that path, so no
    job can start a partial copy. Load the worker, which stays paused, and wait
-   for `READY`. Start the access job. Its answer must be dated after `replace`
-   cleared. The job records whole seconds, so repeat it if it answered in
-   the same second.
+   for `READY`. Start the access job at least one second after `replace`
+   cleared. It records whole seconds **before** invoking the command. A check
+   already underway when `replace` cleared cannot qualify.
 4. **Hand off.** Capture both outputs again from the new release, starting
    at least one second after `replace` cleared:
 

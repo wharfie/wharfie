@@ -447,6 +447,8 @@ export function createDeployment(options = {}) {
       kind: 'wharfie.macos-access-check',
       job: `${LABEL}.access`,
       artifactDigest: hex,
+      storeBindingId: rendered.storeBindingId,
+      accessCommandId: rendered.accessCommandId,
       osBuild: OS_BUILD,
       observedAt: system.now - 1000,
       exitCode: 0,

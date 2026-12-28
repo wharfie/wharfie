@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { LMDB_HOLDER_LOCK_FILE } from '../src/core/lib/db/lmdb-holder-lock.js';
+import { readLocalStoreVolume } from '../src/core/lib/db/lmdb-volume.js';
 import { assertArtifactId } from '../src/core/runtime/artifact-record.js';
 import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
 import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
@@ -32,7 +32,7 @@ function quote(value) {
  * identity of each bound directory. Never writes, loads or runs any of it.
  * @param {LoginProfile} options - Reviewed bindings.
  * @param {(temporary: string) => void} [createTemporary] - Creates the private scratch directory once the options are valid.
- * @returns {{files: LoginFiles, supervisor: string, supervisorBytes: Buffer, script: string, jobs: Map<string, Record<string, any>>, storeBindingId: string | null}} - Expected files, launchd jobs and optional upgrade binding.
+ * @returns {{files: LoginFiles, supervisor: string, supervisorBytes: Buffer, script: string, jobs: Map<string, Record<string, any>>, storeBindingId: string | null, accessCommandId: string | null}} - Expected files, launchd jobs and optional upgrade bindings.
  */
 export function renderMacOSLoginAgent(options, createTemporary) {
   const {
@@ -128,31 +128,24 @@ export function renderMacOSLoginAgent(options, createTemporary) {
   // Never open the data or lock files; both can be held by the live worker.
   const layout = createLocalAppStorageLayout({ appId, dataRoot });
   const stores = [];
-  if (
-    artifactIds.length === 2 &&
-    lstatSync(layout.stateRoot, { throwIfNoEntry: false })
-  ) {
+  const upgrade = artifactIds.length === 2;
+  let pins = null;
+  if (upgrade && lstatSync(layout.stateRoot, { throwIfNoEntry: false })) {
     for (const path of [
       join(dataRoot, 'applications'),
       layout.appRoot,
       layout.stateRoot,
     ])
       stores.push(pinDirectory(path));
-    for (const path of [layout.controlPath, layout.applicationStatePath]) {
-      const root = join(path, 'lmdb');
-      privateRoots.add(root);
-      stores.push(pinDirectory(path), pinDirectory(root));
-      for (const name of ['data.mdb', LMDB_HOLDER_LOCK_FILE]) {
-        const file = join(root, name);
-        const stats = lstatSync(file, { bigint: true });
-        if (
-          !stats.isFile() ||
-          stats.nlink !== 1n ||
-          stats.uid !== owner ||
-          (stats.mode & 0o077n) !== 0n
-        )
-          throw new Error('Expected private local store files.');
-        const pin = `${uid}:${stats.dev}:${stats.ino}:1:${(stats.mode & 0o7777n).toString(8)}`;
+    for (const path of [layout.controlPath, layout.applicationStatePath])
+      stores.push(pinDirectory(path));
+    pins = readLocalStoreVolume(layout);
+    for (const { root, data, lock } of pins.stores) {
+      privateRoots.add(root[0]);
+      stores.push(pinDirectory(root[0]));
+      for (const [file, dev, ino] of [data, lock]) {
+        const mode = lstatSync(file, { bigint: true }).mode & 0o7777n;
+        const pin = `${uid}:${dev}:${ino}:1:${mode.toString(8)}`;
         stores.push(
           `[ "$(/usr/bin/stat -f '%u:%d:%i:%l:%Lp' ${quote(file)} 2>/dev/null)" = ${quote(pin)} ] || refuse`,
         );
@@ -161,11 +154,11 @@ export function renderMacOSLoginAgent(options, createTemporary) {
   }
   createTemporary?.(temporary);
   checks.push(pinDirectory(temporary));
-  const storeBindingId = stores.length
+  const storeBindingId = pins
     ? createCanonicalJsonSha256Id({
         domain: 'wharfie:macos-upgrade-stores:v1',
         prefix: 'wms1',
-        value: [...checks, ...stores],
+        value: [...checks, ...stores, pins.volume],
       })
     : null;
   const environment = {
@@ -173,6 +166,13 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
     TMPDIR: temporary,
   };
+  const accessCommandId = accessCheck
+    ? createCanonicalJsonSha256Id({
+        domain: 'wharfie:macos-access-command:v1',
+        prefix: 'wac1',
+        value: { binary, argv: accessCheck, environment },
+      })
+    : null;
   const signature =
     identityHash === undefined
       ? ''
@@ -202,7 +202,10 @@ export function renderMacOSLoginAgent(options, createTemporary) {
 `
     : '';
   // A terminal has its own privacy context, so only the login job may answer.
-  // Record which bytes and system build were observed, never a lasting grant.
+  // Date the start of the check. A consent prompt can outlive a replacement.
+  const accessBinding = storeBindingId
+    ? `"storeBindingId":"${storeBindingId}","accessCommandId":"${accessCommandId}",`
+    : '';
   const access =
     accessCheck === undefined
       ? ''
@@ -216,11 +219,12 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     report=$(/usr/bin/mktemp ./tmp/access.XXXXXXXX) || refuse
     trap '/bin/rm -f "$answer" "$report"' EXIT
     result=0
+    started=$(/bin/date +%s) || refuse
     ${run} "$binary" ${accessCheck.map(quote).join(' ')} >"$answer" || result=$?
-    printf '{"schemaVersion":1,"kind":"wharfie.macos-access-check","job":"%s","artifactDigest":"%s","osBuild":"%s","observedAt":%s000,"exitCode":%s,"permissions":' \\
-      "$XPC_SERVICE_NAME" "\${digest%% *}" "$system" "$(/bin/date +%s)" "$result" >"$report"
+    ${storeBindingId ? 'check_stores\n    ' : ''}printf '{"permissions":' >"$report"
     if [ "$result" -eq 0 ] && [ -s "$answer" ]; then /bin/cat "$answer" >>"$report"; else echo null >>"$report"; fi
-    echo '}' >>"$report"
+    printf ',"schemaVersion":1,"kind":"wharfie.macos-access-check",${accessBinding}"job":"%s","artifactDigest":"%s","osBuild":"%s","observedAt":%s000,"exitCode":%s}\\n' \\
+      "$XPC_SERVICE_NAME" "\${digest%% *}" "$system" "$started" "$result" >>"$report"
     [ ! -L "$target" ] && [ ! -d "$target" ] || refuse
     /bin/mv -f "$report" "$target"
     exit "$result"
@@ -261,7 +265,7 @@ ${storeBindingId ? `check_stores() {\n${stores.join('\n')}\n}\ncheck_stores\n` :
     exit "$result"
     ;;
 ${access}${capture}  worker)
-    [ "$#" -eq 1 ] || refuse
+    ${upgrade && !pins ? 'refuse' : '[ "$#" -eq 1 ] || refuse'}
     session=$(/usr/bin/mktemp -d ${quote(join(directory, 'session.XXXXXXXX'))}) || refuse
     set -- /bin/sh ${quote(parent)} ${quote(launcher)} --enroll-supervisor "$session/worker.json"
     ;;
@@ -269,7 +273,7 @@ ${access}${capture}  worker)
     # The parent re-enters this check on each launch, including replacement.
     [ "$#" -eq 4 ] && [ "$2" = worker ] || refuse
     case "$3" in --enroll-supervisor|--supervised) ;; *) refuse ;; esac
-    set -- "$binary" "$@"
+    ${pins ? `set -- "$binary" "$1" "$2" "$3" "volume:${pins.volume}:$4"` : upgrade ? 'refuse' : 'set -- "$binary" "$@"'}
     ;;
   ops)
     shift
@@ -333,6 +337,7 @@ exec ${run} "$@"
     script,
     jobs,
     storeBindingId,
+    accessCommandId,
   };
 }
 

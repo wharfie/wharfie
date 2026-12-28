@@ -11,6 +11,8 @@ const ACCESS_REPORT_KEYS = new Set([
   'kind',
   'job',
   'artifactDigest',
+  'storeBindingId',
+  'accessCommandId',
   'osBuild',
   'observedAt',
   'exitCode',
@@ -19,10 +21,10 @@ const ACCESS_REPORT_KEYS = new Set([
 
 /**
  * Read one answer recorded by the profile's `.access` job. It describes that
- * job, those bytes, that macOS build and that moment. Nothing else implies it.
+ * job, deployment, command, bytes, macOS build and start time.
  * @param {string} name - Permission named by the application.
  * @param {Record<string, any> | null | undefined} report - Null when no check has run, undefined when unreadable.
- * @param {{label: string, digest: string, osBuild: string, now: number, notBefore?: number}} scope - Expected check.
+ * @param {{label: string, digest: string, storeBindingId: string | null, accessCommandId: string | null, osBuild: string, now: number, notBefore?: number}} scope - Expected check.
  * @returns {Access} - Observed or explicitly unknown access.
  */
 export function readAccess(name, report, scope) {
@@ -38,6 +40,10 @@ export function readAccess(name, report, scope) {
     report.kind !== 'wharfie.macos-access-check' ||
     report.job !== `${scope.label}.access` ||
     report.artifactDigest !== scope.digest ||
+    !scope.storeBindingId ||
+    report.storeBindingId !== scope.storeBindingId ||
+    !scope.accessCommandId ||
+    report.accessCommandId !== scope.accessCommandId ||
     typeof report.osBuild !== 'string' ||
     !/^[0-9A-Za-z]+$/.test(report.osBuild) ||
     !Number.isSafeInteger(report.observedAt)

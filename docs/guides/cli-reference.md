@@ -775,8 +775,10 @@ Optionally load `monitorPlist` as a separate job for
 
 For a planned switch, [check each step](macos-upgrade.md) with the read-only
 preflight. Render the launcher with both exact artifact IDs after the installed
-worker has created its stores. Use `launch.sh capture` for the preflight's
-store-bound reports.
+worker has created its stores. On both enrollment and restart the two-release
+launcher supplies `volume:<digest>:<absolute-file>` as one supervisor argument.
+Both packages must support this binding. Use `launch.sh capture` for the
+preflight's store-bound reports.
 Unload the monitor first, if loaded.
 [Pause and drain](#pause-drain-and-switch-revisions), signal the parent with
 `TERM`, confirm `STOPPED` and `RELEASED`, then unload the agent. Replace the

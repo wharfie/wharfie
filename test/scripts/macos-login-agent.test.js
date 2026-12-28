@@ -26,6 +26,8 @@ import {
   renderMacOSLoginAgent,
 } from '../../scripts/macos-login-agent.js';
 import { createSha256Id } from '../../src/core/runtime/content-id.js';
+import { readLocalStoreVolume } from '../../src/core/lib/db/lmdb-volume.js';
+import { createLocalAppStorageLayout } from '../../src/core/runtime/local-app-storage.js';
 import { createStoreFiles } from '../helpers/macos-upgrade.js';
 
 const itOnMac =
@@ -443,6 +445,8 @@ itOnMac(
     writeFileSync(`${launcher}.next`, next.script, { mode: 0o700 });
     renameSync(`${launcher}.next`, launcher);
     expect(invoke()).toBe(0);
+    // Without existing stores, a two-release profile cannot enroll a worker.
+    expect(spawnSync(launcher, ['worker'], { env: {} }).status).toBe(78);
     copyFileSync('/usr/bin/true', candidate);
     chmodSync(candidate, 0o700);
     renameSync(candidate, binary);
@@ -464,6 +468,7 @@ itOnMac(
       app,
       `#!/bin/sh
 case "$*" in
+  "wharfie worker "*) printf '%s\\n' "\${4%%:/*}"; exit 0 ;;
   "wharfie doctor --json") echo '{"probe":"doctor"}'; exit 2 ;;
   "wharfie admission status --json"|"wharfie admission status --timing --json")
     echo '{"probe":"admission"}'
@@ -485,6 +490,18 @@ esac
     expect(storeBindingId).toMatch(/^wms1_/);
     const invoke = (/** @type {string[]} */ ...args) =>
       spawnSync(launcher, args, { env: {}, encoding: 'utf8', timeout: 5000 });
+    const { volume } = readLocalStoreVolume(
+      createLocalAppStorageLayout(options),
+    );
+    for (const args of [
+      ['worker'],
+      ['wharfie', 'worker', '--supervised', '/private/worker.json'],
+    ]) {
+      expect(invoke(...args)).toMatchObject({
+        status: 0,
+        stdout: `volume:${volume}\n`,
+      });
+    }
     for (const [probe, ...args] of [
       ['doctor'],
       ['admission'],
@@ -516,6 +533,65 @@ esac
       78,
     );
   },
+);
+
+itOnMac(
+  'dates the grant before invoking the reviewed command and rechecks stores before publishing',
+  () => {
+    const options = fixture();
+    createStoreFiles(options);
+    const app = join(options.directory, 'app');
+    writeFileSync(
+      app,
+      `#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = check-access ] && [ "$2" = 'private argument' ] || exit 99
+/bin/date +%s >./invoked
+if [ -f ./swap ]; then
+  /bin/mv ./swap ./data/applications/example/state/control/lmdb/data.mdb
+else
+  /bin/sleep 1
+fi
+echo '{"calendar":"granted"}'
+`,
+      { mode: 0o700 },
+    );
+    execFileSync('/usr/bin/codesign', ['--sign', '-', app]);
+    const bytes = readFileSync(app);
+    options.artifactIds.push(
+      createSha256Id({ prefix: 'waf1', payload: bytes }),
+    );
+    const profile = {
+      ...options,
+      accessCheck: ['check-access', 'private argument'],
+    };
+    const { launcher } = prepareMacOSLoginAgent(profile);
+    const { accessCommandId, storeBindingId } = renderMacOSLoginAgent(profile);
+    const invoke = () =>
+      spawnSync(launcher, ['access'], {
+        env: { XPC_SERVICE_NAME: `${options.label}.access` },
+        timeout: 5000,
+      });
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const path = join(options.directory, `access.${digest}.json`);
+    expect(invoke().status).toBe(0);
+    const receipt = readFileSync(path, 'utf8');
+    const invoked = Number(
+      readFileSync(join(options.directory, 'invoked'), 'utf8'),
+    );
+    expect(receipt).not.toContain('private argument');
+    expect(receipt).not.toContain(options.directory);
+    const report = JSON.parse(receipt);
+    expect(report).toMatchObject({
+      accessCommandId,
+      storeBindingId,
+      permissions: { calendar: 'granted' },
+    });
+    expect(report.observedAt).toBeLessThanOrEqual(invoked * 1000);
+    writeFileSync(join(options.directory, 'swap'), '', { mode: 0o600 });
+    expect(invoke().status).toBe(78);
+    expect(existsSync(path)).toBe(false);
+  },
+  15_000,
 );
 
 itOnMac(
