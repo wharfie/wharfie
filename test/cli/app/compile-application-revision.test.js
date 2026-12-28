@@ -736,6 +736,65 @@ export function greet(input) {
     );
   });
 
+  it.each([
+    'dependencies',
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'externalPackages',
+  ])('reports the missing app lock when preparing %s', async (key) => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const manifest = makeManifest();
+    if (key === 'externalPackages') {
+      manifest.activities.greet.externalPackages = [
+        { name: 'sharp', version: '1.2.3' },
+      ];
+    } else {
+      await fsp.writeFile(
+        path.join(appDir, 'package.json'),
+        JSON.stringify({ type: 'module', [key]: { sharp: '1.2.3' } }),
+      );
+    }
+    await expect(
+      compileApplicationRevision({ appDir, manifest, runtimeRoot }),
+    ).rejects.toMatchObject({
+      message:
+        'Application dependencies require a package-lock.json with lockfileVersion 3.',
+    });
+    await expect(fsp.stat(path.join(appDir, '.wharfie'))).rejects.toMatchObject(
+      { code: 'ENOENT' },
+    );
+  });
+
+  it('seals an empty lock without package.json but rejects unreadable metadata', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const manifest = makeManifest();
+    const metadata = path.join(appDir, 'package.json');
+    await fsp.unlink(metadata);
+    const prepared = await prepareApplicationRevision({
+      appDir,
+      manifest,
+      runtimeRoot,
+    });
+    try {
+      expect(
+        JSON.parse(await fsp.readFile(prepared.dependencyLock.path, 'utf8')),
+      ).toEqual({ lockfileVersion: 3, packages: {} });
+      expect(prepared.dependencyLock.input).toEqual(
+        await createDependencyLockInput(appDir, manifest),
+      );
+    } finally {
+      await prepared.cleanup();
+    }
+
+    await fsp.mkdir(metadata);
+    await expect(
+      compileApplicationRevision({ appDir, manifest, runtimeRoot }),
+    ).rejects.toThrow(/Application package\.json must be a regular file/);
+  });
+
   it('requires exact locked external packages and dependency declarations', async () => {
     const appDir = await makeAppFixture();
     const contract = getTargetIndependentAppContract({

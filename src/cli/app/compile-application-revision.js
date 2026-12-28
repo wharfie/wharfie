@@ -192,6 +192,7 @@ export async function readStableRegularFile(filePath, valuePath) {
     const message = error instanceof Error ? ` ${error.message}` : '';
     throw new TypeError(
       `${valuePath} must be a readable non-symbolic file.${message}`,
+      { cause: error },
     );
   }
 
@@ -1646,10 +1647,8 @@ async function appPackageDeclaresDependencies(appDir) {
     ).toString('utf8');
   } catch (error) {
     if (
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ENOENT'
+      error instanceof Error &&
+      /** @type {NodeJS.ErrnoException} */ (error.cause)?.code === 'ENOENT'
     ) {
       return false;
     }
@@ -1672,6 +1671,22 @@ async function appPackageDeclaresDependencies(appDir) {
       Object.keys(value).length > 0
     );
   });
+}
+
+/**
+ * Only a dependency-free app may substitute an empty lock. Check the same
+ * package metadata and activity declarations for direct and snapshot reads.
+ * @param {string} appDir - Application root.
+ * @param {{ name: string, version: string }[]} requests - External requests.
+ * @returns {Promise<string>} - Canonical JSON for the empty lock.
+ */
+async function createEmptyDependencyLock(appDir, requests) {
+  if (requests.length > 0 || (await appPackageDeclaresDependencies(appDir))) {
+    throw new TypeError(
+      'Application dependencies require a package-lock.json with lockfileVersion 3.',
+    );
+  }
+  return stringifyCanonicalJson({ lockfileVersion: 3, packages: {} });
 }
 
 /**
@@ -1774,19 +1789,11 @@ export async function createDependencyLockInput(
     : await findDependencyLockPath(appDir);
 
   if (!lockPath) {
-    if (
-      externalRequests.length > 0 ||
-      (await appPackageDeclaresDependencies(appDir))
-    ) {
-      throw new TypeError(
-        'Application dependencies require a package-lock.json with lockfileVersion 3.',
-      );
-    }
-
-    const emptyLock = { lockfileVersion: 3, packages: {} };
     return {
       format: DEPENDENCY_LOCK_INPUT_FORMAT,
-      digest: digestBytes(stringifyCanonicalJson(emptyLock)),
+      digest: digestBytes(
+        await createEmptyDependencyLock(appDir, externalRequests),
+      ),
     };
   }
 
@@ -2000,11 +2007,14 @@ export async function prepareApplicationRevision(options) {
         { flag: 'wx', mode: 0o600 },
       );
     } else {
-      await fsp.writeFile(
-        snapshotLockPath,
-        `${stringifyCanonicalJson({ lockfileVersion: 3, packages: {} })}\n`,
-        { flag: 'wx', mode: 0o600 },
+      const emptyLock = await createEmptyDependencyLock(
+        snapshotAppDir,
+        getExternalPackageRequests(contract),
       );
+      await fsp.writeFile(snapshotLockPath, `${emptyLock}\n`, {
+        flag: 'wx',
+        mode: 0o600,
+      });
     }
 
     if (!trustInstalledRuntimeGraph) {
