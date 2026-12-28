@@ -19,20 +19,22 @@ import { readEmbeddedIdentity } from './sea.js';
  * @returns {Promise<Pick<Release, 'record'|'recordDigest'|'revision'>>} - Verified package.
  */
 async function identify(executable, recordPath, reader) {
-  const { observation, architecture, revision, runtime } = reader.open(
-    executable,
-    {},
-    (fd, size) => {
-      const observed = hashDescriptor(fd, size);
-      try {
-        return { observation: observed, ...readEmbeddedIdentity(fd, size) };
-      } catch (error) {
-        if (error instanceof Refusal && error.code === 'changed-during-check')
-          throw error;
-        throw new Refusal('artifact-unsupported');
-      }
-    },
-  );
+  const {
+    observation,
+    architecture,
+    revision,
+    runtime,
+    volumeBoundSupervision,
+  } = reader.open(executable, {}, (fd, size) => {
+    const observed = hashDescriptor(fd, size);
+    try {
+      return { observation: observed, ...readEmbeddedIdentity(fd, size) };
+    } catch (error) {
+      if (error instanceof Refusal && error.code === 'changed-during-check')
+        throw error;
+      throw new Refusal('artifact-unsupported');
+    }
+  });
   const recordBytes = reader.bytes(recordPath);
   const recordDigest = createSha256Id({ prefix: 'file', payload: recordBytes });
   let record;
@@ -57,6 +59,7 @@ async function identify(executable, recordPath, reader) {
       architecture === process.arch,
     'target-mismatch',
   );
+  check(volumeBoundSupervision, 'supervision-unsupported');
   return { record, recordDigest, revision };
 }
 

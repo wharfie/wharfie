@@ -345,6 +345,7 @@ class ActorSystem extends BuildResourceGroup {
       dependsOn: [node_binary, coreRuntimeDependencies, ...targetFunctions],
       properties: {
         developerCliEntrypoint,
+        volumeBoundSupervision: platform === 'darwin',
         entryCode: () => {
           const developerCliExportName =
             typeof this.get('cli', {})?.export === 'string' &&

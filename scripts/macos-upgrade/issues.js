@@ -46,7 +46,7 @@ const CATALOG = {
   ],
   'supervision-unsupported': [
     'A release cannot enroll a supervised worker.',
-    'Use releases with at least one activity and an uncertainty policy for every activity.',
+    'Use builds with volume-bound supervision, at least one activity and an uncertainty policy for every activity.',
   ],
   'target-mismatch': [
     'A release was not built for this Mac.',

@@ -22,8 +22,10 @@ Keep a private copy of **both** executables and their `.artifact.json` records,
 outside the deployment directory. Rollback needs the old pair. Both releases
 must support volume-bound local supervision for upgrade and rollback. Each
 needs at least one activity, and every activity must declare `uncertainty`.
-An older worker that accepts only a plain supervisor path will refuse the
-two-release launch. Check both builds before stopping the installed worker.
+`review` and `replace` check the worker protocol in each sealed main bundle.
+An older package without that declaration blocks the upgrade, even if only
+the rollback package is affected. Keep the installed worker running until
+you have a compatible pair.
 
 ### Let the profile run both releases
 

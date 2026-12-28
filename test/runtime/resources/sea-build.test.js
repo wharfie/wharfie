@@ -349,6 +349,9 @@ describe('SeaBuild', () => {
         buildOnce('beta'),
       ]);
       expect(left.bundle).toBe(right.bundle);
+      expect(left.bundle.startsWith('// wharfie:volume-supervision:v1\n')).toBe(
+        process.platform === 'darwin',
+      );
       const appSourceIndex = left.sourceMap.sources.indexOf(
         'wharfie-app/src/cli.js',
       );

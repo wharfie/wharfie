@@ -142,13 +142,20 @@ function u64(value) {
 const field = (value) =>
   Buffer.concat([u64(Buffer.byteLength(value)), Buffer.from(value)]);
 
-/** @param {Record<string, string>} assets @returns {Buffer} */
-export function encodeSeaBlob(assets) {
+/**
+ * @param {Record<string, string>} assets
+ * @param {string} [banner]
+ * @returns {Buffer}
+ */
+export function encodeSeaBlob(
+  assets,
+  banner = '// wharfie:volume-supervision:v1\n',
+) {
   const entries = Object.entries(assets);
   return Buffer.concat([
     Buffer.from('20da43010900000002', 'hex'),
     field('index.cjs'),
-    field('throw new Error("The preflight must never run this.");'),
+    field(`${banner}throw new Error("The preflight must never run this.");`),
     u64(entries.length),
     ...entries.flatMap(([name, value]) => [field(name), field(value)]),
   ]);
@@ -224,7 +231,7 @@ export function createRecord(bytes, revision, signing = { mode: 'ad-hoc' }) {
  * One prepared profile with two synthetic releases. The files, bytes, records
  * and embedded identities are real; only Apple's tools are replaced, so the
  * same checks run on any platform. On Linux the caller fakes the platform.
- * @param {{installed?: Parameters<typeof createRevision>[0], candidate?: Parameters<typeof createRevision>[0], profile?: Json, plan?: Json}} [options]
+ * @param {{installed?: Parameters<typeof createRevision>[0], candidate?: Parameters<typeof createRevision>[0], profile?: Json, plan?: Json, banners?: {installed?: string, candidate?: string}}} [options]
  */
 export function createDeployment(options = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'wharfie-upgrade-')));
@@ -259,7 +266,9 @@ export function createDeployment(options = {}) {
     /** @type {Parameters<typeof createRevision>[0]} */ revisionOptions,
   ) => {
     const revision = createRevision(revisionOptions);
-    const bytes = wrapMachO(encodeSeaBlob(embeddedAssets(revision)));
+    const bytes = wrapMachO(
+      encodeSeaBlob(embeddedAssets(revision), options.banners?.[side]),
+    );
     const record = createRecord(bytes, revision);
     return {
       revision,

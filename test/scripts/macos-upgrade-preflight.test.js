@@ -360,6 +360,28 @@ describeAsUser('macOS upgrade preflight', () => {
 
   describe('packages', () => {
     it.each(['installed', 'candidate'])(
+      'refuses the %s worker without the volume-bound supervisor protocol',
+      async (side) => {
+        for (const banner of [
+          '',
+          '// wharfie:volume-supervision:v10\n',
+          'void 0;\n// wharfie:volume-supervision:v1\n',
+        ]) {
+          const d = deploy({ banners: { [side]: banner } });
+          for (const report of [
+            await d.check('review'),
+            await d.check('replace', d.observe('stopped')),
+          ]) {
+            expect(report.issues).toMatchObject([
+              { code: 'supervision-unsupported', subject: side },
+            ]);
+            expect(report.nextActions).toEqual([]);
+          }
+        }
+      },
+    );
+
+    it.each(['installed', 'candidate'])(
       'refuses a %s release without a nonempty, classified activity set',
       async (side) => {
         for (const activities of /** @type {const} */ ([

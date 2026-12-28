@@ -22,6 +22,7 @@ import { inject } from 'postject';
 import BaseResource from '../base-resource.js';
 import NodeBinary from './node-binary.js';
 import { assertSeaNodeVersionCompatible } from './lib/sea-node-version.js';
+import { VOLUME_SUPERVISION_BANNER } from './lib/sea-supervision.js';
 import {
   assertSigningFile,
   digestSigningFile,
@@ -962,6 +963,7 @@ async function captureNodeArchiveEvidence(
  * @property {string | function(): string} entryCode - entryCode.
  * @property {string | function(): string} resolveDir - resolveDir.
  * @property {function(): string | null} [developerCliEntrypoint] - CLI bundled through the lazy namespace wrapper.
+ * @property {boolean} [volumeBoundSupervision] - Packaged operator supports volume-bound enrollment and restart.
  * @property {'provider-free'|'embed-if-available'} [awsProviderEmbeddingPolicy] - Explicit fixed-provider capability for this SEA generation.
  * @property {string} [sourceMapApplicationRoot] - Private immutable application source root canonicalized out of inline SEA maps.
  * @property {string | function(): string} nodeBinaryPath - nodeBinaryPath.
@@ -1385,6 +1387,9 @@ class SeaBuild extends BaseResource {
         '.worker.js': 'text',
       },
       outfile: outputPath,
+      ...(this.get('volumeBoundSupervision', false)
+        ? { banner: { js: VOLUME_SUPERVISION_BANNER } }
+        : {}),
       write: false,
       bundle: true,
       platform: 'node',

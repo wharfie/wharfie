@@ -3,6 +3,7 @@ import {
   ARTIFACT_RUNTIME_ASSET_NAME,
   validateEmbeddedRevisionRuntimePair,
 } from '../../src/core/resources/builds/lib/revision-runtime-assets.js';
+import { VOLUME_SUPERVISION_BANNER } from '../../src/core/resources/builds/lib/sea-supervision.js';
 import { readAt } from './files.js';
 import { check } from './issues.js';
 
@@ -89,7 +90,7 @@ function findBlob(fd, size) {
  * snapshot, code cache or exec arguments. Any other layout is unverified.
  * @param {number} fd - Held executable.
  * @param {number} size - File size.
- * @returns {import('../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair & {architecture: string}} - Recomputed embedded identity.
+ * @returns {import('../../src/core/resources/builds/lib/revision-runtime-assets.js').EmbeddedRevisionRuntimePair & {architecture: string, volumeBoundSupervision: boolean}} - Recomputed embedded identity and declared worker protocol.
  */
 export function readEmbeddedIdentity(fd, size) {
   const { architecture, start, end } = findBlob(fd, size);
@@ -119,7 +120,13 @@ export function readEmbeddedIdentity(fd, size) {
     );
   };
   skip(); // Main path.
-  skip(); // Bundled code.
+  // Only the first line of the main code counts. An asset, inline source
+  // map or application string can also contain the protocol name.
+  const codeLength = skip();
+  const banner = Buffer.from(`${VOLUME_SUPERVISION_BANNER}\n`);
+  const volumeBoundSupervision =
+    codeLength > banner.length &&
+    readAt(fd, cursor - codeLength, banner.length).equals(banner);
   /** @type {Map<string, string | null>} */
   const assets = new Map();
   for (let count = integer(); count > 0; count--) {
@@ -138,6 +145,7 @@ export function readEmbeddedIdentity(fd, size) {
   check(cursor === end, UNSUPPORTED);
   return {
     architecture,
+    volumeBoundSupervision,
     ...validateEmbeddedRevisionRuntimePair(
       JSON.parse(assets.get(APPLICATION_REVISION_ASSET_NAME) ?? ''),
       JSON.parse(assets.get(ARTIFACT_RUNTIME_ASSET_NAME) ?? ''),
