@@ -142,6 +142,7 @@ describe('single-node deployment operation lock', () => {
         `
           import { acquireSingleNodeDeploymentOperationLock as acquire,
             SingleNodeDeploymentOperationBusyError } from ${JSON.stringify(lockModule.href)};
+          let heldId = null;
           for (const id of process.argv.slice(1)) {
             try {
               await acquire(id);
@@ -149,46 +150,66 @@ describe('single-node deployment operation lock', () => {
               if (error instanceof SingleNodeDeploymentOperationBusyError) continue;
               throw error;
             }
-            process.on('disconnect', () => process.exit());
-            process.send(id);
+            heldId = id;
             break;
           }
+          process.on('disconnect', () => process.exit());
+          process.send(heldId);
         `,
         ...Array.from({ length: 10 }, () =>
           deploymentInstanceId(`lock-${randomUUID()}`),
         ),
       ],
       {
-        env: { WHARFIE_DATA_ROOT: join(tmpdir(), 'controller-a') },
+        env: {
+          ...process.env,
+          WHARFIE_DATA_ROOT: join(tmpdir(), 'controller-a'),
+        },
         stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
       },
     );
-    const exited = once(child, 'exit');
+    // Even a spawn error must not settle cleanup before IPC has closed.
+    const closed = new Promise((resolve) => {
+      child.once('close', () => resolve(undefined));
+    });
+    const readiness = new AbortController();
+    const timeout = setTimeout(() => readiness.abort(), 15_000);
     const env = jest.replaceProperty(process, 'env', {
       ...process.env,
       WHARFIE_DATA_ROOT: join(tmpdir(), 'controller-b'),
     });
     try {
-      const [id] = await Promise.race([
-        once(child, 'message', { signal: AbortSignal.timeout(4000) }),
-        exited,
+      const message = await Promise.race([
+        once(child, 'message', { signal: readiness.signal }),
+        closed,
       ]);
+      if (!message) {
+        throw new Error(
+          `Deployment lock holder closed before reporting readiness (code ${child.exitCode}, signal ${child.signalCode}).`,
+        );
+      }
+      const [id] = message;
+      if (id === null) {
+        throw new Error('All ten deployment lock test ports were in use.');
+      }
       expect(id).toEqual(expect.stringMatching(/^wsnd1_/u));
       await expect(
         acquireSingleNodeDeploymentOperationLock(id),
       ).rejects.toBeInstanceOf(SingleNodeDeploymentOperationBusyError);
       expect(child.kill('SIGKILL')).toBe(true);
-      await exited;
+      await closed;
       const release = await acquireSingleNodeDeploymentOperationLock(id);
       await release();
     } finally {
+      clearTimeout(timeout);
+      readiness.abort();
       env.restore();
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL');
-        await exited;
       }
+      await closed;
     }
-  });
+  }, 30_000);
 
   it('propagates a non-contention bind error unchanged', async () => {
     const denied = Object.assign(new Error('permission denied'), {
