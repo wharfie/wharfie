@@ -178,13 +178,22 @@ test('the Node-free resident serves only declared tools and commits work before 
   }
 });
 
-test('stdio framing, cancellation and disconnect without a ledger', async (t) => {
+const slow = { name: 'hello', arguments: { name: 'Ada', delayMs: 30000 } };
+const largeId = 'p'.repeat(900 * 1024);
+
+/**
+ * @param {import('node:test').TestContext} t - Owns the child and its files.
+ * @param {boolean} [withLedger] - Give workflow tools a private data root.
+ * @returns {object} Controls for a raw MCP connection.
+ */
+function stdio(t, withLedger = false) {
   const cwd = scratch(t);
   const tmp = join(cwd, 'attempts');
   mkdirSync(tmp);
+  const root = withLedger ? join(cwd, 'data') : undefined;
   const child = spawn(command, ['wharfie', 'mcp'], {
     cwd,
-    env: { HOME: cwd, PATH: '', TMPDIR: tmp },
+    env: { HOME: cwd, PATH: '', TMPDIR: tmp, WHARFIE_DATA_ROOT: root },
   });
   const closed = once(child, 'close');
   t.after(() => child.kill());
@@ -196,21 +205,77 @@ test('stdio framing, cancellation and disconnect without a ledger', async (t) =>
     child.stdin.write(
       JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n',
     );
+  const initialize = async (protocolVersion) => {
+    send('initialize', 1, {
+      protocolVersion,
+      capabilities: {},
+      clientInfo: { name: 'test', version: '1' },
+    });
+    const reply = await read();
+    send('notifications/initialized');
+    return reply.result.protocolVersion;
+  };
+  const waitForAttempts = async (count) => {
+    const end = Date.now() + 10_000;
+    while (readdirSync(tmp).length !== count) {
+      assert.ok(child.exitCode === null && Date.now() < end);
+      await delay(25);
+    }
+  };
+  return {
+    child,
+    closed,
+    lines,
+    read,
+    send,
+    initialize,
+    waitForAttempts,
+    root,
+    tmp,
+  };
+}
+
+test('a March 2025 client can accept the offered version and drain replies after EOF', async (t) => {
+  const { child, closed, read, send, initialize } = stdio(t);
+  assert.equal(await initialize('2025-03-26'), '2025-11-25');
+  send('ping', largeId);
+  send('ping', 2);
+  child.stdin.end();
+  assert.equal((await read()).id, largeId);
+  assert.equal((await read()).id, 2);
+  assert.deepEqual(await closed, [0, null]);
+});
+
+test('stdio framing, cancellation and disconnect without a ledger', async (t) => {
+  const { child, closed, lines, read, send, initialize, waitForAttempts } =
+    stdio(t);
   send('tools/list', 0);
   assert.equal((await read()).error.code, -32600);
-  send('initialize', 1, {
-    protocolVersion: '2025-06-18',
-    capabilities: {},
-    clientInfo: { name: 'test', version: '1' },
-  });
-  assert.equal((await read()).result.protocolVersion, '2025-06-18');
-  send('notifications/initialized');
-  child.stdin.write('{"id":4,"id":5,"jsonrpc":"2.0","method":"ping"}\n');
-  assert.equal((await read()).error.code, -32700);
-  child.stdin.write(
-    ' '.repeat(1024 * 1024 + 10) + '{"id":6,"jsonrpc":"2.0","method":"ping"}\n',
-  );
-  assert.equal((await read()).error.code, -32700);
+  assert.equal(await initialize('2025-06-18'), '2025-06-18');
+  const ping = '{"id":6,"jsonrpc":"2.0","method":"ping"}';
+  for (const line of [
+    '{"id":4,"id":5,"jsonrpc":"2.0","method":"ping"}',
+    ping.slice(0, -1),
+    ping + ' '.repeat(1024 * 1024 + 1 - ping.length),
+    ' '.repeat(1024 * 1024 + 10) + ping,
+    ping.replace('6', '9007199254740992'),
+  ]) {
+    child.stdin.write(line + '\n');
+    const reply = await read();
+    assert.equal(reply.error.code, -32700);
+    assert.equal(reply.id, null);
+  }
+  for (const [id, n] of [
+    [2, '1234567890123456789'],
+    ['bad', '-0'],
+  ]) {
+    child.stdin.write(
+      `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"method":"tools/call","params":{"name":"hello","arguments":{"name":"Ada","n":${n}}}}\n`,
+    );
+    const reply = await read();
+    assert.equal(reply.id, id);
+    assert.equal(reply.error.code, -32602);
+  }
   send('tools/call', 7, {
     name: 'hello',
     arguments: { name: 'Ada', x: [{ ['__proto__']: true }] },
@@ -224,14 +289,6 @@ test('stdio framing, cancellation and disconnect without a ledger', async (t) =>
   });
   assert.match((await read()).result.content[0].text, /oversized/);
 
-  const slow = { name: 'hello', arguments: { name: 'Ada', delayMs: 30000 } };
-  const waitForAttempts = async (count) => {
-    const end = Date.now() + 10_000;
-    while (readdirSync(tmp).length !== count) {
-      assert.ok(child.exitCode === null && Date.now() < end);
-      await delay(25);
-    }
-  };
   send('tools/call', 'slow', slow);
   await waitForAttempts(1);
   send('ping', 9);
@@ -245,3 +302,66 @@ test('stdio framing, cancellation and disconnect without a ledger', async (t) =>
   assert.deepEqual(await closed, [0, null]);
   assert.equal((await lines.next()).done, true);
 });
+
+for (const disconnect of [false, true]) {
+  const action = disconnect ? 'EOF' : 'cancellation';
+  test(`${action} reaches active calls while MCP stdout is full`, async (t) => {
+    const server = stdio(t, true);
+    const { child, closed, read, send, waitForAttempts } = server;
+    const queue = { name: 'queue-hello', arguments: { name: 'Grace' } };
+    await server.initialize('2025-11-25');
+    send('tools/call', 2, queue);
+    const first = (await read()).result.structuredContent;
+    const db = new DatabaseSync(
+      join(server.root, 'rust-demo', 'app-mcp-greetings.sqlite3'),
+    );
+    t.after(() => db.close());
+    const names = () =>
+      db
+        .prepare('SELECT name FROM runs')
+        .all()
+        .map((r) => r.name);
+    assert.deepEqual(names(), [first.idempotencyKey]);
+    db.exec('BEGIN IMMEDIATE');
+    send('tools/call', 3, queue);
+    send('tools/call', 4, slow);
+    await waitForAttempts(1);
+    send('ping', 5);
+    assert.equal((await read()).id, 5);
+
+    // Wait for the first bytes of a reply too large for the stdio pipe.
+    // Don't read the rest until the server has acted on cancellation/EOF.
+    child.stdout.once('data', () => child.stdout.pause());
+    const started = once(child.stdout, 'data');
+    send('ping', largeId);
+    await started;
+    assert.ok(child.stdout.isPaused());
+    if (disconnect) {
+      const exit = once(child, 'exit', { signal: AbortSignal.timeout(3000) });
+      child.stdin.end();
+      assert.deepEqual(await exit, [0, null]);
+      assert.deepEqual(readdirSync(server.tmp), []);
+      db.exec('COMMIT');
+      assert.deepEqual(names(), [first.idempotencyKey]);
+    } else {
+      send('notifications/cancelled', undefined, { requestId: 3 });
+      send('notifications/cancelled', undefined, { requestId: 4 });
+      // The activity disappearing is a barrier for both cancellations.
+      await waitForAttempts(0);
+      db.exec('COMMIT');
+      send('ping', 6);
+      send('tools/call', 7, queue);
+      child.stdout.resume();
+      assert.equal((await read()).id, largeId);
+      assert.equal((await read()).id, 6);
+      const reply = await read();
+      assert.equal(reply.id, 7);
+      const second = reply.result.structuredContent;
+      const expected = [first.idempotencyKey, second.idempotencyKey];
+      assert.deepEqual(names().sort(), expected.sort());
+      child.stdin.end();
+    }
+    child.stdout.resume();
+    assert.deepEqual(await closed, [0, null]);
+  });
+}

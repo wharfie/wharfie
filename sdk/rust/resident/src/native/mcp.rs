@@ -2,6 +2,7 @@
 //! cancellation while tools run. Only the public tool name selects an entrypoint.
 mod dispatch;
 mod schema;
+mod stdio;
 
 use super::Native;
 use crate::{Host, ledger};
@@ -9,7 +10,7 @@ use anyhow::{Context, Result};
 pub(super) use schema::{Target, Tools};
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Read},
     process::ExitCode,
     sync::{
         Arc, Mutex,
@@ -18,6 +19,7 @@ use std::{
     },
     thread,
 };
+use stdio::Output;
 use wharfie_app::host::{MAX_BYTES, decode};
 
 const LATEST: &str = "2025-11-25";
@@ -29,16 +31,6 @@ fn error(code: i32, message: &str) -> Value {
 
 fn result(value: Value) -> Value {
     json!({"result":value})
-}
-
-fn send(id: &Value, mut reply: Value) -> io::Result<()> {
-    reply["jsonrpc"] = json!("2.0");
-    reply["id"] = id.clone();
-    let mut line = serde_json::to_vec(&reply)?;
-    line.push(b'\n');
-    let mut out = io::stdout().lock();
-    out.write_all(&line)?;
-    out.flush()
 }
 
 #[derive(PartialEq)]
@@ -56,13 +48,36 @@ struct Session<'a> {
 // One writer owns the connection, including errors and cancellation. Bound
 // read-ahead even when a client is slow to consume replies.
 enum Message {
-    Request(Option<Value>),
+    Request(Value),
+    Rejected(Option<Value>),
     Completed(Value, Value),
     Closed(io::Result<()>),
 }
 
+fn request(line: &[u8]) -> Message {
+    if line.len() > MAX_BYTES {
+        return Message::Rejected(None);
+    }
+    if let Some(message) = decode(line) {
+        return Message::Request(message);
+    }
+    // A syntactically valid request can contain arguments the host cannot
+    // represent (e.g. -0). Recover only the ID for an error, never a request
+    // to dispatch. A derived field rejects duplicate IDs, unlike a Value map.
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        id: Value,
+    }
+    let id = std::str::from_utf8(line)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Envelope>(text).ok())
+        .map(|envelope| envelope.id)
+        .filter(|id| id.is_string() || id.as_i64().is_some_and(|i| i.unsigned_abs() < 1 << 53));
+    Message::Rejected(id)
+}
+
 fn read_requests(tx: &SyncSender<Message>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    let mut input = io::BufReader::new(stdio::Input);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -72,17 +87,17 @@ fn read_requests(tx: &SyncSender<Message>) -> io::Result<()> {
         if n == 0 {
             return Ok(());
         }
-        let request = if line.pop() == Some(b'\n') {
+        let message = if line.pop() == Some(b'\n') {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            decode(&line)
+            request(&line)
         } else {
             // Discard the whole overlong message, never parse its suffix.
             input.skip_until(b'\n')?;
-            None
+            Message::Rejected(None)
         };
-        if tx.send(Message::Request(request)).is_err() {
+        if tx.send(message).is_err() {
             return Ok(());
         }
     }
@@ -100,14 +115,12 @@ impl Pending {
         }
     }
 
-    fn finish(&mut self, id: &Value, reply: Value) -> io::Result<()> {
-        if let Some(index) = self.0.iter().position(|(key, _)| key == id) {
-            let (_, cancelled) = self.0.swap_remove(index);
-            if !cancelled.load(Ordering::Acquire) {
-                send(id, reply)?;
-            }
-        }
-        Ok(())
+    fn finish(&mut self, id: &Value) -> bool {
+        let Some(index) = self.0.iter().position(|(key, _)| key == id) else {
+            return false;
+        };
+        let (_, cancelled) = self.0.swap_remove(index);
+        !cancelled.load(Ordering::Acquire)
     }
 }
 
@@ -130,6 +143,7 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
         admission: Mutex::new(()),
     };
     thread::scope(|scope| {
+        let mut output = Output::new()?;
         let (tx, rx) = sync_channel(1);
         // Only the stdin reader can block indefinitely on a broken stdout.
         // It owns no app state. All tool threads are joined before returning.
@@ -141,20 +155,26 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
         let mut pending = Pending::default();
         let mut state = State::New;
         loop {
-            let mut message = match rx.recv()? {
+            let mut message = match output.recv(&rx)? {
                 Message::Closed(result) => {
                     result?;
                     break;
                 }
                 Message::Completed(id, reply) => {
-                    pending.finish(&id, reply)?;
+                    if pending.finish(&id) {
+                        output.send(&id, reply)?;
+                    }
                     continue;
                 }
-                Message::Request(None) => {
-                    send(&Value::Null, error(-32700, "Invalid or oversized JSON."))?;
+                Message::Rejected(Some(id)) => {
+                    output.send(&id, error(-32602, "Invalid parameters."))?;
                     continue;
                 }
-                Message::Request(Some(message)) => message,
+                Message::Rejected(None) => {
+                    output.send(&Value::Null, error(-32700, "Invalid or oversized JSON."))?;
+                    continue;
+                }
+                Message::Request(message) => message,
             };
             if message["jsonrpc"] != "2.0"
                 || !message["method"].is_string()
@@ -164,7 +184,7 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
                 || message.get("result").is_some()
                 || message.get("error").is_some()
             {
-                send(&Value::Null, error(-32600, "Invalid request."))?;
+                output.send(&Value::Null, error(-32600, "Invalid request."))?;
                 continue;
             }
             let params = message
@@ -207,15 +227,15 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
                     }
                     "tools/call" => {
                         let Some(name) = params["name"].as_str() else {
-                            send(id, error(-32602, "Expected a tool name."))?;
+                            output.send(id, error(-32602, "Expected a tool name."))?;
                             continue;
                         };
                         let Some((name, tool)) = tools.tools.get_key_value(name) else {
-                            send(id, error(-32602, "Unknown MCP tool."))?;
+                            output.send(id, error(-32602, "Unknown MCP tool."))?;
                             continue;
                         };
                         if pending.0.len() >= MAX_CALLS {
-                            send(id, error(-32000, "Too many active calls."))?;
+                            output.send(id, error(-32000, "Too many active calls."))?;
                             continue;
                         }
                         let id = id.clone();
@@ -232,9 +252,12 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
                     _ => error(-32601, "Method not found."),
                 }
             };
-            send(id, reply)?;
+            output.send(id, reply)?;
         }
-        // Drop Pending before the scope joins, including on transport failure.
+        // Cancel before even a bounded drain, and unblock completing calls.
+        drop(pending);
+        drop(rx);
+        output.finish()?;
         Ok(ExitCode::SUCCESS)
     })
 }
@@ -242,7 +265,8 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
 impl Session<'_> {
     fn initialize(&self, params: &Value) -> Option<Value> {
         let version = match params["protocolVersion"].as_str()? {
-            v @ ("2024-10-07" | "2024-11-05" | "2025-03-26" | "2025-06-18" | LATEST) => v,
+            // 2025-03-26 requires receiving batches. We accept one request per line.
+            v @ ("2024-10-07" | "2024-11-05" | "2025-06-18" | LATEST) => v,
             _ => LATEST,
         };
         params["capabilities"].as_object()?;

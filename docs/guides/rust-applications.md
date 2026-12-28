@@ -478,6 +478,10 @@ The manifest and each newline-delimited JSON-RPC request must fit within
 calls per connection. Reserve stdout for the protocol. Ordinary arguments,
 including `mcp` without `wharfie`, still go to your CLI.
 
+The Rust resident negotiates MCP `2024-10-07`, `2024-11-05`, `2025-06-18`
+and `2025-11-25`. For other versions, including `2025-03-26` (which requires
+batch support), it offers `2025-11-25`. Send one request per line.
+
 ## Add Rust to a JavaScript application
 
 An application can keep its JavaScript CLI and use Rust for one activity. The
