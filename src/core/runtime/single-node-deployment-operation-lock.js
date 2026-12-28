@@ -3,14 +3,19 @@ import net from 'node:net';
 
 import { assertSingleNodeDeploymentInstanceId } from './single-node-deployment-identity.js';
 
+const LOCK_HOST = '127.0.0.1';
 const FIRST_DYNAMIC_PORT = 49_152;
 const DYNAMIC_PORT_COUNT = 16_384;
 const LOCK_DOMAIN = 'wharfie:single-node-deployment-operation-lock:v1';
 
-/** Another local coordinator currently owns this deployment operation. */
+/** EADDRINUSE establishes contention, not the identity of the port owner. */
 export class SingleNodeDeploymentOperationBusyError extends Error {
-  constructor() {
-    super('Another local Wharfie process is operating this deployment.');
+  /** @param {number} [port] - Loopback TCP port that could not be bound. */
+  constructor(port) {
+    const endpoint = port === undefined ? '' : ` ${LOCK_HOST}:${port}`;
+    super(
+      `The deployment lock port${endpoint} is in use. Check which process is using this TCP port and retry when it is free.`,
+    );
     this.name = 'SingleNodeDeploymentOperationBusyError';
     this.code = 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY';
   }
@@ -120,7 +125,7 @@ export async function acquireSingleNodeDeploymentOperationLock(
       server.once('error', onError);
       server.once('listening', onListening);
       server.listen({
-        host: '127.0.0.1',
+        host: LOCK_HOST,
         port,
         exclusive: true,
       });
@@ -132,7 +137,7 @@ export async function acquireSingleNodeDeploymentOperationLock(
       typeof error === 'object' &&
       /** @type {{code?: unknown}} */ (error).code === 'EADDRINUSE'
     ) {
-      throw new SingleNodeDeploymentOperationBusyError();
+      throw new SingleNodeDeploymentOperationBusyError(port);
     }
     throw error;
   }

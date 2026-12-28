@@ -1,6 +1,11 @@
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import {
   SingleNodeDeploymentOperationBusyError,
@@ -69,7 +74,138 @@ function deploymentInstanceId(deployment = 'hello-production') {
   );
 }
 
+/**
+ * Independently reproduce the v1 endpoint. Pick a different fixture deployment
+ * if another test or application already has the port before setup.
+ * @param {net.Server} server
+ */
+async function listenOnLegacyPort(server) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const id = deploymentInstanceId(`lock-${randomUUID()}`);
+    const digest = createHash('sha256')
+      .update(`wharfie:single-node-deployment-operation-lock:v1\0${id}`)
+      .digest();
+    const port = 49_152 + (digest.readUInt16BE(0) % 16_384);
+    try {
+      server.listen({ host: '127.0.0.1', port, exclusive: true });
+      await once(server, 'listening');
+      return { id, port };
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EADDRINUSE')
+        throw error;
+    }
+  }
+  throw new Error('Could not reserve a deployment lock test port.');
+}
+
 describe('single-node deployment operation lock', () => {
+  it.each([
+    [
+      'an unrelated service',
+      (/** @type {net.Socket} */ socket) => socket.end('hello\n'),
+    ],
+    [
+      'a legacy v1 holder',
+      (/** @type {net.Socket} */ socket) => socket.destroy(),
+    ],
+  ])(
+    'reports the occupied endpoint without identifying or probing %s',
+    async (_owner, accept) => {
+      const connected = jest.fn(accept);
+      const server = net.createServer(connected);
+      const { id, port } = await listenOnLegacyPort(server);
+      try {
+        await expect(
+          acquireSingleNodeDeploymentOperationLock(id),
+        ).rejects.toMatchObject({
+          name: 'SingleNodeDeploymentOperationBusyError',
+          code: 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY',
+          message: `The deployment lock port 127.0.0.1:${port} is in use. Check which process is using this TCP port and retry when it is free.`,
+        });
+        expect(connected).not.toHaveBeenCalled();
+      } finally {
+        await server[Symbol.asyncDispose]();
+      }
+    },
+  );
+
+  it('excludes a controller with a different data root until the owner dies', async () => {
+    const lockModule = new URL(
+      '../../src/core/runtime/single-node-deployment-operation-lock.js',
+      import.meta.url,
+    );
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `
+          import { acquireSingleNodeDeploymentOperationLock as acquire,
+            SingleNodeDeploymentOperationBusyError } from ${JSON.stringify(lockModule.href)};
+          for (const id of process.argv.slice(1)) {
+            try {
+              await acquire(id);
+            } catch (error) {
+              if (error instanceof SingleNodeDeploymentOperationBusyError) continue;
+              throw error;
+            }
+            process.on('disconnect', () => process.exit());
+            process.send(id);
+            break;
+          }
+        `,
+        ...Array.from({ length: 10 }, () =>
+          deploymentInstanceId(`lock-${randomUUID()}`),
+        ),
+      ],
+      {
+        env: { WHARFIE_DATA_ROOT: join(tmpdir(), 'controller-a') },
+        stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      },
+    );
+    const exited = once(child, 'exit');
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      WHARFIE_DATA_ROOT: join(tmpdir(), 'controller-b'),
+    });
+    try {
+      const [id] = await Promise.race([
+        once(child, 'message', { signal: AbortSignal.timeout(4000) }),
+        exited,
+      ]);
+      expect(id).toEqual(expect.stringMatching(/^wsnd1_/u));
+      await expect(
+        acquireSingleNodeDeploymentOperationLock(id),
+      ).rejects.toBeInstanceOf(SingleNodeDeploymentOperationBusyError);
+      expect(child.kill('SIGKILL')).toBe(true);
+      await exited;
+      const release = await acquireSingleNodeDeploymentOperationLock(id);
+      await release();
+    } finally {
+      env.restore();
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+        await exited;
+      }
+    }
+  });
+
+  it('propagates a non-contention bind error unchanged', async () => {
+    const denied = Object.assign(new Error('permission denied'), {
+      code: 'EACCES',
+    });
+    const server = net.createServer();
+    jest.spyOn(server, 'listen').mockImplementation(() => {
+      queueMicrotask(() => server.emit('error', denied));
+      return server;
+    });
+    await expect(
+      acquireSingleNodeDeploymentOperationLock(deploymentInstanceId(), {
+        createServer: () => server,
+      }),
+    ).rejects.toBe(denied);
+  });
+
   it('excludes another local coordinator and is reaped on release', async () => {
     const id = deploymentInstanceId();
     const createServer = makeServerFactory();
