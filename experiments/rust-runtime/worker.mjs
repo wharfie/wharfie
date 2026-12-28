@@ -1,5 +1,6 @@
 /* global WHARFIE_APP, WHARFIE_MODULES */
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   closeSync,
   fsyncSync,
@@ -14,6 +15,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import { runDeveloperCli } from '../../src/core/resources/builds/packaged-app-entry.js';
 import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
@@ -255,6 +257,25 @@ async function run() {
   if (mode === 'cli') {
     const mod = await WHARFIE_MODULES[cli.entrypoint.path]();
     return runDeveloperCli(mod, { cliExportName: cli.entrypoint.export });
+  }
+  // An isolated attempt can't rely on its handler yielding to the event
+  // loop. Start a separate thread before loading it. Only signal ourselves,
+  // never a remembered PID or process group.
+  if (process.env.WHARFIE_WORKER_PID) {
+    const parent = Number(process.env.WHARFIE_WORKER_PID);
+    delete process.env.WHARFIE_WORKER_PID;
+    const watcher = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
+       const pause = new Int32Array(new SharedArrayBuffer(4));
+       if (process.ppid === workerData) parentPort.postMessage('ready');
+       while (process.ppid === workerData) Atomics.wait(pause, 0, 0, 100);
+       process.kill(process.pid, 'SIGKILL');`,
+      // Auto-piping worker output makes the shared stdin/stdout socket
+      // nonblocking, breaking synchronous managed-effect replies.
+      { eval: true, workerData: parent, stdout: true, stderr: true },
+    );
+    await once(watcher, 'message');
+    watcher.unref();
   }
   const manual = mode === 'manual';
   const request = manual ? receive() : JSON.parse(readFileSync(0, 'utf8'));

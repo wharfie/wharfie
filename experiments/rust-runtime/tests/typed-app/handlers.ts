@@ -1,5 +1,4 @@
 import { appendFileSync, existsSync } from 'node:fs';
-import { setTimeout } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import type { ActivityHandler, JsonValue } from '@wharfie/wharfie/app';
 
@@ -68,16 +67,15 @@ export const save: ActivityHandler<Put[]> = async (entries, runtime) => {
   return results;
 };
 
-// Let the process tests hold physical attempts open across a drain or crash.
-export async function hold(name: string): Promise<string> {
-  const parent = process.ppid;
+// Block the event loop and deliberately ignore parent death. The host has
+// to stop this activity itself. The time limit only bounds a failed test.
+export function hold(name: string): string {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
   appendFileSync('visits', `${name}\n`);
   const deadline = Date.now() + 20_000;
   while (!existsSync('release')) {
-    if (process.ppid !== parent || Date.now() >= deadline) {
-      throw new Error('Test gate abandoned');
-    }
-    await setTimeout(20);
+    if (Date.now() >= deadline) throw new Error('Test gate abandoned');
+    Atomics.wait(pause, 0, 0, 20);
   }
   return name;
 }

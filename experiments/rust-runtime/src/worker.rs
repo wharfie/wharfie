@@ -158,7 +158,10 @@ fn run_node(mode: &str, args: &[String], input: Stdio, output: Stdio) -> Result<
     if matches!(mode, "attempt" | "manual")
         && matches!(env::args().nth(2).as_deref(), Some("worker" | "service"))
     {
-        command.process_group(0);
+        // The parent may be gone before Node even starts.
+        command
+            .process_group(0)
+            .env("WHARFIE_WORKER_PID", std::process::id().to_string());
     }
     let mut child = command
         .arg(script.path())
