@@ -571,7 +571,9 @@ wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["m
 Add an `mcp.tools` object to your embedded manifest. Each tool selects one
 `activity`, `workflow` or [in-process handler](#share-state-between-tool-calls).
 The client sees only the tool names,
-descriptions and input schemas. The declarations are part of the app revision.
+descriptions and input schemas, and any
+[public hints](#name-and-describe-tools) you add. The declarations are part
+of the app revision.
 The [greetings example](../../sdk/rust/resident/examples/mcp-greetings.rs)
 shows all three. Build it from `sdk/rust`:
 
@@ -594,7 +596,7 @@ absolute paths. For example:
 }
 ```
 
-Call any of these tools with `{"name":"Ada"}`:
+Call these tools with `{"name":"Ada"}`:
 
 - `hello` runs `greet` in a supervised process and returns
   `{"message":"Hello, Ada!"}`. Immediate activities need no data root,
@@ -603,6 +605,8 @@ Call any of these tools with `{"name":"Ada"}`:
   activities that declare a writer group.
 - `counted-hello` runs in the server. It returns the greeting, its `number`
   in this process and how many other calls to this handler are active.
+- `find_greeting` takes `{"language":"fr"}` instead. For an unknown language
+  it [explains the failure](#choose-public-failures-and-client-context).
 - `queue-hello` admits `save-greeting` to the local queue and returns a
   redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools and
   [run a worker with the same executable](rust-operations.md#follow-a-workflow-started-by-mcp).
@@ -612,8 +616,8 @@ Arguments go directly to the target as JSON. `ctx.caller_metadata()` includes
 [schema and input rules](cli-reference.md#serve-local-mcp-tools); schemas
 are checked offline. Use `~1` for a slash inside a JSON Pointer token.
 The manifest and each newline-delimited JSON-RPC request must fit within
-1 MiB. The resident allows up to eight active
-calls per connection. Reserve stdout for the protocol. Ordinary arguments,
+1 MiB. Calls beyond the first eight [wait in a queue](#limit-concurrent-calls).
+Reserve stdout for the protocol. Ordinary arguments,
 including `mcp` without `wharfie`, still go to your CLI.
 
 For [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
@@ -634,6 +638,55 @@ Older clients use `initialize` and `notifications/initialized`. This handshake
 negotiates `2024-10-07`, `2024-11-05`, `2025-06-18` and `2025-11-25`. For other
 versions, including `2025-03-26` (which requires batch support), it offers
 `2025-11-25`.
+
+### Name and describe tools
+
+A tool name is 1–128 ASCII letters, digits, underscores, dots or hyphens, such
+as `get_item`. It is case-sensitive, and secret-like words such as `token` are
+refused. IDs of activities and workflows keep Wharfie's stricter form. This
+section and the next are for the Rust resident: the Node builder accepts only
+`mcp.tools`, with logical IDs as names. Add optional text and hints for the
+client:
+
+```json
+"mcp": {
+  "instructions": "Call find_page first.\nThen read one page at a time.",
+  "tools": {
+    "find_page": {
+      "title": "Find a page",
+      "description": "Search the local snapshot.",
+      "annotations": { "readOnlyHint": true, "openWorldHint": false },
+      "inputSchema": { "type": "object" },
+      "activity": "find-page"
+    }
+  }
+}
+```
+
+`instructions` appears in `server/discover` and `initialize`. Use up to 8 KiB
+of text; newlines and tabs are allowed. `title` is one line of up to 512
+bytes. `annotations` accepts only `readOnlyHint`, `destructiveHint`,
+`idempotentHint` and `openWorldHint`, each `true` or `false`. These are claims
+for the client. They don't change how Wharfie runs a tool or what it may do.
+
+All of this is public, so leave out private data. The manifest checks refuse
+some inline credentials, but can't recognize every secret.
+
+### Limit concurrent calls
+
+By default eight calls run at once and 64 more wait in order. To change this,
+add `"concurrency": 4` or `"queue": 100` next to `"tools"` in `mcp`.
+
+`concurrency` is 1–32, shared by all tools and projects on the connection.
+`queue` is 0–256; with 0, a call without a free slot is refused at once. Each
+waiting call keeps its request, up to 1 MiB, in memory. Beyond both limits a
+call fails with `-32000` without running; retry it once others finish.
+
+Cancelling a waiting call removes it, and disconnecting drops the whole queue,
+so none of those calls start. The server answers pings and cancellations
+throughout. If the client falls behind on reading results, waiting calls also
+stay in the queue until it catches up. A request ID must differ from those of
+all active and waiting calls.
 
 ### Share state between tool calls
 
@@ -715,6 +768,28 @@ data in them. Unmapped errors, crashes and invalid transcripts for supervised
 activities still say `Activity failed.` In-process tools may also declare
 `publicErrors`; unmapped errors or invalid results say `Tool failed.`
 Workflow tools return admission receipts and cannot declare `publicErrors`.
+
+A message that depends on the call needs another opt-in, for in-process tools
+only. Register the handler with `mcp_tool_with_public_errors` and return
+`McpError::public`:
+
+```rust
+use wharfie_app::{App, McpError};
+
+let app = App::new().mcp_tool_with_public_errors("read_page", |page: u32, ctx| {
+    ctx.checkpoint()?;
+    if page > 12 {
+        return Err(McpError::public(format!("Page {page} is after the last page, 12.")));
+    }
+    Ok(format!("Page {page}"))
+});
+```
+
+The client reads exactly that text with `isError: true`, so build it only from
+values it may see. The same limits apply as for `publicErrors` messages. Text
+outside them becomes `Tool failed.`, with a warning on stderr that doesn't
+quote it. An `ActivityError`, including one passed on by `?`, stays private and
+can still select a `publicErrors` message by its code.
 
 On any tool, `callerMetadata` selects exact, case-sensitive keys
 from the call's `params._meta`. If the client sends

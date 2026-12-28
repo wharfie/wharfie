@@ -25,7 +25,31 @@ pub(super) struct Files {
     manager: Manager,
     app: String,
     dir: PathBuf,
-    _lock: File,
+    _lock: InstallLock,
+}
+
+struct InstallLock(File);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Closing just
+        // our fd would then leave the next installer spuriously locked out.
+        let _ = self.0.unlock();
+    }
+}
+
+#[test]
+fn a_duplicate_descriptor_does_not_extend_an_installation() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = tempfile::tempdir()?;
+    fs::set_permissions(root.path(), Permissions::from_mode(0o700))?;
+    let open = || Files::open(home.path(), root.path(), "demo");
+    let files = open()?;
+    let _inherited = files._lock.0.try_clone()?;
+    assert!(open().is_err());
+    drop(files);
+    open()?;
+    Ok(())
 }
 
 fn directory(path: &Path, private: bool) -> Result<()> {
@@ -143,7 +167,7 @@ impl Files {
             manager,
             app: app.into(),
             dir,
-            _lock: lock,
+            _lock: InstallLock(lock),
         })
     }
 

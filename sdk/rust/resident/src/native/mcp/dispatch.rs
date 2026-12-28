@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     ledger::{self, Event, Ledger, McpCaller, Phase, Run, Step},
-    transcript,
+    transcript, warning,
 };
 use anyhow::{Context, Result, bail, ensure};
 use jsonschema::error::{TypeKind, ValidationErrorKind};
@@ -23,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use wharfie_app::host::{McpOutcome, encode};
+use wharfie_app::host::{McpOutcome, encode, public_text};
 
 fn failure(message: &str) -> Value {
     result(json!({"isError":true, "content":[{"type":"text","text":message}]}))
@@ -91,6 +91,14 @@ fn in_process_reply(tool: &Tool, outcome: McpOutcome) -> Value {
             None
         }
         McpOutcome::Failed(code) => tool.public_errors.get(&code),
+        McpOutcome::PublicFailure(text) if public_text(&text) => return failure(&text),
+        McpOutcome::PublicFailure(_) => {
+            warning::warn(format_args!(
+                "MCP tool {} returned a public error that is not 1 to 512 bytes of trimmed text without control characters",
+                tool.public["name"]
+            ));
+            None
+        }
         McpOutcome::Invalid => None,
     };
     failure(message.map_or("Tool failed.", String::as_str))

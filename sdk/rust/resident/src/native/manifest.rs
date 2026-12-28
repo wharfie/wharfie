@@ -629,7 +629,7 @@ mod tests {
             Value::Null,
             json!({}),
             json!({"tools":{}}),
-            json!({"tools":{"Bad":read}}),
+            json!({"tools":{"Bad name":read}}),
             json!({"tools":{"read":read}, "transport":"http"}),
             json!({"tools":{"read":["Read",{"type":"object"},"a"]}}),
         ] {
@@ -665,6 +665,19 @@ mod tests {
             value["mcp"] = json!({"tools":{"read":read}});
             value["mcp"]["tools"]["read"][field] = bad;
             assert!(!refusal(&value.to_string()).contains("sentinel"));
+        }
+        // Only the public name follows the protocol, never the ID it selects.
+        for name in ["read_item", "Read.Item-v2"] {
+            value["mcp"] = json!({"tools":{name:read}});
+            parse(&value)?;
+            value["mcp"]["tools"][name]["activity"] = json!(name);
+            assert!(refusal(&value.to_string()).contains("expected one activity"));
+        }
+        for id in ["read_item", "Read"] {
+            let mut named = value.clone();
+            named.as_object_mut().unwrap().remove("mcp");
+            named["workflows"][id] = named["workflows"]["work"].clone();
+            assert!(refusal(&named.to_string()).contains("invalid workflow ID"));
         }
         value["mcp"] = json!({"tools":{"read":read}});
         value["activities"]["a"]["uncertainty"] = json!({"writerGroup":"catalog"});
