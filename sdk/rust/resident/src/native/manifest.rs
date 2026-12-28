@@ -679,6 +679,8 @@ mod tests {
             "file:db",
             "rust-demo/app-app.sqlite3",
             "RuSt-DEMO/attempts/foo",
+            "wharfie/app-app.sqlite3",
+            "Wharfie/library.sqlite",
             "app.db-wal",
             "app.db-SHM",
             "x-journal/other",

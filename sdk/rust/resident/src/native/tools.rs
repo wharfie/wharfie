@@ -1,6 +1,6 @@
 //! Pinned programs from other vendors that an application's activities run.
 //!
-//! Below the data root, `rust-demo/tools/APP/TOOL` holds `versions/VERSION/TOOL`
+//! Below the data root, `wharfie/tools/APP/TOOL` holds `versions/VERSION/TOOL`
 //! and one `home` for every version. A backup can't name anything in there.
 //! Whatever a tool keeps in its home belongs to the vendor's program: nothing
 //! here opens, lists or copies it.
@@ -408,13 +408,6 @@ fn curl(program: &Path, url: &str, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn data_root() -> Result<PathBuf> {
-    env::var_os("WHARFIE_DATA_ROOT")
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .context("set WHARFIE_DATA_ROOT to a private directory for tools")
-}
-
 pub struct Tools {
     app_id: String,
     declared: BTreeMap<String, Declared>,
@@ -447,7 +440,8 @@ impl Tools {
             meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0,
             "only this user may own and write to WHARFIE_DATA_ROOT"
         );
-        for part in ["rust-demo", "tools", &self.app_id, name] {
+        let layout = crate::ledger::layout::Layout::find(&path, &self.app_id)?;
+        for part in [layout.name(), "tools", &self.app_id, name] {
             let Some(next) = enter(&path, part, create)? else {
                 return Ok(None);
             };
@@ -528,11 +522,11 @@ impl Tools {
 
     /// The same for a server that otherwise needs no data root.
     #[cfg(feature = "mcp")]
-    pub fn server_environment(&self) -> Result<Vec<(String, PathBuf)>> {
+    pub fn server_environment(&self, root: Option<&Path>) -> Result<Vec<(String, PathBuf)>> {
         if self.is_empty() {
             return Ok(vec![]);
         }
-        self.environment(&data_root()?)
+        self.environment(root.context("set WHARFIE_DATA_ROOT for tools")?)
     }
 
     /// Without a data root this creates nothing, and neither does a missing
@@ -699,11 +693,12 @@ impl Tools {
     }
 
     /// Serve `<app> wharfie tools …`.
-    pub fn operate(&self, args: &[String]) -> Result<ExitCode> {
+    pub fn operate(&self, args: &[String], host: &dyn crate::Host) -> Result<ExitCode> {
         ensure!(
             !self.is_empty(),
             "this application's manifest declares no tools"
         );
+        let data_root = || crate::data_root::resolve(|| host.default_data_root());
         match args {
             [action] if action == "install" => {
                 let fetch = |url: &str, out: &mut dyn Write| curl(CURL.as_ref(), url, out);

@@ -127,7 +127,7 @@ impl Sandbox {
 
     /// What is left of attempts whose outcome was never committed.
     pub fn attempts(&self) -> Result<Vec<PathBuf>> {
-        let entries = fs::read_dir(self.path("rust-demo/attempts"))?;
+        let entries = fs::read_dir(self.path("wharfie/attempts"))?;
         Ok(entries
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<Result<_, _>>()?)

@@ -128,7 +128,7 @@ fn a_launch_that_fails_claims_nothing_and_resumes_once_repaired() -> Result<()> 
     let app = Sandbox::new(TYPED)?;
     app.start("queued", "fixed", Value::Null)?;
     // Nothing can be launched while a file has the directory's name.
-    let attempts = app.path("rust-demo/attempts");
+    let attempts = app.path("wharfie/attempts");
     fs::write(&attempts, "")?;
     let worker = app.worker(&[])?;
     wait(|| Ok(app.call(&["worker-status"])?["status"] == "RUNNING"))?;
@@ -236,7 +236,7 @@ fn a_new_data_root_needs_no_temporary_directory() -> Result<()> {
     run.env("TMPDIR", app.path("missing"));
     let output = run.output()?;
     assert!(output.status.success(), "{output:?}");
-    for (directory, only) in [("new", "data"), ("new/data", "rust-demo")] {
+    for (directory, only) in [("new", "data"), ("new/data", "wharfie")] {
         let mut left = Vec::new();
         for entry in fs::read_dir(app.path(directory))? {
             left.push(entry?.file_name());
@@ -303,10 +303,7 @@ fn the_mapper_owns_usage_errors_and_the_cli_needs_no_data_root() -> Result<()> {
         stderr.starts_with("Usage: steady-file-rs <file>\n"),
         "{stderr}"
     );
-    assert!(
-        !app.path("rust-demo").exists(),
-        "a refused run left a store"
-    );
+    assert!(!app.path("wharfie").exists(), "a refused run left a store");
 
     let queued = app.call(&["start", "--name", "check", "--", "file"])?;
     assert_eq!(queued["workflowId"], "verify-stable");

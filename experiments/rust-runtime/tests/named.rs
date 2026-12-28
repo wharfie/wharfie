@@ -29,7 +29,9 @@ fn ordinary_cli_preserves_the_app_environment_and_argv_before_import() -> Result
             "home":root.path(),
         })
     );
-    assert!(!root.path().join("rust-demo").exists());
+    for directory in ["wharfie", "rust-demo"] {
+        assert!(!root.path().join(directory).exists());
+    }
     Ok(())
 }
 

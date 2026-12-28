@@ -125,6 +125,35 @@ fn identify(report: &str, files: &Files, job: &Job) -> Result<Loaded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn an_executable_to_adopt_gets_the_root_of_this_installation() -> Result<()> {
+        use std::{
+            fs::{Permissions, set_permissions, write},
+            os::unix::fs::PermissionsExt,
+        };
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        set_permissions(root.path(), Permissions::from_mode(0o700))?;
+        let files = Files::open(home.path(), root.path(), "demo", Manager::Launchd)?;
+        let script = home.path().join("script");
+        write(
+            &script,
+            "#!/bin/sh\nprintf '%s %s' \"$*\" \"$WHARFIE_DATA_ROOT\"\n",
+        )?;
+        set_permissions(&script, Permissions::from_mode(0o700))?;
+        // Linux can't run a file that a parallel test holds open for writing.
+        let old = home.path().join("old");
+        let copied = Command::new("cp").arg(&script).arg(&old).status()?;
+        assert!(copied.success());
+        let mac = Mac {
+            domain: String::new(),
+        };
+        let expected = format!("wharfie service launch-agent {}", files.root.display());
+        assert_eq!(mac.legacy(&files, &old)?, expected);
+        Ok(())
+    }
 
     #[test]
     fn print_must_identify_the_exact_job_without_disclosing_its_environment() -> Result<()> {

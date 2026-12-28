@@ -279,7 +279,7 @@ fn authority(directory: &Path) {
     let program = install(directory);
     let root = directory.join("data");
     // Even an activity that runs where durable attempts do is not one.
-    let attempts = root.join("rust-demo/attempts");
+    let attempts = root.join("wharfie/attempts");
     let mut private = fs::DirBuilder::new();
     private.recursive(true).mode(0o700);
     private.create(&attempts).unwrap();
@@ -299,7 +299,7 @@ fn authority(directory: &Path) {
         assert_eq!(peek["client"], true);
         assert_eq!(peek["jobs"], false);
         assert_eq!(
-            root.join("rust-demo/app-handlers.sqlite3").exists(),
+            root.join("wharfie/app-handlers.sqlite3").exists(),
             committed
         );
         server.put("page:1", 1).unwrap();
@@ -336,7 +336,7 @@ fn admission(directory: &Path) {
 
     // While another writer holds the store, a call can still be cancelled,
     // or lose its client, without a late admission afterwards.
-    let store = Connection::open(root.join("rust-demo/app-handlers.sqlite3")).unwrap();
+    let store = Connection::open(root.join("wharfie/app-handlers.sqlite3")).unwrap();
     store.execute_batch("BEGIN IMMEDIATE").unwrap();
     let blocked = json!({"key":"cancelled", "page":3});
     let id = server.start_call("watch", blocked, json!({}));

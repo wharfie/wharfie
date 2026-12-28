@@ -229,7 +229,7 @@ impl Supervisor for Rc<Fake> {
         assert!(self.stopped.replace(false));
         self.bootstrap(files, job)
     }
-    fn legacy(&self, _: &Path) -> Result<String> {
+    fn legacy(&self, _: &Files, _: &Path) -> Result<String> {
         Ok(self.legacy.borrow().clone())
     }
 }
@@ -1024,7 +1024,7 @@ fn declared_settings_are_refreshed_without_persisting_secrets(manager: Manager) 
     // and don't leave it out silently either.
     let broken = Config {
         environment: serde_json::from_value(json!({"optional":["DEMO_BROKEN"]}))?,
-        health: Default::default(),
+        ..Default::default()
     };
     let i = Installer::open(&broken, s.home.path(), s.root.path(), s.manager.as_ref())?;
     let before = (i.files.published()?, i.status()?["version"].clone());

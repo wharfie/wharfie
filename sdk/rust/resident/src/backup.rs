@@ -20,6 +20,7 @@ use crate::{
             existing_database_path, read_managed_worker, scan_runs, verify_sqlite_integrity,
         },
         jobs::Successor,
+        layout::Layout,
         triggers::handoff,
     },
 };
@@ -99,6 +100,10 @@ struct BackupManifest {
     app_id: String,
     revision_id: String,
     created_at_unix_ms: u64,
+    /// Restore a store under the name it had, so that its earlier executables
+    /// still find it. Without this field the archive is one of theirs.
+    #[serde(default, skip_serializing_if = "Layout::is_legacy")]
+    store_directory: Layout,
     authority: BackupAuthority,
     admission: BackupAdmission,
     runs: BackupRuns,
@@ -154,16 +159,16 @@ impl BackupManifest {
         declared: &[String],
         mut copy: impl FnMut(&Path, u64, &str, &str) -> Result<()>,
     ) -> Result<()> {
-        let demo = staging.join("rust-demo");
+        let store = self.store_directory.directory(staging);
         copy(
-            &demo.join(format!("app-{}.sqlite3", identity.app_id)),
+            &store.join(format!("app-{}.sqlite3", identity.app_id)),
             self.control.size,
             &self.control.sha256,
             "control database",
         )?;
         if let Some(dest) = &self.destination {
             copy(
-                &demo.join(format!("state-{}.sqlite3", identity.app_id)),
+                &store.join(format!("state-{}.sqlite3", identity.app_id)),
                 dest.size,
                 &dest.sha256,
                 "destination database",
@@ -347,8 +352,8 @@ fn verify_staged_store(
     manifest: &BackupManifest,
     declared: &[String],
 ) -> Result<()> {
-    let demo_dir = staging.join("rust-demo");
-    let control_path = demo_dir.join(format!("app-{}.sqlite3", identity.app_id));
+    let store = manifest.store_directory.directory(staging);
+    let control_path = store.join(format!("app-{}.sqlite3", identity.app_id));
     let mut db = Connection::open_with_flags(
         &control_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -426,11 +431,11 @@ fn verify_staged_store(
                 store_id == dest.store_id,
                 "staged backup destination store ID disagrees with manifest"
             );
-            let state_path = demo_dir.join(format!("state-{}.sqlite3", identity.app_id));
+            let state_path = store.join(format!("state-{}.sqlite3", identity.app_id));
             destination::verify_state_file(&state_path, &identity.app_id, &store_id)?;
         }
         (None, None) => {
-            let state_path = demo_dir.join(format!("state-{}.sqlite3", identity.app_id));
+            let state_path = store.join(format!("state-{}.sqlite3", identity.app_id));
             match fs::symlink_metadata(&state_path) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Ok(_) => anyhow::bail!("staged backup has unexpected unbound destination database"),
@@ -474,6 +479,11 @@ pub fn backup(
         anyhow::bail!("no store found at WHARFIE_DATA_ROOT to back up");
     };
     let canonical_root = root.canonicalize()?;
+    let store_directory = Layout::find(&canonical_root, &identity.app_id)?;
+    ensure!(
+        control_path.parent() == Some(store_directory.directory(&canonical_root).as_path()),
+        "store directory changed during backup"
+    );
     if !declared.is_empty() {
         ensure!(
             fs::symlink_metadata(root)?.is_dir(),
@@ -499,10 +509,10 @@ pub fn backup(
         .prefix(".wharfie-backup-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
-    let staged_demo = staging.path().join("rust-demo");
-    fs::DirBuilder::new().mode(0o700).create(&staged_demo)?;
-    let staged_control = staged_demo.join(format!("app-{}.sqlite3", identity.app_id));
-    let staged_state = staged_demo.join(format!("state-{}.sqlite3", identity.app_id));
+    let staged_store = store_directory.directory(staging.path());
+    fs::DirBuilder::new().mode(0o700).create(&staged_store)?;
+    let staged_control = staged_store.join(format!("app-{}.sqlite3", identity.app_id));
+    let staged_state = staged_store.join(format!("state-{}.sqlite3", identity.app_id));
 
     let manifest = {
         let control_tx = control_db
@@ -668,6 +678,7 @@ pub fn backup(
             app_id: identity.app_id.clone(),
             revision_id: identity.revision_id.clone(),
             created_at_unix_ms: now,
+            store_directory,
             authority: BackupAuthority {
                 epoch: authority.epoch,
                 mode: authority.mode,
@@ -711,7 +722,7 @@ pub fn backup(
     );
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-    let archive_tmp = staged_demo.join("archive.tmp");
+    let archive_tmp = staged_store.join("archive.tmp");
     {
         let mut out = create_private_file(&archive_tmp)?;
         out.write_all(MAGIC)?;
@@ -828,8 +839,8 @@ pub fn restore(
         .prefix(".wharfie-restore-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&canonical_parent)?;
-    let staged_demo = staging.path().join("rust-demo");
-    fs::DirBuilder::new().mode(0o700).create(&staged_demo)?;
+    let staged_store = manifest.store_directory.directory(staging.path());
+    fs::DirBuilder::new().mode(0o700).create(&staged_store)?;
     manifest.sections(
         staging.path(),
         identity,
@@ -847,7 +858,7 @@ pub fn restore(
         "unexpected trailing bytes in backup archive"
     );
     verify_staged_store(staging.path(), identity, &manifest, declared)?;
-    sync_dir(&staged_demo)?;
+    sync_dir(&staged_store)?;
     sync_dir(staging.path())?;
     // Never expose an empty data root, even if the process dies here. Do
     // not replace an empty directory another operator created meanwhile.
@@ -932,7 +943,7 @@ mod tests {
             .execute("INSERT INTO destination VALUES (1, ?1)", [store_id])?;
         drop(ledger);
 
-        let control_path = src.path().join("rust-demo/app-ops-dest-backup.sqlite3");
+        let control_path = src.path().join("wharfie/app-ops-dest-backup.sqlite3");
         // An active writer on the control DB must refuse backup.
         {
             let mut holder = Connection::open(&control_path)?;
@@ -987,7 +998,7 @@ mod tests {
         assert_eq!(restored["authority"]["epoch"], 42);
         let restored_state = good_root
             .canonicalize()?
-            .join("rust-demo/state-ops-dest-backup.sqlite3");
+            .join("wharfie/state-ops-dest-backup.sqlite3");
         let value: String = Connection::open(&restored_state)?.query_row(
             "SELECT value FROM entries WHERE key='k2'",
             [],
@@ -1013,6 +1024,52 @@ mod tests {
         let result = restore(&all_root, &all, sha, &id, &paths, true)?;
         assert_eq!(result["destinationRestored"], true);
         assert!(all_root.join(&paths[0]).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_is_restored_under_the_name_that_its_earlier_executables_know() -> Result<()> {
+        let id = Identity {
+            app_id: "ops-layout-backup".into(),
+            revision_id: "rev-1".into(),
+        };
+        for (directory, recorded) in [("rust-demo", None), ("wharfie", Some("wharfie"))] {
+            let src = tempfile::tempdir()?;
+            let out = tempfile::tempdir()?;
+            drop(Ledger::open_with_identity(
+                src.path(),
+                true,
+                id.clone(),
+                true,
+            )?);
+            if recorded.is_none() {
+                fs::rename(src.path().join("wharfie"), src.path().join(directory))?;
+            }
+            let archive = out.path().join("backup.wharfie");
+            let receipt = backup(src.path(), &archive, &id, &[], true, true)?;
+            let sha = receipt["manifestSha256"].as_str().unwrap();
+
+            // Without the field this is what an earlier build wrote, byte for
+            // byte, so the archives of such a build restore as before.
+            let bytes = fs::read(&archive)?;
+            let end = 32 + u32::from_be_bytes(bytes[28..32].try_into()?) as usize;
+            let manifest: Value = serde_json::from_slice(&bytes[32..end])?;
+            let field = manifest.get("storeDirectory");
+            assert_eq!(field.and_then(Value::as_str), recorded);
+
+            let restored = out.path().join("restored");
+            restore(&restored, &archive, sha, &id, &[], true)?;
+            let names = fs::read_dir(&restored)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(names, [directory]);
+            Ledger::open_with_identity(&restored, false, id.clone(), true)?;
+
+            // The archive can't name any other directory.
+            let mut forged = manifest;
+            forged["storeDirectory"] = json!("../elsewhere");
+            assert!(serde_json::from_value::<BackupManifest>(forged).is_err());
+        }
         Ok(())
     }
 
@@ -1071,8 +1128,8 @@ mod tests {
         assert!(!blocked.exists());
 
         // Clear writer hold, but plant an unbound state-<app>.sqlite3 -> must fail closed.
-        let control_path = src.path().join("rust-demo/app-ops-aux-backup.sqlite3");
-        let stray_state = src.path().join("rust-demo/state-ops-aux-backup.sqlite3");
+        let control_path = src.path().join("wharfie/app-ops-aux-backup.sqlite3");
+        let stray_state = src.path().join("wharfie/state-ops-aux-backup.sqlite3");
         Connection::open(&control_path)?.execute("DELETE FROM writers WHERE name='done'", [])?;
         fs::write(&stray_state, b"stray")?;
         let unbound = out_dir.path().join("unbound.wharfie");
@@ -1088,7 +1145,7 @@ mod tests {
         let restored_root = out_dir.path().join("restored-aux");
         restore(&restored_root, &archive, sha, &id, &[], true)?;
         let restored_db =
-            Connection::open(restored_root.join("rust-demo/app-ops-aux-backup.sqlite3"))?;
+            Connection::open(restored_root.join("wharfie/app-ops-aux-backup.sqlite3"))?;
         let held: usize =
             restored_db.query_row("SELECT count(*) FROM writers", [], |r| r.get(0))?;
         assert_eq!(held, 0);
@@ -1133,7 +1190,7 @@ mod tests {
         restore(&restored, &good_archive, sha, &id, &[], true)?;
 
         // Missing cursor row refuses backup.
-        let control_path = src.path().join("rust-demo/app-ops-sched-backup.sqlite3");
+        let control_path = src.path().join("wharfie/app-ops-sched-backup.sqlite3");
         Connection::open(&control_path)?.execute("DELETE FROM schedule_cursors", [])?;
         let broken_archive = out_dir.path().join("broken-sched.wharfie");
         let err = backup(src.path(), &broken_archive, &id, &[], true, true)
@@ -1142,8 +1199,8 @@ mod tests {
         assert!(!broken_archive.exists());
 
         // Restore verification also rejects staged stores with missing schedule progress.
-        let restored_demo = restored.canonicalize()?.join("rust-demo");
-        Connection::open(restored_demo.join("app-ops-sched-backup.sqlite3"))?
+        let restored_store = restored.canonicalize()?.join("wharfie");
+        Connection::open(restored_store.join("app-ops-sched-backup.sqlite3"))?
             .execute("DELETE FROM schedule_cursors", [])?;
         let manifest: BackupManifest = {
             let mut archive = open_nofollow_readonly(&good_archive)?;

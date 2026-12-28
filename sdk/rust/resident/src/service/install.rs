@@ -73,13 +73,13 @@ trait Supervisor {
     fn bootstrap(&self, files: &Files, job: &Job) -> Result<()>;
     fn kickstart(&self, files: &Files, job: &Job) -> Result<()>;
 
-    fn legacy(&self, executable: &Path) -> Result<String> {
+    fn legacy(&self, files: &Files, executable: &Path) -> Result<String> {
         // Only the operator's explicit --adopt argument, never an executable
         // discovered in a definition. Reproduce plain settings in the
         // caller's env.
         let action = self.manager().action();
         let (status, definition) = login::capture(
-            Command::new(executable).args(["wharfie", "service", action]),
+            Command::new(executable).args(["wharfie", "service", action]).env(crate::data_root::SETTING, &files.root),
             WAIT,
         )
         .with_context(|| format!("could not render the old {}", self.manager().definition()))?;
@@ -264,7 +264,7 @@ impl<'a> Installer<'a> {
             .context("no selected revision to adopt")?;
         let program = path.canonicalize()?;
         let digest = files::digest(std::fs::File::open(&program)?)?;
-        let definition = self.launch.legacy(&program)?;
+        let definition = self.launch.legacy(&self.files, &program)?;
         ensure!(
             self.files.published()?.as_ref() == Some(&definition),
             "old service {} output does not match; check app, root and settings",

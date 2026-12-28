@@ -125,7 +125,7 @@ impl Files {
         ensure!(wharfie_app::host::logical_id(app), "invalid application ID");
         let root = root
             .canonicalize()
-            .context("create a private data root first")?;
+            .with_context(|| format!("create a private data root first: {}", root.display()))?;
         directory(&root, true)?;
         let home = home.canonicalize()?;
         directory(&home, false)?;

@@ -18,9 +18,10 @@ mod triggers;
 mod watch;
 
 use crate::{
+    data_root,
     environment::Settings,
     host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start},
-    ledger::{Event, Request, Requests, database_path},
+    ledger::{Event, Request, Requests, database_path, database_path_for, layout::ATTEMPTS},
     now_ms,
     operator::operate,
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
@@ -46,7 +47,7 @@ use std::{
     },
     path::{Path, PathBuf, absolute},
     process::{Child, ExitCode, Stdio},
-    sync::{Arc, Mutex, atomic::Ordering, mpsc::Receiver},
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering, mpsc::Receiver},
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -58,6 +59,7 @@ use wharfie_app::{
 };
 
 /// Return this from `main` to make `app` durable without any other program.
+/// It is [`Resident::new`] without any options.
 ///
 /// `<app> wharfie …` is Wharfie's. Every other command line goes to the
 /// application's CLI, which starts without reading `manifest`.
@@ -67,10 +69,107 @@ use wharfie_app::{
 /// left out, because this program is both. Enable the `mcp` Cargo feature
 /// and declare `mcp.tools` to serve those tools over `wharfie mcp` on stdio.
 pub fn run(app: App, manifest: &str) -> ExitCode {
-    if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
-        return guard::run();
+    Resident::new(app, manifest).run()
+}
+
+type OperatorArgs<'a> = Box<dyn FnOnce(Vec<String>) -> Vec<String> + 'a>;
+
+/// A durable application with defaults of its own. [`run`] has none.
+///
+/// ```no_run
+/// use std::{env, process::ExitCode};
+/// use wharfie_resident::Resident;
+///
+/// # const MANIFEST: &str = "";
+/// fn main() -> ExitCode {
+///     Resident::new(wharfie_app::App::new(), MANIFEST)
+///         .default_data_root(|| {
+///             let home = env::home_dir().ok_or("no home directory")?;
+///             Ok::<_, &str>(home.join(".local/share/count-words"))
+///         })
+///         .operator_args(|mut args| {
+///             // `run --name NAME -- ARG...` prints only the result.
+///             if matches!(&args[..], [run, name, _, end, ..]
+///                 if run == "run" && name == "--name" && end == "--")
+///             {
+///                 args.insert(3, "--result-only".into());
+///             }
+///             args
+///         })
+///         .run()
+/// }
+/// ```
+#[must_use = "return `Resident::run` from `main`"]
+pub struct Resident<'a> {
+    app: App,
+    manifest: &'a str,
+    default_data_root: Option<data_root::Default>,
+    operator_args: Option<OperatorArgs<'a>>,
+}
+
+impl<'a> Resident<'a> {
+    /// See [`run`] for what `manifest` must contain.
+    pub fn new(app: App, manifest: &'a str) -> Self {
+        Self {
+            app,
+            manifest,
+            default_data_root: None,
+            operator_args: None,
+        }
     }
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
+
+    /// Choose a data root for whenever `WHARFIE_DATA_ROOT` is unset or empty.
+    /// A nonempty setting always wins. The same rule holds for operator
+    /// commands, MCP workflow tools and [`Jobs::open`]. The argument mapper
+    /// gets the chosen root in `WHARFIE_DATA_ROOT`, and so does a generated or
+    /// installed service. Activities use [`Jobs::for_activity`] instead.
+    ///
+    /// Return the same absolute path every time. This is called only when a
+    /// data root is needed, and never in an activity, which doesn't have the
+    /// operator's environment. An error is shown together with the setting.
+    ///
+    /// # Panics
+    ///
+    /// If there already is a default.
+    #[track_caller]
+    pub fn default_data_root<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
+        mut self,
+        root: impl Fn() -> Result<PathBuf, E> + Send + Sync + 'static,
+    ) -> Self {
+        assert!(self.default_data_root.is_none(), "duplicate data root");
+        self.default_data_root = Some(Arc::new(move || {
+            root().map_err(|error| anyhow::Error::from_boxed(error.into()))
+        }));
+        self
+    }
+
+    /// Change the arguments of an operator command, for example to add an
+    /// option by default. `args` are those after `<app> wharfie`, and what this
+    /// returns is checked like anything that an operator typed.
+    ///
+    /// It gets every operator command, including the `service run` of an
+    /// installed service, so return those that you don't mean to change as they
+    /// are. It is not called for the ordinary CLI, the argument mapper, an
+    /// activity or its guard. Their arguments never change, and neither does
+    /// what follows `--` unless you change it here.
+    ///
+    /// # Panics
+    ///
+    /// If there already is such a function.
+    #[track_caller]
+    pub fn operator_args(mut self, args: impl FnOnce(Vec<String>) -> Vec<String> + 'a) -> Self {
+        assert!(self.operator_args.is_none(), "duplicate operator arguments");
+        self.operator_args = Some(Box::new(args));
+        self
+    }
+
+    /// Take the role that this process was started for. Return the result from
+    /// `main` without printing anything first.
+    pub fn run(self) -> ExitCode {
+        if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
+            return guard::run();
+        }
+        let args = env::args_os().skip(1).collect::<Vec<_>>();
     #[cfg(feature = "mcp")]
     let args = match mcp::launched(args) {
         Ok(args) => args,
@@ -80,46 +179,51 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // A host has already chosen a role, whatever the arguments are.
-    if env::var_os(MODE).is_some() || args.first().is_none_or(|word| word != "wharfie") {
-        jobs::register(&app, manifest);
-        return app.run_with(args);
+        // A host has already chosen a role, whatever the arguments are.
+        if env::var_os(MODE).is_some() || args.first().is_none_or(|word| word != "wharfie") {
+            jobs::register(&self.app, self.manifest, self.default_data_root);
+            return self.app.run_with(args);
+        }
+        let result = args.into_iter().skip(1)
+            .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|args| self.operate(args));
+        result.unwrap_or_else(|error| {
+            warning::warn(format_args!("Error: {error:?}"));
+            warning::flush();
+            ExitCode::FAILURE
+        })
     }
-    let result = args
-        .into_iter()
-        .skip(1)
-        .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
-        .collect::<Result<Vec<_>>>()
-        .and_then(|args| {
-            let host = Native::open(&app, manifest)?;
-            host.manifest.check_mcp_tools(app.mcp_tools().names())?;
+
+    fn operate(self, mut args: Vec<String>) -> Result<ExitCode> {
+        let app = &self.app;
+        let mut host = Native::open(app, self.manifest)?;
+        host.default_data_root = self.default_data_root;
+        host.manifest.check_mcp_tools(app.mcp_tools().names())?;
+        if let Some(change) = self.operator_args {
+            args = change(args);
+        }
             if let [cmd, args @ ..] = args.as_slice()
                 && cmd == "tools"
             {
-                return host.tools.operate(args);
+                return host.tools.operate(args, &host);
             }
             if matches!(args.as_slice(), [cmd] if matches!(cmd.as_str(), "--help" | "-h" | "help"))
                 && !host.tools.is_empty()
             {
                 println!("{}", tools::USAGE);
             }
-            #[cfg(feature = "mcp")]
-            if let [cmd] = args.as_slice() {
-                if cmd == "mcp" {
-                    return mcp::serve(&host, app.mcp_tools());
-                }
-                if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some()
-                {
-                    println!("<app> wharfie mcp");
-                }
+        #[cfg(feature = "mcp")]
+        if let [cmd] = args.as_slice() {
+            if cmd == "mcp" {
+                return mcp::serve(&host, app.mcp_tools());
             }
-            operate(&host, &args)
-        });
-    result.unwrap_or_else(|error| {
-        warning::warn(format_args!("Error: {error:?}"));
-        warning::flush();
-        ExitCode::FAILURE
-    })
+            if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some() {
+                println!("<app> wharfie mcp");
+            }
+        }
+        operate(&host, &args)
+    }
 }
 
 #[derive(Clone)]
@@ -129,6 +233,7 @@ struct Native {
     revision_id: String,
     managed_effects: BTreeSet<String>,
     tools: Arc<Tools>,
+    default_data_root: Option<data_root::Default>,
 }
 
 impl Native {
@@ -154,6 +259,7 @@ impl Native {
             tools: Arc::new(Tools::new(manifest.app_id(), manifest.tools())),
             manifest: Arc::new(manifest),
             managed_effects,
+            default_data_root: None,
         })
     }
 
@@ -163,6 +269,11 @@ impl Native {
     fn map(&self, args: &[String]) -> Result<Value> {
         let mut reply = tempfile::tempfile()?;
         let mut mapper = self.program.role("map");
+        if data_root::setting().is_none()
+            && let Some(root) = self.default_data_root()?
+        {
+            mapper.env(data_root::SETTING, root);
+        }
         mapper
             .args(args)
             .stdin(Stdio::null())
@@ -235,6 +346,11 @@ impl Host for Native {
         self.manifest.environment()
     }
 
+    fn default_data_root(&self) -> Result<Option<PathBuf>> {
+        let default = self.default_data_root.as_ref();
+        default.map(|default| default()).transpose()
+    }
+
     fn prepare(&self, name: &str, start: Start) -> Result<Request> {
         let revision = &self.revision_id;
         match start {
@@ -264,7 +380,7 @@ impl Host for Native {
             program: self.program.clone(),
             revision_id: self.revision_id.clone(),
             root: absolute(root)?,
-            directory: root.join(ATTEMPTS),
+            directory: OnceLock::new(),
             managed_effects: !self.managed_effects.is_empty(),
             rehearsed: Mutex::default(),
         };
@@ -276,7 +392,8 @@ impl Host for Native {
     }
 
     fn running(&self, root: &Path, fence: &str) -> Result<bool> {
-        match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
+        let directory = attempts_directory(root, self.manifest.app_id())?;
+        match fs::File::open(directory.join(transcript_name(fence))) {
             Ok(transcript) => Ok(guard::is_shared(&transcript)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error).context("open the transcript of this attempt"),
@@ -284,7 +401,8 @@ impl Host for Native {
     }
 
     fn stopped(&self, root: &Path, fence: &str) -> Result<bool> {
-        match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
+        let directory = attempts_directory(root, self.manifest.app_id())?;
+        match fs::File::open(directory.join(transcript_name(fence))) {
             Ok(transcript) => Ok(guard::is_released(&transcript)),
             // It gets this name before the activity gets its start frame, so
             // without one no handler has run.
@@ -334,8 +452,10 @@ impl Host for Native {
     }
 }
 
-/// In the data root.
-const ATTEMPTS: &str = "rust-demo/attempts";
+/// It belongs to a store, so it is wherever that is.
+fn attempts_directory(root: &Path, app: &str) -> Result<PathBuf> {
+    Ok(database_path_for(root, app)?.with_file_name(ATTEMPTS))
+}
 
 /// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
 fn transcript_name(fence: &str) -> String {
@@ -350,7 +470,8 @@ struct Attempts {
     program: Arc<Program>,
     revision_id: String,
     root: PathBuf,
-    directory: PathBuf,
+    /// Known since the first launch, once there is a store.
+    directory: OnceLock<PathBuf>,
     managed_effects: bool,
     /// The file that can run an activity.
     rehearsed: Mutex<Option<FileId>>,
@@ -448,14 +569,14 @@ impl Attempts {
     }
 
     /// A full disk would lose the outcome of any activity that runs now.
-    fn check_space(&self) -> Result<()> {
-        let disk = statvfs(&self.directory)?;
+    fn check_space(directory: &Path) -> Result<()> {
+        let disk = statvfs(directory)?;
         let free = disk.f_bavail.saturating_mul(disk.f_frsize);
         // A filesystem without a size of its own reports no blocks at all.
         ensure!(
             disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT,
             "less than 10 MiB is free in {}",
-            self.directory.display()
+            directory.display()
         );
         Ok(())
     }
@@ -463,24 +584,27 @@ impl Attempts {
 
 impl Runner for Attempts {
     fn launch(&self) -> Result<Box<dyn Launch + '_>> {
+        // The run is already in the store, so this can't choose another one.
+        let ledger = database_path(&self.root)?;
+        let directory = ledger.with_file_name(ATTEMPTS);
+        let _ = self.directory.set(directory.clone());
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&self.directory)
-            .with_context(|| format!("create {}", self.directory.display()))?;
-        self.check_space()?;
-        let file = self.rehearse(&self.directory)?;
+            .create(&directory)
+            .with_context(|| format!("create {}", directory.display()))?;
+        Self::check_space(&directory)?;
+        let file = self.rehearse(&directory)?;
         let transcript = tempfile::Builder::new()
             .prefix("unclaimed-")
             .append(true)
-            .tempfile_in(&self.directory)?;
+            .tempfile_in(&directory)?;
         // The activity shares this lock through its stdout, unlike anything
         // that it starts.
         guard::share(transcript.as_file());
         let scratch = tempfile::Builder::new()
             .prefix("scratch-")
-            .tempdir_in(&self.directory)?;
-        let ledger = database_path(&self.root)?;
+            .tempdir_in(&directory)?;
         let child = self.activity(file, scratch.path(), transcript.as_file())?;
         // From here on, dropping this ends the activity.
         let mut waiting = Waiting {
@@ -489,6 +613,7 @@ impl Runner for Attempts {
             guard: None,
             input: Input::new(),
             ledger,
+            directory,
             transcript: Some(transcript),
             lock: None,
             _scratch: scratch,
@@ -498,14 +623,16 @@ impl Runner for Attempts {
             file,
             &waiting.child,
             &waiting.ledger,
-            &self.directory,
+            &waiting.directory,
         )?);
         Ok(Box::new(waiting))
     }
 
     fn committed(&self, fence: &str) {
         // Only a duplicate of the ledger is left if this fails.
-        let _ = fs::remove_file(self.directory.join(transcript_name(fence)));
+        if let Some(directory) = self.directory.get() {
+            let _ = fs::remove_file(directory.join(transcript_name(fence)));
+        }
     }
 }
 
@@ -518,6 +645,7 @@ struct Waiting<'a> {
     guard: Option<Guard>,
     input: Input,
     ledger: PathBuf,
+    directory: PathBuf,
     transcript: Option<NamedTempFile>,
     /// Shares the lock on the claimed transcript for as long as anything in
     /// the activity's group may still be running.
@@ -569,7 +697,7 @@ impl Waiting<'_> {
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let transcript = self.transcript.take().context("already claimed")?;
         let name = transcript_name(fence);
-        let path = self.attempts.directory.join(&name);
+        let path = self.directory.join(&name);
         let mut transcript = transcript.persist(&path)?;
         self.lock = Some(transcript.try_clone()?);
         write_frame(&mut transcript, &frame)?;

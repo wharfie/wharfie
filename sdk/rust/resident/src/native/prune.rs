@@ -198,7 +198,7 @@ mod tests {
     use crate::{
         Host, Identity, Start,
         ledger::{Event, Ledger, McpCaller, Resolution, Work, identify, retries::Repeat},
-        native::{ATTEMPTS, manifest::Manifest, write_frame},
+        native::{attempts_directory, manifest::Manifest, write_frame},
     };
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::symlink, path::PathBuf};
@@ -243,7 +243,7 @@ mod tests {
         let app = app()?;
         let root = tempfile::tempdir()?;
         let mut db = Ledger::open(root.path(), true)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let mut session = db.start(
             "failed",
@@ -295,7 +295,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let identity = host.identity();
         let mut db = Ledger::open_with_identity(root.path(), true, identity, true)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), host.manifest.app_id())?;
         fs::create_dir(&dir)?;
         let start = Start::Workflow("work".into(), json!("secret"));
         db.enqueue("work", host.prepare("work", start)?)?;
@@ -361,7 +361,7 @@ mod tests {
         let app = app()?;
         let root = tempfile::tempdir()?;
         let mut db = Ledger::open(root.path(), true)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let mut session = db.start(
             "lost",
@@ -390,8 +390,8 @@ mod tests {
     fn prune_checks_every_attempt_and_retries_after_interrupted_cleanup() -> Result<()> {
         let app = app()?;
         let root = tempfile::tempdir()?;
-        let dir = root.path().join(ATTEMPTS);
         let mut db = Ledger::open(root.path(), true)?;
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let request = app.start_workflow("revision", "old", "two", json!("secret"))?;
         let mut session = db.start("old", request.clone())?;
@@ -469,7 +469,7 @@ mod tests {
         let frame = db.begin_attempt(&mut session, 1)?;
         assert!(db.prune(3, false).is_err());
         db.abandon(&mut session, 2)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let evidence = leftover(&dir, &frame)?;
         db.enqueue("ready", request("ready")?)?;
@@ -555,7 +555,7 @@ mod tests {
         for name in ["pruned_runs", "writers", "cancellations"] {
             assert!(!db.0.table_exists(Some("main"), name)?);
         }
-        assert!(!path.join(ATTEMPTS).exists());
+        assert!(!attempts_directory(&path, "effects")?.exists());
         Ok(())
     }
 }

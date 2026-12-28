@@ -206,7 +206,7 @@ impl Supervisor for Unit {
     fn kickstart(&self, files: &Files, job: &Job) -> Result<()> {
         self.0.kickstart(files, job)
     }
-    fn legacy(&self, _: &Path) -> Result<String> {
+    fn legacy(&self, _: &Files, _: &Path) -> Result<String> {
         Ok(self.1.legacy.borrow().clone())
     }
 }

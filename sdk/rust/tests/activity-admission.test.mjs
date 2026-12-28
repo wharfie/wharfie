@@ -66,7 +66,7 @@ test('an immediate activity can opt out before run or submit opens the ledger', 
   const run = direct('run', 'greet-durably', { name: 'Ada' });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(JSON.parse(run.stdout).output.message, 'Hello, Ada!');
-  const ledger = join(root, 'rust-demo', 'app-mcp-greetings.sqlite3');
+  const ledger = join(root, 'wharfie', 'app-mcp-greetings.sqlite3');
   const before = readFileSync(ledger);
   rejectBoth();
   assert.deepEqual(readFileSync(ledger), before);

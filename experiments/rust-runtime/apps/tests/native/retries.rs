@@ -144,7 +144,7 @@ fn a_restarted_service_completes_a_coalesced_schedule_and_moves_on() -> Result<(
     // RUNNING is published before the service finishes binding its triggers.
     wait(|| Ok(app.call(&["trigger-status"])?["schedules"][0]["scheduleId"] == "daily"))?;
     first.crash()?;
-    let store = Connection::open(app.path("rust-demo/app-repeatable.sqlite3"))?;
+    let store = Connection::open(app.path("wharfie/app-repeatable.sqlite3"))?;
     store.execute(
         "UPDATE schedule_cursors SET boundary_ms=boundary_ms-?1, horizon_ms=horizon_ms-?1,
              observed_ms=observed_ms-?1",
@@ -341,7 +341,7 @@ fn a_refused_direct_start_retains_nothing() -> Result<()> {
         let stderr = String::from_utf8(refused.stderr)?;
         assert!(stderr.contains(reason), "{stderr}");
     }
-    assert!(!app.path("rust-demo").exists());
+    assert!(!app.path("wharfie").exists());
 
     let input = json!({"name": "a"}).to_string();
     let run = ["run", "--name", "page", "--workflow", "publish"];

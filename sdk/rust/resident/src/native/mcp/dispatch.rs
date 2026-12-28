@@ -11,6 +11,7 @@ use super::{
     schema::{Tool, reserved},
 };
 use crate::{
+    Host,
     ledger::{self, Event, Ledger, McpCaller, Phase, Run, Step},
     transcript, warning,
 };
@@ -201,7 +202,7 @@ impl Session<'_> {
                 let Some(key) = call_id() else {
                     return failure(NO_ID);
                 };
-                activity_reply(tool, invoke(self.host, &caller, id, args, &key, cancelled))
+                activity_reply(tool, invoke(self, &caller, id, args, &key, cancelled))
             }
             Target::Workflow(id) => {
                 let Some(key) = call_id() else {
@@ -241,13 +242,14 @@ impl Session<'_> {
 }
 
 fn invoke(
-    host: &Native,
+    session: &Session<'_>,
     caller: &McpCaller,
     id: &str,
     args: Value,
     key: &str,
     cancelled: &AtomicBool,
 ) -> Result<Event> {
+    let host = session.host;
     let start = json!({
         "protocol":"wharfie.activity", "protocolVersion":1, "type":"start",
         "revisionId":host.revision_id, "activityId":id, "runId":key,
@@ -269,7 +271,7 @@ fn invoke(
         &transcript,
         "activity",
         &host.manifest.environment().settings()?,
-        host.tools.server_environment()?,
+        host.tools.server_environment(session.root.as_deref())?,
     )?;
     command.stderr(std::process::Stdio::null());
     let mut child = host.program.spawn(&mut command, file)?;
@@ -464,7 +466,7 @@ mod tests {
 
         // It is replaced while an admission waits for another writer.
         let identity = crate::Host::identity(&host);
-        let db = directory.path().join("data/rust-demo/app-replaced.sqlite3");
+        let db = directory.path().join("data/wharfie/app-replaced.sqlite3");
         let writer = rusqlite::Connection::open(db)?;
         writer.execute_batch("BEGIN IMMEDIATE")?;
         std::thread::scope(|scope| -> Result<()> {
@@ -564,6 +566,7 @@ mod tests {
         let session = Session {
             host: &host,
             handlers: app.mcp_tools(),
+            root: None,
             admission: Mutex::new(()),
         };
         let tool = &host.manifest.mcp().unwrap().tools["read"];

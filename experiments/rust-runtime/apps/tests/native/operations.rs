@@ -103,7 +103,7 @@ fn copy_program(source: &str, destination: &Path) -> Result<()> {
 }
 
 fn db_user_version(root: &Path) -> Result<i64> {
-    let db = rusqlite::Connection::open(root.join("rust-demo/app-typed-workflows.sqlite3"))?;
+    let db = rusqlite::Connection::open(root.join("wharfie/app-typed-workflows.sqlite3"))?;
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
@@ -115,7 +115,7 @@ fn prune_previews_then_removes_an_old_revision_without_reopening_its_name() -> R
     let preview = ["prune", "--dry-run", "--older-than", "30d", "--json"];
     let apply = ["prune", "--older-than", "30d"];
     v1.refused(&preview)?;
-    assert!(!app.path("rust-demo").exists());
+    assert!(!app.path("wharfie").exists());
     let request = [
         "run",
         "--name",
@@ -127,7 +127,7 @@ fn prune_previews_then_removes_an_old_revision_without_reopening_its_name() -> R
     ];
     let first = v1.call(&request)?;
     assert_eq!(v1.call(&preview)?["eligible"], 0);
-    rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?
+    rusqlite::Connection::open(app.path("wharfie/app-typed-workflows.sqlite3"))?
         .execute("UPDATE events SET observed_ms=1 WHERE name='old'", [])?;
     v1.call(&["admission", "pause", "--if-version", "0"])?;
     v2.call(&[
@@ -818,7 +818,7 @@ fn redacted_status_list_and_doctor_cover_pagination_filtering_health_and_redacti
     assert_eq!(absent_doc["healthy"], false);
     assert_eq!(absent_doc["issues"], json!(["missing-store"]));
     assert!(
-        !app.path("rust-demo").exists(),
+        !app.path("wharfie").exists(),
         "read-only commands must never create a store"
     );
 
@@ -1024,7 +1024,7 @@ fn redacted_status_list_and_doctor_cover_pagination_filtering_health_and_redacti
     );
 
     // 7. Doctor exits 1 (with empty stdout) on corrupt SQLite database.
-    let db_path = app.path("rust-demo/app-typed-workflows.sqlite3");
+    let db_path = app.path("wharfie/app-typed-workflows.sqlite3");
     let mut bytes = fs::read(&db_path)?;
     for byte in bytes.iter_mut().take(100) {
         *byte ^= 0xaa;
@@ -1063,7 +1063,7 @@ fn redacted_status_list_and_doctor_cover_pagination_filtering_health_and_redacti
     // Bind a missing destination DB row to verify `destination-error` detection.
     {
         let conn =
-            rusqlite::Connection::open(diag_box.path("rust-demo/app-typed-workflows.sqlite3"))?;
+            rusqlite::Connection::open(diag_box.path("wharfie/app-typed-workflows.sqlite3"))?;
         conn.execute("INSERT INTO destination VALUES (1, 'deadbeef')", [])?;
     }
     let (code, diag_doc) = diag_v1.doctor(&[])?;
@@ -1573,7 +1573,7 @@ fn revision_handoff_and_backup_preserve_service_epoch_and_managed_writes() -> Re
     let r1 = r1_done["revisionId"].as_str().unwrap().to_owned();
     let r1_epoch = r1_done["epoch"].as_i64().unwrap();
     app.drain(service, &r1_epoch.to_string())?;
-    let state_path = app.path("rust-demo/state-typed-workflows.sqlite3");
+    let state_path = app.path("wharfie/state-typed-workflows.sqlite3");
     let original: (String, String) = rusqlite::Connection::open(&state_path)?.query_row(
         "SELECT destination_id, decision FROM decisions",
         [],
@@ -1646,7 +1646,7 @@ fn revision_handoff_and_backup_preserve_service_epoch_and_managed_writes() -> Re
 
     // Confirm restored state-typed-workflows.sqlite3 contains exact entries and decisions.
     let restored_state =
-        rusqlite::Connection::open(restored_root.join("rust-demo/state-typed-workflows.sqlite3"))?;
+        rusqlite::Connection::open(restored_root.join("wharfie/state-typed-workflows.sqlite3"))?;
     let entry_val: String = restored_state.query_row(
         "SELECT value FROM entries WHERE key='invoice-42'",
         [],
@@ -1673,7 +1673,7 @@ fn revision_handoff_and_backup_preserve_service_epoch_and_managed_writes() -> Re
         "null",
     ])?;
     fs::write(
-        stray_box.path("rust-demo/state-typed-workflows.sqlite3"),
+        stray_box.path("wharfie/state-typed-workflows.sqlite3"),
         b"orphan",
     )?;
     let (code, stray_doc) = stray_v1.doctor(&[])?;
@@ -1707,7 +1707,7 @@ fn a_long_inspection_delays_a_live_worker_without_losing_its_attempt() -> Result
     app.start("work", "gated", gate.input("once"))?;
     let mut worker = app.worker(&[])?;
     gate.entered(1)?;
-    let reader = rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?;
+    let reader = rusqlite::Connection::open(app.path("wharfie/app-typed-workflows.sqlite3"))?;
     reader.execute_batch("BEGIN; SELECT * FROM authority;")?;
     gate.release()?;
     thread::sleep(Duration::from_secs(7));
@@ -1735,7 +1735,7 @@ fn an_interrupted_binding_blocks_neither_handoff_nor_backup() -> Result<()> {
         "--input",
         "null",
     ])?;
-    let control = rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?;
+    let control = rusqlite::Connection::open(app.path("wharfie/app-typed-workflows.sqlite3"))?;
     control.execute_batch(
         "CREATE TRIGGER lose_binding BEFORE INSERT ON destination
          BEGIN SELECT RAISE(ABORT, 'lost binding'); END;",
@@ -1748,7 +1748,7 @@ fn an_interrupted_binding_blocks_neither_handoff_nor_backup() -> Result<()> {
     app.until("seed", "COMPLETED")?;
     app.drain(worker, "1")?;
     control.execute_batch("DROP TRIGGER lose_binding")?;
-    let state = app.path("rust-demo/state-typed-workflows.sqlite3");
+    let state = app.path("wharfie/state-typed-workflows.sqlite3");
     assert!(state.exists(), "the interruption left no store behind");
 
     let file = app.path("decision.json");

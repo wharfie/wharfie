@@ -323,7 +323,7 @@ fn a_removed_key_only_starts_over_explicitly_and_once() -> Result<()> {
     let root = tempfile::tempdir()?;
     let a = revision(root.path(), "a", &reader())?;
     refused(a.replace("page:42", 1, recurring()), &["use put"]);
-    assert!(!root.path().join("rust-demo").exists());
+    assert!(!root.path().join("wharfie").exists());
     let first = a.put("page:42", recurring())?;
     assert_eq!(first.generation, 1);
     refused(a.replace("page:42", 1, recurring()), &["remove this job"]);

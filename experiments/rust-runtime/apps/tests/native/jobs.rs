@@ -165,7 +165,7 @@ fn a_recurring_read_goes_on_in_the_next_release_and_after_rollback() -> Result<(
 
     // Let the hour pass. The next worker catches up once, with its own code.
     let run = |app: &Sandbox, occurrence: u32| -> Result<Value> {
-        let store = rusqlite::Connection::open(app.path("rust-demo/app-writers.sqlite3"))?;
+        let store = rusqlite::Connection::open(app.path("wharfie/app-writers.sqlite3"))?;
         for (table, column) in [("events", "observed_ms"), ("runtime_jobs", "due_ms")] {
             store.execute(
                 &format!("UPDATE {table} SET {column}={column}-3600000 WHERE {column} IS NOT NULL"),

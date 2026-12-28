@@ -60,7 +60,7 @@ fn offline(_: &str, _: &mut dyn Write) -> Result<()> {
 }
 
 fn base(root: &Path) -> PathBuf {
-    root.join("rust-demo/tools/app/vendor")
+    root.join("wharfie/tools/app/vendor")
 }
 
 fn chmod(path: &Path, mode: u32) -> Result<()> {
@@ -338,13 +338,13 @@ fn anything_unexpected_in_place_of_a_tool_is_refused_and_kept() -> Result<()> {
         Ok(symlink(root.join("moved"), version.join("vendor"))?)
     })?;
     for level in [
-        "rust-demo",
-        "rust-demo/tools",
-        "rust-demo/tools/app",
-        "rust-demo/tools/app/vendor",
-        "rust-demo/tools/app/vendor/versions",
-        "rust-demo/tools/app/vendor/versions/1.0.0",
-        "rust-demo/tools/app/vendor/home",
+        "wharfie",
+        "wharfie/tools",
+        "wharfie/tools/app",
+        "wharfie/tools/app/vendor",
+        "wharfie/tools/app/vendor/versions",
+        "wharfie/tools/app/vendor/versions/1.0.0",
+        "wharfie/tools/app/vendor/home",
     ] {
         case(&|root, _| {
             fs::rename(root.join(level), root.join("moved"))?;
@@ -359,7 +359,7 @@ fn anything_unexpected_in_place_of_a_tool_is_refused_and_kept() -> Result<()> {
 fn a_status_check_is_bounded_and_sees_only_its_own_home() -> Result<()> {
     let root = tempfile::tempdir()?;
     let check = |text: &str, patience| -> Result<ToolStatus> {
-        let _ = fs::remove_dir_all(root.path().join("rust-demo"));
+        let _ = fs::remove_dir_all(root.path().join("wharfie"));
         let tool = installed(root.path(), text)?;
         Ok(tool.probe_all(root.path(), Some(patience))[0].status)
     };

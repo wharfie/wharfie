@@ -80,7 +80,7 @@ fn cli_misses_and_invalid_keys_never_create_or_pin_a_store() -> Result<()> {
     std::fs::create_dir(&path)?;
     assert!(jobs.get("unknown")?.is_none());
     assert!(jobs.remove("unknown")?.is_none());
-    assert!(!path.join("rust-demo").exists());
+    assert_eq!(std::fs::read_dir(&path)?.count(), 0);
 
     // The first real admission, from a different revision, owns the store.
     let mut other = client(&path)?;
@@ -179,7 +179,7 @@ fn immediate_only_job_rejection_precedes_any_durable_binding() -> Result<()> {
         );
         assert!(!format!("{error:#}").contains("private"));
     }
-    assert!(!root.path().join("rust-demo").exists());
+    assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
     Ok(())
 }
 
@@ -197,7 +197,7 @@ fn a_step_only_activity_binds_no_job_or_direct_run_but_runs_in_its_workflow() ->
     }
     let start = Start::Activity("step".into(), json!("private-input"));
     assert!(jobs.host.prepare("private-name", start).is_err());
-    assert!(!root.path().join("rust-demo").exists());
+    assert!(!root.path().join("wharfie").exists());
     let request = || {
         let start = Start::Workflow("check".into(), Value::Null);
         jobs.host.prepare("run", start)
@@ -392,7 +392,7 @@ fn admission_is_strict_and_only_readers_can_repeat() -> Result<()> {
             .put("page:42", Job::new("read", Value::Null).retry(2, 1))
             .is_err()
     );
-    assert!(!root.path().join("rust-demo").exists());
+    assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
     let job = Job::new("put", Value::Null).at(0);
     let put = jobs.put("page:42", job.clone())?;
     let mut db = jobs.ledger()?;

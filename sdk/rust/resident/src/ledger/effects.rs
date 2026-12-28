@@ -381,7 +381,7 @@ fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Resul
                 .is_err()
         );
     }
-    assert!(!root.path().join("rust-demo/state-effects.sqlite3").exists());
+    assert!(!root.path().join("wharfie/state-effects.sqlite3").exists());
     // The guest may have emitted a valid request before noticing a cancel.
     // A stale in-memory session must see the operator's committed decision.
     let cancelled = tempfile::tempdir()?;
@@ -398,7 +398,7 @@ fn both_effect_boundaries_are_fenced_and_closure_blocks_late_delivery() -> Resul
     assert!(
         !cancelled
             .path()
-            .join("rust-demo/state-effects.sqlite3")
+            .join("wharfie/state-effects.sqlite3")
             .exists()
     );
 

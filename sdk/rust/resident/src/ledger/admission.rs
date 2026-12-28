@@ -1106,7 +1106,7 @@ mod tests {
         db.release_worker(epoch)?;
 
         // Stray unbound destination makes handoff fail -> every readiness surface must report false.
-        let stray = root.path().join("rust-demo/state-ops-ready.sqlite3");
+        let stray = root.path().join("wharfie/state-ops-ready.sqlite3");
         std::fs::write(&stray, b"stray")?;
         let paused = db.pause_admission(0)?;
         assert_eq!(paused["quiescence"]["readyForHandoff"], false);

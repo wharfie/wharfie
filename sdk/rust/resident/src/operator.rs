@@ -1,4 +1,5 @@
 use crate::{
+    data_root,
     host::{Host, Runner, Start},
     ledger::{self, Event, Ledger, Phase, Resolution, Run, Session, Step},
     now_ms, scheduler, warning,
@@ -6,8 +7,7 @@ use crate::{
 use anyhow::{Context, Error, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    env,
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
     thread,
     time::{Duration, Instant},
@@ -55,7 +55,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie retire-unknown --name NAME --decision-file PATH --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript
 
 With --result-only, run writes one JSON value to stdout on completion and nothing on failure.
-Set WHARFIE_DATA_ROOT to a private directory for durable commands.";
+Set WHARFIE_DATA_ROOT to a private directory for durable commands, unless this app has a default.";
 
 /// Own one foreground run until it stops.
 pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Result<()> {
@@ -193,8 +193,8 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     {
         return crate::ops::check_environment(host, options);
     }
-    let root = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context(USAGE)?);
-    ensure!(!root.as_os_str().is_empty(), "{USAGE}");
+    ensure!(!args.is_empty(), "{USAGE}");
+    let root = data_root::resolve(|| host.default_data_root())?;
     ledger::identify(host.identity());
     if let Some(code) = crate::ops::try_dispatch(host, &root, args)? {
         return Ok(code);

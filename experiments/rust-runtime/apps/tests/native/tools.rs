@@ -15,7 +15,7 @@ use std::{
 };
 
 const APP: &str = env!("CARGO_BIN_EXE_external-tools");
-const BASE: &str = "rust-demo/tools/external-tools/test-vendor";
+const BASE: &str = "wharfie/tools/external-tools/test-vendor";
 const ASK: &[&str] = &[
     "run",
     "--name",
@@ -122,7 +122,7 @@ fn a_login_stays_in_a_private_home_that_every_role_shares() -> Result<()> {
     app.refused(&["tools", "login", "test-vendor"], "is not installed")?;
     app.refused(&["tools", "login", "other"], "unknown tool other")?;
     app.refused(&["tools", "remove"], "wharfie tools login NAME")?;
-    assert!(!app.0.path("rust-demo").exists());
+    assert!(!app.0.path("wharfie").exists());
     let help = String::from_utf8(app.output(&["--help"])?.stdout)?;
     assert!(help.contains("<app> wharfie tools install\n"));
 
@@ -184,7 +184,7 @@ fn a_login_stays_in_a_private_home_that_every_role_shares() -> Result<()> {
     ])?;
     for file in [
         &archive,
-        &app.0.path("rust-demo/app-external-tools.sqlite3"),
+        &app.0.path("wharfie/app-external-tools.sqlite3"),
     ] {
         assert!(!String::from_utf8_lossy(&fs::read(file)?).contains("sentinel"));
     }
@@ -197,8 +197,8 @@ fn a_login_stays_in_a_private_home_that_every_role_shares() -> Result<()> {
         .env("WHARFIE_DATA_ROOT", &root)
         .output()?;
     assert!(restored.status.success(), "{restored:?}");
-    assert!(root.join("rust-demo").is_dir());
-    assert!(!root.join("rust-demo/tools").exists());
+    assert!(root.join("wharfie").is_dir());
+    assert!(!root.join("wharfie/tools").exists());
     Ok(())
 }
 

@@ -134,7 +134,7 @@ fn invalid_limits_are_refused_and_no_limit_changes_nothing() -> Result<()> {
             .to_string();
         assert!(error.contains("invalid job timeout"), "{error}");
     }
-    assert!(!root.path().join("rust-demo").exists());
+    assert!(!root.path().join("wharfie").exists());
     jobs.put("longest", job.clone().at(1 << 52).timeout(1 << 52))?;
     jobs.put("page:42", job)?;
     let mut db = jobs.ledger()?;

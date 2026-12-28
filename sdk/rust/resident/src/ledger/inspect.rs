@@ -5,6 +5,7 @@ use super::{
     admission::{AdmissionSnapshot, AuthoritySnapshot, read_admission, read_authority},
     check_schema_version, destination,
     jobs::{self, Successor},
+    layout::{ATTEMPTS, Layout},
     load_for_app,
     triggers::handoff,
 };
@@ -430,7 +431,8 @@ pub(crate) fn existing_database_path(root: &Path, app_id: &str) -> Result<Option
     } else {
         ensure!(root_meta.is_dir(), "WHARFIE_DATA_ROOT must be a directory");
     }
-    let dir = root.canonicalize()?.join("rust-demo");
+    let root = root.canonicalize()?;
+    let dir = Layout::find(&root, app_id)?.directory(&root);
     let dir_meta = match fs::symlink_metadata(&dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -439,10 +441,6 @@ pub(crate) fn existing_database_path(root: &Path, app_id: &str) -> Result<Option
     ensure!(
         !dir_meta.is_symlink() && dir_meta.is_dir(),
         "corrupt store directory in WHARFIE_DATA_ROOT"
-    );
-    ensure!(
-        !dir.join("control.sqlite3").try_exists()?,
-        "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
     );
     let db_path = dir.join(format!("app-{app_id}.sqlite3"));
     let db_meta = match fs::symlink_metadata(&db_path) {
@@ -552,12 +550,11 @@ pub(crate) fn check_destination_status(
     Ok((status, true))
 }
 
-fn count_attempt_entries(root: &Path) -> (usize, usize) {
-    let Ok(canonical) = root.canonicalize() else {
-        return (0, 0);
-    };
-    let dir = canonical.join("rust-demo/attempts");
-    let Ok(entries) = fs::read_dir(dir) else {
+fn count_attempt_entries(control: &Connection) -> (usize, usize) {
+    let directory = control
+        .path()
+        .map(|path| Path::new(path).with_file_name(ATTEMPTS));
+    let Some(Ok(entries)) = directory.map(fs::read_dir) else {
         return (0, 0);
     };
     let mut transcripts = 0usize;
@@ -876,7 +873,7 @@ pub fn doctor(
     let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms, next)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
     let schedule_ok = handoff::progress(&tx, &identity.app_id, &authority.revision).is_ok();
-    let (attempt_transcripts, attempt_other) = count_attempt_entries(root);
+    let (attempt_transcripts, attempt_other) = count_attempt_entries(&tx);
 
     if destination_status == "error" {
         issues.push("destination-error");

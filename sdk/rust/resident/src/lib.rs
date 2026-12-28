@@ -26,9 +26,12 @@
 //!
 //! Set `WHARFIE_DATA_ROOT` to a private directory. Run the executable with
 //! `wharfie run --name first --activity reserve --input '"order-42"'` to
-//! reserve the key, or `wharfie --help` for all operator commands.
+//! reserve the key, or `wharfie --help` for all operator commands. Use
+//! [`Resident`] instead of [`run`] to give the application a data root of its
+//! own or to change the defaults of an operator command.
 mod backup;
 pub mod calendar;
+mod data_root;
 mod environment;
 mod host;
 pub mod ledger;
@@ -48,7 +51,7 @@ pub use host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start};
 pub use ledger::jobs::{Job, JobStatus};
 #[cfg(feature = "mcp")]
 pub use native::RunningProgram;
-pub use native::{Jobs, Tool, ToolHealth, ToolStatus, run};
+pub use native::{Jobs, Resident, Tool, ToolHealth, ToolStatus, run};
 pub use operator::{drive, operate};
 pub use triggers::{Schedule, Triggers, Webhook};
 

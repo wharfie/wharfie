@@ -17,7 +17,6 @@ pub(super) use schema::{Target, Tools};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    env,
     io::{self, BufRead, Read},
     panic::{self, AssertUnwindSafe},
     path::{PathBuf, absolute},
@@ -308,7 +307,22 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
             }
         }));
     }
-    let root = env::var_os("WHARFIE_DATA_ROOT").filter(|root| !root.is_empty());
+    // Resolve once, before any handler can change the working directory.
+    // A missing root only disables calls that actually need a store.
+    let needs_root = !host.tools.is_empty() || tools.tools.values().any(|tool| {
+        tool.jobs || matches!(tool.target, Target::Workflow(_))
+    });
+    let root = if needs_root {
+        match crate::data_root::resolve(|| host.default_data_root()) {
+            Ok(root) => Some(root),
+            Err(error) => {
+                warning::warn(format_args!("MCP data root: {error:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let session = Session {
         host,
         handlers,

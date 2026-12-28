@@ -301,7 +301,7 @@ fn the_unit_pins_the_executable_revision_before_opening_a_store() -> Result<()> 
             .1
             .contains("mismatch")
     );
-    assert!(!app.path("rust-demo").exists());
+    assert!(!app.path("wharfie").exists());
     Ok(())
 }
 
