@@ -75,10 +75,11 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
         .collect::<Result<Vec<_>>>()
         .and_then(|args| {
             let host = Native::open(&app, manifest)?;
+            host.manifest.check_mcp_tools(app.mcp_tools().names())?;
             #[cfg(feature = "mcp")]
             if let [cmd] = args.as_slice() {
                 if cmd == "mcp" {
-                    return mcp::serve(&host);
+                    return mcp::serve(&host, app.mcp_tools());
                 }
                 if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some()
                 {

@@ -49,7 +49,7 @@ test('the Node-free resident serves only declared tools and commits work before 
     const { tools } = await client.listTools();
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      ['hello', 'queue-hello'],
+      ['counted-hello', 'hello', 'queue-hello'],
     );
     assert.deepEqual(Object.keys(tools[0]).sort(), [
       'description',
@@ -57,6 +57,7 @@ test('the Node-free resident serves only declared tools and commits work before 
       'name',
     ]);
     assert.deepEqual(tools[0].inputSchema.required, ['name']);
+    assert.deepEqual(tools[0].inputSchema, tools[1].inputSchema);
     for (const name of ['greet', 'save-greeting', 'logs', 'constructor']) {
       await assert.rejects(call(name, {}), { code: -32602 });
     }
@@ -98,7 +99,7 @@ test('the Node-free resident serves only declared tools and commits work before 
       _meta: french,
     });
     assert.deepEqual(localized.structuredContent, { message: 'Bonjour, Ada!' });
-    for (const name of ['hello', 'queue-hello']) {
+    for (const name of ['counted-hello', 'hello', 'queue-hello']) {
       await assert.rejects(
         client.callTool({
           name,
@@ -322,6 +323,105 @@ function stdio(t, withLedger = false) {
     tmp,
   };
 }
+
+test('only the opted-in handler shares state across calls and protocol versions', async (t) => {
+  const { child, closed, read, send, initialize, root } = stdio(t, true);
+  const name = 'counted-hello';
+  const args = { name: 'Ada' };
+  send('tools/call', 2, {
+    name,
+    arguments: args,
+    _meta: {
+      ...meta,
+      mcpTool: 'forged',
+      'com.example/locale': 'fr',
+      'com.example/ignored': 'x'.repeat(5000),
+    },
+  });
+  const { result } = await read();
+  assert.equal(result.resultType, 'complete');
+  assert.deepEqual(result.structuredContent, {
+    message: 'Bonjour, Ada!',
+    number: 1,
+    otherActive: 0,
+  });
+  await initialize('2025-11-25');
+  for (const [input, message] of [
+    [{ name: 'Private', extra: true }, /additional properties/],
+    [{ name: ' ' }, /^Please provide a name with non-space characters\.$/],
+    [{ name: 'Private\nName' }, /^Tool failed\.$/],
+  ]) {
+    send('tools/call', 3, { name, arguments: input });
+    const { result } = await read();
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+    assert.doesNotMatch(JSON.stringify(result), /Private|invalid-|blank/);
+  }
+  send('tools/call', 4, { name: 'hello', arguments: args });
+  assert.deepEqual((await read()).result.structuredContent, {
+    message: 'Hello, Ada!',
+  });
+  send('tools/call', 5, { name, arguments: args });
+  const legacy = (await read()).result;
+  assert.equal(legacy.resultType, undefined);
+  assert.deepEqual(legacy.structuredContent, {
+    message: 'Hello, Ada!',
+    number: 2,
+    otherActive: 0,
+  });
+  assert.equal(existsSync(root), false);
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null]);
+
+  const fresh = stdio(t);
+  fresh.send('tools/call', 1, { name, arguments: args, _meta: meta });
+  assert.equal((await fresh.read()).result.structuredContent.number, 1);
+  fresh.child.stdin.end();
+  assert.deepEqual(await fresh.closed, [0, null]);
+});
+
+test('shared and isolated calls compete for eight slots and observe cancellation and EOF', async (t) => {
+  const { child, closed, lines, read, send, initialize, waitForAttempts, tmp } =
+    stdio(t);
+  const name = 'counted-hello';
+  const waiting = { ...slow, name };
+  let id = 100;
+  // Observe the live handler count rather than guessing when threads start.
+  const waitForActive = async (count) => {
+    const end = Date.now() + 10_000;
+    for (;;) {
+      send('tools/call', ++id, { name, arguments: { name: 'Ada' } });
+      const reply = await read();
+      assert.equal(reply.id, id);
+      if (reply.error) {
+        assert.equal(reply.error.code, -32000);
+      } else if (reply.result.structuredContent.otherActive === count) {
+        return;
+      }
+      assert.ok(Date.now() < end);
+      await delay(25);
+    }
+  };
+  send('tools/call', '2', { ...waiting, _meta: meta });
+  await initialize('2025-11-25');
+  await waitForActive(1);
+  assert.deepEqual(readdirSync(tmp), []);
+  send('tools/call', 2, slow);
+  await waitForAttempts(1);
+  for (let i = 3; i <= 8; i++) send('tools/call', i, waiting);
+  send('tools/call', 9, { name: 'hello', arguments: { name: 'Ada' } });
+  const busy = await read();
+  assert.equal(busy.id, 9);
+  assert.equal(busy.error.code, -32000);
+  send('notifications/cancelled', undefined, { requestId: '2' });
+  await waitForActive(6);
+  assert.equal(readdirSync(tmp).length, 1);
+  child.stdin.end();
+  await once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+  assert.deepEqual(await closed, [0, null]);
+  assert.equal((await lines.next()).done, true);
+  assert.deepEqual(readdirSync(tmp), []);
+});
 
 test('each stateless request carries its own version and capabilities', async (t) => {
   const { child, closed, read, send } = stdio(t, true);

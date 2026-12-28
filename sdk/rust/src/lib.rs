@@ -44,6 +44,7 @@
 mod context;
 mod finite;
 mod json;
+mod mcp;
 mod protocol;
 mod wire;
 
@@ -61,12 +62,14 @@ use serde_json::Value;
 pub use context::{
     ActivityError, Context, Effects, Interruption, Invocation, LogLevel, PutIfAbsentResult,
 };
+pub use mcp::McpContext;
 use protocol::Outcome;
 
 /// What a host written in Rust shares with this crate. Not a stable API.
 #[doc(hidden)]
 pub mod host {
     pub use crate::json::{MAX_BYTES, decode, encode};
+    pub use crate::mcp::{McpOutcome, McpTools};
     pub use crate::protocol::logical_id;
 
     /// Selects a role other than the CLI.
@@ -99,6 +102,7 @@ pub struct App {
     cli: Option<Cli>,
     mapper: Option<Mapper>,
     activities: HashMap<String, Registered>,
+    mcp_tools: mcp::McpTools,
 }
 
 impl App {

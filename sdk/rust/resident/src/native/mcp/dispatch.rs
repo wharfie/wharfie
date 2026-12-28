@@ -23,10 +23,16 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use wharfie_app::host::encode;
+use wharfie_app::host::{McpOutcome, encode};
 
 fn failure(message: &str) -> Value {
     result(json!({"isError":true, "content":[{"type":"text","text":message}]}))
+}
+
+fn call_id() -> Option<String> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    Some(format!("mcp-{:032x}", u128::from_be_bytes(nonce)))
 }
 
 // Formatting the validator's error directly can quote private input. Use
@@ -76,6 +82,20 @@ fn activity_reply(tool: &Tool, outcome: Result<Event>) -> Value {
     failure(message.map_or("Activity failed.", String::as_str))
 }
 
+fn in_process_reply(tool: &Tool, outcome: McpOutcome) -> Value {
+    let message = match outcome {
+        McpOutcome::Completed(mut value) => {
+            if ledger::normalize_payload(&mut value).is_ok() && encode(&value).is_some() {
+                return success(value);
+            }
+            None
+        }
+        McpOutcome::Failed(code) => tool.public_errors.get(&code),
+        McpOutcome::Invalid => None,
+    };
+    failure(message.map_or("Tool failed.", String::as_str))
+}
+
 // Project a freshly committed start into the same schema-v1 receipt as
 // durable-operation-receipt.js. The Rust operator calls the key a run name.
 fn receipt(run: &Run) -> Result<Value> {
@@ -109,6 +129,9 @@ impl Session<'_> {
         mut params: Value,
         cancelled: &AtomicBool,
     ) -> Value {
+        if cancelled.load(Ordering::Acquire) {
+            return failure("Tool failed.");
+        }
         let mut args = params
             .get_mut("arguments")
             .map(Value::take)
@@ -126,22 +149,33 @@ impl Session<'_> {
         let Ok(caller) = tool.caller(name, params.get("_meta")) else {
             return error(-32602, "Invalid or oversized caller metadata.");
         };
-        let mut nonce = [0; 16];
-        if getrandom::fill(&mut nonce).is_err() {
-            return failure("Could not allocate a call ID.");
+        if matches!(tool.target, Target::Activity(_) | Target::InProcess) {
+            if !encode(&args).is_some_and(|b| b.len() <= MAX_INPUT) {
+                return failure(INVALID);
+            }
+            if let Err(error) = tool.validator.validate(&args) {
+                return invalid_arguments(&error);
+            }
         }
-        let key = format!("mcp-{:032x}", u128::from_be_bytes(nonce));
+        const NO_ID: &str = "Could not allocate a call ID.";
         match &tool.target {
+            Target::InProcess => {
+                let metadata = caller.metadata();
+                let outcome =
+                    self.handlers
+                        .call(name, args, metadata.as_object().unwrap(), cancelled);
+                in_process_reply(tool, outcome)
+            }
             Target::Activity(id) => {
-                if !encode(&args).is_some_and(|b| b.len() <= MAX_INPUT) {
-                    return failure(INVALID);
-                }
-                if let Err(error) = tool.validator.validate(&args) {
-                    return invalid_arguments(&error);
-                }
+                let Some(key) = call_id() else {
+                    return failure(NO_ID);
+                };
                 activity_reply(tool, invoke(self.host, &caller, id, args, &key, cancelled))
             }
             Target::Workflow(id) => {
+                let Some(key) = call_id() else {
+                    return failure(NO_ID);
+                };
                 let Ok(request) = self.host.manifest.workflow_request(
                     &self.host.revision_id,
                     &key,
@@ -257,6 +291,82 @@ fn activity_outcome(start: &Value, frames: Vec<Value>) -> Result<Event> {
 mod tests {
     use super::*;
     use crate::{Identity, native::manifest::Manifest, native::mcp::Tools};
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+    use wharfie_app::{ActivityError, App};
+
+    #[test]
+    fn shared_calls_validate_before_entry_and_only_return_exact_results() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            n: u8,
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let app = App::new().mcp_tool("lookup", move |input: Input, ctx| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ctx.checkpoint()?;
+            match input.n {
+                1 => Ok(Value::Object(ctx.caller_metadata().clone())),
+                2 => Err(ActivityError::new("absent", "private error")),
+                3 => Ok(json!({"large":"x".repeat(1024 * 1024)})),
+                _ => Ok(json!({"lossy":u64::MAX})),
+            }
+        });
+        assert_eq!(app.activities().count(), 0);
+        assert!(!app.has_managed_effects());
+        let manifest = json!({
+            "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"shared"},
+            "mcp":{"tools":{"lookup":{
+                "description":"Read", "inProcess":true,
+                "inputSchema":{"type":"object","properties":{"n":{"minimum":1}}},
+                "callerMetadata":["com.example/locale"], "publicErrors":{"absent":"Not found."}
+            }}}
+        });
+        let host = Native::open(&app, &manifest.to_string())?;
+        let session = Session {
+            host: &host,
+            handlers: app.mcp_tools(),
+            admission: Mutex::new(()),
+        };
+        let tool = &host.manifest.mcp().unwrap().tools["lookup"];
+        let cancelled = AtomicBool::new(false);
+        let mut deep = json!(1);
+        for _ in 0..65 {
+            deep = Value::Array(vec![deep]);
+        }
+        for extra in [deep.clone(), json!("x".repeat(MAX_INPUT))] {
+            let params = json!({"arguments":{"n":1,"extra":extra}});
+            assert_eq!(
+                session.call("lookup", tool, params, &cancelled),
+                failure("Invalid or oversized tool arguments.")
+            );
+        }
+        assert_eq!(
+            in_process_reply(tool, McpOutcome::Completed(deep)),
+            failure("Tool failed.")
+        );
+        let call = |n, locale: Value| {
+            let params = json!({"arguments":{"n":n},"_meta":{
+                "mcpTool":"forged", "com.example/other":"private", "com.example/locale":locale
+            }});
+            session.call("lookup", tool, params, &cancelled)
+        };
+        assert_eq!(call(0, json!("fr"))["result"]["isError"], true);
+        assert_eq!(call(256, json!("fr")), failure("Tool failed."));
+        assert_eq!(call(1, json!("x".repeat(4096)))["error"]["code"], -32602);
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(call(1, json!("fr")), failure("Tool failed."));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        cancelled.store(false, Ordering::Release);
+        assert_eq!(
+            call(1, json!("fr")),
+            success(json!({"mcpTool":"lookup","mcpClient":{"com.example/locale":"fr"}}))
+        );
+        assert_eq!(call(2, json!("fr")), failure("Not found."));
+        assert_eq!(call(3, json!("fr")), failure("Tool failed."));
+        assert_eq!(call(4, json!("fr")), failure("Tool failed."));
+        Ok(())
+    }
 
     #[test]
     fn only_a_verified_activity_failure_can_select_a_public_constant() -> Result<()> {

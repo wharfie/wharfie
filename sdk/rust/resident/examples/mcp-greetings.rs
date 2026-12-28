@@ -1,7 +1,12 @@
-//! A Node-free CLI and two opt-in local MCP tools.
+//! A Node-free CLI and three kinds of local MCP tool.
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::{process::ExitCode, thread, time::Duration};
+use serde_json::{Map, Value, json};
+use std::{
+    process::ExitCode,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Duration,
+};
 use wharfie_app::{ActivityError, App, Context, LogLevel};
 
 #[derive(Deserialize)]
@@ -19,6 +24,14 @@ fn greet(input: Input, ctx: &Context) -> Result<Value, ActivityError> {
         "Preparing a greeting",
         json!({"tool": ctx.caller_metadata().get("mcpTool")}),
     )?;
+    greeting(input, ctx.mcp_client_metadata(), || ctx.checkpoint())
+}
+
+fn greeting(
+    input: Input,
+    client: Option<&Map<String, Value>>,
+    checkpoint: impl Fn() -> Result<(), ActivityError>,
+) -> Result<Value, ActivityError> {
     if input.name.trim().is_empty() {
         return Err(ActivityError::new("invalid-name", "The name is blank."));
     }
@@ -33,12 +46,11 @@ fn greet(input: Input, ctx: &Context) -> Result<Value, ActivityError> {
     while remaining > 0 {
         let chunk = remaining.min(50);
         thread::sleep(Duration::from_millis(chunk));
-        ctx.checkpoint()?;
+        checkpoint()?;
         remaining -= chunk;
     }
     // Client metadata is a preference, never proof of identity.
-    let greeting = match ctx
-        .mcp_client_metadata()
+    let greeting = match client
         .and_then(|meta| meta.get("com.example/locale"))
         .and_then(Value::as_str)
     {
@@ -49,10 +61,22 @@ fn greet(input: Input, ctx: &Context) -> Result<Value, ActivityError> {
 }
 
 fn main() -> ExitCode {
+    // Keep only counts, never names, across calls to this server.
+    let completed = AtomicUsize::new(0);
+    let active = AtomicUsize::new(0);
     let app = App::new()
         .cli(|args| println!("Hello, {}!", args.join(" ".as_ref()).to_string_lossy()))
         .activity("greet-durably", greet)
-        .activity("greet", greet);
+        .activity("greet", greet)
+        .mcp_tool("counted-hello", move |input: Input, ctx| {
+            active.fetch_add(1, Ordering::Relaxed);
+            let result = greeting(input, ctx.mcp_client_metadata(), || ctx.checkpoint());
+            let others = active.fetch_sub(1, Ordering::Relaxed) - 1;
+            let mut result = result?;
+            result["number"] = json!(completed.fetch_add(1, Ordering::Relaxed) + 1);
+            result["otherActive"] = json!(others);
+            Ok::<_, ActivityError>(result)
+        });
     let schema = json!({
         "type": "object", "additionalProperties": false, "required": ["name"],
         "properties": {
@@ -73,6 +97,12 @@ fn main() -> ExitCode {
         "mcp": {"tools": {
             "hello": {
                 "description": "Return a greeting now.", "inputSchema": schema, "activity": "greet",
+                "publicErrors": {"invalid-name": "Please provide a name with non-space characters."},
+                "callerMetadata": ["com.example/locale"]
+            },
+            "counted-hello": {
+                "description": "Greet and count calls in this server.", "inputSchema": schema,
+                "inProcess": true,
                 "publicErrors": {"invalid-name": "Please provide a name with non-space characters."},
                 "callerMetadata": ["com.example/locale"]
             },

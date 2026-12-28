@@ -47,6 +47,7 @@ impl Tool {
 pub(crate) enum Target {
     Activity(String),
     Workflow(String),
+    InProcess,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +59,8 @@ struct Declaration {
     activity: Option<String>,
     #[serde(default, deserialize_with = "present")]
     workflow: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    in_process: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     public_errors: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -121,6 +124,7 @@ impl TryFrom<Value> for Tools {
                 input_schema,
                 activity,
                 workflow,
+                in_process,
                 public_errors,
                 caller_metadata,
             } = declaration;
@@ -128,14 +132,15 @@ impl TryFrom<Value> for Tools {
                 !description.is_empty() && description.trim() == description,
                 "tool {name}: expected a nonempty, trimmed description"
             );
-            let target = match (activity, workflow) {
-                (Some(id), None) if logical_id(&id) => Target::Activity(id),
-                (None, Some(id)) if logical_id(&id) => Target::Workflow(id),
-                _ => bail!("tool {name}: expected exactly one activity or workflow"),
+            let target = match (activity, workflow, in_process) {
+                (Some(id), None, None) if logical_id(&id) => Target::Activity(id),
+                (None, Some(id), None) if logical_id(&id) => Target::Workflow(id),
+                (None, None, Some(true)) => Target::InProcess,
+                _ => bail!("tool {name}: expected one activity, workflow or inProcess: true"),
             };
             if let Some(messages) = &public_errors {
                 ensure!(
-                    matches!(target, Target::Activity(_))
+                    matches!(target, Target::Activity(_) | Target::InProcess)
                         && (1..=32).contains(&messages.len())
                         && messages.iter().all(|(code, message)| {
                             logical_id(code)
@@ -143,7 +148,7 @@ impl TryFrom<Value> for Tools {
                                 && message.trim() == message
                                 && !message.contains(char::is_control)
                         }),
-                    "tool {name}: expected 1 to 32 publicErrors with constant messages on an activity"
+                    "tool {name}: expected 1 to 32 publicErrors with constant messages on an immediate tool"
                 );
             }
             ensure!(
