@@ -260,6 +260,22 @@ describe('wharfie ops run-now', () => {
         `This key already names ${runId} (RUNNING) for schedule waiting.\n`,
       );
 
+      // An unreadable decision is not proof that the request was refused.
+      first.child.kill('SIGSTOP');
+      try {
+        const held = await fixture.describe('waiting', 'click-1');
+        expect(held).toMatchObject({ code: 1, stdout: '' });
+        expect(held.stderr).toMatch(/holds the local control store.*same key/);
+        expect(held.stderr).not.toContain(fixture.configuration.controlPath);
+        expect(held.stderr).not.toContain('click-1');
+      } finally {
+        first.child.kill('SIGCONT');
+      }
+      expect(await fixture.runNow('waiting', 'click-1')).toMatchObject({
+        outcome: 'replayed',
+        runId,
+      });
+
       // An unrelated schedule completes while that one is still waiting.
       const quick = await fixture.runNow('quick', 'quick-1');
       expect(quick).toMatchObject({ outcome: 'created' });

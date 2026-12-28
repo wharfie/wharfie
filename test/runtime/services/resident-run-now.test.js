@@ -5,7 +5,6 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import { createScheduleControl } from '../../../src/core/lib/db/tables/schedule-control.js';
 import {
   joinRunNowRequest,
-  joinableRunFence,
   readRunNowRequest,
 } from '../../../src/core/lib/db/tables/schedule-run-now.js';
 import {
@@ -507,15 +506,15 @@ describe('request keys', () => {
     await expect(
       runNow(resident.main, binding, 'one', STARTED_AT),
     ).rejects.toThrow(/conflict|different/i);
-    expect(
-      await readRunNowDecision({
+    await expect(
+      readRunNowDecision({
         context: harness.context,
         ledger: harness.ledger,
         control: harness.control,
         binding,
         request: createRunNowRequest(binding, requestId),
       }),
-    ).toBeNull();
+    ).rejects.toThrow(/conflict/i);
   });
 });
 
@@ -1059,7 +1058,7 @@ describe('review regressions: same-transaction join fencing and stale takeover',
         owner: resident.owner,
         observedAt: 15 * MINUTE,
         runNowId,
-        runHead: joinableRunFence(run),
+        activeRun: run,
       }),
     ).rejects.toThrow(/cannot join/i);
 
@@ -1089,15 +1088,15 @@ describe('review regressions: same-transaction join fencing and stale takeover',
         owner: resident.owner,
         observedAt: 10 * MINUTE,
         runNowId,
-        runHead: joinableRunFence(run),
+        activeRun: run,
       }),
     ).rejects.toThrow(/Conditional|condition/i);
     expect(await harness.slot(10)).toBeNull();
   });
 
   test('joinOccurrence returns the durable retained occurrence on lost reply/replay', async () => {
-    const { harness, resident, binding } = await setup({
-      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' } },
+    const { harness, resident, binding, app } = await setup({
+      schedules: { [SCHEDULE_ID]: { cron: '10 * * * *' }, other: {} },
     });
     const created = await runNow(resident.main, binding, 'one', STARTED_AT);
     const run = await resident.ledger.getRun(String(created.runId));
@@ -1129,10 +1128,26 @@ describe('review regressions: same-transaction join fencing and stale takeover',
       cause,
       owner: resident.owner,
       runNowId,
-      runHead: joinableRunFence(run),
+      activeRun: run,
     };
     const earlier = 10 * MINUTE + 11;
     const later = 10 * MINUTE + 555;
+    const other = await runNow(
+      resident.main,
+      app.bindings.other,
+      'other',
+      STARTED_AT,
+    );
+    const otherRun = await resident.ledger.getRun(String(other.runId));
+    if (!otherRun) throw new Error('Expected another active run.');
+    await expect(
+      boundControl.joinOccurrence({
+        ...slot,
+        observedAt: earlier,
+        activeRun: otherRun,
+      }),
+    ).rejects.toThrow(/cannot join/i);
+    expect(await harness.slot(10)).toBeNull();
     harness.once('before', isCalendarWrite, async () => {
       await boundControl.joinOccurrence({ ...slot, observedAt: earlier });
     });
@@ -1145,6 +1160,43 @@ describe('review regressions: same-transaction join fencing and stale takeover',
 });
 
 describe('review regressions: tampered and partial run-now records', () => {
+  test.each(['deleted', 'lowered'])(
+    'a %s hold before the first due minute cannot release manual work',
+    async (damage) => {
+      const { harness, resident, binding } = await setup();
+      await runNow(resident.main, binding, 'held', STARTED_AT);
+      const cursor = await harness.rawCursor();
+      if (!cursor) throw new Error('Expected a cursor.');
+      const key = {
+        tableName: harness.context.tableName,
+        keyName: 'run_id',
+        keyValue: cursor.run_id,
+        sortKeyName: 'sort_key',
+        sortKeyValue: 'schedule-control/v1/run-now-hold',
+      };
+      const hold = await harness.context.db.get({
+        ...key,
+        consistentRead: true,
+      });
+      if (!hold) throw new Error('Expected a hold.');
+      if (damage === 'deleted') await harness.context.db.remove(key);
+      else
+        await harness.context.db.put({
+          tableName: key.tableName,
+          keyName: key.keyName,
+          sortKeyName: key.sortKeyName,
+          record: { ...hold, cursor_version: hold.cursor_version - 1 },
+        });
+      await expect(
+        runNow(resident.main, binding, 'new', STARTED_AT + 1),
+      ).rejects.toThrow(/hold record/i);
+      await expect(
+        resident.main.observe({ observedAt: 3 * MINUTE }),
+      ).rejects.toThrow(/hold record/i);
+      expect(await harness.runs()).toHaveLength(1);
+    },
+  );
+
   test('tampered or deleted run-now hold records are rejected instead of allowing a second run or double-join', async () => {
     const { harness, resident, binding } = await setup({
       schedules: { [SCHEDULE_ID]: { cron: '* * * * *' } },
@@ -1209,6 +1261,16 @@ describe('review regressions: tampered and partial run-now records', () => {
       consistentRead: true,
     });
     if (!joinedHold) throw new Error('Expected joined run-now hold record.');
+
+    await harness.context.db.put({
+      tableName: harness.context.tableName,
+      keyName: 'run_id',
+      sortKeyName: 'sort_key',
+      record: { ...joinedHold, cursor_version: joinedHold.cursor_version - 1 },
+    });
+    await expect(
+      resident.main.observe({ observedAt: 4 * MINUTE }),
+    ).rejects.toThrow(/hold record is invalid/i);
 
     // 3. Flipping joined true -> false must not allow minute 4 to double-join.
     await harness.context.db.put({
@@ -1341,7 +1403,7 @@ describe('review regressions: tampered and partial run-now records', () => {
         binding: app.bindings.other,
         request: createRunNowRequest(app.bindings.other, req1),
       }),
-    ).rejects.toThrow(/Cannot verify the run this key names/i);
+    ).rejects.toThrow(/Cannot verify run-now request/i);
 
     // Deleting origin request fails joined alias replay, joined occurrence read,
     // and direct manual run replay (must not report busy).
@@ -1354,7 +1416,7 @@ describe('review regressions: tampered and partial run-now records', () => {
         binding,
         request: createRunNowRequest(binding, createRunNowId(APP_ID, 'two')),
       }),
-    ).rejects.toThrow(/Cannot verify joined work/i);
+    ).rejects.toThrow(/request record is missing/i);
     await expect(harness.slot(3)).rejects.toThrow(/request record is missing/i);
 
     // Settle and advance cursor so run-now retries direct creation with req1.
@@ -1374,6 +1436,32 @@ describe('review regressions: tampered and partial run-now records', () => {
     await harness.context.db.remove(req1Key);
     await expect(
       runNow(resident.main, binding, 'one', 4 * MINUTE + 100),
-    ).rejects.toThrow(/without its request record/i);
+    ).rejects.toThrow(/request record is missing/i);
+    await expect(
+      runNow(resident.main, binding, 'one', 5 * MINUTE),
+    ).rejects.toThrow(/request record is missing/i);
+    expect(await harness.slot(5)).toBeNull();
   });
+
+  test.each(['created', 'joined'])(
+    'losing a %s calendar request cannot reassign its key',
+    async (kind) => {
+      const { harness, resident, binding } = await setup();
+      const first = await runNow(resident.main, binding, 'created', 3 * MINUTE);
+      await runNow(resident.main, binding, 'joined', 3 * MINUTE + 1);
+      await harness.settle(resident.ledger, String(first.runId), 'completed');
+      await harness.context.db.remove({
+        tableName: harness.context.tableName,
+        keyName: 'run_id',
+        keyValue: createRunNowId(APP_ID, kind),
+        sortKeyName: 'sort_key',
+        sortKeyValue: 'schedule-control/v1/run-now-request',
+      });
+      await expect(
+        runNow(resident.main, binding, kind, 4 * MINUTE),
+      ).rejects.toThrow(/request record/i);
+      expect(await harness.slot(4)).toBeNull();
+      expect(await harness.runs()).toHaveLength(1);
+    },
+  );
 });

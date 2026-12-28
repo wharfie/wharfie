@@ -112,6 +112,13 @@ ownership, the coordinator, the admission version, the schedule cursor and the
 exact state of the active run. A crash leaves either the whole decision or
 nothing.
 
+Each decision has a second record that reserves the key. Each manual hold is
+also indexed by the exact calendar version it holds. If a record is missing
+or disagrees with its index, stop and check the store rather than trying a
+new key. Backup and restore check the originating request even if the schedule
+has never reached a calendar minute. These checks cannot detect loss of the
+entire store or a rollback to an older, internally consistent copy.
+
 Another Wharfie build is another application revision, including one built
 before this feature. To upgrade or roll back, use
 [admission handoff](cli-reference.md#pause-drain-and-switch-revisions). It

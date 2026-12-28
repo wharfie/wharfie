@@ -21,8 +21,12 @@ import {
 } from '../lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../lib/db/tables/local-application-activation.js';
 import { inspectScheduleHandoff } from '../lib/db/tables/local-schedule-handoff.js';
+import { readManualRequestId } from '../lib/db/tables/run-now-index.js';
 import { createScheduleControl } from '../lib/db/tables/schedule-control.js';
-import { readRunNowRequest } from '../lib/db/tables/schedule-run-now.js';
+import {
+  RUN_NOW_ACTOR_KIND,
+  readRunNowRequest,
+} from '../lib/db/tables/schedule-run-now.js';
 import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
 import {
   localPause,
@@ -292,6 +296,7 @@ export async function verifyColdHistory(layout, identity, hasState) {
     }
     /** @type {Set<string>} */
     const discoveredSchedules = new Set();
+    const manualSchedules = new Set();
     const history = await inventoryApplicationStateHistory({
       appId,
       ledger: {
@@ -301,6 +306,31 @@ export async function verifyColdHistory(layout, identity, hasState) {
           if (!view) return null;
           if (typeof view.run.trigger?.cause?.scheduleId === 'string') {
             discoveredSchedules.add(view.run.trigger.cause.scheduleId);
+          } else if (view.events[0]?.actor?.kind === RUN_NOW_ACTOR_KIND) {
+            // A manual run has no calendar cause, even after a minute joins.
+            // Its immutable creation event and request must agree offline.
+            try {
+              const id = await readManualRequestId(context, appId, runId);
+              const origin = await readRunNowRequest(context, appId, id);
+              if (
+                !origin ||
+                origin.decision !== 'created' ||
+                origin.originId !== id ||
+                origin.runId !== runId ||
+                origin.definitionId !== view.events[0].actor.id ||
+                origin.revisionId !== view.run.revisionId ||
+                origin.workflowId !== view.run.trigger.workflowId ||
+                origin.createdAt !== view.run.createdAt
+              ) {
+                throw new Error('Inconsistent manual schedule origin.');
+              }
+              manualSchedules.add(origin.scheduleId);
+            } catch {
+              refusal = new CheckpointRefusal(
+                'Cannot verify run-now request record.',
+              );
+              throw refusal;
+            }
           }
           if (
             [RunStatus.RUNNING, RunStatus.BLOCKED].includes(view.run.status) &&
@@ -352,6 +382,7 @@ export async function verifyColdHistory(layout, identity, hasState) {
     const scheduleIds = new Set([
       ...pausedSchedules.keys(),
       ...discoveredSchedules,
+      ...manualSchedules,
     ]);
     if (scheduleIds.size > 0) {
       const schedules = createScheduleControl(context);
@@ -360,7 +391,11 @@ export async function verifyColdHistory(layout, identity, hasState) {
         try {
           const current =
             pausedCursor ?? (await schedules.getCursor({ appId, scheduleId }));
-          if (!current) continue;
+          if (!current) {
+            if (manualSchedules.has(scheduleId))
+              throw new Error('Missing run-now cursor.');
+            continue;
+          }
           const hold = await schedules.getRunNowHold(current);
           if (hold) {
             const origin = await readRunNowRequest(

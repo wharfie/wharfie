@@ -2,12 +2,10 @@ import { assertApplicationRevisionId } from '../../../runtime/application-revisi
 import { cloneBoundedJsonObject } from '../../../runtime/json-value.js';
 import { assertLogicalId } from '../../../runtime/logical-id.js';
 import {
-  RunStatus,
   assertNonnegativeSafeInteger,
   hasSameCanonicalJson,
 } from '../../ledger/execution-ledger-contract.js';
 import { assertLocalAdmissionRevision } from '../../ledger/local-admission.js';
-import { getRunHeadSortKey } from '../../ledger/record-key.js';
 import { assertRunNowId, isRunNowId } from '../../ledger/run-now.js';
 import {
   assertScheduleDefinitionId,
@@ -23,6 +21,12 @@ import {
 import { createCoordinatorQuiescenceBarrier } from './coordinator-quiescence-barrier.js';
 import { getLocalApplicationRunCreationFence } from './local-application-activation.js';
 import {
+  REQUEST_SORT_KEY,
+  readIndexedRequest,
+  runNowIndex,
+} from './run-now-index.js';
+import {
+  joinableRunFence,
   prepareRunNowHold,
   scheduleCursorFence,
   scheduleOccurrenceFence,
@@ -39,7 +43,6 @@ import {
 
 const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
-const REQUEST_SORT_KEY = 'schedule-control/v1/run-now-request';
 const RECORD_MAX_BYTES = 8 * 1024;
 
 /** Creation actor of a run that a request started outside the calendar. */
@@ -95,20 +98,21 @@ function requestRow(value) {
 
 /**
  * @param {Omit<RunNowRecord, 'runId'>} value - Decision fields.
- * @returns {import('../base.js').TransactionPutRequest} - First writer wins.
+ * @returns {import('../base.js').TransactionPutRequest[]} - First writer wins.
  */
-function requestPut(value) {
-  return {
+function requestPuts(value) {
+  const row = requestRow(value);
+  return [row, runNowIndex(row)].map((record) => ({
     keyName: KEY_NAME,
     sortKeyName: SORT_KEY_NAME,
-    record: requestRow(value),
+    record,
     conditions: [
       {
         conditionType: CONDITION_TYPE.NOT_EXISTS,
         propertyName: SORT_KEY_NAME,
       },
     ],
-  };
+  }));
 }
 
 /**
@@ -119,14 +123,7 @@ function requestPut(value) {
  */
 export async function readRunNowRequest({ db, tableName }, appId, requestId) {
   assertRunNowId(requestId);
-  const stored = await db.get({
-    tableName,
-    keyName: KEY_NAME,
-    keyValue: requestId,
-    sortKeyName: SORT_KEY_NAME,
-    sortKeyValue: REQUEST_SORT_KEY,
-    consistentRead: true,
-  });
+  const stored = await readIndexedRequest({ db, tableName }, appId, requestId);
   if (!stored) return null;
   const row = cloneBoundedJsonObject(
     stored,
@@ -194,7 +191,7 @@ export function prepareRunNowStart(request, start) {
   return {
     conditionChecks: cause ? [] : [scheduleOwnerFence(owner, appId)],
     putRequests: [
-      requestPut({
+      ...requestPuts({
         requestId,
         appId,
         scheduleId: cursor.scheduleId,
@@ -206,31 +203,6 @@ export function prepareRunNowStart(request, start) {
         createdAt: start.observedAt,
       }),
       ...(cause ? [] : prepareRunNowHold(cursor, requestId)),
-    ],
-  };
-}
-
-/**
- * Compare the exact head of a run verified as joinable. Every transition,
- * including completion, uncertainty and a cancellation request, advances it.
- * @param {Snapshot} run - Verified run projection.
- * @returns {import('../base.js').TransactionConditionCheck} - Same-transaction fence.
- */
-export function joinableRunFence(run) {
-  if (run.status !== RunStatus.RUNNING || run.cancellationRequest) {
-    throw new TypeError('Only active work can be joined.');
-  }
-  return {
-    keyName: KEY_NAME,
-    keyValue: run.runId,
-    sortKeyName: SORT_KEY_NAME,
-    sortKeyValue: getRunHeadSortKey(),
-    conditions: [
-      {
-        conditionType: CONDITION_TYPE.EQUALS,
-        propertyName: 'version',
-        propertyValue: run.version,
-      },
     ],
   };
 }
@@ -285,18 +257,16 @@ export async function joinRunNowRequest(context, join) {
       activeFence,
       joinableRunFence(run),
     ],
-    putRequests: [
-      requestPut({
-        requestId,
-        appId,
-        scheduleId,
-        revisionId,
-        definitionId,
-        workflowId,
-        originId,
-        decision: 'joined',
-        createdAt: join.observedAt,
-      }),
-    ],
+    putRequests: requestPuts({
+      requestId,
+      appId,
+      scheduleId,
+      revisionId,
+      definitionId,
+      workflowId,
+      originId,
+      decision: 'joined',
+      createdAt: join.observedAt,
+    }),
   });
 }

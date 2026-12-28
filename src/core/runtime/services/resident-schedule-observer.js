@@ -19,7 +19,6 @@ import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
 import {
   RUN_NOW_ACTOR_KIND,
   joinRunNowRequest,
-  joinableRunFence,
 } from '../../lib/db/tables/schedule-run-now.js';
 import {
   RunStatus,
@@ -831,7 +830,7 @@ export function createResidentScheduleObserver(options) {
           await scheduleControl.joinOccurrence({
             ...slot,
             runNowId: active.heldBy,
-            runHead: joinableRunFence(active.run),
+            activeRun: active.run,
           });
         } catch (error) {
           // The run advanced or settled after it was read. Nothing committed,

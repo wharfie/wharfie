@@ -126,10 +126,6 @@ async function readEvidence(configuration, binding, request) {
     if (isMissingReadOnlyStore(error)) {
       return { decision: null, owner: null, lifecycle: null };
     }
-    const code = /** @type {{code?: string} | null} */ (error)?.code;
-    if (code && HELD_STORE_CODES.includes(code)) {
-      throw new RunNowUnavailableError('worker-not-accepting');
-    }
     throw error;
   }
 }
@@ -392,7 +388,9 @@ export function createRunNowCommand(options) {
           ? 'Unable to load the application for run-now. Check the application and its dependencies.'
           : code === LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE
             ? 'Incompatible local store host. Retry with the build that runs the worker.'
-            : 'Unable to verify run-now. Check the application and local LMDB data root, then repeat the same key.',
+            : typeof code === 'string' && HELD_STORE_CODES.includes(code)
+              ? 'Another process holds the local control store. Unable to verify an earlier request. Check the worker, then repeat the same key.'
+              : 'Unable to verify run-now. Check the application and local LMDB data root, then repeat the same key.',
       );
       processRef.exitCode = 1;
       return;

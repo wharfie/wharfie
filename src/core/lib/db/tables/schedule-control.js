@@ -13,6 +13,7 @@ import {
   SCHEDULE_OCCURRENCE_MAX_SCAN_MINUTES,
 } from '../../../runtime/schedule-definition.js';
 import {
+  RunStatus,
   hasSameCanonicalJson,
   assertNonnegativeSafeInteger,
   assertPositiveSafeInteger,
@@ -25,6 +26,7 @@ import {
   normalizeScheduleRunCause,
 } from '../../ledger/schedule-occurrence.js';
 import { assertRunNowId, createRunNowRunId } from '../../ledger/run-now.js';
+import { getRunHeadSortKey } from '../../ledger/record-key.js';
 import {
   assertWorkflowPlanId,
   assertWorkflowRunId,
@@ -55,13 +57,16 @@ import {
   getLedgerServiceLifecyclePartitionKey,
 } from './ledger-service-lifecycle.js';
 import { getLocalApplicationRunCreationFence } from './local-application-activation.js';
+import {
+  REQUEST_SORT_KEY as RUN_NOW_REQUEST_SORT_KEY,
+  readIndexedRequest,
+} from './run-now-index.js';
 
 const KEY_NAME = 'run_id';
 const SORT_KEY_NAME = 'sort_key';
 const CURSOR_SORT_KEY = 'schedule-control/v1/cursor';
 const OCCURRENCE_SORT_KEY = 'schedule-control/v1/occurrence';
 const RUN_NOW_HOLD_SORT_KEY = 'schedule-control/v1/run-now-hold';
-const RUN_NOW_REQUEST_SORT_KEY = 'schedule-control/v1/run-now-request';
 const CURSOR_PARTITION_DOMAIN = 'wharfie:schedule-control-cursor:v1';
 const CURSOR_PARTITION_PREFIX = 'wscp';
 const OCCURRENCE_PARTITION_DOMAIN = 'wharfie:schedule-control-occurrence:v1';
@@ -505,6 +510,31 @@ export function scheduleCursorFence(cursor) {
 }
 
 /**
+ * Every transition, including cancellation, advances this exact head.
+ * @param {Readonly<Record<string, any>>} run - Verified active projection.
+ * @returns {import('../base.js').TransactionConditionCheck} - Same-transaction fence.
+ */
+export function joinableRunFence(run) {
+  if (run.status !== RunStatus.RUNNING || run.cancellationRequest) {
+    throw new TypeError('Only active work can be joined.');
+  }
+  return {
+    keyName: KEY_NAME,
+    keyValue: run.runId,
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: getRunHeadSortKey(),
+    conditions: [
+      eq(
+        'version',
+        assertPositiveSafeInteger(run.version, 'active run version'),
+      ),
+      eq('app_id', run.appId),
+      eq('revision_id', run.revisionId),
+    ],
+  };
+}
+
+/**
  * @param {Readonly<Record<string, any>>} cursor
  * @param {string} requestId
  * @param {boolean} [joined] - A calendar minute already shares this run.
@@ -523,6 +553,36 @@ function runNowHoldRecord(cursor, requestId, joined = false) {
     cursor_version: cursor.version,
     request_id: requestId,
     joined,
+  };
+}
+
+/**
+ * An absent or older hold is normal after an ordinary cursor advance. Index
+ * each held version independently so a lost or backdated hold cannot look
+ * like such an advance. Older readers can still consume the v1 cursor.
+ * @param {Readonly<Record<string, any>>} cursor
+ */
+function holdIndexKey(cursor) {
+  return `${RUN_NOW_HOLD_SORT_KEY}/${cursor.version}`;
+}
+
+/**
+ * @param {Readonly<Record<string, any>>} cursor
+ * @param {string} requestId
+ * @param {boolean} joined
+ * @returns {import('../base.js').TransactionPutRequest}
+ */
+function holdIndexPut(cursor, requestId, joined) {
+  return {
+    keyName: KEY_NAME,
+    sortKeyName: SORT_KEY_NAME,
+    record: {
+      [KEY_NAME]: cursorPartition(cursor.appId, cursor.scheduleId),
+      [SORT_KEY_NAME]: holdIndexKey(cursor),
+      request_id: requestId,
+      joined,
+    },
+    conditions: [notExists(SORT_KEY_NAME)],
   };
 }
 
@@ -683,6 +743,7 @@ export function prepareRunNowHold(cursor, requestId) {
       sortKeyName: SORT_KEY_NAME,
       record: runNowHoldRecord(next, requestId),
     },
+    holdIndexPut(next, requestId, false),
   ];
 }
 
@@ -1415,14 +1476,11 @@ export function createScheduleControl({
    */
   async function verifyRunNowOriginRequest(expected) {
     assertRunNowId(expected.requestId, 'run-now requestId');
-    const stored = await db.get({
-      tableName: resolvedTableName,
-      keyName: KEY_NAME,
-      keyValue: expected.requestId,
-      sortKeyName: SORT_KEY_NAME,
-      sortKeyValue: RUN_NOW_REQUEST_SORT_KEY,
-      consistentRead: true,
-    });
+    const stored = await readIndexedRequest(
+      { db, tableName: resolvedTableName },
+      expected.appId,
+      expected.requestId,
+    );
     if (!stored) {
       throw new Error('Schedule run-now request record is missing.');
     }
@@ -2021,14 +2079,24 @@ export function createScheduleControl({
    */
   async function getRunNowHold(expectedCursor) {
     const cursor = normalizeCursor(expectedCursor);
-    const row = await db.get({
+    const key = {
       tableName: resolvedTableName,
       keyName: KEY_NAME,
       keyValue: cursorPartition(cursor.appId, cursor.scheduleId),
       sortKeyName: SORT_KEY_NAME,
-      sortKeyValue: RUN_NOW_HOLD_SORT_KEY,
       consistentRead: true,
-    });
+    };
+    const row = await db.get({ ...key, sortKeyValue: RUN_NOW_HOLD_SORT_KEY });
+    const index = await db.get({ ...key, sortKeyValue: holdIndexKey(cursor) });
+    if (index && (!row || row.cursor_version !== cursor.version)) {
+      const current = await readCursor(cursor.appId, cursor.scheduleId);
+      if (current && current.version > cursor.version) return null;
+      throw new Error(
+        row
+          ? 'Schedule run-now hold record is invalid.'
+          : 'Schedule run-now hold record is missing.',
+      );
+    }
     if (row) {
       const parsed = parseRunNowHoldRecord(row, cursor);
       if (parsed.cursorVersion > cursor.version) {
@@ -2041,6 +2109,11 @@ export function createScheduleControl({
       if (parsed.cursorVersion === cursor.version) {
         const { requestId, joined } = parsed;
         if (
+          !index ||
+          !hasSameCanonicalJson(
+            index,
+            holdIndexPut(cursor, requestId, joined).record,
+          ) ||
           !hasSameCanonicalJson(
             row,
             runNowHoldRecord(cursor, requestId, joined),
@@ -2149,10 +2222,10 @@ export function createScheduleControl({
    * The slot becomes the cursor's boundary, and the hold keeps naming the run.
    * A build that predates run-now looks up slots only after the boundary, so
    * it can inspect and take over this cursor without reading the slot.
-   * @param {{expectedCursor: Readonly<Record<string, any>>, scheduledAt: number, throughInclusive: number, skipped: null | {count: number, firstScheduledAtMs: number, lastScheduledAtMs: number}, workflowId: string, planId: string, runId: string, cause: unknown, owner: Readonly<Record<string, any>>, observedAt?: number, runNowId: string, runHead: import('../base.js').TransactionConditionCheck}} input
+   * @param {{expectedCursor: Readonly<Record<string, any>>, scheduledAt: number, throughInclusive: number, skipped: null | {count: number, firstScheduledAtMs: number, lastScheduledAtMs: number}, workflowId: string, planId: string, runId: string, cause: unknown, owner: Readonly<Record<string, any>>, observedAt?: number, runNowId: string, activeRun: Readonly<Record<string, any>>}} input
    */
   async function joinOccurrence(input) {
-    const { runNowId, runHead, ...admission } = input;
+    const { runNowId, activeRun, ...admission } = input;
     if (!resolvedCoordinatorAuthority) {
       throw new TypeError('joinOccurrence requires coordinator authority.');
     }
@@ -2168,7 +2241,13 @@ export function createScheduleControl({
       metadata.occurrence.throughInclusive !==
         metadata.occurrence.scheduledAt ||
       hold?.requestId !== runNowId ||
-      hold.joined
+      hold.joined ||
+      activeRun.runId !== createRunNowRunId(appId, runNowId) ||
+      activeRun.appId !== appId ||
+      activeRun.revisionId !== revisionId ||
+      activeRun.trigger?.workflowId !== admission.workflowId ||
+      activeRun.trigger?.planId !== admission.planId ||
+      activeRun.trigger?.cause !== undefined
     ) {
       throw new Error(
         `Schedule occurrence cannot join run-now work: ${cause.occurrenceId}`,
@@ -2207,7 +2286,7 @@ export function createScheduleControl({
           tableName: resolvedTableName,
           conditionChecks: [
             admissionFence,
-            runHead,
+            joinableRunFence(activeRun),
             ...metadata.conditionChecks,
           ],
           putRequests: [
@@ -2226,6 +2305,7 @@ export function createScheduleControl({
               record: runNowHoldRecord(nextCursor, runNowId, true),
               conditions: runNowHoldConditions(expectedCursor, runNowId, false),
             },
+            holdIndexPut(nextCursor, runNowId, true),
           ],
         },
         appId,
