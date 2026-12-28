@@ -55,9 +55,17 @@ next(
 );
 ```
 
-Compare each `.next` file with the current one, then rename it into place.
-Leave out `accessCheck` and the second file if neither release needs protected
-access. Keep `launch.sh` at mode `0700`.
+Compare each `.next` file with the current one. Leave out `accessCheck` and
+the second file if neither release needs protected access. Keep `launch.sh`
+at mode `0700`.
+
+Keep a private copy of the original launcher. Rename the staged files into
+place just before the review and planned stop. A worker enrolled by the
+single-release launcher keeps running, but the new launcher cannot restart it
+from that enrollment after a crash. If the review blocks the upgrade, restore
+the original launcher before leaving the worker unattended. If the worker
+already stopped unexpectedly, inspect its coordinator and keep the prior
+witness for recovery.
 
 The two-release launcher pins the existing control and application-state
 directories, LMDB data files and holder locks. It passes their identity to
