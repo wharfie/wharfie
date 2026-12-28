@@ -1,6 +1,6 @@
 use crate::{
     host::{Host, Runner},
-    ledger::{Delivery, Event, Ledger, Session, Work},
+    ledger::{Delivery, Event, Ledger, Session, Work, retries::Repeat},
     now_ms,
     operator::USAGE,
     service::{Service, StopSignals},
@@ -146,16 +146,28 @@ fn coordinate<'scope>(
             db.drain(epoch)?;
             triggers.close();
         }
-        if failure.is_none()
-            && let Err(error) = triggers
-                .turn(db, epoch)
-                .and_then(|()| db.turn_job(host, root, epoch, now_ms()?))
-        {
-            // Activities that have started must still settle, so drain first.
-            if db.drain(epoch).is_err() {
-                return Err(error);
+        // Whether an interrupted attempt may now be repeated in a free slot.
+        let mut repeats = false;
+        if failure.is_none() {
+            let turned = triggers.turn(db, epoch).and_then(|()| {
+                db.turn_job(host, root, epoch, now_ms()?)?;
+                let slot = active.len() < limit && retry.is_none_or(|at| at <= Instant::now());
+                Ok(slot
+                    && matches!(
+                        db.repeat(host, root, epoch, now_ms()?, false)?,
+                        Repeat::Ready
+                    ))
+            });
+            match turned {
+                Ok(ready) => repeats = ready,
+                Err(error) => {
+                    // Activities that have started must still settle, so drain first.
+                    if db.drain(epoch).is_err() {
+                        return Err(error);
+                    }
+                    failure = Some(error);
+                }
             }
-            failure = Some(error);
         }
         // At most one request per slot per turn. Draining still allows
         // already-started activities to finish their managed exchanges.
@@ -190,7 +202,7 @@ fn coordinate<'scope>(
         }
         let due = retry.is_none_or(|at| at <= Instant::now());
         let mut launch = None;
-        if due && active.len() < limit && db.has_ready_work(epoch)? {
+        if due && active.len() < limit && (repeats || db.has_ready_work(epoch)?) {
             match runner.launch() {
                 Ok(ready) => {
                     launch = Some(ready);
@@ -209,8 +221,22 @@ fn coordinate<'scope>(
         if signals.take_stop() {
             db.drain(epoch)?;
         }
+        // An interrupted attempt goes first, because it can hold a writer
+        // group. Its number of attempts is limited, so other work follows.
+        let mut work = None;
+        if repeats
+            && launch.is_some()
+            && let Repeat::Claimed(session, frame) =
+                db.repeat(host, root, epoch, now_ms()?, true)?
+        {
+            work = Some(Work::Attempt(session, frame));
+        }
+        let work = match work {
+            Some(work) => work,
+            None => db.next_work(epoch, launch.is_some())?,
+        };
         // Timers, draining and in-flight attempts continue during a pause.
-        let sleep_ms = match db.next_work(epoch, launch.is_some())? {
+        let sleep_ms = match work {
             Work::Attempt(mut session, frame) => {
                 let launch = launch.context("claimed an attempt without a launch")?;
                 let (sender, calls) = mpsc::channel();

@@ -10,6 +10,7 @@ mod prune;
 mod queue;
 mod reconcile;
 mod retire;
+pub(crate) mod retries;
 mod signals;
 pub(crate) mod triggers;
 mod writers;
@@ -24,9 +25,10 @@ pub use inspect::ListQuery;
 pub(crate) use mcp::McpCaller;
 pub use queue::Work;
 pub use reconcile::Resolution;
+pub use retries::RetryPolicy;
 pub use triggers::{Bind, Delivered, Observation};
 
-use crate::host::Identity;
+use crate::{host::Identity, native::ids};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -182,6 +184,10 @@ pub enum Step {
         /// How long one attempt may take, from its `Started` event.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        /// Whether a worker may repeat an attempt without a known outcome.
+        /// The store keeps this beside the request.
+        #[serde(skip)]
+        retry: Option<RetryPolicy>,
     },
     Timer {
         id: String,
@@ -273,14 +279,22 @@ pub enum Event {
     Retired {
         decision: Box<retire::Retirement>,
     },
+    /// The step's own policy started another attempt after an interrupted
+    /// one, whose outcome stays unknown.
+    Retried {
+        nonce: String,
+        uncertainty_event_id: String,
+    },
 }
 
 // Run and attempt IDs are deterministic across stores. A fresh nonce makes
 // even identical runs at the same epoch distinguishable to reconciliation.
+fn nonce(db: &Connection) -> Result<String> {
+    Ok(db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
+}
+
 fn started(db: &Connection) -> Result<Event> {
-    Ok(Event::Started {
-        nonce: db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
-    })
+    Ok(Event::Started { nonce: nonce(db)? })
 }
 
 #[derive(Clone)]
@@ -315,6 +329,10 @@ pub struct Run {
     cancellation: Option<cancel::Cancellation>,
     seq: usize,
     cursor: usize,
+    /// Counts the attempts of the current step from one.
+    generation: u32,
+    /// The attempts of any step that a later one replaced.
+    replaced: u32,
     pub phase: Phase,
     outputs: BTreeMap<String, Value>,
     log_count: usize,
@@ -412,6 +430,12 @@ impl Run {
                     "step {id}: timeoutMs must be from 1 to {MAX_DELAY_MS}"
                 );
             }
+            if let Step::Activity {
+                retry: Some(retry), ..
+            } = step
+            {
+                retry.check()?;
+            }
         }
         ensure!(
             request.workflow_id.is_some() == request.plan_id.is_some(),
@@ -420,7 +444,7 @@ impl Run {
         if request.workflow_id.is_none() {
             ensure!(
                 matches!(request.steps.as_slice(), [Step::Activity {
-                id, activity, invocation_id, input: Binding::WorkflowInput {}, timeout_ms: None, ..
+                id, activity, invocation_id, input: Binding::WorkflowInput {}, timeout_ms: None, retry: None, ..
             }] if id == activity && invocation_id == "manual"),
                 "invalid manual activation"
             );
@@ -435,6 +459,8 @@ impl Run {
             cancellation: None,
             seq: 0,
             cursor: 0,
+            generation: 1,
+            replaced: 0,
             phase: Phase::Ready,
             outputs: BTreeMap::new(),
             log_count: 0,
@@ -462,6 +488,23 @@ impl Run {
 
     pub fn step(&self) -> Option<&Step> {
         self.request.steps.get(self.cursor)
+    }
+
+    /// The ID of an attempt at the current step. A request names the first.
+    fn attempt(&self, generation: u32) -> Option<String> {
+        match self.step()? {
+            Step::Activity { attempt_id, .. } if generation == 1 => Some(attempt_id.clone()),
+            Step::Activity { invocation_id, .. } => Some(ids::repeated_attempt(
+                &self.request.run_id,
+                invocation_id,
+                generation,
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn attempt_id(&self) -> Option<String> {
+        self.attempt(self.generation)
     }
 
     pub fn resolve<'a>(&'a self, input: &'a Binding) -> Result<&'a Value> {
@@ -510,12 +553,33 @@ impl Run {
             "duplicate output"
         );
         self.cursor += 1;
+        self.generation = 1;
         self.deadline_ms = None;
         Ok(if self.step().is_none() {
             Phase::Completed
         } else {
             Phase::Ready
         })
+    }
+
+    fn begin(&mut self, nonce: &str, observed_ms: u64) -> Result<Phase> {
+        let attempt_id = self.attempt_id();
+        let (Some(Step::Activity { timeout_ms, .. }), Some(attempt_id)) = (self.step(), attempt_id)
+        else {
+            bail!("expected an activity");
+        };
+        ensure!(
+            nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid attempt nonce"
+        );
+        let deadline = timeout_ms.map(|limit| observed_ms.saturating_add(limit));
+        ensure!(
+            deadline.is_none_or(|at| at <= 9_007_199_254_740_991),
+            "deadline overflow"
+        );
+        self.attempt_fence = Some(format!("{}:{attempt_id}:{nonce}", self.epoch));
+        self.deadline_ms = deadline;
+        Ok(Phase::Started)
     }
 
     // The same transition checks apply to fresh commands and retained history.
@@ -530,30 +594,29 @@ impl Run {
         mut page: Option<&mut logs::Page>,
     ) -> Result<()> {
         if let Some(page) = &mut page {
-            page.observe(self.step(), &event);
+            page.observe(self, &event);
         }
         self.phase = match (&self.phase, self.step(), event) {
+            (Phase::Ready, Some(Step::Activity { .. }), Event::Started { nonce }) => {
+                self.begin(&nonce, observed_ms)?
+            }
             (
-                Phase::Ready,
-                Some(Step::Activity {
-                    attempt_id,
-                    timeout_ms,
-                    ..
-                }),
-                Event::Started { nonce },
+                Phase::Uncertain,
+                Some(Step::Activity { .. }),
+                Event::Retried {
+                    nonce,
+                    uncertainty_event_id,
+                },
             ) => {
+                // A cancellation can also have come after this event.
                 ensure!(
-                    nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()),
-                    "invalid attempt nonce"
+                    self.repeats_at().is_some_and(|at| observed_ms >= at)
+                        && self.uncertainty_id() == Some(uncertainty_event_id),
+                    "nothing permits another attempt at this step"
                 );
-                let deadline = timeout_ms.map(|limit| observed_ms.saturating_add(limit));
-                ensure!(
-                    deadline.is_none_or(|at| at <= 9_007_199_254_740_991),
-                    "deadline overflow"
-                );
-                self.attempt_fence = Some(format!("{}:{attempt_id}:{nonce}", self.epoch));
-                self.deadline_ms = deadline;
-                Phase::Started
+                self.generation += 1;
+                self.replaced += 1;
+                self.begin(&nonce, observed_ms)?
             }
             (Phase::Started, _, Event::EffectStarted { intent }) => {
                 self.begin_effect(*intent)?;
@@ -739,6 +802,12 @@ impl Run {
         if let Some(deadline) = self.deadline_ms {
             summary["deadlineUnixMs"] = json!(deadline);
         }
+        if self.replaced > 0 {
+            summary["interruptedAttempts"] = json!(self.replaced);
+        }
+        if let Some(at) = self.retry_at() {
+            summary["retryAtUnixMs"] = json!(at);
+        }
         if self.deadline_exceeded {
             summary["terminalType"] = json!("deadline-exceeded");
         }
@@ -758,9 +827,9 @@ impl Run {
         }
         if let Some(step) = self.step() {
             match step {
-                Step::Activity { id, attempt_id, .. } => {
+                Step::Activity { id, .. } => {
                     summary["step"] = json!(id);
-                    summary["attemptId"] = json!(attempt_id);
+                    summary["attemptId"] = json!(self.attempt_id());
                 }
                 Step::Timer { id, timer_id, .. } => {
                     summary["step"] = json!(id);
@@ -830,6 +899,7 @@ fn replay(
     };
     let mut request: Request = serde_json::from_str(&request)?;
     request.mcp_caller = McpCaller::load(db, name)?;
+    retries::load(db, name, &mut request)?;
     let mut run = Run::from_stored(name, request, expected_app_id)?;
     run.cancellation = cancel::Cancellation::find(db, &run.request.run_id)?;
     let mut statement = db.prepare(
@@ -878,6 +948,7 @@ fn replay(
     let expected = (!run.stopped()).then(|| (run.seq, run.status().to_owned(), run.due_ms()));
     ensure!(pending == expected, "queue disagrees with retained events");
     run.verify_writer(db)?;
+    run.verify_retry(db)?;
     ensure!(
         run.cancellation.is_none() || !run.idle(),
         "a cancelled run is still waiting"
@@ -912,6 +983,7 @@ fn create(db: &Connection, name: &str, request: Request, expected: &Identity) ->
     if let Some(caller) = &run.request.mcp_caller {
         caller.save(db, name)?;
     }
+    retries::save(db, name, &run.request)?;
     Ok(run)
 }
 
@@ -929,6 +1001,7 @@ fn publish(db: &Connection, run: &mut Run, now: u64) -> Result<()> {
     }
     db.execute("DELETE FROM pending WHERE name=?1", [&run.name])?;
     run.publish_writer(db)?;
+    run.publish_retry(db)?;
     if run.stopped() {
         jobs::settled(db, run, now)?;
         db.execute(

@@ -1,7 +1,7 @@
 //! Read only the logs of committed activity outcomes. Reconciliation feeds
 //! the verified terminal through the same fold, so effect prefixes and loose
 //! transcripts never appear as additional entries.
-use super::{Event, Step, inspect::open_read_only_app_for, replay};
+use super::{Event, Run, Step, inspect::open_read_only_app_for, replay};
 use crate::{Identity, operator::USAGE};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -18,15 +18,18 @@ pub(super) struct Page {
 }
 
 impl Page {
-    pub(super) fn observe(&mut self, step: Option<&Step>, event: &Event) {
-        let Some(Step::Activity { id, attempt_id, .. }) = step else {
+    /// `run` is as it was before `event`.
+    pub(super) fn observe(&mut self, run: &Run, event: &Event) {
+        let repeated = matches!(event, Event::Retried { .. });
+        let attempt_id = run.attempt(run.generation + u32::from(repeated));
+        let (Some(Step::Activity { id, .. }), Some(attempt_id)) = (run.step(), attempt_id) else {
             return;
         };
-        if self.attempt.as_ref().is_some_and(|a| a != attempt_id) {
+        if self.attempt.as_ref().is_some_and(|a| *a != attempt_id) {
             return;
         }
         let logs = match event {
-            Event::Started { .. } => {
+            Event::Started { .. } | Event::Retried { .. } => {
                 self.matched = true;
                 return;
             }

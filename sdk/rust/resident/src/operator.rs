@@ -363,7 +363,6 @@ impl Run {
         let Some(Step::Activity {
             activity,
             invocation_id,
-            attempt_id,
             input,
             ..
         }) = self.step()
@@ -386,7 +385,7 @@ impl Run {
             "revisionId": request.revision_id,
             "activityId": activity,
             "invocationId": invocation_id,
-            "attemptId": attempt_id,
+            "attemptId": self.attempt_id(),
             "fencingToken": fence,
             "caller": {"metadata": request.caller_metadata()},
             "input": self.resolve(input)?,

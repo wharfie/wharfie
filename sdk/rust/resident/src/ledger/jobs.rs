@@ -2,8 +2,8 @@
 //! an outcome also sets the next due time. Admitting that occurrence clears
 //! it and advances the cursor in the same transaction as publishing READY.
 use super::{
-    Ledger, MAX_DELAY_MS, Phase, Request, Run, Step, admission, cancel, check_store, create,
-    load_for_app, normalize_payload, publish,
+    Ledger, MAX_DELAY_MS, Phase, Request, RetryPolicy, Run, Step, admission, cancel, check_store,
+    create, load_for_app, normalize_payload, publish,
 };
 use crate::{Host, Identity, Start, native::ids, now_ms};
 use anyhow::{Context, Result, ensure};
@@ -61,7 +61,8 @@ impl Job {
     }
 
     /// Repeat after each settled occurrence, without accumulating a backlog.
-    /// Requires an expressly read-only activity without managed writes.
+    /// Requires an activity without managed writes that is expressly
+    /// read-only or a repeatable writer.
     #[must_use]
     pub fn every(mut self, interval_ms: u64) -> Self {
         self.every = Some(interval_ms);
@@ -69,7 +70,8 @@ impl Job {
     }
 
     /// Opt into 2–32 total attempts per occurrence with fixed positive
-    /// backoff. Only for explicitly read-only activities without managed writes.
+    /// backoff, after a failure or an interruption. Has the same requirement.
+    /// An interrupted writer keeps its group until the next attempt has it.
     #[must_use]
     pub fn retry(mut self, attempts: u32, backoff_ms: u64) -> Self {
         self.retry = Some((attempts, backoff_ms));
@@ -88,10 +90,9 @@ impl Job {
         ensure!(self.at.is_none_or(|n| n < 1 << 53), "invalid job due time");
         ensure!(self.every.is_none_or(delay), "invalid job interval");
         if let Some((attempts, backoff)) = self.retry {
-            ensure!(
-                (2..=32).contains(&attempts) && delay(backoff),
-                "invalid job retry policy"
-            );
+            RetryPolicy::new(attempts, backoff)
+                .check()
+                .context("invalid job retry policy")?;
         }
         Ok(())
     }
@@ -102,34 +103,18 @@ impl Job {
         let request = host.prepare(name, start)?;
         if self.every.is_some() || self.retry.is_some() {
             ensure!(
-                host.repeatable_job(&self.activity)
-                    && matches!(
-                        request.steps.as_slice(),
-                        [Step::Activity {
-                            writer_group: None,
-                            ..
-                        }]
-                    ),
-                "repetition requires a read-only activity without managed writes"
+                host.repeatable_job(&self.activity),
+                "repetition requires an activity without managed writes that is read-only or a repeatable writer"
             );
         }
         Ok(request)
     }
 
-    // Never infer safety from an empty writer projection. The host checks
-    // the declaration again before each dispatch. Even a settled effect
-    // disqualifies the entire occurrence.
+    // Never infer safety from a writer group or its absence. The host checks
+    // the declaration when it accepts a job that repeats, and again before
+    // each dispatch. Even a settled effect disqualifies the entire occurrence.
     fn next(&self, run: &Run, attempt: u32) -> Option<(u64, bool)> {
-        if run.cancellation.is_some()
-            || !run.effects.is_empty()
-            || !matches!(
-                run.request.steps.as_slice(),
-                [Step::Activity {
-                    writer_group: None,
-                    ..
-                }]
-            )
-        {
+        if run.cancellation.is_some() || !run.effects.is_empty() {
             return None;
         }
         if let Some((limit, backoff)) = self.retry
@@ -172,10 +157,10 @@ fn name(id: &str, occurrence: u64, attempt: u32) -> String {
     format!("{id}-{occurrence}-{attempt}")
 }
 
-struct Entry {
+pub(super) struct Entry {
     job: Job,
     status: JobStatus,
-    last: Option<Run>,
+    pub(super) last: Option<Run>,
 }
 
 fn exists(db: &Connection) -> Result<bool> {
@@ -195,7 +180,7 @@ fn exists(db: &Connection) -> Result<bool> {
     Ok(table)
 }
 
-fn load(db: &Connection, app: &str, id: &str) -> Result<Option<Entry>> {
+pub(super) fn load(db: &Connection, app: &str, id: &str) -> Result<Option<Entry>> {
     if !exists(db)? {
         return Ok(None);
     }
@@ -442,11 +427,65 @@ pub(super) fn verify(db: &Connection, app: &str) -> Result<usize> {
     Ok(scheduled)
 }
 
-fn due(db: &Connection, now: u64) -> Result<Option<String>> {
-    Ok(db.query_row(
-        "SELECT id FROM runtime_jobs WHERE due_ms<=?1 AND poll_ms<=?1 ORDER BY due_ms, rowid LIMIT 1",
-        [now], |row| row.get(0),
-    ).optional()?)
+/// An interrupted writer still holds its group. Select it on its own, because
+/// only a claim may settle it: that passes the group on instead of freeing it.
+pub(super) fn due(db: &Connection, now: u64, holds_group: bool) -> Result<Option<String>> {
+    if !exists(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT j.id FROM runtime_jobs j WHERE j.due_ms<=?1 AND j.poll_ms<=?1
+                 AND ?2=EXISTS(SELECT 1 FROM writers w WHERE w.name=j.last_name AND w.held=1)
+             ORDER BY j.due_ms, j.rowid LIMIT 1",
+            params![now, holds_group],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Settle what is left of the last attempt and queue the next one.
+pub(super) fn admit(
+    tx: &Connection,
+    identity: &Identity,
+    host: &dyn Host,
+    id: &str,
+    Entry { job, status, last }: Entry,
+    epoch: i64,
+    now: u64,
+) -> Result<Run> {
+    let (occurrence, attempt) = if let Some(mut run) = last {
+        ensure!(epoch >= run.epoch, "authority behind history");
+        ensure!(
+            run.request == job.prepare(host, run.name())?,
+            "job target changed"
+        );
+        let (_, retry) = job
+            .next(&run, status.attempt)
+            .context("job is not repeatable")?;
+        if matches!(run.phase, Phase::Uncertain) {
+            ensure!(retry, "unknown outcomes require explicit retry permission");
+            run.epoch = epoch;
+            run.retire_repeatable_job(tx, now)?;
+        }
+        if retry {
+            (status.occurrence, status.attempt + 1)
+        } else {
+            (status.occurrence + 1, 1)
+        }
+    } else {
+        (1, 1)
+    };
+    let name = name(id, occurrence, attempt);
+    let request = job.prepare(host, &name)?;
+    let mut run = create(tx, &name, request, identity)?;
+    run.epoch = epoch;
+    publish(tx, &mut run, now)?;
+    tx.execute(
+        "UPDATE runtime_jobs SET last_name=?1, occurrence=?2, attempt=?3, due_ms=NULL, poll_ms=0 WHERE id=?4",
+        params![name, occurrence, attempt, id],
+    )?;
+    Ok(run)
 }
 
 impl Ledger {
@@ -459,7 +498,7 @@ impl Ledger {
         epoch: i64,
         now: u64,
     ) -> Result<()> {
-        if !exists(&self.0)? || due(&self.0, now)?.is_none() {
+        if due(&self.0, now, false)?.is_none() {
             return Ok(());
         }
         let tx = self.0.transaction_with_behavior(Immediate)?;
@@ -471,56 +510,29 @@ impl Ledger {
         if authority.mode != "RUNNING" || admission::is_paused(&tx)? {
             return Ok(());
         }
-        let Some(id) = due(&tx, now)? else {
+        let Some(id) = due(&tx, now, false)? else {
             return Ok(());
         };
-        let Entry { job, status, last } =
-            load(&tx, &self.1.app_id, &id)?.context("missing due job")?;
-        let (occurrence, attempt) = if let Some(mut run) = last {
-            ensure!(epoch >= run.epoch, "authority behind history");
-            ensure!(
-                run.request == job.prepare(host, run.name())?,
-                "job target changed"
-            );
-            let (_, retry) = job
-                .next(&run, status.attempt)
-                .context("job is not repeatable")?;
-            if matches!(run.phase, Phase::Uncertain) {
-                // The original guard may outlive a killed worker. Let other
-                // jobs through, but never overlap a known live attempt.
-                let fence = run
-                    .attempt_fence
-                    .as_deref()
-                    .context("missing attempt fence")?;
-                if host.running(root, fence)? {
-                    tx.execute(
-                        "UPDATE runtime_jobs SET poll_ms=?1 WHERE id=?2",
-                        params![now + 1000, id],
-                    )?;
-                    tx.commit()?;
-                    return Ok(());
-                }
-                ensure!(retry, "unknown outcomes require explicit retry permission");
-                run.epoch = epoch;
-                run.retire_read_only_job(&tx, now)?;
+        let entry = load(&tx, &self.1.app_id, &id)?.context("missing due job")?;
+        if let Some(run) = &entry.last
+            && matches!(run.phase, Phase::Uncertain)
+        {
+            // The original guard may outlive a killed worker. Let other
+            // jobs through, but never overlap a known live attempt.
+            let fence = run
+                .attempt_fence
+                .as_deref()
+                .context("missing attempt fence")?;
+            if host.running(root, fence)? {
+                tx.execute(
+                    "UPDATE runtime_jobs SET poll_ms=?1 WHERE id=?2",
+                    params![now + 1000, id],
+                )?;
+                tx.commit()?;
+                return Ok(());
             }
-            if retry {
-                (status.occurrence, status.attempt + 1)
-            } else {
-                (status.occurrence + 1, 1)
-            }
-        } else {
-            (1, 1)
-        };
-        let name = name(&id, occurrence, attempt);
-        let request = job.prepare(host, &name)?;
-        let mut run = create(&tx, &name, request, &self.1)?;
-        run.epoch = epoch;
-        publish(&tx, &mut run, now)?;
-        tx.execute(
-            "UPDATE runtime_jobs SET last_name=?1, occurrence=?2, attempt=?3, due_ms=NULL, poll_ms=0 WHERE id=?4",
-            params![name, occurrence, attempt, id],
-        )?;
+        }
+        admit(&tx, &self.1, host, &id, entry, epoch, now)?;
         tx.commit()?;
         Ok(())
     }

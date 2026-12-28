@@ -1,6 +1,6 @@
 //! Forget settled history, never the fact that a name has been used.
 use super::{Ledger, Phase, admission, check_store, inspect, triggers::handoff};
-use crate::native::prune::Transcripts;
+use crate::native::prune::{Attempt, Transcripts};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
@@ -92,7 +92,7 @@ impl Ledger {
         };
         let mut starts = tx.prepare(
             "SELECT step, epoch, json_extract(event,'$.nonce') FROM events
-             WHERE name=?1 AND json_extract(event,'$.type')='started' ORDER BY seq",
+             WHERE name=?1 AND json_extract(event,'$.type') IN ('started','retried') ORDER BY seq",
         )?;
         let scan = inspect::visit_runs(&tx, app, &authority, crate::now_ms()?, |run| {
             // Keep retirements as the audit of an outcome that was never known.
@@ -106,9 +106,25 @@ impl Ledger {
                 return Ok(());
             }
             if run.attempt_fence.is_some() && transcripts.present() {
-                let mut rows = starts.query([run.name()])?;
-                while let Some(row) = rows.next()? {
-                    transcripts.check(run, row.get(0)?, row.get(1)?, row.get(2)?)?;
+                let starts = starts
+                    .query_map([run.name()], |row| {
+                        Ok((
+                            row.get::<_, usize>(0)?,
+                            row.get(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut generation = 1;
+                for (index, (step, epoch, nonce)) in starts.iter().enumerate() {
+                    let replaced = starts.get(index + 1).is_some_and(|(next, ..)| next == step);
+                    let attempt = Attempt {
+                        step: *step,
+                        generation,
+                        replaced,
+                    };
+                    transcripts.check(run, attempt, *epoch, nonce)?;
+                    generation = if replaced { generation + 1 } else { 1 };
                 }
             }
             if let Some(stmt) = &mut select {
