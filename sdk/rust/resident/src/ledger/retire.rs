@@ -41,6 +41,46 @@ impl Retirement {
 }
 
 impl Run {
+    /// Only after the job scheduler revalidates the manifest, explicit retry
+    /// budget and original attempt. Record an automatic decision, never a
+    /// fabricated failure, completion or operator confirmation.
+    pub(super) fn retire_read_only_job(
+        &mut self,
+        db: &rusqlite::Connection,
+        now: u64,
+    ) -> Result<()> {
+        let Some(Step::Activity {
+            attempt_id,
+            writer_group: None,
+            ..
+        }) = self.step()
+        else {
+            anyhow::bail!("expected a reader");
+        };
+        ensure!(
+            self.manual() && self.effects.is_empty() && self.cancellation.is_none(),
+            "cannot retry a cancelled or effectful attempt"
+        );
+        let decision = Retirement {
+            run_id: self.request.run_id.clone(),
+            expected_version: self.seq,
+            attempt_id: attempt_id.clone(),
+            uncertainty_event_id: self.uncertainty_id().context("missing uncertainty ID")?,
+            request_id: "automatic-read-only-job-retry".into(),
+            effect_check_ref: "explicit-read-only-no-managed-effects".into(),
+            reason: "Runtime job opted into repeating an interrupted read.".into(),
+        };
+        append(
+            db,
+            self,
+            Event::Retired {
+                decision: Box::new(decision),
+            },
+            now,
+        )?;
+        publish(db, self, now)
+    }
+
     // The nonce in the original fence distinguishes even otherwise identical
     // histories in two separate stores. Never expose the actual fence.
     pub(super) fn uncertainty_id(&self) -> Option<String> {

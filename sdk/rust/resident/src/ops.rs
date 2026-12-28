@@ -25,6 +25,24 @@ pub(crate) fn try_dispatch(
     };
     let identity = host.identity();
     match command.as_str() {
+        "jobs" => {
+            let after = match rest {
+                [] => "",
+                [flag, id] if flag == "--after" => id,
+                _ => bail!("{USAGE}"),
+            };
+            println!("{}", Ledger::read_only(root)?.list_jobs(after)?);
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "remove-job" => {
+            let [flag, id] = rest else { bail!("{USAGE}") };
+            ensure!(flag == "--id", "{USAGE}");
+            let status = Ledger::open(root, false)?
+                .remove_job_id(None, id)?
+                .context("unknown runtime job")?;
+            println!("{}", serde_json::to_string(&status)?);
+            Ok(Some(ExitCode::SUCCESS))
+        }
         "logs" => {
             println!("{}", ledger::logs::read(root, &identity, rest)?);
             Ok(Some(ExitCode::SUCCESS))

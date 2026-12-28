@@ -208,6 +208,53 @@ On macOS, add `"runAtLogin": true` to the `morning` schedule to also
 [run once per GUI login](rust-operations.md#run-at-login-on-macos).
 Keep `overlap` set to `coalesce`. Omit `runAtLogin` for a portable calendar.
 
+## Queue a job from Rust
+
+With `wharfie_resident::run`, your ordinary CLI can submit work without
+starting another process. For example, register `refresh-page` with
+`.activity(...)` and declare `"refresh-page": {"uncertainty": "read-only"}`
+in `activities`. Declare an uncertainty policy on every other activity too.
+
+```rust
+use wharfie_resident::{Job, Jobs};
+
+fn watch(first_due_ms: u64) -> Result<String, Box<dyn std::error::Error>> {
+    let jobs = Jobs::open()?;
+    let refresh = Job::new("refresh-page", serde_json::json!({"page": 42}))
+        .at(first_due_ms)
+        .every(86_400_000)
+        .retry(4, 120_000);
+    Ok(jobs.put("page:42", refresh)?.id)
+}
+```
+
+`Jobs::open()` uses `WHARFIE_DATA_ROOT`. In a durable **writer-group**
+activity, use `Jobs::for_activity(ctx)?` before changing directory. Each
+operation checks the live attempt fence, cancellation and deadline. A
+committed job survives a subsequent failure of its producer. Mapping,
+immediate MCP calls and read-only activities cannot submit jobs.
+
+- `put` binds an app-wide key (1–512 UTF-8 bytes) to the exact revision,
+  activity, normalized JSON input and schedule. Repeat it to read current
+  progress; changing the definition fails. `jobs.get("page:42")?` looks up
+  the same status. `jobs.remove("page:42")?` stops future work and requests
+  cancellation of any active attempt. In the CLI, both return `None` for an
+  unknown key or a missing store without creating one. An activity needs an
+  existing store to verify its fence. History and key bindings survive removal.
+  Choose a fresh key to start again.
+- The default is one execution as soon as a worker or service is available.
+  `at` takes an absolute Unix time in milliseconds. `every` waits that many
+  milliseconds after a completed or definitively failed occurrence, including
+  its retries. Missed intervals do not build up.
+- `retry` sets the total attempts per occurrence (2–32) and fixed backoff
+  after failure or interruption. Both backoff and interval must be positive
+  and at most 2⁵² ms. **Only explicitly read-only handlers without managed
+  writes may repeat.** The declaration is your promise that repeating a
+  read is safe even after a crash. One-shot jobs can target writers.
+
+See [operate runtime jobs](rust-operations.md#operate-runtime-jobs) for
+interruption, removal and upgrade behavior.
+
 ## Declare activity settings
 
 The CLI and argument mapper see the caller's environment. By default the

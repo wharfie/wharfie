@@ -150,6 +150,7 @@ fn redacted_blocker(run: &Run) -> Value {
 #[derive(Debug)]
 pub(crate) struct RunScan {
     pub total: usize,
+    pub scheduled_jobs: usize,
     pub completed: usize,
     pub failed: usize,
     pub cancelled: usize,
@@ -180,6 +181,7 @@ impl RunScan {
 
     pub fn runs_quiescent(&self) -> bool {
         self.open_or_uncertain() == 0
+            && self.scheduled_jobs == 0
             && self.unsettled_effects == 0
             && self.unresolved_writers == 0
             && self.foreign_nonterminal == 0
@@ -188,6 +190,7 @@ impl RunScan {
     pub fn work_json(&self) -> Value {
         json!({
             "total": self.total,
+            "scheduledJobs": self.scheduled_jobs,
             "completed": self.completed,
             "failed": self.failed,
             "cancelled": self.cancelled,
@@ -219,6 +222,7 @@ impl RunScan {
             "runsQuiescent": runs_quiescent,
             "readyForHandoff": ready_for_handoff,
             "totalRuns": self.total,
+            "scheduledJobs": self.scheduled_jobs,
             "openOrUncertain": self.open_or_uncertain(),
             "nonterminal": self.nonterminal(),
             "uncertain": self.uncertain,
@@ -293,6 +297,7 @@ pub(crate) fn scan_runs(
     let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut scan = RunScan {
         total: 0,
+        scheduled_jobs: super::jobs::verify(tx, app_id)?,
         completed: 0,
         failed: 0,
         cancelled: 0,
@@ -589,6 +594,13 @@ fn build_next_steps(
         }));
     }
     if admission.state == "PAUSED" {
+        if scan.scheduled_jobs > 0 {
+            steps.push(json!({
+                "code": "remove-runtime-jobs",
+                "message": "Remove scheduled runtime jobs before handoff.",
+                "argv": ["jobs"],
+            }));
+        }
         steps.push(json!({
             "code": "check-admission",
             "message": "Admission is paused; review quiescence before resuming or completing handoff.",
@@ -646,6 +658,7 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
             "admission": Value::Null,
             "work": {
                 "total": 0,
+                "scheduledJobs": 0,
                 "completed": 0,
                 "failed": 0,
                 "cancelled": 0,
@@ -782,6 +795,7 @@ pub fn doctor(
                 "admission": Value::Null,
                 "work": {
                     "total": 0,
+                    "scheduledJobs": 0,
                     "completed": 0,
                     "failed": 0,
                     "cancelled": 0,

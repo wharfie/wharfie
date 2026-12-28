@@ -44,6 +44,12 @@ pub trait Host {
     /// Bind a run name to its input, steps and durable identities.
     fn prepare(&self, name: &str, start: Start) -> Result<Request>;
 
+    /// Explicit permission to repeat a runtime job. Absence of a writer
+    /// group alone says nothing about whether an activity can write.
+    fn repeatable_job(&self, _activity: &str) -> bool {
+        false
+    }
+
     /// Check the launch configuration before anything takes ownership.
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>>;
 

@@ -278,6 +278,34 @@ as `catch-up` or `only` when applicable. Restarting the worker, resetting a
 schedule or changing revisions does not repeat a consumed login. Sessions
 that no worker observed are not replayed.
 
+## Operate runtime jobs
+
+For [jobs submitted by the app](rust-applications.md#queue-a-job-from-rust):
+
+```sh
+"$app" wharfie jobs
+"$app" wharfie jobs --after ID
+"$app" wharfie remove-job --id ID
+```
+
+`jobs` shows 50 entries per page. Pass `nextAfter` to `--after` when
+present. The ID is derived from the app and key. Neither the key nor input
+is printed. `dueAtUnixMs` is the next scheduled admission. Before the first
+one `lastRun` is null; afterwards use `lastRun.name` with `inspect`, `logs`
+or `output`. Each attempt has its own retained run, named
+`ID-OCCURRENCE-ATTEMPT` (the `wj1_` prefix is reserved). Only the worker
+or service admits due attempts. `remove-job` is idempotent and requests
+ordinary cancellation; a crossing result can still win. `cancel` on an
+open run also stops repetition. During backoff use `remove-job`.
+
+An interrupted read with explicit retry budget stays `UNCERTAIN` until
+backoff expires and the worker no longer sees the old runner. In one
+transaction the worker records `RETIRED_UNKNOWN` with request ID
+`automatic-read-only-job-retry` and enqueues the next attempt. The old
+result is never inferred. A cancelled attempt, an interruption with no
+budget left or a run with managed effects gets no automatic recovery.
+Resolve remaining uncertainty as below.
+
 ## Upgrade or roll back
 
 Keep both binaries at distinct permanent paths. New runs use the selected
@@ -291,7 +319,13 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    "$app" wharfie admission pause --if-version VERSION
    ```
 
-2. Leave the worker running until `admission status` shows
+2. Pause also freezes due job admissions. Check `wharfie jobs` and remove
+   any schedules and pending retries with `remove-job` before handoff.
+   `quiescence.scheduledJobs` must be zero. Jobs are revision-bound; use
+   new keys for jobs in the next revision. A stopped backup retains job
+   definitions, inputs, due times and progress.
+
+   Leave the worker running until `admission status` shows
    `quiescence.runsQuiescent: true`. Pause blocks new submissions, not
    existing work. Deliver pending signals, let timers fire and resolve
    uncertainty before switching. If you abandon the update, use the current
@@ -412,7 +446,8 @@ process is running before acting. Use the epoch you just inspected.
 
 Takeover fences the old coordinator. Original timer deadlines and signal
 waits survive. An attempt that started without a committed outcome becomes
-`UNCERTAIN`. Starting another worker does not retry it.
+`UNCERTAIN`. Starting another worker does not retry it unless it is an
+[explicitly retryable runtime job](#operate-runtime-jobs).
 
 ## Protect writers and settle unknown outcomes
 

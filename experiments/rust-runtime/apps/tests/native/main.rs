@@ -5,6 +5,7 @@ mod cutoff;
 mod effects;
 mod environment;
 mod interruption;
+mod jobs;
 mod operations;
 mod recovery;
 mod service;

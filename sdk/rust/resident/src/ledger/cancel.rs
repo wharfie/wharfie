@@ -79,23 +79,8 @@ impl Ledger {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         super::check_store(&tx, &self.1, true)?;
         let mut run = load_for_app(&tx, name, &self.1.app_id)?.context("unknown run")?;
-        ensure!(
-            run.request.revision_id == self.1.revision_id,
-            "run belongs to a different application revision"
-        );
-        let open = run.idle() || matches!(run.phase, Phase::Started | Phase::Uncertain);
-        let changed = open && run.cancellation.is_none();
+        let changed = request(&tx, &mut run, &self.1.revision_id, request_id)?;
         if changed {
-            let now = crate::now_ms()?;
-            tx.execute(
-                "INSERT INTO cancellations(run_id, name, request_id, observed_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![run.request.run_id, name, request_id, now],
-            )?;
-            run.cancellation = Cancellation::find(&tx, &run.request.run_id)?;
-            if run.idle() {
-                publish(&tx, &mut run, now)?;
-            }
             tx.commit()?;
         }
         let outcome = match run.phase {
@@ -108,6 +93,36 @@ impl Ledger {
             "requestId": request_id, "changed": changed, "outcome": outcome, "run": run.summary(),
         }))
     }
+}
+
+/// Also used under the job removal lock. A crossing terminal still wins.
+pub(super) fn request(
+    db: &Connection,
+    run: &mut Run,
+    revision: &str,
+    request_id: &str,
+) -> Result<bool> {
+    ensure!(
+        run.request.revision_id == revision,
+        "run belongs to a different application revision"
+    );
+    let open = run.idle() || matches!(run.phase, Phase::Started | Phase::Uncertain);
+    if !open || run.cancellation.is_some() {
+        return Ok(false);
+    }
+    let now = crate::now_ms()?;
+    db.execute(
+        "INSERT INTO cancellations(run_id, name, request_id, observed_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![run.request.run_id, run.name, request_id, now],
+    )?;
+    run.cancellation = Cancellation::find(db, &run.request.run_id)?;
+    if run.idle() {
+        publish(db, run, now)?;
+    } else if matches!(run.phase, Phase::Uncertain) {
+        super::jobs::settled(db, run, now)?;
+    }
+    Ok(true)
 }
 
 /// Looks for a cancellation of one run on behalf of its activity. It needs no

@@ -3,6 +3,8 @@
 mod exchange;
 mod guard;
 pub(crate) mod ids;
+mod jobs;
+pub use jobs::Jobs;
 pub(crate) mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
@@ -27,6 +29,7 @@ use program::{FileId, Program, confirm_exit, limit, supervise};
 use rustix::{fs::statvfs, process::Pid};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{self, Read, Seek, Write},
     os::{
@@ -64,6 +67,7 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
     let mut args = env::args_os().skip(1);
     // A host has already chosen a role, whatever the arguments are.
     if env::var_os(MODE).is_some() || args.next().is_none_or(|word| word != "wharfie") {
+        jobs::register(&app, manifest);
         return app.run();
     }
     let result = args
@@ -94,19 +98,27 @@ struct Native {
     program: Arc<Program>,
     manifest: Manifest,
     revision_id: String,
-    managed_effects: bool,
+    managed_effects: BTreeSet<String>,
 }
 
 impl Native {
     fn open(app: &App, manifest: &str) -> Result<Self> {
-        let manifest = Manifest::parse(manifest, app.activities())
+        Self::registered(manifest, app.activities(), app.managed_activities())
+    }
+
+    fn registered<'a>(
+        manifest: &str,
+        activities: impl Iterator<Item = &'a str>,
+        managed: impl Iterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let manifest = Manifest::parse(manifest, activities)
             .context("invalid wharfie.app.json in this program")?;
         let program = Program::open().context("read this program")?;
         Ok(Self {
             revision_id: ids::revision(&manifest.value, &program.digest),
             program: Arc::new(program),
             manifest,
-            managed_effects: app.has_managed_effects(),
+            managed_effects: managed.map(str::to_owned).collect(),
         })
     }
 
@@ -202,6 +214,10 @@ impl Host for Native {
         }
     }
 
+    fn repeatable_job(&self, activity: &str) -> bool {
+        self.manifest.read_only(activity) && !self.managed_effects.contains(activity)
+    }
+
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
         let attempts = Attempts {
             settings: self.environment().settings()?,
@@ -209,7 +225,7 @@ impl Host for Native {
             revision_id: self.revision_id.clone(),
             root: absolute(root)?,
             directory: root.join(ATTEMPTS),
-            managed_effects: self.managed_effects,
+            managed_effects: !self.managed_effects.is_empty(),
             rehearsed: Mutex::default(),
         };
         // The store creates a data root that doesn't exist yet.

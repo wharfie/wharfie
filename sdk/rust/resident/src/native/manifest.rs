@@ -214,6 +214,12 @@ impl Manifest {
         &self.document.app.id
     }
 
+    pub(super) fn read_only(&self, id: &str) -> bool {
+        self.document.activities.get(id).is_some_and(
+            |activity| matches!(&activity.uncertainty, Policy::Reader(kind) if kind == "read-only"),
+        )
+    }
+
     pub(super) fn environment(&self) -> &crate::Environment {
         &self.document.environment
     }
