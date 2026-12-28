@@ -377,6 +377,14 @@ test.each([
     "const metadata = new URL('./package.json', import.meta.url);",
     /fails in a packaged executable/,
   ],
+  [
+    "if (new URL('.', import.meta.url) && import.meta.main) main();",
+    /fails in a packaged executable/,
+  ],
+  [
+    "if (import.meta.main) main(); else new URL('.', import.meta.url);",
+    /fails in a packaged executable/,
+  ],
 ])(
   'refuses startup code that packaging would repeat or break: %s',
   async (startup, message) => {
@@ -390,6 +398,7 @@ test.each([
 
 test.each([
   'if (import.meta.main) main();',
+  "import { fileURLToPath } from 'node:url';\nif (import.meta.main) { process.chdir(fileURLToPath(new URL('.', import.meta.url))); main(); }",
   'import.meta.main && main().catch(console.error);',
   'if (!import.meta.main) {} else main();',
   'import.meta.main ? main() : null;',
@@ -448,6 +457,30 @@ if (${guardedUrl}) main();`,
   await expect(
     initApp({ entry: 'cli.ts', print: true }, cwd),
   ).resolves.toMatchObject({ main: './cli.ts' });
+});
+
+test('distinguishes Node built-ins from declared npm packages with the same prefix', async () => {
+  write(
+    'package.json',
+    JSON.stringify({
+      ...metadata,
+      devDependencies: { node: '24.13.1', fs: '0.0.1' },
+    }),
+  );
+  write(
+    'cli.js',
+    `import { readFile } from 'node:fs/promises';
+export { stat } from 'fs/promises';
+export function main() { return readFile; }`,
+  );
+  await expect(initApp({ print: true }, cwd)).resolves.toMatchObject({
+    main: './cli.js',
+  });
+
+  write('cli.js', "import 'node';\nexport function main() {}");
+  await expect(initApp({ print: true }, cwd)).rejects.toThrow(
+    /npm package node,.*prepare-inputs/,
+  );
 });
 
 test('refuses npm packages in the CLI module but accepts erased types and aliases', async () => {
