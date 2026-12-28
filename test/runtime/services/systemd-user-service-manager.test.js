@@ -1424,10 +1424,21 @@ describe('systemd user service manager', () => {
     harness.calls.length = 0;
     harness.state.runtimeMode = 'starting';
 
-    await expect(harness.operator.converge()).rejects.toMatchObject({
+    // With no elapsed time the attempt cap alone must end the poll. There
+    // are three observations, with a wait between them but none after the last.
+    const wait = jest.fn(async () => undefined);
+    const operator = harness.createOperatorForTarget(TARGET, {
+      monotonicNow: () => 0,
+      startTimeoutMs: 2,
+      pollIntervalMs: 1,
+      wait,
+    });
+    await expect(operator.converge()).rejects.toMatchObject({
       code: 'systemd-user-service-health-timeout',
+      expected: 'healthy-or-failed',
       status: { health: 'starting' },
     });
+    expect(wait.mock.calls).toEqual([[1], [1]]);
     expect(systemdMutations(harness.calls)).toEqual([]);
   });
 
