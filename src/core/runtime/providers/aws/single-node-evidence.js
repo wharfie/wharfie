@@ -947,6 +947,54 @@ function inspectMetadata(instance) {
 }
 
 /**
+ * RunInstances creates only the primary interface. Other interfaces are
+ * spec drift only if termination is known to leave them intact. EC2 does
+ * not guarantee that the primary interface comes first in the list.
+ * @param {Record<string, any>} instance
+ * @returns {Record<string, any>}
+ */
+function livePrimaryInterface(instance) {
+  const interfaces = instance.NetworkInterfaces;
+  if (!Array.isArray(interfaces) || interfaces.length === 0) {
+    if (instance.State?.Name === 'pending')
+      throw new AwsSingleNodeEvidenceTransientError();
+    throw new AwsSingleNodeEvidenceConflictError();
+  }
+  let primary;
+  const ids = new Set();
+  for (const network of interfaces) {
+    const id = network?.NetworkInterfaceId;
+    const attachment = network?.Attachment;
+    const index = attachment?.DeviceIndex;
+    if (
+      !isPlainObject(network) ||
+      !isPlainObject(attachment) ||
+      !isProviderId(id, NETWORK_INTERFACE_ID_PATTERN) ||
+      ids.has(id) ||
+      !Number.isSafeInteger(index) ||
+      index < 0
+    ) {
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
+    ids.add(id);
+    if (index === 0) {
+      if (
+        primary ||
+        (attachment.NetworkCardIndex !== undefined &&
+          attachment.NetworkCardIndex !== 0)
+      ) {
+        throw new AwsSingleNodeEvidenceConflictError();
+      }
+      primary = network;
+    } else if (attachment.DeleteOnTermination !== false) {
+      throw new AwsSingleNodeEvidenceConflictError();
+    }
+  }
+  if (!primary) throw new AwsSingleNodeEvidenceConflictError();
+  return primary;
+}
+
+/**
  * @param {Record<string, any>} instance
  * @param {Readonly<Record<string, any>>} spec
  * @param {string} securityGroupId
@@ -1253,6 +1301,24 @@ async function inspectInstanceInternal(
       assertInstanceIdentity(record, intent, identity, clientToken, id);
       const { instance } = record;
       inspectRootMapping(instance, spec);
+      // Validate each projection before a later page or filter can fail.
+      // Never select one of two different SSH endpoints.
+      const primary = TERMINAL_INSTANCE_STATES.has(instance.State?.Name)
+        ? instance.NetworkInterfaces?.[0]
+        : livePrimaryInterface(instance);
+      for (const address of [
+        instance.PublicIpAddress,
+        primary?.Association?.PublicIp,
+      ]) {
+        if (typeof address === 'string' && isIPv4(address))
+          publicAddresses.add(address);
+      }
+      if (
+        isProviderId(primary?.NetworkInterfaceId, NETWORK_INTERFACE_ID_PATTERN)
+      )
+        interfaceIds.add(primary.NetworkInterfaceId);
+      if (publicAddresses.size > 1 || interfaceIds.size > 1)
+        throw new AwsSingleNodeEvidenceConflictError();
       // A later page, filter or attribute may fail. Only a checked launch
       // identity, never the raw inventory callback, is eligible for expiry.
       if (matchesLaunchIdentity(instance, spec))
@@ -1291,22 +1357,6 @@ async function inspectInstanceInternal(
         securityGroupIdentity.name,
         TERMINAL_INSTANCE_STATES.has(instance.State?.Name),
       );
-      // Validate both projections, including those preceding a bounded
-      // transition reread. Never select one of two different SSH endpoints.
-      const primary = instance.NetworkInterfaces?.[0];
-      for (const address of [
-        instance.PublicIpAddress,
-        primary?.Association?.PublicIp,
-      ]) {
-        if (typeof address === 'string' && isIPv4(address))
-          publicAddresses.add(address);
-      }
-      if (
-        isProviderId(primary?.NetworkInterfaceId, NETWORK_INTERFACE_ID_PATTERN)
-      )
-        interfaceIds.add(primary.NetworkInterfaceId);
-      if (publicAddresses.size > 1 || interfaceIds.size > 1)
-        throw new AwsSingleNodeEvidenceConflictError();
       const metadata = inspectMetadata(instance);
       const root = inspectRootMapping(instance, spec);
       return {

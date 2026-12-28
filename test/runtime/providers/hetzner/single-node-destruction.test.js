@@ -4,6 +4,10 @@ import { createApplicationRevision } from '../../../../src/core/runtime/applicat
 import { createArtifactRecord } from '../../../../src/core/runtime/artifact-record.js';
 import { sha256Base64Url } from '../../../../src/core/runtime/content-id.js';
 import {
+  decodeHetznerPrimaryIp,
+  decodeHetznerServer,
+} from '../../../../src/core/runtime/providers/hetzner/api-documents.js';
+import {
   HETZNER_DESTRUCTION_MAX_SETTLE_ATTEMPTS,
   HETZNER_DESTRUCTION_SETTLE_RETRY_DELAY_MILLISECONDS,
   convergeHetznerSingleNodeDestruction,
@@ -52,6 +56,8 @@ const IMAGE = Object.freeze({
 });
 const IDS = Object.freeze({ firewall: 10, primaryIp: 11, server: 12 });
 const ROLES = /** @type {const} */ (['server', 'primaryIp', 'firewall']);
+const IPV4 = { id: IDS.primaryIp, ip: '203.0.113.7', blocked: false };
+const API_LOCATION = { ...LOCATION, network_zone: LOCATION.networkZone };
 
 /** @param {string|Buffer} value */
 function digest(value) {
@@ -194,6 +200,22 @@ async function makeIntent() {
   });
 }
 
+/** @param {Awaited<ReturnType<typeof makeIntent>>} intent @param {Record<string, unknown>} [network] */
+function serverSnapshot(intent, network = {}) {
+  return decodeHetznerServer({
+    id: IDS.server,
+    name: intent.resources.server.ownership.name,
+    labels: intent.resources.server.ownership.labels,
+    status: 'running',
+    public_net: { ipv4: IPV4, ipv6: null, ...network },
+    location: API_LOCATION,
+    server_type: { id: 114, name: 'cx23' },
+    image: { id: IMAGE.id, name: IMAGE.name },
+    locked: false,
+    protection: { delete: false },
+  });
+}
+
 /**
  * @param {Awaited<ReturnType<typeof makeIntent>>} intent
  * @param {{initiallyAbsent?: boolean, lostResponseRole?: string, attemptFailure?: boolean, deletionRecordFailure?: boolean, waitFailure?: boolean, leaveServerPresent?: boolean}} [options]
@@ -207,17 +229,19 @@ function makeProvider(intent, options = {}) {
       appliedTo: [],
     },
     primaryIp: {
-      id: IDS.primaryIp,
-      name: intent.resources.primaryIp.ownership.name,
-      labels: intent.resources.primaryIp.ownership.labels,
-      assigneeId: null,
-      assigneeType: 'unassigned',
+      ...decodeHetznerPrimaryIp({
+        ...IPV4,
+        name: intent.resources.primaryIp.ownership.name,
+        labels: intent.resources.primaryIp.ownership.labels,
+        type: 'ipv4',
+        assignee_id: IDS.server,
+        assignee_type: 'server',
+        auto_delete: false,
+        location: API_LOCATION,
+        protection: { delete: false },
+      }),
     },
-    server: {
-      id: IDS.server,
-      name: intent.resources.server.ownership.name,
-      labels: intent.resources.server.ownership.labels,
-    },
+    server: { ...serverSnapshot(intent) },
   };
   /** @type {Record<string, any[]>} */
   const state = {
@@ -258,10 +282,18 @@ function makeProvider(intent, options = {}) {
     return item;
   }
 
+  function finishServerDeletion() {
+    state.server = state.server.filter((item) => item.id !== IDS.server);
+    resources.primaryIp.assigneeId = null;
+    resources.primaryIp.assigneeType = 'unassigned';
+  }
+
   /** @param {string} role @param {number} id */
   function remove(role, id) {
     events.push(`delete:${role}`);
-    if (!(role === 'server' && options.leaveServerPresent)) {
+    if (role === 'server' && id === IDS.server) {
+      if (!options.leaveServerPresent) finishServerDeletion();
+    } else {
       state[role] = state[role].filter((item) => item.id !== id);
     }
     if (options.lostResponseRole === role) {
@@ -321,6 +353,7 @@ function makeProvider(intent, options = {}) {
   });
   return {
     api,
+    finishServerDeletion,
     state,
     events,
     attempts,
@@ -372,6 +405,22 @@ function expectMutations(provider, roles) {
   expect(provider.api.deleteFirewall.mock.calls).toEqual(
     roles.includes('firewall') ? [[IDS.firewall]] : [],
   );
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof makeIntent>>} intent
+ * @param {ReturnType<typeof makeProvider>} provider
+ */
+async function rejectionBeforeFence(intent, provider) {
+  const outcome = await convergeHetznerSingleNodeDestruction({
+    intent,
+    storedResourceIds: IDS,
+    ...convergenceEffects(provider),
+  }).catch((/** @type {unknown} */ error) => error);
+  expect(provider.recordDestroyAttempt).not.toHaveBeenCalled();
+  expect(provider.recordDeletion).not.toHaveBeenCalled();
+  expectMutations(provider, []);
+  return outcome;
 }
 
 describe('Hetzner single-node destruction convergence', () => {
@@ -483,7 +532,8 @@ describe('Hetzner single-node destruction convergence', () => {
     // The journaled address is detached. The current assignment belongs to
     // another owner and can be lost as a side effect of deleting the server.
     const publicIpv4 = { id: 123, ip: '203.0.113.10', blocked: false };
-    provider.state.server[0].publicIpv4 = publicIpv4;
+    provider.state.server[0] = serverSnapshot(intent, { ipv4: publicIpv4 });
+    provider.state.primaryIp[0].assigneeId = null;
     provider.state.primaryIp.push({
       ...publicIpv4,
       name: 'operator-address',
@@ -494,14 +544,153 @@ describe('Hetzner single-node destruction convergence', () => {
       assigneeId: IDS.server,
     });
 
-    const outcome = await convergeHetznerSingleNodeDestruction({
+    const outcome = await rejectionBeforeFence(intent, provider);
+    expect(outcome).toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'server',
+      reason: 'unexpected-attachment',
+    });
+    expect(`${outcome} ${JSON.stringify(outcome)}`).not.toMatch(
+      /operator-address|203\.0\.113/u,
+    );
+  });
+
+  it.each([
+    ['missing IPv4 ID', { ipv4: { ip: IPV4.ip, blocked: false } }],
+    ['null IPv4 ID', { ipv4: { ...IPV4, id: null } }],
+    [
+      'IPv6 assignment',
+      { ipv6: { id: 123, ip: '2001:db8::/64', blocked: false } },
+    ],
+    ['contradictory empty IPv4 slot', { ipv4: null }],
+  ])('rejects server ownership with %s before fencing', async (_, network) => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    const snapshot = serverSnapshot(intent, network);
+    if ('ipv4' in network && network.ipv4 === null) {
+      // A later matching label/ID read cannot override the empty name read.
+      provider.api.listServers.mockResolvedValueOnce([snapshot]);
+    } else {
+      provider.state.server = [snapshot];
+    }
+    expect(await rejectionBeforeFence(intent, provider)).toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'server',
+      reason: 'unexpected-attachment',
+    });
+  });
+
+  it('rejects an empty server slot when the Primary IP still reports an assignment', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    provider.state.server = [serverSnapshot(intent, { ipv4: null })];
+    expect(await rejectionBeforeFence(intent, provider)).toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'primaryIp',
+      reason: 'unexpected-attachment',
+    });
+  });
+
+  it('requires an exact Primary IP ID read even when both lists match', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    provider.api.getPrimaryIp.mockRejectedValueOnce({ status: 404 });
+    expect(await rejectionBeforeFence(intent, provider)).toMatchObject({
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'primaryIp',
+      reason: 'unexpected-attachment',
+    });
+  });
+
+  it('sanitizes Primary IP inventory failures even if the provider echoes the internal code', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    provider.api.listPrimaryIps.mockRejectedValueOnce({
+      code: 'HETZNER_DESTRUCTION_READ_FAILED',
+      message: 'provider detail hcloud-secret-token',
+    });
+    expect(await rejectionBeforeFence(intent, provider)).toMatchObject({
+      code: 'HETZNER_DESTRUCTION_READ_FAILED',
+      role: 'primaryIp',
+      message: 'Hetzner primaryIp ownership inventory failed.',
+    });
+  });
+
+  it('removes an explicitly addressless server but leaves a coexisting look-alike untouched', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    const owned = serverSnapshot(intent, { ipv4: null });
+    const other = { id: 123, name: `${owned.name}-copy`, labels: {} };
+    provider.state.server = [other, owned];
+    provider.state.primaryIp[0].assigneeId = null;
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        intent,
+        storedResourceIds: IDS,
+        ...convergenceEffects(provider),
+      }),
+    ).resolves.toMatchObject({ status: 'destroyed' });
+    expectMutations(provider, ROLES);
+    expect(provider.state.server).toEqual([other]);
+  });
+
+  it.each([
+    ['wrong assignee', { assigneeId: 123 }, 'unexpected-attachment'],
+    ['wrong IP', { ip: '203.0.113.10' }, 'unexpected-attachment'],
+    ['wrong labels', { labels: {} }, 'spec-mismatch'],
+  ])(
+    'blocks server deletion for %s in the Primary IP ID read',
+    async (_, change, reason) => {
+      const intent = await makeIntent();
+      const provider = makeProvider(intent);
+      provider.api.getPrimaryIp.mockResolvedValueOnce({
+        ...provider.state.primaryIp[0],
+        ...change,
+      });
+      expect(await rejectionBeforeFence(intent, provider)).toMatchObject({
+        code: 'HETZNER_DESTRUCTION_CONFLICT',
+        role: 'primaryIp',
+        reason,
+      });
+      expect(provider.api.getPrimaryIp.mock.calls).toEqual([[IDS.primaryIp]]);
+    },
+  );
+
+  it('checks Primary IP retention in the label snapshot after the server fence and on restart', async () => {
+    const intent = await makeIntent();
+    const provider = makeProvider(intent);
+    const [ip] = provider.state.primaryIp;
+    const input = {
       intent,
       storedResourceIds: IDS,
       ...convergenceEffects(provider),
-    }).catch((/** @type {unknown} */ error) => error);
-    expectMutations(provider, []);
+    };
+    const conflict = {
+      code: 'HETZNER_DESTRUCTION_CONFLICT',
+      role: 'primaryIp',
+      reason: 'unexpected-attachment',
+    };
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        ...input,
+        recordDestroyAttempt: async (/** @type {any} */ attempt) => {
+          await provider.recordDestroyAttempt(attempt);
+          provider.api.listPrimaryIps
+            .mockResolvedValueOnce([ip])
+            .mockResolvedValueOnce([{ ...ip, autoDelete: true }]);
+        },
+      }),
+    ).rejects.toMatchObject(conflict);
+    ip.autoDelete = true;
+    await expect(
+      convergeHetznerSingleNodeDestruction({
+        ...input,
+        ...recoveryEvidence(provider),
+      }),
+    ).rejects.toMatchObject(conflict);
+    expect(provider.attempts.map((record) => record.role)).toEqual(['server']);
     expect(provider.recordDeletion).not.toHaveBeenCalled();
-    expect(outcome).toMatchObject({ code: 'HETZNER_DESTRUCTION_CONFLICT' });
+    expectMutations(provider, []);
   });
 
   it.each(ROLES)(
@@ -833,7 +1022,7 @@ describe('Hetzner single-node destruction convergence', () => {
     async (kind) => {
       const intent = await makeIntent();
       const provider = makeProvider(intent);
-      provider.state.server = [];
+      provider.finishServerDeletion();
       provider.state.primaryIp = [];
       const [firewall] = provider.state.firewall;
       const targets = Array.from({ length: 6 }, (_, i) => ({
@@ -886,7 +1075,7 @@ describe('Hetzner single-node destruction convergence', () => {
   it('refuses to delete an address assigned to another server', async () => {
     const intent = await makeIntent();
     const provider = makeProvider(intent);
-    provider.state.server = [];
+    provider.finishServerDeletion();
     Object.assign(provider.state.primaryIp[0], {
       assigneeId: 123,
       assigneeType: 'server',
@@ -971,7 +1160,7 @@ describe('Hetzner single-node destruction convergence', () => {
       expect(milliseconds).toBe(
         HETZNER_DESTRUCTION_SETTLE_RETRY_DELAY_MILLISECONDS,
       );
-      provider.state.server = [];
+      provider.finishServerDeletion();
     });
 
     await expect(
@@ -1018,7 +1207,7 @@ describe('Hetzner single-node destruction convergence', () => {
     expect(provider.attempts).toHaveLength(1);
     expect(provider.deletions).toHaveLength(0);
 
-    provider.state.server = [];
+    provider.finishServerDeletion();
     await expect(
       convergeHetznerSingleNodeDestruction({
         intent,

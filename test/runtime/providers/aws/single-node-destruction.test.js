@@ -43,6 +43,8 @@ const {
   createAwsSingleNodeRunInstancesClientToken,
 } =
   await import('../../../../src/core/runtime/providers/aws/resource-identity.js');
+const { AWS_SINGLE_NODE_PRIMARY_NETWORK_INTERFACE_DESCRIPTION } =
+  await import('../../../../src/core/runtime/providers/aws/single-node-requests.js');
 jest.unstable_mockModule(EVIDENCE_IMPORT, () => ({
   ...evidence,
   inspectAwsSingleNodeEmptyCompute,
@@ -477,6 +479,25 @@ function ec2Inventory(provider) {
     InstanceId: IDS.instance,
     ClientToken: createAwsSingleNodeRunInstancesClientToken(INTENT),
     SubnetId: subnet.subnetId,
+    VpcId: vpc.vpcId,
+    PublicIpAddress: '198.51.100.7',
+    NetworkInterfaces: [
+      {
+        NetworkInterfaceId: 'eni-0123456789abcdef0',
+        Description: AWS_SINGLE_NODE_PRIMARY_NETWORK_INTERFACE_DESCRIPTION,
+        InterfaceType: 'interface',
+        SubnetId: subnet.subnetId,
+        VpcId: vpc.vpcId,
+        Groups: [{ GroupId: IDS.securityGroup, GroupName: group.name }],
+        Association: { PublicIp: '198.51.100.7' },
+        Attachment: {
+          DeviceIndex: 0,
+          NetworkCardIndex: 0,
+          DeleteOnTermination: true,
+          Status: 'attached',
+        },
+      },
+    ],
     RootDeviceName: image.rootDeviceName,
     BlockDeviceMappings: [
       diskMapping(image.rootDeviceName, IDS.rootVolume, false),
@@ -507,14 +528,22 @@ function ec2Inventory(provider) {
   const api = {
     ...provider.api,
     describeInstances: jest.fn(async () => {
+      if (state.instance.status === 'absent') return { Reservations: [] };
+      const current =
+        state.instance.status === 'terminal'
+          ? {
+              ...instance,
+              State: { Name: 'terminated' },
+              NetworkInterfaces: [],
+              BlockDeviceMappings: [],
+            }
+          : instance;
       const reservation = {
         ReservationId: 'r-0123456789abcdef0',
         OwnerId: providerScope.accountId,
-        Instances: [instance],
+        Instances: [current],
       };
-      return {
-        Reservations: state.instance.status === 'present' ? [reservation] : [],
-      };
+      return { Reservations: [reservation] };
     }),
     describeInstanceAttribute: async (
       /** @type {{Attribute: string}} */ { Attribute },
@@ -713,27 +742,91 @@ describe('AWS single-node destruction convergence', () => {
     const { input, instance } = ec2Inventory(provider);
     // RunInstances creates only device 0. Termination would also delete
     // device 1, even though it is outside the deployment's authority.
-    Object.assign(instance, {
-      NetworkInterfaces: [0, 1].map((DeviceIndex) => ({
-        NetworkInterfaceId: `eni-${DeviceIndex}123456789abcdef0`,
-        Attachment: {
-          DeviceIndex,
-          NetworkCardIndex: 0,
-          DeleteOnTermination: true,
-          Status: 'attached',
-        },
-      })),
+    const [primary] = instance.NetworkInterfaces;
+    instance.NetworkInterfaces.push({
+      ...primary,
+      NetworkInterfaceId: 'eni-1123456789abcdef0',
+      Description: 'operator-private-interface',
+      Attachment: { ...primary.Attachment, DeviceIndex: 1 },
     });
 
     const outcome = await provider
       .converge(input)
       .catch((/** @type {unknown} */ error) => error);
     expectMutations(provider, []);
+    expect(provider.recordDestroyAttempt).not.toHaveBeenCalled();
     expect(provider.recordDeletion).not.toHaveBeenCalled();
     expect(outcome).toMatchObject({
       code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
       role: 'instance',
+      reason: 'ownership-ambiguity',
     });
+    expect(`${outcome} ${JSON.stringify(outcome)}`).not.toMatch(
+      /operator-private|eni-1123/u,
+    );
+  });
+
+  it('refuses unknown secondary retention on one projection after the termination fence', async () => {
+    const provider = makeProvider();
+    const { input, instance } = ec2Inventory(provider);
+    const [primary] = instance.NetworkInterfaces;
+    const secondary = {
+      ...primary,
+      NetworkInterfaceId: 'eni-1123456789abcdef0',
+      Attachment: { ...primary.Attachment, DeviceIndex: 1 },
+    };
+    Reflect.deleteProperty(secondary.Attachment, 'DeleteOnTermination');
+    const { recordDestroyAttempt } = provider;
+    await expect(
+      provider.converge({
+        ...input,
+        recordDestroyAttempt: async (
+          /** @type {Record<string, any>} */ attempt,
+        ) => {
+          await recordDestroyAttempt(attempt);
+          input.api.describeInstances.mockResolvedValueOnce({
+            Reservations: [
+              {
+                ReservationId: 'r-0123456789abcdef0',
+                OwnerId: INTENT.plan.providerSpec.providerScope.accountId,
+                Instances: [
+                  { ...instance, NetworkInterfaces: [primary, secondary] },
+                ],
+              },
+            ],
+          });
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'AWS_SINGLE_NODE_DESTRUCTION_CONFLICT',
+      role: 'instance',
+      reason: 'ownership-ambiguity',
+    });
+    expect(provider.attempts.map((record) => record.role)).toEqual([
+      'instance',
+    ]);
+    expectMutations(provider, []);
+    expect(provider.recordDeletion).not.toHaveBeenCalled();
+  });
+
+  it('can terminate with an explicitly retained secondary listed before device zero', async () => {
+    const provider = makeProvider();
+    const { input, instance } = ec2Inventory(provider);
+    const [primary] = instance.NetworkInterfaces;
+    instance.NetworkInterfaces.unshift({
+      ...primary,
+      NetworkInterfaceId: 'eni-1123456789abcdef0',
+      Association: { PublicIp: '198.51.100.8' },
+      Attachment: {
+        ...primary.Attachment,
+        DeviceIndex: 1,
+        DeleteOnTermination: false,
+      },
+    });
+    await expect(provider.converge(input)).resolves.toMatchObject({
+      status: 'destroyed',
+    });
+    expectMutations(provider, ROLES);
   });
 
   it.each(ROLES)(
@@ -774,7 +867,7 @@ describe('AWS single-node destruction convergence', () => {
         ...recoveryEvidence(provider),
       });
       expect(result.status).toBe('destroyed');
-      // Two complete empty polls; volumes also require the attachment index.
+      // Two complete terminal/empty polls; volumes also query attachments.
       expect(read).toHaveBeenCalledTimes(role === 'rootVolume' ? 6 : 4);
       expectMutations(provider, ROLES);
       expect(provider.attempts.map((record) => record.role)).toEqual(ROLES);
