@@ -11,11 +11,9 @@ npm install --save-dev @wharfie/wharfie@0.0.19 --save-exact
 ./node_modules/.bin/wharfie --help
 ```
 
-The READMEs bundled with v0.0.19 still show v0.0.17 examples. If you
-previously ran `npm install --save-dev @wharfie/wharfie@0.0.17`, update
-`package.json` with the install command above. For AWS, install the
-[matching pair](#aws-deployment-companion) together instead. Then rebuild
-your executable to get the [operator read fix](https://github.com/wharfie/wharfie/issues/183).
+The READMEs bundled with v0.0.19 still show v0.0.17 examples. Use the
+v0.0.19 command above or, for AWS, install the [matching pair](#aws-deployment-companion).
+Rebuild existing executables to get the [operator read fix](https://github.com/wharfie/wharfie/issues/183).
 
 Use a fresh data root or new deployment. v0.0.19 had
 [hosted checks only](recipient-preview.md#release-evidence):

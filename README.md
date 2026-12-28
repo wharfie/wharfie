@@ -8,8 +8,8 @@ server keep that work running after you disconnect. The recipient needs
 neither Node nor your source tree.
 
 **Writing Rust?** [Build and run with Cargo alone](docs/guides/rust-applications.md)
-from a checkout, or [package a compiled program](docs/guides/native-applications.md)
-with the Node builder. The npm package doesn't include the Rust SDK.
+using the `v0.0.19` Git tag or a local checkout. You can also
+[package a compiled program](docs/guides/native-applications.md) with the Node builder.
 
 [Documentation](docs/README.md) · [v0.0.19 preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.19) · [CI](https://github.com/wharfie/wharfie/actions/workflows/ci.yml)
 

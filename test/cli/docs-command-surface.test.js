@@ -317,16 +317,16 @@ describe('docs command surface', () => {
     expect(installationDoc).toContain('npm ci');
     expect(installationDoc).toContain('node ./bin/wharfie --help');
     expect(installationDoc).toMatch(/standalone builder\s+binary/u);
-    expect(installationDoc).toContain(
-      'npm install --save-dev @wharfie/wharfie@0.0.17',
+    // The checkout can advance before the next preview is published.
+    const publishedVersion = '0.0.19';
+    const firstInstall = installationDoc.match(/^npm install .+$/mu)?.[0];
+    expect(firstInstall).toBe(
+      `npm install --save-dev @wharfie/wharfie@${publishedVersion} --save-exact`,
     );
-    const version = installationDoc.match(
-      /npm install --save-dev @wharfie\/wharfie@(\d+\.\d+\.\d+)/u,
-    )?.[1];
     for (const file of ['README.md', 'docs/guides/quickstart.md']) {
       const entryPage = await fsp.readFile(path.join(repoRoot, file), 'utf8');
       expect(entryPage).toContain(
-        `--branch v${version} https://github.com/wharfie/wharfie.git`,
+        `--branch v${publishedVersion} https://github.com/wharfie/wharfie.git`,
       );
     }
     expect(installationDoc).toContain('not ready for production use');

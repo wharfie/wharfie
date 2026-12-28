@@ -22,7 +22,7 @@ The matching AWS companion is a GitHub release download only.
 | Build a CLI, share it, and keep it running         | [Recipient preview](guides/recipient-preview.md)                                                |
 | Install the builder or matching AWS companion      | [Installation](guides/installation.md)                                                          |
 | Write a JS or TS application                       | [Quickstart](guides/quickstart.md) and [application structure](guides/application-structure.md) |
-| Write a Rust application (development)             | [Rust SDK and worked example](guides/rust-applications.md)                                      |
+| Write a Rust application with Cargo                | [Rust SDK and worked example](guides/rust-applications.md)                                      |
 | Inspect and recover a crashed cloud deployment     | [Remote recovery](guides/remote-recovery.md)                                                    |
 | Operate an existing Linux service                  | [Single-host developer preview](guides/developer-preview.md)                                    |
 | Look up source and packaged commands (development) | [CLI and runtime reference](guides/cli-reference.md)                                            |
@@ -74,13 +74,17 @@ runs the embedded operator.
 - [Drain before updating](guides/graceful-updates.md) — let accepted work finish on the installed release before switching a packaged service or deployment. A v0.0.17 release can't drain.
 - [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.
 
+## Rust applications
+
+[Use the Rust SDK](guides/rust-applications.md#write-the-program) from the
+`v0.0.19` Git tag or a local checkout. [Operate the Node-free executable](guides/rust-operations.md)
+or package a compiled program with the v0.0.19 Node builder.
+
 ## In the development checkout
 
-Use the [contributor toolchain](../contributing/contributing.md) for the
-following tools, which aren't in the npm package:
-
-- [Write an application with the Rust SDK](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo. [Operate the Node-free executable](guides/rust-operations.md) or package a compiled program with the v0.0.19 Node builder.
-- [Upgrade a macOS login worker](guides/macos-upgrade.md) — use the checkout's preflight script to check packages, calendars, separate jobs and app permissions before replacing or rolling back.
+To [upgrade a macOS login worker](guides/macos-upgrade.md), use the
+[contributor toolchain](../contributing/contributing.md) and the checkout's
+preflight script to check packages, calendars, separate jobs and app permissions.
 
 **Checkout experiments (not generally available):** try the
 [JS/TS bridge to the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and its
