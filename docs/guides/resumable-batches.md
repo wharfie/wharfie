@@ -152,8 +152,10 @@ original error and may hold private data. An activity's recorded failure leaves
 - Ending a process does not recall a request it already sent, or stop a child
   process it started. `verify` must allow for both.
 
-Checkpoint writes are never abandoned halfway, so slow storage can stretch a pass
-beyond its budget. So can a callback that blocks the thread.
+`totalBudgetMs` is a cooperative limit. The runner waits for every store call,
+including `acquire` and `release`, to settle even after the budget runs out.
+A custom store that never settles can stall the pass indefinitely. A callback
+that blocks the thread can also overrun the budget.
 
 ## The file store
 
@@ -173,10 +175,15 @@ directory first, on a local macOS or Linux disk, with access only for its owner
 - **Power loss:** each checkpoint is flushed to the drive before the runner goes
   on (`synchronous=EXTRA`, plus `fullfsync` on macOS). It survives if the
   filesystem and drive honor that flush.
-- **Damage:** each time a pass opens a queue, it checks the file's structure, and
-  it checks a checksum on every record it reads. Damage, including an emptied file,
-  is refused (`batch-store-corrupt`) and never treated as a new queue. To start
-  over, move the file away together with any `-journal` file beside it.
+- **Damage:** each time a pass opens a queue, it checks the file's structure and
+  a checksum covering the cursor and all checkpoint keys. A missing or renamed
+  checkpoint stops the pass before selection. Each checkpoint's contents are
+  checked when read. Detected damage, including an emptied file, is refused
+  (`batch-store-corrupt`). To start over, move the file away together with any
+  `-journal` file beside it.
+
+Earlier development files without the checkpoint key checksum are also refused.
+Their remaining rows cannot prove that no checkpoints were lost.
 
 Checksums catch accidents, not a deliberate edit. Nothing can detect a deleted
 file or an older copy put back in its place: the items it has forgotten count as
@@ -185,7 +192,7 @@ new. With `verify` they are checked first. Without it they run again.
 Don't open these files from your own code while a pass runs in the same process.
 Closing them again can drop the lock.
 
-Completed checkpoints are kept, and the structure check gets slower as a file
+Completed checkpoints are kept, and the opening checks get slower as a file
 grows. When a queue is retired, delete its directory.
 
 ## Use your own store

@@ -19,7 +19,7 @@ import { BatchError } from './errors.js';
  * @typedef {import('node:sqlite').DatabaseSync} Database
  */
 
-const FORMAT = 'wharfie.batch-store.v1';
+const FORMAT = 'wharfie.batch-store.v2';
 const SIDECAR_SUFFIXES = ['-journal', '-wal', '-shm'];
 // SQLite primary result codes, the low byte of an extended code.
 const SQLITE_ERROR = 1;
@@ -61,6 +61,25 @@ function digest(...fields) {
   return createHash('sha256')
     .update(JSON.stringify([FORMAT, ...fields]))
     .digest('hex');
+}
+
+/**
+ * @param {import('node:crypto').Hash} keys - Checkpoint keys in insertion order.
+ * @param {Uint8Array} bytes - Exact key bytes, even if damaged.
+ * @returns {import('node:crypto').Hash} - The same hash with one length-prefixed key appended.
+ */
+function appendKey(keys, bytes) {
+  return keys.update(`${bytes.length}:`).update(bytes);
+}
+
+/**
+ * @param {string} queue - Queue identity.
+ * @param {unknown} after - Last key written.
+ * @param {import('node:crypto').Hash} [keys] - All checkpoint keys, empty for a new queue.
+ * @returns {string} - Checksum of the cursor and checkpoint membership.
+ */
+function queueDigest(queue, after, keys = createHash('sha256')) {
+  return digest(queue, after, keys.copy().digest('hex'));
 }
 
 /**
@@ -134,7 +153,7 @@ function create(directory, file, queue) {
       `);
       db.prepare('INSERT INTO queue VALUES (1, ?, NULL, ?)').run(
         queue,
-        digest(queue, null),
+        queueDigest(queue, null),
       );
       db.exec('COMMIT');
     } finally {
@@ -175,20 +194,32 @@ function hold(db, queue) {
   );
   const check = db.prepare('PRAGMA integrity_check(1)').get();
   const head = db.prepare('SELECT name, after, digest FROM queue').get();
-  if (
-    check?.integrity_check !== 'ok' ||
-    head?.name !== queue ||
-    head.digest !== digest(queue, head.after)
-  ) {
+  if (check?.integrity_check !== 'ok' || head?.name !== queue) {
+    throw new BatchError('batch-store-corrupt');
+  }
+
+  // A missing row has no checksum left to check. Scan keys once per lease,
+  // then extend the hash only on insert. Updates must preserve rowid order.
+  let keys = createHash('sha256');
+  const scan = db.prepare(
+    'SELECT CAST(key AS BLOB) AS bytes FROM checkpoints ORDER BY rowid',
+  );
+  for (const row of scan.iterate()) {
+    appendKey(keys, /** @type {Uint8Array} */ (row.bytes));
+  }
+  if (head.digest !== queueDigest(queue, head.after, keys)) {
     throw new BatchError('batch-store-corrupt');
   }
 
   const select = db.prepare(
     'SELECT workId, revision, state, digest FROM checkpoints WHERE key = ?',
   );
-  const replace = db.prepare(
-    'INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?, ?)',
-  );
+  const replace = db.prepare(`
+    INSERT INTO checkpoints VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      workId = excluded.workId, revision = excluded.revision,
+      state = excluded.state, digest = excluded.digest
+  `);
   const advance = db.prepare('UPDATE queue SET after = ?, digest = ?');
 
   /**
@@ -226,6 +257,10 @@ function hold(db, queue) {
         ) {
           return false;
         }
+        const nextKeys =
+          expectedRevision === null
+            ? appendKey(keys.copy(), Buffer.from(key))
+            : keys;
         db.exec('BEGIN');
         replace.run(
           key,
@@ -234,8 +269,9 @@ function hold(db, queue) {
           state,
           digest(queue, key, workId, revision, state),
         );
-        advance.run(key, digest(queue, key));
+        advance.run(key, queueDigest(queue, key, nextKeys));
         db.exec('COMMIT');
+        keys = nextKeys;
         return true;
       } catch (error) {
         if (db.isTransaction) db.exec('ROLLBACK');

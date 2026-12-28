@@ -1,3 +1,5 @@
+import { addAbortListener } from 'node:events';
+
 /**
  * @typedef Budget
  * @property {AbortSignal} signal - Cooperative cancellation signal.
@@ -21,11 +23,14 @@ export function startBudget(milliseconds, parent) {
   const stop = () => controller.abort();
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
+  /** @type {ReturnType<typeof addAbortListener> | undefined} */
+  let listener;
   if (parentStopped()) {
     stop();
   } else {
+    // Application listeners can stop propagation on any of these signals.
+    if (parentSignal) listener = addAbortListener(parentSignal, stop);
     timer = setTimeout(stop, milliseconds);
-    parentSignal?.addEventListener('abort', stop, { once: true });
   }
   return {
     signal: controller.signal,
@@ -35,7 +40,7 @@ export function startBudget(milliseconds, parent) {
     },
     close() {
       clearTimeout(timer);
-      parentSignal?.removeEventListener('abort', stop);
+      listener?.[Symbol.dispose]();
     },
   };
 }
@@ -64,11 +69,10 @@ export function settleWithin(callback, signal, graceMs) {
         graceMs,
       );
     };
-    if (signal.aborted) startGrace();
-    else signal.addEventListener('abort', startGrace, { once: true });
+    const listener = addAbortListener(signal, startGrace);
     settled.then((outcome) => {
       clearTimeout(timer);
-      signal.removeEventListener('abort', startGrace);
+      listener[Symbol.dispose]();
       resolve(outcome);
     });
   });

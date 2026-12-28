@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createFileBatchStore, runResumableBatch } from '../../src/app.js';
 import {
   createBatchDirectory,
+  createDestination,
   progress,
   removeBatchDirectories,
   selectFrom,
@@ -232,6 +233,35 @@ describe('createFileBatchStore', () => {
       });
       expect(readdirSync(directory)).toEqual(before);
     }
+  });
+
+  it.each([
+    "DELETE FROM checkpoints WHERE key = 'a'",
+    "UPDATE checkpoints SET key = 'c' WHERE key = 'a'",
+    "UPDATE checkpoints SET key = key || char(0) WHERE key = 'a'",
+  ])('refuses a missing or misplaced completed checkpoint: %s', async (sql) => {
+    const directory = createBatchDirectory();
+    const destination = createDestination();
+    const options = {
+      store: createFileBatchStore(directory),
+      queue: QUEUE,
+      maxItems: 10,
+      totalBudgetMs: 5_000,
+      itemBudgetMs: 5_000,
+      next: selectFrom({ a: '1', b: '1' }),
+      perform: destination.perform,
+    };
+    await expect(runResumableBatch(options)).resolves.toMatchObject({
+      completed: 2,
+    });
+
+    // SQLite still sees a valid database, and the cursor still points at b.
+    edit(path.join(directory, readdirSync(directory)[0]), sql);
+    await expect(runResumableBatch(options)).rejects.toMatchObject({
+      code: 'batch-store-corrupt',
+      details: { visited: 0, attempted: 0 },
+    });
+    expect(destination.keys).toEqual(['a', 'b']);
   });
 
   it('does not deny earlier effects when it finds damage later in a pass', async () => {

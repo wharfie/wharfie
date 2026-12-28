@@ -85,7 +85,10 @@ export interface ResumableBatchOptions {
   readonly queue: string;
   /** Most keys to visit in this pass, including completed ones. */
   readonly maxItems: number;
-  /** Time for the whole pass, including checkpoint writes. */
+  /**
+   * Cooperative time limit for the whole pass. Store calls, including acquire
+   * and release, are awaited to settlement and can outlast this limit.
+   */
   readonly totalBudgetMs: number;
   /** Time for one item's `verify` and `perform` calls together. */
   readonly itemBudgetMs: number;

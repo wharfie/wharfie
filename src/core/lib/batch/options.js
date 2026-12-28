@@ -3,18 +3,6 @@
 const MAX_IDENTITY_BYTES = 512;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_SETTLE_GRACE_MS = 100;
-const OPTION_KEYS = new Set([
-  'store',
-  'queue',
-  'maxItems',
-  'totalBudgetMs',
-  'itemBudgetMs',
-  'settleGraceMs',
-  'signal',
-  'next',
-  'perform',
-  'verify',
-]);
 
 /**
  * Reject identities that UTF-8 storage would truncate or alias.
@@ -59,10 +47,23 @@ export function readOptions(input) {
   if (!input || typeof input !== 'object') {
     throw new TypeError('runResumableBatch requires options.');
   }
-  const { settleGraceMs = DEFAULT_SETTLE_GRACE_MS, ...rest } = input;
-  const options = { ...rest, settleGraceMs };
-  for (const key of Object.keys(options)) {
-    if (!OPTION_KEYS.has(key)) {
+  // A spread would silently drop a prototype method or non-enumerable verify.
+  const hasVerify = 'verify' in input;
+  const { settleGraceMs = DEFAULT_SETTLE_GRACE_MS } = input;
+  const options = {
+    store: input.store,
+    queue: input.queue,
+    maxItems: input.maxItems,
+    totalBudgetMs: input.totalBudgetMs,
+    itemBudgetMs: input.itemBudgetMs,
+    settleGraceMs,
+    signal: input.signal,
+    next: input.next,
+    perform: input.perform,
+    verify: input.verify,
+  };
+  for (const key of Object.keys(input)) {
+    if (!Object.hasOwn(options, key)) {
       throw new TypeError(`runResumableBatch.${key} is not supported.`);
     }
   }
@@ -75,7 +76,7 @@ export function readOptions(input) {
     throw new TypeError('runResumableBatch.store must be a batch store.');
   }
   for (const name of /** @type {const} */ (['next', 'perform', 'verify'])) {
-    if (name === 'verify' && !Object.hasOwn(input, name)) continue;
+    if (name === 'verify' && !hasVerify) continue;
     if (typeof options[name] !== 'function') {
       throw new TypeError(`runResumableBatch.${name} must be a function.`);
     }

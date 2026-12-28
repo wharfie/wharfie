@@ -2,6 +2,7 @@
 
 import { afterAll, describe, expect, it } from '@jest/globals';
 import { execFile } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -103,6 +104,25 @@ describe('runResumableBatch', () => {
       progress('exhausted', { visited: 1, attempted: 1, completed: 1 }),
     );
   });
+
+  it.each(['inherited', 'non-enumerable'])(
+    'checks the %s verifier before starting an effect',
+    async (kind) => {
+      const destination = createDestination();
+      const options = batch({
+        next: selectFrom({ a: '1' }),
+        perform: destination.perform,
+      });
+      const verify = () => 'committed';
+      if (kind === 'inherited') Object.setPrototypeOf(options, { verify });
+      else Object.defineProperty(options, 'verify', { value: verify });
+
+      await expect(runResumableBatch(options)).resolves.toEqual(
+        progress('exhausted', { visited: 1, completed: 1, recovered: 1 }),
+      );
+      expect(destination.keys).toEqual([]);
+    },
+  );
 
   it('continues after the last visited key and wraps around once', async () => {
     const visits = /** @type {string[]} */ ([]);
@@ -387,6 +407,57 @@ describe('runResumableBatch', () => {
     ).resolves.toEqual(
       progress('unsettled', { visited: 1, deferred: 1, timedOut: 1 }),
     );
+  });
+
+  it('starts grace even if the effect stops abort propagation', async () => {
+    let finish = () => {};
+    const options = batch({
+      store: createMemoryStore(),
+      itemBudgetMs: 50,
+      settleGraceMs: 10,
+      next: selectFrom({ a: '1' }),
+      perform: ({ signal }) => {
+        signal.addEventListener('abort', (event) => {
+          event.stopImmediatePropagation();
+        });
+        return new Promise((resolve) => {
+          finish = () => resolve(undefined);
+        });
+      },
+    });
+    const result = await runResumableBatch(options);
+    finish();
+    expect(result).toEqual(
+      progress('unsettled', {
+        visited: 1,
+        attempted: 1,
+        uncertain: 1,
+        timedOut: 1,
+      }),
+    );
+  });
+
+  it('propagates cancellation through both parent signals despite other listeners', async () => {
+    const controller = new AbortController();
+    /** @param {Event} event */
+    const stopPropagation = (event) => event.stopImmediatePropagation();
+    controller.signal.addEventListener('abort', stopPropagation);
+    let cancelled = false;
+    const options = batch({
+      signal: controller.signal,
+      next: ({ signal }) => {
+        signal.addEventListener('abort', stopPropagation);
+        return { key: 'a', workId: '1' };
+      },
+      perform: ({ signal }) => {
+        controller.abort();
+        cancelled = signal.aborted;
+      },
+    });
+    await expect(runResumableBatch(options)).resolves.toEqual(
+      progress('aborted', { visited: 1, attempted: 1, uncertain: 1 }),
+    );
+    expect(cancelled).toBe(true);
   });
 
   it('stops on cancellation without starting more work', async () => {
@@ -741,15 +812,29 @@ describe('runResumableBatch', () => {
     expect(error.message).not.toContain('private-sentinel');
   });
 
-  it('leaves no timer that would keep a finished script running', async () => {
+  it('clears its timers and abort listeners after a finished pass', async () => {
     const timers = () =>
       process.getActiveResourcesInfo().filter((name) => name === 'Timeout')
         .length;
     const before = timers();
+    const signals = [new AbortController().signal];
+    const next = selectFrom({ a: '1' });
     await runResumableBatch(
-      batch({ next: selectFrom({ a: '1' }), perform: () => {} }),
+      batch({
+        signal: signals[0],
+        next(cursor) {
+          signals.push(cursor.signal);
+          return next(cursor);
+        },
+        perform: ({ signal }) => {
+          signals.push(signal);
+        },
+      }),
     );
     expect(timers()).toBe(before);
+    for (const signal of signals) {
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+    }
   });
 
   it('uses the default grace when it is undefined, as the types allow', async () => {
