@@ -276,7 +276,9 @@ unchanged ones keep their progress. Check time zone rules and make a
 [backup](#back-up-and-restore-one-application) before upgrading. Each rollback
 is another handoff, with its own reset decision. It keeps intervening work.
 Running the same build again updates changed plain settings, starts a stopped
-job or checks the existing worker.
+job or checks the existing worker. After a lost reply you can repeat the
+same install with the same settings and options. Omit `--adopt` and
+`--reset-schedule` when changing settings on an installed revision.
 
 For a revision change, the installer pauses admission, lets the current
 worker finish queued work, unloads the job and waits for `readyForHandoff`.
@@ -293,9 +295,11 @@ resume its pause. After handoff the new revision is already selected, even
 if bootstrap or `doctor --require-worker` failed. Repair the settings or job
 and retry `service install` with that revision. The installer checks that the
 healthy worker's PID and epoch belong to the loaded job. It never reverses a
-handoff on a failed health check. If shutdown couldn't be confirmed, check
-`worker-status` and `doctor --require-worker` again once the worker finishes
-exiting. Rerun `service install` with the selected executable if it's offline.
+handoff on a failed health check. If a stop times out, the worker can still
+exit later. The installer keeps its recovery receipt. Check `worker-status`
+and rerun `service uninstall` to finish removal, or `service install` with
+the selected executable to bring it back. Install can finish an interrupted
+drain and start the worker again even when the drain exits successfully.
 
 **Uninstall** with `"$app" wharfie service uninstall`. It drains active
 attempts, removes the login job and reopens admission. Like a settings-only
@@ -307,6 +311,8 @@ run `"$next" wharfie service install --adopt "$app"` with the absolute path
 to the trusted, still-installed executable. This runs its `service launch-agent`
 and requires an exact match, including settings. Put `--reset-schedule` last
 if needed. `service uninstall --adopt "$app"` can remove such a job directly.
+For a live job the service lock must be held. Older workers may leave the
+lock empty; a recorded PID and epoch must match the job and store.
 For an older executable without `service install`, use the
 [manual rollback procedure](#upgrade-or-roll-back) after uninstalling the
 managed job.

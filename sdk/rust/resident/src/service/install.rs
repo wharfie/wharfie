@@ -110,6 +110,12 @@ struct Installer<'a> {
     wait: Duration,
 }
 
+#[derive(PartialEq)]
+enum Target {
+    Running,
+    Idle,
+}
+
 fn version(status: &Value) -> Result<u64> {
     status["version"]
         .as_u64()
@@ -200,7 +206,12 @@ impl<'a> Installer<'a> {
             definition,
         };
         self.files.check_definition(&job)?;
-        self.launch.inspect(&self.files, Some(&job))?;
+        if let Loaded::Running(pid) = self.launch.inspect(&self.files, Some(&job))? {
+            ensure!(
+                self.owns(&job, status, pid)?,
+                "cannot verify the worker of the LaunchAgent to adopt"
+            );
+        }
         self.files.stage(&job.program, revision, &job.digest, || {
             ensure!(
                 files::digest(std::fs::File::open(&job.program)?)? == job.digest,
@@ -212,7 +223,7 @@ impl<'a> Installer<'a> {
     }
 
     fn apply(&self, source: &Path, request: Request<'_>) -> Result<Value> {
-        self.recover()
+        self.recover(Some(&request))
             .context("interrupted service change; inspect admission status and the login job")?;
         self.apply_at(source, request, &self.status()?)
     }
@@ -230,21 +241,11 @@ impl<'a> Installer<'a> {
             if self.files.plist()?.is_some() {
                 let path = request.adopt.context("unmanaged LaunchAgent; for an unedited generated plist use --adopt /absolute/path/to/old-executable")?;
                 let job = self.adopt(path, status)?;
-                state.adopted_from = Some(job.program.clone());
+                state.adopted_from = Some(path.to_owned());
                 state.current = Some(job);
             } else {
-                ensure!(
-                    !request.install || request.adopt.is_none(),
-                    "no generated plist to adopt"
-                );
+                ensure!(request.adopt.is_none(), "no generated plist to adopt");
             }
-        } else if let Some(path) = request.adopt {
-            ensure!(
-                request.install
-                    && state.adopted_from.as_deref() == Some(&path.canonicalize()?)
-                    && status["selectedRevisionId"] == self.id.revision_id,
-                "already managed; omit --adopt"
-            );
         }
         let old = state.current.as_ref();
         self.files.require(old)?;
@@ -271,9 +272,7 @@ impl<'a> Installer<'a> {
             drainable(status)?;
         }
         let next = if request.install {
-            // A lost reply can cause an exact retry after handoff committed.
-            // A previous approval can never authorize another handoff.
-            if handoff || request.reset != state.last_reset {
+            if handoff || unmanaged {
                 approve(status, request.reset)?;
             }
             super::warn_secrets(self.host);
@@ -281,6 +280,16 @@ impl<'a> Installer<'a> {
         } else {
             None
         };
+        if !unmanaged && (request.adopt.is_some() || (!handoff && !request.reset.is_empty())) {
+            // Lost reply: the entire rendered job and both options must match
+            // the same commit. A settings refresh is a new operation.
+            ensure!(
+                old == next.as_ref()
+                    && request.reset == state.last_reset
+                    && request.adopt == state.adopted_from.as_deref(),
+                "already managed; omit --adopt and --reset-schedule"
+            );
+        }
         if old != next.as_ref() || unmanaged {
             ensure!(
                 status["scheduleError"].is_null(),
@@ -293,19 +302,19 @@ impl<'a> Installer<'a> {
         if old != next.as_ref() {
             let change = self.change(&mut state, next, request.reset, status);
             if let Err(error) = change {
-                if let Err(recovery) = self.recover() {
+                if let Err(recovery) = self.recover(None) {
                     return Err(error.context(format!(
                         "recovery incomplete ({recovery:#}); inspect admission status and rerun"
                     )));
                 }
                 return Err(error.context("service change failed; check admission status and doctor --require-worker; retry service install with the selected revision if offline"));
             }
-            self.recover()
+            self.recover(None)
                 .context("selection committed; rerun to finish publishing the job")?;
             state = self.files.load()?;
         }
         if let Some(job) = &state.current {
-            self.start(job).and_then(|()| self.health(job)).with_context(|| {
+            self.worker(job, Target::Running).and_then(|()| self.health(job)).with_context(|| {
                 format!("{} is selected; inspect doctor --require-worker and retry service install; previous executable: {}",
                     job.revision, state.previous.as_deref().map_or_else(|| "none".into(), |p| p.display().to_string()))
             })?;
@@ -363,28 +372,31 @@ impl<'a> Installer<'a> {
         db.pause(version, Some(&self.files.label))?;
         let paused = version + 1;
         let status = self.paused(old, paused, handoff)?;
-        if dead_service(&status)
-            || (handoff
-                && status["quiescence"]["runsQuiescent"] != true
-                && status["quiescence"]["authorityIdle"] == true)
-        {
-            // A stopped worker may be the only way to drain queued work.
-            // service run alone can recover its own dead epoch.
-            self.restart(old)?;
-        }
         if handoff {
+            if status["quiescence"]["runsQuiescent"] != true
+                && (dead_service(&status) || status["quiescence"]["authorityIdle"] == true)
+            {
+                // Only run the previous queue when there's work to finish.
+                self.worker(old, Target::Running)?;
+            }
             self.wait_for(
                 "work did not drain; check timers, signals and writers in admission status",
                 || {
                     let status = self.paused(old, paused, true)?;
+                    if status["quiescence"]["runsQuiescent"] == true {
+                        return Ok(true);
+                    }
                     self.owner(old, &status)?;
-                    Ok(status["quiescence"]["runsQuiescent"] == true)
+                    Ok(false)
                 },
             )?;
         }
         self.files.require(Some(old))?;
         let status = self.paused(old, paused, handoff)?;
-        self.owner(old, &status)?;
+        let dead = dead_service(&status);
+        if !dead {
+            self.owner(old, &status)?;
+        }
         let restart = status["recorded"]["managedWorkerActive"] == true;
         state.pending = Some(Pending {
             version: paused + 1,
@@ -393,21 +405,20 @@ impl<'a> Installer<'a> {
             restart,
         });
         self.files.save(state)?;
-        if !handoff && restart && old.program == self.files.copy_path(&old.revision)? {
-            // Removal and settings changes keep the selection and all
-            // waiting work. Drain attempts, not timers, signals or jobs.
+        if dead || (!handoff && restart && old.program == self.files.copy_path(&old.revision)?) {
+            // Fence even a dead managed epoch *before* waking it. Admission
+            // pause alone doesn't stop a worker taking queued work.
+            let guard = dead
+                .then(|| Service::claim_for(&self.files.root, &self.id.app_id))
+                .transpose()?;
             db.request_stop(
                 status["recorded"]["epoch"]
                     .as_i64()
                     .context("missing worker epoch")?,
             )?;
-            self.wait_for(
-                "active attempts still draining; inspect worker-status",
-                || {
-                    self.launch.inspect(&self.files, Some(old))?;
-                    Ok(self.paused(old, paused, false)?["quiescence"]["authorityIdle"] == true)
-                },
-            )?;
+            drop(guard);
+            self.worker(old, Target::Idle)?;
+            self.paused(old, paused, handoff)?;
         }
         self.files.require(Some(old))?;
         if self.launch.inspect(&self.files, Some(old))? != Loaded::Absent {
@@ -479,21 +490,14 @@ impl<'a> Installer<'a> {
         Ok(status)
     }
 
-    fn owns(&self, job: &Job, status: &Value) -> Result<bool> {
+    fn owns(&self, job: &Job, status: &Value, pid: u32) -> Result<bool> {
         let recorded = &status["recorded"];
-        if recorded["mode"] == "RUNNING"
-            && recorded["managedWorkerActive"] == true
-            && let Loaded::Running(pid) = self.launch.inspect(&self.files, Some(job))?
-        {
-            let epoch = recorded["epoch"].as_i64().context("missing worker epoch")?;
-            // A manually generated pre-installer service has no PID receipt.
-            if job.program != self.files.copy_path(&job.revision)?
-                || self.files.ready(&self.id.app_id, pid, epoch)?
-            {
-                return Ok(true);
-            }
+        if recorded["mode"] != "RUNNING" || recorded["managedWorkerActive"] != true {
+            return Ok(false);
         }
-        Ok(false)
+        let epoch = recorded["epoch"].as_i64().context("missing worker epoch")?;
+        let legacy = job.program != self.files.copy_path(&job.revision)?;
+        self.files.ready(&self.id.app_id, pid, epoch, legacy)
     }
 
     fn owner(&self, job: &Job, status: &Value) -> Result<()> {
@@ -508,7 +512,12 @@ impl<'a> Installer<'a> {
         );
         // An automatic restart acquires its epoch before starting triggers
         // and publishing readiness. Only accept a witness for this epoch.
-        self.wait_for(reason, || self.owns(job, status))
+        self.wait_for(reason, || {
+            match self.launch.inspect(&self.files, Some(job))? {
+                Loaded::Running(pid) => self.owns(job, status, pid),
+                _ => Ok(false),
+            }
+        })
     }
 
     fn wait_for(&self, message: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -520,39 +529,64 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    fn start(&self, job: &Job) -> Result<()> {
+    fn worker(&self, job: &Job, target: Target) -> Result<()> {
         self.files.require(Some(job))?;
         self.files.verify(job)?;
-        let loaded = self.launch.inspect(&self.files, Some(job))?;
-        if matches!(loaded, Loaded::Absent | Loaded::Stopped) {
-            let status = self.status()?;
-            let own_pause = status["pausedRevisionId"] == job.revision
-                && self
-                    .ledger(job)?
-                    .service_paused(&self.files.label, version(&status)?)?;
-            ensure!(
-                (status["selectedRevisionId"] == job.revision || own_pause)
-                    && (status["quiescence"]["authorityIdle"] == true || dead_service(&status)),
-                "expected an idle store or dead managed worker for this job; inspect worker-status"
-            );
-            self.wait_for("another service still holds the store", || {
-                Ok(self.try_claim()?.is_some())
-            })?;
-            if loaded == Loaded::Absent {
-                self.launch.bootstrap(&self.files, job)?;
-            } else {
-                // The job can be loaded but stopped, with a queue that
-                // cannot drain until this same worker starts again.
-                self.launch.kickstart(&self.files, job)?;
+        let message = match target {
+            Target::Running => {
+                "worker not confirmed running; inspect worker-status and retry service install"
             }
-        }
-        Ok(())
-    }
-
-    fn restart(&self, job: &Job) -> Result<()> {
-        self.start(job)?;
-        self.wait_for("previous worker not confirmed running; inspect worker-status and retry service install", || {
-            self.owns(job, &self.status()?)
+            Target::Idle => "active attempts still draining; inspect worker-status",
+        };
+        let mut launched = false;
+        let mut drain_epoch = None;
+        self.wait_for(message, || {
+            loop {
+                let loaded = self.launch.inspect(&self.files, Some(job))?;
+                let status = self.status()?;
+                let own_pause = status["pausedRevisionId"] == job.revision
+                    && self
+                        .ledger(job)?
+                        .service_paused(&self.files.label, version(&status)?)?;
+                ensure!(
+                    status["selectedRevisionId"] == job.revision || own_pause,
+                    "job no longer selected; inspect admission status"
+                );
+                let idle = status["quiescence"]["authorityIdle"] == true;
+                if target == Target::Idle && idle {
+                    return Ok(true);
+                }
+                match loaded {
+                    Loaded::Transition => return Ok(false),
+                    Loaded::Running(pid) => {
+                        return Ok(target == Target::Running && self.owns(job, &status, pid)?);
+                    }
+                    Loaded::Absent | Loaded::Stopped => {}
+                }
+                let recorded = &status["recorded"];
+                let epoch = recorded["epoch"].as_i64().context("missing worker epoch")?;
+                // A durable stop survives acquisition. The first service may
+                // finish that drain and exit successfully (no KeepAlive restart).
+                // Allow one more launch only after that new epoch reached IDLE.
+                if launched && !(idle && drain_epoch.is_some_and(|old| epoch > old)) {
+                    return Ok(false);
+                }
+                if (!idle && !dead_service(&status)) || self.try_claim()?.is_none() {
+                    return Ok(false);
+                }
+                let draining = recorded["mode"] == "DRAINING";
+                ensure!(
+                    target == Target::Running || draining,
+                    "expected a stopped worker epoch"
+                );
+                launched = true;
+                drain_epoch = draining.then_some(epoch);
+                if loaded == Loaded::Absent {
+                    self.launch.bootstrap(&self.files, job)?;
+                } else {
+                    self.launch.kickstart(&self.files, job)?;
+                }
+            }
         })
     }
 
@@ -571,7 +605,7 @@ impl<'a> Installer<'a> {
                 && let Loaded::Running(pid) = self.launch.inspect(&self.files, Some(job))?
             {
                 let epoch = recorded["epoch"].as_i64().context("missing worker epoch")?;
-                return self.files.ready(&self.id.app_id, pid, epoch);
+                return self.files.ready(&self.id.app_id, pid, epoch, false);
             }
             Ok(false)
         })
@@ -579,7 +613,7 @@ impl<'a> Installer<'a> {
 
     // This also handles lost responses from SQLite and launchctl. Never
     // guess whether a failed call committed, or reverse a committed handoff.
-    fn recover(&self) -> Result<()> {
+    fn recover(&self, retry: Option<&Request<'_>>) -> Result<()> {
         let mut state = self.files.load()?;
         if state.current.is_none() && state.pending.is_none() {
             return Ok(());
@@ -621,25 +655,23 @@ impl<'a> Installer<'a> {
                 "admission already paused by another operator"
             );
             let mut restored = Ok(());
-            if let Some(pending) = state.pending.take() {
+            if let Some(pending) = &state.pending {
                 self.files.restore(old)?;
                 if pending.restart {
-                    // Even a failed bootout may already be terminating the
-                    // process. Never mistake that PID for a restored worker.
-                    restored = self.wait_for("shutdown not confirmed; the old job may go offline; check doctor --require-worker and rerun service install", || {
-                        let loaded = self.launch.inspect(&self.files, Some(old))?;
-                        let status = self.status()?;
-                        Ok(matches!(loaded, Loaded::Absent | Loaded::Stopped)
-                            && (status["quiescence"]["authorityIdle"] == true || dead_service(&status)))
-                    }).and_then(|()| self.restart(old));
+                    restored = self.restore_worker(old, retry);
                 }
-                self.files.save(&state)?;
             }
             if paused {
                 db.resume_admission(version)?;
             }
+            // A slow stop may finish after the timeout. Keep the receipt
+            // until a retry can confirm the worker's actual state.
+            restored?;
+            if state.pending.take().is_some() {
+                self.files.save(&state)?;
+            }
             self.forget_manual(&mut state)?;
-            return restored;
+            return Ok(());
         }
         let Some(pending) = state.pending.take() else {
             return self.forget_manual(&mut state);
@@ -659,10 +691,10 @@ impl<'a> Installer<'a> {
         } else {
             self.files.require(None)?;
         }
-        if let Some(old) = &state.current
-            && old.revision != selected.revision
-        {
-            state.previous = Some(self.files.copy_path(&old.revision)?);
+        if let Some(old) = &state.current {
+            if old.revision != selected.revision {
+                state.previous = Some(self.files.copy_path(&old.revision)?);
+            }
             if old.program == self.files.copy_path(&old.revision)? {
                 state.adopted_from = None;
             }
@@ -670,6 +702,33 @@ impl<'a> Installer<'a> {
         state.current = pending.next;
         state.last_reset = pending.reset;
         self.files.save(&state)
+    }
+
+    fn restore_worker(&self, old: &Job, retry: Option<&Request<'_>>) -> Result<()> {
+        if retry.is_some_and(|request| !request.install || self.id.revision_id == old.revision) {
+            // Removal and same-revision installs decide their own target
+            // after rendering settings. Don't run a queue just to stop it.
+            return self.wait_for("previous worker still draining; rerun once stopped", || {
+                self.launch.inspect(&self.files, Some(old))?;
+                let status = self.status()?;
+                Ok(status["recorded"]["mode"] != "DRAINING" || dead_service(&status))
+            });
+        }
+        if retry.is_none() {
+            // In the failing command a lost bootout reply can still mean
+            // termination is in flight. On a later invocation the interruption
+            // might have preceded shutdown entirely: accept a verified owner.
+            self.wait_for(
+                "shutdown not confirmed; check worker-status and rerun service install",
+                || {
+                    Ok(matches!(
+                        self.launch.inspect(&self.files, Some(old))?,
+                        Loaded::Absent | Loaded::Stopped
+                    ))
+                },
+            )?;
+        }
+        self.worker(old, Target::Running)
     }
 
     // Adoption is not permanent until the managed copy becomes current.

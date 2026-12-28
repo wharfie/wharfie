@@ -285,14 +285,17 @@ impl Files {
         Ok(())
     }
 
-    pub fn ready(&self, app: &str, pid: u32, epoch: i64) -> Result<bool> {
+    pub fn ready(&self, app: &str, pid: u32, epoch: i64, legacy: bool) -> Result<bool> {
         let path = ledger::database_path_for(&self.root, app)?.with_extension("service.lock");
         let Some(file) = read(&path, true)? else {
             return Ok(false);
         };
-        Ok(
-            matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
-                && io::read_to_string(file.take(80))? == format!("{pid} {epoch}\n"),
-        )
+        if !matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+            return Ok(false);
+        }
+        // Pre-installer workers held the same private lock but wrote nothing.
+        // A nonempty witness must always agree, even during explicit adoption.
+        let receipt = io::read_to_string(file.take(80))?;
+        Ok((legacy && receipt.is_empty()) || receipt == format!("{pid} {epoch}\n"))
     }
 }
