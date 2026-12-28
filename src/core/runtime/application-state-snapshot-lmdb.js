@@ -5217,7 +5217,8 @@ export async function transportApplicationStateSnapshot(options) {
     configuration.storePath,
     transport.snapshot.snapshotId,
   );
-  if (!retained && !hydrated) {
+  // A failed creator removes its partial directory before releasing the claim.
+  if (!hydrated && (!retained || !(await lmdbRootExists(dbRoot)))) {
     const bytes = await distribution.readBytes(transport.snapshot);
     verifyApplicationStateSnapshotReference(transport.snapshot, bytes);
     throwIfAborted(signal);

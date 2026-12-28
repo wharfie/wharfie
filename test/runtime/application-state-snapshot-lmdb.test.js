@@ -778,8 +778,15 @@ function interceptSnapshotRead(dataPath, afterRead) {
  * @param {Readonly<Record<string, any>>} transport
  * @param {ReturnType<typeof deferred>[]} [gates]
  * @param {(phase: string, index: number) => Promise<void>} [pause]
+ * @param {Error} [peerFailure]
  */
-async function expectExactHydrations(harness, transport, gates = [], pause) {
+async function expectExactHydrations(
+  harness,
+  transport,
+  gates = [],
+  pause,
+  peerFailure,
+) {
   const authority = await harness.takeover();
   harness.providerRead.mockClear();
   /** @type {string[]} */
@@ -793,6 +800,9 @@ async function expectExactHydrations(harness, transport, gates = [], pause) {
         phases.push(phase);
         return pause?.(phase, index);
       },
+    }).catch((error) => {
+      if (peerFailure && error === peerFailure) return peerFailure;
+      throw error;
     }),
   );
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -809,8 +819,15 @@ async function expectExactHydrations(harness, transport, gates = [], pause) {
       Promise.all(attempts),
       deadline,
     ]);
-    expect(first).toMatchObject({ status: 'HYDRATED' });
-    expect(second).toEqual(first);
+    if (peerFailure) {
+      expect([first, second]).toContain(peerFailure);
+      expect(first === peerFailure ? second : first).toMatchObject({
+        status: 'HYDRATED',
+      });
+    } else {
+      expect(first).toMatchObject({ status: 'HYDRATED' });
+      expect(second).toEqual(first);
+    }
   } finally {
     clearTimeout(timeout);
     for (const gate of gates) gate.resolve();
@@ -4761,49 +4778,65 @@ describe('LMDB application-state snapshot transport', () => {
     ).toHaveLength(1);
   }, 45_000);
 
-  test('concurrent exact hydration waits for a directory just created by its peer', async () => {
-    const harness = await createHarness();
-    const transport = await harness.publish();
-    const root = join(harness.replacementPath, 'lmdb');
-    const claim = join(harness.replacementPath, HYDRATION_CLAIM_FILE);
-    const checking = deferred();
-    const created = deferred();
-    const claimed = deferred();
-    const adopted = deferred();
-    let rootChecks = 0;
-    const lstat = fsp.lstat.bind(fsp);
-    const stat = jest
-      .spyOn(fsp, 'lstat')
-      .mockImplementation(async (...args) => {
-        // The retry finds the root between the owner's mkdir and data.mdb link.
-        if (args[0] === root && ++rootChecks === 2) {
-          checking.resolve();
-          await created.promise;
-        }
-        const result = await lstat(...args);
-        if (args[0] === claim) claimed.resolve();
-        return result;
-      });
-    try {
-      await expectExactHydrations(
-        harness,
-        transport,
-        [checking, created, claimed, adopted],
-        async (phase) => {
-          if (phase === 'hydration-staged') await checking.promise;
-          if (phase === 'hydration-target-created') {
-            created.resolve();
-            await claimed.promise;
+  test.each(['commits', 'cleans up'])(
+    'concurrent exact hydration waits while the peer that created the directory %s',
+    async (outcome) => {
+      const harness = await createHarness();
+      const transport = await harness.publish();
+      const root = join(harness.replacementPath, 'lmdb');
+      const claim = join(harness.replacementPath, HYDRATION_CLAIM_FILE);
+      const checking = deferred();
+      const created = deferred();
+      const claimed = deferred();
+      const adopted = deferred();
+      const interruption =
+        outcome === 'cleans up'
+          ? new Error('peer failed after mkdir')
+          : undefined;
+      let firstTarget = true;
+      let rootChecks = 0;
+      const lstat = fsp.lstat.bind(fsp);
+      const stat = jest
+        .spyOn(fsp, 'lstat')
+        .mockImplementation(async (...args) => {
+          // The retry finds the root between the owner's mkdir and data.mdb link.
+          if (args[0] === root && ++rootChecks === 2) {
+            checking.resolve();
+            await created.promise;
           }
-          if (phase === 'hydration-committed') await adopted.promise;
-          if (phase === 'destination-adopted') adopted.resolve();
-        },
-      );
-      expect(harness.providerRead).toHaveBeenCalledTimes(1);
-    } finally {
-      stat.mockRestore();
-    }
-  }, 45_000);
+          const result = await lstat(...args);
+          if (args[0] === claim) claimed.resolve();
+          return result;
+        });
+      try {
+        await expectExactHydrations(
+          harness,
+          transport,
+          [checking, created, claimed, adopted],
+          async (phase) => {
+            if (phase === 'hydration-staged') await checking.promise;
+            if (phase === 'hydration-target-created' && firstTarget) {
+              firstTarget = false;
+              created.resolve();
+              await claimed.promise;
+              if (interruption) throw interruption;
+            }
+            if (!interruption && phase === 'hydration-committed')
+              await adopted.promise;
+            if (phase === 'destination-adopted') adopted.resolve();
+          },
+          interruption,
+        );
+        expect(harness.providerRead).toHaveBeenCalledTimes(
+          interruption ? 2 : 1,
+        );
+        await expect(readOptionalFile(claim)).resolves.toBeNull();
+      } finally {
+        stat.mockRestore();
+      }
+    },
+    45_000,
+  );
 
   test('concurrent exact hydration verifies a target that grows during adoption', async () => {
     // With 4 KiB pages this fixture needs another page to activate, even on
