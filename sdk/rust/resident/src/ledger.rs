@@ -98,8 +98,21 @@ pub struct Request {
     pub(crate) workflow_id: Option<String>,
     pub(crate) plan_id: Option<String>,
     pub run_id: String,
+    // Older v4 binaries reject unknown request fields when scanning runs for
+    // rollback. Store the tool in mcp_starts, atomically with the request.
+    #[serde(skip)]
+    pub(crate) mcp_tool: Option<String>,
     pub(crate) input: Value,
     pub(crate) steps: Vec<Step>,
+}
+
+impl Request {
+    pub(crate) fn caller_metadata(&self) -> Value {
+        match &self.mcp_tool {
+            Some(name) => json!({"mcpTool": name}),
+            None => json!({}),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -319,6 +332,12 @@ impl Run {
     fn from_stored(name: &str, mut request: Request, expected_app_id: &str) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
+        if let Some(tool) = &request.mcp_tool {
+            ensure!(
+                request.workflow_id.is_some() && wharfie_app::host::logical_id(tool),
+                "invalid workflow caller"
+            );
+        }
         ensure!(
             request.version == 4
                 && !request.revision_id.is_empty()
@@ -763,7 +782,17 @@ fn replay(
     let Some(request) = request else {
         return Ok(None);
     };
-    let mut run = Run::from_stored(name, serde_json::from_str(&request)?, expected_app_id)?;
+    let mut request: Request = serde_json::from_str(&request)?;
+    // The name is only a lookup hint. An operator-supplied name cannot set
+    // caller metadata, and older stores may not have any MCP starts.
+    if name.starts_with("mcp-") && db.table_exists(Some("main"), "mcp_starts")? {
+        request.mcp_tool = db
+            .query_row("SELECT tool FROM mcp_starts WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+    }
+    let mut run = Run::from_stored(name, request, expected_app_id)?;
     run.cancellation = cancel::Cancellation::find(db, &run.request.run_id)?;
     let mut statement = db.prepare(
         "SELECT seq, epoch, step, observed_ms, event FROM events WHERE name=?1 ORDER BY seq",
@@ -842,6 +871,18 @@ fn create(db: &Connection, name: &str, request: Request, expected: &Identity) ->
         "INSERT INTO runs VALUES (?1, ?2)",
         params![name, serde_json::to_string(&run.request)?],
     )?;
+    if let Some(tool) = &run.request.mcp_tool {
+        ensure!(name.starts_with("mcp-"), "invalid MCP run name");
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mcp_starts (
+                name TEXT PRIMARY KEY REFERENCES runs(name), tool TEXT NOT NULL
+            ) STRICT;",
+        )?;
+        db.execute(
+            "INSERT INTO mcp_starts(name, tool) VALUES (?1, ?2)",
+            params![name, tool],
+        )?;
+    }
     Ok(run)
 }
 
@@ -905,6 +946,16 @@ impl Ledger {
         expected: Identity,
         require_revision: bool,
     ) -> Result<Self> {
+        Self::open_with_timeout(root, create, expected, require_revision, LOCK_WAIT)
+    }
+
+    fn open_with_timeout(
+        root: &Path,
+        create: bool,
+        expected: Identity,
+        require_revision: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         if create {
             fs::DirBuilder::new()
@@ -915,7 +966,7 @@ impl Ledger {
         }
         let mut db =
             Connection::open_with_flags(database_path_for(root, &expected.app_id)?, flags)?;
-        db.busy_timeout(LOCK_WAIT)?;
+        db.busy_timeout(timeout)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         if create {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -975,20 +1026,73 @@ impl Ledger {
         Ok(self.admit(name, request, true)?.run)
     }
 
+    // Both opening the store and BEGIN IMMEDIATE can wait for a writer.
+    // Give the client a chance to cancel during either wait, but never retry
+    // a submission or shorten the commit timeout after taking the lock.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn enqueue_while(
+        root: &Path,
+        expected: &Identity,
+        name: &str,
+        request: Request,
+        mut proceed: impl FnMut() -> bool,
+    ) -> Result<Run> {
+        const SLICE: Duration = Duration::from_millis(100);
+        triggers::check_name(name)?;
+        let started = std::time::Instant::now();
+        let retry = |e: &rusqlite::Error| {
+            e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                && started.elapsed() < LOCK_WAIT
+        };
+        let mut db = loop {
+            ensure!(proceed(), "admission cancelled");
+            match Self::open_with_timeout(root, true, expected.clone(), true, SLICE) {
+                Err(e) if e.downcast_ref().is_some_and(retry) => continue,
+                opened => break opened?,
+            }
+        };
+        let tx = loop {
+            ensure!(proceed(), "admission cancelled");
+            match db
+                .0
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                Err(e) if retry(&e) => continue,
+                locked => break locked?,
+            }
+        };
+        tx.busy_timeout(LOCK_WAIT)?;
+        ensure!(proceed(), "admission cancelled");
+        Ok(Self::admit_locked(tx, expected, name, request, true)?.run)
+    }
+
     fn admit(&mut self, name: &str, request: Request, queued: bool) -> Result<Session> {
         triggers::check_name(name)?;
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::admit_locked(tx, &self.1, name, request, queued)
+    }
+
+    fn admit_locked(
+        tx: rusqlite::Transaction<'_>,
+        expected: &Identity,
+        name: &str,
+        request: Request,
+        queued: bool,
+    ) -> Result<Session> {
         let active: String =
             tx.query_row("SELECT revision FROM authority WHERE slot=1", [], |r| {
                 r.get(0)
             })?;
         ensure!(
-            active == self.1.revision_id,
+            active == expected.revision_id,
             "data root belongs to a different application revision"
         );
-        if let Some(run) = load_for_app(&tx, name, &self.1.app_id)? {
+        if let Some(run) = load_for_app(&tx, name, &expected.app_id)? {
+            // MCP generates a fresh name per call. A collision can never
+            // attest to a new start, even for identical arguments.
+            ensure!(request.mcp_tool.is_none(), "MCP run name already in use");
             ensure!(
                 run.request == request,
                 "run name conflicts with retained input or plan"
@@ -1006,11 +1110,11 @@ impl Ledger {
         if !queued {
             writers::check_foreground(&tx, &request)?;
         }
-        let mut run = create(&tx, name, request, &self.1)?;
+        let mut run = create(&tx, name, request, expected)?;
         run.epoch = if queued {
             tx.query_row(
                 "SELECT epoch FROM authority WHERE owner IS NULL AND revision=?1",
-                [&self.1.revision_id],
+                [&expected.revision_id],
                 |r| r.get(0),
             )
             .context("a foreground run holds this store")?
@@ -1019,7 +1123,7 @@ impl Ledger {
                 "UPDATE authority SET epoch=epoch+1, mode='FOREGROUND', owner=?1
                  WHERE mode='IDLE' AND revision=?2 AND NOT EXISTS(SELECT 1 FROM pending)
                  RETURNING epoch",
-                params![name, &self.1.revision_id],
+                params![name, &expected.revision_id],
                 |r| r.get(0),
             )
             .context("store is busy; use start to enqueue work for a worker")?

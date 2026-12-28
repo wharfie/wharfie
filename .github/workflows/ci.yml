@@ -194,6 +194,7 @@ jobs:
         working-directory: sdk/rust
         run: |
           cargo build --locked --workspace
+          cargo build --locked -p wharfie-resident --features mcp --example mcp-greetings
           node --test --test-timeout=60000 tests/*.test.mjs
       - name: package and resume the Rust SDK example on the Node resident
         working-directory: sdk/rust

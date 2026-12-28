@@ -425,6 +425,63 @@ The result reports `"stable":false` because the baseline was retained.
 For a persistent service, updates and recovery during an activity, see
 [Operate a Node-free Rust application](rust-operations.md).
 
+## Serve local MCP tools
+
+Enable `mcp` on the resident dependency in your app's `Cargo.toml`:
+
+```toml
+wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["mcp"] }
+```
+
+Add an `mcp.tools` object to your embedded manifest. Each tool names one
+declared `activity` or `workflow`. The client sees only the tool names,
+descriptions and input schemas. The declarations are part of the app revision.
+The [greetings example](../../sdk/rust/resident/examples/mcp-greetings.rs)
+shows both kinds of tool. Build it from `sdk/rust`:
+
+```sh
+cargo build --locked --release -p wharfie-resident --features mcp --example mcp-greetings
+```
+
+Point your MCP client at `target/release/examples/mcp-greetings` using
+absolute paths. For example:
+
+```json
+{
+  "mcpServers": {
+    "greetings": {
+      "command": "/absolute/path/to/mcp-greetings",
+      "args": ["wharfie", "mcp"],
+      "env": { "WHARFIE_DATA_ROOT": "/absolute/path/to/private/greetings-data" }
+    }
+  }
+}
+```
+
+Call either tool with `{"name":"Ada"}`:
+
+- `hello` runs `greet` in a supervised process and returns
+  `{"message":"Hello, Ada!"}`. Immediate activities need no data root,
+  create no durable run and have no managed effects. Use `ctx.checkpoint()`
+  to respond to cancellation or a disconnected client. Use a workflow for
+  activities that declare a writer group.
+- `queue-hello` admits `save-greeting` to the local queue and returns a
+  redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools and
+  [run a worker with the same executable](rust-operations.md#follow-a-workflow-started-by-mcp).
+
+Arguments go directly to the target as JSON. `ctx.caller_metadata()` includes
+`mcpTool` for immediate calls and workflow steps. Follow the
+[schema and input rules](cli-reference.md#serve-local-mcp-tools); schemas
+are checked offline. Use `~1` for a slash inside a JSON Pointer token.
+The manifest and each newline-delimited JSON-RPC request must fit within
+1 MiB. The resident allows up to eight active
+calls per connection. Reserve stdout for the protocol. Ordinary arguments,
+including `mcp` without `wharfie`, still go to your CLI.
+
+The Rust resident negotiates MCP `2024-10-07`, `2024-11-05`, `2025-06-18`
+and `2025-11-25`. For other versions, including `2025-03-26` (which requires
+batch support), it offers `2025-11-25`. Send one request per line.
+
 ## Add Rust to a JavaScript application
 
 An application can keep its JavaScript CLI and use Rust for one activity. The
@@ -464,8 +521,9 @@ attempt and checks every frame with Wharfie's own validator. The SDK's tests
 run from `sdk/rust` with Node 24.13.1, after `npm ci` at the repository root:
 
 ```sh
-cargo test --locked --workspace
+cargo test --locked --workspace --all-features
 cargo build --locked --workspace
+cargo build --locked -p wharfie-resident --features mcp --example mcp-greetings
 node --test tests/*.test.mjs
 ```
 

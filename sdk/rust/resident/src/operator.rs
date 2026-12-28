@@ -358,7 +358,7 @@ impl Run {
             "invocationId": invocation_id,
             "attemptId": attempt_id,
             "fencingToken": fence,
-            "caller": {"metadata": {}},
+            "caller": {"metadata": request.caller_metadata()},
             "input": self.resolve(input)?,
         });
         if let Some(deadline) = self.deadline_ms() {

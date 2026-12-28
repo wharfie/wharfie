@@ -63,10 +63,11 @@ and `"libc": "glibc"`.
 For a plain command, keep only `kind`, `schemaVersion`, `app`, `target` and
 `cli.entrypoint`. `workflows`, `schedules`, `webhooks` and an activity's
 `uncertainty` work as they do in a
-[JavaScript manifest](application-structure.md). With the Node builder, you
-can also declare [local MCP tools](cli-reference.md#serve-local-mcp-tools)
-under `mcp.tools` in this JSON file. The Node-free Rust resident does not
-serve MCP. Unknown fields and repeated JSON keys are errors. A directory can
+[JavaScript manifest](application-structure.md). Declare
+[local MCP tools](cli-reference.md#serve-local-mcp-tools) under `mcp.tools`
+in this JSON file. For an all-Rust build, enable the
+[resident's `mcp` feature](rust-applications.md#serve-local-mcp-tools).
+Unknown fields and repeated JSON keys are errors. A directory can
 hold one application manifest, so don't add this file next to a `wharfie.app.js`.
 
 ## Build it
