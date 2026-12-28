@@ -1535,7 +1535,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let refused = || Err(anyhow::anyhow!("no GUI login"));
         assert!(Worker::start_in(root.path(), &app, START, refused).is_err());
-        assert!(!root.path().join("rust-demo").exists());
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
         Ok(())
     }
 

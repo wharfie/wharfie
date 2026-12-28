@@ -154,6 +154,47 @@ This is a retention policy for new requests to that activity ID. It doesn't
 erase earlier history, control the handler's own writes or restrict what an
 operator can do. Command-line arguments can still appear in shell history.
 
+## Set defaults for your app
+
+`wharfie_resident::run` requires `WHARFIE_DATA_ROOT` and passes operator
+arguments on unchanged. Use `Resident` to give your app defaults of its own:
+
+```rust
+use std::env;
+use wharfie_resident::Resident;
+
+Resident::new(app, include_str!("app.json"))
+    .default_data_root(|| {
+        let home = env::home_dir().ok_or("no home directory")?;
+        Ok::<_, &str>(home.join(".local/share/count-words"))
+    })
+    .operator_args(|mut args| {
+        if matches!(&args[..], [run, name, _, end, ..]
+            if run == "run" && name == "--name" && end == "--")
+        {
+            args.insert(3, "--result-only".into());
+        }
+        args
+    })
+    .run()
+```
+
+- **`default_data_root`** applies whenever `WHARFIE_DATA_ROOT` is unset or
+  empty. A nonempty setting always wins. Return the same absolute path each
+  time. The operator, `Jobs::open()`, MCP workflow tools and generated or
+  installed services all follow this rule. The mapper gets the chosen root in
+  `WHARFIE_DATA_ROOT`. Activities don't: use `Jobs::for_activity(ctx)` there.
+  Durable commands create the root with mode `0700`; the `service` commands
+  need it to exist. An error from this function is printed with the name of
+  the setting.
+- **`operator_args`** gets the arguments after `<app> wharfie` and returns the
+  ones to use. This example makes `run --name NAME -- ARG...` print only the
+  result, as if `--result-only` had been typed. `--workflow` and `--activity`
+  runs keep their JSON summary. Wharfie checks what you return like any other
+  command line. The function also sees commands such as `service run`, so
+  return those unchanged. It isn't called for your CLI, mapper or activities.
+  Read a run's summary with `output --name NAME`.
+
 ## Write application state
 
 The Node-free resident can commit a value once per key in the application's
@@ -234,7 +275,8 @@ fn watch(first_due_ms: u64) -> Result<String, Box<dyn std::error::Error>> {
 }
 ```
 
-`Jobs::open()` uses `WHARFIE_DATA_ROOT`. In a durable **writer-group**
+`Jobs::open()` uses `WHARFIE_DATA_ROOT` or your
+[app's default](#set-defaults-for-your-app). In a durable **writer-group**
 activity, use `Jobs::for_activity(ctx)?` before changing directory. Each
 operation checks the live attempt fence, cancellation and deadline. A
 committed job survives a subsequent failure of its producer. Mapping,
@@ -574,7 +616,8 @@ Call any of these tools with `{"name":"Ada"}`:
 - `counted-hello` runs in the server. It returns the greeting, its `number`
   in this process and how many other calls to this handler are active.
 - `queue-hello` admits `save-greeting` to the local queue and returns a
-  redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools and
+  redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools, unless
+  your [app has a default](#set-defaults-for-your-app), and
   [run a worker with the same executable](rust-operations.md#follow-a-workflow-started-by-mcp).
 
 Arguments go directly to the target as JSON. `ctx.caller_metadata()` includes

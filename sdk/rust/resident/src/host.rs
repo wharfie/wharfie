@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// An executable is exactly one revision of one application.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +39,13 @@ pub trait Host {
     /// Names of settings needed by activities of this revision.
     fn environment(&self) -> &crate::Environment {
         &crate::environment::EMPTY
+    }
+
+    /// Where this application keeps its data if the operator doesn't set
+    /// `WHARFIE_DATA_ROOT`. It must be absolute. Without one, commands that
+    /// need a data root ask for the setting.
+    fn default_data_root(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
     }
 
     /// Bind a run name to its input, steps and durable identities.

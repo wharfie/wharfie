@@ -1,8 +1,8 @@
 //! Bind the application's own job client to the same manifest, registered
 //! handlers and executable as the operator. Keep ordinary CLI startup lazy.
-use super::{ATTEMPTS, Native};
+use super::{Native, attempts_directory};
 use crate::{
-    Host, Job, JobStatus,
+    Host, Job, JobStatus, data_root,
     ledger::{Ledger, inspect, jobs},
 };
 use anyhow::{Context, Result, ensure};
@@ -24,11 +24,12 @@ struct Registration {
     activities: Vec<String>,
     managed: Vec<String>,
     activity: bool,
+    default_data_root: Option<data_root::Default>,
 }
 
 static REGISTRATION: OnceLock<Registration> = OnceLock::new();
 
-pub(super) fn register(app: &App, manifest: &str) {
+pub(super) fn register(app: &App, manifest: &str, default_data_root: Option<data_root::Default>) {
     let activity = match env::var_os(MODE) {
         None => false,
         Some(role) if role == "activity" || role == ACTIVITY_EFFECTS_MODE => true,
@@ -39,7 +40,13 @@ pub(super) fn register(app: &App, manifest: &str) {
         activities: app.activities().map(str::to_owned).collect(),
         managed: app.managed_activities().map(str::to_owned).collect(),
         activity,
+        default_data_root,
     });
+}
+
+fn registration() -> Result<&'static Registration> {
+    let app = REGISTRATION.get();
+    app.context("expected a resident CLI or activity")
 }
 
 /// A client for this executable's runtime jobs. Use [`Jobs::open`] in the
@@ -51,11 +58,15 @@ pub struct Jobs<'a> {
 }
 
 impl Jobs<'static> {
-    /// Use the CLI's `WHARFIE_DATA_ROOT`. Requires [`crate::run`].
+    /// Use the CLI's `WHARFIE_DATA_ROOT`, or else the
+    /// [application's default](crate::Resident::default_data_root), like every
+    /// operator command. Requires [`crate::run`] or [`crate::Resident`].
     pub fn open() -> Result<Self> {
-        let root = env::var_os("WHARFIE_DATA_ROOT")
-            .filter(|s| !s.is_empty())
-            .context("set WHARFIE_DATA_ROOT for runtime jobs")?;
+        let app = registration()?;
+        // An activity has no such setting, and a default could be another root.
+        ensure!(!app.activity, "wrong runtime job client");
+        let default = app.default_data_root.as_ref();
+        let root = data_root::resolve(|| default.map(|default| default()).transpose())?;
         Self::bind(absolute(root)?, None)
     }
 }
@@ -65,30 +76,30 @@ impl<'a> Jobs<'a> {
     /// Every operation rechecks the caller's writer declaration, live attempt
     /// fence, cancellation and deadline under the store lock.
     pub fn for_activity(ctx: &'a wharfie_app::Context) -> Result<Self> {
-        // The resident launches the child in ATTEMPTS/scratch-*. No extra
+        // The resident launches the child in STORE/attempts/scratch-*. No extra
         // environment variables, command arguments or wire fields are needed.
         let scratch = env::current_dir()?;
         let root = scratch
             .ancestors()
             .nth(3)
             .context("not a resident activity")?;
-        ensure!(
-            scratch.parent() == Some(root.join(ATTEMPTS).as_path()),
-            "not a resident activity"
-        );
         let invocation = ctx.invocation();
         let caller = jobs::Producer {
             revision_id: &invocation.revision_id,
             run_id: &invocation.run_id,
             fencing_token: &invocation.fencing_token,
         };
-        Self::bind(root.to_owned(), Some(caller))
+        let jobs = Self::bind(root.to_owned(), Some(caller))?;
+        let attempts = attempts_directory(root, jobs.host.manifest.app_id())?;
+        ensure!(
+            scratch.parent() == Some(attempts.as_path()),
+            "not a resident activity"
+        );
+        Ok(jobs)
     }
 
     fn bind(root: PathBuf, caller: Option<jobs::Producer<'a>>) -> Result<Self> {
-        let app = REGISTRATION
-            .get()
-            .context("expected a resident CLI or activity")?;
+        let app = registration()?;
         ensure!(app.activity == caller.is_some(), "wrong runtime job client");
         let host = Native::registered(
             &app.manifest,

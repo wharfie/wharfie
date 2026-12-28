@@ -159,7 +159,7 @@ test('the Node-free resident serves only declared tools and commits work before 
     // Keep admission blocked even on a fast machine. The second ping is a
     // barrier: the server must have processed the cancellation before unlock.
     const db = new DatabaseSync(
-      join(env.WHARFIE_DATA_ROOT, 'rust-demo', 'app-mcp-greetings.sqlite3'),
+      join(env.WHARFIE_DATA_ROOT, 'wharfie', 'app-mcp-greetings.sqlite3'),
     );
     try {
       const selected = db
@@ -634,7 +634,7 @@ for (const disconnect of [false, true]) {
     send('tools/call', 2, queue);
     const first = (await read()).result.structuredContent;
     const db = new DatabaseSync(
-      join(server.root, 'rust-demo', 'app-mcp-greetings.sqlite3'),
+      join(server.root, 'wharfie', 'app-mcp-greetings.sqlite3'),
     );
     t.after(() => db.close());
     const names = () =>

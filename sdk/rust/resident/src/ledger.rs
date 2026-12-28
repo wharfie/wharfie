@@ -4,6 +4,7 @@ pub(crate) mod destination;
 mod effects;
 pub(crate) mod inspect;
 pub(crate) mod jobs;
+pub(crate) mod layout;
 pub(crate) mod logs;
 pub(crate) mod mcp;
 mod prune;
@@ -794,11 +795,8 @@ pub struct Ledger(
 pub(crate) fn database_path_for(root: &Path, app: &str) -> Result<std::path::PathBuf> {
     // SQLite's NOFOLLOW checks every component, including macOS's /var
     // alias. Resolve the caller's root but refuse links inside our store.
-    let dir = root.canonicalize()?.join("rust-demo");
-    ensure!(
-        !dir.join("control.sqlite3").try_exists()?,
-        "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
-    );
+    let root = root.canonicalize()?;
+    let dir = layout::Layout::find(&root, app)?.directory(&root);
     Ok(dir.join(format!("app-{app}.sqlite3")))
 }
 
@@ -987,15 +985,21 @@ impl Ledger {
         timeout: Duration,
     ) -> Result<Self> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut private = fs::DirBuilder::new();
+        private.recursive(true).mode(0o700);
         if create {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(root.join("rust-demo"))?;
+            private.create(root)?;
+        }
+        // Look for an existing store before creating anything for a new one.
+        let path = database_path_for(root, &expected.app_id)?;
+        if create {
+            let directory = path.parent().context("missing store directory")?;
+            private
+                .create(directory)
+                .with_context(|| format!("create {}", directory.display()))?;
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let mut db =
-            Connection::open_with_flags(database_path_for(root, &expected.app_id)?, flags)?;
+        let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(timeout)?;
         configure_writer(&db)?;
         db.execute_batch("PRAGMA foreign_keys=ON;")?;

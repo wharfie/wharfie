@@ -14,11 +14,34 @@ echo before > "$WHARFIE_DATA_ROOT/sample"
 "$app" wharfie inspect --name check
 ```
 
-The root holds SQLite databases and private attempt transcripts under
-`rust-demo/`. This on-disk directory name is retained for compatibility.
-Each app ID has its own queue. Keep the exact executable, including signing
+If the app has a [default data root](rust-applications.md#set-defaults-for-your-app),
+you can leave the variable unset. A nonempty value always wins.
+
+The root holds SQLite databases, locks and private attempt transcripts under
+`wharfie/`. A store that an earlier build created under `rust-demo/`
+[stays there](#stores-from-earlier-builds). Each app ID has its own queue.
+Keep the exact executable, including signing
 and stripping, with its data. A different filename is fine; different bytes
 mean a different revision. The Node host uses a different store.
+
+### Stores from earlier builds
+
+Builds up to 0.0.19 kept stores in `rust-demo/`. Newer builds look there first
+and keep using such a store in place, including its locks and transcripts.
+Upgrade, rollback, backup and restore need no extra steps. A restored copy
+keeps the directory name that its source had. Don't rename the directory:
+the executables of earlier builds look nowhere else.
+
+Those executables can't see a store in `wharfie/`. Started on the same root,
+they create an empty one in `rust-demo/`. If both directories hold a database
+for one app ID, every command that opens the store fails with an error that
+names them, and a running worker starts no more activities. To settle it:
+
+1. Stop every worker, service and producer that uses the root.
+2. Copy the root and give each copy only one of the two directories. Compare
+   `wharfie status` and `wharfie list` on the copies.
+3. Move the other directory's `app-<app-id>.*` and `state-<app-id>.*` files out
+   of the original root. Keep them until you are sure. Never merge two stores.
 
 ## Choose how to run work
 
@@ -415,7 +438,7 @@ and recorded transcripts are deleted. SQLite reuses space; the file need
 not shrink. This isn't secure erasure.
 
 Normal commits already remove loose transcripts. Prune checks only matching
-native `.frames` files in the private `rust-demo/attempts` directory. Keep
+native `.frames` files in the private `attempts` directory of the store. Keep
 that directory stable. It never cleans arbitrary evidence paths or scratch
 files. A busy or unverifiable copy stops the operation. If interrupted,
 retry: duplicate files may already be gone, but the ledger keeps the run
@@ -496,10 +519,11 @@ Other files, the executable, service units and loose transcripts are excluded.
 
 Use 1–16 distinct relative paths, each at most 240 ASCII characters and 16
 slash-separated components. Start each component with a letter or digit and
-use only letters, digits, `.`, `_` and `-`. `rust-demo/`, SQLite sidecar
-suffixes (`-wal`, `-shm`, `-journal`), case aliases and file/directory
-collisions are reserved. Use single-link regular files on the root's local
-filesystem, with no symlinks, including directories and SQLite sidecars.
+use only letters, digits, `.`, `_` and `-`. `wharfie/`, `rust-demo/`, SQLite
+sidecar suffixes (`-wal`, `-shm`, `-journal`), case aliases and file/directory
+collisions are reserved. If an app already declares a path under `wharfie/`,
+move that database before rebuilding with a newer resident.
+Use single-link regular files on the root's local filesystem, with no symlinks, including directories and SQLite sidecars.
 Keep the root, backup directory and their ancestors private and stable.
 
 Stop all producers, the worker **and other database writers**. The authority
@@ -576,7 +600,8 @@ while readers and other groups can run. `inspect` shows `writerGroup` and
 Stop the worker and confirm that the original attempt and helpers have stopped.
 Check the external system before making a decision. If a complete transcript
 exists, match the attempt ID from `inspect` to its private `.frames` file
-in `$WHARFIE_DATA_ROOT/rust-demo/attempts/`:
+in `$WHARFIE_DATA_ROOT/wharfie/attempts/` (or `rust-demo/attempts/` for a
+[store from an earlier build](#stores-from-earlier-builds)):
 
 ```sh
 "$app" wharfie reconcile --name NAME --reconciliation-id review-1 \

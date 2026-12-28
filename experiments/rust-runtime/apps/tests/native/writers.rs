@@ -10,7 +10,7 @@ fn missing_fence_cannot_grant_permission_to_write_after_restart() -> Result<()> 
     let worker = app.worker(&[])?;
     app.until("lost", "UNCERTAIN")?;
     app.drain(worker, "1")?;
-    let db = rusqlite::Connection::open(app.path("rust-demo/app-writers.sqlite3"))?;
+    let db = rusqlite::Connection::open(app.path("wharfie/app-writers.sqlite3"))?;
     assert_eq!(db.execute("DELETE FROM writers WHERE held=1", [])?, 1);
     let (_, reason) = app.refused(&[
         "run",

@@ -1,7 +1,7 @@
 //! The only interface to launchd. Never log a report: even an unrelated
 //! service can have credentials in its environment.
 use super::{Files, Job, WAIT};
-use crate::login;
+use crate::{data_root, login};
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Command, time::Duration};
 
@@ -18,7 +18,7 @@ pub(super) trait Launchd {
     fn bootout(&self, files: &Files) -> Result<()>;
     fn bootstrap(&self, files: &Files, job: &Job) -> Result<()>;
     fn kickstart(&self, files: &Files, job: &Job) -> Result<()>;
-    fn legacy(&self, executable: &Path) -> Result<String>;
+    fn legacy(&self, files: &Files, executable: &Path) -> Result<String>;
 }
 
 pub(super) struct Mac {
@@ -91,11 +91,15 @@ impl Launchd for Mac {
         Ok(())
     }
 
-    fn legacy(&self, executable: &Path) -> Result<String> {
+    fn legacy(&self, files: &Files, executable: &Path) -> Result<String> {
         // Only the operator's explicit --adopt argument, never an executable
         // discovered in a plist. Reproduce plain settings in the caller's env.
+        // That may lack a data root, and an old executable has another default
+        // than this one, or none.
         let (status, definition) = login::capture(
-            Command::new(executable).args(["wharfie", "service", "launch-agent"]),
+            Command::new(executable)
+                .args(["wharfie", "service", "launch-agent"])
+                .env(data_root::SETTING, &files.root),
             WAIT,
         )
         .context("could not render the old LaunchAgent")?;
@@ -156,6 +160,34 @@ fn identify(report: &str, files: &Files, job: &Job) -> Result<Loaded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_executable_to_adopt_gets_the_root_of_this_installation() -> Result<()> {
+        use std::{
+            fs::{Permissions, set_permissions, write},
+            os::unix::fs::PermissionsExt,
+        };
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        set_permissions(root.path(), Permissions::from_mode(0o700))?;
+        let files = Files::open(home.path(), root.path(), "demo")?;
+        let script = home.path().join("script");
+        write(
+            &script,
+            "#!/bin/sh\nprintf '%s %s' \"$*\" \"$WHARFIE_DATA_ROOT\"\n",
+        )?;
+        set_permissions(&script, Permissions::from_mode(0o700))?;
+        // Linux can't run a file that a parallel test holds open for writing.
+        let old = home.path().join("old");
+        let copied = Command::new("cp").arg(&script).arg(&old).status()?;
+        assert!(copied.success());
+        let mac = Mac {
+            domain: String::new(),
+        };
+        let expected = format!("wharfie service launch-agent {}", files.root.display());
+        assert_eq!(mac.legacy(&files, &old)?, expected);
+        Ok(())
+    }
 
     #[test]
     fn print_must_identify_the_exact_job_without_disclosing_its_environment() -> Result<()> {

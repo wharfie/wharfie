@@ -1,0 +1,22 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "defaults" },
+  "cli": { "durable": { "workflow": "echo" } },
+  "activities": {
+    "echo": { "uncertainty": "read-only" },
+    "plan": { "uncertainty": { "writerGroup": "jobs" } }
+  },
+  "workflows": {
+    "echo": {
+      "steps": [
+        {
+          "id": "only",
+          "kind": "activity",
+          "activity": "echo",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    }
+  }
+}

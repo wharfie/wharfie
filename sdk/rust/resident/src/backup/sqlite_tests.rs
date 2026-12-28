@@ -97,7 +97,7 @@ fn missing_corrupt_or_aliased_sqlite_files_never_produce_a_partial_archive() -> 
     symlink(&external, &db)?;
     refuse("db");
     fs::remove_file(&db)?;
-    for other in [&external, &src.path().join("rust-demo/app-library.sqlite3")] {
+    for other in [&external, &src.path().join("wharfie/app-library.sqlite3")] {
         fs::hard_link(other, &db)?;
         refuse("db");
         fs::remove_file(&db)?;
@@ -163,7 +163,7 @@ fn refuses_mismatched_or_interrupted_archives_before_publishing_any_section() ->
     refuse(1, &manifest, payload)?;
     refuse(2, &manifest, &payload[..payload.len() - 1])?;
     refuse(2, &manifest, &[payload, &[0]].concat())?;
-    for path in ["../escaped", "rust-demo/app-library.sqlite3", "first"] {
+    for path in ["../escaped", "wharfie/app-library.sqlite3", "first"] {
         let mut forged = manifest.clone();
         forged.sqlite[1].path = path.into();
         assert!(refuse(2, &forged, payload)?.contains("disagree"));

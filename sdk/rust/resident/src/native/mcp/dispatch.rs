@@ -9,18 +9,17 @@ use super::{
     schema::{Tool, reserved},
 };
 use crate::{
+    Host, data_root,
     ledger::{self, Event, Ledger, McpCaller, Phase, Run, Step},
-    transcript,
+    transcript, warning,
 };
 use anyhow::{Context, Result, bail, ensure};
 use jsonschema::error::{TypeKind, ValidationErrorKind};
 use rustix::process::Pid;
 use serde_json::{Value, json};
 use std::{
-    env,
     fs::Permissions,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
 use wharfie_app::host::{McpOutcome, encode};
@@ -188,10 +187,15 @@ impl Session<'_> {
                 if let Err(error) = tool.validator.validate(&request.input) {
                     return invalid_arguments(&error);
                 }
-                let Some(root) = env::var_os("WHARFIE_DATA_ROOT").filter(|s| !s.is_empty()) else {
-                    return failure("Set WHARFIE_DATA_ROOT for workflow tools.");
+                let root = match data_root::resolve(|| self.host.default_data_root()) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        // The reason can name private paths. Only whoever runs
+                        // this server should see it.
+                        warning::warn(format_args!("workflow tools: {error:#}"));
+                        return failure("Set WHARFIE_DATA_ROOT for workflow tools.");
+                    }
                 };
-                let root = PathBuf::from(root);
                 let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
                 let run_id = request.run_id.clone();
                 let admitted =

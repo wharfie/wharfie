@@ -194,7 +194,7 @@ impl<'a> Installer<'a> {
             .context("no selected revision to adopt")?;
         let program = path.canonicalize()?;
         let digest = files::digest(std::fs::File::open(&program)?)?;
-        let definition = self.launch.legacy(&program)?;
+        let definition = self.launch.legacy(&self.files, &program)?;
         ensure!(
             self.files.plist()?.as_ref() == Some(&definition),
             "old service launch-agent output does not match; check app, root and settings"

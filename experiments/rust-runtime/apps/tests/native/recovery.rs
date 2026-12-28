@@ -122,7 +122,7 @@ fn a_live_takeover_turns_the_old_outcome_into_evidence_only() -> Result<()> {
 /// Lose a terminal in the ledger, after the activity has reported it.
 fn uncommitted(app: &Sandbox, gate: &Gate) -> Result<std::path::PathBuf> {
     app.start("same", "gated", gate.input("same"))?;
-    let ledger = rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?;
+    let ledger = rusqlite::Connection::open(app.path("wharfie/app-typed-workflows.sqlite3"))?;
     ledger.execute_batch(
         "CREATE TRIGGER lose_terminal BEFORE INSERT ON events
          WHEN json_extract(NEW.event, '$.type') = 'completed'

@@ -39,7 +39,7 @@ fn missing_settings_are_reported_before_ownership_even_without_a_store() -> Resu
             .contains(&json!("missing-environment"))
     );
     assert!(app.refused(DIRECT)?.1.contains("MYAPP_DB"));
-    assert!(!app.path("rust-demo").exists());
+    assert!(!app.path("wharfie").exists());
 
     app.start("queued", "query", Value::Null)?;
     let before = app.call(&["worker-status"])?;
@@ -118,7 +118,7 @@ fn only_the_executor_selects_the_database_and_supplies_the_secret() -> Result<()
         json!(["MYAPP_TOKEN"])
     );
     assert_eq!(report["issues"], json!(["missing-environment"]));
-    let ledger = fs::read(app.path("rust-demo/app-settings.sqlite3"))?;
+    let ledger = fs::read(app.path("wharfie/app-settings.sqlite3"))?;
     let text = String::from_utf8_lossy(&ledger);
     for private in ["sentinel", "worker & test", "submitter.sqlite3"] {
         assert!(!text.contains(private));
@@ -161,6 +161,6 @@ fn service_definitions_capture_only_plain_settings_and_preserve_literals() -> Re
         assert_eq!(injected.status.code(), Some(1));
         assert!(injected.stdout.is_empty());
     }
-    assert!(!app.path("rust-demo").exists());
+    assert!(!app.path("wharfie").exists());
     Ok(())
 }

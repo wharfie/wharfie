@@ -166,7 +166,7 @@ fn timer_and_signal_survive_worker_crashes_without_repeating_physical_entries() 
     let db = rusqlite::Connection::open(
         app.0
             .path()
-            .join("rust-demo/app-workflow-crash-source.sqlite3"),
+            .join("wharfie/app-workflow-crash-source.sqlite3"),
     )?;
     db.execute_batch(
         "CREATE TRIGGER fail_receipt BEFORE INSERT ON deliveries

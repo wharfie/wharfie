@@ -240,7 +240,8 @@ pub(crate) fn render(
     );
     ensure!(
         root.is_dir(),
-        "create a private data root before installing"
+        "create a private data root before installing: {}",
+        root.display()
     );
     let program = unit_path(program)?;
     let data = unit_path(root)?;

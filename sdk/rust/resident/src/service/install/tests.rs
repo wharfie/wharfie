@@ -157,7 +157,7 @@ impl Launchd for Fake {
         assert!(self.stopped.replace(false));
         self.bootstrap(files, job)
     }
-    fn legacy(&self, _: &Path) -> Result<String> {
+    fn legacy(&self, _: &Files, _: &Path) -> Result<String> {
         Ok(self.legacy.borrow().clone())
     }
 }

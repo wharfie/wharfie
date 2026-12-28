@@ -206,7 +206,7 @@ fn a_delivery_runs_once_despite_repeats_crashes_and_a_takeover() -> Result<()> {
     // Neither a token nor an input is in what the programs print.
     let status = app.call(&["trigger-status"])?.to_string();
     assert!(!status.contains("evt-1"));
-    let store = fs::read(app.path("rust-demo/app-triggered.sqlite3"))?;
+    let store = fs::read(app.path("wharfie/app-triggered.sqlite3"))?;
     assert!(!store.windows(TOKEN.len()).any(|t| t == TOKEN.as_bytes()));
     Ok(())
 }
@@ -387,7 +387,7 @@ fn a_worker_that_cannot_listen_safely_owns_nothing() -> Result<()> {
         "{error}"
     );
     assert!(!error.contains(TOKEN) && !error.contains(OTHER));
-    assert!(!app.path("rust-demo").exists(), "a store was created");
+    assert!(!app.path("wharfie").exists(), "a store was created");
     // Without a port there is no listener, and nothing else is needed.
     let (worker, status) = running(app.command(&["worker"]))?;
     assert_eq!(status["webhooks"], Value::Null);
@@ -498,7 +498,7 @@ fn https_needs_a_certificate_with_its_own_key() -> Result<()> {
     for key in ["two.key", "one.pem", "missing"] {
         refusal(secure(key)).with_context(|| format!("accepted {key}"))?;
     }
-    assert!(!hooks.app.path("rust-demo").exists());
+    assert!(!hooks.app.path("wharfie").exists());
 
     let (worker, _) = running(secure("one.key"))?;
     let send = |scheme: &str, authority: &str| {
@@ -525,7 +525,7 @@ fn https_needs_a_certificate_with_its_own_key() -> Result<()> {
 
 /// Turn back every schedule by some days, as if no worker had run since.
 fn turn_back(app: &Sandbox, days: i64) -> Result<()> {
-    let store = rusqlite::Connection::open(app.path("rust-demo/app-triggered.sqlite3"))?;
+    let store = rusqlite::Connection::open(app.path("wharfie/app-triggered.sqlite3"))?;
     store.execute(
         "UPDATE schedule_cursors SET boundary_ms=boundary_ms-?1, horizon_ms=horizon_ms-?1,
              observed_ms=observed_ms-?1",
@@ -661,7 +661,7 @@ fn a_failed_schedule_stops_the_worker_but_loses_no_activity() -> Result<()> {
     let pause = ["submit", "--name", "slow", "--activity", "pause"];
     app.call(&[&pause[..], &["--input", "3000"]].concat())?;
     app.until("slow", "STARTED")?;
-    let store = rusqlite::Connection::open(app.path("rust-demo/app-triggered.sqlite3"))?;
+    let store = rusqlite::Connection::open(app.path("wharfie/app-triggered.sqlite3"))?;
     store.execute("DELETE FROM schedule_cursors", [])?;
 
     assert!(!second.exit()?.success());
