@@ -99,9 +99,11 @@ fn watch(input: Value, ctx: &McpContext<'_>) -> Result<Value, ActivityError> {
             .downcast()
             .unwrap_or_else(|_| ActivityError::new("not-queued", "private details"))
     })?;
-    while input["hold"] == true {
-        ctx.checkpoint()?;
-        thread::sleep(Duration::from_millis(5));
+    if input["hold"] == true {
+        loop {
+            ctx.checkpoint()?;
+            thread::sleep(Duration::from_millis(5));
+        }
     }
     Ok(json!(status))
 }
@@ -422,7 +424,8 @@ fn replacement(directory: &Path) {
     assert_eq!(server.get("page:1"), first);
     let refused = |result: Result<Value, String>| match result {
         Err(error) => assert_eq!((error.as_str(), PINNED), (RECONNECT, false)),
-        Ok(value) => assert!(PINNED, "{value}"),
+        Ok(_) if PINNED => (),
+        Ok(value) => panic!("unexpected success after replacement: {value}"),
     };
     refused(server.put("page:2", 2));
     refused(server.call("launch", echo.clone()));

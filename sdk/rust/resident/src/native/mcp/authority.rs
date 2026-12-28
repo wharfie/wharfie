@@ -136,9 +136,12 @@ impl<'a> RunningProgram<'a> {
         let file = check(self.program)?;
         self.ctx.checkpoint()?;
         let mut command = self.program.command();
-        // First, so that an argument from `configure` can't undo the wait.
-        command.args(["private-argument"]);
+        command.stdout(Stdio::null());
         configure(&mut command);
+        if command.get_args().next().is_some() {
+            return Err(failed("pass arguments to spawn, not configure".into()));
+        }
+        command.args(LAUNCH);
         command.env_remove(MODE).stdin(Stdio::piped());
         let child = self.program.spawn(&mut command, file);
         let mut child = child.map_err(|error| match check(self.program) {
