@@ -30,6 +30,29 @@ pub struct Snapshot {
     pub blobs: BTreeMap<String, Vec<u8>>,
 }
 
+// The resident infers its target only when the app omits it.
+#[derive(Deserialize)]
+struct App {
+    #[serde(default = "builder_target")]
+    target: Target,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    platform: String,
+    architecture: String,
+    libc: String,
+}
+
+fn builder_target() -> Target {
+    Target {
+        platform: "linux".into(),
+        architecture: "x64".into(),
+        libc: "glibc".into(),
+    }
+}
+
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
@@ -167,6 +190,13 @@ impl Snapshot {
         for path in ["src/main.rs", "src/app.json"] {
             ensure!(self.manifest.files.contains_key(path), "missing {path}");
         }
+        let app: App =
+            serde_json::from_slice(&self.blobs[&self.manifest.files["src/app.json"].sha256])
+                .context("invalid app target")?;
+        ensure!(
+            app.target == builder_target(),
+            "app target conflicts with builder"
+        );
         let doc = self.toml("Cargo.toml")?;
         ensure!(
             doc.keys().all(|k| matches!(
@@ -175,92 +205,90 @@ impl Snapshot {
             )),
             "unsupported manifest section"
         );
-        if let Some(w) = doc.get("workspace") {
-            ensure!(
-                w.as_table().is_some_and(|v| v.is_empty()),
-                "workspace override"
-            );
-        }
+        ensure!(
+            doc.get("workspace")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|w| w.is_empty()),
+            "expected standalone workspace"
+        );
         let package = doc
             .get("package")
             .and_then(toml::Value::as_table)
             .context("missing package")?;
         ensure!(
             package.get("name").and_then(toml::Value::as_str) == Some("count-words")
+                && package.get("version").is_some_and(toml::Value::is_str)
+                && package.get("edition").is_none_or(toml::Value::is_str)
+                && package.get("publish").is_none_or(toml::Value::is_bool)
                 && package
                     .keys()
                     .all(|k| matches!(k.as_str(), "name" | "version" | "edition" | "publish")),
             "unsupported package"
         );
-        let bins = doc
-            .get("bin")
-            .and_then(toml::Value::as_array)
-            .context("expected resident binary")?;
+        // Compare parsed tables, not source text. This recipe supports one
+        // dependency graph; don't try to emulate Cargo's resolver.
+        let recipe = toml::toml! {
+            [[bin]]
+            name = "count-words"
+            path = "src/main.rs"
+            required-features = ["resident"]
+            [features]
+            resident = ["dep:wharfie-resident"]
+            [dependencies]
+            serde = { version = "1", features = ["derive"] }
+            wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
+            wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19", optional = true }
+        };
         ensure!(
-            bins.len() == 1
-                && bins[0].get("name").and_then(toml::Value::as_str) == Some("count-words")
-                && bins[0].get("path").and_then(toml::Value::as_str) == Some("src/main.rs"),
-            "wrong binary"
+            recipe
+                .iter()
+                .all(|(key, value)| doc.get(key) == Some(value)),
+            "expected the pinned count-words resident recipe"
         );
-        let deps = doc
-            .get("dependencies")
-            .and_then(toml::Value::as_table)
-            .context("missing dependencies")?;
-        let git = "https://github.com/wharfie/wharfie.git";
-        for (name, dep) in deps {
-            if let Some(fields) = dep.as_table() {
-                ensure!(
-                    fields.keys().all(|k| matches!(
-                        k.as_str(),
-                        "version" | "features" | "optional" | "default-features" | "git" | "tag"
-                    )),
-                    "unsupported dependency source"
-                );
-            }
-            if matches!(name.as_str(), "wharfie-app" | "wharfie-resident") {
-                ensure!(
-                    dep.get("git").and_then(toml::Value::as_str) == Some(git)
-                        && dep.get("tag").and_then(toml::Value::as_str) == Some("v0.0.19"),
-                    "unsupported SDK source"
-                );
-            } else {
-                ensure!(dep.get("git").is_none(), "unsupported git source");
-            }
-        }
         let lock = self.toml("Cargo.lock")?;
+        ensure!(
+            lock.get("version").and_then(toml::Value::as_integer) == Some(4),
+            "expected v4 lock"
+        );
         let packages = lock
             .get("package")
             .and_then(toml::Value::as_array)
             .context("missing locked dependencies")?;
+        const SDK: &str = "git+https://github.com/wharfie/wharfie.git?tag=v0.0.19#f1c396428850b2c00190f431dba2e8acb0d7d942";
+        const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+        let mut required =
+            BTreeSet::from(["count-words", "serde", "wharfie-app", "wharfie-resident"]);
         for item in packages {
-            if let Some(source) = item.get("source") {
-                ensure!(
-                    matches!(
-                        source.as_str(),
-                        Some(
-                            "registry+https://github.com/rust-lang/crates.io-index"
-                                | "git+https://github.com/wharfie/wharfie.git?tag=v0.0.19#f1c396428850b2c00190f431dba2e8acb0d7d942"
-                        )
-                    ),
-                    "unknown locked source"
-                );
-            }
+            let name = item
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .context("unnamed package")?;
+            let source = item.get("source").and_then(toml::Value::as_str);
+            let version = item
+                .get("version")
+                .and_then(toml::Value::as_str)
+                .context("missing version")?;
+            let valid = match name {
+                "count-words" => {
+                    item.get("source").is_none()
+                        && item.get("version") == package.get("version")
+                        && item.get("dependencies")
+                            == Some(&toml::Value::from(vec![
+                                "serde",
+                                "wharfie-app",
+                                "wharfie-resident",
+                            ]))
+                }
+                "wharfie-app" | "wharfie-resident" => source == Some(SDK) && version == "0.1.0",
+                "serde" => source == Some(REGISTRY) && version.starts_with("1."),
+                _ => {
+                    ensure!(source == Some(REGISTRY), "unexpected local or Git package");
+                    continue;
+                }
+            };
+            ensure!(valid && required.remove(name), "invalid locked dependency");
         }
-        for name in ["wharfie-app", "wharfie-resident"] {
-            ensure!(
-                deps.contains_key(name)
-                    && packages
-                        .iter()
-                        .any(
-                            |item| item.get("name").and_then(toml::Value::as_str) == Some(name)
-                                && item
-                                    .get("source")
-                                    .and_then(toml::Value::as_str)
-                                    .is_some_and(|s| s.starts_with("git+"))
-                        ),
-                "missing SDK pin"
-            );
-        }
+        ensure!(required.is_empty(), "incomplete lock");
         Ok(())
     }
 }
