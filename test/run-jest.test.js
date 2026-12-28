@@ -704,6 +704,56 @@ describe('disposable Jest runner', () => {
     expect(spawnedArgs(harness)).not.toContain('--maxWorkers=2');
   });
 
+  it('recycles hosted coverage workers with or without --maxWorkers', () => {
+    for (const flags of [[], ['--maxWorkers=2']]) {
+      const harness = createHarness();
+      harness.env.GITHUB_ACTIONS = 'true';
+      runJest(['--silent', '--coverage', ...flags], harness.dependencies);
+      /** @type {string[]} */
+      const args = spawnedArgs(harness);
+      expect(args.filter((arg) => arg.startsWith('--maxWorkers'))).toEqual([
+        '--maxWorkers=2',
+      ]);
+      expect(args).toContain('--workerIdleMemoryLimit=1536MB');
+      expect(args.join(' ')).not.toMatch(/testTimeout|coverageThreshold/);
+    }
+  });
+
+  it('respects coverage, in-band and budget overrides on Actions', () => {
+    for (const flags of [
+      [],
+      ['--coverage=false'],
+      ['--', '--coverage'],
+      ['--coverage', '--runInBand'],
+      ['--coverage', '--run-in-band'],
+      ['--coverage', '-i'],
+      ['--coverage', '--workerIdleMemoryLimit', '1GB'],
+      ['--coverage', '--maxWorkers=2', '--worker-idle-memory-limit=1GB'],
+    ]) {
+      const harness = createHarness();
+      harness.env.GITHUB_ACTIONS = 'true';
+      runJest(flags, harness.dependencies);
+      const args = spawnedArgs(harness);
+      expect(args).toEqual(expect.arrayContaining(flags));
+      expect(args).not.toContain('--workerIdleMemoryLimit=1536MB');
+    }
+  });
+
+  it('preserves local coverage and the low-memory override', () => {
+    const local = createHarness();
+    runJest(['--coverage'], local.dependencies);
+    expect(spawnedArgs(local)).not.toContain('--workerIdleMemoryLimit=1536MB');
+
+    const hosted = createHarness();
+    hosted.env.GITHUB_ACTIONS = 'true';
+    hosted.env.WHARFIE_TEST_LOW_MEMORY = '1';
+    runJest(['--coverage'], hosted.dependencies);
+    const args = spawnedArgs(hosted);
+    expect(args).toContain('--maxWorkers=1');
+    expect(args).toContain('--workerIdleMemoryLimit=512MB');
+    expect(args).not.toContain('--workerIdleMemoryLimit=1536MB');
+  });
+
   it('limits coverage memory without changing caller budgets or overriding explicit worker modes', () => {
     for (const flags of [
       [],

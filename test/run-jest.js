@@ -127,6 +127,8 @@ function throwAggregateFailure(primary, cleanup, message) {
  * @property {(report: import('../scripts/validation-failure.js').FailureDiagnostic) => unknown} [retainFailure] - Failure report writer.
  */
 
+const inBandOptions = ['--runInBand', '--run-in-band', '-i'];
+
 /**
  * @param {string[]} argv - Forwarded Jest arguments.
  * @returns {boolean} Whether the caller chose a worker mode.
@@ -134,17 +136,9 @@ function throwAggregateFailure(primary, cleanup, message) {
 export function hasWorkerFlag(argv) {
   const separatorIndex = argv.indexOf('--');
   const options = separatorIndex === -1 ? argv : argv.slice(0, separatorIndex);
-  return options.some(
-    (arg) =>
-      arg === '--runInBand' ||
-      arg === '--run-in-band' ||
-      arg.startsWith('--runInBand=') ||
-      arg.startsWith('--run-in-band=') ||
-      arg === '--maxWorkers' ||
-      arg === '--max-workers' ||
-      arg.startsWith('--maxWorkers=') ||
-      arg.startsWith('--max-workers=') ||
-      arg.startsWith('-w'),
+  return (
+    hasLongOption(argv, [...inBandOptions, '--maxWorkers', '--max-workers']) ||
+    options.some((arg) => arg.startsWith('-w'))
   );
 }
 
@@ -255,20 +249,30 @@ export function runJest(argv, dependencies = {}) {
     );
   }
 
-  if (!hasWorkerFlag(forwardedArgs)) {
-    const lowMemory = env.WHARFIE_TEST_LOW_MEMORY === '1';
+  const defaultWorkers = !hasWorkerFlag(forwardedArgs);
+  const lowMemory = defaultWorkers && env.WHARFIE_TEST_LOW_MEMORY === '1';
+  if (defaultWorkers) {
     ownedArguments.push(lowMemory ? '--maxWorkers=1' : '--maxWorkers=2');
-    // One *child* at a time. In-band execution retains the ESM graphs of
-    // hundreds of suites in the coverage coordinator until reporting ends.
-    if (
-      lowMemory &&
-      !hasLongOption(forwardedArgs, [
-        '--workerIdleMemoryLimit',
-        '--worker-idle-memory-limit',
-      ])
-    ) {
-      ownedArguments.push('--workerIdleMemoryLimit=512MB');
-    }
+  }
+  // Recycle workers between suites before retained ESM graphs exhaust the
+  // heap. Actions passes an explicit worker count in CI but not in releases.
+  const hostedCoverage =
+    env.GITHUB_ACTIONS === 'true' &&
+    hasLongOption(forwardedArgs, ['--coverage']) &&
+    !hasLongOption(forwardedArgs, [
+      ...inBandOptions,
+      '--coverage=false',
+      '--no-coverage',
+    ]);
+  if (
+    (lowMemory || hostedCoverage) &&
+    !hasLongOption(forwardedArgs, [
+      '--workerIdleMemoryLimit',
+      '--worker-idle-memory-limit',
+    ])
+  ) {
+    const budget = lowMemory ? '512MB' : '1536MB';
+    ownedArguments.push(`--workerIdleMemoryLimit=${budget}`);
   }
   const separatorIndex = forwardedArgs.indexOf('--');
   forwardedArgs.splice(
