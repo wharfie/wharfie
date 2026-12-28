@@ -444,7 +444,7 @@ async function removePrivateStaging(path) {
 }
 
 /** @param {string} dbRoot */
-async function assertExistingLmdbRoot(dbRoot) {
+async function lmdbRootExists(dbRoot) {
   let rootStats;
   try {
     rootStats = await fsp.lstat(dbRoot);
@@ -457,6 +457,12 @@ async function assertExistingLmdbRoot(dbRoot) {
       'the LMDB root is not a non-symbolic-link directory',
     );
   }
+  return true;
+}
+
+/** @param {string} dbRoot */
+async function assertExistingLmdbRoot(dbRoot) {
+  if (!(await lmdbRootExists(dbRoot))) return false;
   let dataStats;
   try {
     dataStats = await fsp.lstat(join(dbRoot, 'data.mdb'));
@@ -474,8 +480,8 @@ async function assertExistingLmdbRoot(dbRoot) {
   return true;
 }
 
-/** @param {string} dbRoot */
-async function readSealedLmdbData(dbRoot) {
+/** @param {string} dbRoot @param {number} [pinnedTargetSize] */
+async function readSealedLmdbData(dbRoot, pinnedTargetSize) {
   await assertExistingLmdbRoot(dbRoot);
   const dataPath = join(dbRoot, 'data.mdb');
   const handle = await fsp.open(dataPath, 'r');
@@ -507,6 +513,31 @@ async function readSealedLmdbData(dbRoot) {
       offset += bytesRead;
     }
     const after = await handle.stat();
+    // A peer can grow a target during adoption, even after our last read.
+    // Never verify the old prefix as a sealed image. Only the isolated probe
+    // can prove exact intent and ACTIVE state; publication still needs bytes.
+    if (
+      pinnedTargetSize !== undefined &&
+      before.size >= pinnedTargetSize &&
+      after.size > before.size &&
+      after.size <= APPLICATION_STATE_SNAPSHOT_MAX_BYTES
+    ) {
+      // The probe reopens the path. Allow further bounded growth of the same
+      // file, never a substituted target or a shrink since the last fstat.
+      const current = await fsp.lstat(dataPath).catch((error) => {
+        if (isNotFound(error)) return null;
+        throw error;
+      });
+      if (
+        current?.isFile() &&
+        current.dev === before.dev &&
+        current.ino === before.ino &&
+        current.size >= after.size &&
+        current.size <= APPLICATION_STATE_SNAPSHOT_MAX_BYTES
+      ) {
+        return null;
+      }
+    }
     if (after.size !== before.size) {
       throw new ApplicationStateSnapshotTargetCorruptionError(
         'sealed data.mdb changed while it was read',
@@ -5179,12 +5210,14 @@ export async function transportApplicationStateSnapshot(options) {
   await assertDurableBarrierExact(controlContext, closedBarrier);
   const replicaId = await ensurePhysicalReplicaId(configuration.storePath);
   const dbRoot = resolve(configuration.storePath, 'lmdb');
-  await waitForHydrationClaim(
+  // The creator links its claim before mkdir. Observe the directory first so
+  // a retry cannot miss the claim and then inspect a half-published target.
+  const retained = await lmdbRootExists(dbRoot);
+  const hydrated = await waitForHydrationClaim(
     configuration.storePath,
     transport.snapshot.snapshotId,
   );
-  const retained = await assertExistingLmdbRoot(dbRoot);
-  if (!retained) {
+  if (!retained && !hydrated) {
     const bytes = await distribution.readBytes(transport.snapshot);
     verifyApplicationStateSnapshotReference(transport.snapshot, bytes);
     throwIfAborted(signal);
@@ -5204,17 +5237,19 @@ export async function transportApplicationStateSnapshot(options) {
     );
   }
   let bytesMatch = false;
-  const localBytes = await readSealedLmdbData(dbRoot);
-  try {
-    verifyApplicationStateSnapshotReference(
-      transport.snapshot,
-      localBytes,
-      'local application-state snapshot',
-    );
-    bytesMatch = true;
-  } catch {
-    // An activated target has local authority/evidence writes after the
-    // immutable bytes. Its native inspection runs only in an isolated child.
+  const localBytes = await readSealedLmdbData(dbRoot, transport.snapshot.size);
+  if (localBytes !== null) {
+    try {
+      verifyApplicationStateSnapshotReference(
+        transport.snapshot,
+        localBytes,
+        'local application-state snapshot',
+      );
+      bytesMatch = true;
+    } catch {
+      // An activated target has local authority/evidence writes after the
+      // immutable bytes. Its native inspection runs only in an isolated child.
+    }
   }
   const hydrationStatus = await readHydrationStatus(
     configuration.storePath,
