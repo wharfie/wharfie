@@ -473,7 +473,9 @@ export type ExpandedWharfieAppShorthand<App extends WharfieAppShorthand> = {
   (App extends { readonly webhooks: infer Webhooks }
     ? { readonly webhooks: Webhooks }
     : unknown) &
-  (App extends { readonly mcp: infer Mcp } ? { readonly mcp: Mcp } : unknown);
+  (App extends { readonly mcp: infer Mcp }
+    ? { readonly mcp: Mcp }
+    : unknown);
 
 type StrictShape<Actual, Shape> = Shape extends unknown
   ? Actual extends Shape
