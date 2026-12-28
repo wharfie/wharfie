@@ -3,9 +3,15 @@ use super::{
     support::{Gate, Resident, Sandbox, wait},
 };
 use anyhow::{Context, Result, ensure};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::{Value, json};
-use std::{fs, io, os::unix::process::CommandExt, process::Command};
+use std::{
+    fs, io,
+    os::unix::process::{CommandExt, ExitStatusExt},
+    process::Command,
+    time::Duration,
+};
+use wait_timeout::ChildExt;
 
 fn wait_for_drain(app: &Sandbox, worker: &mut Resident) -> Result<()> {
     wait(|| {
@@ -28,6 +34,8 @@ fn manual_workers_drain_on_ctrl_c_and_term_then_restart_without_takeover() -> Re
         command.process_group(0);
         let mut busy = Resident(command.spawn()?);
         gate.entered(1)?;
+        // The reader of the startup receipt may already have gone away.
+        drop(busy.0.stdout.take());
         assert_eq!(
             app.call(&["doctor", "--require-worker"])?["recorded"]["managedWorkerActive"],
             false
@@ -35,8 +43,6 @@ fn manual_workers_drain_on_ctrl_c_and_term_then_restart_without_takeover() -> Re
         let group = Pid::from_child(&busy.0);
         kill_process_group(group, signal)?;
         wait_for_drain(&app, &mut busy)?;
-        // Another signal during the drain must not interrupt the activity.
-        kill_process_group(group, signal)?;
         gate.release()?;
         assert!(busy.exit()?.success());
         assert_eq!(app.call(&["worker-status"])?["status"], "IDLE");
@@ -60,22 +66,72 @@ fn manual_workers_drain_on_ctrl_c_and_term_then_restart_without_takeover() -> Re
 }
 
 #[test]
+fn a_fenced_manual_worker_honors_pending_and_later_stop_signals() -> Result<()> {
+    for (signal, pending) in [(Signal::INT, true), (Signal::TERM, false)] {
+        let app = Sandbox::new(TYPED)?;
+        let gate = Gate::new()?;
+        app.start("work", "gated", gate.input("once"))?;
+        let warning = app.path("warning");
+        let mut old = Resident(
+            app.command(&["worker"])
+                .stderr(fs::File::create(&warning)?)
+                .spawn()?,
+        );
+        gate.entered(1)?;
+        let pid = Pid::from_child(&old.0);
+        if pending {
+            kill_process(pid, signal)?;
+            wait_for_drain(&app, &mut old)?;
+        }
+        let new = app.worker(&["--takeover", "1"])?;
+        let blocked = app.until("work", "UNCERTAIN")?;
+        if !pending {
+            wait(|| Ok(fs::read_to_string(&warning)?.contains("only waits for")))?;
+            kill_process(pid, signal)?;
+        }
+        let status = old.0.wait_timeout(Duration::from_secs(5))?;
+        gate.release()?;
+        let status = status.context("the fenced worker ignored the signal")?;
+        assert_eq!(status.signal(), Some(signal.as_raw()));
+        app.drain(new, "2")?;
+        assert_eq!(app.inspect("work")?, blocked);
+        let decision = app.reconcile("work", &app.transcript()?).output()?;
+        assert!(decision.status.success(), "{decision:?}");
+        assert_eq!(app.output("work")?, "once");
+        assert_eq!(gate.visits(), "once\n");
+    }
+    Ok(())
+}
+
+#[test]
 fn killing_a_draining_manual_worker_requires_takeover_and_fences_the_writer() -> Result<()> {
+    interrupt_drain(Signal::INT)?;
+    interrupt_drain(Signal::KILL)
+}
+
+fn interrupt_drain(second: Signal) -> Result<()> {
     let app = Sandbox::new(env!("CARGO_BIN_EXE_writers"))?;
     let release = app.path("release");
     app.start("working", "import", json!({"wait": release}))?;
     app.start("later", "import", Value::Null)?;
-    let mut worker = app.worker(&[])?;
+    let mut worker = Resident(app.command(&["worker"]).process_group(0).spawn()?);
     wait(|| Ok(app.transcript().is_ok()))?;
     let transcript = fs::File::open(app.transcript()?)?;
-    terminate(&worker)?;
-    let draining = wait_for_drain(&app, &mut worker);
-    worker.crash()?;
+    let group = Pid::from_child(&worker.0);
+    let exit = (|| -> Result<_> {
+        kill_process_group(group, Signal::INT)?;
+        wait_for_drain(&app, &mut worker)?;
+        kill_process_group(group, second)?;
+        worker
+            .0
+            .wait_timeout(Duration::from_secs(5))?
+            .context("the second signal did not stop the worker")
+    })();
     // Even once the orphan and its guard are gone, the writer stays fenced.
     fs::write(release, "")?;
     wait(|| Ok(transcript.try_lock().is_ok()))?;
     drop(transcript);
-    draining?;
+    assert_eq!(exit?.signal(), Some(second.as_raw()));
 
     let status = app.call(&["worker-status"])?;
     assert_eq!(status["status"], "DRAINING");
@@ -126,14 +182,10 @@ fn a_service_recovers_only_its_own_dead_worker_and_drains_on_term() -> Result<()
     app.start("working", "gated", gate.input("once"))?;
     gate.entered(1)?;
     app.start("later", "fixed", Value::Null)?;
-    ensure!(
-        Command::new("kill")
-            .arg("-TERM")
-            .arg(second.0.id().to_string())
-            .status()?
-            .success()
-    );
+    terminate(&second)?;
     wait(|| Ok(app.call(&["worker-status"])?["status"] == "DRAINING"))?;
+    // A service manager may repeat SIGTERM without forcing an exit.
+    terminate(&second)?;
     gate.release()?;
     assert!(second.exit()?.success());
     assert_eq!(app.inspect("working")?["status"], "COMPLETED");

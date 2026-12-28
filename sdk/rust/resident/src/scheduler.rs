@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    io::{self, Write},
     path::Path,
     sync::mpsc,
     thread,
@@ -57,7 +58,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
     let mut triggers = triggers::Service::open(host, takeover.is_some())?;
     let mut db = Ledger::open(root, takeover.is_none())?;
     let service = managed.then(|| Service::claim(root)).transpose()?;
-    let signals = StopSignals::listen()?;
+    let mut signals = StopSignals::listen(managed)?;
     let epoch = db.acquire(takeover, service.as_ref())?;
     if signals.take_stop() {
         db.drain(epoch)?;
@@ -92,7 +93,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
             &mut db,
             epoch,
             limit,
-            &signals,
+            &mut signals,
             triggers,
             &mut active,
         );
@@ -108,6 +109,9 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
                 "this worker can't commit anything more and only waits for {running} running \
                  activities to end: {error:#}"
             ));
+            if !managed {
+                signals.terminate_on_stop()?;
+            }
         }
         result
     })
@@ -120,7 +124,7 @@ fn coordinate<'scope>(
     db: &mut Ledger,
     epoch: i64,
     limit: usize,
-    signals: &StopSignals,
+    signals: &mut StopSignals,
     mut triggers: triggers::Service<'_>,
     active: &mut Vec<Active<'scope>>,
 ) -> Result<()> {
@@ -217,15 +221,17 @@ fn coordinate<'scope>(
                 continue;
             }
             Work::TimerFired => continue,
-            Work::Draining if active.is_empty() => {
-                // The next worker may want the same port at once.
-                triggers.close();
-                db.release_worker(epoch)?;
-                println!("{}", json!({"status":"IDLE", "epoch":epoch}));
-                return failure.map_or(Ok(()), Err);
-            }
             Work::Draining => {
+                // Reap any prepared but unclaimed child and release the
+                // listener before the next worker can take over.
+                drop(launch);
                 triggers.close();
+                if active.is_empty() {
+                    db.release_worker(epoch)?;
+                    // Losing the receipt's reader cannot undo a completed drain.
+                    let _ = writeln!(io::stdout(), "{}", json!({"status":"IDLE", "epoch":epoch}));
+                    return failure.map_or(Ok(()), Err);
+                }
                 50
             }
             Work::Idle { next_due } => {

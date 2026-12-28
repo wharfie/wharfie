@@ -15,6 +15,6 @@ wharfie-resident = { path = "../../../sdk/rust/resident" }
 [dev-dependencies]
 anyhow = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "process"] }
 tempfile = "3"
 wait-timeout = "0.2"

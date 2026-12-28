@@ -326,6 +326,38 @@ fn full_worker_fires_timers_and_drains_only_in_flight_attempts() -> Result<()> {
 
 #[cfg(wharfie_app = "typed-workflows")]
 #[test]
+fn ctrl_c_drains_both_workflow_and_direct_node_activities() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let app = App(tempfile::tempdir()?);
+    app.start("workflow", "gated", json!("first"))?;
+    app.call(&[
+        "submit",
+        "--name",
+        "direct",
+        "--activity",
+        "hold",
+        "--input",
+        r#""second""#,
+    ])?;
+    let mut worker = Resident(app.cmd(&["worker"]).process_group(0).spawn()?);
+    wait_for_entries(&app, 2)?;
+    app.start("queued", "fixed", Value::Null)?;
+    let group = format!("-{}", worker.0.id());
+    let signal = Command::new("kill").args(["-INT", "--", &group]).status()?;
+    ensure!(signal.success(), "{signal}");
+    fs::write(app.0.path().join("release"), "")?;
+    worker.finish()?;
+    assert_eq!(app.call(&["worker-status"])?["status"], "IDLE");
+    for (name, expected) in [("workflow", "first"), ("direct", "second")] {
+        assert_eq!(app.call(&["output", "--name", name])?["output"], expected);
+    }
+    assert_eq!(app.until("queued", "READY")?["eventCount"], 0);
+    Ok(())
+}
+
+#[cfg(wharfie_app = "typed-workflows")]
+#[test]
 fn live_takeover_keeps_the_old_runner_supervised_without_publishing_its_result() -> Result<()> {
     let app = App(tempfile::tempdir()?);
     app.start("gate", "gated", json!("once"))?;

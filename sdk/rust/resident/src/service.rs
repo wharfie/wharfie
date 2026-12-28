@@ -7,7 +7,7 @@ use signal_hook::{
     SigId,
     consts::{SIGINT, SIGTERM},
     flag,
-    low_level::unregister,
+    low_level::{emulate_default_handler, unregister},
 };
 use std::{
     env,
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -98,26 +98,60 @@ impl Service {
 /// Both kinds of worker drain on a signal. Only a service holds the lock
 /// that authorizes automatic recovery.
 pub(crate) struct StopSignals {
-    stopping: Arc<AtomicBool>,
+    received: Arc<AtomicUsize>,
+    terminate: Arc<AtomicBool>,
+    draining: bool,
     signals: Vec<SigId>,
 }
 
 impl StopSignals {
-    pub fn listen() -> Result<Self> {
+    pub fn listen(managed: bool) -> Result<Self> {
         let mut listener = Self {
-            stopping: Arc::default(),
+            received: Arc::default(),
+            terminate: Arc::default(),
+            draining: false,
             signals: vec![],
         };
         for signal in [SIGTERM, SIGINT] {
-            listener
-                .signals
-                .push(flag::register(signal, listener.stopping.clone())?);
+            // Record before checking terminate, so a signal racing with
+            // the switch to default handling cannot fall between the two.
+            listener.signals.push(flag::register_usize(
+                signal,
+                listener.received.clone(),
+                signal as usize,
+            )?);
+            if !managed {
+                // Check before arming: the first signal requests a drain,
+                // the next one terminates even if the coordinator is stuck.
+                listener.signals.push(flag::register_conditional_default(
+                    signal,
+                    listener.terminate.clone(),
+                )?);
+                listener
+                    .signals
+                    .push(flag::register(signal, listener.terminate.clone())?);
+            }
         }
         Ok(listener)
     }
 
-    pub fn take_stop(&self) -> bool {
-        self.stopping.swap(false, Ordering::Relaxed)
+    pub fn take_stop(&mut self) -> bool {
+        if self.draining || self.received.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.draining = true;
+        true
+    }
+
+    /// A fenced manual worker can no longer complete its drain. Honor both
+    /// a stop already requested and any signal during the remaining wait.
+    pub fn terminate_on_stop(&self) -> Result<()> {
+        self.terminate.store(true, Ordering::SeqCst);
+        let signal = self.received.load(Ordering::SeqCst);
+        if signal != 0 {
+            emulate_default_handler(signal as i32)?;
+        }
+        Ok(())
     }
 }
 
