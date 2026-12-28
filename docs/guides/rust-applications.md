@@ -39,9 +39,9 @@ wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" 
 wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
 ```
 
-This guide can be ahead of the tag. Whatever is marked **not in v0.0.19** needs
-a later commit: on both lines, replace `tag = "v0.0.19"` with the same
-`rev = "FULL_COMMIT_SHA"`. Everything else works with the tag.
+This guide can be ahead of the tag. To try a feature **not in v0.0.19**,
+replace `tag = "v0.0.19"` on both lines with `rev = "FULL_COMMIT_SHA"`,
+using the same commit containing the feature for both crates.
 
 To change the SDK itself, use a local checkout and replace just the two
 Wharfie lines:
@@ -362,8 +362,8 @@ fn external_key(environment: &str, id: &Invocation) -> String {
 - **Attempts.** Leave out the attempt ID and fencing token. They change.
 
 The key names one request to run something. To act once per order however often
-it is requested, use the order's own ID. The Node-free resident doesn't start
-another attempt after an unknown outcome: look the key up in the other system,
+it is requested, use the order's own ID. For an unknown writer outcome that
+requires reconciliation, look the key up in the other system,
 then [settle the run](rust-operations.md#protect-writers-and-settle-unknown-outcomes).
 
 ## Know the outcomes
@@ -624,10 +624,10 @@ For a persistent service, updates and recovery during an activity, see
 ## Serve local MCP tools
 
 Add `features = ["mcp"]` to your existing `wharfie-resident` dependency
-in `Cargo.toml`:
+in `Cargo.toml`. For example, with a local checkout:
 
 ```toml
-wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19", features = ["mcp"] }
+wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["mcp"] }
 ```
 
 Add an `mcp.tools` object to your embedded manifest. Each tool selects one
@@ -635,7 +635,7 @@ Add an `mcp.tools` object to your embedded manifest. Each tool selects one
 The client sees only the tool names,
 descriptions and input schemas. The declarations are part of the app revision.
 The [greetings example](../../sdk/rust/resident/examples/mcp-greetings.rs)
-shows all three. To try it, clone the repository and build it from `sdk/rust`:
+shows all three. Build it from `sdk/rust`:
 
 ```sh
 cargo build --locked --release -p wharfie-resident --features mcp --example mcp-greetings
