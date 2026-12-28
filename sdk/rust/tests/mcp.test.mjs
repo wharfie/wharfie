@@ -336,10 +336,14 @@ test('each stateless request carries its own version and capabilities', async (t
   // Even after legacy initialization, never dispatch partial or unsupported
   // modern requests under the legacy protocol.
   for (const _meta of [
+    null,
     { [capabilitiesKey]: {} },
     { [versionKey]: version },
+    { 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' } },
+    { 'io.modelcontextprotocol/logLevel': 'info' },
     { ...meta, [versionKey]: 1 },
     { ...meta, [capabilitiesKey]: [] },
+    { ...meta, 'io.modelcontextprotocol/clientInfo': { name: 'test' } },
   ]) {
     const reply = await request('tools/call', { ...queue, _meta });
     assert.equal(reply.error.code, -32602);
