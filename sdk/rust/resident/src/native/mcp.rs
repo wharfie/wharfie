@@ -309,10 +309,12 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
     }
     // Resolve once, before any handler can change the working directory.
     // A missing root only disables calls that actually need a store.
-    let needs_root = !host.tools.is_empty() || tools.tools.values().any(|tool| {
-        tool.jobs || matches!(tool.target, Target::Workflow(_))
-    });
-    let root = if needs_root {
+    let needs_root = !host.tools.is_empty()
+        || tools
+            .tools
+            .values()
+            .any(|tool| tool.jobs || matches!(tool.target, Target::Workflow(_)));
+    let root = if needs_root && host.default_data_root.is_some() {
         match crate::data_root::resolve(|| host.default_data_root()) {
             Ok(root) => Some(root),
             Err(error) => {
@@ -321,7 +323,7 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
             }
         }
     } else {
-        None
+        crate::data_root::setting()
     };
     let session = Session {
         host,

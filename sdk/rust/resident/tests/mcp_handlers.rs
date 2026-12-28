@@ -89,6 +89,13 @@ fn watch(input: Value, ctx: &McpContext<'_>) -> Result<Value, ActivityError> {
         match input["do"].as_str() {
             Some("get") => jobs.get(key),
             Some("remove") => jobs.remove(key),
+            Some("replace") => jobs
+                .replace(
+                    key,
+                    input["generation"].as_u64().unwrap(),
+                    Job::new("read", input["page"].clone()).at(1 << 50),
+                )
+                .map(Some),
             _ => jobs
                 .put(key, Job::new("read", input["page"].clone()).at(1 << 50))
                 .map(Some),
@@ -433,12 +440,18 @@ fn replacement(directory: &Path) {
     assert_eq!(server.get("page:2").is_null(), !PINNED);
     let removed = server.call("watch", json!({"key":"page:1", "do":"remove"}));
     assert_eq!(removed.unwrap()["removed"], true);
+    let replace = json!({"key":"page:1","do":"replace","generation":1,"page":3});
+    refused(server.call("watch", replace.clone()));
+    assert_eq!(server.get("page:1")["removed"], !PINNED);
     assert!(!ran.exists(), "the replacement was started");
 
     // The same bytes are the same revision, so the session carries on.
     fs::rename(&original, &program).unwrap();
+    let next = server.call("watch", replace.clone()).unwrap();
+    assert_eq!(next["generation"], 2);
+    assert_eq!(server.call("watch", replace), Ok(next));
     server.put("page:2", 2).unwrap();
     assert_eq!(server.call("launch", echo), Ok(echoed));
     server.finish();
-    assert_eq!(job_count(&program, &root), 2);
+    assert_eq!(job_count(&program, &root), 3);
 }

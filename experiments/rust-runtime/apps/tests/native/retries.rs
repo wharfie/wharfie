@@ -77,7 +77,7 @@ impl Sandbox {
         Ok(service)
     }
 
-    fn put(&self, key: &str, activity: &str, input: Value, attempts: u32) -> Result<Output> {
+    fn put_retry(&self, key: &str, activity: &str, input: Value, attempts: u32) -> Result<Output> {
         Ok(Command::new(&self.program)
             .env_clear()
             .env("WHARFIE_DATA_ROOT", self.root.path())
@@ -267,7 +267,7 @@ fn a_foreground_run_leaves_its_retry_to_the_next_worker() -> Result<()> {
 fn a_writer_job_repeats_crashes_and_failures_within_its_limit() -> Result<()> {
     let app = sandbox()?;
     let put = |key: &str, input: Value, attempts| -> Result<Value> {
-        let output = app.put(key, "replace", input, attempts)?;
+        let output = app.put_retry(key, "replace", input, attempts)?;
         ensure!(output.status.success(), "{output:?}");
         Ok(serde_json::from_slice(&output.stdout)?)
     };
@@ -302,7 +302,7 @@ fn a_writer_job_repeats_crashes_and_failures_within_its_limit() -> Result<()> {
 
     let app = sandbox()?;
     let lost = json!({"name": "a", "fates": ["exit", "exit", "exit"]});
-    let output = app.put("lost", "replace", lost, 2)?;
+    let output = app.put_retry("lost", "replace", lost, 2)?;
     ensure!(output.status.success(), "{output:?}");
     let job: Value = serde_json::from_slice(&output.stdout)?;
     let last = format!("{}-1-2", job["id"].as_str().context("ID")?);
@@ -336,7 +336,7 @@ fn a_refused_direct_start_retains_nothing() -> Result<()> {
         ("append", "read-only or a repeatable writer"),
     ] {
         let input = json!({"name": "private-input"});
-        let refused = app.put("private-key", activity, input, 2)?;
+        let refused = app.put_retry("private-key", activity, input, 2)?;
         assert!(!refused.status.success());
         let stderr = String::from_utf8(refused.stderr)?;
         assert!(stderr.contains(reason), "{stderr}");

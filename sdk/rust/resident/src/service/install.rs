@@ -79,7 +79,9 @@ trait Supervisor {
         // caller's env.
         let action = self.manager().action();
         let (status, definition) = login::capture(
-            Command::new(executable).args(["wharfie", "service", action]).env(crate::data_root::SETTING, &files.root),
+            Command::new(executable)
+                .args(["wharfie", "service", action])
+                .env(crate::data_root::SETTING, &files.root),
             WAIT,
         )
         .with_context(|| format!("could not render the old {}", self.manager().definition()))?;

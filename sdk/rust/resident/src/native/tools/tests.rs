@@ -205,6 +205,14 @@ fn an_install_is_private_repeatable_and_keeps_the_home_of_every_version() -> Res
             ("WHARFIE_TOOL_HOME_VENDOR".into(), base.join("home")),
         ]
     );
+    #[cfg(feature = "mcp")]
+    {
+        assert!(first.server_environment(None).is_err());
+        assert_eq!(
+            first.server_environment(Some(&root))?,
+            first.environment(&root)?
+        );
+    }
 
     let login = base.join("home/session");
     fs::write(&login, "signed in")?;

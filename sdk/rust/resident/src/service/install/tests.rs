@@ -637,7 +637,9 @@ fn an_idle_recurring_read_survives_upgrade_and_rollback(manager: Manager) -> Res
     Ok(())
 }
 
-fn a_runtime_job_that_cant_go_on_stops_an_upgrade_before_pause_or_bootout(manager: Manager) -> Result<()> {
+fn a_runtime_job_that_cant_go_on_stops_an_upgrade_before_pause_or_bootout(
+    manager: Manager,
+) -> Result<()> {
     let gone = crate::Job::new("gone", Value::Null).at(100).every(HOUR);
     let once = crate::Job::new("poll", Value::Null).at(100);
     for (job, reason) in [(gone, "unknown activity gone"), (once, "one-shot")] {
@@ -1010,7 +1012,10 @@ fn declared_settings_are_refreshed_without_persisting_secrets(manager: Manager) 
         };
         let plist = i.files.published()?.unwrap();
         assert!(plist.contains(expected));
-        assert!(plist.contains(s.refusal("<key>DEMO_MODE</key><string>fast</string>", "DEMO_MODE=fast")));
+        assert!(plist.contains(s.refusal(
+            "<key>DEMO_MODE</key><string>fast</string>",
+            "DEMO_MODE=fast"
+        )));
         assert!(!plist.contains("DEMO_ABSENT"));
         let state = serde_json::to_string(&i.files.load()?)?;
         for text in [plist, state, receipt.to_string()] {
@@ -1030,7 +1035,10 @@ fn declared_settings_are_refreshed_without_persisting_secrets(manager: Manager) 
     let before = (i.files.published()?, i.status()?["version"].clone());
     let error = i.apply(&old, Request::parse("install", &[])?).unwrap_err();
     assert!(format!("{error:#}").contains("DEMO_BROKEN"));
-    assert_eq!((i.files.published()?, i.status()?["version"].clone()), before);
+    assert_eq!(
+        (i.files.published()?, i.status()?["version"].clone()),
+        before
+    );
     drop(i);
 
     s.apply(&NEXT, APPROVED)?;

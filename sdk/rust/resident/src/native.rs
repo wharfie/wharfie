@@ -170,21 +170,23 @@ impl<'a> Resident<'a> {
             return guard::run();
         }
         let args = env::args_os().skip(1).collect::<Vec<_>>();
-    #[cfg(feature = "mcp")]
-    let args = match mcp::launched(args) {
-        Ok(args) => args,
-        Err(error) => {
-            warning::warn(format_args!("Error: {error:?}"));
-            warning::flush();
-            return ExitCode::FAILURE;
-        }
-    };
+        #[cfg(feature = "mcp")]
+        let args = match mcp::launched(args) {
+            Ok(args) => args,
+            Err(error) => {
+                warning::warn(format_args!("Error: {error:?}"));
+                warning::flush();
+                return ExitCode::FAILURE;
+            }
+        };
         // A host has already chosen a role, whatever the arguments are.
         if env::var_os(MODE).is_some() || args.first().is_none_or(|word| word != "wharfie") {
             jobs::register(&self.app, self.manifest, self.default_data_root);
             return self.app.run_with(args);
         }
-        let result = args.into_iter().skip(1)
+        let result = args
+            .into_iter()
+            .skip(1)
             .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
             .collect::<Result<Vec<_>>>()
             .and_then(|args| self.operate(args));
@@ -203,16 +205,16 @@ impl<'a> Resident<'a> {
         if let Some(change) = self.operator_args {
             args = change(args);
         }
-            if let [cmd, args @ ..] = args.as_slice()
-                && cmd == "tools"
-            {
-                return host.tools.operate(args, &host);
-            }
-            if matches!(args.as_slice(), [cmd] if matches!(cmd.as_str(), "--help" | "-h" | "help"))
-                && !host.tools.is_empty()
-            {
-                println!("{}", tools::USAGE);
-            }
+        if let [cmd, args @ ..] = args.as_slice()
+            && cmd == "tools"
+        {
+            return host.tools.operate(args, &host);
+        }
+        if matches!(args.as_slice(), [cmd] if matches!(cmd.as_str(), "--help" | "-h" | "help"))
+            && !host.tools.is_empty()
+        {
+            println!("{}", tools::USAGE);
+        }
         #[cfg(feature = "mcp")]
         if let [cmd] = args.as_slice() {
             if cmd == "mcp" {

@@ -201,15 +201,26 @@ impl Job {
             self.every.is_some(),
             "a one-shot job is still pending; let it finish before pausing, or remove it"
         );
-        ensure!(self.recurring_writer.is_none(), "only a recurring read-only activity can change revisions");
+        ensure!(
+            self.recurring_writer.is_none(),
+            "only a recurring read-only activity can change revisions"
+        );
         let host = match next {
             Successor::Later => return Ok(()),
             Successor::This(host) => host.context("the next revision has not checked it")?,
         };
         let request = self.prepare(host, &name(&status.id, status.occurrence + 1, 1))
             .context("the next revision can't run it; remove it, or keep a compatible read-only activity")?;
-        ensure!(matches!(request.steps.as_slice(), [Step::Activity { writer_group: None, .. }]),
-            "the next revision must still declare a read-only activity");
+        ensure!(
+            matches!(
+                request.steps.as_slice(),
+                [Step::Activity {
+                    writer_group: None,
+                    ..
+                }]
+            ),
+            "the next revision must still declare a read-only activity"
+        );
         Ok(())
     }
 }

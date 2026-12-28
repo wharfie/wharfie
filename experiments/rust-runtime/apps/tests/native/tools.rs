@@ -182,10 +182,7 @@ fn a_login_stays_in_a_private_home_that_every_role_shares() -> Result<()> {
         "--confirm-stopped",
         "--confirm-sensitive-output",
     ])?;
-    for file in [
-        &archive,
-        &app.0.path("wharfie/app-external-tools.sqlite3"),
-    ] {
+    for file in [&archive, &app.0.path("wharfie/app-external-tools.sqlite3")] {
         assert!(!String::from_utf8_lossy(&fs::read(file)?).contains("sentinel"));
     }
     let root = elsewhere.path().join("restored");

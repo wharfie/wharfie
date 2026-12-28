@@ -296,7 +296,8 @@ updates itself, new activities pause and their runs stay `READY`: turn off its
 automatic updates. Wharfie never replaces an unexpected file. After inspecting
 it, stop the worker, remove that version's directory and install again.
 
-Files are in `$WHARFIE_DATA_ROOT/wharfie/tools/<app-id>/<name>/`, in
+Files are in `$WHARFIE_DATA_ROOT/wharfie/tools/<app-id>/<name>/`
+(`rust-demo/tools/` for legacy stores), in
 `versions/<version>/<name>` and `home/`. These directories are mode `0700`, and
 links in their place are refused. One home serves every version, so an upgrade
 keeps the login. Run `tools install` with the next executable **before** a
@@ -529,7 +530,10 @@ transaction the worker records `RETIRED_UNKNOWN` with request ID
 `automatic-read-only-job-retry` and enqueues the next attempt. The old
 result is never inferred. A cancelled attempt, an interruption with no
 budget left or a run with managed effects gets no automatic recovery.
-Resolve remaining uncertainty as below.
+For a repeatable writer, the request ID is `automatic-repeatable-writer-job-retry`.
+The worker confirms the previous attempt has stopped and transfers the
+writer group to the next attempt in the same transaction. Resolve remaining
+uncertainty as below.
 
 With a `timeout`, `lastRun.deadlineUnixMs` shows when the claimed attempt has
 to end. One that stopped in time is `FAILED` with `terminalType`
@@ -540,7 +544,7 @@ ends in `.2`, `.3` and so on, and `remove-job` affects only the one you name.
 
 ### Runtime jobs across revisions
 
-A handoff, also that of `service install`, carries on each recurring job that
+A handoff, including `service install`, carries on each recurring read that
 is between two attempts, including one waiting for a retry. It keeps its due
 time, occurrence count and runs. Anything that fell due during the switch runs
 once when the next worker starts. Its earlier runs keep the revision that ran
@@ -554,6 +558,7 @@ gives the ID and the reason for up to 20:
 | Blocker                                               | What to do                                             |
 | ----------------------------------------------------- | ------------------------------------------------------ |
 | A one-shot job is pending or waits for a retry        | Let it finish **before** you pause, or `remove-job`    |
+| A recurring writer is scheduled                       | Remove it and explicitly replace it after handoff      |
 | The candidate has no such durable, read-only activity | `remove-job`, or build a candidate that still has it   |
 | The outcome of the last attempt is unknown            | `admission resume` to let a worker retry, or settle it |
 
@@ -563,7 +568,8 @@ that is running isn't listed: its open run blocks the handoff until it ends.
 
 Executables up to 0.0.19 can't carry jobs. Before you roll back to one, remove
 every scheduled job with the current executable. They also can't read a store
-in which any job, even a removed one, ever had a `timeout`.
+in which any job, even a removed one, ever had a `timeout` or recurring
+writer policy.
 
 ## Prune old runs
 

@@ -2,8 +2,8 @@
 //! admission transaction as `wharfie start`, never a foreground driver.
 use super::{
     super::{
-        Guard, Input, Lease, Native, Watch, activity_command, confirm_exit, exchange,
-        manifest::MAX_INPUT, watch::PATIENCE,
+        Guard, Input, Lease, Watch, activity_command, confirm_exit, exchange, manifest::MAX_INPUT,
+        watch::PATIENCE,
     },
     Session, Target,
     authority::{self, Authority, PROGRAM_CHANGED},
@@ -11,7 +11,6 @@ use super::{
     schema::{Tool, reserved},
 };
 use crate::{
-    Host,
     ledger::{self, Event, Ledger, McpCaller, Phase, Run, Step},
     transcript, warning,
 };
@@ -323,7 +322,7 @@ fn activity_outcome(start: &Value, frames: Vec<Value>) -> Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Host, Identity, native::manifest::Manifest, native::mcp::Tools};
+    use crate::{Host, Identity, native::Native, native::manifest::Manifest, native::mcp::Tools};
     use std::sync::{Arc, Mutex, atomic::AtomicUsize};
     use wharfie_app::{ActivityError, App};
 

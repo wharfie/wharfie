@@ -586,7 +586,7 @@ fn takeover_retries_one_interrupted_read_then_stops_at_the_attempt_limit() -> Re
 /// Say that an attempt is still running, as its processes do.
 fn hold(root: &Path, session: &Session) -> Result<std::fs::File> {
     let fence = session.run.attempt_fence.as_ref().context("fence")?;
-    let directory = root.join(ATTEMPTS);
+    let directory = super::super::attempts_directory(root, "jobs")?;
     std::fs::create_dir_all(&directory)?;
     let file = std::fs::File::create(directory.join(super::super::transcript_name(fence)))?;
     super::super::guard::share(&file);
