@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { packageLocalApp } from '../../../src/cli/app/local-app.js';
+import { packageSingleNodeSelfDeployableApp } from '../../../src/cli/app/single-node-self-deployable-package.js';
 import { createApplicationPackageReceipt } from '../../../src/cli/app/package-command-receipt.js';
 import { createPackageCommand } from '../../../src/cli/cmds/app_cmds/package.js';
 import {
@@ -1755,6 +1756,64 @@ try {
       await fsp.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it.each([false, true])(
+    'excludes prior operator output from both passes (source changed: %s)',
+    async (editSource) => {
+      const root = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'wharfie-self-deployable-repeat-'),
+      );
+      const dir = path.join(root, 'app');
+      const outputDir = path.join(dir, 'build');
+      try {
+        await writeTransactionalPackageApp(dir, 'self-deployable-repeat', [
+          currentTarget,
+        ]);
+        await fsp.mkdir(outputDir);
+        const previous = path.join(outputDir, 'previous-artifact');
+        await fsp.writeFile(previous, 'old');
+        const reconcile = jest
+          .spyOn(ActorSystem.prototype, 'reconcile')
+          .mockImplementation(
+            /** @this {ActorSystem} */ async function () {
+              const buildDir = await fsp.mkdtemp(path.join(root, 'build-'));
+              await prepareMockArtifactProvenance(this, buildDir);
+              for (const resource of this.getResources()) {
+                if (!(resource instanceof SeaBuild)) continue;
+                const binaryPath = path.join(buildDir, 'sea');
+                await fsp.writeFile(binaryPath, 'mock sea');
+                resource._setUNSAFE('binaryPath', binaryPath);
+              }
+              if (editSource) {
+                await fsp.writeFile(
+                  path.join(dir, 'build-config.js'),
+                  'void 0;',
+                );
+              }
+            },
+          );
+
+        const request = {
+          dir,
+          outputDir: path.relative(process.cwd(), outputDir),
+        };
+        if (editSource) {
+          await expect(
+            packageSingleNodeSelfDeployableApp(request),
+          ).rejects.toThrow(/revision changed between package passes/i);
+          expect(reconcile).toHaveBeenCalledTimes(1);
+        } else {
+          const result = await packageSingleNodeSelfDeployableApp(request);
+          expect(result.artifacts).toHaveLength(1);
+          expect(path.dirname(result.artifacts[0].path)).toBe(outputDir);
+          expect(reconcile).toHaveBeenCalledTimes(2);
+        }
+        expect(await fsp.readFile(previous, 'utf8')).toBe('old');
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('fences an expected revision change before build initialization', async () => {
     const dir = await fsp.mkdtemp(

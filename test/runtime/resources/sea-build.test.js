@@ -1403,31 +1403,85 @@ describe('SeaBuild', () => {
 
     try {
       await build.build();
-      const unsignedBytes = await fsp.readFile(build.get('binaryPath'));
+      const binaryPath = build.get('binaryPath');
+      const unsignedBytes = await fsp.readFile(binaryPath);
       const signedBytes = Buffer.from('signed-sea-bytes');
+      const stagedPath = path.join(tmpRoot, 'signed');
+      await fsp.writeFile(stagedPath, signedBytes);
+      const files = {
+        binaryPath,
+        stagedPath,
+        original: await fsp.lstat(binaryPath, { bigint: true }),
+        signed: await fsp.lstat(stagedPath, { bigint: true }),
+        verifiedDigest: createHash('sha256')
+          .update(signedBytes)
+          .digest('base64url'),
+      };
 
-      expect(() =>
+      const open = jest.spyOn(fsp, 'open');
+      await expect(
         build.advanceSuccessfulBuildEvidence(
           Buffer.from('wrong-unsigned-bytes'),
-          signedBytes,
           { mode: 'ad-hoc' },
+          files,
         ),
-      ).toThrow(/artifact bytes do not match.*build generation/i);
-      build.advanceSuccessfulBuildEvidence(unsignedBytes, signedBytes, {
-        mode: 'ad-hoc',
-      });
+      ).rejects.toThrow(/artifact bytes do not match.*build generation/i);
+      const parked = `${stagedPath}.parked`;
+      await fsp.rename(stagedPath, parked);
+      const commit = () =>
+        build.advanceSuccessfulBuildEvidence(
+          unsignedBytes,
+          { mode: 'ad-hoc' },
+          files,
+        );
+      await expect(commit()).rejects.toThrow(/changed during macOS signing/);
+      await fsp.symlink(parked, stagedPath);
+      await expect(commit()).rejects.toThrow(/changed during macOS signing/);
+      await fsp.unlink(stagedPath);
+      if (process.platform !== 'win32') {
+        expect(spawnSync('mkfifo', [stagedPath]).status).toBe(0);
+        await expect(commit()).rejects.toThrow(/changed during macOS signing/);
+        await fsp.unlink(stagedPath);
+      }
+      expect(open).not.toHaveBeenCalled();
+      open.mockRestore();
+      await fsp.rename(parked, stagedPath);
+      files.signed = await fsp.lstat(stagedPath, { bigint: true });
+      await expect(
+        build.advanceSuccessfulBuildEvidence(
+          unsignedBytes,
+          { mode: 'ad-hoc' },
+          {
+            ...files,
+            verifiedDigest: evidenceFor('different verified bytes').digest
+              .value,
+          },
+        ),
+      ).rejects.toThrow(/changed during macOS signing/);
+      expect(await fsp.readFile(binaryPath)).toEqual(unsignedBytes);
+      await build.advanceSuccessfulBuildEvidence(
+        unsignedBytes,
+        { mode: 'ad-hoc' },
+        files,
+      );
 
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
+      expect(existsSync(stagedPath)).toBe(false);
       expect(() => build.getSuccessfulBuildEvidence(unsignedBytes)).toThrow(
         /artifact bytes do not match.*build generation/i,
       );
       expect(build.getSuccessfulBuildEvidence(signedBytes).signing).toEqual({
         mode: 'ad-hoc',
       });
-      expect(() =>
-        build.advanceSuccessfulBuildEvidence(signedBytes, signedBytes, {
-          mode: 'ad-hoc',
-        }),
-      ).toThrow(/already been signed/i);
+      await expect(commit()).rejects.toThrow(/already been signed/i);
+      await expect(
+        build.advanceSuccessfulBuildEvidence(
+          signedBytes,
+          { mode: 'ad-hoc' },
+          files,
+        ),
+      ).rejects.toThrow(/already been signed/i);
+      expect(await fsp.readFile(binaryPath)).toEqual(signedBytes);
     } finally {
       SeaBuild.BUILD_DIR = originalBuildDir;
       SeaBuild.BINARIES_DIR = originalBinariesDir;

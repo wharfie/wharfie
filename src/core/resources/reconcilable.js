@@ -234,6 +234,7 @@ class Reconcilable {
         // @ts-ignore
         this._reconcileErrors.push(error);
         if (!this._retriesReconcile(error)) throw error;
+        if (reconcile_attempts + 1 >= this._MAX_RETRIES) throw error;
         await new Promise((resolve) =>
           setTimeout(
             resolve,
@@ -284,6 +285,7 @@ class Reconcilable {
         });
         // @ts-ignore
         this._destroyErrors.push(error);
+        if (destroy_attempts + 1 >= this._MAX_RETRIES) throw error;
         await new Promise((resolve) =>
           setTimeout(
             resolve,

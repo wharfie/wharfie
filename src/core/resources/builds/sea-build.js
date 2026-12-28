@@ -7,6 +7,7 @@ import {
   promises,
   existsSync,
   realpathSync,
+  renameSync,
   writeFileSync,
 } from 'node:fs';
 import {
@@ -21,6 +22,10 @@ import { inject } from 'postject';
 import BaseResource from '../base-resource.js';
 import NodeBinary from './node-binary.js';
 import { assertSeaNodeVersionCompatible } from './lib/sea-node-version.js';
+import {
+  assertSigningFile,
+  digestSigningFile,
+} from './lib/sea-signing-file.js';
 import {
   CORE_RUNTIME_DEPENDENCY_ARCHIVE_ASSET_NAME,
   CORE_RUNTIME_DEPENDENCY_MANIFEST_ASSET_NAME,
@@ -1050,7 +1055,7 @@ class SeaBuild extends BaseResource {
       );
     }
     const actualDigest = createHash('sha256')
-      .update(Buffer.from(artifactBytes))
+      .update(artifactBytes)
       .digest('base64url');
     if (actualDigest !== evidence.binaryDigest.value) {
       throw new Error(
@@ -1061,21 +1066,21 @@ class SeaBuild extends BaseResource {
   }
 
   /**
-   * Authorize the in-place macOS signing transition performed by this build's
-   * dependent signing resource.
+   * Commit a verified private signing copy and its evidence together.
    * @param {Buffer | Uint8Array} beforeBytes - Exact pre-sign SEA bytes.
-   * @param {Buffer | Uint8Array} afterBytes - Exact post-sign SEA bytes.
    * @param {{mode: 'ad-hoc'} | {mode: 'identity', signer: string}} signing - Verified result.
-   * @returns {void}
+   * @param {{binaryPath: string, stagedPath: string, original: import('node:fs').BigIntStats, signed: import('node:fs').BigIntStats, verifiedDigest: string}} files - Identities and digest observed before verification.
+   * @returns {Promise<void>}
    */
-  advanceSuccessfulBuildEvidence(beforeBytes, afterBytes, signing) {
-    const evidence = this.getSuccessfulBuildEvidence(beforeBytes);
+  async advanceSuccessfulBuildEvidence(beforeBytes, signing, files) {
     if (this.get('platform') !== 'darwin') {
       throw new Error('Only a Darwin SEA build may advance through signing.');
     }
-    if (evidence.signing?.mode !== 'unsigned') {
+    const current = successfulBuildEvidence.get(this);
+    if (current && current.signing.mode !== 'unsigned') {
       throw new Error('SEA build generation has already been signed.');
     }
+    const evidence = this.getSuccessfulBuildEvidence(beforeBytes);
     if (
       !signing ||
       (signing.mode !== 'ad-hoc' &&
@@ -1089,19 +1094,57 @@ class SeaBuild extends BaseResource {
         'SEA signing transition requires a canonical result.',
       );
     }
-    successfulBuildEvidence.set(
-      this,
-      freezeJsonSnapshot({
-        ...evidence,
-        binaryDigest: {
-          algorithm: 'sha256',
-          value: createHash('sha256')
-            .update(Buffer.from(afterBytes))
-            .digest('base64url'),
-        },
-        signing: { ...signing },
-      }),
-    );
+    const { binaryPath, stagedPath, original, signed, verifiedDigest } = files;
+    if (
+      binaryPath !== evidence.binaryPath ||
+      (original.dev === signed.dev && original.ino === signed.ino) ||
+      typeof verifiedDigest !== 'string' ||
+      !verifiedDigest
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    assertSigningFile(binaryPath, original);
+    assertSigningFile(stagedPath, signed);
+    const next = freezeJsonSnapshot({
+      ...evidence,
+      binaryDigest: {
+        algorithm: /** @type {'sha256'} */ ('sha256'),
+        value: verifiedDigest,
+      },
+      signing: { ...signing },
+    });
+    // Compare bytes as well as identities, including on filesystems with
+    // coarse timestamp precision. Do not trust a later file at the same path.
+    if (
+      (await digestSigningFile(stagedPath, signed)) !== verifiedDigest ||
+      (await digestSigningFile(binaryPath, original)) !==
+        evidence.binaryDigest.value
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    // No await between checking the generation, replacing its private file
+    // and committing the matching evidence. A competing signer must lose
+    // before rename, and a failed rename leaves the unsigned generation valid.
+    if (
+      successfulBuildEvidence.get(this) !== evidence ||
+      this.get('binaryPath') !== binaryPath ||
+      this.get('platform') !== 'darwin'
+    ) {
+      throw new Error('SEA executable changed during macOS signing.');
+    }
+    assertSigningFile(binaryPath, original);
+    assertSigningFile(stagedPath, signed);
+    try {
+      renameSync(stagedPath, binaryPath);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        throw new Error('SEA executable changed during macOS signing.', {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    successfulBuildEvidence.set(this, next);
   }
 
   async build() {

@@ -1,8 +1,8 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
-import { describe, expect, it } from '@jest/globals';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { describe, expect, it, jest } from '@jest/globals';
+import { mkdtempSync, promises as fsp, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +15,7 @@ import {
 } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import WharfieFunction from '../../src/core/resources/builds/function.js';
+import { createFrozenDependencyClosurePlan } from '../../src/core/resources/builds/lib/frozen-dependency-closure.js';
 import { getActivityAttemptProtocolSymbol } from '../../src/core/runtime/activity-attempt.js';
 import { createExecutionLedgerOperatorView } from '../../src/core/runtime/operator/execution-ledger-view.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
@@ -1595,6 +1596,138 @@ describe('manual ledger activity runner', () => {
       ]);
     });
   });
+
+  it('records worker cancellation when a started source attempt is aborted during compilation', async () => {
+    const appDir = mkdtempSync(join(tmpdir(), 'wharfie-cancel-compile-'));
+    const installer = '../../src/core/resources/builds/lib/install-deps.js';
+    const installForTarget = jest.fn(
+      /** @param {Parameters<typeof createFrozenDependencyClosurePlan>[0] & {tmpBuildDir: string}} options */
+      async (options) => {
+        const { plan, digest } =
+          await createFrozenDependencyClosurePlan(options);
+        const dir = join(options.tmpBuildDir, 'node_modules', 'locked-package');
+        await fsp.mkdir(dir, { recursive: true });
+        await fsp.writeFile(join(dir, 'index.js'), 'module.exports = 42;');
+        return { plan, closureDigest: digest, dependencyLockInput: plan.lock };
+      },
+    );
+    jest.unstable_mockModule(installer, () => ({ installForTarget }));
+    try {
+      const { default: FunctionResource } =
+        await import('../../src/core/resources/builds/function-resource.js');
+      const { invokeManifestActivityAttemptWithStart } =
+        await import('../../src/core/runtime/app-runs.js');
+      const { prepareApplicationRevision } =
+        await import('../../src/cli/app/compile-application-revision.js');
+      await fsp.writeFile(join(appDir, 'cli.js'), 'export function main() {}');
+      await fsp.writeFile(
+        join(appDir, 'work.js'),
+        `import value from 'locked-package';
+         export async function work(input, { signal }) {
+           if (!signal.aborted) await new Promise(resolve =>
+             signal.addEventListener('abort', resolve, { once: true }));
+           return value;
+         }`,
+      );
+      await fsp.writeFile(
+        join(appDir, 'package-lock.json'),
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { 'locked-package': '1.0.0' } },
+            'node_modules/locked-package': {
+              version: '1.0.0',
+              resolved:
+                'https://registry.npmjs.org/locked-package/-/locked-package-1.0.0.tgz',
+              integrity: `sha512-${Buffer.alloc(64).toString('base64')}`,
+            },
+          },
+        }),
+      );
+      const prepared = await prepareApplicationRevision({
+        appDir,
+        manifest: {
+          schemaVersion: 4,
+          app: { id: 'manual-demo' },
+          cli: { entrypoint: { kind: 'node', path: 'cli.js', export: 'main' } },
+          activities: {
+            work: {
+              entrypoint: { kind: 'node', path: 'work.js', export: 'work' },
+              externalPackages: [{ name: 'locked-package', version: '1.0.0' }],
+            },
+          },
+        },
+      });
+      try {
+        await withLedger(async (ledger) => {
+          const controller = new AbortController();
+          const options = runOptions(ledger);
+          const compile = FunctionResource.prototype.esbuild;
+          await runManualLedgerActivity({
+            ...options,
+            revisionId: prepared.revision.revisionId,
+            signal: controller.signal,
+            executeAttempt: async (
+              startFrame,
+              { signal, onComponentFrame },
+            ) => {
+              jest
+                .spyOn(FunctionResource.prototype, 'esbuild')
+                .mockImplementationOnce(
+                  /** @this {FunctionResource} */ async function (inputs) {
+                    const bundle = compile.call(this, inputs);
+                    controller.abort(foregroundCancellationReason());
+                    // Hold the successful compile until cancellation is durable.
+                    const [code] = await Promise.all([
+                      bundle,
+                      waitForAbort(signal),
+                    ]);
+                    return code;
+                  },
+                );
+              return invokeManifestActivityAttemptWithStart({
+                activityName: 'work',
+                execution: { kind: 'prepared-source', prepared },
+                startFrame,
+                signal,
+                onComponentFrame,
+              });
+            },
+          });
+          const durable = await ledger.rebuildRun(options.runId);
+          expect(durable).toMatchObject({
+            run: {
+              status: RunStatus.CANCELLED,
+              cancellationRequest: {
+                reason: { code: 'operator-cancel-requested' },
+              },
+            },
+            invocations: [{ status: InvocationStatus.CANCELLED }],
+            attempts: [
+              {
+                status: AttemptStatus.CANCELLED,
+                terminal: { type: 'cancelled' },
+              },
+            ],
+            events: [
+              { type: 'manual-run-created' },
+              { type: 'attempt-claimed' },
+              { type: 'attempt-started' },
+              { type: 'manual-cancellation-requested' },
+              { type: 'attempt-terminal' },
+            ],
+          });
+          expect(installForTarget).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        await prepared.cleanup();
+      }
+    } finally {
+      jest.restoreAllMocks();
+      jest.unstable_unmockModule(installer);
+      rmSync(appDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('allows completed evidence to win after a started cancellation request', async () => {
     await withLedger(async (ledger) => {

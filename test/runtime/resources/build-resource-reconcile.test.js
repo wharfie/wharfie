@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import BuildResource from '../../../src/core/resources/builds/build-resource.js';
 import BuildResourceGroup from '../../../src/core/resources/builds/build-resource-group.js';
+import CoreRuntimeDependenciesResource from '../../../src/core/resources/builds/core-runtime-dependencies.js';
 import FunctionResource from '../../../src/core/resources/builds/function-resource.js';
 import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
 import Reconcilable from '../../../src/core/resources/reconcilable.js';
@@ -77,6 +78,28 @@ describe('build steps that fail for good', () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
+
+  it.each(/** @type {const} */ (['reconcile', 'destroy']))(
+    'waits only between %s attempts and reports the last error immediately',
+    async (operation) => {
+      jest.spyOn(console, 'trace').mockImplementation(() => {});
+      const step = new Reconcilable({ name: 'fails' });
+      step._MAX_RETRIES = 3;
+      step._MAX_RETRY_TIMEOUT_SECONDS = 0;
+      const failure = new Error('third failure');
+      const attempt = jest
+        .fn(async () => {})
+        .mockRejectedValueOnce(new Error('first failure'))
+        .mockRejectedValueOnce(new Error('second failure'))
+        .mockRejectedValueOnce(failure);
+      step._reconcile = step._destroy = attempt;
+      const waits = jest.spyOn(globalThis, 'setTimeout');
+
+      await expect(step[operation]()).rejects.toBe(failure);
+      expect(attempt).toHaveBeenCalledTimes(3);
+      expect(waits).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it('settles every step and reports the original error without repeating its retries', async () => {
     jest.spyOn(console, 'trace').mockImplementation(() => {});
@@ -220,6 +243,160 @@ describe('build steps that fail for good', () => {
     expect(steps.isStable()).toBe(true);
     expect(signature.attempt).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('private build output ownership', () => {
+  /** @type {import('../../../src/core/runtime/build-target.js').BuildTarget} */
+  const buildTarget = {
+    nodeVersion: process.versions.node,
+    platform: 'darwin',
+    architecture: 'arm64',
+  };
+  const activity = (external = false) =>
+    new FunctionResource({
+      name: 'work',
+      properties: {
+        functionName: 'work',
+        entrypoint: { path: '/app/work.js' },
+        buildTarget,
+        external: external ? [{ name: 'alpha', version: '1.0.0' }] : [],
+      },
+    });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each(['partial write', 'chmod', 'close'])(
+    'cleans a failed %s before each retry and publishes only a complete asset',
+    async (fault) => {
+      const root = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'function-assets-'),
+      );
+      jest.replaceProperty(FunctionResource, 'TEMP_ASSET_PATH', root);
+      jest.spyOn(console, 'trace').mockImplementation(() => {});
+      const resource = activity();
+      resource._MAX_RETRIES = 3;
+      resource._MAX_RETRY_TIMEOUT_SECONDS = 0;
+      jest.spyOn(resource, 'esbuild').mockResolvedValue('void 0;');
+      const failure = new Error(fault);
+      const open = fsp.open;
+      let attempts = 0;
+      jest.spyOn(fsp, 'open').mockImplementation(async (...args) => {
+        if (path.dirname(String(args[0])) !== root) return open(...args);
+        expect(await fsp.readdir(root)).toEqual([]);
+        expect(resource.has('singleExecutableAssetPath')).toBe(false);
+        expect(resource.has('singleExecutableAssetDigest')).toBe(false);
+        const file = await open(...args);
+        if (++attempts === 3) return file;
+        if (fault === 'partial write') {
+          file.writeFile = async () => {
+            await file.write('partial');
+            throw failure;
+          };
+        } else if (fault === 'chmod') {
+          jest.spyOn(file, 'chmod').mockRejectedValue(failure);
+        } else {
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            throw failure;
+          };
+        }
+        return file;
+      });
+
+      try {
+        await resource.reconcile();
+        expect(resource._reconcileErrors).toEqual([failure, failure]);
+        const asset = resource.get('singleExecutableAssetPath');
+        expect(await fsp.readdir(root)).toEqual([path.basename(asset)]);
+        expect((await fsp.stat(asset)).mode & 0o777).toBe(0o400);
+        expect(JSON.parse(await fsp.readFile(asset, 'utf8')).activity).toBe(
+          'work',
+        );
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('preserves a replacement at the path of a partially written asset', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'function-assets-'));
+    jest.replaceProperty(FunctionResource, 'TEMP_ASSET_PATH', root);
+    const resource = activity();
+    jest.spyOn(resource, 'esbuild').mockResolvedValue('void 0;');
+    const open = fsp.open;
+    const failure = new Error('ENOSPC');
+    jest.spyOn(fsp, 'open').mockImplementationOnce(async (...args) => {
+      const file = await open(...args);
+      file.writeFile = async () => {
+        await file.write('partial');
+        await fsp.unlink(args[0]);
+        await fsp.writeFile(args[0], 'replacement', { flag: 'wx' });
+        throw failure;
+      };
+      return file;
+    });
+    try {
+      await expect(resource._reconcile()).rejects.toBe(failure);
+      expect(resource.has('singleExecutableAssetPath')).toBe(false);
+      const [other] = await fsp.readdir(root);
+      expect(await fsp.readFile(path.join(root, other), 'utf8')).toBe(
+        'replacement',
+      );
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves an asset created by another writer alone', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'function-assets-'));
+    jest.replaceProperty(FunctionResource, 'TEMP_ASSET_PATH', root);
+    const resource = activity();
+    jest.spyOn(resource, 'esbuild').mockResolvedValue('void 0;');
+    const open = fsp.open;
+    jest.spyOn(fsp, 'open').mockImplementationOnce(async (...args) => {
+      await fsp.writeFile(args[0], 'another writer');
+      return open(...args);
+    });
+    try {
+      await expect(resource._reconcile()).rejects.toMatchObject({
+        code: 'EEXIST',
+      });
+      expect(resource.has('singleExecutableAssetPath')).toBe(false);
+      const [other] = await fsp.readdir(root);
+      expect(await fsp.readFile(path.join(root, other), 'utf8')).toBe(
+        'another writer',
+      );
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['externals', 'core'])(
+    'removes the private %s directory if its initial chmod fails',
+    async (kind) => {
+      const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'build-'));
+      jest.replaceProperty(FunctionResource, 'BUILD_DIR', root);
+      jest.replaceProperty(CoreRuntimeDependenciesResource, 'BUILD_DIR', root);
+      const failure = new Error('cannot set permissions');
+      jest.spyOn(fsp, 'chmod').mockRejectedValueOnce(failure);
+      try {
+        const attempt =
+          kind === 'externals'
+            ? activity(true).bundleExternals()
+            : new CoreRuntimeDependenciesResource({
+                name: 'core',
+                properties: { buildTarget },
+              })._reconcile();
+        await expect(attempt).rejects.toBe(failure);
+        expect(await fsp.readdir(root)).toEqual([]);
+      } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('which build errors are retried', () => {
