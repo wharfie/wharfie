@@ -196,9 +196,13 @@ to seal a different app. Cargo's target name stays `steady-file-rs`, so use a
 separate target directory when keeping multiple builds. Use a fresh data root
 for this version of the experiment.
 
-The builder rejects `schedules`, `webhooks` and any activity declaring
-`externalPackages`, even if no workflow references it. It also rejects
-workflow steps with `timeoutMs` and activities with `uncertainty` policies.
+This experimental JS/TS builder rejects `schedules`, `webhooks` and `mcp`.
+The separate [Node-free Rust host supports MCP](../../docs/guides/rust-applications.md#serve-local-mcp-tools)
+with the `mcp` Cargo feature.
+
+The builder rejects any activity declaring `externalPackages`, even if no
+workflow references it. It also rejects workflow steps with `timeoutMs`
+and activities with `uncertainty` policies.
 The resident's 30-second child watchdog cannot
 enforce a durable workflow deadline, and coordinator fencing does not
 exclude other writers in the same writer group.

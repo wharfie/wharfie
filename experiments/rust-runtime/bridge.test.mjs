@@ -146,6 +146,18 @@ for (const [key, declaration] of Object.entries({
     },
   },
   webhooks: { webhooks: { change: { workflow: 'gate' } } },
+  mcp: {
+    activities: { check: { path: './cli.js' } },
+    mcp: {
+      tools: {
+        check: {
+          description: 'Run the check.',
+          inputSchema: { type: 'object' },
+          activity: 'check',
+        },
+      },
+    },
+  },
   externalPackages: {
     // Not referenced by a workflow: still callable as a direct activity.
     activities: {
