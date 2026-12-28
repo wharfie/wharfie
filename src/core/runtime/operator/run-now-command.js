@@ -8,9 +8,11 @@ import {
 } from '../../lib/db/tables/ledger-service-lifecycle.js';
 import { createScheduleControl } from '../../lib/db/tables/schedule-control.js';
 import { RunStatus } from '../../lib/ledger/execution-ledger-contract.js';
+import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
 import { createRunNowId } from '../../lib/ledger/run-now.js';
 import { assertWorkflowRunId } from '../../lib/ledger/workflow-execution-contract.js';
 import { resolveManifestActivityExecutionIdentity } from '../app-runs.js';
+import { LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE } from '../local-store-host.js';
 import {
   getLocalServiceSessionPrincipalId,
   getLocalServiceSessionScopeId,
@@ -175,11 +177,19 @@ function verifyReply(reply, request) {
     Object.entries(request).some(([key, value]) => reply[key] !== value) ||
     (accepted
       ? reply.reason !== null ||
-        !['manual', 'calendar', 'login'].includes(reply.origin)
+        !reply.runId ||
+        !['manual', 'calendar', 'login'].includes(reply.origin) ||
+        (reply.origin === 'manual'
+          ? reply.scheduledAt !== null
+          : !Number.isSafeInteger(reply.scheduledAt) || reply.scheduledAt < 0)
       : reply.outcome !== 'refused' ||
-        !Object.hasOwn(EXPLANATIONS, reply.reason)) ||
-    ((accepted || reply.runId !== null) &&
-      !Object.values(RunStatus).includes(reply.status))
+        typeof reply.reason !== 'string' ||
+        !Object.hasOwn(EXPLANATIONS, reply.reason) ||
+        reply.origin !== null ||
+        reply.scheduledAt !== null) ||
+    (reply.runId === null
+      ? reply.status !== null
+      : !Object.values(RunStatus).includes(reply.status))
   ) {
     throw new Error('Unverified run-now reply.');
   }
@@ -232,7 +242,6 @@ async function askWorker(sessionId, sessionRoot, request) {
  */
 async function requestRunNow(execution, flags) {
   const scheduleId = flags.schedule;
-  assertLogicalId(scheduleId, '--schedule');
   const { appId, revisionId } =
     resolveManifestActivityExecutionIdentity(execution);
   const requestId = createRunNowId(appId, flags.idempotencyKey);
@@ -341,43 +350,62 @@ export function createRunNowCommand(options) {
     )
     .option('--json', 'Write one stable redacted run-now report');
   if (options.includeDirOption)
-    command.option('--dir <dir>', 'Directory containing wharfie.app.js');
+    command.option(
+      '--dir <dir>',
+      'Directory containing wharfie.app.js or wharfie.app.json',
+    );
   return command.action(async (flags) => {
     const processRef = options.processRef || process;
-    /** @type {RunNowReport | undefined} */
+    try {
+      assertLogicalId(flags.schedule, '--schedule');
+      assertLedgerOpaqueId(flags.idempotencyKey, 'run-now key');
+    } catch (error) {
+      console.error(
+        error instanceof Error ? error.message : 'Invalid options.',
+      );
+      processRef.exitCode = 1;
+      return;
+    }
+    let loadedApp = false;
+    let cleanupFailed = false;
+    /** @type {RunNowReport} */
     let report;
-    /** @type {unknown} */
-    let failure;
     try {
       report = await withOperatorStdoutReserved(async () => {
         const loaded = await options.loadExecution(flags);
-        let result;
+        loadedApp = true;
         try {
-          result = await requestRunNow(loaded.execution, flags);
+          return await requestRunNow(loaded.execution, flags);
         } finally {
           // Never lose an accepted run because temporary files remain.
-          await Promise.resolve(loaded.cleanup?.()).catch((error) => {
-            failure = error;
-          });
+          try {
+            await loaded.cleanup?.();
+          } catch {
+            cleanupFailed = true;
+          }
         }
-        return result;
       });
     } catch (error) {
-      failure = error;
-    }
-    if (report) {
-      const accepted = ACCEPTED.includes(report.outcome);
-      if (flags.json) console.log(renderTerminalSafeJson(report));
-      else if (accepted) console.log(describe(report));
-      else console.error(describe(report));
-      if (!accepted) {
-        processRef.exitCode = report.outcome === 'unconfirmed' ? 1 : 2;
-      }
-    }
-    if (failure !== undefined) {
+      const code = /** @type {{code?: unknown} | null} */ (error)?.code;
       console.error(
-        failure instanceof Error ? failure.message : 'Run-now failed.',
+        !loadedApp
+          ? 'Unable to load the application for run-now. Check the application and its dependencies.'
+          : code === LOCAL_STORE_HOST_PROTOCOL_ERROR_CODE
+            ? 'Incompatible local store host. Retry with the build that runs the worker.'
+            : 'Unable to verify run-now. Check the application and local LMDB data root, then repeat the same key.',
       );
+      processRef.exitCode = 1;
+      return;
+    }
+    const accepted = ACCEPTED.includes(report.outcome);
+    if (flags.json) console.log(renderTerminalSafeJson(report));
+    else if (accepted) console.log(describe(report));
+    else console.error(describe(report));
+    if (!accepted) {
+      processRef.exitCode = report.outcome === 'unconfirmed' ? 1 : 2;
+    }
+    if (cleanupFailed) {
+      console.error('Run-now could not clean up temporary application files.');
       processRef.exitCode = 1;
     }
   });

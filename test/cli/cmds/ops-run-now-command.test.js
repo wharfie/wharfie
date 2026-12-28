@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -188,6 +189,22 @@ function createFixture() {
 }
 
 describe('wharfie ops run-now', () => {
+  testOnUnix(
+    'a broken control path is not an absent worker or a definitive refusal',
+    async () => {
+      const fixture = createFixture();
+      const { controlPath } = fixture.configuration;
+      symlinkSync(`${controlPath}-missing`, controlPath);
+      const result = await fixture.describe('waiting', 'probe-key');
+      expect(result).toMatchObject({ code: 1, stdout: '' });
+      expect(result.stderr).toContain('LMDB data root');
+      expect(result.stderr).not.toContain(controlPath);
+      expect(result.stderr).not.toContain('probe-key');
+      expect(fixture.nativeOpens()).toBe(0);
+    },
+    90_000,
+  );
+
   testOnUnix(
     'requests from separate processes share one durable run across a crash',
     async () => {
