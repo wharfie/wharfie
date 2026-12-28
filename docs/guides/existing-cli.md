@@ -118,6 +118,8 @@ app='/absolute/path/printed/by/package'
 
 - Init refuses top-level `await`, converting `import.meta.url` to a file
   location on import, or importing a declared npm package.
+  If only your npm launcher needs a file path, do the conversion inside
+  `if (import.meta.main) { ... }`, not in the guard itself.
   A packaged executable has no module file, so load JSON
   with `import data from './data.json' with { type: 'json' }`.
 - Init doesn't run code or check the modules your entry imports. The same

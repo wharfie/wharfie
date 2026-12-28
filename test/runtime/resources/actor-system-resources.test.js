@@ -292,6 +292,60 @@ describe('ActorSystem build graph', () => {
     );
   });
 
+  it('keeps activity IDs distinct from internal resources in each target', () => {
+    const activityPath = fileURLToPath(
+      new URL('../../fixtures/actors/hello-activity.js', import.meta.url),
+    );
+    const names = [
+      'shop-build',
+      'shop-node-binary',
+      'shop-core-runtime-dependencies',
+      'shop-macos-binary-signature',
+    ];
+    const system = new ActorSystem({
+      name: 'shop',
+      functions: names.map(
+        (name) =>
+          new Function({
+            name,
+            entrypoint: { path: activityPath, export: 'helloActivity' },
+            properties: {},
+          }),
+      ),
+      properties: {
+        targets: [
+          {
+            nodeVersion: process.versions.node,
+            platform: 'linux',
+            architecture: 'x64',
+          },
+          {
+            nodeVersion: process.versions.node,
+            platform: 'darwin',
+            architecture: 'arm64',
+          },
+        ],
+      },
+    });
+    const builds = system.getResources().filter((r) => r instanceof SeaBuild);
+    expect(builds).toHaveLength(2);
+    for (const build of builds) {
+      const functions = build.dependsOn.filter(
+        (r) => r instanceof FunctionResource,
+      );
+      expect(functions.map((r) => r.get('functionName'))).toEqual(names);
+      for (const resource of functions) {
+        resource._setUNSAFE(
+          'singleExecutableAssetPath',
+          `/assets/${resource.get('functionName')}`,
+        );
+      }
+      expect(build.get('assets')).toEqual(
+        Object.fromEntries(names.map((name) => [name, `/assets/${name}`])),
+      );
+    }
+  });
+
   it('omits libc from Darwin function build targets', () => {
     const activityPath = fileURLToPath(
       new URL('../../fixtures/actors/hello-activity.js', import.meta.url),

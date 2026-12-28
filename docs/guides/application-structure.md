@@ -304,7 +304,11 @@ externalPackages: [{ name: 'sharp', version: '0.34.4' }],
 ```
 
 External package entries use lowercase npm registry names and must be unique
-and sorted by name.
+and sorted by name. If an activity declares `externalPackages` or the app's
+`package.json` lists dependencies (including dev, optional or peer dependencies),
+put a version 3 `package-lock.json` in the app directory. A parent workspace's
+lock does not describe the app as its root. Dependency-free apps can omit both
+files.
 
 Wharfie seals the complete module graph into the application revision. Static
 imports and exports plus `import('literal')` and `require('literal')` are

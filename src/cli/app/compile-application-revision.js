@@ -67,6 +67,13 @@ const JAVASCRIPT_SOURCE_EXTENSIONS = new Set([
 ]);
 const NODE_MODULE_SPECIFIERS = new Set(['module', 'node:module']);
 const NODE_PROCESS_SPECIFIERS = new Set(['process', 'node:process']);
+const MODULE_RECEIVER_PROPERTIES = new Set([
+  'Module',
+  'constructor',
+  'default',
+  'parent',
+  'prototype',
+]);
 const RUNTIME_DOCUMENTATION_PATHS = new Set([
   'src/README.md',
   'src/cli/README.md',
@@ -192,6 +199,7 @@ export async function readStableRegularFile(filePath, valuePath) {
     const message = error instanceof Error ? ` ${error.message}` : '';
     throw new TypeError(
       `${valuePath} must be a readable non-symbolic file.${message}`,
+      { cause: error },
     );
   }
 
@@ -515,13 +523,14 @@ async function copyBehaviorTree(sourceRoot, destinationRoot, excludedPaths) {
 
 /**
  * @typedef {'local'|'node-module-namespace'|'node-create-require'|'native-loader'|'node-process-namespace'|'node-get-builtin-module'} NativeBindingKind
+ * @typedef {{kind: NativeBindingKind, requireHost?: boolean, processHost?: boolean}} JavaScriptBinding
  */
 
 /**
  * @typedef JavaScriptScope
  * @property {JavaScriptScope | null} parent - Enclosing lexical scope.
  * @property {'program'|'function'|'block'} kind - Scope kind.
- * @property {Map<string, { kind: NativeBindingKind }>} bindings - Declared bindings.
+ * @property {Map<string, JavaScriptBinding>} bindings - Declared bindings.
  * @property {boolean} [builtinLoaders] - On the program scope, whether process.getBuiltinModule is audited.
  */
 
@@ -590,7 +599,7 @@ function createJavaScriptScope(parent, kind) {
  * @param {JavaScriptScope} scope - Owning scope.
  * @param {string} name - Binding name.
  * @param {NativeBindingKind} [kind] - Binding classification.
- * @returns {{ kind: NativeBindingKind }} - Binding record.
+ * @returns {JavaScriptBinding} - Binding record.
  */
 function addJavaScriptBinding(scope, name, kind = 'local') {
   const current = scope.bindings.get(name);
@@ -606,7 +615,7 @@ function addJavaScriptBinding(scope, name, kind = 'local') {
 /**
  * @param {JavaScriptScope} scope - Starting scope.
  * @param {string} name - Binding name.
- * @returns {{ kind: NativeBindingKind } | undefined} - Nearest binding.
+ * @returns {JavaScriptBinding | undefined} - Nearest binding.
  */
 export function resolveJavaScriptBinding(scope, name) {
   /** @type {JavaScriptScope | null} */
@@ -733,7 +742,6 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
         node.source?.type === 'StringLiteral' &&
         NODE_MODULE_SPECIFIERS.has(node.source.value);
       const isNodeProcess =
-        builtinLoaders &&
         node.source?.type === 'StringLiteral' &&
         NODE_PROCESS_SPECIFIERS.has(node.source.value);
       for (const specifier of node.specifiers || []) {
@@ -768,7 +776,14 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
         ) {
           kind = 'node-get-builtin-module';
         }
-        addJavaScriptBinding(scope, specifier.local.name, kind);
+        const binding = addJavaScriptBinding(scope, specifier.local.name, kind);
+        const imported = specifier.imported?.name ?? specifier.imported?.value;
+        if (
+          (isNodeModule && ['Module', 'default'].includes(imported)) ||
+          (isNodeProcess && imported === 'mainModule')
+        ) {
+          binding.requireHost = true;
+        }
       }
     } else if (node.type === 'VariableDeclaration') {
       const bindingScope =
@@ -893,8 +908,14 @@ function getNativeModuleExpressionKind(node, scope) {
   }
   if (value.type === 'Identifier') {
     const binding = resolveJavaScriptBinding(scope, value.name);
-    if (!binding && value.name === 'process' && auditsBuiltinLoaders(scope))
+    // process.mainModule can provide require in either audit. Only prepared
+    // inputs opt into the separate getBuiltinModule checks below.
+    if (
+      (!binding && value.name === 'process') ||
+      (binding?.kind === 'local' && binding.processHost)
+    ) {
       return 'node-process-namespace';
+    }
     return binding?.kind;
   }
 
@@ -903,10 +924,7 @@ function getNativeModuleExpressionKind(node, scope) {
     if (NODE_MODULE_SPECIFIERS.has(importSpecifier.value)) {
       return 'node-module-namespace';
     }
-    if (
-      NODE_PROCESS_SPECIFIERS.has(importSpecifier.value) &&
-      auditsBuiltinLoaders(scope)
-    ) {
+    if (NODE_PROCESS_SPECIFIERS.has(importSpecifier.value)) {
       return 'node-process-namespace';
     }
   }
@@ -919,10 +937,7 @@ function getNativeModuleExpressionKind(node, scope) {
       if (NODE_MODULE_SPECIFIERS.has(value.arguments[0].value)) {
         return 'node-module-namespace';
       }
-      if (
-        NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value) &&
-        auditsBuiltinLoaders(scope)
-      ) {
+      if (NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value)) {
         return 'node-process-namespace';
       }
     }
@@ -963,7 +978,7 @@ function getNativeModuleExpressionKind(node, scope) {
     ) {
       return 'node-get-builtin-module';
     }
-    if (propertyName === 'process' && auditsBuiltinLoaders(scope)) {
+    if (propertyName === 'process') {
       const object = unwrapJavaScriptExpression(value.object);
       if (
         object?.type === 'Identifier' &&
@@ -975,6 +990,56 @@ function getNativeModuleExpressionKind(node, scope) {
     }
   }
   return undefined;
+}
+
+/**
+ * Recognize a native loader by its receiver, not the spelling of a property.
+ * @param {Record<string, any> | null | undefined} node - Possible receiver.
+ * @param {JavaScriptScope} scope - Current scope.
+ * @returns {boolean} - Whether a static `require` property can be Node's loader.
+ */
+function isNativeRequireHost(node, scope) {
+  const value = unwrapJavaScriptExpression(node);
+  if (!value) return false;
+  if (getNativeModuleExpressionKind(value, scope) === 'node-module-namespace') {
+    return true;
+  }
+  switch (value.type) {
+    case 'Identifier': {
+      const binding = resolveJavaScriptBinding(scope, value.name);
+      return binding
+        ? binding.requireHost === true
+        : ['module', 'global', 'globalThis'].includes(value.name);
+    }
+    case 'NewExpression':
+      return isNativeRequireHost(value.callee, scope);
+    case 'AssignmentExpression':
+      return isNativeRequireHost(value.right, scope);
+    case 'SequenceExpression':
+      return isNativeRequireHost(value.expressions.at(-1), scope);
+    case 'ConditionalExpression':
+      return (
+        isNativeRequireHost(value.consequent, scope) ||
+        isNativeRequireHost(value.alternate, scope)
+      );
+    case 'LogicalExpression':
+      return (
+        isNativeRequireHost(value.right, scope) ||
+        (value.operator !== '&&' && isNativeRequireHost(value.left, scope))
+      );
+  }
+  const property = getStaticMemberPropertyName(value);
+  if (property === 'mainModule') {
+    return (
+      getNativeModuleExpressionKind(value.object, scope) ===
+      'node-process-namespace'
+    );
+  }
+  return (
+    property !== undefined &&
+    MODULE_RECEIVER_PROPERTIES.has(property) &&
+    isNativeRequireHost(value.object, scope)
+  );
 }
 
 /**
@@ -1004,47 +1069,77 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
     binding.kind = kind;
     changed = true;
   }
+  /**
+   * Track receivers separately so repeated var initializers cannot erase or
+   * conflict with a loader classification just for naming a global.
+   * @param {JavaScriptScope} scope - Owning scope.
+   * @param {Record<string, any>} target - Receiver binding.
+   * @param {'requireHost'|'processHost'} receiver - Possible receiver type.
+   */
+  function markReceiver(scope, target, receiver) {
+    const binding = resolveJavaScriptBinding(scope, target.name);
+    if (!binding || binding[receiver]) return;
+    binding[receiver] = true;
+    changed = true;
+  }
   while (changed) {
     changed = false;
     walkJavaScriptAst(ast, (node) => {
-      if (node.type !== 'VariableDeclarator' || !node.init) return;
-      const scope = scopeByNode.get(node);
-      if (!scope) return;
-      const initializerKind = getNativeModuleExpressionKind(node.init, scope);
-      if (node.id?.type === 'Identifier' && initializerKind) {
-        refine(scope, node.id.name, initializerKind);
-        return;
-      }
+      const declaration = node.type === 'VariableDeclarator';
       if (
-        node.id?.type !== 'ObjectPattern' ||
-        (initializerKind !== 'node-module-namespace' &&
-          (initializerKind !== 'node-process-namespace' ||
-            !auditsBuiltinLoaders(scope)))
+        !declaration &&
+        node.type !== 'AssignmentExpression' &&
+        node.type !== 'AssignmentPattern'
       ) {
         return;
       }
-      const targetProp =
-        initializerKind === 'node-module-namespace'
-          ? 'createRequire'
-          : 'getBuiltinModule';
-      const targetKind =
-        initializerKind === 'node-module-namespace'
-          ? 'node-create-require'
-          : 'node-get-builtin-module';
-      for (const property of node.id.properties || []) {
+      const target = declaration ? node.id : node.left;
+      const source = declaration ? node.init : node.right;
+      if (!source) return;
+      const scope = scopeByNode.get(node);
+      if (!scope) return;
+      const initializerKind = getNativeModuleExpressionKind(source, scope);
+      const requireHost = isNativeRequireHost(source, scope);
+      if (target.type === 'Identifier') {
+        if (requireHost) markReceiver(scope, target, 'requireHost');
         if (
-          property.type !== 'ObjectProperty' ||
-          (property.key?.name !== targetProp &&
-            property.key?.value !== targetProp)
+          initializerKind === 'node-process-namespace' &&
+          (!declaration || !auditsBuiltinLoaders(scope))
         ) {
-          continue;
+          markReceiver(scope, target, 'processHost');
+        } else if (declaration && initializerKind) {
+          refine(scope, target.name, initializerKind);
         }
-        const localName =
-          property.value?.type === 'Identifier'
-            ? property.value.name
-            : property.value?.left?.name;
-        if (!localName) continue;
-        refine(scope, localName, targetKind);
+        return;
+      }
+      if (target.type !== 'ObjectPattern') return;
+      for (const property of target.properties) {
+        if (property.type !== 'ObjectProperty') continue;
+        const key = property.key.name ?? property.key.value;
+        const local = property.value.left ?? property.value;
+        if (local.type !== 'Identifier') continue;
+        if (
+          (!property.computed || property.key.type === 'StringLiteral') &&
+          ((requireHost && MODULE_RECEIVER_PROPERTIES.has(key)) ||
+            (initializerKind === 'node-process-namespace' &&
+              key === 'mainModule'))
+        ) {
+          markReceiver(scope, local, 'requireHost');
+        }
+        if (!declaration) continue;
+        if (
+          initializerKind === 'node-module-namespace' &&
+          key === 'createRequire'
+        ) {
+          refine(scope, local.name, 'node-create-require');
+        }
+        if (
+          initializerKind === 'node-process-namespace' &&
+          auditsBuiltinLoaders(scope) &&
+          key === 'getBuiltinModule'
+        ) {
+          refine(scope, local.name, 'node-get-builtin-module');
+        }
       }
     });
   }
@@ -1070,6 +1165,38 @@ function findNativeModuleViolation(ast, builtinLoaders) {
   walkJavaScriptAst(ast, (node, parent) => {
     const scope = scopeByNode.get(node);
     if (!scope) return;
+
+    // A static property name isn't a binding reference. Its enclosing member
+    // or pattern still needs auditing, as do computed keys and shorthand values.
+    if (
+      node.type === 'Identifier' &&
+      parent &&
+      !parent.computed &&
+      (parent.property === node ||
+        (parent.key === node && !parent.shorthand) ||
+        parent.type === 'PrivateName')
+    ) {
+      return;
+    }
+
+    if (node.type === 'ObjectPattern') {
+      const source =
+        parent?.type === 'VariableDeclarator' ? parent.init : parent?.right;
+      if (
+        isNativeRequireHost(source, scope) &&
+        node.properties.some(
+          (/** @type {Record<string, any>} */ property) =>
+            (!property.computed && property.key?.name === 'require') ||
+            property.key?.value === 'require',
+        )
+      ) {
+        violations.push({
+          node,
+          message:
+            "extracts module.require or a global require, which is outside Wharfie's statically audited module graph. Call require('literal') directly instead.",
+        });
+      }
+    }
 
     if (node.type === 'ImportDeclaration') {
       const isNodeModule =
@@ -1139,20 +1266,6 @@ function findNativeModuleViolation(ast, builtinLoaders) {
       !(
         parent?.type === 'ImportSpecifier' &&
         (parent.local === node || parent.imported === node)
-      ) &&
-      !(
-        parent &&
-        ['MemberExpression', 'OptionalMemberExpression'].includes(
-          parent.type,
-        ) &&
-        !parent.computed &&
-        parent.property === node
-      ) &&
-      !(
-        parent?.type === 'ObjectProperty' &&
-        !parent.computed &&
-        parent.key === node &&
-        parent.value !== node
       ) &&
       getNativeModuleExpressionKind(node, scope) === 'node-get-builtin-module'
     ) {
@@ -1225,16 +1338,11 @@ function findNativeModuleViolation(ast, builtinLoaders) {
         });
         return;
       }
-      if (
-        propertyName === 'require' &&
-        object?.type === 'Identifier' &&
-        object.name === 'module' &&
-        !resolveJavaScriptBinding(scope, object.name)
-      ) {
+      if (propertyName === 'require' && isNativeRequireHost(object, scope)) {
         violations.push({
           node,
           message:
-            "accesses module.require, which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
+            "accesses module.require or a global require, which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
         });
         return;
       }
@@ -1312,16 +1420,11 @@ function findNativeModuleViolation(ast, builtinLoaders) {
       });
       return;
     }
-    if (
-      propertyName === 'require' &&
-      object?.type === 'Identifier' &&
-      object.name === 'module' &&
-      !resolveJavaScriptBinding(scope, object.name)
-    ) {
+    if (propertyName === 'require' && isNativeRequireHost(object, scope)) {
       violations.push({
         node,
         message:
-          "uses module.require(), which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
+          "uses module.require() or a global require, which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
       });
       return;
     }
@@ -1634,11 +1737,10 @@ async function findDependencyLockPath(appDir) {
 }
 
 /**
- * @param {string} appDir - Application root.
+ * @param {string} packagePath - Application package.json, if present.
  * @returns {Promise<boolean>} - Whether package metadata declares dependencies.
  */
-async function appPackageDeclaresDependencies(appDir) {
-  const packagePath = path.join(path.resolve(appDir), 'package.json');
+async function appPackageDeclaresDependencies(packagePath) {
   let raw;
   try {
     raw = (
@@ -1646,10 +1748,8 @@ async function appPackageDeclaresDependencies(appDir) {
     ).toString('utf8');
   } catch (error) {
     if (
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ENOENT'
+      error instanceof Error &&
+      /** @type {NodeJS.ErrnoException} */ (error.cause)?.code === 'ENOENT'
     ) {
       return false;
     }
@@ -1672,6 +1772,22 @@ async function appPackageDeclaresDependencies(appDir) {
       Object.keys(value).length > 0
     );
   });
+}
+
+/**
+ * Only a dependency-free app may substitute an empty lock. Check the same
+ * package metadata and activity declarations for direct and snapshot reads.
+ * @param {string} packagePath - Application package.json, if present.
+ * @param {{ name: string, version: string }[]} requests - External requests.
+ * @returns {Promise<string>} - Canonical JSON for the empty lock.
+ */
+async function createEmptyDependencyLock(packagePath, requests) {
+  if (requests.length || (await appPackageDeclaresDependencies(packagePath))) {
+    throw new TypeError(
+      'Application dependencies require a package-lock.json with lockfileVersion 3.',
+    );
+  }
+  return stringifyCanonicalJson({ lockfileVersion: 3, packages: {} });
 }
 
 /**
@@ -1774,19 +1890,13 @@ export async function createDependencyLockInput(
     : await findDependencyLockPath(appDir);
 
   if (!lockPath) {
-    if (
-      externalRequests.length > 0 ||
-      (await appPackageDeclaresDependencies(appDir))
-    ) {
-      throw new TypeError(
-        'Application dependencies require a package-lock.json with lockfileVersion 3.',
-      );
-    }
-
-    const emptyLock = { lockfileVersion: 3, packages: {} };
+    const emptyLock = await createEmptyDependencyLock(
+      path.resolve(appDir, 'package.json'),
+      externalRequests,
+    );
     return {
       format: DEPENDENCY_LOCK_INPUT_FORMAT,
-      digest: digestBytes(stringifyCanonicalJson(emptyLock)),
+      digest: digestBytes(emptyLock),
     };
   }
 
@@ -2000,11 +2110,25 @@ export async function prepareApplicationRevision(options) {
         { flag: 'wx', mode: 0o600 },
       );
     } else {
-      await fsp.writeFile(
-        snapshotLockPath,
-        `${stringifyCanonicalJson({ lockfileVersion: 3, packages: {} })}\n`,
-        { flag: 'wx', mode: 0o600 },
+      // A named build asset is omitted from the source tree. Use its sealed
+      // bytes if the app also packages its own metadata as an asset.
+      const metadataAsset = options.native
+        ? undefined
+        : Object.keys(authoredAssets).find(
+            (name) =>
+              path.resolve(authoredAssets[name]) ===
+              path.join(authoredAppDir, 'package.json'),
+          );
+      const emptyLock = await createEmptyDependencyLock(
+        metadataAsset
+          ? snapshotAssets[metadataAsset]
+          : path.join(snapshotAppDir, 'package.json'),
+        getExternalPackageRequests(contract),
       );
+      await fsp.writeFile(snapshotLockPath, `${emptyLock}\n`, {
+        flag: 'wx',
+        mode: 0o600,
+      });
     }
 
     if (!trustInstalledRuntimeGraph) {

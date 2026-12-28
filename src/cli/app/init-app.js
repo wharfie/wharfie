@@ -1,4 +1,5 @@
 import { constants, promises as fs } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 
 import { parse } from '@babel/parser';
@@ -545,6 +546,7 @@ function assertStartup(program, nativeFilename) {
         );
       }
       if (
+        !guarded &&
         (name === 'fileURLToPath' || name === 'URL') &&
         node.arguments.some(
           (/** @type {AstNode} */ argument) =>
@@ -611,7 +613,13 @@ function assertNoPackageImports(program, metadata) {
       continue;
     }
     const specifier = node.source?.value;
-    if (!specifier || specifier === '@wharfie/wharfie/app') continue;
+    if (
+      !specifier ||
+      isBuiltin(specifier) ||
+      specifier === '@wharfie/wharfie/app'
+    ) {
+      continue;
+    }
     const name = /^(?:@[\w.-]+\/)?[\w.-]+/u.exec(specifier)?.[0];
     if (
       name &&

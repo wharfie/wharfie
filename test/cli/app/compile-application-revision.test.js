@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  auditPortableJavaScriptText,
   compileApplicationRevision,
   createBehaviorAssetInputs,
   createDependencyLockInput,
@@ -348,6 +349,74 @@ describe('compileApplicationRevision', () => {
         'i',
       ),
     );
+  });
+
+  it('allows static properties named require in ordinary and prepared inputs', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const source = `export function greet(input) {
+  const { require: flag, mainModule } = input;
+  const module = { require() { return flag; } };
+  class Options { require = input?.require; }
+  return { require: true, a: input.require, b: module.require(), c: new Options().require, d: mainModule.require };
+}`;
+    await fsp.writeFile(path.join(appDir, 'src', 'activity.js'), source);
+    await expect(
+      compileApplicationRevision({
+        appDir,
+        manifest: makeManifest(),
+        runtimeRoot,
+      }),
+    ).resolves.toHaveProperty('revisionId');
+    expect(() =>
+      auditPortableJavaScriptText(source, 'src/activity.js', true),
+    ).not.toThrow();
+  });
+
+  it.each([
+    'return { require };',
+    'return { require: require };',
+    'return { [require]: true };',
+    'return input[require];',
+    'return module?.require;',
+    'const owner = module; return owner.require(input);',
+    'let owner; owner = module; return owner.require(input);',
+    'const owner = input ? module : null; return owner.require(input);',
+    'const owner = input && module; return owner.require(input);',
+    'function load(owner = module) { return owner.require(input); } return load();',
+    'const { require: load } = module; return load(input);',
+    'let load; ({ require: load } = module); return load(input);',
+    'return globalThis.require(input);',
+    'return process.mainModule.require(input);',
+    'return globalThis.process.mainModule.require(input);',
+    'const { mainModule } = process; return mainModule.require(input);',
+    'const proc = process; return proc.mainModule.require(input);',
+    'return module.parent.require(input);',
+    "return require('node:module').prototype.require;",
+    "const { Module } = require('node:module'); return new Module('x').require(input);",
+  ])('still audits native loaders in property syntax: %s', (body) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(
+          `export function greet(input) { ${body} }`,
+          'src/activity.js',
+          prepared,
+        ),
+      ).toThrow(/native require as a value|module\.require/);
+    }
+  });
+
+  it.each([
+    "import process from 'node:process'; export const greet = (id) => process.mainModule.require(id);",
+    "import { mainModule } from 'process'; export const greet = (id) => mainModule.require(id);",
+    "import Module from 'node:module'; export const greet = (id) => new Module('x').require(id);",
+    "import { Module } from 'module'; const owner = new Module('x'); export const greet = (id) => owner.require(id);",
+  ])('still audits native loaders reached through an import: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.js', prepared),
+      ).toThrow(/module\.require/);
+    }
   });
 
   it('allows graph-visible literal imports and locally shadowed loader names', async () => {
@@ -736,6 +805,83 @@ export function greet(input) {
     );
   });
 
+  it.each([
+    'dependencies',
+    'devDependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'externalPackages',
+  ])('reports the missing app lock when preparing %s', async (key) => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const manifest = makeManifest();
+    if (key === 'externalPackages') {
+      manifest.activities.greet.externalPackages = [
+        { name: 'sharp', version: '1.2.3' },
+      ];
+    } else {
+      await fsp.writeFile(
+        path.join(appDir, 'package.json'),
+        JSON.stringify({ type: 'module', [key]: { sharp: '1.2.3' } }),
+      );
+    }
+    await expect(
+      compileApplicationRevision({ appDir, manifest, runtimeRoot }),
+    ).rejects.toMatchObject({
+      message:
+        'Application dependencies require a package-lock.json with lockfileVersion 3.',
+    });
+    await expect(fsp.stat(path.join(appDir, '.wharfie'))).rejects.toMatchObject(
+      { code: 'ENOENT' },
+    );
+  });
+
+  it('checks declared dependencies when package.json is a named build asset', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const metadata = path.join(appDir, 'package.json');
+    await fsp.writeFile(
+      metadata,
+      JSON.stringify({ type: 'module', dependencies: { sharp: '1.2.3' } }),
+    );
+    await expect(
+      compileApplicationRevision({
+        appDir,
+        manifest: makeManifest(),
+        runtimeRoot,
+        assets: { metadata },
+      }),
+    ).rejects.toThrow(/require a package-lock\.json/);
+  });
+
+  it('seals an empty lock without package.json but rejects unreadable metadata', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const manifest = makeManifest();
+    const metadata = path.join(appDir, 'package.json');
+    await fsp.unlink(metadata);
+    const prepared = await prepareApplicationRevision({
+      appDir,
+      manifest,
+      runtimeRoot,
+    });
+    try {
+      expect(
+        JSON.parse(await fsp.readFile(prepared.dependencyLock.path, 'utf8')),
+      ).toEqual({ lockfileVersion: 3, packages: {} });
+      expect(prepared.dependencyLock.input).toEqual(
+        await createDependencyLockInput(appDir, manifest),
+      );
+    } finally {
+      await prepared.cleanup();
+    }
+
+    await fsp.mkdir(metadata);
+    await expect(
+      compileApplicationRevision({ appDir, manifest, runtimeRoot }),
+    ).rejects.toThrow(/Application package\.json must be a regular file/);
+  });
+
   it('requires exact locked external packages and dependency declarations', async () => {
     const appDir = await makeAppFixture();
     const contract = getTargetIndependentAppContract({
@@ -906,7 +1052,7 @@ export function greet(input) {
     );
     const script = `
       import { auditPortableJavaScriptText as audit } from ${JSON.stringify(compiler.href)};
-      const source = "function f(other) { var p = process; var p = other; return p; }";
+      const source = "function f(other) { var p = process; var p = other; var p = globalThis; return p; }";
       audit(source, 'cli.js');
       audit(source, 'cli.js', true);
       console.log('done');
@@ -920,9 +1066,7 @@ export function greet(input) {
     ).toBe('done\n');
   });
 
-  it('refuses a loader from process.getBuiltinModule only for prepared inputs', async () => {
-    const { auditPortableJavaScriptText } =
-      await import('../../../src/cli/app/compile-application-revision.js');
+  it('refuses a loader from process.getBuiltinModule only for prepared inputs', () => {
     for (const source of [
       `export const f = () => process.getBuiltinModule('node:module').createRequire('/tmp/x');`,
       `export const f = () => { const { createRequire } = process.getBuiltinModule('module'); return createRequire; };`,

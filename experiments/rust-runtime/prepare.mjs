@@ -78,10 +78,10 @@ try {
       ),
     `Build on a declared ${appId} target`,
   );
-  for (const key of ['schedules', 'webhooks']) {
+  for (const key of ['schedules', 'webhooks', 'mcp']) {
     assert.ok(
       !Object.hasOwn(app.manifest, key),
-      `${appId}: the Rust resident does not support ${key}`,
+      `${appId}: the experimental Node-backed Rust resident does not support ${key}`,
     );
   }
   const modules = new Set([cli.entrypoint.path]);
