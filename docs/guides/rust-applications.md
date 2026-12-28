@@ -238,7 +238,7 @@ fn watch(first_due_ms: u64) -> Result<String, Box<dyn std::error::Error>> {
 activity, use `Jobs::for_activity(ctx)?` before changing directory. Each
 operation checks the live attempt fence, cancellation and deadline. A
 committed job survives a subsequent failure of its producer. Mapping,
-immediate MCP calls and read-only activities cannot submit jobs.
+supervised immediate MCP activities and read-only activities cannot submit jobs.
 
 - `put` binds an app-wide key (1–512 UTF-8 bytes) to the exact revision,
   activity, normalized JSON input and schedule. Repeat it to read current
@@ -763,8 +763,29 @@ server replaces the panic hook to log locations without private payloads;
 panics on background threads you start are yours to handle. The server
 reserves stdin and stdout; keep private data out of stderr and successful
 results. In-process tools are not
-activities: no managed effects, writer groups, job admission or run history.
+activities: no managed effects, writer groups or run history of their own.
 Use a workflow for durable work.
+
+### Queue a job or start the same executable
+
+With the resident's `mcp` feature, add `"jobs": true` next to `"inProcess":
+true` for a trusted handler that needs `Jobs::for_mcp(ctx)?`. This grants
+access to jobs in the server's data root, for this app and revision. No client
+metadata grants access. Other handlers still work without a data root.
+
+Use a stable application key with `put`. Cancellation before admission stops
+the request. After commit, the job survives even if the connection drops.
+Repeat the same key and definition to recover its status; a different
+definition conflicts. See the [example handler](../../sdk/rust/resident/tests/mcp_handlers.rs).
+
+For a self-launch, use `RunningProgram::for_mcp(ctx)?`. Call `check()?`
+before spending a key, and use `spawn(args, |_| {})?` to start the CLI.
+Linux can reuse the running image; where the path must be reopened, a changed
+image requires reconnecting. Propagate the `ActivityError` to give the caller
+that instruction. `put` checks again under the store lock. Reads still work.
+`spawn` delivers arguments over stdin after checking the launch; read them
+in `App::cli`, not `std::env::args`. The handler owns the child: close its
+stdin, supervise it and wait for it. Do not direct stdout to the MCP stream.
 
 ### Choose public failures and client context
 

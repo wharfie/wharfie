@@ -5,7 +5,9 @@ use super::{
         Guard, Input, Lease, Native, Watch, activity_command, confirm_exit, exchange,
         manifest::MAX_INPUT, watch::PATIENCE,
     },
-    Session, Target, error, result,
+    Session, Target,
+    authority::{self, Authority, PROGRAM_CHANGED},
+    error, result,
     schema::{Tool, reserved},
 };
 use crate::{
@@ -17,13 +19,19 @@ use jsonschema::error::{TypeKind, ValidationErrorKind};
 use rustix::process::Pid;
 use serde_json::{Value, json};
 use std::{
-    env,
     fs::Permissions,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use wharfie_app::host::{McpOutcome, encode, public_text};
+use wharfie_app::{
+    ActivityError,
+    host::{McpOutcome, encode, public_text},
+};
+
+// For a tool that needed this program after its file was replaced. A tool that
+// doesn't still works. Never add what the handler was doing, or a path.
+const RECONNECT: &str =
+    "This server's program was replaced. Reconnect to this MCP server, then try again.";
 
 fn failure(message: &str) -> Value {
     result(json!({"isError":true, "content":[{"type":"text","text":message}]}))
@@ -76,10 +84,15 @@ fn activity_reply(tool: &Tool, outcome: Result<Event>) -> Value {
         Ok(Event::Completed { result, .. }) => return success(result),
         Ok(Event::Failed { error, .. }) => error["code"]
             .as_str()
-            .and_then(|code| tool.public_errors.get(code)),
+            .and_then(|code| tool.public_errors.get(code))
+            .map(String::as_str),
+        Err(error) => error
+            .downcast_ref::<ActivityError>()
+            .is_some_and(|error| error.code == PROGRAM_CHANGED)
+            .then_some(RECONNECT),
         _ => None,
     };
-    failure(message.map_or("Activity failed.", String::as_str))
+    failure(message.unwrap_or("Activity failed."))
 }
 
 fn in_process_reply(tool: &Tool, outcome: McpOutcome) -> Value {
@@ -90,7 +103,11 @@ fn in_process_reply(tool: &Tool, outcome: McpOutcome) -> Value {
             }
             None
         }
-        McpOutcome::Failed(code) => tool.public_errors.get(&code),
+        McpOutcome::Failed(code) => tool
+            .public_errors
+            .get(&code)
+            .map(String::as_str)
+            .or((code == PROGRAM_CHANGED).then_some(RECONNECT)),
         McpOutcome::PublicFailure(text) if public_text(&text) => return failure(&text),
         McpOutcome::PublicFailure(_) => {
             warning::warn(format_args!(
@@ -101,7 +118,7 @@ fn in_process_reply(tool: &Tool, outcome: McpOutcome) -> Value {
         }
         McpOutcome::Invalid => None,
     };
-    failure(message.map_or("Tool failed.", String::as_str))
+    failure(message.unwrap_or("Tool failed."))
 }
 
 // Project a freshly committed start into the same schema-v1 receipt as
@@ -169,9 +186,15 @@ impl Session<'_> {
         match &tool.target {
             Target::InProcess => {
                 let metadata = caller.metadata();
-                let outcome =
-                    self.handlers
-                        .call(name, args, metadata.as_object().unwrap(), cancelled);
+                let metadata = metadata.as_object().unwrap();
+                let authority = Authority {
+                    host: self.host.clone(),
+                    root: self.root.clone(),
+                    jobs: tool.jobs,
+                };
+                let outcome = self
+                    .handlers
+                    .call(name, args, metadata, cancelled, &authority);
                 in_process_reply(tool, outcome)
             }
             Target::Activity(id) => {
@@ -196,14 +219,13 @@ impl Session<'_> {
                 if let Err(error) = tool.validator.validate(&request.input) {
                     return invalid_arguments(&error);
                 }
-                let Some(root) = env::var_os("WHARFIE_DATA_ROOT").filter(|s| !s.is_empty()) else {
+                let Some(root) = &self.root else {
                     return failure("Set WHARFIE_DATA_ROOT for workflow tools.");
                 };
-                let root = PathBuf::from(root);
                 let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
                 let run_id = request.run_id.clone();
                 let admitted =
-                    Ledger::enqueue_while(&root, ledger::identity(), &key, request, || {
+                    Ledger::enqueue_while(root, ledger::identity(), &key, request, || {
                         !cancelled.load(Ordering::Acquire)
                     })
                     .and_then(|run| receipt(&run));
@@ -239,7 +261,7 @@ fn invoke(
         .permissions(Permissions::from_mode(0o700))
         .tempdir()?;
     let transcript = tempfile::tempfile_in(scratch.path())?;
-    let file = host.program.check()?;
+    let file = authority::check(&host.program)?;
     ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
     let mut command = activity_command(
         &host.program,
@@ -334,6 +356,7 @@ mod tests {
         let session = Session {
             host: &host,
             handlers: app.mcp_tools(),
+            root: None,
             admission: Mutex::new(()),
         };
         let tool = &host.manifest.mcp().unwrap().tools["lookup"];
@@ -373,6 +396,104 @@ mod tests {
         assert_eq!(call(2, json!("fr")), failure("Not found."));
         assert_eq!(call(3, json!("fr")), failure("Tool failed."));
         assert_eq!(call(4, json!("fr")), failure("Tool failed."));
+        Ok(())
+    }
+
+    // The live server test can only be refused where the platform doesn't pin
+    // the running file. Name an ordinary file instead, to be refused anywhere.
+    #[test]
+    fn a_replaced_program_admits_nothing_but_other_calls_still_work() -> Result<()> {
+        use crate::{Job, Jobs, native::Program};
+        let app = App::new()
+            .activity("read", |_: Value, _| Ok::<_, ActivityError>(()))
+            .mcp_tool("put", |key: Value, ctx| {
+                let job = Job::new("read", Value::Null);
+                let put = Jobs::for_mcp(ctx).and_then(|j| j.put(key["key"].as_str().unwrap(), job));
+                let status = put.map_err(|e| {
+                    e.downcast()
+                        .unwrap_or_else(|e| ActivityError::new("other", format!("{e:#}")))
+                })?;
+                Ok::<_, ActivityError>(status.id)
+            })
+            .mcp_tool("get", |key: Value, ctx| {
+                let status = Jobs::for_mcp(ctx).and_then(|j| j.get(key["key"].as_str().unwrap()));
+                Ok::<_, ActivityError>(status.unwrap().is_some())
+            });
+        let tool = |policy: Value| {
+            let mut tool = json!({"description":"Try", "inputSchema":{"type":"object"}});
+            tool.as_object_mut()
+                .unwrap()
+                .extend(policy.as_object().unwrap().clone());
+            tool
+        };
+        let manifest = json!({
+            "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"replaced"},
+            "activities":{"read":{"uncertainty":"read-only"}},
+            "mcp":{"tools":{
+                "read":tool(json!({"activity":"read"})),
+                "put":tool(json!({"inProcess":true, "jobs":true})),
+                "get":tool(json!({"inProcess":true, "jobs":true}))
+            }}
+        });
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("program");
+        std::fs::write(&path, "original")?;
+        let host = Native {
+            program: Arc::new(Program::at(path.clone())?),
+            ..Native::open(&app, &manifest.to_string())?
+        };
+        let session = Session {
+            host: &host,
+            handlers: app.mcp_tools(),
+            root: Some(directory.path().join("data")),
+            admission: Mutex::new(()),
+        };
+        let cancelled = AtomicBool::new(false);
+        let call = |name: &str, key: &str| {
+            let tool = &host.manifest.mcp().unwrap().tools[name];
+            session.call(name, tool, json!({"arguments":{"key":key}}), &cancelled)
+        };
+        let swap = |bytes: &str| -> Result<()> {
+            let next = directory.path().join("next");
+            std::fs::write(&next, bytes)?;
+            Ok(std::fs::rename(next, &path)?)
+        };
+        let first = call("put", "first");
+        assert_eq!(first["result"]["isError"], Value::Null);
+
+        // It is replaced while an admission waits for another writer.
+        let identity = crate::Host::identity(&host);
+        let db = directory.path().join("data/rust-demo/app-replaced.sqlite3");
+        let writer = rusqlite::Connection::open(db)?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        std::thread::scope(|scope| -> Result<()> {
+            let waiting = scope.spawn(|| call("put", "second"));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!waiting.is_finished());
+            swap("replaced")?;
+            writer.execute_batch("COMMIT")?;
+            assert_eq!(waiting.join().unwrap(), failure(RECONNECT));
+            Ok(())
+        })?;
+        assert_eq!(call("put", "second"), failure(RECONNECT));
+        assert_eq!(call("read", ""), failure(RECONNECT));
+        assert_eq!(call("get", "first"), success(json!(true)));
+        assert_eq!(call("get", "second"), success(json!(false)));
+
+        // Only the original bytes are this revision again. The key is unspent.
+        swap("original")?;
+        assert_eq!(call("put", "first"), first);
+        assert_eq!(call("put", "second")["result"]["isError"], Value::Null);
+        assert_eq!(identity, crate::Host::identity(&host));
+
+        // An app can choose its own words for the same refusal.
+        let mut tools = json!({"tools":{"put":tool(json!({"inProcess":true}))}});
+        tools["tools"]["put"]["publicErrors"] = json!({PROGRAM_CHANGED:"Restart the editor."});
+        let changed = || McpOutcome::Failed(PROGRAM_CHANGED.into());
+        assert_eq!(
+            in_process_reply(&Tools::try_from(tools)?.tools["put"], changed()),
+            failure("Restart the editor.")
+        );
         Ok(())
     }
 

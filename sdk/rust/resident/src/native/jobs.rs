@@ -12,7 +12,7 @@ use std::{
     sync::OnceLock,
 };
 use wharfie_app::{
-    App,
+    App, McpContext,
     host::{ACTIVITY_EFFECTS_MODE, MODE},
 };
 
@@ -43,11 +43,14 @@ pub(super) fn register(app: &App, manifest: &str) {
 }
 
 /// A client for this executable's runtime jobs. Use [`Jobs::open`] in the
-/// ordinary CLI or [`Jobs::for_activity`] in a durable writer activity.
+/// ordinary CLI or [`Jobs::for_activity`] in a durable writer activity. With
+/// the `mcp` feature, use `Jobs::for_mcp` in an in-process tool.
 pub struct Jobs<'a> {
     host: Native,
     root: PathBuf,
     caller: Option<jobs::Producer<'a>>,
+    /// The call that this client belongs to, in the MCP server.
+    tool: Option<&'a McpContext<'a>>,
 }
 
 impl Jobs<'static> {
@@ -98,10 +101,28 @@ impl<'a> Jobs<'a> {
         // Replay of a direct managed write verifies destination IDs against
         // this process identity, just as it does in the operator.
         crate::ledger::identify(host.identity());
-        Ok(Self { host, root, caller })
+        Ok(Self {
+            host,
+            root,
+            caller,
+            tool: None,
+        })
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn for_tool(host: Native, root: PathBuf, ctx: &'a McpContext<'a>) -> Self {
+        Self {
+            host,
+            root,
+            caller: None,
+            tool: Some(ctx),
+        }
     }
 
     fn lookup(&self, identity: &crate::Identity, id: &str) -> Result<Option<JobStatus>> {
+        if let Some(ctx) = self.tool {
+            ctx.checkpoint()?;
+        }
         let Some(mut db) = inspect::open_read_only_app_for(&self.root, identity)? else {
             // A durable caller must always be able to prove its live fence.
             ensure!(self.caller.is_none(), "missing job producer store");
@@ -118,6 +139,19 @@ impl<'a> Jobs<'a> {
         let identity = self.host.identity();
         let id = jobs::id(&identity, key)?;
         job.validate(&self.host, &id)?;
+        #[cfg(feature = "mcp")]
+        if let Some(ctx) = self.tool {
+            // Only this revision can run the job, so don't bind a key to it
+            // that the program in its place could never use.
+            let proceed = || {
+                ctx.checkpoint()?;
+                super::mcp::check(&self.host.program)?;
+                Ok(())
+            };
+            return Ledger::write_while(&self.root, true, &identity, proceed, |tx| {
+                Ledger::put_job_locked(tx, &identity, None, &id, job)
+            });
+        }
         let mut db = Ledger::open_with_identity(&self.root, self.caller.is_none(), identity, true)?;
         db.put_job(self.caller, &id, job)
     }
@@ -133,6 +167,17 @@ impl<'a> Jobs<'a> {
         // As in `remove`, a miss neither creates nor migrates a store.
         self.lookup(&identity, &id)?
             .context("unknown job key; use put")?;
+        #[cfg(feature = "mcp")]
+        if let Some(ctx) = self.tool {
+            let proceed = || {
+                ctx.checkpoint()?;
+                super::mcp::check(&self.host.program)?;
+                Ok(())
+            };
+            return Ledger::write_while(&self.root, false, &identity, proceed, |tx| {
+                Ledger::replace_job_locked(tx, &identity, None, &id, generation, job)
+            });
+        }
         Ledger::open_with_identity(&self.root, false, identity, true)?.replace_job(
             self.caller,
             &id,
@@ -160,6 +205,13 @@ impl<'a> Jobs<'a> {
         // the current attempt and recheck authority under the write lock.
         if self.lookup(&identity, &id)?.is_none() {
             return Ok(None);
+        }
+        #[cfg(feature = "mcp")]
+        if let Some(ctx) = self.tool {
+            let proceed = || Ok(ctx.checkpoint()?);
+            return Ledger::write_while(&self.root, false, &identity, proceed, |tx| {
+                Ledger::remove_job_locked(tx, &identity, None, &id)
+            });
         }
         Ledger::open_with_identity(&self.root, false, identity, true)?.remove_job(self.caller, &id)
     }

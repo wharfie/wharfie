@@ -263,7 +263,12 @@ impl App {
     /// It also replaces the panic hook, because a panic message may contain
     /// application data.
     pub fn run(self) -> ExitCode {
-        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        self.run_with(env::args_os().skip(1).collect())
+    }
+
+    /// [`App::run`] for a host that received the arguments some other way.
+    #[doc(hidden)]
+    pub fn run_with(self, args: Vec<OsString>) -> ExitCode {
         let Some(mode) = env::var_os(host::MODE) else {
             return match self.cli {
                 Some(cli) => cli(args),

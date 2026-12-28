@@ -46,6 +46,7 @@ fn declaring(
         host,
         root: root.to_owned(),
         caller: None,
+        tool: None,
     })
 }
 
@@ -384,7 +385,8 @@ fn admission_is_strict_and_only_readers_can_repeat() -> Result<()> {
     legacy.host.manifest = super::super::Manifest::parse(
         r#"{"kind":"wharfie.native-app","schemaVersion":1,"app":{"id":"jobs"},"activities":{"read":{}}}"#,
         ["read"].into_iter(),
-    )?;
+    )?
+    .into();
     assert!(
         legacy
             .put("page:42", Job::new("read", Value::Null).retry(2, 1))

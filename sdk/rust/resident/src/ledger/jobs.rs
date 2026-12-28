@@ -12,7 +12,9 @@ use super::{
 };
 use crate::{Host, Identity, Start, native::ids, now_ms};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -492,11 +494,21 @@ impl Ledger {
         job: Job,
     ) -> Result<JobStatus> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        authorize(&tx, &self.1, caller)?;
-        if let Some(entry) = current(&tx, &self.1.app_id, base)? {
-            return entry.repeated(&job, &self.1.revision_id);
+        Self::put_job_locked(tx, &self.1, caller, base, job)
+    }
+
+    pub(crate) fn put_job_locked(
+        tx: Transaction<'_>,
+        identity: &Identity,
+        caller: Option<Producer<'_>>,
+        base: &str,
+        job: Job,
+    ) -> Result<JobStatus> {
+        authorize(&tx, identity, caller)?;
+        if let Some(entry) = current(&tx, &identity.app_id, base)? {
+            return entry.repeated(&job, &identity.revision_id);
         }
-        let status = insert(&tx, &self.1, base, &job)?;
+        let status = insert(&tx, identity, base, &job)?;
         tx.commit()?;
         Ok(status)
     }
@@ -511,12 +523,23 @@ impl Ledger {
         job: Job,
     ) -> Result<JobStatus> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        authorize(&tx, &self.1, caller)?;
-        let entry = current(&tx, &self.1.app_id, base)?.context("unknown job key; use put")?;
+        Self::replace_job_locked(tx, &self.1, caller, base, removed, job)
+    }
+
+    pub(crate) fn replace_job_locked(
+        tx: Transaction<'_>,
+        identity: &Identity,
+        caller: Option<Producer<'_>>,
+        base: &str,
+        removed: u64,
+        job: Job,
+    ) -> Result<JobStatus> {
+        authorize(&tx, identity, caller)?;
+        let entry = current(&tx, &identity.app_id, base)?.context("unknown job key; use put")?;
         let next = removed.checked_add(1).context("invalid job generation")?;
         let generation = entry.status.generation;
         if generation == next {
-            return entry.repeated(&job, &self.1.revision_id);
+            return entry.repeated(&job, &identity.revision_id);
         }
         ensure!(
             generation == removed,
@@ -531,7 +554,7 @@ impl Ledger {
                 run.status()
             );
         }
-        let status = insert(&tx, &self.1, &successor(base, next), &job)?;
+        let status = insert(&tx, identity, &successor(base, next), &job)?;
         tx.commit()?;
         Ok(status)
     }
@@ -553,9 +576,18 @@ impl Ledger {
         base: &str,
     ) -> Result<Option<JobStatus>> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        authorize(&tx, &self.1, caller)?;
-        let status = current(&tx, &self.1.app_id, base)?
-            .map(|entry| remove(&tx, &self.1, entry))
+        Self::remove_job_locked(tx, &self.1, caller, base)
+    }
+
+    pub(crate) fn remove_job_locked(
+        tx: Transaction<'_>,
+        identity: &Identity,
+        caller: Option<Producer<'_>>,
+        base: &str,
+    ) -> Result<Option<JobStatus>> {
+        authorize(&tx, identity, caller)?;
+        let status = current(&tx, &identity.app_id, base)?
+            .map(|entry| remove(&tx, identity, entry))
             .transpose()?;
         tx.commit()?;
         Ok(status)

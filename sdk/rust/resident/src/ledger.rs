@@ -1132,9 +1132,6 @@ impl Ledger {
         Ok(self.admit(name, request, true)?.run)
     }
 
-    // Both opening the store and BEGIN IMMEDIATE can wait for a writer.
-    // Give the client a chance to cancel during either wait, but never retry
-    // a submission or shorten the commit timeout after taking the lock.
     #[cfg(feature = "mcp")]
     pub(crate) fn enqueue_while(
         root: &Path,
@@ -1143,22 +1140,43 @@ impl Ledger {
         request: Request,
         mut proceed: impl FnMut() -> bool,
     ) -> Result<Run> {
-        const SLICE: Duration = Duration::from_millis(100);
         triggers::check_name(name)?;
+        let proceed = || {
+            ensure!(proceed(), "admission cancelled");
+            Ok(())
+        };
+        Self::write_while(root, true, expected, proceed, |tx| {
+            Ok(Self::admit_locked(tx, expected, name, request, true)?.run)
+        })
+    }
+
+    // Both opening the store and BEGIN IMMEDIATE can wait for a writer.
+    // Give the client a chance to cancel during either wait, but never retry
+    // a submission or shorten the commit timeout after taking the lock.
+    // `proceed` has the last word under that lock.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn write_while<T>(
+        root: &Path,
+        create: bool,
+        expected: &Identity,
+        mut proceed: impl FnMut() -> Result<()>,
+        write: impl FnOnce(rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        const SLICE: Duration = Duration::from_millis(100);
         let started = std::time::Instant::now();
         let retry = |e: &rusqlite::Error| {
             e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
                 && started.elapsed() < LOCK_WAIT
         };
         let mut db = loop {
-            ensure!(proceed(), "admission cancelled");
-            match Self::open_with_timeout(root, true, expected.clone(), true, SLICE) {
+            proceed()?;
+            match Self::open_with_timeout(root, create, expected.clone(), true, SLICE) {
                 Err(e) if e.downcast_ref().is_some_and(retry) => continue,
                 opened => break opened?,
             }
         };
         let tx = loop {
-            ensure!(proceed(), "admission cancelled");
+            proceed()?;
             match db
                 .0
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1168,8 +1186,8 @@ impl Ledger {
             }
         };
         tx.busy_timeout(LOCK_WAIT)?;
-        ensure!(proceed(), "admission cancelled");
-        Ok(Self::admit_locked(tx, expected, name, request, true)?.run)
+        proceed()?;
+        write(tx)
     }
 
     fn admit(&mut self, name: &str, request: Request, queued: bool) -> Result<Session> {

@@ -1,5 +1,6 @@
 //! Local MCP over newline-delimited JSON-RPC. The reader stays available for
 //! cancellation while tools run. Only the public tool name selects an entrypoint.
+mod authority;
 mod dispatch;
 mod schema;
 mod stdio;
@@ -9,13 +10,17 @@ mod tests;
 use super::Native;
 use crate::{Host, ledger, warning};
 use anyhow::{Context, Result};
+pub use authority::RunningProgram;
+pub(super) use authority::{check, launched};
 use schema::Tool;
 pub(super) use schema::{Target, Tools};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
+    env,
     io::{self, BufRead, Read},
     panic::{self, AssertUnwindSafe},
+    path::{PathBuf, absolute},
     process::ExitCode,
     sync::{
         Arc, Mutex, OnceLock,
@@ -119,6 +124,8 @@ impl Protocol {
 struct Session<'a> {
     host: &'a Native,
     handlers: &'a McpTools,
+    // Resolved once: a handler can change the directory of the whole server.
+    root: Option<PathBuf>,
     admission: Mutex<()>,
 }
 
@@ -301,9 +308,14 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
             }
         }));
     }
+    let root = env::var_os("WHARFIE_DATA_ROOT").filter(|root| !root.is_empty());
     let session = Session {
         host,
         handlers,
+        root: root
+            .map(absolute)
+            .transpose()
+            .context("resolve WHARFIE_DATA_ROOT")?,
         admission: Mutex::new(()),
     };
     // Keep the reply pipe open until all outstanding calls have stopped.
