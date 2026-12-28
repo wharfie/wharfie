@@ -545,6 +545,19 @@ describe('deployment plan v3', () => {
     );
   });
 
+  it('rejects a plan assigning both state roles to one known volume', () => {
+    const fixture = makeFixture();
+    const input = makePlanInput(fixture);
+    for (const action of input.actions) {
+      if (action.after.providerType === 'ebs-volume') {
+        action.after.providerResourceId = 'vol-0123456789abcdef0';
+      }
+    }
+    expect(() =>
+      createDeploymentPlan(input, { profile: fixture.profile }),
+    ).toThrow(/distinct provider resources/);
+  });
+
   it('accepts repeated capabilities only through the exact finite graph roles', () => {
     const fixture = makeFixture();
     const plan = createDeploymentPlan(makePlanInput(fixture), {
@@ -848,7 +861,7 @@ describe('deployment inspection v6', () => {
         head: authority.head,
         plan: authority.plan,
       }),
-    ).toThrow(/binding evidence does not match the exact head/i);
+    ).toThrow(/one binding ID per resourceKey/);
   });
 
   it('requires present provider identity to match the exact referenced binding', () => {

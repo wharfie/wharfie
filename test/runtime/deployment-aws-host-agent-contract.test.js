@@ -167,6 +167,17 @@ describe('AWS single-node host activation request', () => {
     );
   });
 
+  it('refuses a resealed activation that aliases artifact and storage bindings', () => {
+    const request = createAwsSingleNodeHostActivationRequest(
+      makeFixture().requestContext,
+    );
+    const candidate = /** @type {AnyRecord} */ (clone(request));
+    candidate.artifact.bindingId = candidate.volumes[1].attachmentBindingId;
+    expect(() =>
+      validateAwsSingleNodeHostActivationRequest(reidentifyRequest(candidate)),
+    ).toThrow(/distinct binding IDs/);
+  });
+
   it.each([
     ['sizeBytes', 0, /positive safe integer/],
     ['sizeBytes', Number.MAX_SAFE_INTEGER + 1, /positive safe integer/],

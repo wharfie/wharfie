@@ -38,6 +38,7 @@ import {
 import {
   DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
   assertDeploymentIncarnationId,
+  assertDistinctDeploymentBindingIds,
 } from './deployment-resource-binding.js';
 import {
   DEPLOYMENT_REVISION_ID_PREFIX,
@@ -269,6 +270,10 @@ function validatePayload(value, path) {
     receipt.runtimeRoleBindingId,
     DEPLOYMENT_RESOURCE_BINDING_ID_PREFIX,
     `${path}.runtimeRoleBindingId`,
+  );
+  assertDistinctDeploymentBindingIds(
+    [receipt.nodeBindingId, receipt.runtimeRoleBindingId],
+    path,
   );
   assertAwsIamRoleId(receipt.runtimeRoleId, `${path}.runtimeRoleId`);
   assertDomainSeparatedSha256Id(

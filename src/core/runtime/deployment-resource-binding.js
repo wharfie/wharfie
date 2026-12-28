@@ -128,6 +128,39 @@ export function validateProviderResourceId(
 }
 
 /**
+ * A provider scope is fixed by the enclosing plan, inspection or head. Inside
+ * it, a known physical resource can occupy only one logical slot, including
+ * external references. Unresolved create targets do not yet claim an ID.
+ * @param {Iterable<Readonly<Record<string, any>>>} resources - Validated provider identities in one scope.
+ * @param {string} path - Boundary label.
+ * @returns {void}
+ */
+export function assertDistinctProviderResources(resources, path) {
+  const seen = new Set();
+  for (const { providerType, providerResourceId } of resources) {
+    if (providerResourceId === null) continue;
+    const key = JSON.stringify([providerType, providerResourceId]);
+    if (seen.has(key)) {
+      throw new Error(`${path} must use distinct provider resources per type.`);
+    }
+    seen.add(key);
+  }
+}
+
+/**
+ * A binding receipt includes its resource key. Even projections without the
+ * full receipts cannot assign one ID to two different slots.
+ * @param {string[]} ids - Validated binding IDs for distinct resource keys.
+ * @param {string} path - Boundary label.
+ * @returns {void}
+ */
+export function assertDistinctDeploymentBindingIds(ids, path) {
+  if (new Set(ids).size !== ids.length) {
+    throw new Error(`${path} must use distinct binding IDs across resources.`);
+  }
+}
+
+/**
  * @param {unknown} value - Candidate ownership nonce.
  * @param {string} valuePath - Human-readable value path.
  * @returns {string} - Canonical nonce with at least 128 bits.
@@ -313,6 +346,10 @@ function validateDependencyBindings(
       throw new Error(`${valuePath} must have unique resourceKey values.`);
     }
   }
+  assertDistinctDeploymentBindingIds(
+    dependencies.map((dependency) => dependency.bindingId),
+    valuePath,
+  );
   return dependencies;
 }
 
@@ -546,6 +583,8 @@ export default {
   DEPLOYMENT_RESOURCE_OWNERSHIP_MODES,
   assertDeploymentActionId,
   assertDeploymentIncarnationId,
+  assertDistinctDeploymentBindingIds,
+  assertDistinctProviderResources,
   createDeploymentIncarnationId,
   createDeploymentResourceBinding,
   createOwnershipNonce,

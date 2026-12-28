@@ -17,6 +17,8 @@ import {
   DEPLOYMENT_RESOURCE_BINDING_LIMIT,
   assertDeploymentActionId,
   assertDeploymentIncarnationId,
+  assertDistinctDeploymentBindingIds,
+  assertDistinctProviderResources,
   validateDeploymentResourceBinding,
   validateOwnershipNonce,
 } from './deployment-resource-binding.js';
@@ -393,6 +395,11 @@ function validateSettledOperation(value, context, path, requireOperationId) {
  * @returns {void}
  */
 function assertBindingGraph(bindings, path) {
+  assertDistinctProviderResources(bindings, path);
+  assertDistinctDeploymentBindingIds(
+    bindings.map((binding) => binding.bindingId),
+    path,
+  );
   const bindingByResourceKey = new Map(
     bindings.map((binding) => [binding.resourceKey, binding]),
   );

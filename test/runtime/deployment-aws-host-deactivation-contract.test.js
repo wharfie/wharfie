@@ -29,6 +29,7 @@ import { createDeploymentHead } from '../../src/core/runtime/deployment-head.js'
 import { createDeploymentPlan } from '../../src/core/runtime/deployment-plan.js';
 import { getAwsSingleNodeResourceDestroyOrder } from '../../src/core/runtime/deployment-resource-graph.js';
 import {
+  IDS,
   clone,
   expectDeepFrozen,
   makeFixture,
@@ -392,12 +393,23 @@ describe('AWS single-node host deactivation contract', () => {
     expectDeepFrozen(request);
   });
 
-  test('rejects blocked, intended, lineage-divergent, and binding-divergent authority', async () => {
+  test('rejects blocked, intended, and lineage-divergent authority', async () => {
     const rejected = [
       await makeDestroyFixture({ operationStatus: 'blocked' }),
       await makeDestroyFixture({ firstIntentStatus: 'intended' }),
       await makeDestroyFixture({ differentLastOperation: true }),
-      await makeDestroyFixture({
+    ];
+    for (const destroy of rejected) {
+      expect(() =>
+        createAwsSingleNodeHostDeactivationRequest(destroy.context),
+      ).toThrow();
+    }
+  });
+
+  test('rejects aliased volumes in the plan and swapped volumes at deactivation', async () => {
+    /** @param {string} applicationId @param {string} controlId */
+    function withVolumes(applicationId, controlId) {
+      return makeDestroyFixture({
         mutateActions(actions) {
           const application = actions.find(
             (action) => action.resourceKey === 'application-state',
@@ -408,18 +420,24 @@ describe('AWS single-node host deactivation contract', () => {
           if (application === undefined || control === undefined) {
             throw new Error('Destroy fixture lacks retained storage roles.');
           }
-          application.before.providerResourceId =
-            control.before.providerResourceId;
+          application.before.providerResourceId = applicationId;
           application.after = clone(application.before);
+          control.before.providerResourceId = controlId;
+          control.after = clone(control.before);
           return actions;
         },
-      }),
-    ];
-    for (const destroy of rejected) {
-      expect(() =>
-        createAwsSingleNodeHostDeactivationRequest(destroy.context),
-      ).toThrow();
+      });
     }
+
+    await expect(
+      withVolumes(IDS.controlVolume, IDS.controlVolume),
+    ).rejects.toThrow(
+      /deploymentPlan\.actions must use distinct provider resources per type/,
+    );
+    const swapped = await withVolumes(IDS.controlVolume, IDS.applicationVolume);
+    expect(() =>
+      createAwsSingleNodeHostDeactivationRequest(swapped.context),
+    ).toThrow(/must exactly cover the current owned binding frontier/);
   });
 
   test('rejects content tampering and every host/storage binding alias shape', async () => {
