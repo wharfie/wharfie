@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -72,7 +73,10 @@ checksum="8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
         );
         for (name, destination) in [
             ("serverless", "111111111111/us-east-1"),
-            ("host-forge", "SHA256:forge"),
+            (
+                "host-forge",
+                "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ),
         ] {
             let profile = json!({"destination":destination,"image":"a".repeat(64),"target":"x86_64-unknown-linux-gnu","max_seconds":300,"max_bytes":16384,"micros_per_second":250});
             write(&state, &format!("{name}.json"), &profile.to_string());
@@ -212,6 +216,28 @@ fn binds_selection_and_replays_without_interpreting_the_project() {
 }
 
 #[test]
+fn mode_and_app_edits_invalidate_approval_before_any_job_exists() {
+    let f = Fixture::new();
+    let main = f.app.join("src/main.rs");
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o644)).unwrap();
+    let preview = f.ok(&["plan", "check", "--remote"]);
+    let args = [
+        "check",
+        "--remote",
+        "--submission",
+        "drift",
+        "--plan",
+        preview["digest"].as_str().unwrap(),
+    ];
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o755)).unwrap();
+    f.refuse(&args);
+    fs::set_permissions(&main, fs::Permissions::from_mode(0o644)).unwrap();
+    write(&f.app, "src/app.json", "{}");
+    f.refuse(&args);
+    assert!(!f.state.join("job-drift").exists());
+}
+
+#[test]
 fn no_fallback_or_record_after_plan_drift() {
     let f = Fixture::new();
     let plan = f.ok(&["plan", "check", "--host", "forge"]);
@@ -224,11 +250,12 @@ fn no_fallback_or_record_after_plan_drift() {
         "--plan",
         plan["digest"].as_str().unwrap(),
     ];
-    fs::copy(
-        f.state.join("serverless.json"),
-        f.state.join("host-forge.json"),
-    )
-    .unwrap();
+    let profile = fs::read_to_string(f.state.join("host-forge.json")).unwrap();
+    write(
+        &f.state,
+        "host-forge.json",
+        &profile.replace("SHA256:A", "SHA256:B"),
+    );
     f.refuse(&args);
     f.refuse(&["check", "--submission", "test"]);
     f.refuse(&[
@@ -242,4 +269,123 @@ fn no_fallback_or_record_after_plan_drift() {
     symlink("main.rs", f.app.join("src/alias.rs")).unwrap();
     f.refuse(&args[..5]);
     assert!(!f.state.join("job-test").exists());
+}
+
+#[test]
+fn placement_requires_the_right_destination_kind_even_without_a_preview() {
+    let f = Fixture::new();
+    let host = fs::read_to_string(f.state.join("host-forge.json")).unwrap();
+    let remote = fs::read_to_string(f.state.join("serverless.json")).unwrap();
+    write(&f.state, "host-forge.json", &remote);
+    write(&f.state, "serverless.json", &host);
+    f.refuse(&["check", "--host", "forge", "--submission", "test"]);
+    f.refuse(&["check", "--remote", "--submission", "test"]);
+    for bad in [
+        "",
+        "account/us-east-1",
+        "111111111111/",
+        "111111111111/us-east-1/extra",
+    ] {
+        write(
+            &f.state,
+            "serverless.json",
+            &remote.replace("111111111111/us-east-1", bad),
+        );
+        f.refuse(&["check", "--remote", "--submission", "test"]);
+    }
+    assert!(!f.state.join("job-test").exists());
+}
+
+#[test]
+fn approval_and_retry_bind_the_entire_preview_including_expiry() {
+    let f = Fixture::new();
+    let plan = f.ok(&["plan", "check", "--remote"]);
+    let id = plan["digest"].as_str().unwrap();
+    let path = f.state.join(format!("plan-{id}"));
+    let saved = fs::read_to_string(&path).unwrap();
+    let args = [
+        "check",
+        "--remote",
+        "--submission",
+        "approval",
+        "--plan",
+        id,
+    ];
+    fs::write(&path, saved.replace("us-east-1", "us-west-2")).unwrap();
+    f.refuse(&args);
+    fs::write(&path, &saved).unwrap();
+
+    let expires = plan["plan"]["expires"].as_u64().unwrap();
+    let with_expiration = |ts: u64| {
+        let bytes = saved.replace(
+            &format!("\"expires\":{expires}"),
+            &format!("\"expires\":{ts}"),
+        );
+        let new_id = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+        write(&f.state, &format!("plan-{new_id}"), &bytes);
+        new_id
+    };
+    let mut other = args;
+    let expired = with_expiration(1);
+    other[5] = &expired;
+    f.refuse(&other);
+    assert!(!f.state.join("job-approval").exists());
+    assert_eq!(f.ok(&args)["digest"], id);
+    let fresh = with_expiration(expires + 1);
+    other[5] = &fresh;
+    f.refuse(&other);
+    assert_eq!(f.ok(&args[..4])["digest"], id);
+    let hash = plan["plan"]["manifest"]["files"]["src/main.rs"]["sha256"]
+        .as_str()
+        .unwrap();
+    write(&f.state, &format!("job-approval/blobs/{hash}"), "changed");
+    f.refuse(&args);
+}
+
+#[test]
+fn private_state_cannot_redirect_to_project_files() {
+    let f = Fixture::new();
+    let args = ["check", "--remote", "--submission", "test"];
+    let profile = f.state.join("serverless.json");
+    let external = f.app.join("config");
+    fs::rename(&profile, &external).unwrap();
+    symlink(&external, &profile).unwrap();
+    f.refuse(&args);
+    assert!(!f.state.join("job-test").exists());
+    fs::remove_file(&profile).unwrap();
+    fs::rename(&external, &profile).unwrap();
+    f.ok(&args);
+    let job = f.state.join("job-test");
+    let redirected = f.app.join("job");
+    fs::rename(&job, &redirected).unwrap();
+    symlink(&redirected, &job).unwrap();
+    f.refuse(&["inspect", "--submission", "test"]);
+    f.refuse(&["cancel", "--submission", "test"]);
+    assert!(!redirected.join("cancelled").exists());
+}
+
+#[test]
+fn concurrent_worktrees_and_case_distinct_keys_are_independent() {
+    let f = Fixture::new();
+    let second = Fixture::new();
+    write(&second.app, "src/main.rs", "fn main() { panic!() }");
+    let first_args = ["check", "--remote", "--submission", "build"];
+    let second_args = ["check", "--remote", "--submission", "BUILD"];
+    let mut a = f
+        .command(&first_args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let b = f
+        .command(&second_args)
+        .current_dir(&second.app)
+        .output()
+        .unwrap();
+    assert!(a.wait().unwrap().success() && b.status.success());
+    let first = f.ok(&["inspect", "--submission", "build"]);
+    let other = f.ok(&["cancel", "--submission", "BUILD"]);
+    assert_ne!(first["digest"], other["digest"]);
+    assert_eq!(other["state"], "cancelled");
+    assert_eq!(f.ok(&first_args), first);
+    assert_eq!(first["state"], "recorded");
 }

@@ -2,12 +2,13 @@
 mod snapshot;
 
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
     time::SystemTime,
 };
@@ -27,10 +28,37 @@ struct Profile {
     micros_per_second: u32,
 }
 
+fn valid_destination(placement: &str, destination: &str) -> bool {
+    if placement != "serverless" {
+        return destination.strip_prefix("SHA256:").is_some_and(|pin| {
+            (pin.len() == 43
+                && pin
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')))
+                || (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+    }
+    let Some((account, region)) = destination.split_once('/') else {
+        return false;
+    };
+    let mut parts = region.split('-');
+    let prefix = parts.next().unwrap_or_default();
+    let number = parts.next_back().unwrap_or_default();
+    account.len() == 12
+        && account.bytes().all(|b| b.is_ascii_digit())
+        && prefix.len() == 2
+        && prefix.bytes().all(|b| b.is_ascii_lowercase())
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && parts.clone().next().is_some()
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     recipe: String,
+    policy: String,
     placement: String,
     profile: Profile,
     manifest: snapshot::Manifest,
@@ -39,15 +67,50 @@ struct Plan {
 
 fn identifier(s: &str) -> Result<()> {
     ensure!(
-        !s.is_empty() && s.len() <= 80 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.len() <= 80
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
         "invalid identifier"
     );
     Ok(())
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = fs::read(path).context("missing profile or record")?;
-    Ok(serde_json::from_slice(&bytes)?)
+fn trusted_dir(path: &Path, forbidden: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path).context("missing trusted directory")?;
+    ensure!(
+        meta.is_dir()
+            && meta.mode() & forbidden == 0
+            && meta.uid() == rustix::process::geteuid().as_raw(),
+        "unsafe state directory"
+    );
+    Ok(())
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o022 == 0
+            && meta.uid() == rustix::process::geteuid().as_raw(),
+        "unsafe profile or record"
+    );
+    let mut bytes = Vec::new();
+    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 4 * 1024 * 1024, "oversized local record");
+    Ok(bytes)
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs())
 }
 
 fn save(path: &Path, data: &[u8]) -> Result<()> {
@@ -56,7 +119,7 @@ fn save(path: &Path, data: &[u8]) -> Result<()> {
     f.as_file().sync_all()?;
     if let Err(e) = f.persist_noclobber(path) {
         ensure!(
-            e.error.kind() == std::io::ErrorKind::AlreadyExists && fs::read(path)? == data,
+            e.error.kind() == std::io::ErrorKind::AlreadyExists && read(path)? == data,
             "conflicting local record"
         );
     }
@@ -105,24 +168,28 @@ fn run() -> Result<serde_json::Value> {
     }
     let home = std::path::PathBuf::from(env::var_os("HOME").context("missing home")?);
     ensure!(home.is_absolute(), "HOME must be absolute");
+    trusted_dir(&home, 0o022)?;
     let state = home.join(".wharfie-builder");
-    let meta =
-        fs::symlink_metadata(&state).context("configure a private ~/.wharfie-builder first")?;
-    ensure!(
-        meta.is_dir()
-            && meta.mode() & 0o077 == 0
-            && meta.uid() == rustix::process::geteuid().as_raw(),
-        "unsafe private state directory"
-    );
-    let job = state.join(format!("job-{}", key.as_deref().unwrap_or("")));
+    trusted_dir(&state, 0o077)?;
+    let state = state.canonicalize()?;
+    // Escape uppercase letters so distinct keys stay distinct on default APFS.
+    let mut job = String::from("job-");
+    for c in key.as_deref().unwrap_or("").chars() {
+        if c.is_ascii_uppercase() {
+            job.push('_');
+        }
+        job.push(c.to_ascii_lowercase());
+    }
+    let job = state.join(job);
     if matches!(op.as_str(), "inspect" | "cancel") {
         ensure!(
             key.is_some() && placement.is_none() && approved.is_none(),
             "only --submission accepted"
         );
-        let plan: Plan = read(&job.join("request"))?;
+        trusted_dir(&job, 0o077)?;
+        let plan: Plan = serde_json::from_slice(&read(&job.join("request"))?)?;
         let marker = job.join("cancelled");
-        if op == "cancel" && !marker.try_exists()? {
+        if op == "cancel" {
             save(&marker, b"")?;
         }
         return receipt(&job, key, &plan);
@@ -132,10 +199,16 @@ fn run() -> Result<serde_json::Value> {
         "expected plan check or check --submission ID"
     );
     let placement = placement.context("choose --remote or --host NAME")?;
-    let profile: Profile = read(&state.join(format!("{placement}.json")))?;
+    let root = env::current_dir()?;
+    ensure!(
+        !state.starts_with(&root) && !root.starts_with(&state),
+        "state must be outside project"
+    );
+    let profile_path = state.join(format!("{placement}.json"));
+    let profile: Profile = serde_json::from_slice(&read(&profile_path)?)?;
     ensure!(
         profile.target == "x86_64-unknown-linux-gnu"
-            && !profile.destination.is_empty()
+            && valid_destination(&placement, &profile.destination)
             && profile.image.len() == 64
             && profile.image.bytes().all(|c| c.is_ascii_hexdigit())
             && profile.max_bytes > 0
@@ -143,22 +216,15 @@ fn run() -> Result<serde_json::Value> {
             && profile.max_seconds > 0,
         "invalid profile or target"
     );
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs();
     let expires = if let Some(id) = &approved {
-        let plan: Plan = read(&state.join(format!("plan-{id}")))?;
-        ensure!(plan.expires > now, "expired plan");
+        let bytes = read(&state.join(format!("plan-{id}")))?;
+        ensure!(digest(&bytes) == *id, "invalid saved plan");
+        let plan: Plan = serde_json::from_slice(&bytes)?;
+        ensure!(plan.expires > now()?, "expired plan");
         plan.expires
     } else {
-        now + 600
+        now()? + 600
     };
-    let root = env::current_dir()?;
-    let resolved = state.canonicalize()?;
-    ensure!(
-        !resolved.starts_with(&root) && !root.starts_with(&resolved),
-        "state must be outside project"
-    );
     if let Some(data) = env::var_os("WHARFIE_DATA_ROOT") {
         let path = root.join(data);
         let path = if path.try_exists()? {
@@ -172,12 +238,9 @@ fn run() -> Result<serde_json::Value> {
         );
     }
     let snapshot = snapshot::capture(&root, profile.max_bytes)?;
-    ensure!(
-        snapshot.manifest == snapshot::capture(&root, profile.max_bytes)?.manifest,
-        "source changed while capturing"
-    );
     let plan = Plan {
         recipe: "count-words/resident-check-v1".to_owned(),
+        policy: "local-recording-only/locked-source-v1".to_owned(),
         placement,
         profile,
         manifest: snapshot.manifest,
@@ -185,14 +248,27 @@ fn run() -> Result<serde_json::Value> {
     };
     let data = serde_json::to_vec(&plan)?;
     let id = digest(&data);
-    if let Some(approved) = approved {
-        ensure!(approved == id, "plan or destination changed");
+    if let Some(approved) = &approved {
+        ensure!(*approved == id, "plan or destination changed");
     }
+    // Recheck after staging: a large submission can take time to flush.
+    // Only bytes from the first capture can ever enter the job.
+    let verify = || -> Result<()> {
+        ensure!(
+            plan.manifest == snapshot::capture(&root, plan.profile.max_bytes)?.manifest,
+            "source changed while capturing"
+        );
+        ensure!(
+            serde_json::from_slice::<Profile>(&read(&profile_path)?)? == plan.profile,
+            "profile changed"
+        );
+        ensure!(expires > now()?, "expired plan");
+        Ok(())
+    };
     if op == "plan" {
         let path = state.join(format!("plan-{id}"));
-        if !path.try_exists()? {
-            save(&path, &data)?;
-        }
+        verify()?;
+        save(&path, &data)?;
         return Ok(
             json!({"kind":"wharfie.builder.plan","schemaVersion":1,"digest":id,
             "computeMicros":u64::from(plan.profile.max_seconds)*u64::from(plan.profile.micros_per_second),"plan":plan}),
@@ -200,33 +276,55 @@ fn run() -> Result<serde_json::Value> {
     }
     let stage = tempfile::Builder::new()
         .prefix("submission-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&state)?;
     save(&stage.path().join("request"), &data)?;
     fs::DirBuilder::new()
         .mode(0o700)
         .create(stage.path().join("blobs"))?;
-    for (hash, bytes) in snapshot.blobs {
-        save(&stage.path().join("blobs").join(hash), &bytes)?;
+    for (hash, bytes) in &snapshot.blobs {
+        save(&stage.path().join("blobs").join(hash), bytes)?;
     }
+    verify()?;
     if let Err(err) = fs::rename(stage.path(), &job) {
-        let old: Plan = read(&job.join("request")).context(err)?;
+        trusted_dir(&job, 0o077).context(err)?;
+        let request = read(&job.join("request"))?;
+        let old: Plan = serde_json::from_slice(&request)?;
+        let mut expected = plan;
+        if approved.is_none() {
+            // A direct retry did not supply a new approval window.
+            expected.expires = old.expires;
+        }
         ensure!(
-            Plan {
-                expires: old.expires,
-                ..plan
-            } == old,
+            serde_json::to_vec(&expected)? == request,
             "submission conflict"
         );
+        trusted_dir(&job.join("blobs"), 0o077)?;
+        for (hash, bytes) in snapshot.blobs {
+            ensure!(
+                read(&job.join("blobs").join(hash))? == bytes,
+                "damaged submission"
+            );
+        }
         return receipt(&job, key, &old);
     }
     receipt(&job, key, &plan)
 }
 
 fn receipt(job: &Path, key: Option<String>, plan: &Plan) -> Result<serde_json::Value> {
+    let marker = job.join("cancelled");
+    let cancelled = match fs::symlink_metadata(&marker) {
+        Ok(_) => {
+            ensure!(read(&marker)?.is_empty(), "invalid cancellation");
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
     Ok(serde_json::json!({
         "kind":"wharfie.builder.job","schemaVersion":1,"submission":key,
         "placement":plan.placement, "digest":digest(&serde_json::to_vec(plan)?),
-        "state":if job.join("cancelled").try_exists()? {"cancelled"} else {"recorded"}
+        "state":if cancelled {"cancelled"} else {"recorded"}
     }))
 }
 
