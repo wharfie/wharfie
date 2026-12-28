@@ -273,7 +273,7 @@ fn a_failed_or_interrupted_download_leaves_nothing_to_run() -> Result<()> {
     let busy = tool.install(root.path(), &offline).unwrap_err();
     assert!(format!("{busy:#}").contains("another process"), "{busy:#}");
     assert!(partial.exists());
-    drop(lock);
+    lock.unlock()?;
     tool.install(root.path(), &serve(&bytes))?;
     assert_eq!(fs::read_dir(&versions)?.count(), 1);
 

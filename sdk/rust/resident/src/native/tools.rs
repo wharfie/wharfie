@@ -86,6 +86,16 @@ const CURL_SETTINGS: [&str; 9] = [
 /// Where a download comes from. Tests replace it.
 type Fetch<'a> = &'a dyn Fn(&str, &mut dyn Write) -> Result<()>;
 
+struct InstallLock(File);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Closing just
+        // our fd would then leave the next installer spuriously locked out.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declared {
@@ -594,6 +604,7 @@ impl Tools {
         let lock = File::open(&directory)?;
         lock.try_lock()
             .context("another process is installing this tool")?;
+        let _guard = InstallLock(lock);
         enter(&directory, "home", true)?;
         let versions = enter(&directory, "versions", true)?.context(missing)?;
         // An interrupted install leaves this. A version can't have this name.
