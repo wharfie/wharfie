@@ -355,10 +355,10 @@ describe('compileApplicationRevision', () => {
     const appDir = await makeAppFixture();
     const runtimeRoot = await makeRuntimeFixture();
     const source = `export function greet(input) {
-  const { require: flag } = input;
+  const { require: flag, mainModule } = input;
   const module = { require() { return flag; } };
   class Options { require = input?.require; }
-  return { require: true, a: input.require, b: module.require(), c: new Options().require };
+  return { require: true, a: input.require, b: module.require(), c: new Options().require, d: mainModule.require };
 }`;
     await fsp.writeFile(path.join(appDir, 'src', 'activity.js'), source);
     await expect(
@@ -380,12 +380,20 @@ describe('compileApplicationRevision', () => {
     'return input[require];',
     'return module?.require;',
     'const owner = module; return owner.require(input);',
+    'let owner; owner = module; return owner.require(input);',
+    'const owner = input ? module : null; return owner.require(input);',
+    'const owner = input && module; return owner.require(input);',
+    'function load(owner = module) { return owner.require(input); } return load();',
     'const { require: load } = module; return load(input);',
     'let load; ({ require: load } = module); return load(input);',
     'return globalThis.require(input);',
     'return process.mainModule.require(input);',
+    'return globalThis.process.mainModule.require(input);',
+    'const { mainModule } = process; return mainModule.require(input);',
+    'const proc = process; return proc.mainModule.require(input);',
     'return module.parent.require(input);',
     "return require('node:module').prototype.require;",
+    "const { Module } = require('node:module'); return new Module('x').require(input);",
   ])('still audits native loaders in property syntax: %s', (body) => {
     for (const prepared of [false, true]) {
       expect(() =>
@@ -395,6 +403,19 @@ describe('compileApplicationRevision', () => {
           prepared,
         ),
       ).toThrow(/native require as a value|module\.require/);
+    }
+  });
+
+  it.each([
+    "import process from 'node:process'; export const greet = (id) => process.mainModule.require(id);",
+    "import { mainModule } from 'process'; export const greet = (id) => mainModule.require(id);",
+    "import Module from 'node:module'; export const greet = (id) => new Module('x').require(id);",
+    "import { Module } from 'module'; const owner = new Module('x'); export const greet = (id) => owner.require(id);",
+  ])('still audits native loaders reached through an import: %s', (source) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(source, 'src/activity.js', prepared),
+      ).toThrow(/module\.require/);
     }
   });
 

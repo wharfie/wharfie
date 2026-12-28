@@ -67,6 +67,13 @@ const JAVASCRIPT_SOURCE_EXTENSIONS = new Set([
 ]);
 const NODE_MODULE_SPECIFIERS = new Set(['module', 'node:module']);
 const NODE_PROCESS_SPECIFIERS = new Set(['process', 'node:process']);
+const MODULE_RECEIVER_PROPERTIES = new Set([
+  'Module',
+  'constructor',
+  'default',
+  'parent',
+  'prototype',
+]);
 const RUNTIME_DOCUMENTATION_PATHS = new Set([
   'src/README.md',
   'src/cli/README.md',
@@ -516,7 +523,7 @@ async function copyBehaviorTree(sourceRoot, destinationRoot, excludedPaths) {
 
 /**
  * @typedef {'local'|'node-module-namespace'|'node-create-require'|'native-loader'|'node-process-namespace'|'node-get-builtin-module'} NativeBindingKind
- * @typedef {{kind: NativeBindingKind, requireHost?: boolean}} JavaScriptBinding
+ * @typedef {{kind: NativeBindingKind, requireHost?: boolean, processHost?: boolean}} JavaScriptBinding
  */
 
 /**
@@ -735,7 +742,6 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
         node.source?.type === 'StringLiteral' &&
         NODE_MODULE_SPECIFIERS.has(node.source.value);
       const isNodeProcess =
-        builtinLoaders &&
         node.source?.type === 'StringLiteral' &&
         NODE_PROCESS_SPECIFIERS.has(node.source.value);
       for (const specifier of node.specifiers || []) {
@@ -770,7 +776,14 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
         ) {
           kind = 'node-get-builtin-module';
         }
-        addJavaScriptBinding(scope, specifier.local.name, kind);
+        const binding = addJavaScriptBinding(scope, specifier.local.name, kind);
+        const imported = specifier.imported?.name ?? specifier.imported?.value;
+        if (
+          (isNodeModule && ['Module', 'default'].includes(imported)) ||
+          (isNodeProcess && imported === 'mainModule')
+        ) {
+          binding.requireHost = true;
+        }
       }
     } else if (node.type === 'VariableDeclaration') {
       const bindingScope =
@@ -895,8 +908,14 @@ function getNativeModuleExpressionKind(node, scope) {
   }
   if (value.type === 'Identifier') {
     const binding = resolveJavaScriptBinding(scope, value.name);
-    if (!binding && value.name === 'process' && auditsBuiltinLoaders(scope))
+    // process.mainModule can provide require in either audit. Only prepared
+    // inputs opt into the separate getBuiltinModule checks below.
+    if (
+      (!binding && value.name === 'process') ||
+      (binding?.kind === 'local' && binding.processHost)
+    ) {
       return 'node-process-namespace';
+    }
     return binding?.kind;
   }
 
@@ -905,10 +924,7 @@ function getNativeModuleExpressionKind(node, scope) {
     if (NODE_MODULE_SPECIFIERS.has(importSpecifier.value)) {
       return 'node-module-namespace';
     }
-    if (
-      NODE_PROCESS_SPECIFIERS.has(importSpecifier.value) &&
-      auditsBuiltinLoaders(scope)
-    ) {
+    if (NODE_PROCESS_SPECIFIERS.has(importSpecifier.value)) {
       return 'node-process-namespace';
     }
   }
@@ -921,10 +937,7 @@ function getNativeModuleExpressionKind(node, scope) {
       if (NODE_MODULE_SPECIFIERS.has(value.arguments[0].value)) {
         return 'node-module-namespace';
       }
-      if (
-        NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value) &&
-        auditsBuiltinLoaders(scope)
-      ) {
+      if (NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value)) {
         return 'node-process-namespace';
       }
     }
@@ -965,7 +978,7 @@ function getNativeModuleExpressionKind(node, scope) {
     ) {
       return 'node-get-builtin-module';
     }
-    if (propertyName === 'process' && auditsBuiltinLoaders(scope)) {
+    if (propertyName === 'process') {
       const object = unwrapJavaScriptExpression(value.object);
       if (
         object?.type === 'Identifier' &&
@@ -987,28 +1000,45 @@ function getNativeModuleExpressionKind(node, scope) {
  */
 function isNativeRequireHost(node, scope) {
   const value = unwrapJavaScriptExpression(node);
-  if (value?.type === 'Identifier') {
-    const binding = resolveJavaScriptBinding(scope, value.name);
-    return binding
-      ? binding.requireHost === true
-      : ['module', 'global', 'globalThis'].includes(value.name);
+  if (!value) return false;
+  if (getNativeModuleExpressionKind(value, scope) === 'node-module-namespace') {
+    return true;
+  }
+  switch (value.type) {
+    case 'Identifier': {
+      const binding = resolveJavaScriptBinding(scope, value.name);
+      return binding
+        ? binding.requireHost === true
+        : ['module', 'global', 'globalThis'].includes(value.name);
+    }
+    case 'NewExpression':
+      return isNativeRequireHost(value.callee, scope);
+    case 'AssignmentExpression':
+      return isNativeRequireHost(value.right, scope);
+    case 'SequenceExpression':
+      return isNativeRequireHost(value.expressions.at(-1), scope);
+    case 'ConditionalExpression':
+      return (
+        isNativeRequireHost(value.consequent, scope) ||
+        isNativeRequireHost(value.alternate, scope)
+      );
+    case 'LogicalExpression':
+      return (
+        isNativeRequireHost(value.right, scope) ||
+        (value.operator !== '&&' && isNativeRequireHost(value.left, scope))
+      );
   }
   const property = getStaticMemberPropertyName(value);
-  if (!value || !property) return false;
-  const object = unwrapJavaScriptExpression(value.object);
-  if (property === 'parent') return isNativeRequireHost(object, scope);
   if (property === 'mainModule') {
     return (
-      object?.type === 'Identifier' &&
-      object.name === 'process' &&
-      !resolveJavaScriptBinding(scope, object.name)
+      getNativeModuleExpressionKind(value.object, scope) ===
+      'node-process-namespace'
     );
   }
   return (
-    property === 'prototype' &&
-    (getNativeModuleExpressionKind(object, scope) === 'node-module-namespace' ||
-      (getStaticMemberPropertyName(object) === 'constructor' &&
-        isNativeRequireHost(object?.object, scope)))
+    property !== undefined &&
+    MODULE_RECEIVER_PROPERTIES.has(property) &&
+    isNativeRequireHost(value.object, scope)
   );
 }
 
@@ -1039,59 +1069,77 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
     binding.kind = kind;
     changed = true;
   }
+  /**
+   * Track receivers separately so repeated var initializers cannot erase or
+   * conflict with a loader classification just for naming a global.
+   * @param {JavaScriptScope} scope - Owning scope.
+   * @param {Record<string, any>} target - Receiver binding.
+   * @param {'requireHost'|'processHost'} receiver - Possible receiver type.
+   */
+  function markReceiver(scope, target, receiver) {
+    const binding = resolveJavaScriptBinding(scope, target.name);
+    if (!binding || binding[receiver]) return;
+    binding[receiver] = true;
+    changed = true;
+  }
   while (changed) {
     changed = false;
     walkJavaScriptAst(ast, (node) => {
-      if (node.type !== 'VariableDeclarator' || !node.init) return;
+      const declaration = node.type === 'VariableDeclarator';
+      if (
+        !declaration &&
+        node.type !== 'AssignmentExpression' &&
+        node.type !== 'AssignmentPattern'
+      ) {
+        return;
+      }
+      const target = declaration ? node.id : node.left;
+      const source = declaration ? node.init : node.right;
+      if (!source) return;
       const scope = scopeByNode.get(node);
       if (!scope) return;
-      // Track the receiver separately: repeated var initializers must not
-      // overwrite a loader classification or conflict just for naming a global.
-      if (
-        node.id?.type === 'Identifier' &&
-        isNativeRequireHost(node.init, scope)
-      ) {
-        const binding = resolveJavaScriptBinding(scope, node.id.name);
-        if (binding && !binding.requireHost) {
-          binding.requireHost = true;
-          changed = true;
-        }
-      }
-      const initializerKind = getNativeModuleExpressionKind(node.init, scope);
-      if (node.id?.type === 'Identifier' && initializerKind) {
-        refine(scope, node.id.name, initializerKind);
-        return;
-      }
-      if (
-        node.id?.type !== 'ObjectPattern' ||
-        (initializerKind !== 'node-module-namespace' &&
-          (initializerKind !== 'node-process-namespace' ||
-            !auditsBuiltinLoaders(scope)))
-      ) {
-        return;
-      }
-      const targetProp =
-        initializerKind === 'node-module-namespace'
-          ? 'createRequire'
-          : 'getBuiltinModule';
-      const targetKind =
-        initializerKind === 'node-module-namespace'
-          ? 'node-create-require'
-          : 'node-get-builtin-module';
-      for (const property of node.id.properties || []) {
+      const initializerKind = getNativeModuleExpressionKind(source, scope);
+      const requireHost = isNativeRequireHost(source, scope);
+      if (target.type === 'Identifier') {
+        if (requireHost) markReceiver(scope, target, 'requireHost');
         if (
-          property.type !== 'ObjectProperty' ||
-          (property.key?.name !== targetProp &&
-            property.key?.value !== targetProp)
+          initializerKind === 'node-process-namespace' &&
+          (!declaration || !auditsBuiltinLoaders(scope))
         ) {
-          continue;
+          markReceiver(scope, target, 'processHost');
+        } else if (declaration && initializerKind) {
+          refine(scope, target.name, initializerKind);
         }
-        const localName =
-          property.value?.type === 'Identifier'
-            ? property.value.name
-            : property.value?.left?.name;
-        if (!localName) continue;
-        refine(scope, localName, targetKind);
+        return;
+      }
+      if (target.type !== 'ObjectPattern') return;
+      for (const property of target.properties) {
+        if (property.type !== 'ObjectProperty') continue;
+        const key = property.key.name ?? property.key.value;
+        const local = property.value.left ?? property.value;
+        if (local.type !== 'Identifier') continue;
+        if (
+          (!property.computed || property.key.type === 'StringLiteral') &&
+          ((requireHost && MODULE_RECEIVER_PROPERTIES.has(key)) ||
+            (initializerKind === 'node-process-namespace' &&
+              key === 'mainModule'))
+        ) {
+          markReceiver(scope, local, 'requireHost');
+        }
+        if (!declaration) continue;
+        if (
+          initializerKind === 'node-module-namespace' &&
+          key === 'createRequire'
+        ) {
+          refine(scope, local.name, 'node-create-require');
+        }
+        if (
+          initializerKind === 'node-process-namespace' &&
+          auditsBuiltinLoaders(scope) &&
+          key === 'getBuiltinModule'
+        ) {
+          refine(scope, local.name, 'node-get-builtin-module');
+        }
       }
     });
   }
