@@ -11,6 +11,7 @@ mod triggers;
 mod watch;
 
 use crate::{
+    environment::Settings,
     host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start},
     ledger::{Event, Request, Requests, database_path},
     now_ms,
@@ -132,23 +133,12 @@ impl Native {
     }
 }
 
-/// Start this program as an activity, which then waits for its start frame.
-fn activity(
-    program: &Program,
-    file: FileId,
-    directory: &Path,
-    transcript: &fs::File,
-    mode: &str,
-) -> Result<Child> {
-    let mut command = activity_command(program, directory, transcript, mode)?;
-    program.spawn(&mut command, file)
-}
-
 fn activity_command(
     program: &Program,
     directory: &Path,
     transcript: &fs::File,
     mode: &str,
+    settings: &Settings,
 ) -> Result<std::process::Command> {
     let mut command = program.role(mode);
     command
@@ -158,6 +148,7 @@ fn activity_command(
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(transcript.try_clone()?);
+    settings.apply(&mut command);
     Ok(command)
 }
 
@@ -194,6 +185,10 @@ impl Host for Native {
         }
     }
 
+    fn environment(&self) -> &crate::Environment {
+        self.manifest.environment()
+    }
+
     fn prepare(&self, name: &str, start: Start) -> Result<Request> {
         let revision = &self.revision_id;
         match start {
@@ -212,6 +207,7 @@ impl Host for Native {
 
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
         let attempts = Attempts {
+            settings: self.environment().settings()?,
             program: self.program.clone(),
             revision_id: self.revision_id.clone(),
             root: absolute(root)?,
@@ -262,6 +258,7 @@ impl Host for Native {
         HostHealth {
             program_intact,
             disk_space_ok,
+            missing_environment: self.environment().missing(),
         }
     }
 }
@@ -277,6 +274,7 @@ fn transcript_name(fence: &str) -> String {
 
 /// Starts one activity and its guard for each attempt.
 struct Attempts {
+    settings: Settings,
     program: Arc<Program>,
     revision_id: String,
     root: PathBuf,
@@ -287,12 +285,16 @@ struct Attempts {
 }
 
 impl Attempts {
-    fn activity_mode(&self) -> &'static str {
-        if self.managed_effects {
+    /// Both rehearsal and actual attempts use the same launch-time settings.
+    fn activity(&self, file: FileId, directory: &Path, transcript: &fs::File) -> Result<Child> {
+        let mode = if self.managed_effects {
             ACTIVITY_EFFECTS_MODE
         } else {
             "activity"
-        }
+        };
+        let mut command =
+            activity_command(&self.program, directory, transcript, mode, &self.settings)?;
+        self.program.spawn(&mut command, file)
     }
 
     /// Go through an attempt that is over before it starts, so that the SDK
@@ -310,7 +312,7 @@ impl Attempts {
                 .tempdir_in(parent)?;
             self.attempt_nothing(file, scratch.path()).context(
                 "this program can't run an activity, so nothing was started. An activity runs \
-                 `main` again, with an empty environment and without printing before `run`",
+                 `main` again, with only declared settings and without printing before `run`",
             )?;
             *rehearsed = Some(file);
         }
@@ -334,13 +336,7 @@ impl Attempts {
             "input": null,
         });
         let transcript = tempfile::tempfile_in(scratch)?;
-        let mut child = activity(
-            &self.program,
-            file,
-            scratch,
-            &transcript,
-            self.activity_mode(),
-        )?;
+        let mut child = self.activity(file, scratch, &transcript)?;
         let frame = encode(&start).context("a rehearsal frame")?;
         let allowed = || limit(Duration::from_secs(30));
         let frames = exchange(
@@ -356,11 +352,10 @@ impl Attempts {
             "it did not answer a rehearsal"
         );
 
-        let mode = self.activity_mode();
         // Another one must not outlive a resident that ends before the start.
         // Then every pipe from the resident closes. Without a guard, that alone
         // would make the activity give up by itself.
-        let mut child = activity(&self.program, file, scratch, &transcript, mode)?;
+        let mut child = self.activity(file, scratch, &transcript)?;
         let mut guard = Guard::start(&self.program, file, &child, scratch, scratch)?;
         child.stdin = None;
         guard.abandon();
@@ -406,13 +401,7 @@ impl Runner for Attempts {
             .prefix("scratch-")
             .tempdir_in(&self.directory)?;
         let ledger = database_path(&self.root)?;
-        let child = activity(
-            &self.program,
-            file,
-            scratch.path(),
-            transcript.as_file(),
-            self.activity_mode(),
-        )?;
+        let child = self.activity(file, scratch.path(), transcript.as_file())?;
         // From here on, dropping this ends the activity.
         let mut waiting = Waiting {
             attempts: self,

@@ -749,14 +749,24 @@ pub fn doctor(
     now_ms: u64,
     require_worker: bool,
 ) -> Result<(Value, bool)> {
+    let mut issues = Vec::new();
+    if health.program_intact == Some(false) {
+        issues.push("program-changed");
+    }
+    if health.disk_space_ok == Some(false) {
+        issues.push("low-disk-space");
+    }
+    if !health.missing_environment.is_empty() {
+        issues.push("missing-environment");
+    }
+    let checks = json!({
+        "programIntact": health.program_intact,
+        "diskSpaceOk": health.disk_space_ok,
+        "missingEnvironment": health.missing_environment,
+        "requireWorker": require_worker,
+    });
     let Some(mut ledger) = open_read_only_app_for(root, identity)? else {
-        let mut issues = vec!["missing-store"];
-        if health.program_intact == Some(false) {
-            issues.push("program-changed");
-        }
-        if health.disk_space_ok == Some(false) {
-            issues.push("low-disk-space");
-        }
+        issues.insert(0, "missing-store");
         return Ok((
             json!({
                 "schemaVersion": 1,
@@ -799,11 +809,7 @@ pub fn doctor(
                     "attemptTranscriptFiles": 0,
                     "attemptOtherEntries": 0,
                 },
-                "checks": {
-                    "programIntact": health.program_intact,
-                    "diskSpaceOk": health.disk_space_ok,
-                    "requireWorker": require_worker,
-                },
+                "checks": checks,
                 "nextSteps": [{
                     "code": "check-store",
                     "message": "No local ledger exists at WHARFIE_DATA_ROOT yet.",
@@ -824,13 +830,6 @@ pub fn doctor(
     let schedule_ok = handoff::progress(&tx, &identity.app_id, &authority.revision).is_ok();
     let (attempt_transcripts, attempt_other) = count_attempt_entries(root);
 
-    let mut issues: Vec<&'static str> = Vec::new();
-    if health.program_intact == Some(false) {
-        issues.push("program-changed");
-    }
-    if health.disk_space_ok == Some(false) {
-        issues.push("low-disk-space");
-    }
     if destination_status == "error" {
         issues.push("destination-error");
     } else if destination_status == "unbound" {
@@ -917,11 +916,7 @@ pub fn doctor(
             "attemptTranscriptFiles": attempt_transcripts,
             "attemptOtherEntries": attempt_other,
         },
-        "checks": {
-            "programIntact": health.program_intact,
-            "diskSpaceOk": health.disk_space_ok,
-            "requireWorker": require_worker,
-        },
+        "checks": checks,
         "nextSteps": next_steps,
     });
     Ok((report, healthy))

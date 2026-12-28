@@ -24,6 +24,8 @@ struct Document {
     kind: String,
     schema_version: u32,
     app: Application,
+    #[serde(default)]
+    environment: crate::Environment,
     #[serde(default, deserialize_with = "present")]
     target: Option<Target>,
     #[serde(default)]
@@ -193,6 +195,10 @@ impl Manifest {
 
     pub fn app_id(&self) -> &str {
         &self.document.app.id
+    }
+
+    pub(super) fn environment(&self) -> &crate::Environment {
+        &self.document.environment
     }
 
     #[cfg(feature = "mcp")]

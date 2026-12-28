@@ -89,7 +89,9 @@ The commands for [queues and signals](#queue-runs-and-deliver-a-signal),
 both kinds of application. These things are particular to Rust applications:
 
 - **An attempt runs the program again**, from the start of `main`: once for the
-  activity and once for its guard. Both have an empty environment. The activity
+  activity and once for its guard. Only the activity gets
+  [declared settings](../../docs/guides/rust-applications.md#declare-activity-settings).
+  Apart from their roles, both environments are otherwise empty. The activity
   has a private directory that is removed afterwards. Whatever it prints goes to
   the resident's stderr. Everything in its process group ends with it, and the
   outcome counts only once all of that is gone.
