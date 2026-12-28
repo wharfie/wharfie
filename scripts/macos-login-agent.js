@@ -29,6 +29,32 @@ function quote(value) {
  */
 
 /**
+ * Translate the reviewed paths once, in a stable order so reordering a JSON
+ * object in an upgrade plan leaves the launcher byte-for-byte identical.
+ * The app checks each program by digest when it uses the binding.
+ * @param {Record<string, string>} helpers - Logical names and absolute paths.
+ * @returns {Record<string, string>} - Literal launcher variables.
+ */
+export function loginHelperBindings(helpers) {
+  if (!helpers || typeof helpers !== 'object' || Array.isArray(helpers))
+    throw new TypeError('Expected a map of login helper paths.');
+  return Object.fromEntries(
+    Object.keys(helpers)
+      .sort()
+      .map((name) => {
+        const path = helpers[name];
+        if (
+          typeof path !== 'string' ||
+          !isAbsolute(path) ||
+          /\p{Cc}/u.test(path)
+        )
+          throw new TypeError('Expected an absolute login helper path.');
+        return [helperVariable(name), path];
+      }),
+  );
+}
+
+/**
  * Compute the exact contents of a reference profile, including the physical
  * identity of each bound directory. Never writes, loads or runs any of it.
  * @param {LoginProfile} options - Reviewed bindings.
@@ -65,6 +91,9 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     !/^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,62}$/.test(executableName) ||
     executableName.endsWith(' ') ||
     executableName.toLowerCase() === 'tmp' ||
+    !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
+    appRootVariable.startsWith('WHARFIE_') ||
+    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
     // One read-only command of the application, never an operator command.
     (accessCheck !== undefined &&
       (!Array.isArray(accessCheck) ||
@@ -73,17 +102,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
         accessCheck[0] === 'wharfie' ||
         accessCheck.some(
           (word) => typeof word !== 'string' || /\p{Cc}/u.test(word),
-        ))) ||
-    !/^[A-Z][A-Z0-9_]*_(HOME|ROOT)$/.test(appRootVariable) ||
-    appRootVariable.startsWith('WHARFIE_') ||
-    (identityHash !== undefined && !/^[a-fA-F0-9]{40}$/.test(identityHash)) ||
-    !helpers ||
-    typeof helpers !== 'object' ||
-    Array.isArray(helpers) ||
-    Object.values(helpers).some(
-      (path) =>
-        typeof path !== 'string' || !isAbsolute(path) || /\p{Cc}/u.test(path),
-    )
+        )))
   ) {
     throw new Error('Invalid macOS login agent configuration.');
   }
@@ -93,11 +112,7 @@ export function renderMacOSLoginAgent(options, createTemporary) {
     assertArtifactId(id);
     return Buffer.from(id.slice('waf1_'.length), 'base64url').toString('hex');
   });
-  // The launcher clears every other variable, so one added to the plist by
-  // hand never reaches the worker. The app checks each program by digest.
-  const bindings = Object.fromEntries(
-    Object.entries(helpers).map(([name, path]) => [helperVariable(name), path]),
-  );
+  const bindings = loginHelperBindings(helpers);
   const roots = {
     HOME: home,
     WHARFIE_DATA_ROOT: dataRoot,

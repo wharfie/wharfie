@@ -1,4 +1,5 @@
 import { assertLogicalId } from '../../src/core/runtime/logical-id.js';
+import { loginHelperBindings } from '../macos-login-agent.js';
 
 /**
  * @typedef {{executable: string, record: string, permissions: string[]}} PlannedRelease
@@ -81,9 +82,18 @@ export function validatePlan(value) {
       'appRootVariable',
       'artifactIds',
     ],
-    ['identityHash', 'executableName', 'accessCheck'],
+    ['identityHash', 'executableName', 'accessCheck', 'helpers'],
   );
   list(value.profile.artifactIds, 'plan.profile.artifactIds');
+  if (value.profile.helpers !== undefined) {
+    try {
+      loginHelperBindings(value.profile.helpers);
+    } catch {
+      throw new TypeError(
+        'plan.profile.helpers must map logical names to absolute helper paths.',
+      );
+    }
+  }
   for (const side of ['installed', 'candidate']) {
     const path = `plan.${side}`;
     assertFields(value[side], path, ['executable', 'record', 'permissions']);

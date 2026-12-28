@@ -135,11 +135,15 @@ absolute paths (`/private/tmp`, not `/tmp`).
 }
 ```
 
-- `profile` holds the exact options now used by the deployed profile.
+- `profile` holds the exact options now used by the deployed profile. Include
+  `profile.helpers` if you [bound local helpers](package-inputs.md#provide-helpers-on-each-host),
+  for example `{ "draw-pdf": "/absolute/private/renderer" }`. The launcher,
+  worker, monitor and optional access job must use those same bindings.
 - `permissions` names what each release needs from the access check.
-- `helpers` lists programs outside the package that the app runs, each with
-  `name`, `installed` and `candidate` paths. Changes to assets packaged in the
-  executable are found automatically.
+- The top-level `helpers` list compares the programs outside the package that
+  the app runs, each with `name`, `installed` and `candidate` paths. Include
+  the bound programs here too, using the same path twice when both releases
+  use the same file. Changes to packaged assets are found automatically.
 - `otherJobs` lists every other launchd job that could do the same work, each
   with its `plist` path and whether it is `loaded`. Check this yourself: the
   preflight can't tell you about a job you leave out. An empty list means you

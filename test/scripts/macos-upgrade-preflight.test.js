@@ -542,6 +542,71 @@ describeAsUser('macOS upgrade preflight', () => {
   });
 
   describe('profile', () => {
+    it('checks helper bindings in the two-release launcher, each job and the access grant', async () => {
+      const d = deploy();
+      const program = d.write(
+        d.at('releases', "private 'renderer'"),
+        'v1',
+        0o700,
+      );
+      d.profile.helpers = { preview: program, 'draw-pdf': program };
+      d.plan.helpers = Object.keys(d.profile.helpers).map((name) => ({
+        name,
+        installed: program,
+        candidate: program,
+      }));
+      const bound = renderMacOSLoginAgent(d.profile);
+      expect(bound.storeBindingId).toMatch(/^wms1_/);
+      expect(bound.storeBindingId).toBe(d.rendered.storeBindingId);
+      expect(bound.accessCommandId).not.toBe(d.rendered.accessCommandId);
+      d.write(bound.files.launcher, bound.script, 0o700);
+      for (const [path, job] of bound.jobs) d.write(path, job);
+
+      // A plan written with different key order describes the very same files.
+      d.plan.profile = {
+        ...d.profile,
+        helpers: { 'draw-pdf': program, preview: program },
+      };
+      const review = await d.check('review');
+      expect(review.cleared).toBe(true);
+      expect(review.helpers).toHaveLength(2);
+      const { report: replace, previousPath } = await d.replace();
+      expect(replace.cleared).toBe(true);
+      d.select(d.candidate);
+      const input = { ...d.observe('ready'), previousPath };
+      const granted = { calendar: 'granted' };
+      // The original command used the same stores and argv but no helpers.
+      d.answerAccess(d.candidate, granted);
+      const stale = await d.check('handoff', input);
+      expect(codes(stale)).toEqual(['permission-unconfirmed']);
+      d.answerAccess(d.candidate, granted, {
+        accessCommandId: bound.accessCommandId,
+      });
+      const handoff = await d.check('handoff', input);
+      expect(handoff.cleared).toBe(true);
+
+      d.plan.profile.helpers.preview = `${program}-other`;
+      const changed = await d.check('handoff', input);
+      expect(changed.cleared).toBe(false);
+      for (const file of ['launcher', 'worker', 'monitor', 'access'])
+        expect(changed.issues).toContainEqual(
+          expect.objectContaining({
+            code: 'profile-changed',
+            subject: `profile.${file}`,
+          }),
+        );
+      expect(codes(changed)).toContain('changed-since-review');
+      for (const report of [review, replace, stale, handoff, changed]) {
+        for (const output of [
+          JSON.stringify(report),
+          formatPreflight(report),
+        ]) {
+          expect(output).not.toContain(d.root);
+          expect(output).not.toContain('renderer');
+        }
+      }
+    });
+
     it.each(
       /** @type {[string, (d: Deployment) => void, string, string][]} */ ([
         [
@@ -1854,6 +1919,18 @@ describeAsUser('macOS upgrade preflight', () => {
         /plan\.profile has an unsupported field/,
       ],
     ];
+    for (const helpers of [
+      null,
+      [],
+      { '/private-value': '/bin/sh' },
+      { draw: 'private-value' },
+      { draw: '/private-value\n' },
+      { draw: 1 },
+    ])
+      cases.push([
+        { profile: { ...plan.profile, helpers } },
+        /plan\.profile\.helpers/,
+      ]);
     for (const [change, message] of cases) {
       const invalid = () => validatePlan({ ...plan, ...change });
       expect(invalid).toThrow(message);
