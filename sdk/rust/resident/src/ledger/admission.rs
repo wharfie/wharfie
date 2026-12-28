@@ -596,7 +596,7 @@ mod tests {
         other.0.busy_timeout(std::time::Duration::ZERO)?;
         let key = "mcp-test";
         let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
-        request.mcp_tool = Some("save".into());
+        request.mcp_caller = Some(crate::ledger::McpCaller::new("save", json!({}))?);
         let mut checked = false;
         let result = Ledger::enqueue_while(root.path(), &identity, key, request.clone(), || {
             let Err(lock) = other.0.transaction_with_behavior(Immediate) else {
@@ -625,6 +625,7 @@ mod tests {
         // The same name is still available. A worker reconstructs the MCP
         // caller, while a pre-MCP binary can still decode the v4 request.
         db.enqueue(key, request.clone())?;
+        assert!(!db.0.table_exists(Some("main"), "mcp_client_metadata")?);
         let raw: String =
             other
                 .0
@@ -642,6 +643,36 @@ mod tests {
         };
         assert_eq!(frame["caller"]["metadata"], json!({"mcpTool":"save"}));
         assert_eq!(frame["input"], request.input);
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn replay_checks_selected_metadata_before_delivering_it_to_a_worker() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let identity = Identity {
+            app_id: "mcp-replay".into(),
+            revision_id: "revision".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, identity.clone(), true)?;
+        let key = "mcp-test";
+        let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
+        let client = json!({"ai.opencode/sessionID":"selected"});
+        request.mcp_caller = Some(crate::ledger::McpCaller::new("save", client)?);
+        db.enqueue(key, request.clone())?;
+        let replay = || load_for_app(&db.0, key, &identity.app_id);
+        assert_eq!(replay()?.unwrap().request, request);
+        for corrupt in [
+            json!({}),
+            json!({"com.example/key":[{"__proto__":true}]}),
+            json!({"com.example/key":"x".repeat(4096)}),
+        ] {
+            db.0.execute(
+                "UPDATE mcp_client_metadata SET metadata=?1 WHERE name=?2",
+                [corrupt.to_string().as_str(), key],
+            )?;
+            assert!(replay().is_err());
+        }
         Ok(())
     }
 

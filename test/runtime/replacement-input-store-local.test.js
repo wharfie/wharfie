@@ -89,6 +89,14 @@ async function withRoot(body) {
   }
 }
 
+function gate() {
+  let release = () => {};
+  const promise = new Promise((resolve) => {
+    release = () => resolve(undefined);
+  });
+  return { promise, release };
+}
+
 describe('local resident replacement input store', () => {
   it('durably publishes one immutable receipt and replays concurrent exact puts', async () => {
     await withRoot(async (outer) => {
@@ -115,7 +123,65 @@ describe('local resident replacement input store', () => {
     });
   });
 
-  it.each(['cleanup', 'replace destination', 'change during reread'])(
+  it('replays an exact put while the publisher unlinks its temporary file', async () => {
+    await withRoot(async (root) => {
+      const store = createLocalResidentReplacementInputStore({ path: root });
+      const expected = receipt();
+      const retained = store.getPath(expected.receiptId);
+      const published = gate();
+      const inspected = gate();
+      const open = fsp.open.bind(fsp);
+      let opens = 0;
+      let replayRead;
+      const opening = jest
+        .spyOn(fsp, 'open')
+        .mockImplementation(async (...args) => {
+          const handle = await open(...args);
+          if (args[0] !== retained) return handle;
+          if (++opens === 1) {
+            // Hold the winning put at readback until its peer has seen both names.
+            published.release();
+            await inspected.promise;
+          } else if (opens === 2) {
+            const stat = handle.stat.bind(handle);
+            replayRead = jest.spyOn(handle, 'read');
+            jest.spyOn(handle, 'stat').mockImplementationOnce(async () => {
+              const before = await stat({ bigint: true });
+              inspected.release();
+              await winner;
+              expect(before.nlink).toBe(2n);
+              expect((await stat({ bigint: true })).nlink).toBe(1n);
+              return before;
+            });
+          }
+          return handle;
+        });
+      // Release both gates on errors too, so failures cannot strand a peer.
+      const winner = store.put(expected).finally(published.release);
+      const replay = published.promise
+        .then(() => store.put(expected))
+        .finally(inspected.release);
+      try {
+        const success = { status: 'fulfilled', value: expected };
+        expect(await Promise.allSettled([winner, replay])).toEqual([
+          success,
+          success,
+        ]);
+        expect(opens).toBe(2);
+        expect(replayRead).toHaveBeenCalledTimes(2);
+      } finally {
+        opening.mockRestore();
+      }
+      await expect(store.read(expected.receiptId)).resolves.toEqual(expected);
+    });
+  });
+
+  it.each([
+    'cleanup',
+    'replace destination',
+    'change during reread',
+    'rewrite bytes',
+  ])(
     'requires a stable receipt on the same descriptor after a publication unlink: %s',
     async (action) => {
       await withRoot(async (root) => {
@@ -149,6 +215,10 @@ describe('local resident replacement input store', () => {
                 const after = await stat({ bigint: true });
                 if (action === 'change during reread') {
                   await fsp.chmod(retained, 0o400);
+                } else if (action === 'rewrite bytes') {
+                  const changed = await fsp.readFile(retained);
+                  changed[0] ^= 1;
+                  await fsp.writeFile(retained, changed);
                 }
                 return after;
               });
@@ -160,6 +230,10 @@ describe('local resident replacement input store', () => {
             await expect(reading).resolves.toEqual(expected);
             expect(opening).toHaveBeenCalledTimes(1);
             expect(read).toHaveBeenCalledTimes(2);
+          } else if (action === 'rewrite bytes') {
+            await expect(reading).rejects.toMatchObject({
+              reason: 'artifact bytes changed during publication',
+            });
           } else {
             await expect(reading).rejects.toBeInstanceOf(
               ResidentReplacementInputStoreIntegrityError,

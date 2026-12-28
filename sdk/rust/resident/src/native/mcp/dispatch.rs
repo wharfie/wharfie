@@ -9,7 +9,7 @@ use super::{
     schema::{Tool, reserved},
 };
 use crate::{
-    ledger::{self, Event, Ledger, Phase, Run, Step},
+    ledger::{self, Event, Ledger, McpCaller, Phase, Run, Step},
     transcript,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -65,6 +65,17 @@ fn success(value: Value) -> Value {
     result(reply)
 }
 
+fn activity_reply(tool: &Tool, outcome: Result<Event>) -> Value {
+    let message = match outcome {
+        Ok(Event::Completed { result, .. }) => return success(result),
+        Ok(Event::Failed { error, .. }) => error["code"]
+            .as_str()
+            .and_then(|code| tool.public_errors.get(code)),
+        _ => None,
+    };
+    failure(message.map_or("Activity failed.", String::as_str))
+}
+
 // Project a freshly committed start into the same schema-v1 receipt as
 // durable-operation-receipt.js. The Rust operator calls the key a run name.
 fn receipt(run: &Run) -> Result<Value> {
@@ -112,6 +123,9 @@ impl Session<'_> {
         if ledger::normalize_payload(&mut args).is_err() {
             return failure(INVALID);
         }
+        let Ok(caller) = tool.caller(name, params.get("_meta")) else {
+            return error(-32602, "Invalid or oversized caller metadata.");
+        };
         let mut nonce = [0; 16];
         if getrandom::fill(&mut nonce).is_err() {
             return failure("Could not allocate a call ID.");
@@ -125,10 +139,7 @@ impl Session<'_> {
                 if let Err(error) = tool.validator.validate(&args) {
                     return invalid_arguments(&error);
                 }
-                match invoke(self.host, name, id, args, &key, cancelled) {
-                    Ok(value) => success(value),
-                    Err(_) => failure("Activity failed."),
-                }
+                activity_reply(tool, invoke(self.host, &caller, id, args, &key, cancelled))
             }
             Target::Workflow(id) => {
                 let Ok(request) = self.host.manifest.workflow_request(
@@ -136,7 +147,7 @@ impl Session<'_> {
                     &key,
                     id,
                     args,
-                    Some(name.to_owned()),
+                    Some(caller),
                 ) else {
                     return failure(INVALID);
                 };
@@ -167,17 +178,17 @@ impl Session<'_> {
 
 fn invoke(
     host: &Native,
-    name: &str,
+    caller: &McpCaller,
     id: &str,
     args: Value,
     key: &str,
     cancelled: &AtomicBool,
-) -> Result<Value> {
+) -> Result<Event> {
     let start = json!({
         "protocol":"wharfie.activity", "protocolVersion":1, "type":"start",
         "revisionId":host.revision_id, "activityId":id, "runId":key,
         "invocationId":key, "attemptId":key, "fencingToken":key,
-        "caller":{"metadata":{"mcpTool":name}}, "input":args,
+        "caller":{"metadata":caller.metadata()}, "input":args,
     });
     let frame = encode(&start).context("oversized start")?;
     // Unlike durable attempts, these directories can be directly under a
@@ -227,16 +238,75 @@ fn invoke(
     )?;
     drop(guard);
     confirm_exit(Pid::from_child(&child), PATIENCE)?;
-    match transcript::outcome(&start, frames, &[])? {
-        Event::Completed { result, .. } => Ok(result),
-        _ => bail!("activity failed"),
-    }
+    activity_outcome(&start, frames)
+}
+
+fn activity_outcome(start: &Value, frames: Vec<Value>) -> Result<Event> {
+    // The ledger folds `protocol-failed` (including SDK panics) into Failed.
+    // Only an actual `failed` terminal in a valid transcript may select a message.
+    ensure!(
+        frames.last().is_some_and(|f| {
+            f["type"] == "completed" || (f["type"] == "failed" && f["error"].is_object())
+        }),
+        "unexpected activity terminal"
+    );
+    transcript::outcome(start, frames, &[])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Identity, native::manifest::Manifest};
+    use crate::{Identity, native::manifest::Manifest, native::mcp::Tools};
+
+    #[test]
+    fn only_a_verified_activity_failure_can_select_a_public_constant() -> Result<()> {
+        let plain = json!({"description":"Read","inputSchema":{"type":"object"},"activity":"a"});
+        let mut mapped = plain.clone();
+        mapped["publicErrors"] =
+            json!({"missing":"Build a snapshot.", "broad":"Narrow the query."});
+        let tools = Tools::try_from(json!({"tools":{"plain":plain,"lookup":mapped}}))?;
+        let tool = &tools.tools["lookup"];
+        let start = json!({"attemptId":"one","input":{"query":"private"}});
+        let failed = json!({
+            "protocol":"wharfie.activity","protocolVersion":1,"type":"failed",
+            "attemptId":"one","sequence":1,
+            "error":{"code":"missing","name":"Private","message":"/private/path","details":{"query":"private"}}
+        });
+        let reply = |tool, frames| activity_reply(tool, activity_outcome(&start, frames));
+        let generic = failure("Activity failed.");
+        assert_eq!(
+            reply(tool, vec![failed.clone()]),
+            failure("Build a snapshot.")
+        );
+        assert_eq!(reply(&tools.tools["plain"], vec![failed.clone()]), generic);
+        assert_eq!(
+            activity_reply(tool, Err(anyhow::anyhow!("/private/path crash"))),
+            generic
+        );
+        assert_eq!(reply(tool, vec![]), generic);
+        assert_eq!(reply(tool, vec![failed.clone(), failed.clone()]), generic);
+        for (field, value) in [
+            ("type", json!("protocol-failed")),
+            ("type", json!("cancelled")),
+            ("attemptId", json!("two")),
+            ("sequence", json!(2)),
+            ("error", json!(["missing", "Private", "private", {}])),
+            ("result", json!("private")),
+        ] {
+            let mut invalid = failed.clone();
+            invalid[field] = value;
+            assert_eq!(reply(tool, vec![invalid]), generic);
+        }
+        let mut other = failed;
+        other["error"]["code"] = json!("broad");
+        assert_eq!(
+            reply(tool, vec![other.clone()]),
+            failure("Narrow the query.")
+        );
+        other["error"]["code"] = json!("unknown");
+        assert_eq!(reply(tool, vec![other]), generic);
+        Ok(())
+    }
 
     #[test]
     fn a_workflow_can_start_at_a_wait_without_any_registered_activities() -> Result<()> {
@@ -263,7 +333,7 @@ mod tests {
                 &key,
                 "work",
                 json!({}),
-                Some("wait".into()),
+                Some(McpCaller::new("wait", json!({}))?),
             )?;
             let reply = receipt(&db.enqueue(&key, request.clone())?)?;
             assert_eq!(reply["cursor"]["disposition"], disposition);

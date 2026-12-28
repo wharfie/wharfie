@@ -1597,6 +1597,28 @@ Hetzner reads `HCLOUD_TOKEN` from the ambient process. Receipts and human
 output omit credentials. Use a dedicated Hetzner project for this preview
 because its token is project-wide.
 
+**Deployment lock upgrades.** Controllers built from this checkout take two
+kernel locks for the entire operation, keyed by the deployment instance ID
+across users and data roots in the same host network namespace:
+
+- v2 uses a Linux abstract socket, or loopback TCP port 16384–32767 on
+  macOS and Windows, below their default ephemeral ranges.
+- v1 still reserves the original loopback TCP port (49152–65535) for
+  compatibility with older packaged executables, including v0.0.17.
+
+Both are released on process exit. If either address is busy, inspect the
+reported endpoint and retry when it is free. An unrelated listener can still
+block this transition release, including on the old ephemeral port. A failed
+bind cannot identify the owner, and even a known unrelated listener could
+exit and let an older controller start mid-operation. There is no bypass.
+
+A future v2-only controller can run alongside these dual-lock controllers,
+**never alongside v1-only ones**. Before dropping the v1 bind, require a
+host-wide cutover: drain older commands and retire or fence every v1-only
+controller across all accounts, including retained executables used for
+recovery and automation. Upgrading the builder or waiting one release does
+not establish that condition. Until it can be guaranteed, keep both locks.
+
 Preview authenticates the same embedded desired state but never prepares the
 data root, takes the operation lock, generates deployment secrets, or calls a
 provider mutation. It performs only AWS identity/describe or Hetzner list

@@ -20,7 +20,7 @@ use crate::{
     triggers::Triggers,
     warning,
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use guard::{Guard, Lease};
 use manifest::Manifest;
 use program::{FileId, Program, confirm_exit, limit, supervise};
@@ -67,10 +67,7 @@ pub fn run(app: App, manifest: &str) -> ExitCode {
         return app.run();
     }
     let result = args
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|arg| anyhow!("expected UTF-8, not {arg:?}"))
-        })
+        .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
         .collect::<Result<Vec<_>>>()
         .and_then(|args| {
             let host = Native::open(&app, manifest)?;
@@ -232,6 +229,10 @@ impl Host for Native {
 
     fn triggers(&self) -> Result<Triggers> {
         self.manifest.triggers(&self.revision_id)
+    }
+
+    fn backup_sqlite(&self) -> &[String] {
+        self.manifest.backup_sqlite()
     }
 
     fn evidence(&self, path: &Path) -> Result<Value> {
