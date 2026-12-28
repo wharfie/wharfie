@@ -1121,6 +1121,105 @@ describe('AWS single-node instance evidence', () => {
     expect(describeInstances).toHaveBeenCalledTimes(2);
   });
 
+  describe('terminal network evidence', () => {
+    const secondary = {
+      NetworkInterfaceId: 'eni-1123456789abcdef0',
+      Association: { PublicIp: '203.0.113.41' },
+      Attachment: {
+        DeviceIndex: 1,
+        NetworkCardIndex: 0,
+        DeleteOnTermination: false,
+        Status: 'attached',
+      },
+    };
+
+    /** @param {Record<string, any>} token @param {Record<string, any>} id */
+    function inspectPair(token, id) {
+      const describeInstances = jest.fn(async () => ({
+        Reservations: [reservation(id)],
+      }));
+      describeInstances.mockResolvedValueOnce({
+        Reservations: [reservation(token)],
+      });
+      return inspectAwsSingleNodeInstance(
+        instanceInput(makeEvidenceApi({ describeInstances }), INSTANCE_ID),
+      );
+    }
+
+    it.each(['shutting-down', 'terminated'])(
+      'accepts a retained secondary listed first on the %s ID read',
+      async (Name) => {
+        const [primary] = instance().NetworkInterfaces;
+        await expect(
+          inspectPair(
+            { State: { Name }, NetworkInterfaces: [primary, secondary] },
+            { State: { Name }, NetworkInterfaces: [secondary, primary] },
+          ),
+        ).resolves.toMatchObject({
+          status: 'terminal',
+          instanceState: Name,
+          ownershipStatus: 'owned',
+          specStatus: 'conflict',
+        });
+      },
+    );
+
+    it('keeps a running to shutting-down pair transient with the secondary first', async () => {
+      const NetworkInterfaces = [secondary, ...instance().NetworkInterfaces];
+      await expect(
+        inspectPair(
+          { NetworkInterfaces },
+          { State: { Name: 'shutting-down' }, NetworkInterfaces },
+        ),
+      ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceTransientError);
+    });
+
+    it.each(['changed ID', 'changed IP', 'two primaries'])(
+      'rejects contradictory shutdown evidence: %s',
+      async (kind) => {
+        const [primary] = instance().NetworkInterfaces;
+        const other = clone(primary);
+        delete other.Attachment.NetworkCardIndex;
+        if (kind === 'changed IP') other.Association.PublicIp = '203.0.113.42';
+        else other.NetworkInterfaceId = 'eni-2123456789abcdef0';
+        const State = { Name: 'shutting-down' };
+        await expect(
+          inspectPair(
+            { State },
+            {
+              State,
+              PublicIpAddress: undefined,
+              NetworkInterfaces: [
+                kind === 'two primaries' ? primary : secondary,
+                other,
+              ],
+            },
+          ),
+        ).rejects.toBeInstanceOf(AwsSingleNodeEvidenceConflictError);
+      },
+    );
+
+    it.each([
+      ['a retained secondary', secondary.Attachment],
+      ['device zero on another card', { DeviceIndex: 0, NetworkCardIndex: 1 }],
+      ['an interface without attachment details', undefined],
+    ])(
+      'never takes the endpoint from %s after the primary disappears',
+      async (_, Attachment) => {
+        const stripped = {
+          State: { Name: 'terminated' },
+          PublicIpAddress: undefined,
+        };
+        await expect(
+          inspectPair(
+            { ...stripped, NetworkInterfaces: [{ ...secondary, Attachment }] },
+            { ...stripped, NetworkInterfaces: undefined },
+          ),
+        ).resolves.toMatchObject({ status: 'terminal', publicIpv4: null });
+      },
+    );
+  });
+
   it.each(['address', 'interface', 'pending transition'])(
     'fails closed on contradictory network %s evidence',
     async (kind) => {

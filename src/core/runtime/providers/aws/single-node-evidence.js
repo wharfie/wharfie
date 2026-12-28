@@ -995,6 +995,33 @@ function livePrimaryInterface(instance) {
 }
 
 /**
+ * EC2 can strip the primary during shutdown while a secondary is still
+ * visible. Only an explicit primary slot supplies identity or IP evidence.
+ * @param {Record<string, any>} instance
+ * @returns {Record<string, any>|undefined}
+ */
+function terminalPrimaryInterface(instance) {
+  const interfaces = instance.NetworkInterfaces;
+  if (interfaces === undefined || interfaces === null) return undefined;
+  if (!Array.isArray(interfaces))
+    throw new AwsSingleNodeEvidenceConflictError();
+  let primary;
+  for (const network of interfaces) {
+    const attachment = network?.Attachment;
+    if (
+      attachment?.DeviceIndex !== 0 ||
+      (attachment.NetworkCardIndex !== undefined &&
+        attachment.NetworkCardIndex !== 0)
+    ) {
+      continue;
+    }
+    if (primary) throw new AwsSingleNodeEvidenceConflictError();
+    primary = network;
+  }
+  return primary;
+}
+
+/**
  * @param {Record<string, any>} instance
  * @param {Readonly<Record<string, any>>} spec
  * @param {string} securityGroupId
@@ -1018,7 +1045,9 @@ function inspectPrimaryNetworkInterface(
   if (instance.NetworkInterfaces.length !== 1) {
     return { conflict: true, incomplete: false, publicIpv4: null };
   }
-  const networkInterface = instance.NetworkInterfaces[0];
+  const networkInterface = terminal
+    ? terminalPrimaryInterface(instance)
+    : instance.NetworkInterfaces[0];
   if (
     !isPlainObject(networkInterface) ||
     !isProviderId(
@@ -1304,7 +1333,7 @@ async function inspectInstanceInternal(
       // Validate each projection before a later page or filter can fail.
       // Never select one of two different SSH endpoints.
       const primary = TERMINAL_INSTANCE_STATES.has(instance.State?.Name)
-        ? instance.NetworkInterfaces?.[0]
+        ? terminalPrimaryInterface(instance)
         : livePrimaryInterface(instance);
       for (const address of [
         instance.PublicIpAddress,
@@ -1313,10 +1342,9 @@ async function inspectInstanceInternal(
         if (typeof address === 'string' && isIPv4(address))
           publicAddresses.add(address);
       }
-      if (
-        isProviderId(primary?.NetworkInterfaceId, NETWORK_INTERFACE_ID_PATTERN)
-      )
-        interfaceIds.add(primary.NetworkInterfaceId);
+      const primaryId = primary?.NetworkInterfaceId;
+      if (isProviderId(primaryId, NETWORK_INTERFACE_ID_PATTERN))
+        interfaceIds.add(primaryId);
       if (publicAddresses.size > 1 || interfaceIds.size > 1)
         throw new AwsSingleNodeEvidenceConflictError();
       // A later page, filter or attribute may fail. Only a checked launch
