@@ -408,6 +408,14 @@ impl Context {
         &self.metadata
     }
 
+    /// Untrusted client values selected by a Rust MCP tool's `callerMetadata`
+    /// declaration, if any. The client chooses these values; they do not
+    /// authenticate the caller. The resident sets `mcpTool` separately in
+    /// [`Self::caller_metadata`].
+    pub fn mcp_client_metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.get("mcpClient")?.as_object()
+    }
+
     /// Check for a cancellation or an expired deadline without waiting.
     ///
     /// A host sends a cancellation only before the deadline, so one that has

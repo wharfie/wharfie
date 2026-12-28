@@ -1,6 +1,8 @@
 //! One independent, offline JSON Schema resource per public tool. Like
 //! mcp-input-schema.js, index only schema positions, never annotation data.
 use super::super::triggers::present;
+use crate::ledger::McpCaller;
+pub(super) use crate::ledger::mcp::reserved;
 use anyhow::{Context, Result, bail, ensure};
 use jsonschema::Validator;
 use percent_encoding::percent_decode_str;
@@ -19,6 +21,27 @@ pub(crate) struct Tool {
     pub target: Target,
     pub public: Value,
     pub validator: Validator,
+    pub public_errors: BTreeMap<String, String>,
+    caller_metadata: Vec<String>,
+}
+
+impl Tool {
+    // Only project application keys. Protocol metadata belongs to the wire
+    // layer and must never become part of a workflow's retained caller.
+    pub(super) fn caller(&self, name: &str, meta: Option<&Value>) -> Result<McpCaller> {
+        let mut selected = json!({});
+        if !self.caller_metadata.is_empty()
+            && let Some(meta) = meta
+        {
+            let fields = meta.as_object().context("expected metadata object")?;
+            for key in &self.caller_metadata {
+                if let Some(value) = fields.get(key) {
+                    selected[key] = value.clone();
+                }
+            }
+        }
+        McpCaller::new(name, selected)
+    }
 }
 
 pub(crate) enum Target {
@@ -35,6 +58,30 @@ struct Declaration {
     activity: Option<String>,
     #[serde(default, deserialize_with = "present")]
     workflow: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    public_errors: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    caller_metadata: Vec<String>,
+}
+
+fn client_key(key: &str) -> bool {
+    let Some((prefix, name)) = key.split_once('/') else {
+        return false;
+    };
+    key.len() <= 128
+        && prefix.split('.').all(|part| {
+            !part.is_empty()
+                && !part.eq_ignore_ascii_case("mcp")
+                && !part.eq_ignore_ascii_case("modelcontextprotocol")
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !name.is_empty()
+        && name != "__proto__"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !secret_name(name)
+        && !secret_name(key)
 }
 
 impl TryFrom<Value> for Tools {
@@ -52,16 +99,30 @@ impl TryFrom<Value> for Tools {
         );
         ensure!(encode(&value).is_some(), "mcp exceeds 1 MiB");
         ensure!(!reserved(&value), "reserved __proto__ in MCP declaration");
-        check_public(&value)?;
         let mut tools = BTreeMap::new();
         for (name, raw) in declarations {
-            ensure!(logical_id(name) && raw.is_object(), "invalid MCP tool");
+            ensure!(logical_id(name), "invalid MCP tool");
+            ensure!(!secret_name(name), "secret-like MCP field");
+            for (field, value) in raw.as_object().context("invalid MCP tool")? {
+                ensure!(!secret_name(field), "secret-like MCP field");
+                // Codes such as `token-expired` are private identifiers.
+                // Only messages are public. Keep checking all schema keys.
+                if field == "publicErrors"
+                    && let Value::Object(messages) = value
+                {
+                    messages.values().try_for_each(check_public)?;
+                } else {
+                    check_public(value)?;
+                }
+            }
             let declaration: Declaration = serde_json::from_value(raw.clone())?;
             let Declaration {
                 description,
                 input_schema,
                 activity,
                 workflow,
+                public_errors,
+                caller_metadata,
             } = declaration;
             ensure!(
                 !description.is_empty() && description.trim() == description,
@@ -72,6 +133,26 @@ impl TryFrom<Value> for Tools {
                 (None, Some(id)) if logical_id(&id) => Target::Workflow(id),
                 _ => bail!("tool {name}: expected exactly one activity or workflow"),
             };
+            if let Some(messages) = &public_errors {
+                ensure!(
+                    matches!(target, Target::Activity(_))
+                        && (1..=32).contains(&messages.len())
+                        && messages.iter().all(|(code, message)| {
+                            logical_id(code)
+                                && (1..=512).contains(&message.len())
+                                && message.trim() == message
+                                && !message.contains(char::is_control)
+                        }),
+                    "tool {name}: expected 1 to 32 publicErrors with constant messages on an activity"
+                );
+            }
+            ensure!(
+                caller_metadata.len() <= McpCaller::MAX_KEYS
+                    && caller_metadata.iter().all(|key| client_key(key))
+                    && caller_metadata.iter().collect::<BTreeSet<_>>().len()
+                        == caller_metadata.len(),
+                "tool {name}: expected at most 16 distinct application keys in callerMetadata"
+            );
             let validator =
                 compile(&input_schema).map_err(|error| anyhow::anyhow!("tool {name}: {error}"))?;
             let public =
@@ -82,18 +163,12 @@ impl TryFrom<Value> for Tools {
                     target,
                     public,
                     validator,
+                    public_errors: public_errors.unwrap_or_default(),
+                    caller_metadata,
                 },
             );
         }
         Ok(Self { tools })
-    }
-}
-
-pub(super) fn reserved(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map.contains_key("__proto__") || map.values().any(reserved),
-        Value::Array(items) => items.iter().any(reserved),
-        _ => false,
     }
 }
 
@@ -314,6 +389,119 @@ fn compile(schema: &Value) -> Result<Validator> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_policy_is_checked_before_discovery() {
+        let parse = |policy: Value| {
+            let mut tool = json!({"description":"Read", "inputSchema":{"type":"object"}});
+            tool.as_object_mut()
+                .unwrap()
+                .extend(policy.as_object().unwrap().clone());
+            Tools::try_from(json!({"tools":{"read":tool}}))
+        };
+        for errors in [
+            Value::Null,
+            json!({}),
+            json!({"Bad code":"Retry."}),
+            json!({"bad":false}),
+            json!({"bad":" "}),
+            json!({"bad":"\nRetry."}),
+            json!({"bad":"a\u{1b}b"}),
+            json!({"bad":"é".repeat(257)}),
+            json!({"bad":"Bearer sentinel"}),
+            json!(
+                (0..33)
+                    .map(|i| (format!("e{i}"), "Retry."))
+                    .collect::<BTreeMap<_, _>>()
+            ),
+        ] {
+            assert!(parse(json!({"activity":"a","publicErrors":errors})).is_err());
+        }
+        assert!(parse(json!({"workflow":"w","publicErrors":{"bad":"Retry."}})).is_err());
+        let policy = json!({"activity":"a","publicErrors":{"token-expired":"Sign in again."}});
+        let parsed = parse(policy).unwrap();
+        assert_eq!(
+            parsed.tools["read"].public,
+            json!({"name":"read","description":"Read","inputSchema":{"type":"object"}})
+        );
+        assert!(
+            parse(json!({"activity":"a","publicErrors":{"token-expired":"Bearer sentinel"}}))
+                .is_err()
+        );
+        assert!(
+            parse(json!({"activity":"a","inputSchema":{
+                "type":"object","properties":{"publicErrors":{"properties":{"token":{}}}}
+            }}))
+            .is_err()
+        );
+        for keys in [
+            Value::Null,
+            json!("com.example/tenant"),
+            json!(["com.example/tenant", "com.example/tenant"]),
+            json!(["com.example/*"]),
+            json!(["com.example/apiKey"]),
+            json!(["com.example/__proto__"]),
+            json!(["mcpTool"]),
+            json!(["progressToken"]),
+            json!(["io.modelcontextprotocol/protocolVersion"]),
+            json!(["mcp.dev/version"]),
+            json!([format!("com.example/{}", "a".repeat(128))]),
+            json!(
+                (0..17)
+                    .map(|i| format!("com.example/key{i}"))
+                    .collect::<Vec<_>>()
+            ),
+        ] {
+            assert!(parse(json!({"activity":"a","callerMetadata":keys})).is_err());
+        }
+    }
+
+    #[test]
+    fn metadata_is_an_exact_per_tool_projection_with_an_encoded_limit() -> Result<()> {
+        let plain = json!({"description":"Read","inputSchema":{"type":"object"},"activity":"a"});
+        let mut selected = plain.clone();
+        selected["callerMetadata"] = json!(["ai.opencode/sessionID", "com.example/tenant"]);
+        let tools = Tools::try_from(json!({"tools":{"plain":plain,"selected":selected}}))?;
+        let tool = &tools.tools["selected"];
+        let meta = json!({
+            "mcpTool":"forged", "mcpClient":{"injected":true}, "progressToken":"ignored",
+            "ai.opencode/sessionID":"ses_example", "ai.opencode/sessionId":"other",
+            "com.example/tenant":{"ids":[1.0, true]}, "com.example/other":"x".repeat(5000)
+        });
+        assert_eq!(
+            tool.caller("selected", Some(&meta))?.metadata(),
+            json!({"mcpTool":"selected","mcpClient":{
+                "ai.opencode/sessionID":"ses_example", "com.example/tenant":{"ids":[1, true]}
+            }})
+        );
+        assert_eq!(
+            tools.tools["plain"]
+                .caller("plain", Some(&meta))?
+                .metadata(),
+            json!({"mcpTool":"plain"})
+        );
+        for missing in [None, Some(&json!({"mcpTool":"forged"}))] {
+            assert_eq!(
+                tool.caller("selected", missing)?.metadata(),
+                json!({"mcpTool":"selected"})
+            );
+        }
+        let mut nested = json!(true);
+        for _ in 0..64 {
+            nested = json!([nested]);
+        }
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!({"com.example/tenant":[{"__proto__":true}]}),
+            json!({"com.example/tenant":nested}),
+            json!({"com.example/tenant":"\n".repeat(2048)}),
+            json!({"ai.opencode/sessionID":"a".repeat(2048),"com.example/tenant":"b".repeat(2048)}),
+        ] {
+            assert!(tool.caller("selected", Some(&bad)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_recursion_descends_and_each_tool_owns_its_references() -> Result<()> {

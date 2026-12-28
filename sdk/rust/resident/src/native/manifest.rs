@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Triggers,
-    ledger::{Binding, MAX_DELAY_MS, Request, Step, normalize_payload},
+    ledger::{Binding, MAX_DELAY_MS, McpCaller, Request, Step, normalize_payload},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -233,7 +233,7 @@ impl Manifest {
         name: &str,
         workflow_id: &str,
         input: Value,
-        mcp_tool: Option<String>,
+        mcp_caller: Option<McpCaller>,
     ) -> Result<Request> {
         let workflow = self.document.workflows.get(workflow_id);
         let workflow = workflow.with_context(|| format!("unknown workflow {workflow_id}"))?;
@@ -280,7 +280,7 @@ impl Manifest {
         });
         let steps = steps.collect();
         let workflow = Some((workflow_id.to_owned(), plan_id));
-        self.request(revision_id, workflow, run_id, input, steps, mcp_tool)
+        self.request(revision_id, workflow, run_id, input, steps, mcp_caller)
     }
 
     pub fn start_activity(
@@ -311,7 +311,7 @@ impl Manifest {
         run_id: String,
         input: Value,
         steps: Vec<Step>,
-        mcp_tool: Option<String>,
+        mcp_caller: Option<McpCaller>,
     ) -> Result<Request> {
         let (workflow_id, plan_id) = workflow.unzip();
         let request = Request {
@@ -321,7 +321,7 @@ impl Manifest {
             workflow_id,
             plan_id,
             run_id,
-            mcp_tool,
+            mcp_caller,
             input,
             steps,
         };
@@ -889,17 +889,20 @@ mod tests {
         assert!(start(largest).is_ok());
         assert!(start(largest + 1).is_err());
         #[cfg(feature = "mcp")]
-        assert!(
-            manifest
-                .workflow_request(
+        {
+            let mcp = |length: usize, client| {
+                manifest.workflow_request(
                     "wrv1_",
                     "n",
                     "work",
-                    json!("x".repeat(largest)),
-                    Some("tool".into())
+                    json!("x".repeat(length)),
+                    Some(McpCaller::new("tool", client)?),
                 )
-                .is_err()
-        );
+            };
+            assert!(mcp(largest, json!({})).is_err());
+            assert!(mcp(largest - 100, json!({})).is_ok());
+            assert!(mcp(largest - 100, json!({"com.example/key":"x".repeat(100)})).is_err());
+        }
         Ok(())
     }
 }
