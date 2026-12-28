@@ -1,6 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
+import { channel } from 'node:diagnostics_channel';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ import {
 import { createReplicatedExecutionPayloadStore } from '../../src/core/lib/payload-store/replicated.js';
 import {
   ApplicationStateStoreRetiredError,
+  createApplicationStateActivationRecord,
   createApplicationStateBusinessKey,
   createApplicationStateTable,
 } from '../../src/core/lib/db/tables/application-state.js';
@@ -28,6 +30,7 @@ import {
   createCoordinatorAuthorityToken,
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
 import { createCoordinatorQuiescenceBarrier } from '../../src/core/lib/db/tables/coordinator-quiescence-barrier.js';
+import { getLmdbModule } from '../../src/core/lib/lmdb-module.js';
 import {
   ApplicationStateSnapshotIntegrityError,
   ApplicationStateSnapshotNotFoundError,
@@ -480,7 +483,8 @@ function intent(label) {
   });
 }
 
-async function createHarness() {
+/** @param {number} [pageSize] */
+async function createHarness(pageSize) {
   const root = await fsp.mkdtemp(
     join(tmpdir(), 'wharfie-application-state-snapshot-lmdb-'),
   );
@@ -543,6 +547,11 @@ async function createHarness() {
     ...sourceConfiguration,
     storePath: replacementPath,
   });
+  if (pageSize) {
+    await getLmdbModule()
+      .open({ path: join(sourcePath, 'lmdb'), pageSize })
+      .close();
+  }
   const source = await openApplicationStateDB({
     configuration: sourceConfiguration,
   });
@@ -738,6 +747,107 @@ async function expectSeed(configuration, authority) {
   } finally {
     await access.close();
   }
+}
+
+/** @param {string} dataPath @param {() => Promise<void>} afterRead */
+function interceptSnapshotRead(dataPath, afterRead) {
+  const open = fsp.open.bind(fsp);
+  const opening = jest
+    .spyOn(fsp, 'open')
+    .mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === dataPath && args[1] === 'r') {
+        opening.mockRestore();
+        const stat = handle.stat.bind(handle);
+        // Hold the second fstat, after all the pinned bytes have been read.
+        jest
+          .spyOn(handle, 'stat')
+          .mockImplementationOnce(() => stat())
+          .mockImplementationOnce(async () => {
+            await afterRead();
+            return await stat();
+          });
+      }
+      return handle;
+    });
+  return opening;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof createHarness>>} harness
+ * @param {Readonly<Record<string, any>>} transport
+ * @param {ReturnType<typeof deferred>[]} [gates]
+ * @param {(phase: string, index: number) => Promise<void>} [pause]
+ * @param {Error} [peerFailure]
+ */
+async function expectExactHydrations(
+  harness,
+  transport,
+  gates = [],
+  pause,
+  peerFailure,
+) {
+  const authority = await harness.takeover();
+  harness.providerRead.mockClear();
+  /** @type {string[]} */
+  const phases = [];
+  const attempts = [0, 1].map((index) =>
+    transportApplicationStateSnapshot({
+      ...hydrationRecoveryInput(harness, transport, authority),
+      history: transport.snapshot.checkpoint.history,
+      distribution: harness.distribution,
+      observePhase: (phase) => {
+        phases.push(phase);
+        return pause?.(phase, index);
+      },
+    }).catch((error) => {
+      if (peerFailure && error === peerFailure) return peerFailure;
+      throw error;
+    }),
+  );
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timeout;
+  /** @type {Promise<never>} */
+  const deadline = new Promise((_resolve, reject) => {
+    timeout = setTimeout(
+      () => reject(new Error(`Hydration stalled: ${phases.join(', ')}`)),
+      20_000,
+    );
+  });
+  try {
+    const [first, second] = await Promise.race([
+      Promise.all(attempts),
+      deadline,
+    ]);
+    if (peerFailure) {
+      expect([first, second]).toContain(peerFailure);
+      expect(first === peerFailure ? second : first).toMatchObject({
+        status: 'HYDRATED',
+      });
+    } else {
+      expect(first).toMatchObject({ status: 'HYDRATED' });
+      expect(second).toEqual(first);
+    }
+  } finally {
+    clearTimeout(timeout);
+    for (const gate of gates) gate.resolve();
+    await Promise.allSettled(attempts);
+  }
+  const replicaId = (
+    await fsp.readFile(join(harness.replacementPath, REPLICA_ID_FILE), 'utf8')
+  ).trim();
+  await expect(
+    createApplicationStateSnapshotControlStore({
+      db: harness.controlDb,
+      tableName: CONTROL_TABLE,
+    }).getActivationClaim({ transferId: harness.transferId }),
+  ).resolves.toMatchObject({
+    replicaId,
+    transportStatus: 'HYDRATED',
+    transport,
+  });
+  await expectSeed(harness.replacementConfiguration, authority);
+  return phases;
 }
 
 describe('LMDB application-state snapshot transport', () => {
@@ -4659,28 +4769,235 @@ describe('LMDB application-state snapshot transport', () => {
 
   test('concurrent exact hydration retries converge on one physical activation', async () => {
     const harness = await createHarness();
+    const phases = await expectExactHydrations(
+      harness,
+      await harness.publish(),
+    );
+    expect(
+      phases.filter((phase) => phase === 'hydration-committed'),
+    ).toHaveLength(1);
+  }, 45_000);
+
+  test.each(['commits', 'cleans up'])(
+    'concurrent exact hydration waits while the peer that created the directory %s',
+    async (outcome) => {
+      const harness = await createHarness();
+      const transport = await harness.publish();
+      const root = join(harness.replacementPath, 'lmdb');
+      const claim = join(harness.replacementPath, HYDRATION_CLAIM_FILE);
+      const checking = deferred();
+      const created = deferred();
+      const claimed = deferred();
+      const adopted = deferred();
+      const interruption =
+        outcome === 'cleans up'
+          ? new Error('peer failed after mkdir')
+          : undefined;
+      let firstTarget = true;
+      let rootChecks = 0;
+      const lstat = fsp.lstat.bind(fsp);
+      const stat = jest
+        .spyOn(fsp, 'lstat')
+        .mockImplementation(async (...args) => {
+          // The retry finds the root between the owner's mkdir and data.mdb link.
+          if (args[0] === root && ++rootChecks === 2) {
+            checking.resolve();
+            await created.promise;
+          }
+          const result = await lstat(...args);
+          if (args[0] === claim) claimed.resolve();
+          return result;
+        });
+      try {
+        await expectExactHydrations(
+          harness,
+          transport,
+          [checking, created, claimed, adopted],
+          async (phase) => {
+            if (phase === 'hydration-staged') await checking.promise;
+            if (phase === 'hydration-target-created' && firstTarget) {
+              firstTarget = false;
+              created.resolve();
+              await claimed.promise;
+              if (interruption) throw interruption;
+            }
+            if (!interruption && phase === 'hydration-committed')
+              await adopted.promise;
+            if (phase === 'destination-adopted') adopted.resolve();
+          },
+          interruption,
+        );
+        expect(harness.providerRead).toHaveBeenCalledTimes(
+          interruption ? 2 : 1,
+        );
+        await expect(readOptionalFile(claim)).resolves.toBeNull();
+      } finally {
+        stat.mockRestore();
+      }
+    },
+    45_000,
+  );
+
+  test('concurrent exact hydration verifies a target that grows during adoption', async () => {
+    // With 4 KiB pages this fixture needs another page to activate, even on
+    // hosts whose default page size leaves enough space to reuse existing pages.
+    const harness = await createHarness(4096);
     const transport = await harness.publish();
-    const replacementAuthority = await harness.takeover();
-    const input = {
-      configuration: harness.replacementConfiguration,
-      controlContext: harness.controlContext,
-      transport,
-      history: transport.snapshot.checkpoint.history,
-      closedBarrier: harness.currentBarrier,
-      coordinatorAuthority: replacementAuthority,
-      distribution: harness.distribution,
+    const dataPath = join(harness.replacementPath, 'lmdb', 'data.mdb');
+    const staged = deferred();
+    const reading = deferred();
+    const adopted = deferred();
+    const probing = deferred();
+    const opening = interceptSnapshotRead(dataPath, async () => {
+      reading.resolve();
+      await adopted.promise;
+      expect((await fsp.stat(dataPath)).size).toBeGreaterThan(
+        transport.snapshot.size,
+      );
+    });
+    const children = channel('child_process');
+    let probes = 0;
+    /** @param {unknown} message */
+    const observeChild = (message) => {
+      const child =
+        /** @type {{ process: import('node:child_process').ChildProcess }} */ (
+          message
+        ).process;
+      child.once('spawn', () => {
+        if (
+          child.spawnargs.includes('--wharfie-application-state-target-probe')
+        ) {
+          probes += 1;
+          probing.resolve();
+        }
+      });
     };
-    await expect(
-      Promise.all([
-        transportApplicationStateSnapshot(input),
-        transportApplicationStateSnapshot(input),
-      ]),
-    ).resolves.toEqual([
-      expect.objectContaining({ status: 'HYDRATED' }),
-      expect.objectContaining({ status: 'HYDRATED' }),
-    ]);
-    await expectSeed(harness.replacementConfiguration, replacementAuthority);
-  });
+    children.subscribe(observeChild);
+    try {
+      const phases = await expectExactHydrations(
+        harness,
+        transport,
+        [staged, reading, adopted, probing],
+        async (phase, index) => {
+          if (phase === 'hydration-staged') {
+            if (index === 0) {
+              await staged.promise;
+            } else {
+              staged.resolve();
+              await reading.promise;
+            }
+          }
+          // Keep the writer open until the other restore starts its isolated probe.
+          if (phase === 'destination-adopted') {
+            adopted.resolve();
+            await probing.promise;
+          }
+        },
+      );
+      // Both verify ACTIVE after adoption. The stale prefix needs a probe too.
+      expect(probes).toBe(3);
+      expect(harness.providerRead).toHaveBeenCalledTimes(2);
+      expect(
+        phases.filter((phase) => phase === 'destination-adopted'),
+      ).toHaveLength(1);
+    } finally {
+      children.unsubscribe(observeChild);
+      opening.mockRestore();
+    }
+  }, 45_000);
+
+  test.each([
+    { claimed: false, priorGrowth: false },
+    { claimed: true, priorGrowth: false },
+    { claimed: true, priorGrowth: true },
+  ])(
+    'rejects a foreign append after the last sealed read (claim and intent: $claimed, prior growth: $priorGrowth)',
+    async ({ claimed, priorGrowth }) => {
+      const harness = await createHarness(4096);
+      const transport = await harness.publish();
+      const authority = await harness.takeover();
+      const { snapshotId } = transport.snapshot;
+      const root = join(harness.replacementPath, 'lmdb');
+      const dataPath = join(root, 'data.mdb');
+      const page = Buffer.alloc(4096, 0xa5);
+      const control = createApplicationStateSnapshotControlStore({
+        db: harness.controlDb,
+        tableName: CONTROL_TABLE,
+      });
+      /** @type {Readonly<Record<string, any>> | null} */
+      let originalClaim = null;
+      const opening = interceptSnapshotRead(dataPath, async () => {
+        if (claimed) {
+          // Even the exact central winner and its intent cannot stand in
+          // for an actual adoption transaction in the sealed database.
+          const replicaId = (
+            await fsp.readFile(
+              join(harness.replacementPath, REPLICA_ID_FILE),
+              'utf8',
+            )
+          ).trim();
+          originalClaim = (
+            await control.claimActivation({
+              transport,
+              replacementAuthority: authority,
+              replacementBarrier: harness.currentBarrier,
+              replicaId,
+              transportStatus: 'HYDRATED',
+            })
+          ).claim;
+          const intent = createApplicationStateActivationRecord({
+            storeId: harness.destination.configuration.storeId,
+            namespace: APP_ID,
+            transferId: harness.transferId,
+            snapshotId,
+            distributionId: transport.distribution.distributionId,
+            replicaId,
+            transportStatus: 'HYDRATED',
+            authority,
+          });
+          await fsp.writeFile(
+            join(
+              root,
+              `.wharfie-application-state-snapshot-activation-intent-${snapshotId}`,
+            ),
+            JSON.stringify(intent),
+          );
+        }
+        await fsp.appendFile(dataPath, page);
+      });
+      harness.providerRead.mockClear();
+      try {
+        await expect(
+          transportApplicationStateSnapshot({
+            ...hydrationRecoveryInput(harness, transport, authority),
+            history: transport.snapshot.checkpoint.history,
+            distribution: harness.distribution,
+            observePhase: async (phase) => {
+              if (priorGrowth && phase === 'hydration-committed') {
+                await fsp.appendFile(dataPath, page);
+              }
+            },
+          }),
+        ).rejects.toMatchObject({
+          reason: `isolated LMDB target inspection failed (1): ${claimed ? 'retirement' : 'activation intent'}`,
+        });
+      } finally {
+        opening.mockRestore();
+      }
+      expect(harness.providerRead).toHaveBeenCalledTimes(1);
+      await expect(fsp.readFile(dataPath)).resolves.toEqual(
+        Buffer.concat([
+          harness.artifacts.get(snapshotId),
+          ...(priorGrowth ? [page] : []),
+          page,
+        ]),
+      );
+      await expect(
+        control.getActivationClaim({ transferId: harness.transferId }),
+      ).resolves.toEqual(originalClaim);
+    },
+    25_000,
+  );
 
   test('a concurrent two-replica activation race adopts only the central winner', async () => {
     const harness = await createHarness();
