@@ -1260,6 +1260,13 @@ mod tests {
         assert!(error.to_string().contains("pruned"), "{error}");
         let mut worker = Worker::login(&restored, &app, ONE + 2 * HOUR, "first")?;
         assert!(matches!(deliver(&mut worker)?, Delivered::Started(_)));
+        let changed = app.prepare(&hook, Start::Workflow("work".into(), json!(2)))?;
+        assert!(matches!(
+            worker
+                .db
+                .deliver(worker.epoch, "hook", &hook, changed, ONE)?,
+            Delivered::Conflict
+        ));
         // Each handoff makes the last decided minute the new boundary.
         let mut status = status;
         status["schedules"][0]["activationBoundary"] = json!(ONE + 2 * HOUR);

@@ -212,6 +212,7 @@ fn prune_requires_one_explicit_positive_age() {
         "--older-than -1d",
         "--older-than 1d --older-than 2d",
         "--older-than 1d --dry-run --dry-run",
+        "--older-than 1d --json --json",
         "--older-than 18446744073709551615d",
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");

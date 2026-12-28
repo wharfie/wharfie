@@ -275,7 +275,10 @@ fn prune_keeps_the_last_attempt_even_after_removal() -> Result<()> {
         let (mut session, _) = claim(&mut db, epoch)?;
         db.commit(&mut session, failed(), now)?;
     }
+    assert_eq!(db.prune(100, true)?["eligible"], 1);
+    assert!(db.prune(100, false).is_err());
     db.drain(epoch)?;
+    assert!(db.prune(100, false).is_err());
     db.release_worker(epoch)?;
     assert_eq!(db.prune(100, false)?["removed"], 1);
     assert_eq!(jobs.status()?.due_at_unix_ms, Some(21));
@@ -407,6 +410,9 @@ fn takeover_retries_one_interrupted_read_then_stops_at_the_attempt_limit() -> Re
     db.commit(&mut second, failed(), due + 10)?;
     db.drain(next)?;
     db.release_worker(next)?;
+    // The retired read is no longer the last attempt, but its audit stays.
+    assert_eq!(db.prune(u64::MAX, false)?["removed"], 0);
+    assert!(load_for_app(&db.0, stale.run.name(), "jobs")?.is_some());
     drop(db);
     let mut db = jobs.ledger()?;
     let epoch = db.acquire_worker(None)?;

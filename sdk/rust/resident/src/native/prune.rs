@@ -1,7 +1,7 @@
 //! Native commits normally unlink their own transcript. A crash between
 //! commit and unlink, or reconciliation, can leave a duplicate behind.
 use super::{ids, read_frames, transcript, transcript_name};
-use crate::ledger::{Run, Step};
+use crate::ledger::{Phase, Run, Step};
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{AtFlags, FlockOperation, Mode, OFlags, flock, fstat, open, openat, statat, unlinkat},
@@ -11,10 +11,13 @@ use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
 
 struct Transcript {
     name: String,
+    activity: String,
+    invocation_id: String,
     attempt_id: String,
     fence: String,
     run_id: String,
     revision: String,
+    launch_failed: bool,
 }
 
 pub(crate) struct Transcripts {
@@ -52,6 +55,7 @@ impl Transcripts {
         };
         let request = &run.request;
         let Some(Step::Activity {
+            activity,
             attempt_id,
             invocation_id,
             ..
@@ -84,7 +88,12 @@ impl Transcripts {
         };
         self.copies.push(Transcript {
             name,
+            activity: activity.clone(),
+            invocation_id: invocation_id.clone(),
             attempt_id: attempt_id.clone(),
+            launch_failed: run.attempt_fence.as_ref() == Some(&fence)
+                && matches!(&run.phase, Phase::Failed { error }
+                    if error["code"] == "activity-not-started" && error["name"] == "ActivityLaunchError"),
             fence,
             run_id,
             revision: request.revision_id.clone(),
@@ -97,8 +106,12 @@ impl Transcripts {
             return Ok(0);
         };
         for copy in &self.copies {
-            copy.verify(&dir, dry_run)
-                .context("cannot verify or clean a leftover attempt transcript")?;
+            copy.verify(&dir, dry_run).with_context(|| {
+                format!(
+                    "cannot clean the transcript for attempt {}",
+                    copy.attempt_id
+                )
+            })?;
         }
         if !dry_run && !self.copies.is_empty() {
             dir.sync_all()?;
@@ -125,11 +138,24 @@ impl Transcript {
         ensure!(
             start["runId"] == self.run_id
                 && start["revisionId"] == self.revision
+                && start["activityId"] == self.activity
+                && start["invocationId"] == self.invocation_id
                 && start["attemptId"] == self.attempt_id
                 && start["fencingToken"] == self.fence,
             "transcript belongs to another attempt"
         );
-        transcript::verify_evidence(start, rest)?;
+        // Waiting persists the start before sending it to the child. If
+        // delivery failed there is a committed failure but no child reply.
+        if self.launch_failed && rest.is_empty() {
+            ensure!(
+                start["protocol"] == "wharfie.activity"
+                    && start["protocolVersion"] == 1
+                    && start["type"] == "start",
+                "invalid start frame"
+            );
+        } else {
+            transcript::verify_evidence(start, rest)?;
+        }
         if !dry_run {
             let actual = fstat(&file)?;
             let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -150,7 +176,7 @@ mod tests {
     use super::*;
     use crate::{
         Identity,
-        ledger::{Event, Ledger, McpCaller, identify},
+        ledger::{Event, Ledger, McpCaller, Resolution, identify},
         native::{ATTEMPTS, manifest::Manifest, write_frame},
     };
     use serde_json::{Value, json};
@@ -171,6 +197,7 @@ mod tests {
             "activities":{"read":{"uncertainty":{"writerGroup":"files"}}},
             "workflows":{
                 "two":{"steps":[step("first"), step("second")]},
+                "timer":{"steps":[{"kind":"timer","id":"later","delayMs":60000}]},
                 "wait":{"steps":[{"kind":"signal","id":"yes"}]}
             }
         });
@@ -188,6 +215,74 @@ mod tests {
             write_frame(&mut file, &serde_json::to_vec(frame)?)?;
         }
         Ok(path)
+    }
+
+    #[test]
+    fn prune_recognizes_a_start_only_copy_after_a_launch_failure() -> Result<()> {
+        let app = app()?;
+        let root = tempfile::tempdir()?;
+        let mut db = Ledger::open(root.path(), true)?;
+        let dir = root.path().join(ATTEMPTS);
+        fs::create_dir(&dir)?;
+        let mut session = db.start(
+            "failed",
+            app.start_activity("revision", "failed", "read", Value::Null)?,
+        )?;
+        let start = db.begin_attempt(&mut session, 1)?;
+        let path = dir.join(transcript_name(session.run.attempt_fence.as_ref().unwrap()));
+        write_frame(&mut File::create(&path)?, &serde_json::to_vec(&start)?)?;
+        // The start was persisted but never reached the child. The resident
+        // died after committing this failure, before Runner::committed.
+        db.commit(
+            &mut session,
+            Event::Failed {
+                error: json!({"code":"activity-not-started","name":"ActivityLaunchError"}),
+                logs: vec![],
+            },
+            2,
+        )?;
+        let link = root.path().join("other");
+        fs::hard_link(&path, &link)?;
+        assert!(db.prune(3, false).is_err());
+        fs::remove_file(link)?;
+        assert_eq!(
+            Ledger::read_only(root.path())?.prune(3, true)?["transcripts"],
+            1
+        );
+        assert!(path.exists());
+        assert_eq!(db.prune(3, false)?["removed"], 1);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_uses_the_original_fence_after_takeover_and_reconciliation() -> Result<()> {
+        let app = app()?;
+        let root = tempfile::tempdir()?;
+        let mut db = Ledger::open(root.path(), true)?;
+        let dir = root.path().join(ATTEMPTS);
+        fs::create_dir(&dir)?;
+        let mut session = db.start(
+            "lost",
+            app.start_activity("revision", "lost", "read", Value::Null)?,
+        )?;
+        let start = db.begin_attempt(&mut session, 1)?;
+        let path = leftover(&dir, &start)?;
+        let frames = read_frames(File::open(&path)?)?;
+        let evidence = json!({
+            "start":start, "terminal":frames[1], "status":"completed", "frames":frames,
+        });
+        let mut replacement = db.takeover("lost", session.run.epoch)?;
+        db.abandon(&mut replacement, 2)?;
+        db.reconcile("lost", "settle", Resolution::Evidence(evidence))?;
+        // A mere start isn't evidence of a completed activity.
+        write_frame(&mut File::create(&path)?, &serde_json::to_vec(&start)?)?;
+        assert!(db.prune(u64::MAX, false).is_err());
+        assert!(path.exists());
+        leftover(&dir, &start)?;
+        assert_eq!(db.prune(u64::MAX, false)?["transcripts"], 1);
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]
@@ -244,6 +339,9 @@ mod tests {
         assert!(db.start("old", request.clone()).is_err());
         assert!(db.enqueue("old", request).is_err());
         assert_eq!(db.prune(5, false)?["removed"], 0);
+        db.0.execute_batch("BEGIN; DROP TABLE pruned_runs;")?;
+        assert!(crate::ledger::check_schema_version(&db.0).is_err());
+        db.0.execute_batch("ROLLBACK;")?;
         db.0.execute_batch("DROP TRIGGER protect_pruned_runs;")?;
         assert!(Ledger::open(root.path(), false).is_err());
         Ok(())
@@ -274,6 +372,10 @@ mod tests {
         fs::create_dir(&dir)?;
         let evidence = leftover(&dir, &frame)?;
         db.enqueue("ready", request("ready")?)?;
+        db.enqueue(
+            "timer",
+            app.start_workflow("revision", "timer", "timer", Value::Null)?,
+        )?;
         for name in ["accepted", "waiting"] {
             db.enqueue(
                 name,
@@ -281,6 +383,12 @@ mod tests {
             )?;
         }
         db.signal("accepted", "yes", "delivery", Value::Null)?;
+        db.enqueue("rejected", request("rejected")?)?;
+        db.cancel("rejected", "stop")?;
+        assert_eq!(
+            db.signal("rejected", "yes", "late", Value::Null)?["outcome"],
+            "rejected"
+        );
         let mut mcp = app.start_workflow("revision", "mcp-call", "two", Value::Null)?;
         mcp.mcp_caller = Some(McpCaller::new("tool", json!({"client":"secret"}))?);
         db.enqueue("mcp-call", mcp.clone())?;
@@ -290,6 +398,14 @@ mod tests {
         assert_eq!(report["logs"], 1);
         assert!(!report.to_string().contains("secret"));
         assert!(evidence.exists());
+        assert_eq!(
+            Ledger::inspect(root.path(), "timer")?.summary()["status"],
+            "WAITING"
+        );
+        assert_eq!(
+            db.signal("rejected", "yes", "late", Value::Null)?["reused"],
+            true
+        );
         assert_eq!(
             Ledger::inspect(root.path(), "unknown")?.summary()["holdsWriterGroup"],
             true
@@ -305,8 +421,11 @@ mod tests {
         assert!(db.cancel("mcp-call", "stop").is_err());
         assert!(db.enqueue("mcp-call", mcp).is_err());
         for table in ["mcp_starts", "mcp_client_metadata", "cancellations"] {
-            let count: usize =
-                db.0.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            let count: usize = db.0.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE name='mcp-call'"),
+                [],
+                |r| r.get(0),
+            )?;
             assert_eq!(count, 0);
         }
         Ok(())
