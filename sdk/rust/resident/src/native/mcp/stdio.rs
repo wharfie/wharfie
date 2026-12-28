@@ -120,7 +120,7 @@ impl Output {
 
     // A client may close its input and still read an earlier reply. Give it
     // a bounded chance to do so, only after signalling all outstanding calls.
-    pub fn finish(mut self) -> io::Result<()> {
+    pub fn finish(&mut self) -> io::Result<()> {
         let until = Instant::now() + Duration::from_millis(250);
         while !self.bytes.is_empty() && Instant::now() < until {
             if !self.write()? {

@@ -563,9 +563,13 @@ you start after handing off to a background thread can outlive a reply;
 limit and stop it yourself. It has no durability or guaranteed completion.
 
 **Trust the handler as much as the server.** It shares memory, environment,
-working directory and OS permissions. An uncaught handler panic or a crash
-ends the session for everyone. The server reserves stdin and stdout; keep
-private data out of stderr and successful results. In-process tools are not
+working directory and OS permissions. A crash ends the session for everyone.
+An uncaught panic on a call thread stops the server and cancels sibling
+calls. If they cannot finish within five seconds the process exits. The
+server replaces the panic hook to log locations without private payloads;
+panics on background threads you start are yours to handle. The server
+reserves stdin and stdout; keep private data out of stderr and successful
+results. In-process tools are not
 activities: no managed effects, writer groups, job admission or run history.
 Use a workflow for durable work.
 

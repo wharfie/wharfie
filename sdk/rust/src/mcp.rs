@@ -76,7 +76,13 @@ impl McpTools {
             metadata,
             cancelled,
         };
-        self.0[name](input, &ctx)
+        let Some(handler) = self.0.get(name) else {
+            return McpOutcome::Invalid;
+        };
+        if ctx.is_cancelled() {
+            return McpOutcome::Invalid;
+        }
+        handler(input, &ctx)
     }
 }
 
@@ -87,6 +93,7 @@ impl App {
     /// initialization for expensive resources: `main` also runs in other roles.
     ///
     /// This handler shares the server's memory, environment and privileges.
+    /// The server replaces the panic hook to avoid printing private payloads.
     /// An uncaught handler panic or process crash ends the session. Use
     /// [`App::activity`] for supervised isolation. A handler that ignores
     /// [`McpContext::checkpoint`] can delay shutdown indefinitely.
@@ -108,7 +115,11 @@ impl App {
             if ctx.is_cancelled() {
                 return McpOutcome::Invalid;
             }
-            match handler(input, ctx) {
+            let result = handler(input, ctx);
+            if ctx.is_cancelled() {
+                return McpOutcome::Invalid;
+            }
+            match result {
                 Ok(output) => {
                     json::to_value(output).map_or(McpOutcome::Invalid, McpOutcome::Completed)
                 }
@@ -125,5 +136,46 @@ impl App {
     #[doc(hidden)]
     pub fn mcp_tools(&self) -> &McpTools {
         &self.mcp_tools
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cancellation_skips_application_codecs() {
+        struct Never;
+
+        impl<'de> serde::Deserialize<'de> for Never {
+            fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+                panic!("deserialized after cancellation");
+            }
+        }
+
+        impl Serialize for Never {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("serialized after cancellation");
+            }
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = flag.clone();
+        let app = App::new()
+            .mcp_tool("before", |_: Never, _| -> Result<(), ActivityError> {
+                unreachable!()
+            })
+            .mcp_tool("during", move |_: Value, ctx| {
+                ctx.checkpoint()?;
+                cancel.store(true, Ordering::Release);
+                Ok::<_, ActivityError>(Never)
+            });
+        for name in ["missing", "during", "before"] {
+            assert!(matches!(
+                app.mcp_tools().call(name, Value::Null, &Map::new(), &flag),
+                McpOutcome::Invalid
+            ));
+        }
     }
 }

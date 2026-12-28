@@ -3,9 +3,11 @@
 mod dispatch;
 mod schema;
 mod stdio;
+#[cfg(test)]
+mod tests;
 
 use super::Native;
-use crate::{Host, ledger};
+use crate::{Host, ledger, warning};
 use anyhow::{Context, Result};
 pub(super) use schema::{Target, Tools};
 use serde_json::{Value, json};
@@ -14,9 +16,9 @@ use std::{
     panic::{self, AssertUnwindSafe},
     process::ExitCode,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{self, SyncSender, sync_channel},
     },
     thread,
 };
@@ -207,6 +209,38 @@ impl Drop for Pending {
     }
 }
 
+// A sibling might be waiting on the panicked handler. Give cooperative calls
+// the normal cancellation grace to clean up, but don't hang a crashed server
+// forever. Dropping the sender after scope joins disarms the watchdog.
+struct Crash {
+    tool: String,
+    _shutdown: mpsc::Sender<()>,
+}
+
+impl Crash {
+    fn record(first: &OnceLock<Self>, name: &str) {
+        let (shutdown, finished) = mpsc::channel();
+        // Publish the failure before starting the timer or waiting for room
+        // in the message queue. Only the first panic needs a watchdog.
+        let crash = Self {
+            tool: name.to_owned(),
+            _shutdown: shutdown,
+        };
+        if first.set(crash).is_err() {
+            return;
+        }
+        let watchdog = thread::Builder::new().spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(super::watch::GRACE)
+            {
+                std::process::exit(1);
+            }
+        });
+        if watchdog.is_err() {
+            std::process::exit(1);
+        }
+    }
+}
+
 pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
     let tools = host
         .manifest
@@ -216,15 +250,21 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
     if handlers.names().next().is_some() {
         // A handler or its serde implementation may panic with private input.
         // Install once for this server role, never swap hooks across calls.
-        panic::set_hook(Box::new(|_| {}));
+        panic::set_hook(Box::new(|info| {
+            if let Some(place) = info.location() {
+                warning::warn(format_args!("MCP server thread panicked at {place}"));
+            }
+        }));
     }
     let session = Session {
         host,
         handlers,
         admission: Mutex::new(()),
     };
-    thread::scope(|scope| {
-        let (stdin, mut output) = stdio::take()?;
+    // Keep the reply pipe open until all outstanding calls have stopped.
+    let (stdin, mut output) = stdio::take()?;
+    let crashed = OnceLock::new();
+    let status = thread::scope(|scope| {
         let (tx, rx) = sync_channel(1);
         // The reader owns no app state. Join tool threads before returning;
         // in-process handlers must cooperate when cancelled.
@@ -237,7 +277,10 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
         let mut state = LegacyState::New;
         loop {
             let mut message = match output.recv(&rx)? {
-                Message::Crashed => anyhow::bail!("MCP tool panicked"),
+                Message::Crashed => break,
+                // A request or reply may already have been queued when a
+                // sibling panicked. Discard it along with all pending calls.
+                _ if crashed.get().is_some() => break,
                 Message::Closed(result) => {
                     result?;
                     break;
@@ -343,14 +386,21 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                         pending.0.push((id.clone(), cancelled.clone()));
                         let session = &session;
                         let tx = tx.clone();
+                        let crashed = &crashed;
                         thread::Builder::new().spawn_scoped(scope, move || {
+                            if crashed.get().is_some() {
+                                return;
+                            }
                             // Never silently lose a slot or keep serving with
                             // possibly corrupted state after a handler panic.
                             let message = panic::catch_unwind(AssertUnwindSafe(|| {
                                 let reply = session.call(name, tool, params, &cancelled);
                                 Message::Completed(id, protocol.response(session, reply))
                             }))
-                            .unwrap_or(Message::Crashed);
+                            .unwrap_or_else(|_| {
+                                Crash::record(crashed, name);
+                                Message::Crashed
+                            });
                             let _ = tx.send(message);
                         })?;
                         continue;
@@ -364,9 +414,15 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
         // Cancel before even a bounded drain, and unblock completing calls.
         drop(pending);
         drop(rx);
-        output.finish()?;
+        if crashed.get().is_none() {
+            output.finish()?;
+        }
         Ok(ExitCode::SUCCESS)
-    })
+    });
+    if let Some(crash) = crashed.get() {
+        anyhow::bail!("MCP tool {} panicked", crash.tool);
+    }
+    status
 }
 
 impl Session<'_> {

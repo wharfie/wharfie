@@ -29,6 +29,12 @@ fn failure(message: &str) -> Value {
     result(json!({"isError":true, "content":[{"type":"text","text":message}]}))
 }
 
+fn call_id() -> Option<String> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    Some(format!("mcp-{:032x}", u128::from_be_bytes(nonce)))
+}
+
 // Formatting the validator's error directly can quote private input. Use
 // only the path and rules already published in tools/list.
 fn invalid_arguments(error: &jsonschema::ValidationError<'_>) -> Value {
@@ -123,6 +129,9 @@ impl Session<'_> {
         mut params: Value,
         cancelled: &AtomicBool,
     ) -> Value {
+        if cancelled.load(Ordering::Acquire) {
+            return failure("Tool failed.");
+        }
         let mut args = params
             .get_mut("arguments")
             .map(Value::take)
@@ -148,11 +157,7 @@ impl Session<'_> {
                 return invalid_arguments(&error);
             }
         }
-        let mut nonce = [0; 16];
-        if getrandom::fill(&mut nonce).is_err() {
-            return failure("Could not allocate a call ID.");
-        }
-        let key = format!("mcp-{:032x}", u128::from_be_bytes(nonce));
+        const NO_ID: &str = "Could not allocate a call ID.";
         match &tool.target {
             Target::InProcess => {
                 let metadata = caller.metadata();
@@ -162,9 +167,15 @@ impl Session<'_> {
                 in_process_reply(tool, outcome)
             }
             Target::Activity(id) => {
+                let Some(key) = call_id() else {
+                    return failure(NO_ID);
+                };
                 activity_reply(tool, invoke(self.host, &caller, id, args, &key, cancelled))
             }
             Target::Workflow(id) => {
+                let Some(key) = call_id() else {
+                    return failure(NO_ID);
+                };
                 let Ok(request) = self.host.manifest.workflow_request(
                     &self.host.revision_id,
                     &key,
@@ -313,6 +324,21 @@ mod tests {
         };
         let tool = &host.manifest.mcp().unwrap().tools["lookup"];
         let cancelled = AtomicBool::new(false);
+        let mut deep = json!(1);
+        for _ in 0..65 {
+            deep = Value::Array(vec![deep]);
+        }
+        for extra in [deep.clone(), json!("x".repeat(MAX_INPUT))] {
+            let params = json!({"arguments":{"n":1,"extra":extra}});
+            assert_eq!(
+                session.call("lookup", tool, params, &cancelled),
+                failure("Invalid or oversized tool arguments.")
+            );
+        }
+        assert_eq!(
+            in_process_reply(tool, McpOutcome::Completed(deep)),
+            failure("Tool failed.")
+        );
         let call = |n, locale: Value| {
             let params = json!({"arguments":{"n":n},"_meta":{
                 "mcpTool":"forged", "com.example/other":"private", "com.example/locale":locale
