@@ -3,7 +3,7 @@
 use super::{ATTEMPTS, Native};
 use crate::{
     Host, Job, JobStatus,
-    ledger::{Ledger, jobs},
+    ledger::{Ledger, inspect, jobs},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -12,7 +12,7 @@ use std::{
     sync::OnceLock,
 };
 use wharfie_app::{
-    App, Invocation,
+    App,
     host::{ACTIVITY_EFFECTS_MODE, MODE},
 };
 
@@ -47,7 +47,7 @@ pub(super) fn register(app: &App, manifest: &str) {
 pub struct Jobs<'a> {
     host: Native,
     root: PathBuf,
-    caller: Option<&'a Invocation>,
+    caller: Option<jobs::Producer<'a>>,
 }
 
 impl Jobs<'static> {
@@ -76,10 +76,16 @@ impl<'a> Jobs<'a> {
             scratch.parent() == Some(root.join(ATTEMPTS).as_path()),
             "not a resident activity"
         );
-        Self::bind(root.to_owned(), Some(ctx.invocation()))
+        let invocation = ctx.invocation();
+        let caller = jobs::Producer {
+            revision_id: &invocation.revision_id,
+            run_id: &invocation.run_id,
+            fencing_token: &invocation.fencing_token,
+        };
+        Self::bind(root.to_owned(), Some(caller))
     }
 
-    fn bind(root: PathBuf, caller: Option<&'a Invocation>) -> Result<Self> {
+    fn bind(root: PathBuf, caller: Option<jobs::Producer<'a>>) -> Result<Self> {
         let app = REGISTRATION
             .get()
             .context("expected a resident CLI or activity")?;
@@ -95,31 +101,45 @@ impl<'a> Jobs<'a> {
         Ok(Self { host, root, caller })
     }
 
-    fn ledger(&self) -> Result<Ledger> {
-        Ledger::open_with_identity(
-            &self.root,
-            self.caller.is_none(),
-            self.host.identity(),
-            true,
-        )
+    fn lookup(&self, identity: &crate::Identity, id: &str) -> Result<Option<JobStatus>> {
+        let Some(mut db) = inspect::open_read_only_app_for(&self.root, identity)? else {
+            // A durable caller must always be able to prove its live fence.
+            ensure!(self.caller.is_none(), "missing job producer store");
+            return Ok(None);
+        };
+        db.get_job_id(self.caller, id)
     }
 
     /// Retain a keyed job. Repeating the same request returns current progress
     /// without moving its due time, resetting attempts or reviving a removal.
     pub fn put(&self, key: &str, mut job: Job) -> Result<JobStatus> {
-        let id = jobs::id(&self.host.identity(), key)?;
+        let identity = self.host.identity();
+        let id = jobs::id(&identity, key)?;
         job.validate(&self.host, &id)?;
-        self.ledger()?.put_job(self.caller, &id, job)
+        let mut db = Ledger::open_with_identity(&self.root, self.caller.is_none(), identity, true)?;
+        db.put_job(self.caller, &id, job)
     }
 
     /// Inspect progress, including the last run's name and redacted status.
+    /// A missing CLI store returns `None` without creating it.
     pub fn get(&self, key: &str) -> Result<Option<JobStatus>> {
-        self.ledger()?.get_job(self.caller, key)
+        let identity = self.host.identity();
+        let id = jobs::id(&identity, key)?;
+        self.lookup(&identity, &id)
     }
 
     /// Stop future occurrences and request durable cancellation of any
     /// outstanding attempt. Retains history and the key's idempotency binding.
+    /// A missing CLI store returns `None` without creating it.
     pub fn remove(&self, key: &str) -> Result<Option<JobStatus>> {
-        self.ledger()?.remove_job(self.caller, key)
+        let identity = self.host.identity();
+        let id = jobs::id(&identity, key)?;
+        // Avoid even migrating an older store on a miss. For a hit, reload
+        // the current attempt and recheck authority under the write lock.
+        if self.lookup(&identity, &id)?.is_none() {
+            return Ok(None);
+        }
+        Ledger::open_with_identity(&self.root, false, identity, true)?
+            .remove_job_id(self.caller, &id)
     }
 }

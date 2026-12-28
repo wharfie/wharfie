@@ -11,13 +11,14 @@ fn client(root: &Path) -> Result<Jobs<'static>> {
         "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"jobs"},
         "activities":{
             "read":{"uncertainty":"read-only"},
+            "peek":{"uncertainty":"read-only","durable":false},
             "put":{"uncertainty":{"writerGroup":"catalog"}},
             "managed":{"uncertainty":"read-only"}
         }
     });
     let host = Native::registered(
         &manifest.to_string(),
-        ["read", "put", "managed"].into_iter(),
+        ["read", "peek", "put", "managed"].into_iter(),
         ["managed"].into_iter(),
     )?;
     Ok(Jobs {
@@ -28,6 +29,10 @@ fn client(root: &Path) -> Result<Jobs<'static>> {
 }
 
 impl Jobs<'_> {
+    fn ledger(&self) -> Result<Ledger> {
+        Ledger::open_with_identity(&self.root, true, self.host.identity(), true)
+    }
+
     fn turn(&self, db: &mut Ledger, epoch: i64, now: u64) -> Result<()> {
         db.turn_job(&self.host, &self.root, epoch, now)
     }
@@ -35,6 +40,161 @@ impl Jobs<'_> {
     fn status(&self) -> Result<JobStatus> {
         self.get("page:42")?.context("missing job")
     }
+}
+
+#[test]
+fn cli_misses_and_invalid_keys_never_create_or_pin_a_store() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("missing");
+    let jobs = client(&path)?;
+    for key in ["", &"x".repeat(513)] {
+        assert!(jobs.get(key).is_err());
+        assert!(jobs.remove(key).is_err());
+        assert!(jobs.put(key, Job::new("read", Value::Null)).is_err());
+    }
+    assert!(jobs.get("unknown")?.is_none());
+    assert!(jobs.remove("unknown")?.is_none());
+    assert!(!path.exists());
+    std::fs::create_dir(&path)?;
+    assert!(jobs.get("unknown")?.is_none());
+    assert!(jobs.remove("unknown")?.is_none());
+    assert!(!path.join("rust-demo").exists());
+
+    // The first real admission, from a different revision, owns the store.
+    let mut other = client(&path)?;
+    other.host.revision_id = "other".into();
+    other.put("page:42", Job::new("read", Value::Null))?;
+    assert!(jobs.get("page:42").is_err());
+    assert!(jobs.remove("page:42").is_err());
+    assert!(jobs.get("").unwrap_err().to_string().contains("job key"));
+    assert!(jobs.remove("").unwrap_err().to_string().contains("job key"));
+    assert!(!other.status()?.removed);
+    Ok(())
+}
+
+#[test]
+fn activity_lookups_require_a_store_and_a_live_writer_even_on_a_miss() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cli = client(root.path())?;
+    cli.put("writer", Job::new("put", Value::Null).at(0))?;
+    let mut db = cli.ledger()?;
+    let epoch = db.acquire_worker(None)?;
+    cli.turn(&mut db, epoch, 1)?;
+    let (session, frame) = claim(&mut db, epoch)?;
+    let caller = jobs::Producer {
+        revision_id: frame["revisionId"].as_str().unwrap(),
+        run_id: frame["runId"].as_str().unwrap(),
+        fencing_token: frame["fencingToken"].as_str().unwrap(),
+    };
+    let mut writer = Jobs {
+        caller: Some(caller),
+        ..client(&root.path().join("missing"))?
+    };
+    assert!(writer.get("unknown").is_err());
+    assert!(writer.remove("unknown").is_err());
+    assert!(
+        writer
+            .put("unknown", Job::new("read", Value::Null))
+            .is_err()
+    );
+    assert!(!writer.root.exists());
+
+    writer.root = root.path().to_owned();
+    assert!(writer.get("unknown")?.is_none());
+    assert!(writer.remove("unknown")?.is_none());
+    writer.put("page:42", Job::new("read", Value::Null))?;
+    assert!(!writer.status()?.removed);
+    writer.caller = Some(jobs::Producer {
+        fencing_token: "stale",
+        ..caller
+    });
+    assert!(writer.get("page:42").is_err());
+    assert!(writer.remove("page:42").is_err());
+    writer.caller = Some(caller);
+    db.cancel(session.run.name(), "stop")?;
+    assert!(writer.get("unknown").is_err());
+    assert!(writer.remove("page:42").is_err());
+    assert!(!cli.status()?.removed);
+    Ok(())
+}
+
+#[test]
+fn lookup_neither_migrates_a_v4_store_nor_requires_a_writer_lock() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let jobs = client(root.path())?;
+    let db = jobs.ledger()?;
+    db.0.execute_batch("DROP TABLE cancellations; DROP TABLE writers;")?;
+    assert!(jobs.get("unknown")?.is_none());
+    assert!(jobs.remove("unknown")?.is_none());
+    for table in ["writers", "cancellations", "runtime_jobs"] {
+        assert!(!db.0.table_exists(Some("main"), table)?);
+    }
+    jobs.put("page:42", Job::new("read", Value::Null).at(42))?;
+    db.0.execute_batch("BEGIN IMMEDIATE; UPDATE runtime_jobs SET removed=1, due_ms=NULL;")?;
+    let status = jobs.status()?;
+    assert!(!status.removed);
+    assert_eq!(status.due_at_unix_ms, Some(42));
+    db.0.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn immediate_only_job_rejection_precedes_any_durable_binding() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let jobs = client(root.path())?;
+    let job = Job::new("peek", json!("private-input"));
+    for spec in [job.clone(), job.every(10).retry(2, 10)] {
+        let error = jobs.put("private-key", spec).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not allow durable execution")
+        );
+        assert!(!format!("{error:#}").contains("private"));
+    }
+    assert!(!root.path().join("rust-demo").exists());
+    Ok(())
+}
+
+#[test]
+fn lost_table_or_handoff_guard_is_not_an_empty_job_queue() -> Result<()> {
+    for damage in [
+        "DROP TABLE runtime_jobs",
+        "DROP TRIGGER protect_runtime_jobs",
+    ] {
+        let root = tempfile::tempdir()?;
+        let jobs = client(root.path())?;
+        let job = Job::new("read", Value::Null).at(0);
+        jobs.put("page:42", job.clone())?;
+        let mut db = jobs.ledger()?;
+        let epoch = db.acquire_worker(None)?;
+        db.0.execute_batch(damage)?;
+        assert!(jobs.get("page:42").is_err());
+        assert!(jobs.put("page:42", job).is_err());
+        assert!(jobs.turn(&mut db, epoch, 1).is_err());
+        assert!(db.pause_admission(0).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_regressed_epoch_cannot_retire_or_replace_an_unknown_attempt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let jobs = client(root.path())?;
+    jobs.put("page:42", Job::new("read", Value::Null).at(0).retry(2, 10))?;
+    let mut db = jobs.ledger()?;
+    let epoch = db.acquire_worker(None)?;
+    jobs.turn(&mut db, epoch, 1)?;
+    let (mut session, _) = claim(&mut db, epoch)?;
+    db.abandon(&mut session, 2)?;
+    db.0.execute("UPDATE events SET epoch=epoch+1 WHERE seq=2", [])?;
+    let error = jobs.turn(&mut db, epoch, 12).unwrap_err();
+    assert!(error.to_string().contains("authority behind history"));
+    let status = jobs.status()?;
+    assert_eq!(status.attempt, 1);
+    assert_eq!(status.last_run.unwrap()["status"], "UNCERTAIN");
+    assert!(!db.has_ready_work(epoch)?);
+    Ok(())
 }
 
 fn claim(db: &mut Ledger, epoch: i64) -> Result<(Session, Value)> {
@@ -115,13 +275,15 @@ fn due_time_interval_pause_and_removal_survive_backup_and_gate_handoff() -> Resu
     let archive = tempfile::tempdir()?;
     let file = archive.path().join("store");
     let identity = source.host.identity();
-    let receipt = backup::backup(root.path(), &file, &identity, true, true)?;
+    let declared = source.host.backup_sqlite();
+    let receipt = backup::backup(root.path(), &file, &identity, declared, true, true)?;
     let restored = archive.path().join("restored");
     backup::restore(
         &restored,
         &file,
         receipt["manifestSha256"].as_str().unwrap(),
         &identity,
+        declared,
         true,
     )?;
     let jobs = client(&restored)?;

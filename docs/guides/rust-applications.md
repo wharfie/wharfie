@@ -238,8 +238,10 @@ immediate MCP calls and read-only activities cannot submit jobs.
   activity, normalized JSON input and schedule. Repeat it to read current
   progress; changing the definition fails. `jobs.get("page:42")?` looks up
   the same status. `jobs.remove("page:42")?` stops future work and requests
-  cancellation of any active attempt. History and key bindings survive
-  removal. Choose a fresh key to start again.
+  cancellation of any active attempt. In the CLI, both return `None` for an
+  unknown key or a missing store without creating one. An activity needs an
+  existing store to verify its fence. History and key bindings survive removal.
+  Choose a fresh key to start again.
 - The default is one execution as soon as a worker or service is available.
   `at` takes an absolute Unix time in milliseconds. `every` waits that many
   milliseconds after a completed or definitively failed occurrence, including

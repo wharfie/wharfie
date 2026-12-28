@@ -77,7 +77,7 @@ impl AdmissionSnapshot {
     }
 }
 
-pub(super) fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],

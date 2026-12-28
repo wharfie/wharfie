@@ -11,7 +11,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, pa
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use wharfie_app::Invocation;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS runtime_jobs (
@@ -180,9 +179,20 @@ struct Entry {
 }
 
 fn exists(db: &Connection) -> Result<bool> {
-    // Read sqlite_schema: a long-lived worker may predate the first put
-    // on another connection, and still have the old schema cached.
-    admission::table_exists(db, "runtime_jobs")
+    // The first put installs both atomically. Check in a single snapshot,
+    // even on a worker whose cached schema predates that transaction.
+    let (table, guard): (bool, bool) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runtime_jobs'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+                       AND name='protect_runtime_jobs' AND tbl_name='authority')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        table == guard,
+        "runtime jobs or their handoff guard are missing"
+    );
+    Ok(table)
 }
 
 fn load(db: &Connection, app: &str, id: &str) -> Result<Option<Entry>> {
@@ -254,17 +264,25 @@ fn load(db: &Connection, app: &str, id: &str) -> Result<Option<Entry>> {
     Ok(Some(Entry { job, status, last }))
 }
 
+/// The live writer identity supplied by the resident, never by job input.
+#[derive(Clone, Copy)]
+pub(crate) struct Producer<'a> {
+    pub revision_id: &'a str,
+    pub run_id: &'a str,
+    pub fencing_token: &'a str,
+}
+
 // The guest has no coordinator privileges. A late, timed-out, cancelled or
 // orphaned writer cannot admit or remove work after a takeover, even if its
 // handler is still running. Read-only activities cannot create side effects.
-fn authorize(db: &Connection, identity: &Identity, caller: Option<&Invocation>) -> Result<()> {
+fn authorize(db: &Connection, identity: &Identity, caller: Option<Producer<'_>>) -> Result<()> {
     check_store(db, identity, true)?;
     let Some(caller) = caller else { return Ok(()) };
     let name: String = db
         .query_row(
             "SELECT p.name FROM pending p JOIN runs r USING(name)
          WHERE p.phase='STARTED' AND json_extract(r.request,'$.runId')=?1",
-            [&caller.run_id],
+            [caller.run_id],
             |row| row.get(0),
         )
         .context("no active job producer")?;
@@ -275,7 +293,7 @@ fn authorize(db: &Connection, identity: &Identity, caller: Option<&Invocation>) 
             && run.request.revision_id == identity.revision_id
             && matches!(run.phase, Phase::Started)
             && run.writer().is_some()
-            && run.attempt_fence.as_ref() == Some(&caller.fencing_token)
+            && run.attempt_fence.as_deref() == Some(caller.fencing_token)
             && caller.fencing_token.starts_with(&format!("{}:", run.epoch))
             && run.cancellation.is_none()
             && run.deadline_ms().is_none_or(|at| at > now),
@@ -287,7 +305,7 @@ fn authorize(db: &Connection, identity: &Identity, caller: Option<&Invocation>) 
 impl Ledger {
     pub(crate) fn put_job(
         &mut self,
-        caller: Option<&Invocation>,
+        caller: Option<Producer<'_>>,
         id: &str,
         job: Job,
     ) -> Result<JobStatus> {
@@ -320,27 +338,19 @@ impl Ledger {
         Ok(entry.status)
     }
 
-    pub(crate) fn get_job(
+    pub(crate) fn get_job_id(
         &mut self,
-        caller: Option<&Invocation>,
-        key: &str,
+        caller: Option<Producer<'_>>,
+        id: &str,
     ) -> Result<Option<JobStatus>> {
         let tx = self.0.transaction()?;
         authorize(&tx, &self.1, caller)?;
-        Ok(load(&tx, &self.1.app_id, &id(&self.1, key)?)?.map(|entry| entry.status))
-    }
-
-    pub(crate) fn remove_job(
-        &mut self,
-        caller: Option<&Invocation>,
-        key: &str,
-    ) -> Result<Option<JobStatus>> {
-        self.remove_job_id(caller, &id(&self.1, key)?)
+        Ok(load(&tx, &self.1.app_id, id)?.map(|entry| entry.status))
     }
 
     pub(crate) fn remove_job_id(
         &mut self,
-        caller: Option<&Invocation>,
+        caller: Option<Producer<'_>>,
         id: &str,
     ) -> Result<Option<JobStatus>> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
@@ -467,6 +477,7 @@ impl Ledger {
         let Entry { job, status, last } =
             load(&tx, &self.1.app_id, &id)?.context("missing due job")?;
         let (occurrence, attempt) = if let Some(mut run) = last {
+            ensure!(epoch >= run.epoch, "authority behind history");
             ensure!(
                 run.request == job.prepare(host, run.name())?,
                 "job target changed"
