@@ -320,7 +320,7 @@ class ActorSystem extends BuildResourceGroup {
     const targetFunctions = this.functions.map(
       (/** @type {import('./function.js').default} */ func) => {
         return new FunctionResource({
-          name: `${func.name}-${nodeVersion}-${platform}-${architecture}`,
+          name: `${this.name}-activity-${func.name}-${nodeVersion}-${platform}-${architecture}`,
           parent,
           dependsOn: [node_binary],
           properties: {
