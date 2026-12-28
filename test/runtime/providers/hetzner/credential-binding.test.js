@@ -975,6 +975,44 @@ describe('Hetzner credential binding concurrency and removal', () => {
     },
   );
 
+  it('checks the token on the first descriptor even if publication cleanup finishes during the read', async () => {
+    const { root, store } = await makeFixture();
+    const id = deploymentInstanceId();
+    const { directory, bindingPath } = bindingPaths(root, id);
+    const evidence = await store.ensureBinding(ensureRequest(id));
+    const temporary = join(directory, `.binding.1.1.${evidence.bindingId}.tmp`);
+    await link(bindingPath, temporary);
+
+    let reads = 0;
+    const opening = jest
+      .spyOn(fs, 'open')
+      .mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[0] !== bindingPath || ++reads !== 1) return handle;
+        const before = await handle.stat();
+        jest.spyOn(handle, 'stat').mockImplementationOnce(async () => {
+          expect(before.nlink).toBe(2);
+          await unlink(temporary);
+          return before;
+        });
+        return handle;
+      });
+    try {
+      // Unlike an invalid snapshot, a token mismatch must surface immediately,
+      // without retrying against the now single-linked winner.
+      await expect(
+        store.requireBinding(ensureRequest(id, 'different')),
+      ).rejects.toBeInstanceOf(HetznerCredentialBindingMismatchError);
+      expect(reads).toBe(1);
+    } finally {
+      opening.mockRestore();
+    }
+    expect((await lstat(bindingPath)).nlink).toBe(1);
+    await expect(store.requireBinding(ensureRequest(id))).resolves.toEqual(
+      evidence,
+    );
+  });
+
   it('reads a spent publication link without writes and tolerates concurrent exact cleanup', async () => {
     const { root, store } = await makeFixture();
     const instanceId = deploymentInstanceId();

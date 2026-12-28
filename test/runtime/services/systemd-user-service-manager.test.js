@@ -1431,6 +1431,40 @@ describe('systemd user service manager', () => {
     expect(systemdMutations(harness.calls)).toEqual([]);
   });
 
+  it('keeps the STARTING observation without sleeping when its final probe consumes the activation budget', async () => {
+    const h = await createHarness();
+    await h.operator.converge();
+    h.calls.length = 0;
+    h.state.runtimeMode = 'starting';
+    const execute = h.execute.getMockImplementation();
+    const wait = jest.fn(async () => undefined);
+    let clock = 0;
+    const operator = h.createOperatorForTarget(TARGET, {
+      monotonicNow: () => clock,
+      startTimeoutMs: 10,
+      wait,
+      execute: async (
+        /** @type {string} */ command,
+        /** @type {string[]} */ args,
+        /** @type {{timeoutMs: number} | undefined} */ limit,
+      ) => {
+        const result = await execute(command, args);
+        // Linger is the last part of a complete observation. Only the bounded
+        // activation poll should consume time, not its unbounded preflight.
+        if (command === 'loginctl' && limit) clock += limit.timeoutMs;
+        return result;
+      },
+    });
+    await expect(operator.converge()).rejects.toMatchObject({
+      code: 'systemd-user-service-health-timeout',
+      expected: 'healthy-or-failed',
+      status: { health: 'starting', persistence: { linger: true } },
+    });
+    expect(clock).toBe(10);
+    expect(wait).not.toHaveBeenCalled();
+    expect(systemdMutations(h.calls)).toEqual([]);
+  });
+
   it.each(['automatic restart', 'stop'])(
     'repairs the selected release when the resident fails during %s',
     async (phase) => {
