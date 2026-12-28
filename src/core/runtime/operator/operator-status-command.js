@@ -132,6 +132,17 @@ function nextSteps(status, source) {
       argv: ['admission', 'status', '--json'],
     });
   }
+  const troubled = ['failed', 'unknown', 'partial']
+    .map((state) =>
+      status.workloads?.find((row) => row.state === state && row.lastRunId),
+    )
+    .find(Boolean);
+  if (troubled?.lastRunId)
+    steps.push({
+      code: 'inspect-workload',
+      message: `Inspect the last finished run of workload ${troubled.workloadId}.`,
+      argv: ['inspect', '--run-id', troubled.lastRunId, '--json'],
+    });
   return steps;
 }
 
@@ -217,6 +228,33 @@ function label(value) {
 }
 
 /**
+ * @param {NonNullable<import('./operator-status.js').OperatorStatus['workloads']>} workloads - Declared workloads.
+ * @returns {string[]} - Three lines per workload, all from closed fields.
+ */
+function formatWorkloads(workloads) {
+  const lines = [`Workloads (inspecting revision): ${workloads.length}`];
+  const times = (
+    /** @type {number | null} */ finishedAt,
+    /** @type {number | null} */ checkedThrough,
+  ) =>
+    `${finishedAt === null ? 'unknown' : calendarTime(finishedAt)} · checked through ${checkedThrough === null ? 'unknown' : calendarTime(checkedThrough)}`;
+  for (const row of workloads) {
+    const { counts, reasonCodes } = row;
+    const reporter = row.scheduleId
+      ? `schedule ${row.scheduleId}`
+      : row.workflowId
+        ? `workflow ${row.workflowId}`
+        : `activity ${row.activityId}`;
+    lines.push(
+      `  ${row.workloadId} (${reporter}): ${row.state}${reasonCodes.length ? ` · ${reasonCodes.join(', ')}` : ''}`,
+      `    last finished run: ${row.lastRunId ? times(row.lastFinishedAt, row.checkedThrough) : 'none'}${counts ? ` · ${counts.completed} completed, ${counts.failed} failed, ${counts.deferred} deferred, ${counts.remaining} remaining` : ''}`,
+      `    last full success: ${row.lastFullSuccessAt === null ? 'none' : `${times(row.lastFullSuccessAt, row.lastFullCheckedThrough)}${row.stale ? ' (stale)' : ''}`}`,
+    );
+  }
+  return lines;
+}
+
+/**
  * @param {import('./operator-status.js').OperatorStatus} status - Redacted observation.
  * @param {NextStep[]} steps - Suggested reads.
  * @param {boolean} source - Source syntax.
@@ -251,6 +289,7 @@ function formatStatus(status, steps, source) {
       `  ${row.scheduleId} (${row.binding}${row.coalescing ? ', coalescing' : ''}) · due ${due}${row.earlierDueCount ? ` + ${row.earlierDueCount} earlier` : ''} · next ${calendarTime(row.next)}`,
     );
   }
+  if (status.workloads) lines.push(...formatWorkloads(status.workloads));
   const prefix = source ? 'wharfie ops' : '<app> wharfie';
   for (const step of steps) {
     lines.push(`Next: ${step.message}`);
@@ -297,7 +336,7 @@ export function createOperatorStatusCommand(options, mode = 'status') {
     .description(
       doctor
         ? 'Check a continuously serving local worker; exit 2 if attention is needed'
-        : 'Inspect worker readiness, durable work and schedules',
+        : 'Inspect worker readiness, durable work, schedules and declared workloads',
     )
     .allowExcessArguments(false)
     .option('--json', 'Print one compact JSON report');
