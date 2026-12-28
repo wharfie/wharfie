@@ -56,10 +56,8 @@ applies only to v0.0.17.
 The v0.0.19 Node builder includes the [LMDB concurrency fix](https://github.com/wharfie/wharfie/issues/183)
 and the Node features below. Rebuild the application to get new packaged
 commands. `wharfie app` and `wharfie ops` run on the builder; `<app> wharfie …`
-runs the embedded operator. For the Rust SDK or experiments, use a checkout
-with the [contributor toolchain](../contributing/contributing.md).
+runs the embedded operator.
 
-- [Write an application in Rust](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo. [Operate the Node-free executable](guides/rust-operations.md) or package it with the checkout's Node builder.
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
 - [Package a native program](guides/native-applications.md) — describe a compiled Rust, C or Go program in `wharfie.app.json` and ship one executable, with optional durable steps and no JavaScript. SDK authors can use the [activity protocol](guides/native-activity-protocol.md).
 - [Serve local MCP tools](guides/cli-reference.md#serve-local-mcp-tools) — expose selected activities and workflows from a packaged app over stdio.
@@ -68,7 +66,6 @@ with the [contributor toolchain](../contributing/contributing.md).
 - [Set deadlines, writer groups and calendars](guides/application-structure.md) — limit an activity's run time, hold conflicting writers and schedule work in a time zone.
 - [Run a batch that can stop and resume](guides/resumable-batches.md) — work through your own queue within a time limit, with a checkpoint per item and a check for uncertain effects.
 - [Supervise a local packaged worker](guides/cli-reference.md#supervise-one-packaged-worker) or [hand off schedules](guides/cli-reference.md#pause-drain-and-switch-revisions) between revisions.
-- [Upgrade a macOS login worker](guides/macos-upgrade.md) — check packages, calendars, separate jobs and app permissions before replacing or rolling back.
 - [Inspect worker status](guides/operator-status.md) — see which revision is serving, what blocks a switch and when schedules are due (`wharfie ops status` or `<app> wharfie status`).
 - [Run a schedule now](guides/run-now.md) — start a coalescing schedule on demand or join the run already doing its work (`wharfie ops run-now` or `<app> wharfie run-now`).
 - [Check resident health](guides/operator-status.md#check-an-unattended-worker) — use `doctor` for an unattended worker and `--require-supervisor` to check its local parent.
@@ -78,6 +75,12 @@ with the [contributor toolchain](../contributing/contributing.md).
 - [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.
 
 ## In the development checkout
+
+Use the [contributor toolchain](../contributing/contributing.md) for the
+following tools, which aren't in the npm package:
+
+- [Write an application with the Rust SDK](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo. [Operate the Node-free executable](guides/rust-operations.md) or package a compiled program with the v0.0.19 Node builder.
+- [Upgrade a macOS login worker](guides/macos-upgrade.md) — use the checkout's preflight script to check packages, calendars, separate jobs and app permissions before replacing or rolling back.
 
 **Checkout experiments (not generally available):** try the
 [JS/TS bridge to the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and its
