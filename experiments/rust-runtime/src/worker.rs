@@ -7,7 +7,7 @@ use std::{
     io::{Read, Seek, Write},
     os::{
         fd::OwnedFd,
-        unix::{fs::MetadataExt, net::UnixStream},
+        unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
     process::{Command, ExitCode, ExitStatus, Stdio},
@@ -152,6 +152,16 @@ fn run_node(mode: &str, args: &[String], input: Stdio, output: Stdio) -> Result<
         command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
     } else {
         command.env_clear();
+    }
+    // Only `wharfie worker` and `wharfie service run` drain on Ctrl-C.
+    // Keep foreground run/resume children in their caller's terminal group.
+    if matches!(mode, "attempt" | "manual")
+        && matches!(env::args().nth(2).as_deref(), Some("worker" | "service"))
+    {
+        // The parent may be gone before Node even starts.
+        command
+            .process_group(0)
+            .env("WHARFIE_WORKER_PID", std::process::id().to_string());
     }
     let mut child = command
         .arg(script.path())

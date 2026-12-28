@@ -42,6 +42,13 @@ Run a manual worker with `"$app" wharfie worker --concurrency 2` or install a
 service. One worker owns the queue. Concurrency is 1–32, default 2. Waiting
 for timers or signals doesn't occupy an activity slot.
 
+Press Ctrl-C (`SIGINT`), send `SIGTERM` or run `worker-stop --epoch EPOCH`
+to drain a manual worker. It stops taking new work and lets active attempts
+finish. Wait for `IDLE`, then restart with `"$app" wharfie worker`. A second
+Ctrl-C or `SIGTERM` forces the worker to exit. If a forced exit or `SIGKILL`
+leaves the queue `RUNNING` or `DRAINING`, confirm the worker is gone and run
+`worker --takeover EPOCH` with the epoch from `worker-status`.
+
 ## Follow a workflow started by MCP
 
 For [workflow tools](rust-applications.md#serve-local-mcp-tools), use the

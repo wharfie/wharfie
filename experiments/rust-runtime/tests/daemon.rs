@@ -325,6 +325,86 @@ fn full_worker_fires_timers_and_drains_only_in_flight_attempts() -> Result<()> {
 }
 
 #[cfg(wharfie_app = "typed-workflows")]
+fn blocked_node_worker(app: &App, stderr: Stdio) -> Result<Resident> {
+    use std::os::unix::process::CommandExt;
+
+    app.start("workflow", "gated", json!("first"))?;
+    app.call(&[
+        "submit",
+        "--name",
+        "direct",
+        "--activity",
+        "hold",
+        "--input",
+        r#""second""#,
+    ])?;
+    let worker = Resident(
+        app.cmd(&["worker"])
+            .process_group(0)
+            .stderr(stderr)
+            .spawn()?,
+    );
+    wait_for_entries(app, 2)?;
+    Ok(worker)
+}
+
+#[cfg(wharfie_app = "typed-workflows")]
+fn signal_group(worker: &Resident, signal: &str) -> Result<()> {
+    let group = format!("-{}", worker.0.id());
+    let status = Command::new("kill").args([signal, "--", &group]).status()?;
+    ensure!(status.success(), "{status}");
+    Ok(())
+}
+
+#[cfg(wharfie_app = "typed-workflows")]
+#[test]
+fn ctrl_c_drains_both_workflow_and_direct_node_activities() -> Result<()> {
+    let app = App(tempfile::tempdir()?);
+    let mut worker = blocked_node_worker(&app, Stdio::inherit())?;
+    app.start("queued", "fixed", Value::Null)?;
+    signal_group(&worker, "-INT")?;
+    fs::write(app.0.path().join("release"), "")?;
+    worker.finish()?;
+    assert_eq!(app.call(&["worker-status"])?["status"], "IDLE");
+    for (name, expected) in [("workflow", "first"), ("direct", "second")] {
+        assert_eq!(app.call(&["output", "--name", name])?["output"], expected);
+    }
+    assert_eq!(app.until("queued", "READY")?["eventCount"], 0);
+    Ok(())
+}
+
+#[cfg(wharfie_app = "typed-workflows")]
+#[test]
+fn blocked_node_activities_and_helpers_end_on_double_ctrl_c_or_hangup() -> Result<()> {
+    use std::{io::Read, os::fd::OwnedFd, os::unix::net::UnixStream};
+
+    for signal in ["-INT", "-HUP"] {
+        let app = App(tempfile::tempdir()?);
+        // Both attempts start a bounded sleep before recording entry. EOF
+        // requires the Node processes and their helpers to close stderr.
+        fs::write(app.0.path().join("with-helper"), "")?;
+        let (mut reader, stderr) = UnixStream::pair()?;
+        reader.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut worker = blocked_node_worker(&app, OwnedFd::from(stderr).into())?;
+        if signal == "-INT" {
+            signal_group(&worker, "-INT")?;
+            let start = Instant::now();
+            while app.call(&["worker-status"])?["status"] != "DRAINING" {
+                ensure!(start.elapsed() < Duration::from_secs(5), "no drain");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        signal_group(&worker, signal)?;
+        let status = worker.0.wait_timeout(Duration::from_secs(5))?;
+        assert!(!status.context("worker did not exit")?.success());
+        let ended = reader.read_to_end(&mut Vec::new());
+        fs::write(app.0.path().join("release"), "")?;
+        ended.with_context(|| format!("Node or its helper survived {signal}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(wharfie_app = "typed-workflows")]
 #[test]
 fn live_takeover_keeps_the_old_runner_supervised_without_publishing_its_result() -> Result<()> {
     let app = App(tempfile::tempdir()?);
