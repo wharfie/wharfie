@@ -1064,6 +1064,34 @@ describe('live acceptance orchestration without cloud calls', () => {
     expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(false);
   });
 
+  test('preserves new EC2 lookup constraints through failed audits, resumed cleanup and polling', async () => {
+    const setup = fixture({
+      options: { provider: 'aws', placement: 'us-east-2' },
+      auditStatuses: ['unknown', 'present', 'absent'],
+    });
+    const audit = setup.ports.audit;
+    const disk = 'vol-11111111111111111';
+    const instance = 'i-22222222222222222';
+    /** @type {Array<string[]|undefined>} */
+    const seen = [];
+    setup.ports.audit = async (/** @type {Record<string, any>} */ request) => {
+      seen.push(request.awsSearchIds);
+      const result = await audit(request);
+      return {
+        ...result,
+        awsSearchIds: result.status === 'unknown' ? [disk] : [instance, disk],
+      };
+    };
+    expect((await setup.run()).workspaceRemoved).toBe(false);
+    expect(existsSync(setup.workspace)).toBe(true);
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: setup.runDir },
+      setup.ports,
+    );
+    expect(seen).toEqual([undefined, [disk], [instance, disk]]);
+    expect(retry.workspaceRemoved).toBe(true);
+  });
+
   test('eventually absent provider inventory is checked again before removing the workspace', async () => {
     const setup = fixture({ auditStatuses: ['present', 'absent'] });
     const report = await setup.run();

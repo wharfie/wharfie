@@ -23,6 +23,7 @@ import {
 } from './local-app-storage.js';
 import { assertLogicalId } from './logical-id.js';
 import { assertManifestIsSecretFree } from './manifest-security.js';
+import { AWS_UNTRACKED_ID_LIMIT } from './providers/aws/single-node-inventory.js';
 import {
   createAwsProvisionedResourceRecord,
   validateAwsDeletionRecord,
@@ -127,6 +128,8 @@ const PAYLOAD_KEYS = new Set([
   'release',
 ]);
 const DOCUMENT_KEYS = new Set(['journalId', ...PAYLOAD_KEYS]);
+const AWS_PAYLOAD_KEYS = new Set([...PAYLOAD_KEYS, 'awsUntrackedIds']);
+const AWS_DOCUMENT_KEYS = new Set([...DOCUMENT_KEYS, 'awsUntrackedIds']);
 const INITIALIZE_KEYS = new Set(['desired', 'providerIntent']);
 const PROVIDER_INTENT_KEYS = new Set(['provider', 'intent']);
 const RESOURCE_KEYS = new Set([
@@ -144,6 +147,12 @@ const MUTATION_ATTEMPT_KEYS = new Set([
   'providerResourceId',
   'evidence',
 ]);
+const MUTATION_WITH_OBSERVATION_KEYS = new Set([
+  ...MUTATION_ATTEMPT_KEYS,
+  'observedCompute',
+  'verifiedInstanceId',
+]);
+const COMPUTE_OBSERVATION_KEYS = new Set(['instanceId', 'rootVolumeId']);
 const SSH_HOST_KEYS = new Set(['address', 'algorithm', 'fingerprint']);
 const ARTIFACT_KEYS = new Set([
   'artifactId',
@@ -439,6 +448,87 @@ function validateProviderIntent(value, valuePath) {
 }
 
 /**
+ * Partial EC2 inventory can constrain a launch, but cannot complete it.
+ * @param {unknown} value - IDs only, never a provider response.
+ * @returns {Readonly<Record<string, any>>} - Nonempty constraints.
+ */
+function validateAwsComputeObservation(value) {
+  const label = 'singleNodeDeploymentJournal.observedCompute';
+  const input = exactDataObject(value, COMPUTE_OBSERVATION_KEYS, label);
+  if (input.instanceId === null && input.rootVolumeId === null)
+    throw new Error(`${label} must contain a provider ID.`);
+  return Object.freeze({
+    instanceId:
+      input.instanceId === null
+        ? null
+        : canonicalProviderResourceId(
+            input.instanceId,
+            'aws',
+            'instance',
+            label,
+          ),
+    rootVolumeId:
+      input.rootVolumeId === null
+        ? null
+        : canonicalProviderResourceId(
+            input.rootVolumeId,
+            'aws',
+            'rootVolume',
+            label,
+          ),
+  });
+}
+
+/**
+ * Search-only IDs for conflicts outside the paired launch, including
+ * inventory first seen after a refusal. A saturated list blocks recovery.
+ * @param {unknown} value - Canonical, sorted inventory IDs.
+ * @returns {readonly string[]} - Immutable search constraints.
+ */
+function validateAwsUntrackedIds(value) {
+  const label = 'singleNodeDeploymentJournal.awsUntrackedIds';
+  if (
+    !Array.isArray(value) ||
+    !value.length ||
+    value.length > AWS_UNTRACKED_ID_LIMIT
+  )
+    throw new TypeError(`${label} must be nonempty and bounded.`);
+  const result = [];
+  for (const id of value) {
+    if (
+      typeof id !== 'string' ||
+      (result.length && id <= result[result.length - 1])
+    )
+      throw new TypeError(`${label} must contain sorted unique IDs.`);
+    canonicalProviderResourceId(
+      id,
+      'aws',
+      id.startsWith('i-') ? 'instance' : 'rootVolume',
+      label,
+    );
+    result.push(id);
+  }
+  return Object.freeze(result);
+}
+
+/**
+ * @param {Readonly<Record<string, any>>} current - Validated journal.
+ * @param {unknown} value - Additional search-only IDs.
+ * @returns {readonly string[]} - Sorted union, saturated on overflow.
+ */
+function mergeAwsUntrackedIds(current, value) {
+  const before = current.awsUntrackedIds ?? [];
+  const added = validateAwsUntrackedIds(value).filter(
+    (id) => !before.includes(id),
+  );
+  if (!added.length || before.length === AWS_UNTRACKED_ID_LIMIT) return before;
+  return [
+    ...before,
+    ...added.slice(0, AWS_UNTRACKED_ID_LIMIT - before.length),
+  ].sort();
+}
+
+/**
  * Canonicalize one per-role provider mutation fence.
  * @param {unknown} value - Candidate attempt.
  * @param {Readonly<Record<string, any>>} authority - Immutable authority.
@@ -446,7 +536,28 @@ function validateProviderIntent(value, valuePath) {
  * @returns {Readonly<Record<string, any>>} - Canonical attempt.
  */
 function validateMutationAttempt(value, authority, valuePath) {
-  const attempt = exactDataObject(value, MUTATION_ATTEMPT_KEYS, valuePath);
+  const attempt = exactOptionsObject(
+    value,
+    MUTATION_ATTEMPT_KEYS,
+    MUTATION_WITH_OBSERVATION_KEYS,
+    valuePath,
+  );
+  const observed = Object.hasOwn(attempt, 'observedCompute');
+  const verified = Object.hasOwn(attempt, 'verifiedInstanceId');
+  if (
+    verified &&
+    (attempt.provider !== 'aws' ||
+      attempt.role !== 'instance' ||
+      attempt.state !== 'prepared')
+  )
+    throw new Error(`${valuePath} cannot hold EC2 launch identity evidence.`);
+  if (
+    observed &&
+    (attempt.provider !== 'aws' ||
+      attempt.role !== 'rootVolume' ||
+      attempt.state === 'succeeded')
+  )
+    throw new Error(`${valuePath} cannot hold an EC2 observation.`);
   if (
     (attempt.provider !== 'hetzner' && attempt.provider !== 'aws') ||
     attempt.provider !== authority.providerIntent.provider
@@ -457,10 +568,16 @@ function validateMutationAttempt(value, authority, valuePath) {
   if (!resourceRoles.has(attempt.role)) {
     throw new TypeError(`${valuePath}.role is unsupported.`);
   }
-  if (attempt.state !== 'prepared' && attempt.state !== 'succeeded') {
-    throw new TypeError(
-      `${valuePath}.state must be 'prepared' or 'succeeded'.`,
-    );
+  const absentRoot =
+    attempt.provider === 'aws' &&
+    attempt.role === 'rootVolume' &&
+    attempt.state === 'absent';
+  if (
+    !absentRoot &&
+    attempt.state !== 'prepared' &&
+    attempt.state !== 'succeeded'
+  ) {
+    throw new TypeError(`${valuePath}.state is invalid.`);
   }
   let providerResourceId = null;
   if (attempt.providerResourceId !== null) {
@@ -472,7 +589,7 @@ function validateMutationAttempt(value, authority, valuePath) {
     );
   }
   if (
-    (attempt.state === 'prepared' && providerResourceId !== null) ||
+    (attempt.state !== 'succeeded' && providerResourceId !== null) ||
     (attempt.state === 'succeeded' && providerResourceId === null)
   ) {
     throw new Error(`${valuePath} has inconsistent outcome evidence.`);
@@ -506,6 +623,23 @@ function validateMutationAttempt(value, authority, valuePath) {
       state: attempt.state,
       providerResourceId,
       evidence,
+      ...(verified
+        ? {
+            verifiedInstanceId: canonicalProviderResourceId(
+              attempt.verifiedInstanceId,
+              'aws',
+              'instance',
+              `${valuePath}.verifiedInstanceId`,
+            ),
+          }
+        : {}),
+      ...(observed
+        ? {
+            observedCompute: validateAwsComputeObservation(
+              attempt.observedCompute,
+            ),
+          }
+        : {}),
     }),
   );
 }
@@ -1126,6 +1260,35 @@ function assertCoherentPayload(payload, valuePath) {
     payload.resources,
     providerAddressRole(provider),
   );
+  const observed = evidenceForRole(
+    payload.mutationAttempts,
+    'rootVolume',
+  )?.observedCompute;
+  const verified = evidenceForRole(
+    payload.mutationAttempts,
+    'instance',
+  )?.verifiedInstanceId;
+  if (
+    verified &&
+    (verified !== observed?.instanceId ||
+      evidenceForRole(payload.mutationAttempts, 'rootVolume')?.state !==
+        'prepared' ||
+      !['provisioning', 'destroying'].includes(payload.phase) ||
+      payload.destroyAttempts.length ||
+      payload.deletionRecords.length)
+  )
+    throw new Error(
+      `${valuePath} has inconsistent EC2 launch identity evidence.`,
+    );
+  if (
+    observed &&
+    (!resourceForRole(payload.resources, 'securityGroup') ||
+      (observed.instanceId !== null &&
+        addressResource &&
+        observed.instanceId !== addressResource.providerResourceId))
+  ) {
+    throw new Error(`${valuePath} conflicts with observed EC2 identity.`);
+  }
   if (
     provider === 'aws' &&
     (evidenceForRole(payload.mutationAttempts, 'instance') === null) !==
@@ -1133,6 +1296,17 @@ function assertCoherentPayload(payload, valuePath) {
   ) {
     throw new Error(
       `${valuePath}.mutationAttempts must fence the AWS instance and root volume atomically.`,
+    );
+  }
+  if (
+    evidenceForRole(payload.mutationAttempts, 'rootVolume')?.state ===
+      'absent' &&
+    (!['destroying', 'destroyed'].includes(payload.phase) ||
+      !resourceForRole(payload.resources, 'instance') ||
+      !resourceForRole(payload.resources, 'securityGroup'))
+  ) {
+    throw new Error(
+      `${valuePath} absent AWS root requires destruction of a known instance.`,
     );
   }
   for (const resource of payload.resources) {
@@ -1304,7 +1478,7 @@ function canonicalizePayload(value, valuePath) {
     SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES,
     valuePath,
   );
-  exactDataObject(payload, PAYLOAD_KEYS, valuePath);
+  exactOptionsObject(payload, PAYLOAD_KEYS, AWS_PAYLOAD_KEYS, valuePath);
   if (
     payload.schemaVersion !== SINGLE_NODE_DEPLOYMENT_JOURNAL_SCHEMA_VERSION ||
     payload.kind !== SINGLE_NODE_DEPLOYMENT_JOURNAL_KIND
@@ -1364,6 +1538,13 @@ function canonicalizePayload(value, valuePath) {
   if (!PHASES.has(payload.phase)) {
     throw new TypeError(`${valuePath}.phase is unsupported.`);
   }
+  const hasUntrackedIds = Object.hasOwn(payload, 'awsUntrackedIds');
+  if (
+    hasUntrackedIds &&
+    (providerIntent.provider !== 'aws' ||
+      !['provisioning', 'destroying', 'destroyed'].includes(payload.phase))
+  )
+    throw new Error(`${valuePath} cannot hold untracked EC2 IDs.`);
   const resources = validateResources(
     payload.resources,
     providerIntent.provider,
@@ -1406,6 +1587,9 @@ function canonicalizePayload(value, valuePath) {
       incarnationId: payload.incarnationId,
       providerIntent,
       phase: payload.phase,
+      ...(hasUntrackedIds
+        ? { awsUntrackedIds: validateAwsUntrackedIds(payload.awsUntrackedIds) }
+        : {}),
       mutationAttempts,
       resources,
       destroyAttempts,
@@ -1513,7 +1697,7 @@ export function validateSingleNodeDeploymentJournal(
     SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES,
     valuePath,
   );
-  exactDataObject(document, DOCUMENT_KEYS, valuePath);
+  exactOptionsObject(document, DOCUMENT_KEYS, AWS_DOCUMENT_KEYS, valuePath);
   assertDomainSeparatedSha256Id(
     document.journalId,
     SINGLE_NODE_DEPLOYMENT_JOURNAL_ID_PREFIX,
@@ -1521,7 +1705,9 @@ export function validateSingleNodeDeploymentJournal(
   );
   /** @type {Record<string, any>} */
   const payload = {};
-  for (const key of PAYLOAD_KEYS) payload[key] = document[key];
+  for (const key of AWS_PAYLOAD_KEYS) {
+    if (Object.hasOwn(document, key)) payload[key] = document[key];
+  }
   const sealed = sealPayload(payload, valuePath);
   if (sealed.journalId !== document.journalId) {
     throw new Error(`${valuePath}.journalId does not match its exact payload.`);
@@ -1548,6 +1734,9 @@ function successor(prior, changes) {
       incarnationId: current.incarnationId,
       providerIntent: current.providerIntent,
       phase: current.phase,
+      ...(current.awsUntrackedIds
+        ? { awsUntrackedIds: current.awsUntrackedIds }
+        : {}),
       mutationAttempts: current.mutationAttempts,
       resources: current.resources,
       destroyAttempts: current.destroyAttempts,
@@ -1776,6 +1965,8 @@ export function prepareSingleNodeDeploymentMutations(prior, values) {
     );
   }
   if (additions.length === 0) return current;
+  if (current.awsUntrackedIds)
+    throw new Error('Cannot prepare a launch over conflicting EC2 inventory.');
   return successor(current, {
     mutationAttempts: [...current.mutationAttempts, ...additions],
   });
@@ -1792,7 +1983,7 @@ export function prepareSingleNodeDeploymentMutation(prior, value) {
 }
 
 /**
- * Resolve one prepared mutation as a provider-confirmed rejection. Removing
+ * Resolve one prepared request as a provider-confirmed rejection. Removing
  * the current fence is safe only when the provider returned a definite
  * non-commit response; ambiguous outcomes must remain prepared for inventory
  * recovery. The prior generation retains the rejected attempt in the durable
@@ -1841,10 +2032,179 @@ export function rejectSingleNodeDeploymentMutation(prior, value) {
       'singleNodeDeploymentJournal cannot reject a mutation with resource evidence.',
     );
   }
+  // RunInstances prepares two roles for one request. Its instance evidence
+  // identifies the request; never release half the pair or a completed role.
+  const roles = new Set([evidence.role]);
+  if (
+    current.providerIntent.provider === 'aws' &&
+    evidence.role === 'instance'
+  ) {
+    const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
+    if (
+      root?.state !== 'prepared' ||
+      root.observedCompute ||
+      current.awsUntrackedIds ||
+      resourceForRole(current.resources, 'rootVolume') !== null
+    ) {
+      throw new Error(
+        'singleNodeDeploymentJournal cannot reject resolved compute.',
+      );
+    }
+    roles.add('rootVolume');
+  }
   return successor(current, {
     mutationAttempts: current.mutationAttempts.filter(
       (/** @type {Record<string, any>} */ candidate) =>
-        candidate.role !== evidence.role,
+        !roles.has(candidate.role),
+    ),
+  });
+}
+
+/**
+ * Upgrade an existing ID constraint only after an ownership-qualified
+ * instance read. This permits expiry checks on a later destroy, not adoption.
+ * Older observedCompute records and volume attachments carry no such proof.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} id - Instance ID verified against the launch identity.
+ * @returns {Readonly<Record<string, any>>} - Current or successor.
+ */
+export function recordSingleNodeDeploymentAwsVerifiedInstance(prior, id) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const instance = evidenceForRole(current.mutationAttempts, 'instance');
+  const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
+  if (
+    current.providerIntent.provider !== 'aws' ||
+    instance?.state !== 'prepared' ||
+    root?.state !== 'prepared' ||
+    typeof id !== 'string' ||
+    id !== root.observedCompute?.instanceId
+  )
+    throw new Error('Cannot verify an unobserved EC2 launch identity.');
+  if (instance.verifiedInstanceId === id) return current;
+  return successor(current, {
+    mutationAttempts: current.mutationAttempts.map(
+      (/** @type {Record<string, any>} */ attempt) =>
+        attempt === instance ? { ...attempt, verifiedInstanceId: id } : attempt,
+    ),
+  });
+}
+
+/**
+ * Bind the prepared launch to positive inventory before another read can fail.
+ * Keep both constraints on the root fence, the last role to resolve. Neither
+ * ID becomes a resource, deletion authority or proof of termination here.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} value - Monotonically extended ID constraints.
+ * @param {unknown} [extra] - Other IDs from the same page, committed atomically.
+ * @returns {Readonly<Record<string, any>>} - Current or successor.
+ */
+export function recordSingleNodeDeploymentAwsComputeObservation(
+  prior,
+  value,
+  extra,
+) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
+  const observedCompute = validateAwsComputeObservation(value);
+  const before = root?.observedCompute;
+  // A previously stripped root mapping can reappear during destruction.
+  // Retain the new constraint for subsequent absence checks, never reopen
+  // the outcome or grant authority to delete the disk.
+  const lateMapping =
+    current.phase === 'destroying' &&
+    root?.state === 'absent' &&
+    observedCompute.instanceId ===
+      resourceForRole(current.resources, 'instance')?.providerResourceId &&
+    observedCompute.rootVolumeId !== null;
+  if (
+    current.providerIntent.provider !== 'aws' ||
+    !['provisioning', 'destroying'].includes(current.phase) ||
+    (!lateMapping &&
+      (root?.state !== 'prepared' ||
+        current.destroyAttempts.length ||
+        current.deletionRecords.length)) ||
+    (before?.instanceId && before.instanceId !== observedCompute.instanceId) ||
+    (before?.rootVolumeId &&
+      before.rootVolumeId !== observedCompute.rootVolumeId)
+  ) {
+    throw new Error(
+      'singleNodeDeploymentJournal cannot replace observed EC2 identity.',
+    );
+  }
+  const untracked =
+    extra === undefined
+      ? current.awsUntrackedIds
+      : mergeAwsUntrackedIds(current, extra);
+  if (
+    untracked === current.awsUntrackedIds &&
+    before?.instanceId === observedCompute.instanceId &&
+    before?.rootVolumeId === observedCompute.rootVolumeId
+  )
+    return current;
+  return successor(current, {
+    ...(untracked ? { awsUntrackedIds: untracked } : {}),
+    mutationAttempts: current.mutationAttempts.map(
+      (/** @type {Record<string, any>} */ attempt) =>
+        attempt === root ? { ...attempt, observedCompute } : attempt,
+    ),
+  });
+}
+
+/**
+ * Remember conflicting inventory without manufacturing a launch attempt,
+ * replacing a pinned ID or adding an owned resource.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} value - Additional search-only IDs.
+ * @returns {Readonly<Record<string, any>>} - Current or successor.
+ */
+export function recordSingleNodeDeploymentAwsUntrackedIds(prior, value) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  if (
+    current.providerIntent.provider !== 'aws' ||
+    !['provisioning', 'destroying'].includes(current.phase)
+  )
+    throw new Error('Cannot record untracked EC2 inventory.');
+  const awsUntrackedIds = mergeAwsUntrackedIds(current, value);
+  return awsUntrackedIds === current.awsUntrackedIds
+    ? current
+    : successor(current, { awsUntrackedIds });
+}
+
+/**
+ * Resolve an unrecorded AWS root after a terminated instance and independent
+ * volume absence were verified. Never invent an ID or grant deletion rights.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} value - Exact prepared root fence.
+ * @returns {Readonly<Record<string, any>>} - Destroy-only successor.
+ */
+export function recordSingleNodeDeploymentAbsentAwsRootVolume(prior, value) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  const root = evidenceForRole(current.mutationAttempts, 'rootVolume');
+  if (
+    current.providerIntent.provider !== 'aws' ||
+    current.phase !== 'destroying' ||
+    root?.state !== 'prepared' ||
+    resourceForRole(current.resources, 'instance')?.state !== 'present' ||
+    resourceForRole(current.resources, 'securityGroup')?.state !== 'present' ||
+    current.destroyAttempts.length !== 0 ||
+    current.deletionRecords.length !== 0 ||
+    JSON.stringify(root.evidence) !==
+      JSON.stringify(
+        validateAwsProvisioningMutationAttempt(
+          value,
+          current.providerIntent.intent,
+          'rootVolume',
+        ),
+      )
+  ) {
+    throw new Error(
+      'singleNodeDeploymentJournal cannot settle an unverified AWS root.',
+    );
+  }
+  return successor(current, {
+    mutationAttempts: current.mutationAttempts.map(
+      (/** @type {Record<string, any>} */ attempt) =>
+        attempt === root ? { ...attempt, state: 'absent' } : attempt,
     ),
   });
 }
@@ -1883,18 +2243,28 @@ export function completeSingleNodeDeploymentMutation(prior, value) {
       (/** @type {Record<string, any>} */ candidate) =>
         candidate.role === providerRecord.role,
     ) || null;
-  if (attempt === null) {
+  if (attempt === null || attempt.state === 'absent') {
     throw new Error(
       'singleNodeDeploymentJournal mutation was not durably prepared.',
     );
   }
   const providerResourceId = providerRecord.providerResourceId;
+  const observed = attempt.observedCompute;
+  if (
+    observed &&
+    ((observed.rootVolumeId !== null &&
+      observed.rootVolumeId !== providerResourceId) ||
+      !resourceForRole(current.resources, 'instance'))
+  ) {
+    throw new Error(
+      'singleNodeDeploymentJournal cannot replace observed EC2 identity.',
+    );
+  }
+  const outcome = { ...attempt, state: 'succeeded', providerResourceId };
+  delete outcome.observedCompute;
+  delete outcome.verifiedInstanceId;
   const completed = validateMutationAttempt(
-    {
-      ...attempt,
-      state: 'succeeded',
-      providerResourceId,
-    },
+    outcome,
     current,
     'singleNodeDeploymentJournal.mutationAttempt',
   );
@@ -2562,7 +2932,22 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
     JSON.stringify(candidate.release) !== JSON.stringify(current.release);
 
   let expected;
-  if (candidate.phase !== current.phase) {
+  if (
+    JSON.stringify(candidate.awsUntrackedIds) !==
+    JSON.stringify(current.awsUntrackedIds)
+  ) {
+    expected = mutationAttemptsChanged
+      ? recordSingleNodeDeploymentAwsComputeObservation(
+          current,
+          evidenceForRole(candidate.mutationAttempts, 'rootVolume')
+            ?.observedCompute,
+          candidate.awsUntrackedIds,
+        )
+      : recordSingleNodeDeploymentAwsUntrackedIds(
+          current,
+          candidate.awsUntrackedIds,
+        );
+  } else if (candidate.phase !== current.phase) {
     if (
       mutationAttemptsChanged ||
       resourcesChanged ||
@@ -2606,7 +2991,11 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
     );
     if (
       changedAttempts.length === 0 &&
-      removedAttempts.length === 1 &&
+      (removedAttempts.length === 1 ||
+        (current.providerIntent.provider === 'aws' &&
+          removedAttempts.length === 2 &&
+          removedAttempts[0].role === 'instance' &&
+          removedAttempts[1].role === 'rootVolume')) &&
       !resourcesChanged
     ) {
       expected = rejectSingleNodeDeploymentMutation(
@@ -2616,6 +3005,35 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
     } else if (changedAttempts.length === 0 || removedAttempts.length !== 0) {
       throw new Error(
         'singleNodeDeploymentJournal successor must change a nonempty mutation batch.',
+      );
+    } else if (
+      !resourcesChanged &&
+      changedAttempts.length === 1 &&
+      changedAttempts[0].state === 'absent' &&
+      evidenceForRole(current.mutationAttempts, 'rootVolume')?.state ===
+        'prepared'
+    ) {
+      expected = recordSingleNodeDeploymentAbsentAwsRootVolume(
+        current,
+        changedAttempts[0].evidence,
+      );
+    } else if (
+      !resourcesChanged &&
+      changedAttempts.length === 1 &&
+      changedAttempts[0].verifiedInstanceId
+    ) {
+      expected = recordSingleNodeDeploymentAwsVerifiedInstance(
+        current,
+        changedAttempts[0].verifiedInstanceId,
+      );
+    } else if (
+      !resourcesChanged &&
+      changedAttempts.length === 1 &&
+      changedAttempts[0].observedCompute
+    ) {
+      expected = recordSingleNodeDeploymentAwsComputeObservation(
+        current,
+        changedAttempts[0].observedCompute,
       );
     } else if (!resourcesChanged) {
       expected = prepareSingleNodeDeploymentMutations(
@@ -3629,6 +4047,10 @@ export default {
   prepareSingleNodeDeploymentMutation,
   prepareSingleNodeDeploymentMutations,
   rejectSingleNodeDeploymentMutation,
+  recordSingleNodeDeploymentAbsentAwsRootVolume,
+  recordSingleNodeDeploymentAwsComputeObservation,
+  recordSingleNodeDeploymentAwsUntrackedIds,
+  recordSingleNodeDeploymentAwsVerifiedInstance,
   recordSingleNodeDeploymentActivation,
   recordSingleNodeDeploymentArtifact,
   recordSingleNodeDeploymentDeletion,

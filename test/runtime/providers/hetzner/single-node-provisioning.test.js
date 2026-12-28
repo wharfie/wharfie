@@ -737,6 +737,84 @@ describe('Hetzner single-node provisioning convergence', () => {
     ]);
   });
 
+  it('accepts unrelated operator labels on all three readbacks but still rejects reserved-label drift', async () => {
+    const fixture = await makeFixture();
+    const provider = makeProvider(fixture);
+    const input = {
+      ...fixture,
+      api: provider.api,
+      waitForAction: provider.waitForAction,
+      recordMutationAttempt: provider.recordMutationAttempt,
+      recordResource: provider.recordResource,
+    };
+    const first = await convergeHetznerSingleNodeProvisioning(input);
+    const read = {
+      intent: fixture.intent,
+      api: provider.api,
+      storedResourceIds: {
+        firewall: first.resources.firewallId,
+        primaryIp: first.resources.primaryIpId,
+        server: first.resources.serverId,
+      },
+    };
+    const resources = [
+      provider.state.firewalls[0],
+      provider.state.primaryIps[0],
+      provider.state.servers[0],
+    ];
+    for (const resource of resources) {
+      resource.labels = {
+        ...resource.labels,
+        [`${'a'.repeat(60)}.example.com/contact`]: 'ops',
+      };
+    }
+    await expect(
+      inspectHetznerSingleNodeProvisioning(read),
+    ).resolves.toMatchObject({
+      firewall: { state: 'exact' },
+      primaryIp: { state: 'exact' },
+      server: { state: 'exact' },
+    });
+    await expect(convergeHetznerSingleNodeProvisioning(input)).resolves.toEqual(
+      first,
+    );
+    expect(provider.state.creationOrder).toEqual([
+      'firewall',
+      'primaryIp',
+      'server',
+    ]);
+    const conflicting = {
+      ...resources[0],
+      labels: { ...resources[0].labels, 'wharfie.dev/spec': 'other' },
+    };
+    provider.api.listFirewalls.mockResolvedValueOnce([conflicting]);
+    await expect(
+      inspectHetznerSingleNodeProvisioning(read),
+    ).resolves.toMatchObject({
+      firewall: { state: 'conflict' },
+    });
+    provider.api.listFirewalls.mockResolvedValueOnce([conflicting]);
+    await expect(
+      convergeHetznerSingleNodeProvisioning(input),
+    ).rejects.toMatchObject({
+      code: 'HETZNER_PROVISIONING_CONFLICT',
+      role: 'firewall',
+    });
+    for (const resource of resources)
+      resource.labels['wharfie.dev/unrecognized'] = 'wrong';
+    await expect(
+      inspectHetznerSingleNodeProvisioning(read),
+    ).resolves.toMatchObject({
+      firewall: { state: 'conflict' },
+      primaryIp: { state: 'conflict' },
+      server: { state: 'conflict' },
+    });
+    await expect(
+      convergeHetznerSingleNodeProvisioning(input),
+    ).rejects.toMatchObject({ code: 'HETZNER_PROVISIONING_CONFLICT' });
+    expect(provider.state.creationOrder).toHaveLength(3);
+  });
+
   it('inspects exact resources once through only six read capabilities', async () => {
     const fixture = await makeFixture();
     const provider = makeProvider(fixture);

@@ -1336,6 +1336,28 @@ describe('AWS single-node read-only plan', () => {
     expect(JSON.stringify(plan)).not.toContain(sentinel);
   });
 
+  it('reports more residual resources than the expected deployment size', async () => {
+    const api = makeApi({
+      describeSecurityGroups: jest.fn(async () => ({
+        SecurityGroups: Array.from({ length: 4 }, (_, index) => ({
+          GroupId: `sg-0123456789abcdef${index}`,
+        })),
+      })),
+    });
+    await expect(
+      resolveAwsSingleNodePlan({
+        desired: makeDesired(),
+        providerScope: providerScope(),
+        api,
+      }),
+    ).resolves.toMatchObject({
+      status: 'blocked',
+      blockedReason: 'unbound-provider-resources',
+      inspection: { observedOwnedResourceCount: 4 },
+      actions: [],
+    });
+  });
+
   it('reads all ownership pages and deduplicates resource identifiers', async () => {
     const groupId = 'sg-0123456789abcdef0';
     const describeSecurityGroups = jest

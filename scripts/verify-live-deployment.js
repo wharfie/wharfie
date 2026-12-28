@@ -32,6 +32,7 @@ import { createSingleNodeDeploymentJournalStore } from '../src/core/runtime/sing
 import { validateSingleNodeDeploymentPreview } from '../src/core/runtime/single-node-deployment-preview.js';
 import { validateSingleNodeDeploymentStatus } from '../src/core/runtime/single-node-deployment-status.js';
 import { auditLiveDeploymentCleanupInChild } from './live-deployment-audit-child.js';
+import { checkedAwsSearchIds } from './live-deployment-provider-audit.js';
 import {
   buildLiveDeploymentCandidates,
   LIVE_DEPLOYMENT_APP_ID,
@@ -1358,6 +1359,22 @@ async function runAcceptance(options, dependencies) {
     if (state.applyAttempted && retirement === null) {
       await phase('cleanup', async () => {
         await ports.verifyExecutable(executable, state.artifactRecord);
+        // A detached root may have appeared only in an earlier audit, after
+        // the deployment journal became terminal. Carry those lookup IDs
+        // through both in-process polling and a fresh --cleanup invocation.
+        let awsSearchIds;
+        if (
+          state.provider === 'aws' &&
+          lstatSync(path.join(runDir, 'cleanup.json'), {
+            throwIfNoEntry: false,
+          })
+        ) {
+          const prior = readJson(runDir, 'cleanup.json');
+          assert.equal(prior.provider, state.provider);
+          assert.equal(prior.deploymentInstanceId, state.deploymentInstanceId);
+          if (prior.awsSearchIds !== undefined)
+            awsSearchIds = checkedAwsSearchIds(prior.awsSearchIds);
+        }
         let journal = await ports.readJournal(state, dataRoot);
         if (journal === null) {
           // Even an early refusal or an empty inventory cannot rule out a
@@ -1367,6 +1384,7 @@ async function runAcceptance(options, dependencies) {
             reason: 'apply-journal-missing',
             provider: state.provider,
             deploymentInstanceId: state.deploymentInstanceId,
+            ...(awsSearchIds ? { awsSearchIds } : {}),
           };
           writeJson(runDir, 'cleanup.json', cleanup);
           throw new Error('Apply journal missing; manual inventory required.');
@@ -1400,7 +1418,18 @@ async function runAcceptance(options, dependencies) {
         }
         const deadline = performance.now() + 120_000;
         do {
-          cleanup = await ports.audit({ journal, dataRoot, env: environment });
+          cleanup = await ports.audit({
+            journal,
+            dataRoot,
+            env: environment,
+            ...(awsSearchIds ? { awsSearchIds } : {}),
+          });
+          if (awsSearchIds || cleanup.awsSearchIds !== undefined) {
+            assert.equal(state.provider, 'aws');
+            const next = checkedAwsSearchIds(cleanup.awsSearchIds);
+            for (const id of awsSearchIds ?? []) assert.ok(next.includes(id));
+            awsSearchIds = next;
+          }
           writeJson(runDir, 'cleanup.json', cleanup);
           if (cleanup.status === 'absent') return;
           assert.equal(

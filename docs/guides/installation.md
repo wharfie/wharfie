@@ -164,5 +164,72 @@ automated lifecycle coverage and completed the equivalent live slice in
 `fsn1`. Wharfie provisions only its fixed capability substrate and is not a
 general infrastructure-as-code system.
 
+### Recovering an interrupted first apply
+
+Keep the original data root and credentials. On AWS, a first EC2 launch
+refused for a recognized quota or permission error (for example
+`VcpuLimitExceeded`) reports that code after Wharfie checks for an instance
+and disk. Fix the cause and repeat `deployment apply`, or run
+`deployment destroy` to remove the security group without launching a node.
+An earlier request whose reply was lost is different: even a later refusal
+cannot prove that the first request failed. Wharfie keeps the paired create
+records and checks inventory. Recovery can replay the same fenced request
+with the original client token only while no instance or disk has been seen.
+Even if a later read fails, Wharfie saves possible launch IDs in the journal.
+These IDs rule out a different instance or disk on retry. They do not prove
+ownership or authorize deletion. Do not discard the journal to force another
+launch.
+
+If a root disk appears before its instance, Wharfie waits for the instance
+instead of requesting another launch. If the instance terminated before
+apply recorded its root disk, destroy checks for a surviving disk by deployment
+tags, instance attachment and any previously observed disk ID. A tag match
+does not end the search. A possible root seen only while detaching is still
+checked by ID on later retries, even if its tags are gone.
+
+An unrelated data disk seen only through its attachment can block cleanup
+until it detaches. If the disk is clearly separate from the root, has no
+Wharfie ownership tags and has `DeleteOnTermination` set to `false`, retry
+destroy after detachment. The disk can remain in the account. Likewise, a
+rescue host can remain after a disk under investigation is removed. Previously
+recorded IDs still require independent checks.
+
+EC2 can remove tags from a terminated instance. Wharfie accepts missing tags
+only on that termination record, with matching launch token, account and
+launch identity. Conflicting tags still block recovery. Live instances and
+disks require full ownership evidence.
+
+If EC2 has already dropped the termination record, destroy needs a journal
+that recorded the instance as owned or separately saved its verified launch
+identity before apply was interrupted. An ID alone, including one from a disk
+attachment or an older journal’s partial observation, cannot qualify. Destroy
+requires four explicit EC2 not-found responses for that instance over at
+least three minutes, with independent inventory checks. If interrupted before
+settlement, retry destroy to repeat those checks. Empty listings alone cannot
+resolve the launch.
+
+Wharfie verifies ownership of the live root before terminating the instance
+and waits for any retained root to detach before deleting it. Even if the
+journal lists only a security group, destroy checks for a leftover instance
+or disk before deleting the group and confirming cleanup. Unexpected IDs
+remain in the journal for independent lookups. A surviving disk without a
+verified mapping, an unexpected attachment or conflicting inventory blocks
+cleanup. Keep the journal and retry destroy after the inventory settles.
+If the journal reaches its limit of 128 unexpected IDs, automatic cleanup
+stops because the inventory may be incomplete.
+
+On Hetzner, repeat apply with the same `HCLOUD_TOKEN` to finish publishing a
+complete private credential binding after interruption. Status and destroy
+can verify an already published binding even if its temporary hard link
+remains. Older versions could leave a separate private candidate beside
+the published binding. Wharfie leaves that file alone and checks its token
+if complete. If only a single private, empty pre-write file remains, apply
+can create a fresh binding beside it. If that write also stops before
+publication, repeat apply with the same token to resume the one complete
+candidate beside the older empty file. Status and destroy still require a
+published binding. Multiple unpublished candidates with data, malformed
+files, unrelated entries and unverified hard links block recovery. Destroy
+also stops if the firewall still has targets or the IP remains assigned.
+
 See the [quickstart](quickstart.md) to package your first CLI, or the
 [CLI and runtime reference](cli-reference.md) for local and deployment commands.

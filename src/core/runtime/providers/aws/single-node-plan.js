@@ -1617,8 +1617,8 @@ export function validateAwsSingleNodePlan(
   if (
     !Number.isSafeInteger(inspectionValue.observedOwnedResourceCount) ||
     inspectionValue.observedOwnedResourceCount < 0 ||
-    inspectionValue.observedOwnedResourceCount >
-      EXPECTED_OWNED_RESOURCE_COUNT ||
+    // Each of the three inventory reads can find multiple unbound resources.
+    inspectionValue.observedOwnedResourceCount > 3 * MAX_RECORDS ||
     !['absent', 'unbound-conflict'].includes(inspectionValue.status) ||
     (inspectionValue.observedOwnedResourceCount === 0) !==
       (inspectionValue.status === 'absent')

@@ -258,7 +258,9 @@ export function decodeHetznerFirewall(value) {
     name: nonEmptyString(value.name),
     labels: labels(value.labels),
     rules: Object.freeze(value.rules.map(firewallRule)),
-    appliedTo: Object.freeze(value.applied_to.map(firewallResource)),
+    appliedTo: Object.freeze(
+      value.applied_to.map((item) => firewallResource(item)),
+    ),
   });
 }
 

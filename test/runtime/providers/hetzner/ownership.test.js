@@ -289,6 +289,9 @@ describe('Hetzner ownership match classification', () => {
       labels: {
         ...ownership.labels,
         'operator.example/environment': 'development',
+        'cost-center.platform.infrastructure.example.com/business-unit-owner':
+          'platform',
+        [`${'a'.repeat(255)}/${'b'.repeat(63)}`]: 'bounded',
         'operator.example/note': sentinel,
       },
     });
@@ -299,6 +302,23 @@ describe('Hetzner ownership match classification', () => {
     expect(JSON.stringify(result)).not.toContain(sentinel);
     expect(result).not.toHaveProperty('labels');
     expect(result).not.toHaveProperty('name');
+  });
+
+  it.each([
+    'a'.repeat(64),
+    `${'a'.repeat(256)}/b`,
+    `prefix/${'b'.repeat(64)}`,
+    'prefix/a/b',
+    '/name',
+    'prefix/',
+  ])('rejects malformed or oversized operator label %s', (key) => {
+    const ownership = makeOwnership();
+    const match = makeMatch(ownership, {
+      labels: { ...ownership.labels, [key]: 'platform' },
+    });
+    expect(() => classify(ownership, { matches: [match] })).toThrow(
+      /invalid Hetzner label/u,
+    );
   });
 
   it('fails closed on multiple matches even when both appear exact', () => {

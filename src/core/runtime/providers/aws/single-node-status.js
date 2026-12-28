@@ -12,7 +12,9 @@ import {
   AwsSingleNodeEvidenceUnknownError,
   inspectAwsSingleNodeInstance,
   inspectAwsSingleNodeRootVolume,
+  inspectAwsSingleNodeRootVolumeSlot,
   inspectAwsSingleNodeSecurityGroup,
+  inspectAwsSingleNodeUntrackedCompute,
 } from './single-node-evidence.js';
 
 const INPUT_KEYS = new Set(['journal']);
@@ -21,6 +23,8 @@ const DEPENDENCY_KEYS = new Set([
   'inspectSecurityGroup',
   'inspectInstance',
   'inspectRootVolume',
+  'inspectRootVolumeSlot',
+  'inspectUntrackedCompute',
 ]);
 const AUTHORITY_KEYS = new Set([
   'schemaVersion',
@@ -453,6 +457,7 @@ async function inspectSafely(inspect, input, normalize) {
     if (error instanceof AwsSingleNodeEvidenceConflictError) {
       return Object.freeze({
         id: null,
+        rootVolumeId: null,
         state: /** @type {const} */ ('conflict'),
         publicIpv4: null,
       });
@@ -517,6 +522,8 @@ function bindResource(journal, role, observed) {
       durable.publicIpv4 !== observed.publicIpv4)
   ) {
     state = 'conflict';
+  } else if (durable === null && attempt?.state === 'absent') {
+    state = observed.state === 'absent' ? 'absent' : 'conflict';
   } else if (durable === null && observed.state === 'absent') {
     state = attempt === null ? 'absent' : 'settling';
   } else if (
@@ -613,6 +620,10 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
       const securityGroupDurable = durableResource(journal, 'securityGroup');
       const instanceDurable = durableResource(journal, 'instance');
       const rootVolumeDurable = durableResource(journal, 'rootVolume');
+      const rootAttempt = durableAttempt(journal, 'rootVolume');
+      const observed = rootAttempt?.observedCompute;
+      const pinnedInstanceId =
+        instanceDurable?.providerResourceId ?? observed?.instanceId ?? null;
       const securityGroup = await inspectSafely(
         ports.inspectSecurityGroup,
         {
@@ -647,32 +658,95 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
           {
             intent,
             securityGroupId,
-            storedResourceId: instanceDurable?.providerResourceId ?? null,
+            storedResourceId: pinnedInstanceId,
             api: authority.api,
           },
           normalizeInstance,
         );
       }
 
-      const instanceId =
-        instance.id ?? instanceDurable?.providerResourceId ?? null;
+      const instanceId = instance.id ?? pinnedInstanceId;
       const rootVolumeId =
         instance.rootVolumeId ?? rootVolumeDurable?.providerResourceId ?? null;
       /** @type {Readonly<Record<string, any>>} */
       let rootVolume;
-      if (instanceId === null || rootVolumeId === null) {
-        rootVolume =
-          rootVolumeDurable === null
-            ? Object.freeze({
-                id: null,
-                state: /** @type {const} */ ('absent'),
-                publicIpv4: null,
-              })
-            : Object.freeze({
-                id: rootVolumeDurable.providerResourceId,
-                state: /** @type {const} */ ('conflict'),
-                publicIpv4: null,
-              });
+      if (
+        rootVolumeId === null &&
+        observed?.rootVolumeId &&
+        instanceId !== null
+      ) {
+        // Check even a stripped mapping by its prior ID. A constraint alone
+        // cannot project an owned resource or a usable attachment.
+        rootVolume = await inspectSafely(
+          ports.inspectRootVolume,
+          {
+            intent,
+            instanceId,
+            rootVolumeId: observed.rootVolumeId,
+            api: authority.api,
+          },
+          (value) => {
+            const disk = normalizeRootVolume(value);
+            const blocked =
+              disk.state === 'conflict' ||
+              (instance.id !== null &&
+                instance.state === 'absent' &&
+                isPlainObject(value) &&
+                value.status !== 'deleting');
+            return Object.freeze({
+              id: null,
+              publicIpv4: null,
+              state:
+                disk.state === 'absent'
+                  ? 'absent'
+                  : blocked
+                    ? 'conflict'
+                    : 'settling',
+            });
+          },
+        );
+      } else if (rootVolumeId === null) {
+        // A stripped tombstone, a refused launch or a group-only journal
+        // supplies no mapping. Check independently for deployment residue.
+        rootVolume = await inspectSafely(
+          ports.inspectRootVolumeSlot,
+          {
+            intent,
+            api: authority.api,
+            instanceId,
+            rootVolumeId: observed?.rootVolumeId ?? null,
+          },
+          (slot) => {
+            if (!isPlainObject(slot)) throw new AwsSingleNodeStatusReadError();
+            const settling =
+              rootAttempt?.state === 'prepared' &&
+              (!observed?.rootVolumeId ||
+                observed.rootVolumeId === slot.volumeId) &&
+              ['present', 'deleting'].includes(slot.status) &&
+              (instanceId === null ||
+                slot.attachedInstanceId === null ||
+                slot.attachedInstanceId === instanceId) &&
+              (instance.id === null ||
+                instance.state !== 'absent' ||
+                slot.status === 'deleting');
+            return Object.freeze({
+              id: null,
+              publicIpv4: null,
+              state:
+                slot.status === 'absent'
+                  ? 'absent'
+                  : settling
+                    ? 'settling'
+                    : 'conflict',
+            });
+          },
+        );
+      } else if (instanceId === null) {
+        rootVolume = Object.freeze({
+          id: rootVolumeId,
+          state: /** @type {const} */ ('conflict'),
+          publicIpv4: null,
+        });
       } else {
         rootVolume = await inspectSafely(
           ports.inspectRootVolume,
@@ -687,11 +761,42 @@ export function createAwsSingleNodeStatusFactory(dependencies) {
       }
       if (
         instance.rootVolumeId !== null &&
-        rootVolume.id !== null &&
-        instance.rootVolumeId !== rootVolume.id
+        ((rootVolume.id !== null && instance.rootVolumeId !== rootVolume.id) ||
+          (observed?.rootVolumeId &&
+            observed.rootVolumeId !== instance.rootVolumeId) ||
+          (rootVolumeDurable !== null &&
+            instance.rootVolumeId !== rootVolumeDurable.providerResourceId))
       ) {
         instance = Object.freeze({ ...instance, state: 'conflict' });
         rootVolume = Object.freeze({ ...rootVolume, state: 'conflict' });
+      }
+      if (journal.awsUntrackedIds) {
+        // IDs outside the launch pair are lookup obligations only. Report
+        // residue without exposing any of those IDs as the owned resource.
+        const extra = await inspectSafely(
+          ports.inspectUntrackedCompute,
+          { intent, api: authority.api, ids: journal.awsUntrackedIds },
+          (value) => ({
+            state:
+              isPlainObject(value) && value.status === 'absent'
+                ? 'absent'
+                : 'conflict',
+          }),
+        );
+        if (extra.state === 'conflict') {
+          if (
+            journal.awsUntrackedIds.some((/** @type {string} */ id) =>
+              id.startsWith('i-'),
+            )
+          )
+            instance = Object.freeze({ ...instance, state: 'conflict' });
+          if (
+            journal.awsUntrackedIds.some((/** @type {string} */ id) =>
+              id.startsWith('vol-'),
+            )
+          )
+            rootVolume = Object.freeze({ ...rootVolume, state: 'conflict' });
+        }
       }
       result = createResult(
         journal,
@@ -731,6 +836,8 @@ const productionStatus = createAwsSingleNodeStatusFactory({
   inspectSecurityGroup: inspectAwsSingleNodeSecurityGroup,
   inspectInstance: inspectAwsSingleNodeInstance,
   inspectRootVolume: inspectAwsSingleNodeRootVolume,
+  inspectRootVolumeSlot: inspectAwsSingleNodeRootVolumeSlot,
+  inspectUntrackedCompute: inspectAwsSingleNodeUntrackedCompute,
 });
 
 /**
