@@ -8,6 +8,7 @@ use crate::{
     operator::USAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -223,6 +224,42 @@ fn prune_requires_one_explicit_positive_age() {
     ] {
         assert!(parse(invalid).is_err(), "{invalid}");
     }
+}
+
+/// Check the environment of this process, and nothing else. The caller has not
+/// looked for a data root: a missing, foreign or damaged one can't matter.
+/// Report names only.
+pub(crate) fn check_environment(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
+    let mut saw_only = false;
+    let mut saw_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--environment-only" if !saw_only => saw_only = true,
+            "--json" if !saw_json => saw_json = true,
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let identity = host.identity();
+    let missing = host.environment().missing();
+    let healthy = missing.is_empty();
+    println!(
+        "{}",
+        json!({
+            "schemaVersion": 1,
+            "kind": "wharfie.resident.environment",
+            "authority": "none",
+            "healthy": healthy,
+            "issues": if healthy { vec![] } else { vec!["missing-environment"] },
+            "appId": identity.app_id,
+            "revisionId": identity.revision_id,
+            "checks": {"missingEnvironment": missing},
+        })
+    );
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
 fn parse_doctor(args: &[String]) -> Result<bool> {

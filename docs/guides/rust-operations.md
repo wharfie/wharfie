@@ -204,13 +204,26 @@ If your app [declares settings](rust-applications.md#declare-activity-settings),
 run `"$app" wharfie doctor` in the environment you intend to use for the
 worker. `missing-environment` (exit 2) lists absent, empty or non-UTF-8
 settings by name in `checks.missingEnvironment`, even before a store exists.
+An `optional` setting is listed only if it is set to such a value.
 This checks the calling process, not another process's environment.
 Workers and foreground runs check settings before taking ownership.
 
-`service unit` and `service launch-agent` copy the current `pass` values
-into the generated file. Set them before generating it, use printable text
-without control characters and regenerate when they change. Both commands
-list required `secret` names on stderr. Supply those separately to the
+To check the settings alone, for example from the launcher of an MCP client:
+
+```sh
+"$app" wharfie doctor --environment-only --json
+```
+
+This needs no `WHARFIE_DATA_ROOT` and ignores one that is set. It opens and
+creates no store and starts no worker or activity. It exits 0 or 2 like
+`doctor` and reports names, never values, in `checks.missingEnvironment`.
+
+`service unit`, `service launch-agent` and `service install` copy the current
+`pass` values, and each `optional` value that is set, into the generated file.
+Set them before generating it, use printable text without control characters
+and regenerate when they change. If you regenerate or reinstall with an
+`optional` setting unset, the service loses it. All three commands list
+required `secret` names on stderr. Supply those separately to the
 worker, for example with a private systemd `EnvironmentFile` in an override
 or a supervisor that retrieves the secrets before starting `service run`.
 A login job doesn't inherit exports from your terminal.
@@ -260,8 +273,9 @@ after an upgrade, `previousExecutable`. The installer keeps private,
 revision-named copies under `~/Library/Application Support/Wharfie/io.wharfie.<app-id>/`.
 You can now rebuild the original. Keep the installed files and the root
 stable. Set [activity settings](#configure-activity-settings) for each install:
-`pass` values are written to the plist and private installer receipt. Set
-secrets separately for the login worker and for your terminal's health check.
+`pass` values and the `optional` values that are set are written to the plist
+and private installer receipt. Set secrets separately for the login worker and
+for your terminal's health check.
 The installer never copies secrets into either file.
 
 **Upgrade or roll back.** Run `service install` from the new build, or from
@@ -598,6 +612,26 @@ Takeover fences the old coordinator. Original timer deadlines and signal
 waits survive. An attempt that started without a committed outcome becomes
 `UNCERTAIN`. Starting another worker does not retry it unless it is an
 [explicitly retryable runtime job](#operate-runtime-jobs).
+
+These commands can execute work, so they need every
+[activity setting](#configure-activity-settings) before they take over. To
+settle a crashed attempt without the app's settings or secrets, append
+`--recovery-only`:
+
+```sh
+"$app" wharfie resume --name NAME --takeover EPOCH --recovery-only
+"$app" wharfie worker --takeover EPOCH --recovery-only
+```
+
+Use the first for a foreground run and the second for a worker or service.
+Each needs the same executable revision and the current epoch, and at least
+one `STARTED` attempt. It fences the old coordinator, marks its started
+attempts `UNCERTAIN` and leaves the store `IDLE`. It launches nothing and
+leaves queued work, timers and signal waits as they were. It exits 0 once that
+is recorded. If a check fails, nothing changes. It also refuses a worker that
+is still running. A foreground run has no such check, so confirm that its
+process is gone. Then [settle the attempt](#protect-writers-and-settle-unknown-outcomes).
+Continuing the queue still takes a worker with valid settings.
 
 ## Protect writers and settle unknown outcomes
 

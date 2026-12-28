@@ -290,7 +290,7 @@ fn activity_outcome(start: &Value, frames: Vec<Value>) -> Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Identity, native::manifest::Manifest, native::mcp::Tools};
+    use crate::{Host, Identity, native::manifest::Manifest, native::mcp::Tools};
     use std::sync::{Arc, Mutex, atomic::AtomicUsize};
     use wharfie_app::{ActivityError, App};
 
@@ -415,6 +415,32 @@ mod tests {
         );
         other["error"]["code"] = json!("unknown");
         assert_eq!(reply(tool, vec![other]), generic);
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_never_learns_which_setting_stopped_an_activity() -> Result<()> {
+        let app = App::new().activity("read", |_: Value, _: &wharfie_app::Context| {
+            Ok::<_, ActivityError>(())
+        });
+        let manifest = json!({
+            "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"unset"},
+            "environment":{"secret":["UNSETAPP_TOKEN"]}, "activities":{"read":{}},
+            "mcp":{"tools":{"read":{
+                "description":"Read", "inputSchema":{"type":"object"}, "activity":"read"
+            }}}
+        });
+        let host = Native::open(&app, &manifest.to_string())?;
+        let session = Session {
+            host: &host,
+            handlers: app.mcp_tools(),
+            admission: Mutex::new(()),
+        };
+        let tool = &host.manifest.mcp().unwrap().tools["read"];
+        let reply = session.call("read", tool, json!({}), &AtomicBool::new(false));
+        assert_eq!(reply, failure("Activity failed."));
+        // The operator can tell, from the same environment.
+        assert_eq!(host.environment().missing(), ["UNSETAPP_TOKEN"]);
         Ok(())
     }
 

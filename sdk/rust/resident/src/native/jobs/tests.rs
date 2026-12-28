@@ -216,6 +216,33 @@ fn a_regressed_epoch_cannot_retire_or_replace_an_unknown_attempt() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn recovery_alone_admits_no_retry() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let jobs = client(root.path())?;
+    jobs.put("page:42", Job::new("read", Value::Null).at(0).retry(2, 1))?;
+    let mut db = jobs.ledger()?;
+    let epoch = db.acquire_worker(None)?;
+    jobs.turn(&mut db, epoch, 1)?;
+    claim(&mut db, epoch)?;
+    drop(db);
+    let mut db = jobs.ledger()?;
+    let (epoch, runs) = db.recover(None, epoch)?;
+    assert_eq!(runs.len(), 1);
+    // The app's retry policy is due, but only a worker can act on it.
+    let status = jobs.status()?;
+    assert_eq!((status.occurrence, status.attempt), (1, 1));
+    assert!(status.due_at_unix_ms.is_some());
+    assert_eq!(status.last_run.unwrap()["status"], "UNCERTAIN");
+    let status = db.worker_status()?;
+    assert_eq!(
+        (&status["status"], &status["ready"]),
+        (&json!("IDLE"), &json!(0))
+    );
+    assert!(!db.has_ready_work(epoch)?);
+    Ok(())
+}
+
 fn claim(db: &mut Ledger, epoch: i64) -> Result<(Session, Value)> {
     let Work::Attempt(session, frame) = db.next_work(epoch, true)? else {
         anyhow::bail!("no attempt")

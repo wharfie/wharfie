@@ -864,7 +864,8 @@ fn declared_settings_are_refreshed_without_persisting_secrets() -> Result<()> {
         let status = std::process::Command::new(env::current_exe()?)
             .args(["--exact", "service::install::tests::declared_settings_are_refreshed_without_persisting_secrets"])
             .env(CHILD, "1").env("DEMO_ONE", "one & two").env("DEMO_TWO", "next")
-            .env("DEMO_SECRET", "sentinel").status()?;
+            .env("DEMO_SECRET", "sentinel").env("DEMO_MODE", "fast").env("DEMO_BROKEN", "")
+            .status()?;
         ensure!(status.success(), "settings child failed");
         return Ok(());
     }
@@ -874,7 +875,9 @@ fn declared_settings_are_refreshed_without_persisting_secrets() -> Result<()> {
     let adopt = ["--adopt".into(), old.to_string_lossy().into_owned()];
     for (name, expected) in [("DEMO_ONE", "one &amp; two"), ("DEMO_TWO", "next")] {
         let config = Config {
-            environment: serde_json::from_value(json!({"pass":[name], "secret":["DEMO_SECRET"]}))?,
+            environment: serde_json::from_value(json!({
+                "pass":[name], "optional":["DEMO_MODE", "DEMO_ABSENT"], "secret":["DEMO_SECRET"],
+            }))?,
             health: Default::default(),
         };
         let i = Installer::open(&config, s.home.path(), s.root.path(), &s.launch)?;
@@ -897,6 +900,8 @@ fn declared_settings_are_refreshed_without_persisting_secrets() -> Result<()> {
         };
         let plist = i.files.plist()?.unwrap();
         assert!(plist.contains(expected));
+        assert!(plist.contains("<key>DEMO_MODE</key><string>fast</string>"));
+        assert!(!plist.contains("DEMO_ABSENT"));
         let state = serde_json::to_string(&i.files.load()?)?;
         for text in [plist, state, receipt.to_string()] {
             assert!(!text.contains("sentinel"));
@@ -904,6 +909,19 @@ fn declared_settings_are_refreshed_without_persisting_secrets() -> Result<()> {
         }
     }
     assert_eq!(s.installer(&OLD)?.status()?["handoffCount"], 0);
+
+    // An optional setting is absent or usable. Don't install a broken one,
+    // and don't leave it out silently either.
+    let broken = Config {
+        environment: serde_json::from_value(json!({"optional":["DEMO_BROKEN"]}))?,
+        health: Default::default(),
+    };
+    let i = Installer::open(&broken, s.home.path(), s.root.path(), &s.launch)?;
+    let before = (i.files.plist()?, i.status()?["version"].clone());
+    let error = i.apply(&old, Request::parse("install", &[])?).unwrap_err();
+    assert!(format!("{error:#}").contains("DEMO_BROKEN"));
+    assert_eq!((i.files.plist()?, i.status()?["version"].clone()), before);
+    drop(i);
 
     s.apply(&NEXT, APPROVED)?;
     s.apply(&OLD, APPROVED)?;
