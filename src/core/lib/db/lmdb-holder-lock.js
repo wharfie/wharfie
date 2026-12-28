@@ -365,10 +365,9 @@ export function assertMayCreateLocalStore(dbRoot, options = {}) {
         if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EACCES') {
           throw error;
         }
-        // Linux's protected_symlinks refuses to follow another user's link
-        // in a sticky world-writable directory.
+        // A protected link and a private ancestor of its target both give EACCES.
         throw inaccessible(
-          `the link ${candidate} on the way (uid ${stats.uid}) could not be followed: the system refused (protected symbolic links)`,
+          `the link ${candidate} on the way (uid ${stats.uid}) could not be followed: check for protected symbolic links or a private directory above the target`,
         );
       }
       if (denied) {

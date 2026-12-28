@@ -646,6 +646,27 @@ describe('execution ledger DynamoDB run snapshots', () => {
     },
   );
 
+  test('a transient empty query can recover but cannot hide a known head', async () => {
+    const { db, fakeDocClient } = await createMockedDynamoDB();
+    try {
+      const ledger = createExecutionLedger({
+        db,
+        tableName,
+        now: createClock(),
+      });
+      const created = await ledger.createManualRun(manualRun());
+      fakeDocClient.__queueQueryResponses([{ Items: [] }]);
+      await expect(ledger.getRun(RUN_ID)).resolves.toEqual(created.run);
+
+      fakeDocClient.__queueQueryResponses(Array(3).fill({ Items: [] }));
+      await expect(ledger.getRun(RUN_ID)).rejects.toBeInstanceOf(
+        ExecutionLedgerProjectionError,
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
   test('a stable missing receipt is corruption, not a retryable race', async () => {
     const { db, fakeDocClient } = await createMockedDynamoDB();
     try {

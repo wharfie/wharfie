@@ -19,6 +19,10 @@ import {
 } from '../../src/core/lib/db/tables/execution-ledger.js';
 import { createLocalExecutionPayloadStore } from '../../src/core/lib/payload-store/local.js';
 import { ExecutionLedgerReadyWorkKind } from '../../src/core/lib/ledger/ready-work.js';
+import {
+  createExecutionLedgerRunDirectoryScope,
+  getExecutionLedgerRunDirectorySortKey,
+} from '../../src/core/lib/ledger/run-directory.js';
 import { MANAGED_EFFECT_SUCCESSOR_ACTIVITY_ID } from '../../src/core/lib/ledger/managed-effect-successor-contract.js';
 import { createWorkflowRunId } from '../../src/core/lib/ledger/workflow-execution-contract.js';
 import {
@@ -1540,8 +1544,33 @@ for (const adapter of getAdapterMatrix()) {
         );
         expect(commits).toBe(0);
 
-        // A row that never matches its run still fails closed.
+        // Losing every head fence is contention, not a corrupt projection.
         commits = 10;
+        const busy = ledger.listRuns({ appId: APP_ID });
+        if (adapter.name === 'dynamodb') {
+          await expect(busy).rejects.toBeInstanceOf(
+            ExecutionLedgerConflictError,
+          );
+        } else {
+          await expect(busy).rejects.toMatchObject({
+            reason: 'run directory disagrees with projection',
+          });
+        }
+        expect(commits).toBe(0);
+
+        // A stable row that disagrees with the run still fails closed.
+        await db.update({
+          tableName,
+          keyName: 'run_id',
+          keyValue: createExecutionLedgerRunDirectoryScope({ appId: APP_ID })
+            .directoryId,
+          sortKeyName: 'sort_key',
+          sortKeyValue: getExecutionLedgerRunDirectorySortKey({
+            runId,
+            createdAt: CREATED_AT,
+          }),
+          updates: [{ property: ['version'], propertyValue: 1 }],
+        });
         await expect(ledger.listRuns({ appId: APP_ID })).rejects.toMatchObject({
           reason: 'run directory disagrees with projection',
         });
