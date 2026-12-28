@@ -1,5 +1,5 @@
 //! Forget settled history, never the fact that a name has been used.
-use super::{Ledger, Phase, admission, check_store, inspect, triggers::handoff};
+use super::{Ledger, Phase, admission, check_store, inspect, jobs::Successor, triggers::handoff};
 use crate::native::prune::Transcripts;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
@@ -94,7 +94,8 @@ impl Ledger {
             "SELECT step, epoch, json_extract(event,'$.nonce') FROM events
              WHERE name=?1 AND json_extract(event,'$.type')='started' ORDER BY seq",
         )?;
-        let scan = inspect::visit_runs(&tx, app, &authority, crate::now_ms()?, |run| {
+        let now = crate::now_ms()?;
+        let scan = inspect::visit_runs(&tx, app, &authority, now, Successor::Later, |run| {
             // Keep retirements as the audit of an outcome that was never known.
             if !matches!(
                 run.phase,

@@ -1,0 +1,9 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "writers" },
+  "activities": {
+    "save": { "uncertainty": { "writerGroup": "catalog" } },
+    "read": { "uncertainty": "read-only" }
+  }
+}

@@ -5,7 +5,8 @@ use super::*;
 use crate::{
     Runner, Start, Triggers,
     calendar::Calendar,
-    ledger::{Request as Run, Work},
+    ledger::{Event, Request as Run, Work},
+    native::ids,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -41,8 +42,21 @@ impl Host for Revision {
         }
         Ok(triggers)
     }
-    fn prepare(&self, _: &str, _: Start) -> Result<Run> {
-        unreachable!()
+    /// Both can run the read `poll`, and only the old one can run `gone`.
+    fn prepare(&self, name: &str, start: Start) -> Result<Run> {
+        let Start::Activity(id, input) = start else {
+            unreachable!()
+        };
+        ensure!(id == "poll" || self.0 == OLD.0, "unknown activity {id}");
+        let run_id = ids::direct_run("demo", name);
+        Ok(serde_json::from_value(json!({
+            "version": 4, "appId":"demo", "revisionId":self.0, "runId":run_id, "input":input,
+            "steps":[{"kind":"activity","id":id,"activity":id,"invocationId":"manual",
+                "attemptId":ids::attempt(&run_id, "manual"),"input":{"kind":"workflow-input"}}],
+        }))?)
+    }
+    fn repeatable_job(&self, _: &str) -> bool {
+        true
     }
     fn runner(&self, _: &Path) -> Result<Box<dyn Runner>> {
         unreachable!()
@@ -484,30 +498,107 @@ fn blocked_work_aborts_before_bootout_and_never_resumes_an_operator_pause() -> R
     Ok(())
 }
 
+const HOUR: u64 = 3_600_000;
+
+fn poll() -> crate::Job {
+    crate::Job::new("poll", Value::Null).at(100).every(HOUR)
+}
+
+impl Sandbox {
+    fn put(&self, rev: &Revision, key: &str, job: crate::Job) -> Result<String> {
+        let id = ids::job("demo", key);
+        Ok(self.db(rev)?.put_job(None, &id, job)?.id)
+    }
+
+    fn job(&self, rev: &Revision, id: &str) -> Result<crate::JobStatus> {
+        self.db(rev)?.get_job(None, id)?.context("missing job")
+    }
+
+    /// The fake worker only owns the store. Be its scheduler for one job.
+    fn work(&self, rev: &Revision, now: u64) -> Result<String> {
+        let mut worker = self.launch.worker.borrow_mut();
+        let (db, _, epoch) = worker.as_mut().context("no worker")?;
+        db.turn_job(rev, self.root.path(), *epoch, now)?;
+        let Work::Attempt(mut session, _) = db.next_work(*epoch, true)? else {
+            bail!("nothing was due");
+        };
+        let (result, logs) = (Value::Null, vec![]);
+        db.commit(&mut session, Event::Completed { result, logs }, now)?;
+        Ok(session.run.name().to_owned())
+    }
+}
+
 #[test]
-fn reported_runtime_jobs_block_upgrade_before_pause_or_bootout() -> Result<()> {
+fn an_idle_recurring_read_survives_upgrade_and_rollback() -> Result<()> {
     let s = Sandbox::new()?;
     s.apply(&OLD, &["install"])?;
-    let i = s.installer(&NEXT)?;
-    let mut reported = i.status()?;
-    let args = ["--reset-schedule".into(), "hourly".into()];
-    let upgrade = |status: &Value| {
-        i.apply_at(
-            &s.home.path().join(NEXT.0),
-            Request::parse("install", &args)?,
-            status,
-        )
-    };
-    reported["quiescence"]["scheduledJobs"] = json!(2);
-    reported["quiescence"]["runsQuiescent"] = json!(false);
-    let error = upgrade(&reported).unwrap_err();
-    assert!(error.to_string().contains("scheduledJobs=2"), "{error:#}");
-    assert_eq!(i.status()?["version"], 0);
-    assert_eq!(s.launch.events.borrow().len(), 1);
-    reported["quiescence"]["scheduledJobs"] = json!(0);
-    reported["quiescence"]["runsQuiescent"] = json!(true);
-    upgrade(&reported)?;
+    let id = s.put(&OLD, "page", poll())?;
+    assert_eq!(s.work(&OLD, 200)?, format!("{id}-1-1"));
+    s.apply(&NEXT, APPROVED)?;
+    s.assert_running(&NEXT)?;
+    let carried = s.job(&NEXT, &id)?;
+    assert_eq!(carried.revision_id, NEXT.0);
+    assert_eq!(carried.due_at_unix_ms, Some(200 + HOUR));
+    assert_eq!(carried.last_run.unwrap()["revisionId"], OLD.0);
+    // Repeating the install changes nothing.
+    s.apply(&NEXT, &["install"])?;
+    assert!(s.work(&NEXT, 199 + HOUR).is_err());
+    assert_eq!(s.work(&NEXT, 200 + HOUR)?, format!("{id}-2-1"));
+    s.apply(&OLD, APPROVED)?;
+    s.assert_running(&OLD)?;
+    assert_eq!(s.work(&OLD, 200 + 2 * HOUR)?, format!("{id}-3-1"));
+    assert_eq!(s.job(&OLD, &id)?.occurrence, 3);
     Ok(())
+}
+
+#[test]
+fn a_runtime_job_that_cant_go_on_stops_an_upgrade_before_pause_or_bootout() -> Result<()> {
+    let gone = crate::Job::new("gone", Value::Null).at(100).every(HOUR);
+    let once = crate::Job::new("poll", Value::Null).at(100);
+    for (job, reason) in [(gone, "unknown activity gone"), (once, "one-shot")] {
+        let s = Sandbox::new()?;
+        s.apply(&OLD, &["install"])?;
+        s.put(&OLD, "page", poll())?;
+        let id = s.put(&OLD, "other", job)?;
+        let error = format!("{:#}", s.apply(&NEXT, APPROVED).unwrap_err());
+        for part in [reason, &id, "remove-job", OLD.0] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        let status = s.installer(&NEXT)?.status()?;
+        assert_eq!(status["version"], 0);
+        assert_eq!(status["quiescence"]["scheduledJobs"], 2);
+        assert_eq!(status["quiescence"]["blockedJobs"], 1);
+        assert_eq!(s.launch.events.borrow().len(), 1);
+        // It doesn't concern an install of the selected revision.
+        s.apply(&OLD, &["install"])?;
+        s.db(&OLD)?.remove_job_id(&id)?;
+        s.apply(&NEXT, APPROVED)?;
+        s.assert_running(&NEXT)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_job_that_appears_during_an_upgrade_restores_the_old_worker() -> Result<()> {
+    let s = Sandbox::new()?;
+    s.apply(&OLD, &["install"])?;
+    {
+        let i = s.installer(&NEXT)?;
+        let reviewed = i.status()?;
+        s.put(&OLD, "other", crate::Job::new("poll", Value::Null))?;
+        let args = ["--reset-schedule".into(), "hourly".into()];
+        let source = s.home.path().join(NEXT.0);
+        let error = i.apply_at(&source, Request::parse("install", &args)?, &reviewed);
+        assert!(format!("{:#}", error.unwrap_err()).contains("one-shot"));
+        let status = i.status()?;
+        assert_eq!(status["state"], "OPEN");
+        assert_eq!(status["selectedRevisionId"], OLD.0);
+    }
+    s.assert_running(&OLD)?;
+    // Its worker is still there to finish that job, so a retry goes through.
+    s.work(&OLD, now_ms()?)?;
+    s.apply(&NEXT, APPROVED)?;
+    s.assert_running(&NEXT)
 }
 
 #[test]

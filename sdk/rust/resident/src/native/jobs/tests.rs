@@ -6,20 +6,34 @@ use crate::{
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod handoff;
+mod timeout;
+
 fn client(root: &Path) -> Result<Jobs<'static>> {
-    let manifest = json!({
-        "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"jobs"},
-        "activities":{
-            "read":{"uncertainty":"read-only"},
-            "peek":{"uncertainty":"read-only","durable":false},
-            "put":{"uncertainty":{"writerGroup":"catalog"}},
-            "managed":{"uncertainty":"read-only"}
-        }
+    let activities = json!({
+        "read":{"uncertainty":"read-only"},
+        "peek":{"uncertainty":"read-only","durable":false},
+        "put":{"uncertainty":{"writerGroup":"catalog"}},
+        "managed":{"uncertainty":"read-only"}
     });
+    declaring(root, "jobs", &activities, &["managed"])
+}
+
+fn declaring(
+    root: &Path,
+    app: &str,
+    activities: &Value,
+    managed: &[&str],
+) -> Result<Jobs<'static>> {
+    let manifest = json!({
+        "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":app},
+        "activities":activities
+    });
+    let names = activities.as_object().context("activities")?.keys();
     let host = Native::registered(
         &manifest.to_string(),
-        ["read", "peek", "put", "managed"].into_iter(),
-        ["managed"].into_iter(),
+        names.map(String::as_str),
+        managed.iter().copied(),
     )?;
     Ok(Jobs {
         host,
@@ -102,14 +116,19 @@ fn activity_lookups_require_a_store_and_a_live_writer_even_on_a_miss() -> Result
     writer.root = root.path().to_owned();
     assert!(writer.get("unknown")?.is_none());
     assert!(writer.remove("unknown")?.is_none());
-    writer.put("page:42", Job::new("read", Value::Null))?;
+    let read = || Job::new("read", Value::Null);
+    writer.put("page:42", read())?;
     assert!(!writer.status()?.removed);
+    writer.put("again", read())?;
+    writer.remove("again")?;
+    assert_eq!(writer.replace("again", 1, read())?.generation, 2);
     writer.caller = Some(jobs::Producer {
         fencing_token: "stale",
         ..caller
     });
     assert!(writer.get("page:42").is_err());
     assert!(writer.remove("page:42").is_err());
+    assert!(writer.replace("again", 1, read()).is_err());
     writer.caller = Some(caller);
     db.cancel(session.run.name(), "stop")?;
     assert!(writer.get("unknown").is_err());
@@ -370,7 +389,7 @@ fn due_time_interval_pause_and_removal_survive_backup_and_gate_handoff() -> Resu
             .is_err()
     );
     assert!(jobs.remove("page:42")?.unwrap().removed);
-    assert!(jobs.put("page:42", job)?.removed);
+    assert!(jobs.put("page:42", job).is_err());
     candidate.handoff_revision(from, 3, &[], &[])?;
     assert!(jobs.get("page:42").is_err());
     Ok(())

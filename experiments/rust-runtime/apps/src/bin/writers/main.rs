@@ -33,8 +33,16 @@ fn main() -> ExitCode {
                 .first()
                 .and_then(|arg| arg.to_str())
                 .ok_or("missing key")?;
-            let job = Job::new("read", Value::String("lose".into())).retry(2, 50);
-            println!("{}", serde_json::to_string(&jobs.put(key, job)?)?);
+            // KEY [JOB [REMOVED_GENERATION]]
+            let job = match args.get(1).and_then(|arg| arg.to_str()) {
+                Some(job) => serde_json::from_str(job)?,
+                None => Job::new("read", Value::String("lose".into())).retry(2, 50),
+            };
+            let status = match args.get(2).and_then(|arg| arg.to_str()) {
+                Some(generation) => jobs.replace(key, generation.parse()?, job)?,
+                None => jobs.put(key, job)?,
+            };
+            println!("{}", serde_json::to_string(&status)?);
             Ok(())
         })
         .activity("save", write)

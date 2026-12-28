@@ -418,10 +418,12 @@ impl Run {
             "invalid plan identity"
         );
         if request.workflow_id.is_none() {
+            // Only a runtime job limits its attempts.
+            let timed = jobs::is_run(name);
             ensure!(
                 matches!(request.steps.as_slice(), [Step::Activity {
-                id, activity, invocation_id, input: Binding::WorkflowInput {}, timeout_ms: None, ..
-            }] if id == activity && invocation_id == "manual"),
+                id, activity, invocation_id, input: Binding::WorkflowInput {}, timeout_ms, ..
+            }] if id == activity && invocation_id == "manual" && (timed || timeout_ms.is_none())),
                 "invalid manual activation"
             );
         }

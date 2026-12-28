@@ -107,17 +107,38 @@ impl<'a> Jobs<'a> {
             ensure!(self.caller.is_none(), "missing job producer store");
             return Ok(None);
         };
-        db.get_job_id(self.caller, id)
+        db.get_job(self.caller, id)
     }
 
     /// Retain a keyed job. Repeating the same request returns current progress
-    /// without moving its due time, resetting attempts or reviving a removal.
+    /// without moving its due time or resetting attempts. A handoff keeps that
+    /// binding for a job that goes on in the next revision. For a removed key
+    /// this fails, because nothing would run; use [`Jobs::replace`].
     pub fn put(&self, key: &str, mut job: Job) -> Result<JobStatus> {
         let identity = self.host.identity();
         let id = jobs::id(&identity, key)?;
         job.validate(&self.host, &id)?;
         let mut db = Ledger::open_with_identity(&self.root, self.caller.is_none(), identity, true)?;
         db.put_job(self.caller, &id, job)
+    }
+
+    /// Start a removed key over with this job, as its next generation. Pass
+    /// the [`JobStatus::generation`] that was removed. If the reply is lost,
+    /// the same call returns the same successor and starts nothing else.
+    /// This fails while an attempt of the removed job is still outstanding.
+    pub fn replace(&self, key: &str, generation: u64, mut job: Job) -> Result<JobStatus> {
+        let identity = self.host.identity();
+        let id = jobs::id(&identity, key)?;
+        job.validate(&self.host, &id)?;
+        // As in `remove`, a miss neither creates nor migrates a store.
+        self.lookup(&identity, &id)?
+            .context("unknown job key; use put")?;
+        Ledger::open_with_identity(&self.root, false, identity, true)?.replace_job(
+            self.caller,
+            &id,
+            generation,
+            job,
+        )
     }
 
     /// Inspect progress, including the last run's name and redacted status.
@@ -129,7 +150,8 @@ impl<'a> Jobs<'a> {
     }
 
     /// Stop future occurrences and request durable cancellation of any
-    /// outstanding attempt. Retains history and the key's idempotency binding.
+    /// outstanding attempt. Retains history. The key stays bound until
+    /// [`Jobs::replace`] starts it over.
     /// A missing CLI store returns `None` without creating it.
     pub fn remove(&self, key: &str) -> Result<Option<JobStatus>> {
         let identity = self.host.identity();
@@ -139,7 +161,6 @@ impl<'a> Jobs<'a> {
         if self.lookup(&identity, &id)?.is_none() {
             return Ok(None);
         }
-        Ledger::open_with_identity(&self.root, false, identity, true)?
-            .remove_job_id(self.caller, &id)
+        Ledger::open_with_identity(&self.root, false, identity, true)?.remove_job(self.caller, &id)
     }
 }

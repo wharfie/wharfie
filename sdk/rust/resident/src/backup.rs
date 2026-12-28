@@ -19,6 +19,7 @@ use crate::{
         inspect::{
             existing_database_path, read_managed_worker, scan_runs, verify_sqlite_integrity,
         },
+        jobs::Successor,
         triggers::handoff,
     },
 };
@@ -390,6 +391,7 @@ fn verify_staged_store(
         &identity.app_id,
         &authority,
         manifest.created_at_unix_ms,
+        Successor::Later,
     )?;
     ensure!(
         scan.started == 0
@@ -521,7 +523,13 @@ pub fn backup(
         let admission = read_admission(&control_tx, &authority)?;
         handoff::progress(&control_tx, &identity.app_id, &authority.revision)?;
         let now = crate::now_ms()?;
-        let scan = scan_runs(&control_tx, &identity.app_id, &authority, now)?;
+        let scan = scan_runs(
+            &control_tx,
+            &identity.app_id,
+            &authority,
+            now,
+            Successor::Later,
+        )?;
         ensure!(
             scan.started == 0,
             "cannot back up while {} started attempt(s) remain",
