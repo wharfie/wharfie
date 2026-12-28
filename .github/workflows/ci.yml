@@ -5,6 +5,11 @@ on:
     branches: ['master']
   pull_request:
     branches: ['master']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -105,7 +110,99 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
       - run: npm ci
-      - run: npm run test:ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run verify:package
+      - run: npm run verify:provider-boundary
+      - run: npm run audit:prod
+
+  jest:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Opt into a third, unsharded reference on exactly the same checkout.
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '[jest-parity]')) && '["1","2","full"]' || '["1","2"]') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci
+      - name: run isolated Jest and record the executed tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          args=()
+          if [[ "$SHARD" != full ]]; then
+            args+=("--shard=$SHARD/2" '--coverageThreshold={}')
+          fi
+          npm run test:coverage -- "${args[@]}" --maxWorkers=2 \
+            --coverageDirectory="$RUNNER_TEMP/jest" --coverageReporters=json \
+            --json --outputFile="$RUNNER_TEMP/results.json"
+          node test/ci-jest.js record "$SHARD"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wharfie-jest-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/jest/coverage-final.json
+            ${{ runner.temp }}/jest/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: retain wrapper failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: jest-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: .wharfie/validation-failures/jest-*.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
+
+  coverage:
+    needs: jest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: wharfie-jest-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/shards
+      - name: verify inventory, merge raw coverage and enforce global thresholds
+        id: merge
+        env:
+          TZ: UTC
+          JEST_PARITY: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.body, '[jest-parity]') }}
+        run: node test/ci-jest.js merge
+      - name: retain per-file totals and test inventory, including parity differences
+        if: ${{ always() && steps.merge.outcome != 'skipped' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wharfie-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jest-summary.json
+          if-no-files-found: error
+          retention-days: 7
 
   # Run on a fresh Linux runner so failures elsewhere cannot hide portability evidence.
   package-sea:
@@ -169,7 +266,7 @@ jobs:
 
   # Run the aggregate build check even if a prerequisite fails, is skipped or is cancelled.
   build:
-    needs: [test-ci, package-sea, soak-controller, preview-dry-run]
+    needs: [test-ci, jest, coverage, package-sea, soak-controller, preview-dry-run]
     if: ${{ always() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -178,11 +275,15 @@ jobs:
         if: ${{ always() }}
         env:
           TEST_CI: ${{ needs.test-ci.result }}
+          JEST: ${{ needs.jest.result }}
+          COVERAGE: ${{ needs.coverage.result }}
           PACKAGE_SEA: ${{ needs.package-sea.result }}
           SOAK_CONTROLLER: ${{ needs.soak-controller.result }}
           PREVIEW_DRY_RUN: ${{ needs.preview-dry-run.result }}
         run: |
           test "$TEST_CI" = success &&
+            test "$JEST" = success &&
+            test "$COVERAGE" = success &&
             test "$PACKAGE_SEA" = success &&
             test "$SOAK_CONTROLLER" = success &&
             test "$PREVIEW_DRY_RUN" = success
