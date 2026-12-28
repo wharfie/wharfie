@@ -9,7 +9,7 @@ mod tests;
 use super::Service;
 use crate::{
     Host, Identity, Schedule,
-    ledger::{Ledger, admission, inspect},
+    ledger::{Ledger, admission, inspect, jobs},
     now_ms,
     operator::USAGE,
 };
@@ -124,11 +124,8 @@ fn version(status: &Value) -> Result<u64> {
 
 fn drainable(status: &Value) -> Result<()> {
     let q = &status["quiescence"];
-    if let Some(count) = q.get("scheduledJobs") {
-        ensure!(
-            count == 0,
-            "quiescence.scheduledJobs={count}; review `wharfie jobs` before switching"
-        );
+    if let Some(reason) = jobs::refusal(q) {
+        bail!("{reason}");
     }
     ensure!(
         q["uncertain"] == 0,
@@ -177,7 +174,7 @@ impl<'a> Installer<'a> {
     }
 
     fn status(&self) -> Result<Value> {
-        admission::admission_status(&self.files.root, &self.id, &self.schedules, now_ms()?)
+        admission::host_status(&self.files.root, self.host, &self.schedules, now_ms()?)
     }
 
     fn ledger(&self, job: &Job) -> Result<Ledger> {
@@ -456,7 +453,13 @@ impl<'a> Installer<'a> {
         self.files.remove(old)?;
         if handoff {
             Ledger::open_with_identity(&self.files.root, false, self.id.clone(), false)?
-                .handoff_revision(&old.revision, paused, &self.schedules, reset)?;
+                .take_over(
+                    Some(self.host),
+                    &old.revision,
+                    paused,
+                    &self.schedules,
+                    reset,
+                )?;
         } else {
             db.resume_admission(paused)?;
         }
@@ -595,6 +598,7 @@ impl<'a> Installer<'a> {
             let (report, healthy) = inspect::doctor(
                 &self.files.root,
                 &self.id,
+                Some(self.host),
                 self.host.health(&self.files.root),
                 now_ms()?,
                 true,

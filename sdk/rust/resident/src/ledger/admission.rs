@@ -1,9 +1,16 @@
 //! Quiescent revision admission control and handoff for upgrades and rollback.
 //! Auxiliary tables are created via `CREATE TABLE IF NOT EXISTS`, preserving
 //! `PRAGMA user_version = 4` and keeping all prior run history immutable.
-use super::{Ledger, destination, inspect, triggers::handoff};
-use crate::{host::Identity, triggers::Schedule};
-use anyhow::{Context, Result, ensure};
+use super::{
+    Ledger, destination, inspect,
+    jobs::{self, Successor},
+    triggers::handoff,
+};
+use crate::{
+    host::{Host, Identity},
+    triggers::Schedule,
+};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -124,6 +131,16 @@ pub(super) fn handoff_count(db: &Connection) -> Result<usize> {
     Ok(db.query_row("SELECT count(*) FROM revision_handoffs", [], |r| r.get(0))?)
 }
 
+/// Whether `revision` ran the store at this epoch and handed it over later.
+pub(super) fn handed_over(db: &Connection, revision: &str, epoch: i64) -> Result<bool> {
+    Ok(table_exists(db, "revision_handoffs")?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_handoffs WHERE from_revision=?1 AND epoch>?2)",
+            params![revision, epoch],
+            |r| r.get(0),
+        )?)
+}
+
 pub(crate) fn read_admission(
     db: &Connection,
     authority: &AuthoritySnapshot,
@@ -179,7 +196,7 @@ pub(crate) fn read_admission(
                 "admission paused state disagrees with authority revision"
             );
         }
-        other => anyhow::bail!("invalid admission state {other}"),
+        other => bail!("invalid admission state {other}"),
     }
     Ok(snapshot)
 }
@@ -190,11 +207,33 @@ pub(crate) fn is_paused(db: &Connection) -> Result<bool> {
     Ok(admission.state == "PAUSED")
 }
 
-/// Inspect a store for this revision, which has these schedules. For another
-/// revision than the selected one, that includes what its handoff has to name.
-pub fn admission_status(
+/// Inspect a store for the revision of `host`, which has these schedules. For
+/// another revision than the selected one, that includes what its handoff has
+/// to name and which runtime jobs it can't carry on.
+pub(crate) fn host_status(
+    root: &Path,
+    host: &dyn Host,
+    schedules: &[Schedule],
+    now_ms: u64,
+) -> Result<Value> {
+    status(root, &host.identity(), Some(host), schedules, now_ms)
+}
+
+/// Without a host, no other revision can carry on a job.
+#[cfg(test)]
+pub(crate) fn admission_status(
     root: &Path,
     identity: &Identity,
+    schedules: &[Schedule],
+    now_ms: u64,
+) -> Result<Value> {
+    status(root, identity, None, schedules, now_ms)
+}
+
+fn status(
+    root: &Path,
+    identity: &Identity,
+    host: Option<&dyn Host>,
     schedules: &[Schedule],
     now_ms: u64,
 ) -> Result<Value> {
@@ -224,6 +263,9 @@ pub fn admission_status(
                 "readyForHandoff": false,
                 "totalRuns": 0,
                 "scheduledJobs": 0,
+                "blockedJobs": 0,
+                "jobBlockers": [],
+                "jobBlockersTruncated": false,
                 "openOrUncertain": 0,
                 "nonterminal": 0,
                 "uncertain": 0,
@@ -239,7 +281,8 @@ pub fn admission_status(
     let authority = read_authority(&tx)?;
     let managed_worker_epoch = inspect::read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
-    let scan = inspect::scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
+    let next = Successor::inspecting(&authority.revision, identity, host);
+    let scan = inspect::scan_runs(&tx, &identity.app_id, &authority, now_ms, next)?;
     let (destination_status, destination_bound) =
         inspect::check_destination_status(&tx, &identity.app_id)?;
     let runs_quiescent = scan.runs_quiescent();
@@ -353,7 +396,7 @@ impl Ledger {
                 now
             ],
         )?;
-        let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
+        let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now, Successor::Later)?;
         let (destination_status, _) = inspect::check_destination_status(&tx, &self.1.app_id)?;
         let ready_for_handoff = scan.runs_quiescent()
             && authority.is_idle()
@@ -438,6 +481,9 @@ impl Ledger {
     /// Each of `schedules` that `from_revision` had with the same definition
     /// carries on from its last minute. `reset` must name every other one, and
     /// each that is gone.
+    ///
+    /// This refuses any scheduled runtime job, because nobody checked whether
+    /// the next revision can run it.
     pub fn handoff_revision(
         &mut self,
         from_revision: &str,
@@ -445,6 +491,23 @@ impl Ledger {
         schedules: &[Schedule],
         reset: &[String],
     ) -> Result<Value> {
+        self.take_over(None, from_revision, expected_version, schedules, reset)
+    }
+
+    /// As [`Self::handoff_revision`], also carrying on each idle recurring job
+    /// that `host` can run, with its due time and history.
+    pub(crate) fn take_over(
+        &mut self,
+        host: Option<&dyn Host>,
+        from_revision: &str,
+        expected_version: u64,
+        schedules: &[Schedule],
+        reset: &[String],
+    ) -> Result<Value> {
+        ensure!(
+            host.is_none_or(|host| host.identity() == self.1),
+            "the host is another application revision"
+        );
         ensure!(!from_revision.is_empty(), "expected --from-revision");
         ensure!(
             from_revision != self.1.revision_id,
@@ -475,11 +538,11 @@ impl Ledger {
         );
         let _ = inspect::read_managed_worker(&tx, &authority)?;
         let now = crate::now_ms()?;
-        let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now)?;
-        ensure!(
-            scan.scheduled_jobs == 0,
-            "remove scheduled runtime jobs before revision handoff"
-        );
+        let next = Successor::This(host);
+        let scan = inspect::scan_runs(&tx, &self.1.app_id, &authority, now, next)?;
+        if let Some(reason) = jobs::refusal(&scan.quiescence_json(&authority, false)) {
+            bail!("{reason}");
+        }
         let pending_count: usize =
             tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
         ensure!(
@@ -511,6 +574,7 @@ impl Ledger {
             );
         }
         tx.execute_batch(ADMISSION_SCHEMA)?;
+        let carried = jobs::detach(&tx)?;
         let next_epoch: i64 = tx
             .query_row(
                 "UPDATE authority
@@ -559,6 +623,7 @@ impl Ledger {
                 now
             ],
         )?;
+        let carried = carried.attach(&tx, &self.1)?;
         let next_handoff_count = current.handoff_count + 1;
         let next_authority = AuthoritySnapshot {
             revision: self.1.revision_id.clone(),
@@ -582,6 +647,7 @@ impl Ledger {
             "previousRevisionId": from_revision,
             "handoffCount": next_handoff_count,
             "resetSchedules": reset,
+            "carriedJobs": carried,
             "updatedAtUnixMs": now,
             "recorded": next_authority.to_json(&self.1.revision_id),
             "quiescence": scan.quiescence_json(&next_authority, false),
@@ -1010,10 +1076,16 @@ mod tests {
         let adm = admission_status(root.path(), &v2, &[], 30)?;
         assert_eq!(adm["recorded"]["destinationStatus"], "unbound");
         assert_eq!(adm["quiescence"]["readyForHandoff"], false);
-        let status = inspect::operator_status(root.path(), &v1, 30)?;
+        let status = inspect::operator_status(root.path(), &v1, None, 30)?;
         assert_eq!(status["handoff"]["readyForHandoff"], false);
-        let (doc, healthy) =
-            inspect::doctor(root.path(), &v1, crate::HostHealth::default(), 30, false)?;
+        let (doc, healthy) = inspect::doctor(
+            root.path(),
+            &v1,
+            None,
+            crate::HostHealth::default(),
+            30,
+            false,
+        )?;
         assert!(!healthy);
         assert_eq!(doc["handoff"]["readyForHandoff"], false);
         std::fs::remove_file(&stray)?;
@@ -1022,8 +1094,14 @@ mod tests {
         // and fail closed on trigger_status.
         db.resume_admission(1)?;
         db.0.execute("DELETE FROM schedule_cursors", [])?;
-        let (doc, healthy) =
-            inspect::doctor(root.path(), &v1, crate::HostHealth::default(), 30, false)?;
+        let (doc, healthy) = inspect::doctor(
+            root.path(),
+            &v1,
+            None,
+            crate::HostHealth::default(),
+            30,
+            false,
+        )?;
         assert!(!healthy);
         assert!(
             doc["issues"]

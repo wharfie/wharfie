@@ -66,7 +66,7 @@ const SCHEMA: &str = "
 /// use one first, that work would never start.
 pub(super) fn check_name(name: &str) -> Result<()> {
     ensure!(
-        !name.starts_with("wj1_"),
+        !super::jobs::is_run(name),
         "run names that begin with wj1_ are reserved for runtime jobs"
     );
     ensure!(

@@ -283,10 +283,11 @@ same install with the same settings and options. Omit `--adopt` and
 
 For a revision change, the installer pauses admission, lets the current
 worker finish queued work, unloads the job and waits for `readyForHandoff`.
-It refuses a manual owner, an operator's pause, uncertain work or
-outstanding scheduled runtime jobs.
+It refuses a manual owner, an operator's pause, uncertain work or a
+[runtime job that can't go on](#runtime-jobs-across-revisions) in the new
+build. The other recurring jobs keep their due times and history.
 Check `wharfie admission status` for blockers, including
-`quiescence.scheduledJobs` on builds with runtime jobs. If work doesn't drain in
+`quiescence.jobBlockers` for runtime jobs. If work doesn't drain in
 30 seconds, the installer resumes its own pause without stopping the worker.
 Don't run other service or admission commands during the change.
 
@@ -380,6 +381,40 @@ result is never inferred. A cancelled attempt, an interruption with no
 budget left or a run with managed effects gets no automatic recovery.
 Resolve remaining uncertainty as below.
 
+With a `timeout`, `lastRun.deadlineUnixMs` shows when the claimed attempt has
+to end. One that stopped in time is `FAILED` with `terminalType`
+`deadline-exceeded`, and one that had to be killed is `UNCERTAIN`.
+
+Every `generation` of a key is listed. Those after the first have an ID that
+ends in `.2`, `.3` and so on, and `remove-job` affects only the one you name.
+
+### Runtime jobs across revisions
+
+A handoff, also that of `service install`, carries on each recurring job that
+is between two attempts, including one waiting for a retry. It keeps its due
+time, occurrence count and runs. Anything that fell due during the switch runs
+once when the next worker starts. Its earlier runs keep the revision that ran
+them. `carriedJobs` in the receipt counts these jobs.
+
+`admission status` of the **candidate** checks each scheduled job against its
+own activities, as do its `status` and `doctor`. `quiescence.scheduledJobs`
+counts them all, and `blockedJobs` those that stop the handoff. `jobBlockers`
+gives the ID and the reason for up to 20:
+
+| Blocker                                               | What to do                                             |
+| ----------------------------------------------------- | ------------------------------------------------------ |
+| A one-shot job is pending or waits for a retry        | Let it finish **before** you pause, or `remove-job`    |
+| The candidate has no such durable, read-only activity | `remove-job`, or build a candidate that still has it   |
+| The outcome of the last attempt is unknown            | `admission resume` to let a worker retry, or settle it |
+
+Use the executable of the selected revision for `remove-job`. See how to
+[settle unknown outcomes](#protect-writers-and-settle-unknown-outcomes). A job
+that is running isn't listed: its open run blocks the handoff until it ends.
+
+Executables up to 0.0.19 can't carry jobs. Before you roll back to one, remove
+every scheduled job with the current executable. They also can't read a store
+in which any job, even a removed one, ever had a `timeout`.
+
 ## Prune old runs
 
 History stays until you explicitly prune it. With the selected executable,
@@ -434,11 +469,10 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    "$app" wharfie admission pause --if-version VERSION
    ```
 
-2. Pause also freezes due job admissions. Check `wharfie jobs` and remove
-   any schedules and pending retries with `remove-job` before handoff.
-   `quiescence.scheduledJobs` must be zero. Jobs are revision-bound; use
-   new keys for jobs in the next revision. A stopped backup retains job
-   definitions, inputs, due times and progress.
+2. Pause also freezes due job admissions. Compatible recurring jobs go on in
+   the next revision. Resolve any other with
+   [`quiescence.jobBlockers`](#runtime-jobs-across-revisions). A stopped
+   backup retains job definitions, inputs, due times and progress.
 
    Leave the worker running until `admission status` shows
    `quiescence.runsQuiescent: true`. Pause blocks new submissions, not
@@ -451,7 +485,8 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    Make a backup before switching.
 4. With the **candidate** binary for the same app ID, run
    `"$next" wharfie admission status`. Check `scheduleError` and review
-   `resetSchedules`. Missing progress blocks handoff and resume; check the
+   `resetSchedules` and `quiescence.jobBlockers`. Only the candidate knows
+   which jobs it can run. Missing progress blocks handoff and resume; check the
    selected revision and recover the original store before proceeding.
    Compare the two binaries' `trigger-status` time zone data as well.
 

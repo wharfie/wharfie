@@ -246,8 +246,14 @@ immediate MCP calls and read-only activities cannot submit jobs.
   the same status. `jobs.remove("page:42")?` stops future work and requests
   cancellation of any active attempt. In the CLI, both return `None` for an
   unknown key or a missing store without creating one. An activity needs an
-  existing store to verify its fence. History and key bindings survive removal.
-  Choose a fresh key to start again.
+  existing store to verify its fence. History and key bindings survive removal,
+  so `put` fails for a removed key.
+- `jobs.replace("page:42", generation, job)?` starts a removed key over, with
+  the same definition or another one. Pass the `generation` from the removed
+  job's status. The new one gets the next generation, its own `id` and its own
+  run names. If you lose the reply, repeat the call: it returns the same
+  successor. It fails while an attempt of the removed job is still running or
+  `UNCERTAIN`.
 - The default is one execution as soon as a worker or service is available.
   `at` takes an absolute Unix time in milliseconds. `every` waits that many
   milliseconds after a completed or definitively failed occurrence, including
@@ -257,6 +263,18 @@ immediate MCP calls and read-only activities cannot submit jobs.
   and at most 2⁵² ms. **Only explicitly read-only handlers without managed
   writes may repeat.** The declaration is your promise that repeating a
   read is safe even after a crash. One-shot jobs can target writers.
+- `timeout` limits each attempt to that many milliseconds (at most 2⁵²),
+  counted from the moment a worker claims it. Time in the queue is free, and
+  every retry gets the whole limit again. It works like `timeoutMs` of a
+  workflow step: call `ctx.checkpoint()?` or watch the deadline to stop in
+  time. A handler that ignores it for 5 more seconds is killed and becomes
+  `UNCERTAIN`. A timeout never repeats anything by itself, so a writer still
+  gets one attempt. Without `timeout` an attempt has no deadline.
+- After an [upgrade](rust-operations.md#upgrade-or-roll-back), an idle
+  recurring job goes on in the next revision if that still declares the
+  activity as read-only, without managed writes. The new handler gets the old
+  input, so keep accepting it. `put` with the same definition returns the
+  progress so far. To change the definition, use `remove` and `replace`.
 
 See [operate runtime jobs](rust-operations.md#operate-runtime-jobs) for
 interruption, removal and upgrade behavior.
