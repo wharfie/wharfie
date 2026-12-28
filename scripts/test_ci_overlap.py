@@ -32,17 +32,20 @@ class FrozenRows(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             overlap.report(self.rows)
         self.assertEqual(output.getvalue().splitlines(), [
+            'same tree 1 of 10',
             'delay median 19.0 p90 201',
             'actions_s median 1890.0 p90 2364',
             'all_s median 1890.0 p90 2364',
             'job_s median 5901.5 p90 6453',
+            'installs median 12.0 p90 12',
             'install_s median 81.5 p90 88',
+            'recovery_s median 116.0 p90 145',
             'rwx_s median 844.5 p90 859',
             'Actions failures 1 RWX failures 0 reruns 0',
             'current #330 all_s 1049 job_s 6437 lint+types 139',
             'current #332 all_s 1090 job_s 6551 lint+types 139',
             'current #333 all_s 868 job_s 5989 lint+types 192',
-            'cancelled-run job seconds already spent 8263',
+            'cancelled-run job seconds already spent 8264',
             'RWX seconds after Actions ended 533 561',
         ])
 
@@ -69,6 +72,8 @@ class Collector(unittest.TestCase):
                         f'time [command]/usr/bin/git log -1 --format=%H\ntime {MERGE}\n')
             if '/jobs?' in path:
                 return {'jobs': jobs, 'total_count': len(jobs)}
+            if path.startswith('git/commits/'):
+                return {'sha': path.split('/')[-1], 'parents': [{'sha': HEAD}], 'tree': {'sha': 'f' * 40}}
             if path.endswith('/pulls'):
                 return [{'number': 335}]
             if '/statuses?' in path:

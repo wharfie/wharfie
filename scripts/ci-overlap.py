@@ -32,6 +32,9 @@ def api(path, logs=False):
         except subprocess.CalledProcessError as exc:
             if attempt == 2 or b'timeout' not in exc.stderr:
                 raise
+        except subprocess.TimeoutExpired:
+            if attempt == 2:
+                raise
     return raw.decode(errors='replace') if logs else json.loads(raw)
 
 
@@ -83,6 +86,12 @@ def collect(item):
         raise ValueError(f'cannot match one RWX result for {head}')
     status = statuses[0]
     tested = next(j for j in jobs if j['name'] == 'test-ci')
+    merge = checkout(tested['id'], head)
+    pushed = api(f'git/commits/{head}')
+    checked = api(f'git/commits/{merge}')
+    if (pushed['sha'] != head or checked['sha'] != merge
+            or head not in [parent['sha'] for parent in checked['parents']]):
+        raise ValueError(f'unrelated test merge for {head}')
     steps = [s for j in jobs for s in j['steps'] if s['conclusion'] == 'success']
     started = run['created_at']
     completed = run['updated_at']
@@ -95,14 +104,18 @@ def collect(item):
               and j['conclusion'] != 'skipped']
     latest = api(f'actions/runs/{run_id}')
     return dict(group=group, pr=pulls[0]['number'], run=run_id, attempt=attempt,
-                head=head, merge=checkout(tested['id'], head), job=tested['id'],
+                head=head, merge=merge, job=tested['id'],
+                head_tree=pushed['tree']['sha'], merge_tree=checked['tree']['sha'],
                 actions=run['conclusion'], rwx=status['state'], jobs=len(jobs),
                 reruns=latest['run_attempt'] - 1,
                 rwx_s=seconds(statuses[1]['created_at'], status['created_at']),
                 delay=seconds(started, min(j['started_at'] for j in active)),
                 actions_s=seconds(started, completed),
                 all_s=seconds(started, max(completed, status['created_at'])),
-                job_s=sum(map(duration, active)), install_s=step_time('ci'),
+                job_s=sum(map(duration, active)),
+                installs=sum(s['name'] == 'Run npm ci' for s in steps), install_s=step_time('ci'),
+                recovery_s=sum(duration(s) for s in steps if s['name'] in (
+                    'run replacement recovery regression lane', 'check process-death suites for open handles')),
                 lint_s=step_time('run lint') if group != 'sample' else '',
                 types_s=step_time('run typecheck') if group != 'sample' else '')
 
@@ -115,7 +128,8 @@ def check(rows):
         actions = ('cancelled',) if r['group'] == 'cancel' else ('success', 'failure')
         if (int(r['attempt']) != 1 or int(r['jobs']) != (19 if r['group'] == 'sample' else 22)
                 or r['actions'] not in actions or r['rwx'] not in ('success', 'failure', 'error')
-                or not all(re.fullmatch('[a-f0-9]{40}', r[key]) for key in ('head', 'merge'))
+                or not all(re.fullmatch('[a-f0-9]{40}', r[key])
+                           for key in ('head', 'merge', 'head_tree', 'merge_tree'))
                 or r['head'] == r['merge'] or int(r['all_s']) < int(r['actions_s'])):
             raise ValueError(f"incomparable evidence for run {r['run']}")
     if (len({r['head'] for r in rows}) != len(rows)
@@ -126,7 +140,8 @@ def check(rows):
 def report(rows):
     check(rows)
     sample = [row for row in rows if row['group'] == 'sample']
-    for field in ('delay', 'actions_s', 'all_s', 'job_s', 'install_s', 'rwx_s'):
+    print('same tree', sum(row['head_tree'] == row['merge_tree'] for row in sample), 'of', len(sample))
+    for field in ('delay', 'actions_s', 'all_s', 'job_s', 'installs', 'install_s', 'recovery_s', 'rwx_s'):
         values = sorted(int(row[field]) for row in sample)
         print(field, 'median', statistics.median(values), 'p90', values[math.ceil(.9 * len(values)) - 1])
     print('Actions failures', sum(r['actions'] != 'success' for r in sample),
