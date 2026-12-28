@@ -2,7 +2,7 @@
 //! exclusive local possession; the ledger ties that privilege to one epoch.
 pub(crate) mod install;
 
-use crate::{Host, ledger};
+use crate::{Host, Identity, ledger};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
 use signal_hook::{
@@ -101,14 +101,13 @@ impl Service {
         Ok(Self { lock })
     }
 
-    // Distinguish a job launchd actually started from another supervisor
-    // holding the same store. A witness is diagnostic, never a takeover key.
+    // Distinguish a job the installer's service manager actually started from
+    // another supervisor holding the same store. A witness is diagnostic,
+    // never a takeover key.
     pub(crate) fn ready(&self, epoch: i64) -> Result<()> {
         use std::io::Write;
-        if cfg!(target_os = "macos") || cfg!(test) {
-            self.lock.set_len(0)?;
-            writeln!(&self.lock, "{} {epoch}", std::process::id())?;
-        }
+        self.lock.set_len(0)?;
+        writeln!(&self.lock, "{} {epoch}", std::process::id())?;
         Ok(())
     }
 }
@@ -192,9 +191,81 @@ fn unit_path(path: &Path) -> Result<String> {
     Ok(text.into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Manager {
     Systemd,
     Launchd,
+}
+
+impl Manager {
+    /// The `wharfie service` action that prints a definition for it.
+    fn action(self) -> &'static str {
+        match self {
+            Self::Systemd => "unit",
+            Self::Launchd => "launch-agent",
+        }
+    }
+
+    fn definition(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd user unit",
+            Self::Launchd => "LaunchAgent",
+        }
+    }
+
+    /// Whether `definition` can only be what [`render`] makes of these.
+    fn describes(
+        self,
+        definition: &str,
+        app: &Identity,
+        program: &Path,
+        root: &Path,
+    ) -> Result<bool> {
+        let program = program.to_str().context("expected a UTF-8 service path")?;
+        let root = root.to_str().context("expected a UTF-8 service path")?;
+        let revision = &app.revision_id;
+        Ok(match self {
+            Self::Launchd => [
+                format!("<key>Label</key><string>io.wharfie.{}</string>", app.app_id),
+                format!(
+                    "<string>{}</string>\n        <string>wharfie</string>",
+                    xml_text(program)
+                ),
+                format!("<string>--revision</string>\n        <string>{revision}</string>"),
+                format!(
+                    "<key>WHARFIE_DATA_ROOT</key><string>{}</string>",
+                    xml_text(root)
+                ),
+            ]
+            .iter()
+            .all(|part| definition.contains(part)),
+            // A setting can contain any of these, but never start a line.
+            Self::Systemd => [
+                ("Description=", unit_description(&app.app_id)),
+                ("Environment=\"WHARFIE_DATA_ROOT=", unit_root(root)),
+                ("ExecStart=", unit_command(program, revision)),
+            ]
+            .iter()
+            .all(|(key, line)| {
+                definition
+                    .lines()
+                    .filter(|other| other.starts_with(key))
+                    .eq([line])
+            }),
+        })
+    }
+}
+
+fn unit_description(app: &str) -> String {
+    format!("Description=Wharfie worker for {app}")
+}
+
+fn unit_root(root: &str) -> String {
+    format!("Environment=\"WHARFIE_DATA_ROOT={root}\"")
+}
+
+fn unit_command(program: &str, revision: &str) -> String {
+    format!("ExecStart=\"{program}\" wharfie service run --revision {revision}")
 }
 
 fn xml_text(text: &str) -> String {
@@ -301,12 +372,12 @@ pub(crate) fn render(
         ),
         Manager::Systemd => format!(
             r#"[Unit]
-Description=Wharfie worker for {}
+{}
 
 [Service]
 Type=exec
-Environment="WHARFIE_DATA_ROOT={data}"
-{settings}ExecStart="{program}" wharfie service run --revision {}
+{}
+{settings}{}
 UMask=0077
 KillMode=mixed
 TimeoutStopSec=120
@@ -316,7 +387,9 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 "#,
-            app.app_id, app.revision_id
+            unit_description(&app.app_id),
+            unit_root(&data),
+            unit_command(&program, &app.revision_id)
         ),
     })
 }

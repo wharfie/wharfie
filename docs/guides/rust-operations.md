@@ -217,9 +217,62 @@ A login job doesn't inherit exports from your terminal.
 
 ## Install a Linux service
 
+As the user who will own the service, not root, set `WHARFIE_DATA_ROOT` to an
+existing private directory (mode `0700`) and run the executable:
+
+```sh
+"$app" wharfie service install
+```
+
+This needs systemd with a user manager and changes nothing system-wide. It
+writes, enables and starts `~/.config/systemd/user/io.wharfie.<app-id>.service`
+and keeps private, revision-named executables under
+`~/.local/share/wharfie/io.wharfie.<app-id>/`. `XDG_CONFIG_HOME` and
+`XDG_DATA_HOME` don't move either. These directories must be yours and not
+writable by your group or others (`chmod go-w`).
+
+Upgrade, roll back, approve schedule resets, change settings, recover from an
+interruption and uninstall [as on macOS](#run-at-login-on-macos), with this
+unit in place of the LaunchAgent. v0.0.19 and older builds can't install
+themselves on Linux. To go back to one, uninstall the service and then use the
+[manual rollback procedure](#upgrade-or-roll-back).
+
+- **No user manager:** log in directly, for example with SSH, and not with
+  `su` or `sudo`. Without systemd, run `service run` under your own supervisor.
+- **Lingering:** the installer warns if it's off. The service then stops after
+  your last logout and doesn't start at boot. Run `loginctl enable-linger`,
+  which can need an administrator. The installer never does that for you.
+- **Login schedules:** a revision with `runAtLogin` is refused before anything
+  changes. Its worker can only run on macOS.
+- **Errors:** use `systemctl --user status io.wharfie.<app-id>.service` and
+  `journalctl --user -u io.wharfie.<app-id>.service`.
+
+Supply secrets in an override, which applies to every revision and stays after
+an uninstall. For the app ID `steady-file-rs` and a private (`0600`) file with
+`NAME=value` lines:
+
+```sh
+unit=io.wharfie.steady-file-rs.service
+mkdir -p "$HOME/.config/systemd/user/$unit.d"
+printf '[Service]\nEnvironmentFile=%s\n' "$HOME/.config/steady-file.env" \
+  > "$HOME/.config/systemd/user/$unit.d/secrets.conf"
+```
+
+On an installed service, apply a change with `systemctl --user daemon-reload`
+and `systemctl --user restart "$unit"`. The installer refuses an override that
+replaces `ExecStart`.
+
+**Existing manual unit.** An unedited generated unit with the name above can be
+adopted with `--adopt "$app"`, as on macOS. For any other name, run
+`systemctl --user disable --now NAME` and delete its file. Then run
+`service install` from the selected executable before you upgrade.
+
+### Generate and manage the unit yourself
+
 With a systemd user manager, place the executable at its permanent absolute
 path before generating the unit. The unit pins the executable revision and
-data root. Use a unique unit name for each installation.
+data root. Use a unique unit name for each installation. The installer can
+only adopt `io.wharfie.<app-id>.service` later.
 
 ```sh
 mkdir -p "$HOME/.config/systemd/user"
