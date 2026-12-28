@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import type { ActivityHandler, JsonValue } from '@wharfie/wharfie/app';
@@ -71,6 +72,12 @@ export const save: ActivityHandler<Put[]> = async (entries, runtime) => {
 // to stop this activity itself. The time limit only bounds a failed test.
 export function hold(name: string): string {
   const pause = new Int32Array(new SharedArrayBuffer(4));
+  if (existsSync('with-helper')) {
+    const helper = spawn('sleep', ['20'], {
+      stdio: ['ignore', 'ignore', 'inherit'],
+    });
+    if (!helper.pid) throw new Error('Test helper failed to start');
+  }
   appendFileSync('visits', `${name}\n`);
   const deadline = Date.now() + 20_000;
   while (!existsSync('release')) {

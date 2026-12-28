@@ -375,12 +375,14 @@ fn ctrl_c_drains_both_workflow_and_direct_node_activities() -> Result<()> {
 
 #[cfg(wharfie_app = "typed-workflows")]
 #[test]
-fn blocked_node_activities_end_on_double_ctrl_c_or_hangup() -> Result<()> {
+fn blocked_node_activities_and_helpers_end_on_double_ctrl_c_or_hangup() -> Result<()> {
     use std::{io::Read, os::fd::OwnedFd, os::unix::net::UnixStream};
 
     for signal in ["-INT", "-HUP"] {
         let app = App(tempfile::tempdir()?);
-        // Both Node processes inherit stderr. EOF requires both to close it.
+        // Both attempts start a bounded sleep before recording entry. EOF
+        // requires the Node processes and their helpers to close stderr.
+        fs::write(app.0.path().join("with-helper"), "")?;
         let (mut reader, stderr) = UnixStream::pair()?;
         reader.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut worker = blocked_node_worker(&app, OwnedFd::from(stderr).into())?;
@@ -397,7 +399,7 @@ fn blocked_node_activities_end_on_double_ctrl_c_or_hangup() -> Result<()> {
         assert!(!status.context("worker did not exit")?.success());
         let ended = reader.read_to_end(&mut Vec::new());
         fs::write(app.0.path().join("release"), "")?;
-        ended.with_context(|| format!("Node survived {signal}"))?;
+        ended.with_context(|| format!("Node or its helper survived {signal}"))?;
     }
     Ok(())
 }

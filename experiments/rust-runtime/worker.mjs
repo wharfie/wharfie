@@ -258,9 +258,9 @@ async function run() {
     const mod = await WHARFIE_MODULES[cli.entrypoint.path]();
     return runDeveloperCli(mod, { cliExportName: cli.entrypoint.export });
   }
-  // An isolated attempt can't rely on its handler yielding to the event
-  // loop. Start a separate thread before loading it. Only signal ourselves,
-  // never a remembered PID or process group.
+  // Rust sets this only when making the attempt a private group leader.
+  // Watch from a separate thread in case the handler blocks. Our live PID
+  // pins the group ID; never target -1 (broadcast) or the parent's group.
   if (process.env.WHARFIE_WORKER_PID) {
     const parent = Number(process.env.WHARFIE_WORKER_PID);
     delete process.env.WHARFIE_WORKER_PID;
@@ -269,7 +269,12 @@ async function run() {
        const pause = new Int32Array(new SharedArrayBuffer(4));
        if (process.ppid === workerData) parentPort.postMessage('ready');
        while (process.ppid === workerData) Atomics.wait(pause, 0, 0, 100);
-       process.kill(process.pid, 'SIGKILL');`,
+       const pid = process.pid;
+       try {
+         if (pid > 1) process.kill(-pid, 'SIGKILL');
+       } finally {
+         process.kill(pid, 'SIGKILL');
+       }`,
       // Auto-piping worker output makes the shared stdin/stdout socket
       // nonblocking, breaking synchronous managed-effect replies.
       { eval: true, workerData: parent, stdout: true, stderr: true },

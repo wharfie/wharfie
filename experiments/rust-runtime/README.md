@@ -297,6 +297,9 @@ For a clean stop, use the reported epoch (`1` for the worker above):
 wait "$pid"
 ```
 
+Ctrl-C or `SIGTERM` also asks `wharfie worker` to drain. A second signal
+forces it to exit.
+
 `DRAINING` stops new dispatches, waits for active attempts to settle, then
 releases the store as `IDLE`. Start `wharfie worker` normally to pick up the
 remaining queue. After a crash the mode remains `RUNNING` or `DRAINING`.
@@ -306,6 +309,13 @@ Any uncommitted `STARTED` attempts become `UNCERTAIN` in the same transaction
 as takeover. A live worker that loses authority still supervises its children
 until they exit or are stopped, then exits without committing their results. Other ready runs, deadlines and signal waits survive. A signal can
 be delivered with the worker offline.
+
+Each queued Node attempt runs in its own process group. If the worker dies
+while the attempt is running, for example on a second Ctrl-C or `SIGHUP`,
+the attempt's watchdog kills the attempt and any helpers still in that group.
+Helpers that start a separate session or leave the group are outside its
+reach. After takeover, the run can remain `UNCERTAIN` without a complete
+transcript for reconciliation.
 
 ### Kill and resume a file check
 
