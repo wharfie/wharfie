@@ -86,7 +86,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  build:
+  test-ci:
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -106,17 +106,86 @@ jobs:
         run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
       - run: npm ci
       - run: npm run test:ci
+
+  # Run on a fresh Linux runner so failures elsewhere cannot hide portability evidence.
+  package-sea:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci
+      - name: verify packed install and real Linux SEA
+        run: npm run verify:package:sea
+
+  soak-controller:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci
       - name: test operational soak controller
-        if: ${{ !cancelled() }}
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s scripts/soak-controller/tests
+
+  preview-dry-run:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci
       - name: verify preview release contract
         run: npm run verify:release:preview
-      - name: verify packed install and real Linux SEA
-        # Keep portability evidence visible when another validation gate fails.
+
+  # Run the aggregate build check even if a prerequisite fails, is skipped or is cancelled.
+  build:
+    needs: [test-ci, package-sea, soak-controller, preview-dry-run]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: require every build check to succeed
         if: ${{ always() }}
-        run: npm run verify:package:sea
+        env:
+          TEST_CI: ${{ needs.test-ci.result }}
+          PACKAGE_SEA: ${{ needs.package-sea.result }}
+          SOAK_CONTROLLER: ${{ needs.soak-controller.result }}
+          PREVIEW_DRY_RUN: ${{ needs.preview-dry-run.result }}
+        run: |
+          test "$TEST_CI" = success &&
+            test "$PACKAGE_SEA" = success &&
+            test "$SOAK_CONTROLLER" = success &&
+            test "$PREVIEW_DRY_RUN" = success
 
   node-free:
     strategy:
