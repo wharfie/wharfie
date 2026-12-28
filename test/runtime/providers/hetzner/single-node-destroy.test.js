@@ -34,6 +34,10 @@ import {
   SINGLE_NODE_MACHINE,
   createSingleNodeDeploymentIntent,
 } from '../../../../src/core/runtime/single-node-deployment-intent.js';
+import {
+  createSingleNodeStatusActiveJournal,
+  createSingleNodeStatusAuthorityFixture,
+} from '../../fixtures/single-node-status-fixture.js';
 
 const TARGET = Object.freeze({
   nodeVersion: '24.13.1',
@@ -247,7 +251,7 @@ async function makePreparedJournal(role) {
 }
 
 /**
- * @param {{failFirstDestroy?: boolean, failAfterPreparedRecovery?: boolean, missingJournal?: boolean, bindingError?: Error, preparedCreateOutcome?: 'found'|'pending'|'pending-then-found', destroyedJournal?: boolean}} [options]
+ * @param {{failFirstDestroy?: boolean, failAfterPreparedRecovery?: boolean, missingJournal?: boolean, bindingError?: Error, preparedCreateOutcome?: 'found'|'pending'|'pending-then-found', destroyedJournal?: boolean, active?: boolean}} [options]
  */
 async function makeHarness(options = {}) {
   /** @type {Readonly<Record<string, any>>|null} */
@@ -255,7 +259,14 @@ async function makeHarness(options = {}) {
     ? null
     : options.preparedCreateOutcome
       ? await makePreparedJournal('firewall')
-      : await makeProvisionedJournal();
+      : options.active
+        ? createSingleNodeStatusActiveJournal(
+            await createSingleNodeStatusAuthorityFixture(),
+          )
+        : await makeProvisionedJournal();
+  const rootDisk = new Map(
+    options.active ? [['workflow-output', 'durable result']] : [],
+  );
   if (options.destroyedJournal && journal !== null) {
     journal = advanceSingleNodeDeploymentJournal(journal, 'destroying');
     for (const role of ['server', 'primaryIp', 'firewall']) {
@@ -334,6 +345,7 @@ async function makeHarness(options = {}) {
     reconcilePreparedMutation: async (
       /** @type {Record<string, any>} */ value,
     ) => {
+      expect(journal?.rootDiskPolicy).toBe('purge');
       preparedRecoveryCalls += 1;
       events.push(`recover-create:${value.mutationAttempt.role}`);
       if (
@@ -359,6 +371,7 @@ async function makeHarness(options = {}) {
     waitForAction: async () => undefined,
     wait: jest.fn(async () => undefined),
     convergeDestruction: async (/** @type {Record<string, any>} */ value) => {
+      expect(journal?.rootDiskPolicy).toBe('purge');
       convergeCalls += 1;
       convergeWait = value.wait;
       if (options.failAfterPreparedRecovery === true && convergeCalls === 1) {
@@ -384,6 +397,7 @@ async function makeHarness(options = {}) {
           events.push(`attempt:${role}`);
           await value.recordDestroyAttempt(attempts[role]);
         }
+        if (role === 'server') rootDisk.clear();
         deletions[role] = createHetznerDeletionRecord(
           value.intent,
           role,
@@ -424,6 +438,8 @@ async function makeHarness(options = {}) {
   };
   const initial = journal;
   return {
+    rootDisk,
+    confirmation: initial?.incarnationId,
     input: {
       appId:
         initial === null
@@ -447,6 +463,52 @@ async function makeHarness(options = {}) {
 }
 
 describe('Hetzner single-node destroy coordinator', () => {
+  it('preserves nonempty application state until the operator confirms this lifetime', async () => {
+    const harness = await makeHarness({ active: true });
+    const coordinator = createHetznerSingleNodeDestroyCoordinator(
+      harness.dependencies,
+    );
+    const before = harness.getJournal();
+    for (const confirmation of [
+      undefined,
+      harness.input.deploymentInstanceId,
+      createSingleNodeDeploymentIncarnationId(Buffer.alloc(32, 38)),
+    ]) {
+      await expect(
+        coordinator.destroy(harness.input, confirmation),
+      ).rejects.toThrow(`--confirm-data-loss ${harness.confirmation}`);
+    }
+    expect(harness.getJournal()).toBe(before);
+    expect(harness.rootDisk.get('workflow-output')).toBe('durable result');
+    expect(harness.readToken).not.toHaveBeenCalled();
+    expect(harness.createApi).not.toHaveBeenCalled();
+    await coordinator.destroy(harness.input, harness.confirmation);
+    expect(harness.rootDisk.size).toBe(0);
+    expect(harness.getJournal()?.phase).toBe('destroyed');
+  });
+
+  it('never starts deletion when the policy write fails, and does not infer consent on retry', async () => {
+    const harness = await makeHarness();
+    const store = harness.dependencies.createJournalStore();
+    const coordinator = createHetznerSingleNodeDestroyCoordinator({
+      ...harness.dependencies,
+      createJournalStore: () => ({
+        ...store,
+        commit: async () => {
+          throw new Error('storage full');
+        },
+      }),
+    });
+    await expect(
+      coordinator.destroy(harness.input, harness.confirmation),
+    ).rejects.toThrow('storage full');
+    await expect(coordinator.destroy(harness.input)).rejects.toThrow(
+      '--confirm-data-loss',
+    );
+    expect(harness.getJournal()?.phase).toBe('provisioned');
+    expect(harness.events).not.toContain('attempt:server');
+  });
+
   it('persists ordered deletion evidence before marking the journal destroyed', async () => {
     const harness = await makeHarness();
     const coordinator = createHetznerSingleNodeDestroyCoordinator(
@@ -456,7 +518,10 @@ describe('Hetzner single-node destroy coordinator', () => {
       harness.getJournal()
     );
 
-    const result = await coordinator.destroy(harness.input);
+    const result = await coordinator.destroy(
+      harness.input,
+      harness.confirmation,
+    );
     const journal = /** @type {Readonly<Record<string, any>>} */ (
       harness.getJournal()
     );
@@ -471,6 +536,7 @@ describe('Hetzner single-node destroy coordinator', () => {
       provisioningIntentId: before.providerIntent.intent.provisioningIntentId,
     });
     expect(journal.phase).toBe('destroyed');
+    expect(journal.rootDiskPolicy).toBe('purge');
     expect(
       journal.resources.every(
         (/** @type {Record<string, any>} */ resource) =>
@@ -506,9 +572,9 @@ describe('Hetzner single-node destroy coordinator', () => {
       harness.dependencies,
     );
 
-    await expect(coordinator.destroy(harness.input)).rejects.toThrow(
-      'injected destroy coordinator crash',
-    );
+    await expect(
+      coordinator.destroy(harness.input, harness.confirmation),
+    ).rejects.toThrow('injected destroy coordinator crash');
     const interrupted = /** @type {Readonly<Record<string, any>>} */ (
       harness.getJournal()
     );
@@ -537,7 +603,9 @@ describe('Hetzner single-node destroy coordinator', () => {
       harness.dependencies,
     );
 
-    await expect(coordinator.destroy(harness.input)).resolves.toMatchObject({
+    await expect(
+      coordinator.destroy(harness.input, harness.confirmation),
+    ).resolves.toMatchObject({
       status: 'destroyed',
     });
     const journal = /** @type {Readonly<Record<string, any>>} */ (
@@ -571,7 +639,9 @@ describe('Hetzner single-node destroy coordinator', () => {
       harness.dependencies,
     );
 
-    await expect(coordinator.destroy(harness.input)).rejects.toMatchObject({
+    await expect(
+      coordinator.destroy(harness.input, harness.confirmation),
+    ).rejects.toMatchObject({
       code: 'HETZNER_PROVISIONING_DESTROY_RECOVERY_PENDING',
       role: 'firewall',
     });
@@ -602,7 +672,9 @@ describe('Hetzner single-node destroy coordinator', () => {
       harness.dependencies,
     );
 
-    await expect(coordinator.destroy(harness.input)).rejects.toMatchObject({
+    await expect(
+      coordinator.destroy(harness.input, harness.confirmation),
+    ).rejects.toMatchObject({
       code: 'HETZNER_PROVISIONING_DESTROY_RECOVERY_PENDING',
     });
     const interrupted = /** @type {Readonly<Record<string, any>>} */ (
@@ -639,9 +711,9 @@ describe('Hetzner single-node destroy coordinator', () => {
       harness.dependencies,
     );
 
-    await expect(coordinator.destroy(harness.input)).rejects.toThrow(
-      'injected crash after prepared create recovery',
-    );
+    await expect(
+      coordinator.destroy(harness.input, harness.confirmation),
+    ).rejects.toThrow('injected crash after prepared create recovery');
     const interrupted = /** @type {Readonly<Record<string, any>>} */ (
       harness.getJournal()
     );
@@ -677,9 +749,9 @@ describe('Hetzner single-node destroy coordinator', () => {
         harness.getJournal()
       );
 
-      await expect(coordinator.destroy(harness.input)).rejects.toBe(
-        bindingError,
-      );
+      await expect(
+        coordinator.destroy(harness.input, harness.confirmation),
+      ).rejects.toBe(bindingError);
 
       expect(harness.getJournal()).toBe(before);
       expect(harness.events.some((event) => event.startsWith('journal:'))).toBe(

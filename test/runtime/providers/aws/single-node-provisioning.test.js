@@ -1839,11 +1839,14 @@ function makeRecovery(harness, crashAfter) {
     destroy: () => {
       clock.setTime(0);
       clock.sleep.mockClear();
-      return coordinator.destroy({
-        appId: plan.desired.intent.appId,
-        deploymentInstanceId: plan.deploymentInstanceId,
-        dataRoot: '/fixture',
-      });
+      return coordinator.destroy(
+        {
+          appId: plan.desired.intent.appId,
+          deploymentInstanceId: plan.deploymentInstanceId,
+          dataRoot: '/fixture',
+        },
+        provisioningIntent.incarnationId,
+      );
     },
   };
 }
@@ -2292,7 +2295,8 @@ describe('AWS prepared-create reconciliation for destroy', () => {
         const visible =
           when === 'provisioning' ||
           (when === 'destruction'
-            ? journal.phase === 'destroying'
+            ? getSingleNodeDeploymentMutationAttempt(journal, 'rootVolume')
+                ?.state === 'absent'
             : journal.destroyAttempts.length > 0);
         return {
           Volumes:
@@ -3661,7 +3665,10 @@ describe('AWS prepared-create reconciliation for destroy', () => {
     await expect(recovery.destroy()).rejects.toMatchObject({
       stage: 'rootVolume',
     });
-    expect(recovery.journal().phase).toBe('provisioning');
+    expect(recovery.journal()).toMatchObject({
+      phase: 'destroying',
+      rootDiskPolicy: 'purge',
+    });
     expect(recovery.api.runInstances).not.toHaveBeenCalled();
     expect(recovery.api.deleteVolume).not.toHaveBeenCalled();
     expect(recovery.api.deleteSecurityGroup).not.toHaveBeenCalled();

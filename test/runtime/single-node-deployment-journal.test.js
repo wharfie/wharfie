@@ -55,6 +55,7 @@ import {
   SingleNodeDeploymentJournalRecoveryReserveError,
   abandonSingleNodeDeploymentReleaseUpdate,
   advanceSingleNodeDeploymentJournal,
+  authorizeSingleNodeDeploymentDestroy,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournal,
   createSingleNodeDeploymentJournalStore,
@@ -1448,6 +1449,79 @@ describe('single-node deployment journal contract', () => {
     });
   });
 
+  it('binds purge to the exact lifetime and preserves a legacy in-flight attempt without treating it as consent', () => {
+    const active = createActive();
+    const legacy = advanceSingleNodeDeploymentJournal(active, 'destroying');
+    const fenced = prepareSingleNodeDeploymentDestruction(
+      legacy,
+      destroyAttempt(legacy, 'server'),
+    );
+    expect(() => authorizeSingleNodeDeploymentDestroy(fenced)).toThrow(
+      '--confirm-data-loss',
+    );
+    expect(() =>
+      authorizeSingleNodeDeploymentDestroy(
+        fenced,
+        createSingleNodeDeploymentIncarnationId(Buffer.alloc(32, 98)),
+      ),
+    ).toThrow('--confirm-data-loss');
+    const confirmed = authorizeSingleNodeDeploymentDestroy(
+      fenced,
+      active.incarnationId,
+    );
+    expect(
+      validateSingleNodeDeploymentJournalSuccessor(fenced, confirmed),
+    ).toEqual({
+      ...fenced,
+      generation: fenced.generation + 1,
+      previousJournalId: fenced.journalId,
+      journalId: confirmed.journalId,
+      rootDiskPolicy: 'purge',
+    });
+    expect(authorizeSingleNodeDeploymentDestroy(clone(confirmed))).toEqual(
+      confirmed,
+    );
+    expect(() =>
+      authorizeSingleNodeDeploymentDestroy(confirmed, 'other'),
+    ).toThrow('--confirm-data-loss');
+  });
+
+  it('rejects an out-of-phase, invalid, piggybacked or stripped purge policy even on resealed records', () => {
+    const active = createActive();
+    const legacy = advanceSingleNodeDeploymentJournal(active, 'destroying');
+    const fenced = prepareSingleNodeDeploymentDestruction(
+      legacy,
+      destroyAttempt(legacy, 'server'),
+    );
+    expect(() =>
+      validateSingleNodeDeploymentJournal(
+        resealJournal({ ...active, rootDiskPolicy: 'purge' }),
+      ),
+    ).toThrow(/rootDiskPolicy/u);
+    expect(() =>
+      validateSingleNodeDeploymentJournal(
+        resealJournal({ ...legacy, rootDiskPolicy: true }),
+      ),
+    ).toThrow(/rootDiskPolicy/u);
+    expect(() =>
+      validateSingleNodeDeploymentJournalSuccessor(
+        legacy,
+        resealJournal({ ...fenced, rootDiskPolicy: 'purge' }),
+      ),
+    ).toThrow(/one legal transition/u);
+    const confirmed = authorizeSingleNodeDeploymentDestroy(
+      active,
+      active.incarnationId,
+    );
+    const stripped = resealJournal({
+      ...fenced,
+      previousJournalId: confirmed.journalId,
+    });
+    expect(() =>
+      validateSingleNodeDeploymentJournalSuccessor(confirmed, stripped),
+    ).toThrow(/one legal transition/u);
+  });
+
   it('retains exact ordered destruction fences and deletion proof', () => {
     let record = advanceSingleNodeDeploymentJournal(
       createProvisioned(),
@@ -2440,7 +2514,7 @@ describe('single-node deployment journal persistence', () => {
       providerResource('server', 13),
     );
     record = await store.commit(commitRequest(record, next));
-    next = advanceSingleNodeDeploymentJournal(record, 'destroying');
+    next = authorizeSingleNodeDeploymentDestroy(record, record.incarnationId);
     record = await store.commit(commitRequest(record, next));
     next = prepareSingleNodeDeploymentDestruction(
       record,
@@ -2461,6 +2535,8 @@ describe('single-node deployment journal persistence', () => {
     const recovered = await reopened.read();
 
     expect(recovered).toEqual(record);
+    expect(recovered.rootDiskPolicy).toBe('purge');
+    expect(authorizeSingleNodeDeploymentDestroy(recovered)).toEqual(recovered);
     expect(getSingleNodeDeploymentDestructionRecoveryState(recovered)).toEqual({
       storedResourceIds: {
         server: 13,

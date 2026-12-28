@@ -616,9 +616,12 @@ export async function verifyDeploymentJournalCapacity(options = {}) {
     }
     const beforeDestroyCommits = counters.commits;
     await measure('interrupt-destroy-at-reserve', async () => {
-      await assert.rejects(destroyCoordinator().destroy(identity), {
-        code: 'CAPACITY_PROOF_DESTROY_INTERRUPTED',
-      });
+      await assert.rejects(
+        destroyCoordinator().destroy(identity, fixture.incarnationId),
+        {
+          code: 'CAPACITY_PROOF_DESTROY_INTERRUPTED',
+        },
+      );
     });
     const destroyed = await measure(
       'resume-destroy-from-fresh-coordinator',
@@ -630,6 +633,7 @@ export async function verifyDeploymentJournalCapacity(options = {}) {
       openStore().read(),
     );
     assert.equal(final.phase, 'destroyed');
+    assert.equal(final.rootDiskPolicy, 'purge');
     assert.equal(final.journalId, destroyed.journalId);
     assert.equal(final.deletionRecords.length, 3);
     assert.equal(counters.locks, counters.releases);

@@ -37,6 +37,7 @@ import {
 } from '../../../src/core/runtime/single-node-deployment-identity.js';
 import {
   advanceSingleNodeDeploymentJournal,
+  authorizeSingleNodeDeploymentDestroy,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournal,
   getSingleNodeDeploymentCurrentRelease,
@@ -424,7 +425,10 @@ function createTestAwsRecoveryJournals(planned) {
   );
   current = settleSingleNodeDeploymentReleaseTransition(current);
   const active = advanceSingleNodeDeploymentJournal(current, 'active');
-  const destroying = advanceSingleNodeDeploymentJournal(planned, 'destroying');
+  const destroying = authorizeSingleNodeDeploymentDestroy(
+    planned,
+    planned.incarnationId,
+  );
   const destroyed = advanceSingleNodeDeploymentJournal(destroying, 'destroyed');
 
   return Object.freeze({
@@ -1188,9 +1192,9 @@ beforeAll(async () => {
     STATUS_HETZNER_ACTIVE_JOURNAL,
     STATUS_UPDATE_TARGET.desired,
   );
-  STATUS_DESTROYING_JOURNAL = advanceSingleNodeDeploymentJournal(
+  STATUS_DESTROYING_JOURNAL = authorizeSingleNodeDeploymentDestroy(
     STATUS_HETZNER_ACTIVE_JOURNAL,
-    'destroying',
+    STATUS_HETZNER_ACTIVE_JOURNAL.incarnationId,
   );
   STATUS_DESTROYED_JOURNAL =
     createSingleNodeStatusDestroyedJournal(STATUS_AUTHORITY);
@@ -1244,7 +1248,12 @@ describe('deployment command adapters', () => {
     );
     expect(
       leaf(packaged, 'destroy').options.map((option) => option.long),
-    ).toEqual(['--deployment-instance', '--data-root', '--json']);
+    ).toEqual([
+      '--deployment-instance',
+      '--confirm-data-loss',
+      '--data-root',
+      '--json',
+    ]);
   });
 });
 
@@ -1416,6 +1425,19 @@ describe('packaged deployment command adapter', () => {
         PACKAGED_DEPLOYMENT_INSTANCE_ID,
       ],
       '--deployment-instance',
+    ],
+    [
+      'destroy --confirm-data-loss',
+      'destroy',
+      [
+        '--deployment-instance',
+        PACKAGED_DEPLOYMENT_INSTANCE_ID,
+        '--confirm-data-loss',
+        'one',
+        '--confirm-data-loss',
+        'two',
+      ],
+      '--confirm-data-loss',
     ],
     [
       'destroy --data-root',
@@ -2285,6 +2307,9 @@ describe('packaged deployment command adapter', () => {
         commandName,
         '--deployment-instance',
         journal.deploymentInstanceId,
+        ...(commandName === 'destroy'
+          ? ['--confirm-data-loss', journal.incarnationId]
+          : []),
         '--json',
       ]);
 
@@ -2981,6 +3006,64 @@ describe('packaged deployment command adapter', () => {
     },
   );
 
+  it.each(['aws', 'hetzner'])(
+    'refuses unconfirmed %s root-disk deletion, including a pending update or legacy destroy',
+    async (provider) => {
+      const active =
+        provider === 'aws'
+          ? STATUS_AWS_RECOVERY_JOURNALS.active
+          : STATUS_PENDING_UPDATE_JOURNAL;
+      const legacy = advanceSingleNodeDeploymentJournal(active, 'destroying');
+      for (const operation of ['destroy', 'recover']) {
+        for (const journal of operation === 'destroy'
+          ? [active, legacy]
+          : [legacy]) {
+          const harness = makeStatusHarness(journal);
+          await parse(harness.command, [
+            operation,
+            '--deployment-instance',
+            journal.deploymentInstanceId,
+            '--json',
+          ]);
+          expectStatusJournalReadOnly(harness);
+          expect(harness.output.failure).toHaveBeenCalledWith(
+            expect.objectContaining({
+              message: expect.stringContaining(
+                `--confirm-data-loss ${journal.incarnationId}`,
+              ),
+            }),
+          );
+          expect(harness.processRef.exitCode).toBe(1);
+          expect(harness.output.json).not.toHaveBeenCalled();
+          expect(harness.requireAwsProvider).not.toHaveBeenCalled();
+          expect(harness.createAwsDestroyCoordinator).not.toHaveBeenCalled();
+          expect(harness.createDestroyCoordinator).not.toHaveBeenCalled();
+        }
+      }
+    },
+  );
+
+  it('does not accept the stable deployment ID instead of the incarnation, even on retry', async () => {
+    const journal = STATUS_DESTROYING_JOURNAL;
+    const harness = makeStatusHarness(journal);
+    await parse(harness.command, [
+      'destroy',
+      '--deployment-instance',
+      journal.deploymentInstanceId,
+      '--confirm-data-loss',
+      journal.deploymentInstanceId,
+    ]);
+    expect(harness.processRef.exitCode).toBe(1);
+    expect(harness.createDestroyCoordinator).not.toHaveBeenCalled();
+    expect(harness.output.failure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(
+          'permanently deletes all root-disk data',
+        ),
+      }),
+    );
+  });
+
   it('derives Hetzner destroy authority from the journal without reading the deployment payload', async () => {
     const journal = STATUS_HETZNER_ACTIVE_JOURNAL;
     const harness = makeStatusHarness(journal);
@@ -2989,17 +3072,22 @@ describe('packaged deployment command adapter', () => {
       'destroy',
       '--deployment-instance',
       journal.deploymentInstanceId,
+      '--confirm-data-loss',
+      journal.incarnationId,
       '--json',
     ]);
 
     expect(harness.readRevisionRuntimePair).toHaveBeenCalledWith();
     expect(harness.readDeploymentPayload).not.toHaveBeenCalled();
     expect(harness.createDestroyCoordinator).toHaveBeenCalledWith();
-    expectExactCall(harness.destroy, {
-      appId: 'status-app',
-      deploymentInstanceId: journal.deploymentInstanceId,
-      dataRoot: '/stable/wharfie-data',
-    });
+    expect(harness.destroy).toHaveBeenCalledWith(
+      {
+        appId: 'status-app',
+        deploymentInstanceId: journal.deploymentInstanceId,
+        dataRoot: '/stable/wharfie-data',
+      },
+      journal.incarnationId,
+    );
     expect(harness.resolveDataRoot).toHaveBeenCalledWith();
     expect(harness.source.close).not.toHaveBeenCalled();
     expect(harness.requireAwsProvider).not.toHaveBeenCalled();
@@ -3027,6 +3115,8 @@ describe('packaged deployment command adapter', () => {
       'destroy',
       '--deployment-instance',
       journal.deploymentInstanceId,
+      '--confirm-data-loss',
+      journal.incarnationId,
       '--json',
     ]);
 
@@ -3035,11 +3125,14 @@ describe('packaged deployment command adapter', () => {
     expect(harness.createAwsDestroyCoordinator).toHaveBeenCalledWith();
     expect(harness.createDestroyCoordinator).not.toHaveBeenCalled();
     expect(harness.requireAwsProvider).toHaveBeenCalledTimes(1);
-    expectExactCall(harness.awsDestroy, {
-      appId: 'status-app',
-      deploymentInstanceId: journal.deploymentInstanceId,
-      dataRoot: '/stable/wharfie-data',
-    });
+    expect(harness.awsDestroy).toHaveBeenCalledWith(
+      {
+        appId: 'status-app',
+        deploymentInstanceId: journal.deploymentInstanceId,
+        dataRoot: '/stable/wharfie-data',
+      },
+      journal.incarnationId,
+    );
     expect(harness.output.json).toHaveBeenCalledWith({
       schemaVersion: 1,
       kind: 'wharfie.deployment.destroy',
@@ -3063,6 +3156,8 @@ describe('packaged deployment command adapter', () => {
       'destroy',
       '--deployment-instance',
       journal.deploymentInstanceId,
+      '--confirm-data-loss',
+      journal.incarnationId,
       '--data-root',
       '/operator/wharfie',
     ]);
@@ -3094,6 +3189,8 @@ describe('packaged deployment command adapter', () => {
       'destroy',
       '--deployment-instance',
       journal.deploymentInstanceId,
+      '--confirm-data-loss',
+      journal.incarnationId,
       '--json',
     ]);
 
@@ -3129,6 +3226,8 @@ describe('packaged deployment command adapter', () => {
       'destroy',
       '--deployment-instance',
       journal.deploymentInstanceId,
+      '--confirm-data-loss',
+      journal.incarnationId,
       '--json',
     ]);
 

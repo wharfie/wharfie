@@ -19,6 +19,7 @@ import {
   getSingleNodeDeploymentInstanceId,
 } from '../../../../runtime/single-node-deployment-identity.js';
 import {
+  assertSingleNodeDeploymentDestroyPolicy,
   createSingleNodeDeploymentJournalStore,
   getSingleNodeDeploymentCurrentRelease,
   getSingleNodeDeploymentEffectiveDesired,
@@ -1310,6 +1311,9 @@ export function createPackagedDeploymentCommand(options = {}) {
 
       try {
         const authority = await readJournalAuthority(commandOptions, 'recover');
+        if (authority.journal.phase === 'destroying') {
+          assertSingleNodeDeploymentDestroyPolicy(authority.journal);
+        }
         const recoveryAuthority = {
           provider: authority.provider,
           appId: authority.appId,
@@ -1680,12 +1684,17 @@ export function createPackagedDeploymentCommand(options = {}) {
 
   const destroy = new Command('destroy')
     .description(
-      'Destroy or recover destruction of one locally authorized cloud node',
+      'Destroy a cloud node and permanently delete all its root-disk data',
     )
     .requiredOption(
       '--deployment-instance <instance-id>',
       'Exact durable deployment instance identity',
       parseSingleOption('--deployment-instance'),
+    )
+    .option(
+      '--confirm-data-loss <incarnation-id>',
+      'Authorize root-disk purge for journal.incarnationId from deployment status --json',
+      parseSingleOption('--confirm-data-loss'),
     )
     .option(
       '--data-root <absolute>',
@@ -1700,10 +1709,12 @@ export function createPackagedDeploymentCommand(options = {}) {
       let operationError;
 
       try {
-        const { appId, dataRoot, provider } = await readJournalAuthority(
-          commandOptions,
-          'destroy',
-        );
+        const { appId, dataRoot, provider, journal } =
+          await readJournalAuthority(commandOptions, 'destroy');
+        const confirmation = Object.hasOwn(commandOptions, 'confirmDataLoss')
+          ? commandOptions.confirmDataLoss
+          : undefined;
+        assertSingleNodeDeploymentDestroyPolicy(journal, confirmation);
         if (provider === 'aws') await requireProvider();
         const coordinator = Reflect.apply(
           createDestroyCoordinatorByProvider[provider],
@@ -1719,11 +1730,14 @@ export function createPackagedDeploymentCommand(options = {}) {
             'Packaged deployment destroy coordinator is invalid.',
           );
         }
-        const result = await coordinator.destroy({
-          appId,
-          deploymentInstanceId: commandOptions.deploymentInstance,
-          dataRoot,
-        });
+        const result = await coordinator.destroy(
+          {
+            appId,
+            deploymentInstanceId: commandOptions.deploymentInstance,
+            dataRoot,
+          },
+          confirmation,
+        );
         receipt = createDestroyReceipt(result, {
           provider,
           appId,

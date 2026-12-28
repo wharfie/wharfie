@@ -425,6 +425,45 @@ async function rejectionBeforeFence(intent, provider) {
 
 describe('Hetzner single-node destruction convergence', () => {
   it.each(ROLES)(
+    'never deletes a %s look-alike with missing, foreign or copied ownership labels',
+    async (role) => {
+      const intent = await makeIntent();
+      for (const key of [
+        'missing',
+        'wharfie.dev/incarnation',
+        'wharfie.dev/role',
+        'copied',
+      ]) {
+        const provider = makeProvider(intent);
+        // Exercise the IP while still attached to a live owned server.
+        if (role === 'firewall') {
+          provider.finishServerDeletion();
+          provider.state.primaryIp = [];
+        }
+        const [resource] = provider.state[role];
+        if (key === 'copied') resource.id = 98765;
+        else
+          resource.labels =
+            key === 'missing' ? {} : { ...resource.labels, [key]: 'foreign' };
+        await expect(
+          convergeHetznerSingleNodeDestruction({
+            intent,
+            storedResourceIds: IDS,
+            ...convergenceEffects(provider),
+          }),
+        ).rejects.toMatchObject({
+          code: 'HETZNER_DESTRUCTION_CONFLICT',
+          role,
+        });
+        expectMutations(provider, []);
+        expect(provider.deletions.map((record) => record.role)).not.toContain(
+          role,
+        );
+      }
+    },
+  );
+
+  it.each(ROLES)(
     'refuses a matching %s name and ID with a changed ownership nonce after the fence',
     async (role) => {
       const intent = await makeIntent();

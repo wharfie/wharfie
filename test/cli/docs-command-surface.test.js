@@ -458,7 +458,7 @@ describe('docs command surface', () => {
       'Status accepts no\n`--provider`, `--region`, or `--location`',
     );
     expect(reference).toContain(
-      '<app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]',
+      '<app> wharfie deployment destroy --deployment-instance <id> --confirm-data-loss <incarnation-id> [--data-root <absolute>] [--json]',
     );
     expect(reference).not.toContain(
       '<app> wharfie deployment destroy --deployment-instance <id> --provider',
