@@ -211,7 +211,7 @@ export function createRecord(bytes, revision, signing = { mode: 'ad-hoc' }) {
       schemaVersion: 1,
       builder: {
         name: '@wharfie/wharfie',
-        version: '0.0.18',
+        version: '0.0.19',
         runtimeDigest: revision.inputs.runtime.digest,
         toolchainDigest: digest('toolchain'),
       },
