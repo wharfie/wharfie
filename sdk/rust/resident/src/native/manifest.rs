@@ -84,6 +84,8 @@ struct Activity {
     entrypoint: Option<Entrypoint>,
     #[serde(default)]
     uncertainty: Policy,
+    #[serde(default, deserialize_with = "present")]
+    durable: Option<bool>,
 }
 
 // Missing means no opt-in. In particular an explicit null is not read-only.
@@ -288,15 +290,12 @@ impl Manifest {
         activity_id: &str,
         input: Value,
     ) -> Result<Request> {
-        ensure!(
-            self.document.activities.contains_key(activity_id),
-            "unknown activity {activity_id}"
-        );
+        let activity = self.document.durable_activity(activity_id)?;
         let run_id = ids::direct_run(self.app_id(), name);
         let step = Step::Activity {
             id: activity_id.to_owned(),
             activity: activity_id.to_owned(),
-            writer_group: self.document.activities[activity_id].writer_group(),
+            writer_group: activity.writer_group(),
             invocation_id: "manual".into(),
             attempt_id: ids::attempt(&run_id, "manual"),
             input: Binding::WorkflowInput {},
@@ -339,6 +338,20 @@ impl Manifest {
 }
 
 impl Document {
+    // Gate new requests here, before the operator opens the ledger. Historical
+    // requests replay their own saved steps, not this revision's declarations.
+    fn durable_activity(&self, id: &str) -> Result<&Activity> {
+        let activity = self
+            .activities
+            .get(id)
+            .with_context(|| format!("unknown activity {id}"))?;
+        ensure!(
+            activity.durable.unwrap_or(true),
+            "activity {id} does not allow durable execution"
+        );
+        Ok(activity)
+    }
+
     fn check(&self, registered: BTreeSet<&str>) -> Result<()> {
         ensure!(
             self.kind == "wharfie.native-app" && self.schema_version == 1,
@@ -379,7 +392,7 @@ impl Document {
         for (id, workflow) in &self.workflows {
             ensure!(logical_id(id), "invalid workflow ID {id}");
             workflow
-                .check(&declared)
+                .check(self)
                 .with_context(|| format!("workflow {id}"))?;
         }
         if let Some(Durable { workflow }) = &self.cli.durable {
@@ -417,7 +430,7 @@ impl Document {
 }
 
 impl Workflow {
-    fn check(&self, activities: &BTreeSet<&str>) -> Result<()> {
+    fn check(&self, document: &Document) -> Result<()> {
         ensure!(
             (1..=64).contains(&self.steps.len()),
             "expected 1 to 64 steps"
@@ -437,10 +450,9 @@ impl Workflow {
                         timeout_ms.is_none_or(|limit| (1..=MAX_DELAY_MS).contains(&limit)),
                         "step {id}: timeoutMs must be from 1 to {MAX_DELAY_MS}"
                     );
-                    ensure!(
-                        activities.contains(activity.as_str()),
-                        "step {id}: unknown activity {activity}"
-                    );
+                    document
+                        .durable_activity(activity)
+                        .with_context(|| format!("step {id}"))?;
                     if let Binding::StepOutput { step } = input {
                         ensure!(
                             earlier.contains(step.as_str()),
@@ -607,6 +619,34 @@ mod tests {
     }
 
     #[test]
+    fn durable_execution_is_optional_per_activity() -> Result<()> {
+        let mut value = valid();
+        let parse = |value: &Value| Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+        let original = parse(&value)?;
+        let direct = original.start_activity("v", "named", "b", Value::Null)?;
+        value["activities"]["b"]["durable"] = json!(true);
+        let enabled = parse(&value)?;
+        assert_eq!(
+            enabled.start_activity("v", "named", "b", Value::Null)?,
+            direct
+        );
+
+        value["activities"]["b"]["durable"] = json!(false);
+        let refused = refusal(&value.to_string());
+        let reason = "activity b does not allow durable execution";
+        assert_eq!(refused, format!("workflow work: step two: {reason}"));
+
+        value["workflows"]["work"]["steps"][2]["activity"] = json!("a");
+        let restricted = parse(&value)?;
+        restricted.start_workflow("v", "named", "work", Value::Null)?;
+        let error = restricted
+            .start_activity("v", "private-name", "b", json!("private-input"))
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), reason);
+        Ok(())
+    }
+
+    #[test]
     fn writer_policies_are_complete_and_strict() -> Result<()> {
         let mut manifest = valid();
         manifest["activities"]["a"]["uncertainty"] = json!("read-only");
@@ -723,6 +763,13 @@ mod tests {
                 json!("read-only"),
                 "activity b: declare read-only or a valid writerGroup",
             ),
+            ("/activities/a/durable", Value::Null, "expected a boolean"),
+            (
+                "/activities/a/durable",
+                json!("false"),
+                "expected a boolean",
+            ),
+            ("/activities/a/durable", json!(0), "expected a boolean"),
             (
                 "/workflows/work/steps/0/timeoutMs",
                 json!(0),

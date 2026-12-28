@@ -36,6 +36,7 @@ fn greet(input: Input, ctx: &Context) -> Result<Value, ActivityError> {
 fn main() -> ExitCode {
     let app = App::new()
         .cli(|args| println!("Hello, {}!", args.join(" ".as_ref()).to_string_lossy()))
+        .activity("greet-durably", greet)
         .activity("greet", greet);
     let schema = json!({
         "type": "object", "additionalProperties": false, "required": ["name"],
@@ -46,9 +47,12 @@ fn main() -> ExitCode {
     });
     let manifest = json!({
         "kind": "wharfie.native-app", "schemaVersion": 1, "app": {"id": "mcp-greetings"},
-        "activities": {"greet": {"uncertainty": "read-only"}},
+        "activities": {
+            "greet": {"uncertainty": "read-only", "durable": false},
+            "greet-durably": {"uncertainty": "read-only"}
+        },
         "workflows": {"save-greeting": {"steps": [{
-            "id": "greeting", "kind": "activity", "activity": "greet",
+            "id": "greeting", "kind": "activity", "activity": "greet-durably",
             "input": {"kind": "workflow-input"}
         }]}},
         "mcp": {"tools": {
