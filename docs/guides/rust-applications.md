@@ -311,10 +311,11 @@ supervised immediate MCP activities and read-only activities cannot submit jobs.
   time. A handler that ignores it for 5 more seconds is killed and becomes
   `UNCERTAIN`. A timeout never repeats anything by itself. Without `timeout` an attempt has no deadline.
 - After an [upgrade](rust-operations.md#upgrade-or-roll-back), an idle
-  recurring job goes on in the next revision if that still declares the
-  activity as read-only, without managed writes. The new handler gets the old
+  recurring read continues if the new revision still allows the same direct,
+  read-only activity without managed writes. The new handler gets the old
   input, so keep accepting it. `put` with the same definition returns the
-  progress so far. To change the definition, use `remove` and `replace`.
+  progress so far. A repeatable writer's permission applies only to its
+  revision. Remove the job before upgrading and use `replace` afterwards.
 
 See [operate runtime jobs](rust-operations.md#operate-runtime-jobs) for
 interruption, removal and upgrade behavior.
@@ -754,6 +755,7 @@ send one request per line. Start with `server/discover` or go straight to
 `tools/list` or `tools/call`. Include both fields in `params._meta` on
 **every** request, for example:
 
+<!-- prettier-ignore -->
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
@@ -888,7 +890,8 @@ For a self-launch, use `RunningProgram::for_mcp(ctx)?`. Call `check()?`
 before spending a key, and use `spawn(args, |_| {})?` to start the CLI.
 Linux can reuse the running image; where the path must be reopened, a changed
 image requires reconnecting. Propagate the `ActivityError` to give the caller
-that instruction. `put` checks again under the store lock. Reads still work.
+that instruction. Both `put` and `replace` check again under the store lock.
+You can still inspect and remove jobs after the executable changes.
 `spawn` delivers arguments over stdin after checking the launch; read them
 in `App::cli`, not `std::env::args`. The handler owns the child: close its
 stdin, supervise it and wait for it. Do not direct stdout to the MCP stream.

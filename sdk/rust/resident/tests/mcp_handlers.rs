@@ -3,6 +3,7 @@
 //! the CLI, which serves copies of itself that it can replace.
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
@@ -17,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wharfie_app::{ActivityError, App, Context, McpContext};
-use wharfie_resident::{Job, Jobs, RunningProgram};
+use wharfie_resident::{Job, Jobs, Resident, RunningProgram, Tool};
 
 const RECONNECT: &str =
     "This server's program was replaced. Reconnect to this MCP server, then try again.";
@@ -55,7 +56,7 @@ fn main() -> ExitCode {
         tool.as_object_mut().unwrap().extend(policy);
         tool
     };
-    let manifest = json!({
+    let mut manifest = json!({
         "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"handlers"},
         "activities":{
             "read":{"uncertainty":"read-only"},
@@ -70,11 +71,24 @@ fn main() -> ExitCode {
             "launch":tool(json!({"inProcess":true}))
         }}
     });
+    if let Ok(pin) = env::var("HANDLERS_VENDOR_SHA") {
+        let source = json!({"url":"https://downloads.invalid/vendor", "sha256":pin});
+        manifest["tools"] = json!({"vendor":{"version":"1", "sources":{
+            "darwin-arm64":source, "darwin-x64":source, "linux-x64":source, "linux-arm64":source
+        }}});
+        return Resident::new(app, &manifest.to_string())
+            .default_data_root(env::current_dir)
+            .run();
+    }
     wharfie_resident::run(app, &manifest.to_string())
 }
 
 /// A supervised, immediate activity has no authority to lend or to use.
-fn claim(_: Value, ctx: &Context) -> Result<Value, ActivityError> {
+fn claim(input: Value, ctx: &Context) -> Result<Value, ActivityError> {
+    if input["vendor"] == true {
+        let vendor = Tool::open("vendor").unwrap();
+        return Ok(json!({"path":vendor.path(), "home":vendor.home()}));
+    }
     let put = |jobs: anyhow::Result<Jobs<'_>>| {
         let put = jobs.and_then(|jobs| jobs.put("claimed", Job::new("read", Value::Null)));
         put.is_ok()
@@ -252,6 +266,10 @@ fn drive() {
     for (name, test) in [
         ("rootless tools need no store", rootless as fn(&Path)),
         ("only a declared tool admits jobs", authority),
+        (
+            "jobs and supervised tools share the app's default store",
+            shared_root,
+        ),
         ("keys, cancellation and disconnection", admission),
         ("another revision's store refuses jobs", fences),
         ("replacement during a live session", replacement),
@@ -280,6 +298,43 @@ fn rootless(directory: &Path) {
     server.finish();
     // Nothing was created beside the program either.
     assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+}
+
+fn shared_root(directory: &Path) {
+    let program = install(directory);
+    let pin = format!("{:x}", Sha256::digest(fs::read(&program).unwrap()));
+    let start = || {
+        Server::start(&program, |command| {
+            command
+                .current_dir(directory)
+                .env("HANDLERS_VENDOR_SHA", &pin);
+        })
+    };
+    // A copy of this test program stands in for an already installed vendor.
+    let base = directory.join("wharfie/tools/handlers/vendor");
+    let vendor = base.join("versions/1/vendor");
+    let mut private = fs::DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    private.create(vendor.parent().unwrap()).unwrap();
+    private.create(base.join("home")).unwrap();
+    fs::copy(&program, &vendor).unwrap();
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let mut server = start();
+    let job = server.put("page:1", 1).unwrap();
+    server.finish();
+    // Simulate a store created by an older release. A new session must find
+    // the existing job and the same private home without creating a new store.
+    fs::rename(directory.join("wharfie"), directory.join("rust-demo")).unwrap();
+    let mut server = start();
+    assert_eq!(server.get("page:1"), job);
+    let base = directory.join("rust-demo/tools/handlers/vendor");
+    assert_eq!(
+        server.call("claim", json!({"vendor":true})),
+        Ok(json!({"path":base.join("versions/1/vendor"), "home":base.join("home")}))
+    );
+    server.finish();
+    assert!(!directory.join("wharfie").exists());
 }
 
 fn authority(directory: &Path) {

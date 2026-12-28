@@ -625,8 +625,8 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    "$app" wharfie admission pause --if-version VERSION
    ```
 
-2. Pause also freezes due job admissions. Compatible recurring jobs go on in
-   the next revision. Resolve any other with
+2. Pause also freezes due job admissions. Compatible recurring reads go on in
+   the next revision. Check other jobs with
    [`quiescence.jobBlockers`](#runtime-jobs-across-revisions). A stopped
    backup retains job definitions, inputs, due times and progress.
 
@@ -635,6 +635,7 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    existing work. Deliver pending signals, let timers fire and resolve
    uncertainty before switching. If you abandon the update, use the current
    binary's `admission resume --if-version PAUSED_VERSION`.
+
 3. Stop the service. Check `admission status` again. Require `PAUSED`,
    `quiescence.readyForHandoff: true` and the expected `pausedRevisionId`.
    Use the **new** `version` from the pause, not the one you started with.
