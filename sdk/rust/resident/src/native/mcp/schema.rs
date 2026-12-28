@@ -7,14 +7,31 @@ use anyhow::{Context, Result, bail, ensure};
 use jsonschema::Validator;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use wharfie_app::host::{encode, logical_id};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+    ops::RangeInclusive,
+};
+use wharfie_app::host::{TOOL_NAME_RULE, encode, logical_id, public_text, tool_name};
+
+const MAX_INSTRUCTIONS: usize = 8 * 1024;
+const HINTS: [&str; 4] = [
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+];
 
 #[derive(Deserialize)]
 #[serde(try_from = "Value")]
 pub(crate) struct Tools {
     pub tools: BTreeMap<String, Tool>,
+    pub instructions: Option<String>,
+    /// Calls that may run at once, each on a thread of its own.
+    pub concurrency: usize,
+    /// Calls beyond those that may wait for one to finish.
+    pub queue: usize,
 }
 
 pub(crate) struct Tool {
@@ -56,6 +73,10 @@ struct Declaration {
     description: String,
     input_schema: Value,
     #[serde(default, deserialize_with = "present")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    annotations: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
     activity: Option<String>,
     #[serde(default, deserialize_with = "present")]
     workflow: Option<String>,
@@ -87,12 +108,81 @@ fn client_key(key: &str) -> bool {
         && !secret_name(key)
 }
 
+// Name the field and its range, but never quote what the manifest holds.
+fn limit(
+    section: &Map<String, Value>,
+    field: &str,
+    range: RangeInclusive<u64>,
+    default: usize,
+) -> Result<usize> {
+    let Some(value) = section.get(field) else {
+        return Ok(default);
+    };
+    let (min, max) = (range.start(), range.end());
+    let value = value.as_u64().filter(|n| range.contains(n));
+    let value =
+        value.with_context(|| format!("mcp.{field} must be a whole number from {min} to {max}"))?;
+    Ok(value.try_into()?)
+}
+
+fn instructions(section: &Map<String, Value>) -> Result<Option<String>> {
+    let Some(value) = section.get("instructions") else {
+        return Ok(None);
+    };
+    let text = value.as_str().filter(|text| {
+        (1..=MAX_INSTRUCTIONS).contains(&text.len())
+            && text.trim() == *text
+            && !text.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t'))
+    });
+    let text = text.with_context(|| {
+        format!(
+            "mcp.instructions must be 1 to {MAX_INSTRUCTIONS} bytes of trimmed text, with no control characters except newlines and tabs"
+        )
+    })?;
+    // Unlike a one-line field, prose can hide credentials on a later line or
+    // in a later URL. Don't use anyhow's context: serde keeps only one level.
+    for (i, line) in text.lines().enumerate() {
+        for part in iter::once(line).chain(line.split_whitespace()) {
+            check_public(&part.into())
+                .map_err(|e| anyhow::anyhow!("mcp.instructions line {}: {e}", i + 1))?;
+        }
+    }
+    Ok(Some(text.to_owned()))
+}
+
+// What this tool claims about itself. Clients must not trust these hints, and
+// neither does the resident: they select no execution policy.
+fn check_annotations(value: &Value) -> Result<()> {
+    let expected = || {
+        format!(
+            "expected only true or false for {} in annotations",
+            HINTS.join(", ")
+        )
+    };
+    let hints = value.as_object().with_context(expected)?;
+    ensure!(
+        hints
+            .iter()
+            .all(|(hint, value)| HINTS.contains(&hint.as_str()) && value.is_boolean()),
+        expected()
+    );
+    Ok(())
+}
+
 impl TryFrom<Value> for Tools {
     type Error = anyhow::Error;
 
     fn try_from(value: Value) -> Result<Self> {
         let section = value.as_object().context("expected mcp object")?;
-        ensure!(section.len() == 1, "expected only mcp.tools");
+        for field in section.keys() {
+            ensure!(
+                matches!(
+                    field.as_str(),
+                    "tools" | "instructions" | "concurrency" | "queue"
+                ),
+                "unknown field mcp.{field}: expected tools, instructions, concurrency or queue"
+            );
+        }
         let declarations = value["tools"]
             .as_object()
             .context("expected mcp.tools object")?;
@@ -102,26 +192,42 @@ impl TryFrom<Value> for Tools {
         );
         ensure!(encode(&value).is_some(), "mcp exceeds 1 MiB");
         ensure!(!reserved(&value), "reserved __proto__ in MCP declaration");
+        let instructions = instructions(section)?;
+        let concurrency = limit(section, "concurrency", 1..=32, 8)?;
+        let queue = limit(section, "queue", 0..=256, 64)?;
         let mut tools = BTreeMap::new();
         for (name, raw) in declarations {
-            ensure!(logical_id(name), "invalid MCP tool");
-            ensure!(!secret_name(name), "secret-like MCP field");
-            for (field, value) in raw.as_object().context("invalid MCP tool")? {
-                ensure!(!secret_name(field), "secret-like MCP field");
+            ensure!(
+                tool_name(name),
+                "invalid MCP tool name {name:?}: {TOOL_NAME_RULE}"
+            );
+            ensure!(
+                !secret_name(name),
+                "the MCP tool name {name} looks like a secret: use another word"
+            );
+            let fields = raw
+                .as_object()
+                .with_context(|| format!("tool {name}: expected an object"))?;
+            for (field, value) in fields {
+                ensure!(!secret_name(field), "tool {name}: secret-like MCP field");
                 // Codes such as `token-expired` are private identifiers.
                 // Only messages are public. Keep checking all schema keys.
                 if field == "publicErrors"
                     && let Value::Object(messages) = value
                 {
-                    messages.values().try_for_each(check_public)?;
+                    messages.values().try_for_each(check_public)
                 } else {
-                    check_public(value)?;
+                    check_public(value)
                 }
+                .map_err(|error| anyhow::anyhow!("tool {name}: {error}"))?;
             }
-            let declaration: Declaration = serde_json::from_value(raw.clone())?;
+            let declaration: Declaration = serde_json::from_value(raw.clone())
+                .map_err(|error| anyhow::anyhow!("tool {name}: {error}"))?;
             let Declaration {
                 description,
                 input_schema,
+                title,
+                annotations,
                 activity,
                 workflow,
                 in_process,
@@ -132,6 +238,14 @@ impl TryFrom<Value> for Tools {
                 !description.is_empty() && description.trim() == description,
                 "tool {name}: expected a nonempty, trimmed description"
             );
+            ensure!(
+                title.as_deref().is_none_or(public_text),
+                "tool {name}: expected a title of 1 to 512 bytes of trimmed text without control characters"
+            );
+            if let Some(hints) = &annotations {
+                check_annotations(hints)
+                    .map_err(|error| anyhow::anyhow!("tool {name}: {error}"))?;
+            }
             let target = match (activity, workflow, in_process) {
                 (Some(id), None, None) if logical_id(&id) => Target::Activity(id),
                 (None, Some(id), None) if logical_id(&id) => Target::Workflow(id),
@@ -142,12 +256,9 @@ impl TryFrom<Value> for Tools {
                 ensure!(
                     matches!(target, Target::Activity(_) | Target::InProcess)
                         && (1..=32).contains(&messages.len())
-                        && messages.iter().all(|(code, message)| {
-                            logical_id(code)
-                                && (1..=512).contains(&message.len())
-                                && message.trim() == message
-                                && !message.contains(char::is_control)
-                        }),
+                        && messages
+                            .iter()
+                            .all(|(code, message)| logical_id(code) && public_text(message)),
                     "tool {name}: expected 1 to 32 publicErrors with constant messages on an immediate tool"
                 );
             }
@@ -160,8 +271,14 @@ impl TryFrom<Value> for Tools {
             );
             let validator =
                 compile(&input_schema).map_err(|error| anyhow::anyhow!("tool {name}: {error}"))?;
-            let public =
+            let mut public =
                 json!({"name":name, "description":description, "inputSchema":input_schema});
+            if let Some(title) = title {
+                public["title"] = title.into();
+            }
+            if let Some(hints) = annotations {
+                public["annotations"] = hints;
+            }
             tools.insert(
                 name.clone(),
                 Tool {
@@ -173,7 +290,12 @@ impl TryFrom<Value> for Tools {
                 },
             );
         }
-        Ok(Self { tools })
+        Ok(Self {
+            tools,
+            instructions,
+            concurrency,
+            queue,
+        })
     }
 }
 
@@ -459,6 +581,150 @@ mod tests {
         ] {
             assert!(parse(json!({"activity":"a","callerMetadata":keys})).is_err());
         }
+    }
+
+    fn refusal(section: Value) -> String {
+        match Tools::try_from(section.clone()) {
+            Ok(_) => panic!("accepted {section}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_tool_name_follows_the_protocol_and_a_refusal_explains_itself() -> Result<()> {
+        let tool = json!({"description":"Read","inputSchema":{"type":"object"},"activity":"a"});
+        let longest = "a".repeat(128);
+        for name in ["get_item", "Repo.Search-v2", "_", "7", &longest] {
+            let tools = Tools::try_from(json!({"tools":{name:tool}}))?;
+            assert_eq!(tools.tools[name].public["name"], name);
+            // The name must survive an actual call too, not only discovery.
+            assert_eq!(
+                tools.tools[name].caller(name, None)?.metadata(),
+                json!({"mcpTool":name})
+            );
+        }
+        for name in ["", "a b", "a/b", "é", "a\nb", &"a".repeat(129)] {
+            assert_eq!(
+                refusal(json!({"tools":{name:tool}})),
+                format!("invalid MCP tool name {name:?}: {TOOL_NAME_RULE}")
+            );
+        }
+        for name in ["get_token", "apiKey", "read.password"] {
+            assert_eq!(
+                refusal(json!({"tools":{name:tool}})),
+                format!("the MCP tool name {name} looks like a secret: use another word")
+            );
+        }
+        let mut unknown = tool;
+        unknown["destructive"] = json!(true);
+        let refused = refusal(json!({"tools":{"get_item":unknown}}));
+        assert!(refused.starts_with("tool get_item: unknown field `destructive`"));
+        Ok(())
+    }
+
+    #[test]
+    fn limits_and_instructions_are_bounded_and_never_quoted_in_a_refusal() -> Result<()> {
+        let section = |field: &str, value: Value| {
+            let tool = json!({"description":"Read","inputSchema":{"type":"object"},"activity":"a"});
+            json!({"tools":{"read":tool}, field:value})
+        };
+        let plain = Tools::try_from(section("queue", json!(0)))?;
+        assert_eq!((plain.concurrency, plain.queue), (8, 0));
+        let plain = Tools::try_from(section("concurrency", json!(32)))?;
+        assert_eq!((plain.concurrency, plain.queue), (32, 64));
+        assert_eq!(plain.instructions, None);
+        for (field, range, outside) in [
+            (
+                "concurrency",
+                "a whole number from 1 to 32",
+                [json!(0), json!(33)],
+            ),
+            (
+                "queue",
+                "a whole number from 0 to 256",
+                [json!(-1), json!(257)],
+            ),
+        ] {
+            for bad in outside
+                .into_iter()
+                .chain([Value::Null, json!(1.5), json!("private")])
+            {
+                assert_eq!(
+                    refusal(section(field, bad)),
+                    format!("mcp.{field} must be {range}")
+                );
+            }
+        }
+        let longest = "é".repeat(MAX_INSTRUCTIONS / 2);
+        for text in [
+            "Search first.\n\n\t- Then read: https://example.org/a?q=1",
+            &longest,
+        ] {
+            let tools = Tools::try_from(section("instructions", json!(text)))?;
+            assert_eq!(tools.instructions.as_deref(), Some(text));
+        }
+        for bad in [
+            Value::Null,
+            json!(["private"]),
+            json!(""),
+            json!(" private"),
+            json!("private\u{1b}[2J"),
+            json!(format!("{longest}a")),
+            json!("Bearer private"),
+            json!("Search first.\n  Authorization: Bearer private"),
+            json!("See https://example.org or https://user:private@example.org."),
+            json!("See https://example.org/?q=1 or https://example.org/?apiKey=private"),
+            json!("Read this.\n-----BEGIN PRIVATE KEY-----"),
+        ] {
+            let refused = refusal(section("instructions", bad));
+            assert!(refused.starts_with("mcp.instructions"), "{refused}");
+            assert!(!refused.contains("private"), "{refused}");
+        }
+        let refused = refusal(section("instruction", json!("private")));
+        assert!(refused.starts_with("unknown field mcp.instruction:"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_title_and_known_boolean_hints_are_public() -> Result<()> {
+        let section = |field: &str, value: Value| {
+            let mut tool =
+                json!({"description":"Read","inputSchema":{"type":"object"},"activity":"a"});
+            tool[field] = value;
+            json!({"tools":{"read":tool}})
+        };
+        let hints = json!({
+            "readOnlyHint":false, "destructiveHint":true,
+            "idempotentHint":false, "openWorldHint":true
+        });
+        for (field, value) in [
+            ("title", json!("Lire un élément")),
+            ("annotations", hints),
+            ("annotations", json!({"readOnlyHint":true})),
+        ] {
+            let tools = Tools::try_from(section(field, value.clone()))?;
+            assert_eq!(tools.tools["read"].public[field], value);
+        }
+        for (field, bad) in [
+            ("title", Value::Null),
+            ("title", json!("")),
+            ("title", json!(" Read")),
+            ("title", json!("Read\nprivate")),
+            ("title", json!("Bearer private")),
+            ("title", json!("a".repeat(513))),
+            ("annotations", Value::Null),
+            ("annotations", json!([true])),
+            ("annotations", json!({"readOnlyHint":null})),
+            ("annotations", json!({"readOnlyHint":"private"})),
+            ("annotations", json!({"title":"private"})),
+            ("annotations", json!({"read_only_hint":true})),
+            ("annotations", json!({"apiToken":"private"})),
+        ] {
+            let refused = refusal(section(field, bad));
+            assert!(refused.starts_with("tool read: "), "{refused}");
+            assert!(!refused.contains("private"), "{refused}");
+        }
+        Ok(())
     }
 
     #[test]

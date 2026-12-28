@@ -140,6 +140,7 @@ impl Ledger {
             for table in [
                 "mcp_client_metadata",
                 "mcp_starts",
+                "mcp_named_starts",
                 "schedule_occurrences",
                 "cancellations",
                 "events",

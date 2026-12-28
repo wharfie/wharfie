@@ -393,8 +393,12 @@ mod tests {
         mcp.mcp_caller = Some(McpCaller::new("tool", json!({"client":"secret"}))?);
         db.enqueue("mcp-call", mcp.clone())?;
         db.cancel("mcp-call", "stop")?;
+        let mut named = app.start_workflow("revision", "mcp-named", "two", Value::Null)?;
+        named.mcp_caller = Some(McpCaller::new("Tool_v2", json!({"client":"secret"}))?);
+        db.enqueue("mcp-named", named)?;
+        db.cancel("mcp-named", "stop-named")?;
         let report = db.prune(u64::MAX, false)?;
-        assert_eq!(report["byStatus"], json!({"FAILED":1, "CANCELLED":1}));
+        assert_eq!(report["byStatus"], json!({"FAILED":1, "CANCELLED":2}));
         assert_eq!(report["logs"], 1);
         assert!(!report.to_string().contains("secret"));
         assert!(evidence.exists());
@@ -420,9 +424,14 @@ mod tests {
         );
         assert!(db.cancel("mcp-call", "stop").is_err());
         assert!(db.enqueue("mcp-call", mcp).is_err());
-        for table in ["mcp_starts", "mcp_client_metadata", "cancellations"] {
+        for table in [
+            "mcp_starts",
+            "mcp_client_metadata",
+            "mcp_named_starts",
+            "cancellations",
+        ] {
             let count: usize = db.0.query_row(
-                &format!("SELECT count(*) FROM {table} WHERE name='mcp-call'"),
+                &format!("SELECT count(*) FROM {table} WHERE name IN ('mcp-call', 'mcp-named')"),
                 [],
                 |r| r.get(0),
             )?;

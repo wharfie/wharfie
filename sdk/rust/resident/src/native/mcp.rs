@@ -9,9 +9,11 @@ mod tests;
 use super::Native;
 use crate::{Host, ledger, warning};
 use anyhow::{Context, Result};
+use schema::Tool;
 pub(super) use schema::{Target, Tools};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, Read},
     panic::{self, AssertUnwindSafe},
     process::ExitCode,
@@ -34,7 +36,6 @@ const SUPPORTED: &[&str] = &[
     "2024-11-05",
     "2024-10-07",
 ];
-const MAX_CALLS: usize = 8;
 
 fn error(code: i32, message: &str) -> Value {
     json!({"error":{"code":code,"message":message}})
@@ -180,12 +181,56 @@ fn read_requests(stdin: stdio::Input, tx: &SyncSender<Message>) -> io::Result<()
     }
 }
 
-#[derive(Default)]
-struct Pending(Vec<(Value, Arc<AtomicBool>)>);
+struct Call<'a> {
+    id: Value,
+    protocol: Protocol,
+    name: &'a str,
+    tool: &'a Tool,
+    params: Value,
+}
 
-impl Pending {
-    fn cancel(&self, id: &Value) {
-        for (key, flag) in &self.0 {
+// Every admitted call, so that no ID can name two of them. Only an active call
+// has a thread. Even if cancelled, it keeps its slot until the handler returns.
+struct Calls<'a> {
+    limits: &'a Tools,
+    active: Vec<(Value, Arc<AtomicBool>)>,
+    queued: VecDeque<Call<'a>>,
+}
+
+impl<'a> Calls<'a> {
+    fn contains(&self, id: &Value) -> bool {
+        self.active.iter().any(|(key, _)| key == id) || self.queued.iter().any(|c| c.id == *id)
+    }
+
+    /// Admit a call to the queue, unless it and all active slots are full.
+    fn push(&mut self, call: Call<'a>) -> bool {
+        let room = self.limits.concurrency + self.limits.queue;
+        let admitted = self.active.len() + self.queued.len() < room;
+        if admitted {
+            self.queued.push_back(call);
+        }
+        admitted
+    }
+
+    fn ready(&self) -> bool {
+        !self.queued.is_empty() && self.active.len() < self.limits.concurrency
+    }
+
+    /// Give the oldest queued call a free slot.
+    fn next(&mut self) -> Option<(Call<'a>, Arc<AtomicBool>)> {
+        if !self.ready() {
+            return None;
+        }
+        let call = self.queued.pop_front()?;
+        let cancelled = Arc::<AtomicBool>::default();
+        self.active.push((call.id.clone(), cancelled.clone()));
+        Some((call, cancelled))
+    }
+
+    /// Forget a queued call, which has had no effects, or signal an active one.
+    fn cancel(&mut self, id: &Value) {
+        self.queued.retain(|call| call.id != *id);
+        for (key, flag) in &self.active {
             if key == id {
                 flag.store(true, Ordering::Release);
             }
@@ -193,17 +238,17 @@ impl Pending {
     }
 
     fn finish(&mut self, id: &Value) -> bool {
-        let Some(index) = self.0.iter().position(|(key, _)| key == id) else {
+        let Some(index) = self.active.iter().position(|(key, _)| key == id) else {
             return false;
         };
-        let (_, cancelled) = self.0.swap_remove(index);
+        let (_, cancelled) = self.active.swap_remove(index);
         !cancelled.load(Ordering::Acquire)
     }
 }
 
-impl Drop for Pending {
+impl Drop for Calls<'_> {
     fn drop(&mut self) {
-        for (_, flag) in &self.0 {
+        for (_, flag) in &self.active {
             flag.store(true, Ordering::Release);
         }
     }
@@ -262,7 +307,7 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
         admission: Mutex::new(()),
     };
     // Keep the reply pipe open until all outstanding calls have stopped.
-    let (stdin, mut output) = stdio::take()?;
+    let (stdin, mut output) = stdio::take(tools.concurrency)?;
     let crashed = OnceLock::new();
     let status = thread::scope(|scope| {
         let (tx, rx) = sync_channel(1);
@@ -273,10 +318,39 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
             let closed = read_requests(stdin, &reader);
             let _ = reader.send(Message::Closed(closed));
         })?;
-        let mut pending = Pending::default();
+        let mut calls = Calls {
+            limits: tools,
+            active: Vec::new(),
+            queued: VecDeque::new(),
+        };
         let mut state = LegacyState::New;
         loop {
-            let mut message = match output.recv(&rx)? {
+            // Start calls only here, after any message that could free a slot.
+            while output.has_room()
+                && let Some((call, cancelled)) = calls.next()
+            {
+                let (session, crashed, tx) = (&session, &crashed, tx.clone());
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    if crashed.get().is_some() {
+                        return;
+                    }
+                    // Never silently lose a slot or keep serving with
+                    // possibly corrupted state after a handler panic.
+                    let message = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let reply = session.call(call.name, call.tool, call.params, &cancelled);
+                        Message::Completed(call.id, call.protocol.response(session, reply))
+                    }))
+                    .unwrap_or_else(|_| {
+                        Crash::record(crashed, call.name);
+                        Message::Crashed
+                    });
+                    let _ = tx.send(message);
+                })?;
+            }
+            let Some(message) = output.recv(&rx, calls.ready())? else {
+                continue;
+            };
+            let mut message = match message {
                 Message::Crashed => break,
                 // A request or reply may already have been queued when a
                 // sibling panicked. Discard it along with all pending calls.
@@ -286,7 +360,7 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                     break;
                 }
                 Message::Completed(id, reply) => {
-                    if pending.finish(&id) {
+                    if calls.finish(&id) {
                         output.send(&id, reply)?;
                     }
                     continue;
@@ -329,12 +403,12 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                     {
                         state = LegacyState::Ready
                     }
-                    "notifications/cancelled" => pending.cancel(&params["requestId"]),
+                    "notifications/cancelled" => calls.cancel(&params["requestId"]),
                     _ => {}
                 }
                 continue;
             };
-            let reply = if pending.0.iter().any(|(key, _)| key == id) {
+            let reply = if calls.contains(id) {
                 error(-32600, "Duplicate request ID.")
             } else if !params.is_object() {
                 error(-32602, "Expected an object.")
@@ -360,10 +434,12 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                     (Protocol::Legacy, _) if state != LegacyState::Ready => {
                         error(-32600, "Initialize MCP first.")
                     }
-                    (Protocol::Stateless, "server/discover") => protocol.cacheable(json!({
-                        "supportedVersions": SUPPORTED,
-                        "capabilities": {"tools": {}},
-                    })),
+                    (Protocol::Stateless, "server/discover") => {
+                        protocol.cacheable(session.describe(json!({
+                            "supportedVersions": SUPPORTED,
+                            "capabilities": {"tools": {}},
+                        })))
+                    }
                     (_, "tools/list") => {
                         let list: Vec<_> = tools.tools.values().map(|tool| &tool.public).collect();
                         protocol.cacheable(json!({"tools":list}))
@@ -377,32 +453,16 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                             output.send(id, error(-32602, "Unknown MCP tool."))?;
                             continue;
                         };
-                        if pending.0.len() >= MAX_CALLS {
-                            output.send(id, error(-32000, "Too many active calls."))?;
-                            continue;
+                        let call = Call {
+                            id: id.clone(),
+                            protocol,
+                            name,
+                            tool,
+                            params,
+                        };
+                        if !calls.push(call) {
+                            output.send(id, error(-32000, "Too many active and queued calls."))?;
                         }
-                        let id = id.clone();
-                        let cancelled = Arc::new(AtomicBool::new(false));
-                        pending.0.push((id.clone(), cancelled.clone()));
-                        let session = &session;
-                        let tx = tx.clone();
-                        let crashed = &crashed;
-                        thread::Builder::new().spawn_scoped(scope, move || {
-                            if crashed.get().is_some() {
-                                return;
-                            }
-                            // Never silently lose a slot or keep serving with
-                            // possibly corrupted state after a handler panic.
-                            let message = panic::catch_unwind(AssertUnwindSafe(|| {
-                                let reply = session.call(name, tool, params, &cancelled);
-                                Message::Completed(id, protocol.response(session, reply))
-                            }))
-                            .unwrap_or_else(|_| {
-                                Crash::record(crashed, name);
-                                Message::Crashed
-                            });
-                            let _ = tx.send(message);
-                        })?;
                         continue;
                     }
                     _ => error(-32601, "Method not found."),
@@ -412,7 +472,8 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
             output.send(id, reply)?;
         }
         // Cancel before even a bounded drain, and unblock completing calls.
-        drop(pending);
+        // Queued calls never start.
+        drop(calls);
         drop(rx);
         if crashed.get().is_none() {
             output.finish()?;
@@ -430,6 +491,18 @@ impl Session<'_> {
         json!({"name":self.host.manifest.app_id(), "version":self.host.revision_id})
     }
 
+    fn describe(&self, mut server: Value) -> Value {
+        if let Some(text) = self
+            .host
+            .manifest
+            .mcp()
+            .and_then(|mcp| mcp.instructions.as_ref())
+        {
+            server["instructions"] = json!(text);
+        }
+        server
+    }
+
     fn initialize(&self, params: &Value) -> Option<Value> {
         let version = match params["protocolVersion"].as_str()? {
             v if v != STATELESS && SUPPORTED.contains(&v) => v,
@@ -438,10 +511,10 @@ impl Session<'_> {
         params["capabilities"].as_object()?;
         params["clientInfo"]["name"].as_str()?;
         params["clientInfo"]["version"].as_str()?;
-        Some(result(json!({
+        Some(result(self.describe(json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": self.server_info(),
-        })))
+        }))))
     }
 }

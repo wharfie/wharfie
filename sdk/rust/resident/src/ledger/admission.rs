@@ -686,24 +686,61 @@ mod tests {
             revision_id: "revision".into(),
         };
         let mut db = Ledger::open_with_identity(root.path(), true, identity.clone(), true)?;
-        let key = "mcp-test";
-        let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
-        let client = json!({"ai.opencode/sessionID":"selected"});
-        request.mcp_caller = Some(crate::ledger::McpCaller::new("save", client)?);
-        db.enqueue(key, request.clone())?;
-        let replay = || load_for_app(&db.0, key, &identity.app_id);
-        assert_eq!(replay()?.unwrap().request, request);
-        for corrupt in [
-            json!({}),
-            json!({"com.example/key":[{"__proto__":true}]}),
-            json!({"com.example/key":"x".repeat(4096)}),
+        for (key, tool, table) in [
+            ("mcp-test", "save", "mcp_client_metadata"),
+            ("mcp-named", "Save_item.v2", "mcp_named_starts"),
         ] {
-            db.0.execute(
-                "UPDATE mcp_client_metadata SET metadata=?1 WHERE name=?2",
-                [corrupt.to_string().as_str(), key],
-            )?;
-            assert!(replay().is_err());
+            let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
+            let client = json!({"ai.opencode/sessionID":"selected"});
+            request.mcp_caller = Some(crate::ledger::McpCaller::new(tool, client)?);
+            db.enqueue(key, request.clone())?;
+            let replay = || load_for_app(&db.0, key, &identity.app_id);
+            assert_eq!(replay()?.unwrap().request, request);
+            for corrupt in [
+                json!({}),
+                json!({"com.example/key":[{"__proto__":true}]}),
+                json!({"com.example/key":"x".repeat(4096)}),
+            ] {
+                db.0.execute(
+                    &format!("UPDATE {table} SET metadata=?1 WHERE name=?2"),
+                    [corrupt.to_string().as_str(), key],
+                )?;
+                assert!(replay().is_err());
+            }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn older_executables_can_scan_and_prune_runs_of_a_protocol_tool_name() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let identity = Identity {
+            app_id: "mcp-rollback".into(),
+            revision_id: "revision".into(),
+        };
+        let mut db = Ledger::open_with_identity(root.path(), true, identity.clone(), true)?;
+        let key = "mcp-named";
+        let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
+        request.mcp_caller = Some(crate::ledger::McpCaller::new("Save_item.v2", json!({}))?);
+        db.enqueue(key, request)?;
+        // They validate every name here as a logical ID, before anything else.
+        assert!(!db.0.table_exists(Some("main"), "mcp_starts")?);
+        let epoch = db.acquire_worker(None)?;
+        let Work::Attempt(_, frame) = db.next_work(epoch, true)? else {
+            anyhow::bail!("expected a ready MCP run");
+        };
+        assert_eq!(
+            frame["caller"]["metadata"],
+            json!({"mcpTool":"Save_item.v2"})
+        );
+        // Their prune knows only the tables of its own time.
+        for table in ["pending", "events", "runs"] {
+            db.0.execute(&format!("DELETE FROM {table} WHERE name=?1"), [key])?;
+        }
+        let left: usize =
+            db.0.query_row("SELECT count(*) FROM mcp_named_starts", [], |r| r.get(0))?;
+        assert_eq!(left, 0);
         Ok(())
     }
 
