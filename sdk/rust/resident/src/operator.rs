@@ -23,6 +23,8 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie worker [--concurrency N] [--takeover EPOCH]
 <app> wharfie service unit
 <app> wharfie service launch-agent
+<app> wharfie service install [--adopt OLD_EXECUTABLE] [--reset-schedule ID...]
+<app> wharfie service uninstall [--adopt OLD_EXECUTABLE]
 <app> wharfie service run [--revision REVISION] [--concurrency N]
 <app> wharfie worker-status
 <app> wharfie worker-stop --epoch EPOCH
@@ -195,6 +197,13 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
         }
         [cmd, action, options @ ..] if cmd == "service" && action == "run" => {
             scheduler::serve(host, &root, options, true)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [cmd, action, options @ ..]
+            if cmd == "service" && matches!(action.as_str(), "install" | "uninstall") =>
+        {
+            let receipt = crate::service::install::run(host, &root, action, options)?;
+            println!("{receipt}");
             return Ok(ExitCode::SUCCESS);
         }
         [cmd, action] if cmd == "service" => {

@@ -70,7 +70,13 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
     );
     let mut receipt = json!({"status":status["status"], "epoch":epoch, "concurrency":limit});
     if status["status"] == "RUNNING" {
-        match triggers.start(&mut db, epoch) {
+        let started = triggers.start(&mut db, epoch).and_then(|address| {
+            if let Some(service) = &service {
+                service.ready(epoch)?;
+            }
+            Ok(address)
+        });
+        match started {
             Ok(None) => {}
             Ok(Some(address)) => receipt["webhooks"] = json!(address),
             Err(error) => {

@@ -9,7 +9,7 @@ use crate::native::ids;
 use anyhow::{Context, Result, ensure};
 use std::{
     io::Read,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -68,12 +68,28 @@ fn identify(uid: u32, boot: &str, process: &str, gui: &str) -> Option<String> {
 /// Read what a program of the system prints. It gets no environment, and
 /// neither its time nor its output is unlimited.
 fn read(program: &str, arguments: &[&str], limit: Duration) -> Option<String> {
+    let (status, output) = system_command(program, arguments, limit)?;
+    status.success().then_some(output)
+}
+
+pub(crate) fn system_command(
+    program: &str,
+    arguments: &[&str],
+    limit: Duration,
+) -> Option<(ExitStatus, String)> {
+    capture(
+        Command::new(program)
+            .args(arguments)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("PATH", ""),
+        limit,
+    )
+}
+
+pub(crate) fn capture(command: &mut Command, limit: Duration) -> Option<(ExitStatus, String)> {
     let started = Instant::now();
-    let mut child = Command::new(program)
-        .args(arguments)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env("PATH", "")
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -103,7 +119,8 @@ fn read(program: &str, arguments: &[&str], limit: Duration) -> Option<String> {
     };
     let bytes = bytes.filter(|bytes| bytes.len() as u64 <= MAX_REPORT)?;
     let complete = reader.ok()?.join().ok()?.is_some();
-    (complete && status?.success()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    let status = status?;
+    complete.then(|| (status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Identify the login of this process. It can't change while the process runs.

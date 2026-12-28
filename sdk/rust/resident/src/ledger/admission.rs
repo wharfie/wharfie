@@ -290,6 +290,21 @@ pub fn admission_status(
 
 impl Ledger {
     pub fn pause_admission(&mut self, expected_version: u64) -> Result<Value> {
+        self.pause(expected_version, None)
+    }
+
+    // The receipt and the pause must survive together. A later installer
+    // may unwind its own interrupted pause, never an operator's pause.
+    pub(crate) fn service_paused(&self, owner: &str, version: u64) -> Result<bool> {
+        Ok(table_exists(&self.0, "service_pause")?
+            && self.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM service_pause WHERE owner=?1 AND version=?2)",
+                params![owner, version],
+                |row| row.get(0),
+            )?)
+    }
+
+    pub(crate) fn pause(&mut self, expected_version: u64, service: Option<&str>) -> Result<Value> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let authority = read_authority(&tx)?;
         ensure!(
@@ -309,6 +324,17 @@ impl Ledger {
             .version
             .checked_add(1)
             .context("admission version overflow")?;
+        if let Some(owner) = service {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS service_pause (
+                    slot INTEGER PRIMARY KEY CHECK(slot=1), owner TEXT NOT NULL, version INTEGER NOT NULL
+                ) STRICT;",
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO service_pause VALUES (1, ?1, ?2)",
+                params![owner, next_version],
+            )?;
+        }
         let now = crate::now_ms()?;
         tx.execute(
             "INSERT INTO admission

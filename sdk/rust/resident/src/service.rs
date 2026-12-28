@@ -1,5 +1,7 @@
 //! An OS service can restart its own worker after a crash. The lock proves
 //! exclusive local possession; the ledger ties that privilege to one epoch.
+pub(crate) mod install;
+
 use crate::{Host, ledger};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
@@ -73,12 +75,16 @@ impl Drop for Presence {
 }
 
 pub(crate) struct Service {
-    _lock: File,
+    lock: File,
 }
 
 impl Service {
     pub fn claim(root: &Path) -> Result<Self> {
-        let path = ledger::database_path(root)?.with_extension("service.lock");
+        Self::claim_for(root, &ledger::identity().app_id)
+    }
+
+    fn claim_for(root: &Path, app: &str) -> Result<Self> {
+        let path = ledger::database_path_for(root, app)?.with_extension("service.lock");
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let lock = File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
@@ -92,7 +98,18 @@ impl Service {
         );
         lock.try_lock()
             .context("another service holds this store")?;
-        Ok(Self { _lock: lock })
+        Ok(Self { lock })
+    }
+
+    // Distinguish a job launchd actually started from another supervisor
+    // holding the same store. A witness is diagnostic, never a takeover key.
+    pub(crate) fn ready(&self, epoch: i64) -> Result<()> {
+        use std::io::Write;
+        if cfg!(target_os = "macos") || cfg!(test) {
+            self.lock.set_len(0)?;
+            writeln!(&self.lock, "{} {epoch}", std::process::id())?;
+        }
+        Ok(())
     }
 }
 
@@ -164,8 +181,7 @@ impl Drop for StopSignals {
     }
 }
 
-// Generate data for the OS service manager. Never run a shell or mutate an
-// existing installation. Restrict paths so unit expansion cannot change them.
+// Restrict paths so unit expansion cannot change them.
 fn unit_path(path: &Path) -> Result<String> {
     let path = path.canonicalize()?;
     let text = path.to_str().context("expected a UTF-8 service path")?;
@@ -189,6 +205,12 @@ fn xml_text(text: &str) -> String {
 
 pub(crate) fn unit(host: &dyn Host, root: &Path, manager: Manager) -> Result<()> {
     let definition = render(host, root, &env::current_exe()?, manager)?;
+    warn_secrets(host);
+    print!("{definition}");
+    Ok(())
+}
+
+fn warn_secrets(host: &dyn Host) {
     let secrets = host.environment().secrets();
     if !secrets.is_empty() {
         crate::warning::warn(format_args!(
@@ -196,8 +218,6 @@ pub(crate) fn unit(host: &dyn Host, root: &Path, manager: Manager) -> Result<()>
             secrets.join(", ")
         ));
     }
-    print!("{definition}");
-    Ok(())
 }
 
 /// Render the whole definition before emitting anything. Never read a secret
