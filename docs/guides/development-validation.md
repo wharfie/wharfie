@@ -112,6 +112,14 @@ and known child exit status or signal. Arguments, environment variables,
 stdout/stderr, error messages, and stacks are not retained; the normal console
 output remains the detailed diagnostic source.
 
+On macOS and Linux, a package command with a deadline of at least 12 seconds
+is sampled six seconds before that deadline. Only a timeout keeps the sample
+under `validation-failures/samples/` (up to ten files). The JSON report names
+it when available, including for coordinator inspection and takeover. Samples
+contain process state and may include stack frames and local paths. They omit
+command arguments and unrelated verifier children. A slow sampler gets one
+extra second to finish; its sample may be partial.
+
 Reports are at most 2 KiB, with at most ten retained per runner. Publication
 prunes only recognized report files, leaves unrelated files and links alone,
 and uses a per-runner guard to serialize retention. An overlapping publication

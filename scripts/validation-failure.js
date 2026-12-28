@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   constants,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -86,95 +87,108 @@ const SAMPLE_NAME = /^command-sample-[0-9a-f-]{36}\.txt$/;
 const MAX_SAMPLES = 10;
 /** How long before a bounded command's deadline its children are sampled. */
 const SAMPLE_LEAD_MS = 6_000;
-// Runs detached beside a bounded command: shortly before the deadline it
-// records every child of the waiting process (and their children) with a
-// stack sample: `sample` on macOS, per-thread state, wchan and kernel stack
-// (where readable) on Linux. Samples run in parallel, so the command is still
-// alive while they run; the kill comes afterwards.
+// spawnSync only returns the command PID after it exits. Exclude pre-existing
+// children, stage by PID and keep only the actual command's file. Never ask ps
+// for argv, even for descendants of the command.
 const SAMPLER_SCRIPT = `
-parent=$1; delay=$2; out=$3; self=$$
+umask 077
+parent=$1; delay=$2; staging=$3; existing=$4
 sleep "$delay"
-{
-  echo "sampled $(date -u +%Y-%m-%dT%H:%M:%SZ), $delay s into a bounded command of pid $parent"
-  for pid in $(pgrep -P "$parent"); do
-    [ "$pid" = "$self" ] && continue
+for pid in $(pgrep -P "$parent"); do
+  [ "$pid" = "$$" ] && continue
+  case " $existing " in *" $pid "*) continue ;; esac
+  {
+    echo "sampled $(date -u +%Y-%m-%dT%H:%M:%SZ), $delay s into a bounded command"
     echo "=== pid $pid"
-    ps -o pid=,ppid=,stat=,etime=,wchan=,command= -p "$pid"
-    for child in $(pgrep -P "$pid"); do ps -o pid=,ppid=,stat=,etime=,command= -p "$child"; done
+    ps -o pid=,ppid=,stat=,etime=,wchan= -p "$pid"
+    for child in $(pgrep -P "$pid"); do ps -o pid=,ppid=,stat=,etime= -p "$child"; done
     if [ -x /usr/bin/sample ]; then
-      /usr/bin/sample "$pid" 2 -file "$out.$pid" > /dev/null 2>&1 &
+      /usr/bin/sample "$pid" 2 -file "$staging/$pid.stack" > /dev/null 2>&1
+      if [ -f "$staging/$pid.stack" ]; then
+        echo "=== sample of pid $pid"
+        head -n 800 "$staging/$pid.stack"
+      fi
     else
       for task in /proc/$pid/task/*; do
-        echo "-- task \${task##*/} $(cat "$task/comm" 2>/dev/null) state=$(awk '{print $3}' "$task/stat" 2>/dev/null) wchan=$(cat "$task/wchan" 2>/dev/null)"
+        echo "-- task \${task##*/} state=$(awk '/^State:/ {print $2}' "$task/status" 2>/dev/null) wchan=$(cat "$task/wchan" 2>/dev/null)"
         cat "$task/stack" 2>/dev/null
       done
     fi
-  done
-  wait
-  for part in "$out".*; do
-    [ -f "$part" ] || continue
-    echo "=== sample of pid \${part##*.}"; head -n 800 "$part"; rm -f "$part"
-  done
-} > "$out" 2>&1
+  } > "$staging/$pid" 2>/dev/null
+done
+: > "$staging/done"
 `;
 
 /**
- * Sample a bounded command's children shortly before its deadline, so a
- * timeout leaves evidence of what the stuck process was doing. Call
- * `settle(timedOut)` once the command returns: on a timeout it waits for the
- * sample and returns its file name; otherwise it stops the sampler and
- * discards the file.
+ * Sample a bounded command shortly before its deadline. Settle synchronously
+ * on every exit path, passing the command PID only on timeout.
  * @param {number} timeoutMs - The command's deadline.
  * @param {{directory?: string}} [options] - Sample destination.
- * @returns {{settle: (timedOut: boolean) => string | undefined} | undefined} - Sampler, or undefined when the deadline is too short or sampling is unavailable.
+ * @returns {{settle: (timedOutPid?: number) => string | undefined} | undefined} - Sampler, or undefined when the deadline is too short or sampling is unavailable.
  */
 export function startTimeoutSampler(timeoutMs, options = {}) {
   if (process.platform === 'win32' || timeoutMs < 2 * SAMPLE_LEAD_MS) {
     return undefined;
   }
+  /** @type {string | undefined} */
+  let staging;
+  /** @type {number | undefined} */
+  let group;
+  const cleanup = () => {
+    try {
+      if (group) process.kill(-group, 'SIGKILL');
+    } catch {}
+    try {
+      if (staging) rmSync(staging, { recursive: true, force: true });
+    } catch {}
+  };
   try {
+    const env = { PATH: '/usr/bin:/bin', LC_ALL: 'C' };
+    const parent = String(process.pid);
+    const existing = spawnSync('/usr/bin/pgrep', ['-P', parent], {
+      env,
+      encoding: 'utf8',
+      timeout: 500,
+      killSignal: 'SIGKILL',
+    });
+    // pgrep returns 1 for an empty list.
+    if (existing.status !== 0 && existing.status !== 1) return undefined;
     const directory =
       options.directory ?? path.join(DEFAULT_DIRECTORY, 'samples');
     // Staged privately; only a timeout moves it into the reports directory.
-    const staging = mkdtempSync(path.join(tmpdir(), 'wharfie-command-sample-'));
+    staging = mkdtempSync(path.join(tmpdir(), 'wharfie-command-sample-'));
     const name = `command-sample-${randomUUID()}.txt`;
-    const file = path.join(staging, name);
+    const done = path.join(staging, 'done');
     const sampler = spawn(
       '/bin/sh',
       [
         '-c',
         SAMPLER_SCRIPT,
         'wharfie-timeout-sampler',
-        String(process.pid),
+        parent,
         String((timeoutMs - SAMPLE_LEAD_MS) / 1000),
-        file,
+        staging,
+        existing.stdout.trim().split(/\s+/).join(' '),
       ],
-      { detached: true, stdio: 'ignore' },
+      { detached: true, stdio: 'ignore', env },
     );
+    sampler.on('error', () => {});
+    group = sampler.pid;
     sampler.unref();
     return {
-      settle: (timedOut) => {
+      settle: (timedOutPid) => {
         // A diagnostic never replaces the command's own failure.
         try {
-          if (!timedOut) {
-            try {
-              if (sampler.pid) process.kill(-sampler.pid, 'SIGKILL');
-            } catch {}
-            rmSync(staging, { recursive: true, force: true });
-            return undefined;
+          if (!timedOutPid || !group || !staging) return undefined;
+          // Node can't reap the async sampler during spawnSync, so kill -0
+          // would still see a zombie. Give a late writer one second, then
+          // keep any partial evidence and stop the entire sampler group.
+          const pause = new Int32Array(new SharedArrayBuffer(4));
+          for (let i = 0; i < 40 && !existsSync(done); i++) {
+            Atomics.wait(pause, 0, 0, 25);
           }
-          // The sampler started before the kill; give it a bounded while to
-          // finish writing.
-          spawnSync(
-            '/bin/sh',
-            [
-              '-c',
-              'i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done',
-              'wait-for-sampler',
-              String(sampler.pid),
-            ],
-            { stdio: 'ignore', timeout: 20_000 },
-          );
+          const file = path.join(staging, String(timedOutPid));
+          if (!existsSync(file)) return undefined;
           ensureRealDirectory(path.dirname(path.dirname(directory)));
           ensureRealDirectory(path.dirname(directory));
           ensureRealDirectory(directory);
@@ -183,7 +197,6 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
             path.join(directory, name),
             constants.COPYFILE_EXCL,
           );
-          rmSync(staging, { recursive: true, force: true });
           const samples = readdirSync(directory)
             .filter((entry) => SAMPLE_NAME.test(entry))
             .map((entry) => ({
@@ -199,12 +212,14 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
           }
           return name;
         } catch {
-          rmSync(staging, { recursive: true, force: true });
           return undefined;
+        } finally {
+          cleanup();
         }
       },
     };
   } catch {
+    cleanup();
     return undefined;
   }
 }
@@ -214,9 +229,18 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
  * @returns {CommandFailure | undefined} - Metadata recorded by the command runner.
  */
 export function getCommandFailure(error) {
-  return typeof error === 'object' && error !== null
-    ? commandFailures.get(error)
-    : undefined;
+  // Follow Error wrappers without calling getters or looping on cyclic causes.
+  for (let depth = 0; depth < 16; depth++) {
+    if (typeof error !== 'object' || error === null) return undefined;
+    const failure = commandFailures.get(error);
+    if (failure) return failure;
+    try {
+      error = Object.getOwnPropertyDescriptor(error, 'cause')?.value;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /**

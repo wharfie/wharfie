@@ -996,6 +996,26 @@ export function parsePreviewPublicationArgs(argv) {
  * @returns {Promise<PreviewReleaseCandidate>} Validated local candidate.
  */
 export async function loadPreviewReleaseCandidate(artifactDir, options = {}) {
+  // Publication and recovery are always locked to the checkout.
+  return verifyPreviewReleaseAssets(
+    artifactDir,
+    packageMetadata.version,
+    options.expectedCommit,
+  );
+}
+
+/**
+ * Read-only asset verification, also used to check an already public tag.
+ * @param {string} artifactDir - Directory containing the six release files.
+ * @param {string} expectedVersion - Exact version pinned by the caller, never the manifest.
+ * @param {string} [expectedCommit] - Expected source commit.
+ * @returns {Promise<PreviewReleaseCandidate>} Verified local release bytes.
+ */
+export async function verifyPreviewReleaseAssets(
+  artifactDir,
+  expectedVersion,
+  expectedCommit,
+) {
   const absoluteDirectory = path.resolve(artifactDir);
   const manifestPath = path.join(absoluteDirectory, RELEASE_MANIFEST_NAME);
   const manifestBytes = await fsp.readFile(manifestPath);
@@ -1028,10 +1048,8 @@ export async function loadPreviewReleaseCandidate(artifactDir, options = {}) {
       `Preview package must be exactly ${packageMetadata.name}.`,
     );
   }
-  if (manifest.version !== packageMetadata.version) {
-    throw new TypeError(
-      `Preview version must be exactly ${packageMetadata.version}.`,
-    );
+  if (manifest.version !== expectedVersion) {
+    throw new TypeError(`Preview version must be exactly ${expectedVersion}.`);
   }
   parseExactReleaseVersion(manifest.version, 'Preview version');
   if (manifest.tag !== `v${manifest.version}`) {
@@ -1045,12 +1063,9 @@ export async function loadPreviewReleaseCandidate(artifactDir, options = {}) {
   if (!/^[a-f0-9]{40}$/u.test(String(source.commit || ''))) {
     throw new TypeError('Preview source commit must be a full Git commit ID.');
   }
-  if (
-    options.expectedCommit !== undefined &&
-    source.commit !== options.expectedCommit
-  ) {
+  if (expectedCommit !== undefined && source.commit !== expectedCommit) {
     throw new TypeError(
-      `Preview source commit ${source.commit} does not match workflow commit ${options.expectedCommit}.`,
+      `Preview source commit ${source.commit} does not match workflow commit ${expectedCommit}.`,
     );
   }
   if (!Array.isArray(manifest.artifacts)) {

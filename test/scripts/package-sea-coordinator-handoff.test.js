@@ -20,6 +20,10 @@ import {
 } from '../../scripts/package-sea-coordinator-handoff.js';
 import { runCommand } from '../../scripts/package-verification.js';
 import {
+  getCommandFailure,
+  recordCommandFailure,
+} from '../../scripts/validation-failure.js';
+import {
   COORDINATOR_AUTHORITY_ID_DOMAIN,
   COORDINATOR_AUTHORITY_ID_PREFIX,
 } from '../../src/core/lib/db/tables/coordinator-authority.js';
@@ -662,13 +666,25 @@ describe('package SEA coordinator handoff', () => {
   it.each([0, 1, 2, 3])(
     'preserves command failure at step %i as the cause and never retries',
     (failAt) => {
-      const failure = new Error(`command failure ${failAt}`);
+      const sample = 'command-sample-00000000-0000-4000-8000-000000000000.txt';
+      const failure = recordCommandFailure(
+        new Error(`command failure ${failAt}`),
+        'relocated-app',
+        { status: null, signal: 'SIGKILL' },
+        { sample },
+      );
       const value = fixture({ failAt, failure });
       const error = captureFailure(() =>
         value.handoff.afterSigkill(value.input),
       );
       expect(error).toBeInstanceOf(Error);
       expect(error).toHaveProperty('cause', failure);
+      expect(getCommandFailure(error)).toEqual({
+        command: 'packaged-app',
+        status: null,
+        signal: 'SIGKILL',
+        sample,
+      });
       expect(error).toHaveProperty(
         'message',
         `${LABEL} coordinator command failed: ${failure.message}`,
@@ -685,6 +701,7 @@ describe('package SEA coordinator handoff', () => {
       expect.stringContaining(`${LABEL} coordinator command failed:`),
     );
     expect(error).toHaveProperty('cause', expect.any(SyntaxError));
+    expect(getCommandFailure(error)).toBeUndefined();
     expect(value.calls).toHaveLength(1);
   });
 

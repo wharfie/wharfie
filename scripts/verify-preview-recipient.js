@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import packageMetadata from '../package.json' with { type: 'json' };
 import { PREVIEW_TARGET } from './build-preview-release.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 import { REPO_ROOT } from './package-verification.js';
@@ -44,6 +45,7 @@ in PATH, and builds the installed starter using the matching core/AWS packages.
 The full proof requires the prepared disposable GitHub Linux x64 recipient.
 --draft reads draft assets using GH_TOKEN; credentials never enter the builder.
 --download-only checks published downloads without provisioning a recipient.
+Only anonymous --download-only checks may use another version than the checkout.
 Candidate-directory evidence is labeled separately from GitHub downloads.
 `;
 
@@ -303,6 +305,9 @@ export async function verifyPreviewRecipient(options, dependencies = {}) {
   };
   try {
     enter('preflight');
+    if (options.tag && (options.draft || !options.downloadOnly)) {
+      assert.equal(options.tag, `v${packageMetadata.version}`);
+    }
     await (dependencies.preflight ?? preflight)(options.downloadOnly === true);
     workspace = await realpath(
       await mkdtemp(path.join(os.tmpdir(), 'wharfie-recipient-')),

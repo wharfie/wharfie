@@ -439,6 +439,22 @@ describe('recipient runner retirement and bounded failure reports', () => {
     });
   });
 
+  it('refuses a different public version before starting a full recipient proof', async () => {
+    const { options, dependencies } = await fixture();
+    const download = jest.fn();
+    const report = await verifyPreviewRecipient(
+      { tag: 'v0.0.17', expectedCommit: COMMIT, report: options.report },
+      { ...dependencies, download },
+    );
+    expect(report).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'preflight' },
+    });
+    expect(download).not.toHaveBeenCalled();
+    expect(dependencies.preflight).not.toHaveBeenCalled();
+    expect(dependencies.build).not.toHaveBeenCalled();
+  });
+
   it('anonymous download-only mode never starts a builder or target', async () => {
     const { options, dependencies } = await fixture();
     const download = jest.fn(async (/** @type {unknown} */ _input) => ({
@@ -461,6 +477,7 @@ describe('recipient runner retirement and bounded failure reports', () => {
       cleanup: { workspaceRemoved: true },
     });
     expect(download.mock.calls[0][0]).not.toHaveProperty('token');
+    expect(dependencies.standalone).toHaveBeenCalledTimes(1);
     expect(dependencies.build).not.toHaveBeenCalled();
     expect(dependencies.controller).not.toHaveBeenCalled();
   });

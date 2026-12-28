@@ -5,6 +5,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  writeSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -103,24 +104,34 @@ export function runCommand(command, args, options = {}) {
           timeoutMs,
           options.sampleDirectory ? { directory: options.sampleDirectory } : {},
         );
-  const result = spawnSync(command, args, {
-    cwd: options.cwd,
-    env: options.env || process.env,
-    encoding: capture ? 'utf8' : undefined,
-    stdio: capture ? 'pipe' : 'inherit',
-    maxBuffer: capture ? 20 * 1024 * 1024 : undefined,
-    timeout: timeoutMs,
-    killSignal,
-  });
-
-  const sample = sampler?.settle(
-    /** @type {NodeJS.ErrnoException | undefined} */ (result.error)?.code ===
-      'ETIMEDOUT',
-  );
-  if (sample) {
-    process.stderr.write(
-      `Timed-out command sampled before it was killed: .wharfie/validation-failures/samples/${sample}\n`,
+  let result;
+  let sample;
+  try {
+    result = spawnSync(command, args, {
+      cwd: options.cwd,
+      env: options.env || process.env,
+      encoding: capture ? 'utf8' : undefined,
+      stdio: capture ? 'pipe' : 'inherit',
+      maxBuffer: capture ? 20 * 1024 * 1024 : undefined,
+      timeout: timeoutMs,
+      killSignal,
+    });
+  } finally {
+    // Argument validation can throw before spawnSync returns a result.
+    const error = /** @type {NodeJS.ErrnoException | undefined} */ (
+      result?.error
     );
+    sample = sampler?.settle(
+      error?.code === 'ETIMEDOUT' ? result?.pid : undefined,
+    );
+  }
+  if (sample) {
+    try {
+      writeSync(
+        process.stderr.fd,
+        `Timed-out command sampled before it was killed: .wharfie/validation-failures/samples/${sample}\n`,
+      );
+    } catch {}
   }
   if (result.error) {
     throw recordCommandFailure(result.error, command, result, { sample });
