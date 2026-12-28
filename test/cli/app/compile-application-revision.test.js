@@ -815,6 +815,24 @@ export function greet(input) {
     );
   });
 
+  it('checks declared dependencies when package.json is a named build asset', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const metadata = path.join(appDir, 'package.json');
+    await fsp.writeFile(
+      metadata,
+      JSON.stringify({ type: 'module', dependencies: { sharp: '1.2.3' } }),
+    );
+    await expect(
+      compileApplicationRevision({
+        appDir,
+        manifest: makeManifest(),
+        runtimeRoot,
+        assets: { metadata },
+      }),
+    ).rejects.toThrow(/require a package-lock\.json/);
+  });
+
   it('seals an empty lock without package.json but rejects unreadable metadata', async () => {
     const appDir = await makeAppFixture();
     const runtimeRoot = await makeRuntimeFixture();

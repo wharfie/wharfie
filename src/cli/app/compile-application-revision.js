@@ -1689,11 +1689,10 @@ async function findDependencyLockPath(appDir) {
 }
 
 /**
- * @param {string} appDir - Application root.
+ * @param {string} packagePath - Application package.json, if present.
  * @returns {Promise<boolean>} - Whether package metadata declares dependencies.
  */
-async function appPackageDeclaresDependencies(appDir) {
-  const packagePath = path.join(path.resolve(appDir), 'package.json');
+async function appPackageDeclaresDependencies(packagePath) {
   let raw;
   try {
     raw = (
@@ -1730,12 +1729,12 @@ async function appPackageDeclaresDependencies(appDir) {
 /**
  * Only a dependency-free app may substitute an empty lock. Check the same
  * package metadata and activity declarations for direct and snapshot reads.
- * @param {string} appDir - Application root.
+ * @param {string} packagePath - Application package.json, if present.
  * @param {{ name: string, version: string }[]} requests - External requests.
  * @returns {Promise<string>} - Canonical JSON for the empty lock.
  */
-async function createEmptyDependencyLock(appDir, requests) {
-  if (requests.length > 0 || (await appPackageDeclaresDependencies(appDir))) {
+async function createEmptyDependencyLock(packagePath, requests) {
+  if (requests.length || (await appPackageDeclaresDependencies(packagePath))) {
     throw new TypeError(
       'Application dependencies require a package-lock.json with lockfileVersion 3.',
     );
@@ -1843,11 +1842,13 @@ export async function createDependencyLockInput(
     : await findDependencyLockPath(appDir);
 
   if (!lockPath) {
+    const emptyLock = await createEmptyDependencyLock(
+      path.resolve(appDir, 'package.json'),
+      externalRequests,
+    );
     return {
       format: DEPENDENCY_LOCK_INPUT_FORMAT,
-      digest: digestBytes(
-        await createEmptyDependencyLock(appDir, externalRequests),
-      ),
+      digest: digestBytes(emptyLock),
     };
   }
 
@@ -2061,8 +2062,19 @@ export async function prepareApplicationRevision(options) {
         { flag: 'wx', mode: 0o600 },
       );
     } else {
+      // A named build asset is omitted from the source tree. Use its sealed
+      // bytes if the app also packages its own metadata as an asset.
+      const metadataAsset = options.native
+        ? undefined
+        : Object.keys(authoredAssets).find(
+            (name) =>
+              path.resolve(authoredAssets[name]) ===
+              path.join(authoredAppDir, 'package.json'),
+          );
       const emptyLock = await createEmptyDependencyLock(
-        snapshotAppDir,
+        metadataAsset
+          ? snapshotAssets[metadataAsset]
+          : path.join(snapshotAppDir, 'package.json'),
         getExternalPackageRequests(contract),
       );
       await fsp.writeFile(snapshotLockPath, `${emptyLock}\n`, {
