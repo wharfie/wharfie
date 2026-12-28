@@ -184,7 +184,7 @@ export async function startDurableManifestWorkflow(options) {
  * sealed into the selected source or embedded revision. No managed-effect
  * handler is installed: workflow attempt effects remain deliberately closed.
  * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, execution: import('./durable-activity-host.js').ManifestActivityExecution, runId: string, workflowId: string, planId: string, invocationId: string, activityId: string, generation: number, cursor: {version: number, continuationId: string, stepId: string, stepIndex: number}, actor?: {kind: string, id: string}, admissionSignal?: AbortSignal, signal?: AbortSignal, ownerCancellation?: import('./workflow-ledger-run.js').WorkflowLedgerOwnerCancellation, registerActiveWorkflowCancellationPort?: import('./workflow-ledger-run.js').WorkflowLedgerActiveCancellationPortRegistrar, createFencingToken?: () => string}} options - Exact resident workflow activation.
- * @returns {Promise<Readonly<{appId: string, revisionId: string, workflowId: string, planId: string, activityName: string, runId: string, outcome: Record<string, any>}>>} - Durable activation result.
+ * @returns {Promise<WorkflowActivityResult>} - Durable activation result.
  */
 export async function runPersistedDurableManifestWorkflowActivity(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -337,5 +337,7 @@ export async function runPersistedDurableManifestWorkflowActivity(options) {
     outcome,
   });
 }
+
+/** @typedef {Readonly<{appId: string, revisionId: string, workflowId: string, planId: string, activityName: string, runId: string, outcome: Record<string, any>}>} WorkflowActivityResult */
 
 export default runPersistedDurableManifestWorkflowActivity;

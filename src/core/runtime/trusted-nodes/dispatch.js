@@ -222,7 +222,7 @@ export function createTrustedWorkflowDispatch(options) {
     });
     /**
      * @param {Record<string, any>} outcome - Current durable workflow outcome.
-     * @returns {Readonly<{appId: string, revisionId: string, workflowId: string, planId: string, activityName: string, runId: string, outcome: Record<string, any>}>} - Resident dispatch result.
+     * @returns {import('../durable-workflow-host.js').WorkflowActivityResult} - Resident dispatch result.
      */
     const result = (outcome) =>
       Object.freeze({
@@ -238,7 +238,7 @@ export function createTrustedWorkflowDispatch(options) {
      * A worker outage must not stop the coordinator, its schedules or its
      * command endpoint. Ask the resident to serve other work before retrying.
      * @param {Record<string, any>} outcome - Current durable workflow outcome.
-     * @returns {Readonly<ReturnType<typeof result> & {retryAfterMs: number}>} - Deferred dispatch result.
+     * @returns {import('../services/resident-activity-worker.js').ResidentWorkflowActivityResult} - Deferred dispatch result.
      */
     const deferred = (outcome) =>
       Object.freeze({ ...result(outcome), retryAfterMs: RECONNECT_MS });

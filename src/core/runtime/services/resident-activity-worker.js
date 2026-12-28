@@ -105,7 +105,8 @@ export const RESIDENT_ACTIVITY_READY_WORK_LIMIT = 50;
  * A placement port may report that its worker could not be reached. No attempt
  * is live, so the resident serves other ready work and offers this activity's
  * workflow steps again after `retryAfterMs`.
- * @typedef {(options: Parameters<typeof runPersistedDurableManifestWorkflowActivity>[0]) => Promise<Awaited<ReturnType<typeof runPersistedDurableManifestWorkflowActivity>> & {readonly retryAfterMs?: number}>} ResidentWorkflowActivityPort
+ * @typedef {import('../durable-workflow-host.js').WorkflowActivityResult & Readonly<{retryAfterMs?: number}>} ResidentWorkflowActivityResult
+ * @typedef {(options: Parameters<typeof runPersistedDurableManifestWorkflowActivity>[0]) => Promise<ResidentWorkflowActivityResult>} ResidentWorkflowActivityPort
  */
 
 /**
@@ -990,7 +991,7 @@ async function resolveRunnableLocator(options) {
  * @param {{ledger: import('../../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, appId: string, revisionId: string, manifestIdentity: Readonly<{appId: string, revisionId: string, manifest: Record<string, any>}>, recoverActivity: typeof recoverManualLedgerActivity, recoverWorkflowActivity: typeof recoverWorkflowLedgerActivity, recoverManagedEffects: typeof recoverResidentManagedEffects, controlContext: {adapterName: import('../../lib/config/db.js').DBAdapterName, controlPath: string}, applicationStateConfiguration?: ReturnType<typeof resolveApplicationStateStoreConfiguration>, signal?: AbortSignal}} options - Ready-work inputs.
  * @param {import('../local-writer-fence.js').LocalWriterFence | undefined} writerFence - Optional uncertainty policy.
  * @param {string | undefined} foregroundRunId - Restrict even recovery and stale locator repair to this workflow.
- * @param {ReadonlySet<string>} deferredActivities - Workflow activities whose placement is waiting for its next retry.
+ * @param {Set<string>} deferredActivities - Workflow activities whose placement is waiting for its next retry.
  * @returns {Promise<ResidentRunnableWork | null>} - Next runnable activation.
  */
 async function findRunnableWork(
