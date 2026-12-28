@@ -238,6 +238,58 @@ fn mode_and_app_edits_invalidate_approval_before_any_job_exists() {
 }
 
 #[test]
+fn local_ignores_and_build_outputs_never_enter_the_blob_store() {
+    let f = Fixture::new();
+    for dir in [".git/info", "src/nested", "src/TARGET", "target"] {
+        fs::create_dir_all(f.app.join(dir)).unwrap();
+    }
+    write(&f.app, ".git/info/exclude", "src/scratch.rs\nsrc/keep.rs\n");
+    write(
+        &f.app,
+        ".gitignore",
+        "\u{feff}/src/private.rs\n!src/keep.rs\n",
+    );
+    write(&f.app, "src/nested/.gitignore", "/secret.rs\n");
+    write(&f.app, "src/keep.rs", "mod new;");
+    for path in [
+        "src/scratch.rs",
+        "src/private.rs",
+        "src/nested/secret.rs",
+        "src/TARGET/artifact.rs",
+        "target/output.rs",
+        "src/.env",
+    ] {
+        write(&f.app, path, "excluded bytes");
+    }
+    let plan = f.ok(&["plan", "check", "--remote"]);
+    let files = plan["plan"]["manifest"]["files"].as_object().unwrap();
+    assert_eq!(files.len(), 5);
+    assert!(files.contains_key("src/keep.rs"));
+    f.ok(&["check", "--remote", "--submission", "selection"]);
+    let excluded = format!("{:x}", Sha256::digest(b"excluded bytes"));
+    assert!(!f.state.join("job-selection/blobs").join(excluded).exists());
+}
+
+#[test]
+fn refuses_directory_links_special_files_and_unsupported_modes() {
+    let f = Fixture::new();
+    let alias = f.app.join("src/alias");
+    symlink(&f.state, &alias).unwrap();
+    f.refuses_source();
+    fs::remove_file(&alias).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(f.app.join("src/pipe")).unwrap();
+    f.refuses_source();
+    drop(socket);
+    fs::remove_file(f.app.join("src/pipe")).unwrap();
+    fs::set_permissions(
+        f.app.join("src/main.rs"),
+        fs::Permissions::from_mode(0o4755),
+    )
+    .unwrap();
+    f.refuses_source();
+}
+
+#[test]
 fn no_fallback_or_record_after_plan_drift() {
     let f = Fixture::new();
     let plan = f.ok(&["plan", "check", "--host", "forge"]);

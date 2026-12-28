@@ -60,15 +60,40 @@ const READ: OFlags = OFlags::RDONLY
 
 fn regular(dir: &File, name: &str, limit: usize) -> Result<(u32, Vec<u8>)> {
     let file = File::from(openat(dir, name, READ, Mode::empty())?);
+    read_regular(file, limit)
+}
+
+fn read_regular(file: File, limit: usize) -> Result<(u32, Vec<u8>)> {
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.len() <= limit as u64,
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o7000 == 0
+            && meta.len() <= limit as u64,
         "unsafe or oversized input"
     );
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() == meta.len() as usize, "changed input size");
     Ok((meta.mode() & 0o777, bytes))
+}
+
+fn add_rules(builder: &mut GitignoreBuilder, rules: &[u8]) -> Result<()> {
+    for line in std::str::from_utf8(rules)?
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
+        builder.add_line(None, line)?;
+    }
+    Ok(())
+}
+
+// Read only in-tree Git metadata. Never follow a gitdir pointer outside
+// the source or run Git to discover ignore rules.
+fn local_excludes(root: &File) -> rustix::io::Result<File> {
+    let git = openat(root, ".git", READ | OFlags::DIRECTORY, Mode::empty())?;
+    let info = openat(git, "info", READ | OFlags::DIRECTORY, Mode::empty())?;
+    Ok(openat(info, "exclude", READ, Mode::empty())?.into())
 }
 
 impl Snapshot {
@@ -90,7 +115,8 @@ impl Snapshot {
             }
             ensure!(
                 name.is_ascii()
-                    && !name.contains(['\\', '\r', '\n'])
+                    && !name.contains('\\')
+                    && !name.bytes().any(|b| b.is_ascii_control())
                     && lower.insert(name.to_ascii_lowercase()),
                 "ambiguous input path"
             );
@@ -98,11 +124,16 @@ impl Snapshot {
             names.insert(name.to_owned(), entry.file_type());
         }
         let mut builder = GitignoreBuilder::new(prefix.trim_end_matches('/'));
+        if prefix.is_empty() && names.get(".git") == Some(&FileType::Directory) {
+            match local_excludes(dir) {
+                Ok(file) => add_rules(&mut builder, &read_regular(file, 65536)?.1)?,
+                Err(rustix::io::Errno::NOENT) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         if names.contains_key(".gitignore") {
             let (_, rules) = regular(dir, ".gitignore", 65536)?;
-            for line in std::str::from_utf8(&rules)?.lines() {
-                builder.add_line(None, line)?;
-            }
+            add_rules(&mut builder, &rules)?;
         }
         parents.push(builder.build()?);
         for (name, kind) in names {
@@ -112,18 +143,22 @@ impl Snapshot {
             );
             let path = format!("{prefix}{name}");
             if matches!(
-                name.as_str(),
+                name.to_ascii_lowercase().as_str(),
                 ".cargo" | "rust-toolchain.toml" | "rust-toolchain" | "build.rs"
             ) && prefix.is_empty()
             {
                 bail!("unsupported build or toolchain override");
             }
             let directory = kind == FileType::Directory;
+            ensure!(
+                directory || kind == FileType::RegularFile,
+                "links and special files are not source"
+            );
             let allowed = if prefix.is_empty() {
                 matches!(name.as_str(), "Cargo.toml" | "Cargo.lock" | "src")
             } else {
                 !name.starts_with('.')
-                    && name != "target"
+                    && !name.eq_ignore_ascii_case("target")
                     && (directory || name.ends_with(".rs") || path == "src/app.json")
             };
             if !allowed
@@ -149,10 +184,7 @@ impl Snapshot {
                 )?);
                 self.walk(&sub, &format!("{path}/"), parents, limit)?;
             } else {
-                ensure!(
-                    kind == FileType::RegularFile && name != "src",
-                    "links and special files are not source"
-                );
+                ensure!(name != "src", "expected source directory");
                 let (mode, bytes) = regular(
                     dir,
                     &name,
