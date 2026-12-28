@@ -128,7 +128,12 @@ function codeOnly(source) {
 function ownershipChangeViolations(source) {
   /** @type {string[]} */
   const violations = [];
-  const code = codeOnly(source);
+  // The one reviewed use of Reflect forwards Node warnings with the original
+  // receiver. Elsewhere process must be the receiver of a direct property read.
+  const code = codeOnly(source).replace(
+    'Reflect.apply(emitWarning, process, [warning, ...rest])',
+    '',
+  );
   for (const match of code.matchAll(/\b[fl]?chown(?:Sync)?\b/g)) {
     violations.push(`identifier ${match[0]}`);
   }
@@ -180,7 +185,10 @@ function ownershipChangeViolations(source) {
     [/\bimport\s*\(/, 'dynamic import'],
     [/\brequire\b/, 'require'],
     [/\bcreateRequire\b/, 'createRequire'],
-    [/\bprocess\s*(?:\?\.)?\s*\[/, 'computed access on process'],
+    [/\bprocess\b(?!\s*\.)/, 'aliased or computed access on process'],
+    [/\bprocess\s*\.\s*binding\b/, 'process.binding'],
+    [/\bReflect\b/, 'Reflect'],
+    [/\bconstructor\s*\.\s*constructor\b/, 'constructor.constructor'],
     [/\bglobalThis\b/, 'globalThis'],
   ])) {
     if (pattern.test(code)) violations.push(what);
@@ -302,7 +310,8 @@ describe('LMDB open choke point', () => {
     // against accidents, not a proof: no chown-family identifier in code
     // (strings and comments may still advise `chown`); every import pinned,
     // specifier and bindings; no dynamic import, require or createRequire; no
-    // computed access on process or globalThis; getBuiltinModule only for
+    // process alias, computed access, binding, globalThis, unchecked Reflect
+    // or constructor.constructor; getBuiltinModule only for
     // node:sqlite. It cannot see a chown done by another module this one
     // calls, or a name assembled through some route not listed here.
     const source = readFileSync(
@@ -320,6 +329,11 @@ describe('LMDB open choke point', () => {
       "import * as fp from 'fs/promises';\nfp['ch' + 'own'](p, 0, 0);",
       "import { createRequire } from 'node:module';\ncreateRequire(import.meta.url)('fs')['ch' + 'own'](p, 0, 0);",
       "process['getBuiltin' + 'Module']('node:fs')['ch' + 'own'](p, 0, 0);",
+      "const alias = process; alias['getBuiltin' + 'Module']('node:fs');",
+      "Reflect.get(process, 'getBuiltinModule')('node:fs');",
+      "Reflect.get(sqlite, 'constructor');",
+      "sqlite.constructor.constructor('return process')();",
+      "process.binding('fs');",
     ]) {
       expect({
         bypass,

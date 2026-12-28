@@ -158,7 +158,14 @@ import {
   normalizeWorkflowPlanPayload,
   normalizeWorkflowStartPayload,
 } from '../../ledger/workflow-execution-contract.js';
-import { CONDITION_TYPE, KEY_TYPE, validateTransactionWrite } from '../base.js';
+import {
+  CONDITION_TYPE,
+  DB_ADAPTER_IDENTITY,
+  DB_ADAPTER_NAMES,
+  KEY_TYPE,
+  readDBClientAdapterIdentity,
+  validateTransactionWrite,
+} from '../base.js';
 import { comparePortablePageKeys } from '../utils.js';
 import {
   assertCoordinatorAuthorityCurrent,
@@ -240,6 +247,7 @@ const RUN_DIRECTORY_CURSOR_SCHEMA_VERSION = 8;
 const RUN_DIRECTORY_DEFAULT_PAGE_SIZE = 50;
 const RUN_DIRECTORY_MAX_PAGE_SIZE = 100;
 const RUN_DIRECTORY_MAX_ROW_RETRIES = 10;
+const RUN_READ_MAX_ATTEMPTS = 3;
 const READY_WORK_DEFAULT_PAGE_SIZE = 50;
 const READY_WORK_MAX_PAGE_SIZE = 100;
 const READY_WORK_CURSOR_SCHEMA_VERSION = 1;
@@ -9396,7 +9404,7 @@ async function applyEvent(
  * @returns {Promise<Record<string, any>[]>} - All records for the run.
  */
 async function readRunRecords(db, tableName, runId) {
-  return await db.query({
+  const query = {
     tableName,
     consistentRead: true,
     // A custom V10 table may deliberately retain older or lifecycle rows in the
@@ -9406,7 +9414,42 @@ async function readRunRecords(db, tableName, runId) {
       pkEq(KEY_NAME, runId),
       skBegins(SORT_KEY_NAME, EXECUTION_LEDGER_SORT_KEY_PREFIX),
     ],
-  });
+  };
+  // Local adapters scan synchronously in one snapshot, including when the
+  // resident performs the scan for a remote facade.
+  const adapter = Object.hasOwn(db, DB_ADAPTER_IDENTITY)
+    ? readDBClientAdapterIdentity(db)
+    : undefined;
+  if (adapter === DB_ADAPTER_NAMES.LMDB || adapter === DB_ADAPTER_NAMES.VANILLA)
+    return await db.query(query);
+
+  // DynamoDB's consistent reads don't isolate successive pages. Every append
+  // advances the head atomically with the projections. Fence the entire query:
+  // the head *in* the result may itself come from either side of a commit.
+  const headKey = {
+    tableName,
+    keyName: KEY_NAME,
+    keyValue: runId,
+    sortKeyName: SORT_KEY_NAME,
+    sortKeyValue: getRunHeadSortKey(),
+    consistentRead: true,
+  };
+  let before = await db.get(headKey);
+  for (let attempt = 0; attempt < RUN_READ_MAX_ATTEMPTS; attempt += 1) {
+    const records = await db.query(query);
+    const after = await db.get(headKey);
+    if (hasSameCanonicalJson(before, after)) {
+      const head = records.find(
+        (record) => record?.[SORT_KEY_NAME] === headKey.sortKeyValue,
+      );
+      if (!hasSameCanonicalJson(head, after)) {
+        throw new ExecutionLedgerProjectionError(runId, 'run head mismatch');
+      }
+      return records;
+    }
+    before = after;
+  }
+  throw new ExecutionLedgerConflictError(runId, 'run changed during read');
 }
 
 /**

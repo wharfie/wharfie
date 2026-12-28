@@ -74,13 +74,14 @@ export class LocalStoreBusyError extends Error {
 export class LocalStoreLockError extends Error {
   /**
    * @param {string} message - Safe operator-facing diagnostic.
-   * @param {{cause?: unknown}} [options] - Underlying error.
+   * @param {{cause?: unknown, ownerUid?: number}} [options] - Underlying error and owner of an inaccessible directory, when known.
    */
   constructor(message, options = {}) {
     super(message);
     this.name = 'LocalStoreLockError';
     this.code = 'local-store-lock';
     if (options.cause !== undefined) this.cause = options.cause;
+    if (options.ownerUid !== undefined) this.ownerUid = options.ownerUid;
   }
 }
 
@@ -284,6 +285,8 @@ export function readLmdbHolderLockIdentity(dbRoot) {
   return Object.freeze([file, String(stats.dev), String(stats.ino)]);
 }
 
+/** @typedef {Pick<import('node:fs').Stats, 'uid' | 'mode' | 'isDirectory' | 'isSymbolicLink'>} CreationEntry */
+
 /**
  * Refuse to create a store inside another user's directory tree. Called
  * before a writable open creates a missing LMDB directory (and any missing
@@ -295,20 +298,31 @@ export function readLmdbHolderLockIdentity(dbRoot) {
  * another user's. So root never creates a store in a user's tree, and an
  * ordinary user may still keep one under, say, /tmp.
  * A link on the way is judged by its target, then by its own owner.
- * @param {string} dbRoot - LMDB directory a writable open would create.
- * @param {{effectiveUid?: number}} [options] - For tests only: the effective uid to act as.
+ * @param {string} dbRoot - LMDB directory or CLI path to create.
+ * @param {{effectiveUid?: number, lstat?: (path: string) => CreationEntry, stat?: (path: string) => CreationEntry}} [options] - For tests only: effective uid and filesystem metadata.
  * @returns {void}
  * @throws {LocalStoreLockError} - When the containing directory is not this user's or a safe root directory.
  */
 export function assertMayCreateLocalStore(dbRoot, options = {}) {
   if (process.platform === 'win32') return;
   const effectiveUid = options.effectiveUid ?? process.geteuid?.();
+  const { lstat = lstatSync, stat = statSync } = options;
+  /**
+   * @param {string} reason - Failed lookup.
+   * @param {number} [ownerUid] - Directory owner.
+   * @returns {LocalStoreLockError} - Access refusal.
+   */
+  const inaccessible = (reason, ownerUid) =>
+    new LocalStoreLockError(
+      `Cannot check the local store path ${dbRoot}: ${reason}. This process runs as uid ${effectiveUid}. Check directory search permissions or use a directory you own. Nothing was created.`,
+      { ownerUid },
+    );
   const refuse = (/** @type {string} */ reason) =>
     new LocalStoreLockError(
-      `This local store does not exist yet, and ${reason}, while this process runs as uid ${effectiveUid}. A store is created and opened only inside a directory its user owns (or a root directory other users cannot change). Run the command as that directory's owner, or use a directory you own. Nothing was created.`,
+      `Cannot create the local store path: ${reason}, while this process runs as uid ${effectiveUid}. A store is created and opened only inside a directory its user owns (or a root directory other users cannot change). Run the command as that directory's owner, or use a directory you own. Nothing was created.`,
     );
   /**
-   * @param {import('node:fs').Stats} stats - A directory on the way.
+   * @param {CreationEntry} stats - A directory on the way.
    * @param {string} what - How to name it.
    * @returns {LocalStoreLockError | undefined} - Why it is unsafe, if it is.
    */
@@ -325,13 +339,20 @@ export function assertMayCreateLocalStore(dbRoot, options = {}) {
       `${what} belongs to root but other users can write to it (mode ${(stats.mode & 0o7777).toString(8).padStart(4, '0')}, not sticky), so they could move or replace a store created there`,
     );
   };
+  let denied = false;
   for (let candidate = dbRoot; ; candidate = dirname(candidate)) {
     let stats;
     try {
-      stats = lstatSync(candidate);
+      stats = lstat(candidate);
     } catch (error) {
       const code = /** @type {NodeJS.ErrnoException} */ (error).code;
-      if (code === 'ENOENT' && dirname(candidate) !== candidate) continue;
+      // Walk up only to diagnose EACCES. A normally acceptable ancestor
+      // (even a private directory owned by root) never clears a denial.
+      if (code === 'EACCES') denied = true;
+      if (code === 'ENOENT' || code === 'EACCES') {
+        if (dirname(candidate) !== candidate) continue;
+        if (denied) throw inaccessible('access denied');
+      }
       throw error;
     }
     // An existing store is judged by the lock itself (assertStoreOwner).
@@ -339,15 +360,21 @@ export function assertMayCreateLocalStore(dbRoot, options = {}) {
     if (stats.isSymbolicLink()) {
       let target;
       try {
-        target = statSync(candidate);
+        target = stat(candidate);
       } catch (error) {
         if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EACCES') {
           throw error;
         }
         // Linux's protected_symlinks refuses to follow another user's link
         // in a sticky world-writable directory.
-        throw refuse(
+        throw inaccessible(
           `the link ${candidate} on the way (uid ${stats.uid}) could not be followed: the system refused (protected symbolic links)`,
+        );
+      }
+      if (denied) {
+        throw inaccessible(
+          `access denied through the link ${candidate} to a directory that belongs to uid ${target.uid}`,
+          target.uid,
         );
       }
       if (!target.isDirectory()) break;
@@ -363,6 +390,13 @@ export function assertMayCreateLocalStore(dbRoot, options = {}) {
             ));
       if (unsafe) throw unsafe;
       return;
+    }
+    if (denied) {
+      const owner = stats.uid === 0 ? 'root (uid 0)' : `uid ${stats.uid}`;
+      throw inaccessible(
+        `access denied under ${candidate}, which belongs to ${owner}`,
+        stats.uid,
+      );
     }
     if (!stats.isDirectory()) break;
     const unsafe = judge(

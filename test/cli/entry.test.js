@@ -2,7 +2,14 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +70,52 @@ function expectExactCommandParents(root) {
 }
 
 describe('CLI entrypoint', () => {
+  (process.geteuid?.() ? test : test.skip)(
+    "first use as simulated root creates no CLI paths in another user's home",
+    () => {
+      const home = mkdtempSync(path.join(os.tmpdir(), 'wharfie-cli-home-'));
+      const entry = new URL('../../src/cli/entry.js', import.meta.url).href;
+      try {
+        const result = spawnSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `const { createProgram } = await import(${JSON.stringify(entry)});
+             process.geteuid = () => 0;
+             const program = createProgram();
+             program.command('probe').action(() => { throw new Error('action reached'); });
+             try { await program.parseAsync(['node', 'wharfie', 'probe']); }
+             catch (error) { console.log(JSON.stringify({ code: error.code, message: error.message })); }`,
+          ],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              NODE_ENV: 'development',
+              HOME: home,
+              TMPDIR: home,
+              CONFIG_DIR: '',
+              XDG_DATA_HOME: '',
+              XDG_CONFIG_HOME: '',
+              XDG_STATE_HOME: '',
+            },
+          },
+        );
+        expect(result.status).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+          code: 'local-store-lock',
+          message: expect.stringContaining(
+            `belongs to uid ${lstatSync(home).uid}`,
+          ),
+        });
+        expect(readdirSync(home)).toEqual([]);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
   test('prints top-level help and only lists the supported command surface', () => {
     const result = runCli(['--help']);
     const output = collectOutput(result);

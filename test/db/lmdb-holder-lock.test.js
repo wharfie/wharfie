@@ -34,8 +34,8 @@ import {
   tryAcquireLmdbHolderLock,
 } from '../../src/core/lib/db/lmdb-holder-lock.js';
 
-// The holder lock is what makes "one process holds a resident store" true
-// across processes, so these tests use real processes, never mocks.
+// Holders use real processes. Creation policy can be tested before any open
+// with just the metadata that an unprivileged CI job cannot arrange itself.
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const CHILD = fileURLToPath(
@@ -126,6 +126,122 @@ function snapshotDirectory(directory) {
 }
 
 const testUnlessRoot = process.geteuid?.() === 0 ? test.skip : test;
+
+describe('local store creation policy', () => {
+  const parent = '/example';
+  const store = join(parent, 'control', 'lmdb');
+  const missing = Object.assign(new Error('missing'), { code: 'ENOENT' });
+  const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+
+  function directory(/** @type {number} */ mode, uid = 0) {
+    return {
+      uid,
+      mode,
+      isDirectory: () => true,
+      isSymbolicLink: () => false,
+    };
+  }
+
+  function checkMode(/** @type {number} */ mode) {
+    assertMayCreateLocalStore(store, {
+      effectiveUid: 1000,
+      lstat(path) {
+        if (path === parent) return directory(mode);
+        throw missing;
+      },
+    });
+  }
+
+  test.each([0o777, 0o775, 0o757])(
+    'refuses a non-sticky root directory with mode %i',
+    (mode) => {
+      expect(() => checkMode(mode)).toThrow(
+        expect.objectContaining({
+          code: 'local-store-lock',
+          message: expect.stringContaining(
+            `mode 0${mode.toString(8)}, not sticky`,
+          ),
+        }),
+      );
+    },
+  );
+
+  test.each([0o1777, 0o755])(
+    'allows a sticky or non-writable root directory with mode %i',
+    (mode) => {
+      expect(() => checkMode(mode)).not.toThrow();
+    },
+  );
+
+  test('wraps a protected symbolic link refusal even when lookup below it fails first', () => {
+    expect(() =>
+      assertMayCreateLocalStore(store, {
+        effectiveUid: 1000,
+        lstat(path) {
+          if (path !== parent) throw denied;
+          return {
+            uid: 1001,
+            mode: 0o777,
+            isDirectory: () => false,
+            isSymbolicLink: () => true,
+          };
+        },
+        stat() {
+          throw denied;
+        },
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        code: 'local-store-lock',
+        message: expect.stringMatching(/uid 1001.*protected symbolic links/),
+      }),
+    );
+  });
+
+  test.each([0, 1000, 1001])(
+    'a private ancestor owned by uid %i cannot turn an access denial into permission',
+    (uid) => {
+      expect(() =>
+        assertMayCreateLocalStore(store, {
+          effectiveUid: 1000,
+          lstat(path) {
+            if (path === parent) return directory(0o700, uid);
+            throw denied;
+          },
+        }),
+      ).toThrow(
+        expect.objectContaining({
+          code: 'local-store-lock',
+          ownerUid: uid,
+          message: expect.stringContaining(
+            uid === 0 ? 'belongs to root (uid 0)' : `belongs to uid ${uid}`,
+          ),
+        }),
+      );
+    },
+  );
+
+  testUnlessRoot(
+    'the first writable volume probe diagnoses a private ancestor',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'wharfie-holder-lock-private-'));
+      roots.push(root);
+      const ownerUid = lstatSync(root).uid;
+      chmodSync(root, 0);
+      try {
+        await expect(
+          createControlDBClient('lmdb', { path: join(root, 'control') }),
+        ).rejects.toMatchObject({
+          code: 'local-store-lock',
+          message: expect.stringContaining(`belongs to uid ${ownerUid}`),
+        });
+      } finally {
+        chmodSync(root, 0o700);
+      }
+      expect(readdirSync(root)).toEqual([]);
+    },
+  );
+});
 
 describe('LMDB holder lock across processes', () => {
   test('lets direct readers share a store while nobody writes it', async () => {

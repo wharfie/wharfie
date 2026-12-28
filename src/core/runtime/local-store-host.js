@@ -152,9 +152,10 @@ function resolveStoreRoot(storePath) {
   try {
     return realpathSync(storePath);
   } catch (error) {
-    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
-      return undefined;
-    }
+    const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+    if (code === 'ENOENT') return undefined;
+    // Host discovery can be the first lookup beneath a private ancestor.
+    if (code === 'EACCES') assertMayCreateLocalStore(join(storePath, 'lmdb'));
     throw error;
   }
 }
