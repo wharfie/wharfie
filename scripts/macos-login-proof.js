@@ -25,7 +25,10 @@ import { createScheduleControl } from '../src/core/lib/db/tables/schedule-contro
 import { createScheduleOccurrenceId } from '../src/core/lib/ledger/schedule-occurrence.js';
 import { createLocalAppStorageLayout } from '../src/core/runtime/local-app-storage.js';
 import { readMacOSLoginSession } from '../src/core/runtime/services/macos-login-session.js';
-import { prepareMacOSLoginAgent } from './macos-login-agent.js';
+import {
+  prepareMacOSLoginAgent,
+  renderMacOSLoginAgent,
+} from './macos-login-agent.js';
 
 /** @typedef {{binary: string, revisionId: string, artifactId: string}} Artifact */
 const appId = 'checkpoint-worker';
@@ -126,10 +129,10 @@ function signature(binary, identityHash) {
  * Run a random, ephemeral LaunchAgent in the current Aqua domain. The plist
  * is never installed into a login directory or shared with a production job.
  * @param {string} root - Private empty deployment.
- * @param {Artifact[]} artifacts - Exact releases selected for this trial.
+ * @param {Artifact} initial - Exact release for the first enrollment.
  * @param {string} [identityHash] - Signing proof requested by the operator.
  */
-function trial(root, artifacts, identityHash) {
+function trial(root, initial, identityHash) {
   /* eslint-enable jsdoc/require-returns */
   const label = `io.wharfie.checkpoint.${randomUUID()}`;
   const domain = `gui/${process.geteuid?.()}`;
@@ -140,7 +143,7 @@ function trial(root, artifacts, identityHash) {
   for (const path of [root, home, dataRoot, appRoot, join(appRoot, 'tmp')]) {
     mkdirSync(path, { mode: 0o700 });
   }
-  const { launcher, plist, binary } = prepareMacOSLoginAgent({
+  const profile = {
     directory: root,
     label,
     home,
@@ -148,10 +151,23 @@ function trial(root, artifacts, identityHash) {
     appRoot,
     appId,
     appRootVariable: 'CHECKPOINT_FIXTURE_ROOT',
-    artifactIds: artifacts.map((item) => item.artifactId),
+    artifactIds: [initial.artifactId],
     identityHash,
-  });
+  };
+  const { launcher, plist, binary } = prepareMacOSLoginAgent(profile);
   assert.equal(spawnSync('/usr/bin/plutil', ['-lint', plist]).status, 0);
+  /** @param {Artifact} upgrade - Second release for upgrade and rollback. */
+  function allowUpgrade(upgrade) {
+    // A fresh login has no stores. Bind both releases to the ones created
+    // by the first enrollment, after that job has drained and unloaded.
+    const { script, storeBindingId } = renderMacOSLoginAgent({
+      ...profile,
+      artifactIds: [initial.artifactId, upgrade.artifactId],
+    });
+    assert.ok(storeBindingId);
+    writeFileSync(`${launcher}.next`, script, { flag: 'wx', mode: 0o700 });
+    renameSync(`${launcher}.next`, launcher);
+  }
   /**
    * @param {Artifact} artifact - Already verified package.
    * @returns {string} - Digest of the selected requirement.
@@ -434,6 +450,7 @@ function trial(root, artifacts, identityHash) {
     binary,
     dataRoot,
     appRoot,
+    allowUpgrade,
     select,
     invoke,
     status,
@@ -470,7 +487,7 @@ export async function verifyMacOSLogin({
     upgrade.revisionId,
     upgrade.artifactId,
   );
-  const first = trial(join(root, 'login'), [initial, upgrade], identityHash);
+  const first = trial(join(root, 'login'), initial, identityHash);
   const original = first.select(initial);
   for (const key of ['HOME', 'WHARFIE_DATA_ROOT', 'CHECKPOINT_FIXTURE_ROOT']) {
     first.invoke(
@@ -497,6 +514,7 @@ export async function verifyMacOSLogin({
     'login-only, mismatched roots, agent drain and supervised replacement verified',
   );
   // A failed update cannot start a new scheduler or reset the closed barrier.
+  first.allowUpgrade(upgrade);
   const invalid = join(root, 'invalid');
   writeFileSync(invalid, 'invalid executable', { mode: 0o700 });
   renameSync(invalid, first.binary);
@@ -547,7 +565,7 @@ export async function verifyMacOSLogin({
       ? 'pinned designated requirement preserved'
       : 'ad-hoc requirements differ; certificate continuity untested',
   );
-  const second = trial(join(root, 'catch-up'), [initial], identityHash);
+  const second = trial(join(root, 'catch-up'), initial, identityHash);
   assert.equal(second.select(initial), original);
   const boundary = await seedCalendar(second.dataRoot, cursor);
   // Simulate the shutdown signal at logout without logging the user out.
