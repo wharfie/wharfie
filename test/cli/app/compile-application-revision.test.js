@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  auditPortableJavaScriptText,
   compileApplicationRevision,
   createBehaviorAssetInputs,
   createDependencyLockInput,
@@ -348,6 +349,53 @@ describe('compileApplicationRevision', () => {
         'i',
       ),
     );
+  });
+
+  it('allows static properties named require in ordinary and prepared inputs', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const source = `export function greet(input) {
+  const { require: flag } = input;
+  const module = { require() { return flag; } };
+  class Options { require = input?.require; }
+  return { require: true, a: input.require, b: module.require(), c: new Options().require };
+}`;
+    await fsp.writeFile(path.join(appDir, 'src', 'activity.js'), source);
+    await expect(
+      compileApplicationRevision({
+        appDir,
+        manifest: makeManifest(),
+        runtimeRoot,
+      }),
+    ).resolves.toHaveProperty('revisionId');
+    expect(() =>
+      auditPortableJavaScriptText(source, 'src/activity.js', true),
+    ).not.toThrow();
+  });
+
+  it.each([
+    'return { require };',
+    'return { require: require };',
+    'return { [require]: true };',
+    'return input[require];',
+    'return module?.require;',
+    'const owner = module; return owner.require(input);',
+    'const { require: load } = module; return load(input);',
+    'let load; ({ require: load } = module); return load(input);',
+    'return globalThis.require(input);',
+    'return process.mainModule.require(input);',
+    'return module.parent.require(input);',
+    "return require('node:module').prototype.require;",
+  ])('still audits native loaders in property syntax: %s', (body) => {
+    for (const prepared of [false, true]) {
+      expect(() =>
+        auditPortableJavaScriptText(
+          `export function greet(input) { ${body} }`,
+          'src/activity.js',
+          prepared,
+        ),
+      ).toThrow(/native require as a value|module\.require/);
+    }
   });
 
   it('allows graph-visible literal imports and locally shadowed loader names', async () => {
@@ -965,7 +1013,7 @@ export function greet(input) {
     );
     const script = `
       import { auditPortableJavaScriptText as audit } from ${JSON.stringify(compiler.href)};
-      const source = "function f(other) { var p = process; var p = other; return p; }";
+      const source = "function f(other) { var p = process; var p = other; var p = globalThis; return p; }";
       audit(source, 'cli.js');
       audit(source, 'cli.js', true);
       console.log('done');
@@ -979,9 +1027,7 @@ export function greet(input) {
     ).toBe('done\n');
   });
 
-  it('refuses a loader from process.getBuiltinModule only for prepared inputs', async () => {
-    const { auditPortableJavaScriptText } =
-      await import('../../../src/cli/app/compile-application-revision.js');
+  it('refuses a loader from process.getBuiltinModule only for prepared inputs', () => {
     for (const source of [
       `export const f = () => process.getBuiltinModule('node:module').createRequire('/tmp/x');`,
       `export const f = () => { const { createRequire } = process.getBuiltinModule('module'); return createRequire; };`,

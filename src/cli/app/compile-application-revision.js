@@ -516,13 +516,14 @@ async function copyBehaviorTree(sourceRoot, destinationRoot, excludedPaths) {
 
 /**
  * @typedef {'local'|'node-module-namespace'|'node-create-require'|'native-loader'|'node-process-namespace'|'node-get-builtin-module'} NativeBindingKind
+ * @typedef {{kind: NativeBindingKind, requireHost?: boolean}} JavaScriptBinding
  */
 
 /**
  * @typedef JavaScriptScope
  * @property {JavaScriptScope | null} parent - Enclosing lexical scope.
  * @property {'program'|'function'|'block'} kind - Scope kind.
- * @property {Map<string, { kind: NativeBindingKind }>} bindings - Declared bindings.
+ * @property {Map<string, JavaScriptBinding>} bindings - Declared bindings.
  * @property {boolean} [builtinLoaders] - On the program scope, whether process.getBuiltinModule is audited.
  */
 
@@ -591,7 +592,7 @@ function createJavaScriptScope(parent, kind) {
  * @param {JavaScriptScope} scope - Owning scope.
  * @param {string} name - Binding name.
  * @param {NativeBindingKind} [kind] - Binding classification.
- * @returns {{ kind: NativeBindingKind }} - Binding record.
+ * @returns {JavaScriptBinding} - Binding record.
  */
 function addJavaScriptBinding(scope, name, kind = 'local') {
   const current = scope.bindings.get(name);
@@ -607,7 +608,7 @@ function addJavaScriptBinding(scope, name, kind = 'local') {
 /**
  * @param {JavaScriptScope} scope - Starting scope.
  * @param {string} name - Binding name.
- * @returns {{ kind: NativeBindingKind } | undefined} - Nearest binding.
+ * @returns {JavaScriptBinding | undefined} - Nearest binding.
  */
 export function resolveJavaScriptBinding(scope, name) {
   /** @type {JavaScriptScope | null} */
@@ -979,6 +980,39 @@ function getNativeModuleExpressionKind(node, scope) {
 }
 
 /**
+ * Recognize a native loader by its receiver, not the spelling of a property.
+ * @param {Record<string, any> | null | undefined} node - Possible receiver.
+ * @param {JavaScriptScope} scope - Current scope.
+ * @returns {boolean} - Whether a static `require` property can be Node's loader.
+ */
+function isNativeRequireHost(node, scope) {
+  const value = unwrapJavaScriptExpression(node);
+  if (value?.type === 'Identifier') {
+    const binding = resolveJavaScriptBinding(scope, value.name);
+    return binding
+      ? binding.requireHost === true
+      : ['module', 'global', 'globalThis'].includes(value.name);
+  }
+  const property = getStaticMemberPropertyName(value);
+  if (!value || !property) return false;
+  const object = unwrapJavaScriptExpression(value.object);
+  if (property === 'parent') return isNativeRequireHost(object, scope);
+  if (property === 'mainModule') {
+    return (
+      object?.type === 'Identifier' &&
+      object.name === 'process' &&
+      !resolveJavaScriptBinding(scope, object.name)
+    );
+  }
+  return (
+    property === 'prototype' &&
+    (getNativeModuleExpressionKind(object, scope) === 'node-module-namespace' ||
+      (getStaticMemberPropertyName(object) === 'constructor' &&
+        isNativeRequireHost(object?.object, scope)))
+  );
+}
+
+/**
  * Refine local binding records for common `node:module` namespace aliases and
  * createRequire-derived loaders. Repeating reaches aliases declared before
  * their source binding without requiring execution-order assumptions.
@@ -1011,6 +1045,18 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
       if (node.type !== 'VariableDeclarator' || !node.init) return;
       const scope = scopeByNode.get(node);
       if (!scope) return;
+      // Track the receiver separately: repeated var initializers must not
+      // overwrite a loader classification or conflict just for naming a global.
+      if (
+        node.id?.type === 'Identifier' &&
+        isNativeRequireHost(node.init, scope)
+      ) {
+        const binding = resolveJavaScriptBinding(scope, node.id.name);
+        if (binding && !binding.requireHost) {
+          binding.requireHost = true;
+          changed = true;
+        }
+      }
       const initializerKind = getNativeModuleExpressionKind(node.init, scope);
       if (node.id?.type === 'Identifier' && initializerKind) {
         refine(scope, node.id.name, initializerKind);
@@ -1071,6 +1117,38 @@ function findNativeModuleViolation(ast, builtinLoaders) {
   walkJavaScriptAst(ast, (node, parent) => {
     const scope = scopeByNode.get(node);
     if (!scope) return;
+
+    // A static property name isn't a binding reference. Its enclosing member
+    // or pattern still needs auditing, as do computed keys and shorthand values.
+    if (
+      node.type === 'Identifier' &&
+      parent &&
+      !parent.computed &&
+      (parent.property === node ||
+        (parent.key === node && !parent.shorthand) ||
+        parent.type === 'PrivateName')
+    ) {
+      return;
+    }
+
+    if (node.type === 'ObjectPattern') {
+      const source =
+        parent?.type === 'VariableDeclarator' ? parent.init : parent?.right;
+      if (
+        isNativeRequireHost(source, scope) &&
+        node.properties.some(
+          (/** @type {Record<string, any>} */ property) =>
+            (!property.computed && property.key?.name === 'require') ||
+            property.key?.value === 'require',
+        )
+      ) {
+        violations.push({
+          node,
+          message:
+            "extracts module.require or a global require, which is outside Wharfie's statically audited module graph. Call require('literal') directly instead.",
+        });
+      }
+    }
 
     if (node.type === 'ImportDeclaration') {
       const isNodeModule =
@@ -1140,20 +1218,6 @@ function findNativeModuleViolation(ast, builtinLoaders) {
       !(
         parent?.type === 'ImportSpecifier' &&
         (parent.local === node || parent.imported === node)
-      ) &&
-      !(
-        parent &&
-        ['MemberExpression', 'OptionalMemberExpression'].includes(
-          parent.type,
-        ) &&
-        !parent.computed &&
-        parent.property === node
-      ) &&
-      !(
-        parent?.type === 'ObjectProperty' &&
-        !parent.computed &&
-        parent.key === node &&
-        parent.value !== node
       ) &&
       getNativeModuleExpressionKind(node, scope) === 'node-get-builtin-module'
     ) {
@@ -1226,16 +1290,11 @@ function findNativeModuleViolation(ast, builtinLoaders) {
         });
         return;
       }
-      if (
-        propertyName === 'require' &&
-        object?.type === 'Identifier' &&
-        object.name === 'module' &&
-        !resolveJavaScriptBinding(scope, object.name)
-      ) {
+      if (propertyName === 'require' && isNativeRequireHost(object, scope)) {
         violations.push({
           node,
           message:
-            "accesses module.require, which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
+            "accesses module.require or a global require, which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
         });
         return;
       }
@@ -1313,16 +1372,11 @@ function findNativeModuleViolation(ast, builtinLoaders) {
       });
       return;
     }
-    if (
-      propertyName === 'require' &&
-      object?.type === 'Identifier' &&
-      object.name === 'module' &&
-      !resolveJavaScriptBinding(scope, object.name)
-    ) {
+    if (propertyName === 'require' && isNativeRequireHost(object, scope)) {
       violations.push({
         node,
         message:
-          "uses module.require(), which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
+          "uses module.require() or a global require, which is outside Wharfie's statically audited module graph. Import the module directly with import('literal') or require('literal').",
       });
       return;
     }
