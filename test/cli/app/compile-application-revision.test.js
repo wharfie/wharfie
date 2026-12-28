@@ -112,52 +112,64 @@ async function makeAppFixture() {
 }
 
 describe('compileApplicationRevision', () => {
-  it('survives cleanup of the last snapshot just before allocating the next one', async () => {
-    const options = {
-      appDir: await makeAppFixture(),
-      manifest: makeManifest(),
-      runtimeRoot: await makeRuntimeFixture(),
-    };
-    const first = await prepareApplicationRevision(options);
-    const { mkdtemp } = fsp;
-    const allocate = jest
-      .spyOn(fsp, 'mkdtemp')
-      .mockImplementationOnce(async (prefix) => {
+  it.each(['.wharfie', 'revision-snapshots'])(
+    'survives cleanup of the last snapshot immediately after chmod of %s',
+    async (name) => {
+      const options = {
+        appDir: await makeAppFixture(),
+        manifest: makeManifest(),
+        runtimeRoot: await makeRuntimeFixture(),
+      };
+      const first = await prepareApplicationRevision(options);
+      const state = path.join(options.appDir, '.wharfie');
+      const target = name === '.wharfie' ? state : path.join(state, name);
+      const { chmod } = fsp;
+      // Remove both parents just before mkdir(revision-snapshots) or mkdtemp.
+      const protect = jest
+        .spyOn(fsp, 'chmod')
+        .mockImplementation(async (dir, mode) => {
+          await chmod(dir, mode);
+          if (dir === target) await first.cleanup();
+        });
+      try {
+        const second = await compileApplicationRevision(options);
+        expect(second.revisionId).toBe(first.revision.revisionId);
+        await expect(fsp.stat(state)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        protect.mockRestore();
         await first.cleanup();
-        return mkdtemp(prefix);
-      });
-    try {
-      const second = await compileApplicationRevision(options);
-      expect(second.revisionId).toBe(first.revision.revisionId);
-      expect(allocate).toHaveBeenCalledTimes(2);
-    } finally {
-      allocate.mockRestore();
-      await first.cleanup();
-    }
-    await expect(
-      fsp.stat(path.join(options.appDir, '.wharfie')),
-    ).rejects.toMatchObject({ code: 'ENOENT' });
-  });
+      }
+    },
+  );
 
-  it('retries a missing snapshot parent but propagates a mkdir permission error', async () => {
-    const appDir = await makeAppFixture();
-    const runtimeRoot = await makeRuntimeFixture();
-    const manifest = makeManifest();
-    const denied = Object.assign(new Error('permission denied'), {
-      code: 'EACCES',
-    });
-    const mkdir = jest
-      .spyOn(fsp, 'mkdir')
-      .mockRejectedValueOnce(Object.assign(new Error(), { code: 'ENOENT' }))
-      .mockRejectedValueOnce(denied);
-    try {
-      await expect(
-        compileApplicationRevision({ appDir, manifest, runtimeRoot }),
-      ).rejects.toBe(denied);
-    } finally {
-      mkdir.mockRestore();
-    }
-  });
+  it.each([
+    { code: 'ENOENT', attempts: 6 },
+    { code: 'EINVAL', attempts: process.platform === 'darwin' ? 6 : 1 },
+    { code: 'EACCES', attempts: 1 },
+  ])(
+    'propagates persistent $code after $attempts allocation attempt(s) and removes empty parents',
+    async ({ code, attempts }) => {
+      const appDir = await makeAppFixture();
+      const runtimeRoot = await makeRuntimeFixture();
+      const manifest = makeManifest();
+      const failure = Object.assign(new Error(code), { code });
+      const allocate = jest.spyOn(fsp, 'mkdtemp');
+      for (let i = 0; i < attempts; i++) {
+        allocate.mockRejectedValueOnce(failure);
+      }
+      try {
+        await expect(
+          compileApplicationRevision({ appDir, manifest, runtimeRoot }),
+        ).rejects.toBe(failure);
+        expect(allocate).toHaveBeenCalledTimes(attempts);
+        await expect(
+          fsp.stat(path.join(appDir, '.wharfie')),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        allocate.mockRestore();
+      }
+    },
+  );
 
   it('builds and executes from a sealed snapshot instead of later authored edits', async () => {
     const appDir = await makeAppFixture();
