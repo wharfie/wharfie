@@ -131,7 +131,6 @@ async function bundlePackagedEntry(options) {
   }
   const harnessCode = `
     import { runPackagedApp } from './builds/packaged-app-entry.js';
-    import { createPackagedInputsCommand } from './builds/actor-system-cli/control_cmds/inputs.js';
     import { projectVerifiedDurableCliInput } from '../runtime/operator/durable-workflow-start-command.js';
     ${loaderMatch[0]}
     runPackagedApp({
@@ -139,12 +138,6 @@ async function bundlePackagedEntry(options) {
       cliExportName: ${JSON.stringify(options.exportName)},
       runtimeModules: {
         operatorCli: async (opArgv, context) => {
-          if (opArgv[2] === 'inputs') {
-            await createPackagedInputsCommand({
-              loadCliModule: context.loadDeveloperCliModule,
-            }).parseAsync(opArgv.slice(3), { from: 'user' });
-            return;
-          }
           if (opArgv[2] === 'check-lazy') {
             console.log('lazy');
             return;
@@ -366,7 +359,7 @@ export function main() { process.stdout.write('RAN_MAIN\\n'); }
     expect(run('wharfie', 'check-lazy')).toBe('lazy\n');
   }, 60_000);
 
-  it('inspects a prepared app through the packaged loader before invoking its then export', async () => {
+  it('loads a prepared app lazily and invokes its then export and durable mapper', async () => {
     const project = createProject();
     try {
       project.write(
@@ -402,17 +395,12 @@ export function main() { process.stdout.write('RAN_MAIN\\n'); }
       };
       project.declaration.assets = {};
       project.save();
-      const receipt = await prepareInputs(project.dir, 'prepared');
+      await prepareInputs(project.dir, 'prepared');
       const run = await bundlePackagedEntry({
         entrypointPath: path.join(project.dir, 'prepared/cli.cjs'),
         exportName: 'main',
       });
-      const output = run('wharfie', 'inputs', '--no-pretty');
-      expect(JSON.parse(output)).toMatchObject({
-        appId: 'prepared',
-        embedded: receipt.embedded,
-      });
-      expect(output).not.toContain(project.root);
+      expect(run('wharfie', 'check-lazy')).toBe('lazy\n');
       expect(run('Ada')).toBe('loaded\nAda\n');
       expect(run('wharfie', 'project', 'Ada')).toBe('loaded\n{"name":"Ada"}\n');
     } finally {

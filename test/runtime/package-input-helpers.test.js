@@ -22,7 +22,13 @@ import { prepareInputs } from '../../src/cli/app/package-inputs/prepare.js';
 import {
   inspectHelpers,
   withHelpers,
-} from '../../src/cli/app/package-inputs/runtime.js';
+} from '../../src/core/runtime/package-input-helpers.js';
+import { sha256Base64Url } from '../../src/core/runtime/content-id.js';
+import {
+  PACKAGE_INPUT_ASSET,
+  readPackageInputReceipt,
+} from '../../src/core/runtime/package-input-receipt.js';
+import { createPackagedInputsCommand } from '../../src/core/resources/builds/actor-system-cli/control_cmds/inputs.js';
 import worker from '../../src/core/lib/code-execution/worker.js';
 import { createProgram } from '../../src/core/resources/builds/actor-system-cli/index.js';
 import WharfieFunction from '../../src/core/resources/builds/function.js';
@@ -373,41 +379,61 @@ describe('helper runs', () => {
   });
 });
 
-test('<app> wharfie inputs reports embedded inputs and fails for a missing required helper', async () => {
+test('inputs never evaluates the CLI of an ordinary app', async () => {
+  const failed = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const loadDeveloperCliModule = jest.fn(async () => {
+    throw new Error('application executed');
+  });
+  await createProgram({ loadDeveloperCliModule }).parseAsync([
+    'node',
+    'app',
+    'inputs',
+  ]);
+  expect(loadDeveloperCliModule).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(1);
+  expect(failed).toHaveBeenCalledWith(
+    'This app was packaged without prepared inputs.\n',
+  );
+});
+
+test('<app> wharfie inputs reports only verified receipt bytes and fails for a missing required helper', async () => {
   const written = jest.spyOn(process.stdout, 'write').mockReturnValue(true);
   const failed = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
-  /** @param {Record<string, any>} module */
-  const run = async (module) => {
+  const bytes = Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      kind: 'wharfie.package-inputs',
+      appId: 'sample',
+      embedded: {},
+      install: [render()],
+    }),
+  );
+  const assets = [
+    { name: PACKAGE_INPUT_ASSET, digest: { value: sha256Base64Url(bytes) } },
+  ];
+  const run = async (actual = bytes, appId = 'sample') => {
     process.exitCode = 0;
     written.mockClear();
-    await createProgram({
-      loadDeveloperCliModule: async () => module,
-    }).parseAsync(['node', 'app', 'inputs']);
+    await createPackagedInputsCommand({
+      readReceipt: async () =>
+        readPackageInputReceipt({ appId, assets }, () => actual),
+    }).parseAsync([], { from: 'user' });
     return {
       code: process.exitCode,
       output: String(written.mock.calls[0]?.[0]),
     };
   };
-  const inventory = () => ({ embedded: {}, host: inspectHelpers([render()]) });
-  expect(await run({ wharfieInputs: inventory })).toEqual({
+  expect(await run()).toEqual({
     code: 0,
     output: expect.stringContaining('"status": "verified"'),
   });
   chmodSync(program, 0o600);
-  expect(await run({ wharfieInputs: inventory })).toEqual({
+  expect(await run()).toEqual({
     code: 1,
     output: expect.stringContaining('"status": "unusable"'),
   });
-  expect((await run({ main() {} })).code).toBe(1);
-  expect(failed).toHaveBeenCalledWith(
-    'This app was packaged without prepared inputs.\n',
-  );
-  const broken = await run({
-    wharfieInputs() {
-      throw new Error(`Cannot open ${program}`);
-    },
-  });
-  expect(broken.code).toBe(1);
+  expect((await run(bytes, 'other')).code).toBe(1);
+  expect((await run(Buffer.from(`${bytes}\n`))).code).toBe(1);
   expect(written).not.toHaveBeenCalled();
   expect(failed).toHaveBeenLastCalledWith('Cannot inspect inputs.\n');
 });

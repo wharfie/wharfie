@@ -224,11 +224,7 @@ export function createProgram(options = {}) {
     .description('Wharfie operator commands for this packaged application')
     .addCommand(createPackagedManifestCommand())
     .addCommand(createPackagedMetadataCommand())
-    .addCommand(
-      createPackagedInputsCommand({
-        loadCliModule: options.loadDeveloperCliModule,
-      }),
-    )
+    .addCommand(createPackagedInputsCommand())
     .addCommand(createOperatorStatusCommand(observation))
     .addCommand(createOperatorStatusCommand(observation, 'doctor'))
     .addCommand(runCommand)

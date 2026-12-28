@@ -105,6 +105,18 @@ export function validatePlan(value) {
     value.helpers.map((/** @type {PlannedHelper} */ { name }) => name),
     'plan.helpers[].name',
   );
+  // Both releases use the same launcher. Pin every executable it binds in
+  // both inspections, even if other, unbound programs are also listed.
+  for (const [name, path] of Object.entries(value.profile.helpers ?? {})) {
+    const helper = value.helpers.find(
+      (/** @type {PlannedHelper} */ item) => item.name === name,
+    );
+    if (!helper || helper.installed !== path || helper.candidate !== path) {
+      throw new TypeError(
+        'plan.helpers must cover each profile helper by name and use its bound path for both releases.',
+      );
+    }
+  }
   for (const job of list(value.otherJobs, 'plan.otherJobs')) {
     assertFields(job, 'plan.otherJobs[]', ['plist', 'loaded']);
     if (typeof job.loaded !== 'boolean')

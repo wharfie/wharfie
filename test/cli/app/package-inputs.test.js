@@ -3,6 +3,7 @@
 import { jest } from '@jest/globals';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -99,10 +100,14 @@ describe('prepared inputs', () => {
     const stage = path.join(project.dir, 'prepared');
     const { manifest } = await loadApp({ dir: stage });
     expect(manifest.schemaVersion).toBe(4);
-    expect(
-      (await compileApplicationRevision({ appDir: stage, manifest }))
-        .revisionId,
-    ).toBe(receipt.revisionId);
+    const revision = await compileApplicationRevision({
+      appDir: stage,
+      manifest,
+    });
+    expect(revision.revisionId).toBe(receipt.revisionId);
+    expect(revision.inputs.assets).toMatchObject([
+      { name: 'wharfie-package-inputs-v1' },
+    ]);
     expect(runStaged('Ada')).toBe('select 1; Ada\n');
 
     const staged = readdirSync(stage)
@@ -116,6 +121,19 @@ describe('prepared inputs', () => {
     }
     expect(JSON.stringify(receipt)).not.toContain('select 1');
     expect(existsSync(project.ran)).toBe(false);
+  });
+
+  test('refuses to seal a receipt from another preparation', async () => {
+    await prepare('prepared');
+    const file = 'prepared/package-inputs.receipt.json';
+    const receipt = JSON.parse(project.read(file));
+    chmodSync(path.join(project.dir, file), 0o600);
+    project.write(file, JSON.stringify({ ...receipt, appId: 'other' }));
+    const appDir = path.join(project.dir, 'prepared');
+    const { manifest } = await loadApp({ dir: appDir });
+    await expect(
+      compileApplicationRevision({ appDir, manifest }),
+    ).rejects.toThrow(/receipt mismatch/);
   });
 
   test('ignore undeclared files, and name a new revision for a declared change', async () => {
@@ -288,6 +306,36 @@ describe('declared files', () => {
 });
 
 describe('application modules', () => {
+  test('does not pass the generated asset reference to an application binding', async () => {
+    project.write(
+      'src/cli.ts',
+      `
+      import { readFileSync as read } from 'node:fs';
+      export function main(require) {
+        return read(new URL('../sql/query.sql', import.meta.url));
+      }
+    `,
+    );
+    await expect(prepare()).rejects.toThrow(/shadows a built-in/u);
+  });
+
+  test.each([
+    `function readFileSync(url) { return JSON.parse(String(url)); } export function main() { return readFileSync(ASSET); }`,
+    `import { readFileSync } from 'node:fs'; export function main(readFileSync) { return readFileSync(ASSET); }`,
+    `import fs from 'node:fs'; export function main(fs) { return fs.readFileSync(ASSET); }`,
+    `import { readFile } from 'node:fs'; export function main() { return readFile(ASSET); }`,
+    `import { readFileSync } from 'node:fs'; export function main(URL) { return readFileSync(ASSET); }`,
+  ])('never replaces ambiguous reads: %s', async (source) => {
+    project.write(
+      'src/cli.ts',
+      source.replace('ASSET', "new URL('../sql/query.sql', import.meta.url)"),
+    );
+    await expect(prepare('prepared')).rejects.toThrow(
+      /src\/cli\.ts:1 .*import\.meta\.url/u,
+    );
+    expect(existsSync(path.join(project.dir, 'prepared'))).toBe(false);
+  });
+
   test('read assets in the forms that also work without packaging', async () => {
     const binary = Buffer.from([0, 255, 128, 10]);
     project.write('sql/raw.bin', binary);
@@ -487,9 +535,11 @@ describe('app prepare-inputs', () => {
   test('prints capabilities anywhere, and a receipt or one failure', () => {
     const empty = mkdtempSync(path.join(project.root, 'empty-'));
     const capabilities = cli('--capabilities', empty);
-    expect(JSON.parse(capabilities.stdout).features).toContain(
-      'supervised-helpers',
+    expect(JSON.parse(capabilities.stdout).features).toEqual(
+      expect.arrayContaining(['supervised-helpers', 'mcp']),
     );
+    project.declaration.requires = { features: ['mcp'] };
+    project.save();
     const staged = cli('--out', 'prepared');
     expect(staged.stderr).toBe('');
     expect(staged.status).toBe(0);

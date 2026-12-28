@@ -93,12 +93,21 @@ Read an asset beside its module in one of these forms. They also work when you
 run the source with Node:
 
 ```js
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
 const query = readFileSync(
   new URL('../sql/query.sql', import.meta.url),
   'utf8',
 );
-const page = await readFile(path.join(__dirname, 'page.html'), 'utf8');
+async function loadPage() {
+  return readFile(path.join(import.meta.dirname, 'page.html'), 'utf8');
+}
 ```
+
+Import Node's readers directly or bind them with `const` and `require`.
+Preparation won't replace custom readers or the callback form of `readFile`.
 
 The file name must be a literal. Use `utf8`, or leave out the encoding to get a
 `Buffer`. `import.meta.dirname` works too. A packaged app has no source
@@ -134,7 +143,8 @@ export WHARFIE_HELPER_RENDERER=/usr/local/bin/renderer
 "$app" wharfie inputs
 ```
 
-`wharfie inputs` shows what the executable embeds and checks each helper by
+`wharfie inputs` reads a receipt sealed into the revision without loading the
+application CLI. It shows what the executable embeds and checks each helper by
 its digest, without running it. It exits with status 1 if a required helper is
 not `verified`:
 

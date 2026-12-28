@@ -361,7 +361,7 @@ export async function bundleInputs(work, inputs, wrappers) {
   await writeInputs(work, inputs);
   await fs.mkdir(path.join(work, 'entry'), { mode: 0o700 });
   await fs.copyFile(
-    new URL('./runtime.js', import.meta.url),
+    new URL('../../../core/runtime/package-input-helpers.js', import.meta.url),
     path.join(work, 'entry/runtime.mjs'),
   );
   for (const { file, lines, app } of wrappers) {

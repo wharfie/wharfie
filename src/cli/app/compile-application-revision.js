@@ -18,6 +18,11 @@ import {
 import { sha256Base64Url } from '../../core/runtime/content-id.js';
 import { cloneJsonObject } from '../../core/runtime/json-value.js';
 import { assertLogicalId } from '../../core/runtime/logical-id.js';
+import {
+  PACKAGE_INPUT_ASSET,
+  PACKAGE_INPUT_FILE,
+  PACKAGE_INPUT_HEADER,
+} from '../../core/runtime/package-input-receipt.js';
 import { build as esbuild } from '../../core/lib/esbuild.js';
 import { writeNativeSources } from './native-adapters.js';
 
@@ -728,6 +733,7 @@ export function indexJavaScriptScopes(ast, builtinLoaders = false) {
         node.source?.type === 'StringLiteral' &&
         NODE_MODULE_SPECIFIERS.has(node.source.value);
       const isNodeProcess =
+        builtinLoaders &&
         node.source?.type === 'StringLiteral' &&
         NODE_PROCESS_SPECIFIERS.has(node.source.value);
       for (const specifier of node.specifiers || []) {
@@ -887,7 +893,8 @@ function getNativeModuleExpressionKind(node, scope) {
   }
   if (value.type === 'Identifier') {
     const binding = resolveJavaScriptBinding(scope, value.name);
-    if (!binding && value.name === 'process') return 'node-process-namespace';
+    if (!binding && value.name === 'process' && auditsBuiltinLoaders(scope))
+      return 'node-process-namespace';
     return binding?.kind;
   }
 
@@ -896,7 +903,10 @@ function getNativeModuleExpressionKind(node, scope) {
     if (NODE_MODULE_SPECIFIERS.has(importSpecifier.value)) {
       return 'node-module-namespace';
     }
-    if (NODE_PROCESS_SPECIFIERS.has(importSpecifier.value)) {
+    if (
+      NODE_PROCESS_SPECIFIERS.has(importSpecifier.value) &&
+      auditsBuiltinLoaders(scope)
+    ) {
       return 'node-process-namespace';
     }
   }
@@ -909,7 +919,10 @@ function getNativeModuleExpressionKind(node, scope) {
       if (NODE_MODULE_SPECIFIERS.has(value.arguments[0].value)) {
         return 'node-module-namespace';
       }
-      if (NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value)) {
+      if (
+        NODE_PROCESS_SPECIFIERS.has(value.arguments[0].value) &&
+        auditsBuiltinLoaders(scope)
+      ) {
         return 'node-process-namespace';
       }
     }
@@ -950,7 +963,7 @@ function getNativeModuleExpressionKind(node, scope) {
     ) {
       return 'node-get-builtin-module';
     }
-    if (propertyName === 'process') {
+    if (propertyName === 'process' && auditsBuiltinLoaders(scope)) {
       const object = unwrapJavaScriptExpression(value.object);
       if (
         object?.type === 'Identifier' &&
@@ -973,6 +986,24 @@ function getNativeModuleExpressionKind(node, scope) {
  */
 function classifyNativeModuleBindings(ast, scopeByNode) {
   let changed = true;
+  // A var can have more than one initializer. Only refine a local once;
+  // a later local alias must not erase a known loader or restart the scan.
+  /**
+   * @param {JavaScriptScope} scope - Scope containing the declaration.
+   * @param {string} name - Declared name.
+   * @param {NativeBindingKind} kind - Classification of one initializer.
+   */
+  function refine(scope, name, kind) {
+    const binding = resolveJavaScriptBinding(scope, name);
+    if (!binding || kind === 'local' || binding.kind === kind) return;
+    if (binding.kind !== 'local') {
+      throw new Error(
+        'Conflicting Node module aliases. Use a separate binding for each loader.',
+      );
+    }
+    binding.kind = kind;
+    changed = true;
+  }
   while (changed) {
     changed = false;
     walkJavaScriptAst(ast, (node) => {
@@ -981,11 +1012,7 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
       if (!scope) return;
       const initializerKind = getNativeModuleExpressionKind(node.init, scope);
       if (node.id?.type === 'Identifier' && initializerKind) {
-        const binding = resolveJavaScriptBinding(scope, node.id.name);
-        if (binding && binding.kind !== initializerKind) {
-          binding.kind = initializerKind;
-          changed = true;
-        }
+        refine(scope, node.id.name, initializerKind);
         return;
       }
       if (
@@ -1017,11 +1044,7 @@ function classifyNativeModuleBindings(ast, scopeByNode) {
             ? property.value.name
             : property.value?.left?.name;
         if (!localName) continue;
-        const binding = resolveJavaScriptBinding(scope, localName);
-        if (binding && binding.kind !== targetKind) {
-          binding.kind = targetKind;
-          changed = true;
-        }
+        refine(scope, localName, targetKind);
       }
     });
   }
@@ -1932,6 +1955,33 @@ export async function prepareApplicationRevision(options) {
       authoredAssets,
       snapshotRoot,
     );
+    // Only generated wrappers opt in. Never pick up a similarly named file
+    // from an ordinary project or consult the live project after snapshotting.
+    if (manifest.cli.entrypoint.path === 'cli.cjs') {
+      const cli = await readStableRegularFile(
+        path.join(snapshotAppDir, 'cli.cjs'),
+        'CLI wrapper',
+      );
+      if (
+        cli.subarray(0, PACKAGE_INPUT_HEADER.length).toString() ===
+        PACKAGE_INPUT_HEADER
+      ) {
+        const receipt = path.join(snapshotAppDir, PACKAGE_INPUT_FILE);
+        const hash = sha256Base64Url(
+          await readStableRegularFile(receipt, 'Package input receipt'),
+        );
+        const header = `${PACKAGE_INPUT_HEADER}${hash}\n`;
+        if (
+          cli.subarray(0, header.length).toString() !== header ||
+          Object.hasOwn(snapshotAssets, PACKAGE_INPUT_ASSET)
+        ) {
+          throw new Error(
+            'Package input receipt mismatch or asset collision. Run prepare-inputs again.',
+          );
+        }
+        snapshotAssets[PACKAGE_INPUT_ASSET] = receipt;
+      }
+    }
 
     const authoredLockPath =
       typeof options.dependencyLockPath === 'string'

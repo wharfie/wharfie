@@ -3,6 +3,9 @@ import path from 'node:path';
 import {
   auditPortableJavaScriptText,
   forEachJavaScriptAstChild,
+  indexJavaScriptScopes,
+  resolveJavaScriptBinding,
+  walkJavaScriptAst,
 } from '../compile-application-revision.js';
 
 /** @typedef {Record<string, any>} AstNode */
@@ -26,49 +29,161 @@ function literal(node) {
 function metaProperty(node) {
   return node?.type === 'MemberExpression' &&
     !node.computed &&
-    node.object.type === 'MetaProperty'
+    node.object.type === 'MetaProperty' &&
+    node.object.meta.name === 'import'
     ? node.property.name
     : undefined;
 }
 
 /**
- * @param {AstNode | undefined} node - Candidate call.
- * @returns {string | undefined} - Last name of the called function, so both
- *   readFileSync(...) and fs.readFileSync(...) match.
+ * Recognize Node built-ins by lexical binding, not the spelling at the
+ * call site. Only immutable imports and const require bindings qualify.
+ * @param {AstNode} ast - Parsed application module.
+ * @returns {{resolve: (node?: AstNode) => string | undefined, shadows: (node: AstNode, name: string) => boolean}} - Canonical built-ins and local bindings.
  */
-function calledName(node) {
-  if (node?.type !== 'CallExpression') return undefined;
-  const { callee } = node;
-  if (callee.type === 'Identifier') return callee.name;
-  return callee.type === 'MemberExpression' && !callee.computed
-    ? callee.property.name
-    : undefined;
+function indexAssetBindings(ast) {
+  const { scopeByNode } = indexJavaScriptScopes(ast);
+  /** @type {WeakMap<object, string>} */
+  const known = new WeakMap();
+  /**
+   * @param {AstNode} node - Reference site.
+   * @param {string} [name] - Name to resolve at that site.
+   * @returns {object | undefined} - Its binding.
+   */
+  function binding(node, name = node.name) {
+    const scope = scopeByNode.get(node);
+    return scope && resolveJavaScriptBinding(scope, name);
+  }
+  /**
+   * @param {AstNode} node - Local name.
+   * @param {string} name - Its built-in.
+   */
+  function mark(node, name) {
+    const local = binding(node);
+    if (local) known.set(local, name);
+  }
+  /**
+   * @param {AstNode} source - Module specifier.
+   * @returns {string | undefined} - Supported built-in.
+   */
+  function builtin(source) {
+    const name = literal(source)?.replace(/^node:/u, '');
+    if (name === 'fs/promises') return 'fs.promises';
+    if (name && ['fs', 'path', 'url'].includes(name)) return name;
+  }
+  /**
+   * @param {AstNode} [node] - Candidate reference.
+   * @returns {string | undefined} - Proven origin.
+   */
+  function resolve(node) {
+    if (node?.type === 'Identifier') {
+      const local = binding(node);
+      if (local) return known.get(local);
+      if (node.name === 'URL') return 'url.URL';
+      if (['__dirname', '__filename'].includes(node.name)) return node.name;
+    }
+    if (node?.type === 'MemberExpression' && !node.computed) {
+      const base = resolve(node.object);
+      if (base) return `${base}.${node.property.name}`;
+    }
+    if (
+      node?.type === 'CallExpression' &&
+      node.callee.name === 'require' &&
+      !binding(node.callee) &&
+      node.arguments.length === 1
+    ) {
+      return builtin(node.arguments[0]);
+    }
+  }
+  walkJavaScriptAst(ast, (node) => {
+    if (node.type === 'ImportDeclaration' && node.importKind !== 'type') {
+      const source = builtin(node.source);
+      if (!source) return;
+      for (const item of node.specifiers) {
+        if (item.importKind === 'type') continue;
+        const key = item.imported?.name ?? item.imported?.value;
+        mark(
+          item.local,
+          !key || key === 'default' ? source : `${source}.${key}`,
+        );
+      }
+    }
+    if (node.type !== 'VariableDeclaration' || node.kind !== 'const') return;
+    for (const { id, init } of node.declarations) {
+      if (init?.type !== 'CallExpression' || init.callee.name !== 'require')
+        continue;
+      const source = resolve(init);
+      if (!source) continue;
+      if (id.type === 'Identifier') mark(id, source);
+      if (id.type === 'ObjectPattern') {
+        for (const item of id.properties) {
+          if (
+            !item.computed &&
+            item.key?.name &&
+            item.value?.type === 'Identifier'
+          )
+            mark(item.value, `${source}.${item.key.name}`);
+        }
+      }
+    }
+  });
+  walkJavaScriptAst(ast, (node) => {
+    if (node.type !== 'VariableDeclaration' || node.kind !== 'const') return;
+    for (const { id, init } of node.declarations) {
+      if (!init || !['__filename', '__dirname'].includes(id.name)) continue;
+      const call =
+        init.type === 'CallExpression' && init.arguments.length === 1
+          ? resolve(init.callee)
+          : undefined;
+      if (
+        id.name === '__filename'
+          ? metaProperty(init) === 'filename' ||
+            (call === 'url.fileURLToPath' &&
+              metaProperty(init.arguments[0]) === 'url')
+          : metaProperty(init) === 'dirname' ||
+            (call === 'path.dirname' &&
+              (resolve(init.arguments[0]) === '__filename' ||
+                metaProperty(init.arguments[0]) === 'filename'))
+      ) {
+        mark(id, id.name);
+      }
+    }
+  });
+  return { resolve, shadows: (node, name) => Boolean(binding(node, name)) };
 }
 
 /**
  * Resolve only the usual ways to name a file beside its own module.
  * @param {AstNode | undefined} node - Path argument.
  * @param {string} directory - Project-relative directory of the module.
+ * @param {ReturnType<typeof indexAssetBindings>['resolve']} resolve - Lexical origins.
  * @returns {string | undefined} - Project-relative path, or undefined.
  */
-function besideModule(node, directory) {
+function besideModule(node, directory, resolve) {
   /** @type {(string | undefined)[]} */
   let parts = [];
   if (
     node?.type === 'NewExpression' &&
-    node.callee.name === 'URL' &&
+    resolve(node.callee) === 'url.URL' &&
     node.arguments.length === 2 &&
     metaProperty(node.arguments[1]) === 'url'
   ) {
     parts = [literal(node.arguments[0])];
-  } else if (calledName(node) === 'fileURLToPath') {
-    const [url] = node?.arguments ?? [];
+  } else if (
+    node?.type === 'CallExpression' &&
+    resolve(node.callee) === 'url.fileURLToPath' &&
+    node.arguments.length === 1
+  ) {
+    const [url] = node.arguments;
     return url?.type === 'NewExpression'
-      ? besideModule(url, directory)
+      ? besideModule(url, directory, resolve)
       : undefined;
-  } else if (['join', 'resolve'].includes(calledName(node) ?? '')) {
-    const [base, ...names] = node?.arguments ?? [];
-    if (base?.name === '__dirname' || metaProperty(base) === 'dirname') {
+  } else if (
+    node?.type === 'CallExpression' &&
+    ['path.join', 'path.resolve'].includes(resolve(node.callee) ?? '')
+  ) {
+    const [base, ...names] = node.arguments;
+    if (resolve(base) === '__dirname' || metaProperty(base) === 'dirname') {
       parts = names.map(literal);
     }
   }
@@ -76,32 +191,6 @@ function besideModule(node, directory) {
     parts.every((part) => part !== undefined && !/^\/|[:%?#\\]/u.test(part))
     ? path.posix.join(directory, .../** @type {string[]} */ (parts))
     : undefined;
-}
-
-/**
- * Recognize how ES modules recreate the CommonJS path variables. Uses of the
- * variables are checked like the originals.
- * @param {AstNode} node - Candidate declaration.
- * @returns {boolean} - Whether its initializer only locates this module.
- */
-function recreatesModulePath(node) {
-  if (node.type !== 'VariableDeclarator') return false;
-  /**
-   * @param {AstNode | undefined} value - Candidate expression.
-   * @returns {boolean} - Whether it is this module's file path.
-   */
-  const isFile = (value) =>
-    value?.name === '__filename' ||
-    metaProperty(value) === 'filename' ||
-    (calledName(value) === 'fileURLToPath' &&
-      metaProperty(value?.arguments[0]) === 'url');
-  return (
-    (node.id.name === '__filename' && isFile(node.init)) ||
-    (node.id.name === '__dirname' &&
-      (metaProperty(node.init) === 'dirname' ||
-        (calledName(node.init) === 'dirname' &&
-          isFile(node.init.arguments[0]))))
-  );
 }
 
 /**
@@ -115,6 +204,7 @@ function resultType(args) {
   const encoding =
     options.type === 'ObjectExpression' &&
     options.properties.length === 1 &&
+    !options.properties[0].computed &&
     options.properties[0].key?.name === 'encoding'
       ? options.properties[0].value
       : options;
@@ -134,6 +224,8 @@ function resultType(args) {
  */
 export function portableSource(text, file, embed) {
   const ast = auditPortableJavaScriptText(text, file, true);
+  const bindings = embed ? indexAssetBindings(ast) : undefined;
+  const resolve = bindings?.resolve;
   const directory = path.posix.dirname(file);
   /** @type {{start: number, end: number, text: string}[]} */
   const edits = [];
@@ -153,13 +245,23 @@ export function portableSource(text, file, embed) {
    */
   function visit(node, ancestors) {
     const [parent, grandparent] = ancestors;
-    if (embed && recreatesModulePath(node)) {
+    if (
+      resolve &&
+      node.type === 'VariableDeclarator' &&
+      node.init &&
+      ['__dirname', '__filename'].includes(node.id.name) &&
+      resolve(node.id) === node.id.name
+    ) {
       edits.push({ start: node.init.start, end: node.init.end, text: '""' });
       return;
     }
-    const reader = calledName(node);
-    if (embed && (reader === 'readFileSync' || reader === 'readFile')) {
-      const asset = besideModule(node.arguments[0], directory);
+    const reader = node.type === 'CallExpression' && resolve?.(node.callee);
+    if (
+      embed &&
+      resolve &&
+      (reader === 'fs.readFileSync' || reader === 'fs.promises.readFile')
+    ) {
+      const asset = besideModule(node.arguments[0], directory, resolve);
       if (asset !== undefined) {
         const specifier = embed(asset);
         if (!specifier) {
@@ -172,6 +274,17 @@ export function portableSource(text, file, embed) {
             `reads ${asset} with unsupported options. Use 'utf8' or no encoding.`,
           );
         }
+        if (
+          bindings?.shadows(node, 'require') ||
+          (type === 'buffer' && bindings?.shadows(node, 'Buffer')) ||
+          (reader === 'fs.promises.readFile' &&
+            bindings?.shadows(node, 'Promise'))
+        ) {
+          refuse(
+            node,
+            'shadows a built-in needed to read an embedded asset. Rename the local binding.',
+          );
+        }
         const bytes = `require(${JSON.stringify(specifier)})`;
         const value =
           type === 'utf8'
@@ -180,7 +293,10 @@ export function portableSource(text, file, embed) {
         edits.push({
           start: node.start,
           end: node.end,
-          text: reader === 'readFile' ? `Promise.resolve(${value})` : value,
+          text:
+            reader === 'fs.promises.readFile'
+              ? `Promise.resolve(${value})`
+              : value,
         });
         return;
       }

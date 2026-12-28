@@ -1,10 +1,11 @@
 import semver from 'semver';
 
 import { WHARFIE_VERSION } from '../../../core/lib/version.js';
+import { manifestFeatures } from '../../../core/runtime/app-manifest.js';
 import { sortCanonicalJsonValue } from '../../../core/runtime/canonical-order.js';
 import { assertLogicalId } from '../../../core/runtime/logical-id.js';
 
-/** @typedef {import('./runtime.js').HelperDeclaration} HelperDeclaration */
+/** @typedef {import('../../../core/runtime/package-input-helpers.js').HelperDeclaration} HelperDeclaration */
 /** @typedef {{app: Record<string, any>, sources: string[], assets: Map<string, string>, dependencies: string[], helpers: HelperDeclaration[]}} PackageInputs */
 
 export const DECLARATION_FILE = 'wharfie.inputs.json';
@@ -22,16 +23,16 @@ const FIELDS = new Set([
 export const BUILDER = Object.freeze({
   version: WHARFIE_VERSION,
   node: process.versions.node,
-  features: Object.freeze([
-    'activity-uncertainty',
-    'embedded-assets',
-    'locked-dependencies',
-    'manifest-v4',
-    'schedules',
-    'supervised-helpers',
-    'webhooks',
-    'workflows',
-  ]),
+  features: Object.freeze(
+    [
+      'activity-uncertainty',
+      'embedded-assets',
+      'locked-dependencies',
+      'manifest-v4',
+      'supervised-helpers',
+      ...manifestFeatures(),
+    ].sort(),
+  ),
 });
 
 /**

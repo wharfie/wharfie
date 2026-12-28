@@ -6,13 +6,18 @@ import { defineApp } from '../../../app.js';
 import { isSea } from '../../../core/lib/node-sea.js';
 import { WHARFIE_VERSION } from '../../../core/lib/version.js';
 import { validateAppManifest } from '../../../core/runtime/app-manifest.js';
+import { sha256Base64Url } from '../../../core/runtime/content-id.js';
+import { inspectHelpers } from '../../../core/runtime/package-input-helpers.js';
+import {
+  PACKAGE_INPUT_FILE,
+  PACKAGE_INPUT_HEADER,
+} from '../../../core/runtime/package-input-receipt.js';
 import { compileApplicationRevision } from '../compile-application-revision.js';
 import { compileAppManifest } from '../load-app.js';
 import { bundleInputs } from './bundle.js';
 import { DECLARATION_FILE, parseDeclaration } from './declaration.js';
 import { materializeDependencies } from './dependencies.js';
 import { ProjectFiles, sha256 } from './files.js';
-import { inspectHelpers } from './runtime.js';
 
 /**
  * Point an ordinary v4 manifest at generated wrappers.
@@ -52,9 +57,6 @@ function lowerApp(inputs) {
 
   const cli = select(manifest.cli?.entrypoint, 'app main', 'cli', 'main');
   const lines = [
-    "import { inspectHelpers } from './runtime.mjs';",
-    'export const wharfieInputs = () =>',
-    '  ({ ...inputs, host: inspectHelpers(inputs.install) });',
     'export async function main(argv) {',
     "  const app = await import('./cli.app.mjs');",
     '  const command = app.main;',
@@ -206,9 +208,11 @@ async function prepare(root, work, out) {
     ),
     install: inputs.helpers,
   };
+  const receipt = `${JSON.stringify(inventory, null, 2)}\n`;
+  modules.set(PACKAGE_INPUT_FILE, receipt);
   modules.set(
-    'package-inputs.receipt.json',
-    `${JSON.stringify(inventory, null, 2)}\n`,
+    'cli.cjs',
+    `${PACKAGE_INPUT_HEADER}${sha256Base64Url(receipt)}\n${modules.get('cli.cjs')}`,
   );
   modules.set('package.json', '{"type":"module"}\n');
   // Packaging bundles this directory again and would otherwise apply the

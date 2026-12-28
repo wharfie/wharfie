@@ -2,6 +2,7 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
 import { afterEach, describe, expect, it } from '@jest/globals';
+import { execFileSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -895,6 +896,28 @@ export function greet(input) {
     await expect(compile()).rejects.toThrow(
       'outside the immutable app snapshot',
     );
+  });
+
+  it('terminates the alias audit when var declarations share a binding', () => {
+    // Bound the regression even if the synchronous analysis stops converging.
+    const compiler = new URL(
+      '../../../src/cli/app/compile-application-revision.js',
+      import.meta.url,
+    );
+    const script = `
+      import { auditPortableJavaScriptText as audit } from ${JSON.stringify(compiler.href)};
+      const source = "function f(other) { var p = process; var p = other; return p; }";
+      audit(source, 'cli.js');
+      audit(source, 'cli.js', true);
+      console.log('done');
+    `;
+    expect(
+      execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        encoding: 'utf8',
+        timeout: 10000,
+        killSignal: 'SIGKILL',
+      }),
+    ).toBe('done\n');
   });
 
   it('refuses a loader from process.getBuiltinModule only for prepared inputs', async () => {

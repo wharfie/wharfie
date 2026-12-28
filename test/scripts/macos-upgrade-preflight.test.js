@@ -585,7 +585,13 @@ describeAsUser('macOS upgrade preflight', () => {
       const handoff = await d.check('handoff', input);
       expect(handoff.cleared).toBe(true);
 
-      d.plan.profile.helpers.preview = `${program}-other`;
+      const other = d.write(`${program}-other`, 'v2', 0o700);
+      d.plan.profile.helpers.preview = other;
+      d.plan.helpers[0] = {
+        name: 'preview',
+        installed: other,
+        candidate: other,
+      };
       const changed = await d.check('handoff', input);
       expect(changed.cleared).toBe(false);
       for (const file of ['launcher', 'worker', 'monitor', 'access'])
@@ -1930,6 +1936,24 @@ describeAsUser('macOS upgrade preflight', () => {
       cases.push([
         { profile: { ...plan.profile, helpers } },
         /plan\.profile\.helpers/,
+      ]);
+    const draw = {
+      name: 'draw',
+      installed: '/private-value',
+      candidate: '/private-value',
+    };
+    for (const helpers of [
+      [],
+      [{ ...draw, name: 'unrelated' }],
+      [{ ...draw, installed: '/different' }],
+      [{ ...draw, candidate: '/different' }],
+    ])
+      cases.push([
+        {
+          profile: { ...plan.profile, helpers: { draw: '/private-value' } },
+          helpers,
+        },
+        /plan\.helpers must cover/,
       ]);
     for (const [change, message] of cases) {
       const invalid = () => validatePlan({ ...plan, ...change });

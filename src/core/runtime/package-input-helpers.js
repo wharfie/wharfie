@@ -1,4 +1,4 @@
-// Bundled into prepared applications. It must stay independent of the builder
+// Shared by the operator and prepared applications. Stay independent of the builder
 // and use only Node built-ins. Activity workers replace the `process` global,
 // whose cwd() is the attempt's private scratch, so never import node:process.
 import { createHash, randomUUID } from 'node:crypto';

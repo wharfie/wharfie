@@ -142,8 +142,9 @@ absolute paths (`/private/tmp`, not `/tmp`).
 - `permissions` names what each release needs from the access check.
 - The top-level `helpers` list compares the programs outside the package that
   the app runs, each with `name`, `installed` and `candidate` paths. Include
-  the bound programs here too, using the same path twice when both releases
-  use the same file. Changes to packaged assets are found automatically.
+  every bound program with its exact profile name and the same bound path
+  for both releases, since they share a launcher. Changes to packaged assets
+  are found automatically.
 - `otherJobs` lists every other launchd job that could do the same work, each
   with its `plist` path and whether it is `loaded`. Check this yourself: the
   preflight can't tell you about a job you leave out. An empty list means you
