@@ -1,40 +1,41 @@
 # Wharfie roadmap
 
-**Updated 2026-12-24 · Proposed delivery order**
+**Release state updated 2026-12-28 · Proposed delivery order**
 
 Package a JavaScript or TypeScript CLI, leave work running on a trusted Linux
 host, then reconnect with the same executable to see what happened and change
 what runs next. That's the [product goal](PROJECT.md).
 
-**First, ship a verified single-host preview on Node.** Catch dependency
-failures before provisioning hosts. Then prove that operators can inspect a
-busy service, recover after a crash and roll back an update on AWS and Hetzner.
+**Next, prove single-host operation beyond hosted checks.** Verify that
+operators can inspect a busy service, recover after a crash and roll back an
+update on AWS and Hetzner.
 
 ## Release state
 
-- **Published preview: [v0.0.17](docs/guides/recipient-preview.md#release-evidence)**
-  (`ea93520d`). Use npm's `preview` channel or the matching GitHub prerelease.
-  Its 48-hour soak passed 192/192 workflows on each provider. Operator commands
-  during writes can still cause stale reads or a resident exit. See the
-  [workarounds](docs/guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes).
-- **Tagged, unpublished: v0.0.18** (`8402c4cc`). It includes the fix for
-  [#183](https://github.com/wharfie/wharfie/issues/183): serve reads through
-  the resident and keep each LMDB store open in only one process at a time.
-  On December 5, 2026, publication stopped at the
+- **Published preview: [v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19)**
+  (`f1c396428850b2c00190f431dba2e8acb0d7d942`). Use `@wharfie/wharfie@0.0.19`
+  on npm (`preview`, not `latest`); the AWS companion is a GitHub download only.
+  [Hosted checks only](docs/guides/recipient-preview.md#release-evidence):
+  no live AWS or Hetzner checks, operational soak or in-place upgrade from
+  v0.0.17. Start with a fresh data root or new deployment.
+  The preview includes the [#183 fix](https://github.com/wharfie/wharfie/issues/183)
+  for operator reads during writes and [requires confirmation](docs/guides/cli-reference.md#confirm-cloud-data-loss)
+  for the exact host incarnation before destroy ([#128](https://github.com/wharfie/wharfie/issues/128)).
+- **Tagged, unpublished: v0.0.18** (`8402c4cc`). On December 5, 2026,
+  publication stopped at the
   [fresh consumer audit](docs/guides/development-validation.md#production-dependency-audit)
   because of tar 7 advisories. Preserve the tag and its artifacts.
-- **Development checkout through `fe65fb07` (#224).** The
-  [package manifest](package.json) still says `0.0.18`, but source has moved
-  to tar 8 (#213) and includes the changes below. They need a new version and
-  their own release evidence.
+- **Previous preview: v0.0.17** (`ea93520d`). Its [48-hour soak](docs/guides/operational-soak.md#november-2026-campaign-result-v0017)
+  passed 192/192 workflows on each provider. Its [operator workarounds](docs/guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes)
+  still apply to old executables.
 
 <a id="current-truth"></a>
 
 ## Merged in source
 
-Use the [development builder](contributing/contributing.md#run-the-checkouts-cli)
-and package fresh executables to try these changes. Installing a newer builder
-doesn't change commands embedded in an existing app.
+Use the [v0.0.19 builder](docs/guides/installation.md) and package fresh
+executables to try these changes. Installing a newer builder doesn't change
+commands embedded in an existing app.
 
 - **Bring your CLI.** [`wharfie app init`](docs/guides/existing-cli.md) creates
   a manifest for an existing ESM project. Opt one exported operation into a
@@ -82,6 +83,8 @@ part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-
 <a id="work-next"></a>
 
 ## Now: verify the next preview
+
+These are goals for the **next candidate**, not results for v0.0.19.
 
 1. **Check the consumer audit before handoff.** Reuse the
    [publisher's check](scripts/publish-preview-release.js) in
@@ -139,8 +142,9 @@ files. The runner defines the test; a pass requires receipts for this candidate.
    `deployment recover` to settle A. Replaying B's `deployment rollback` must
    return the same request ID and keep A selected; replaying A's
    `deployment recover` must return `repair`. Verify both histories and outputs,
-   destroy only owned resources with A's `deployment destroy` and independently
-   confirm their absence.
+   destroy only owned resources with A's
+   [confirmed `deployment destroy`](docs/guides/cli-reference.md#confirm-cloud-data-loss)
+   and independently confirm their absence.
 
 **Run endurance separately.** Use the [same candidate](docs/guides/operational-soak.md#rehearse-then-run)
 for a 15-minute rehearsal (3/3 workflows) and a **48-hour soak** (192/192)
@@ -150,16 +154,14 @@ growth and anonymous versus file-backed memory. Verify guest and controller
 cleanup independently. A **72-hour run** (288 workflows per provider) is a
 separate experiment.
 
-**Decide the upgrade path.** The checks above don't upgrade a v0.0.17 host.
-Prove an idle update from it, or tell recipients to start with a new data
-root or deployment.
+**Decide the upgrade path.** Prove any proposed in-place upgrade separately.
+Until then, use a new data root or deployment.
 
 **Publish the tested bytes.** Follow the [release procedure](docs/guides/preview-release.md#maintainer-release-boundary):
 publish core to `preview-candidate`, verify registry provenance, the published
 magnetic demo and the draft recipient, promote `preview`, finalize the
 prerelease and check anonymous downloads. Update the public entry points
-(including the separately published [docs landing page](docs/guides/docs-site.md))
-and close #183 only once recipients can obtain the fix.
+(including the separately published [docs landing page](docs/guides/docs-site.md)).
 
 ## Next: test the handoff under load
 

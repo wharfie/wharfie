@@ -1,8 +1,8 @@
 # CLI and runtime reference
 
 For a first run, start with the [hello-world quickstart](quickstart.md).
-This reference follows the **development checkout**. See [what changed](../README.md#in-the-development-checkout)
-since the [published v0.0.17 preview](recipient-preview.md).
+This reference follows the **development checkout**. See the
+[v0.0.19 preview guide](recipient-preview.md) for matching downloads and limits.
 
 `wharfie app` works on a source project; `wharfie ops`
 operates durable work from source. In a packaged executable, ordinary arguments
@@ -36,7 +36,7 @@ as shorthand for `node ./bin/wharfie` from the repository root.
 
 ## Create an app
 
-With the development builder in an existing ESM npm project, run
+With the [builder](installation.md) in an existing ESM npm project, run
 `wharfie app init [--entry <file>] [--id <id>] [--durable <export>] [--print]`.
 It uses the sole npm bin and package name by default. `--print` previews source
 even when a manifest exists. A CLI module that imports npm packages needs
@@ -954,8 +954,7 @@ because it cannot be distinguished from a stale retry. If target activation
 definitively fails, Wharfie restores the source.
 
 For a busy installed service use [`service update --drain`](graceful-updates.md)
-from the target SEA, or `deployment update --drain` for a journal-owned guest
-(both require the development checkout; published v0.0.17 predates `--drain`).
+from the target SEA, or `deployment update --drain` for a journal-owned guest.
 Both releases must support managed drains. Accepted runs continue on the
 source. A timeout or blocked run leaves admission paused for explicit retry.
 
@@ -1565,10 +1564,9 @@ different, or if the app was packaged without prepared inputs. See
 
 Build an application with `wharfie app package --self-deployable` to run
 these AWS and Hetzner deployment commands through its executable. This remains
-an experimental operator surface with focused automated evidence. The published
-v0.0.17 preview includes `preview`, `apply`, `status`, `update` (without
-`--drain`), `recover`, `exec`, `coordinator`, and `destroy`; `update --drain`
-and `deployment rollback` require the development checkout.
+an experimental operator surface. v0.0.19 includes `update --drain` and
+`deployment rollback` but had [hosted checks only](recipient-preview.md#release-evidence),
+with no live AWS or Hetzner checks. Use a new deployment.
 
 ```text
 <app> wharfie deployment preview --deployment <logical-id> --provider aws --region <region> --allow-ssh-from <ipv4/32>... [--data-root <absolute>] [--json]
@@ -1691,13 +1689,13 @@ data, workflow history and control state.** It does not back up data or
 retain a separate application volume. If you need the data, keep the node
 and the controller journal. The node can continue to incur charges.
 
-In this checkout, destroy treats every root as potentially nonempty, even
+In v0.0.19, destroy treats every root as potentially nonempty, even
 after an interrupted apply. It refuses to start without confirmation. Get
 `journal.incarnationId` from `deployment status --json` or the local refusal
 message if the guest is unavailable. Check the deployment, then pass that
 value to `--confirm-data-loss`. The `--deployment-instance` ID identifies a
-placement; it cannot confirm deletion of a specific host. Use a controller
-built from this checkout: older binaries such as v0.0.17 lack this guard.
+placement; it cannot confirm deletion of a specific host. Older binaries
+such as v0.0.17 lack this guard.
 
 Wharfie records the purge decision before provider mutation. Keep the same
 controller data root. Repeat the confirmed command after interruption, or
@@ -1714,7 +1712,7 @@ retrying. Verify absence independently in the provider account.
 
 Packaged `deployment inspect` and `deployment reconcile` are not exposed yet.
 For a crashed cloud resident, use the [remote recovery procedure](remote-recovery.md).
-Focused automated tests cover both provider coordinators. The AWS path
+Focused automated tests cover both provider coordinators. On earlier builds, AWS
 completed a live packaged apply/activate/adopt/restart/destroy slice with
 independently verified cleanup in `us-east-2` on 2026-07-29. Hetzner completed
 the equivalent live slice in `fsn1`, including second-process adoption without

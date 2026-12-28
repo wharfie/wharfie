@@ -1,7 +1,6 @@
 # Report whether an application's work is current
 
-Workload health is available in the development checkout with the Node
-runtime. The published v0.0.17 preview rejects `workloads` in a manifest.
+Workload health is available with the v0.0.19 Node runtime.
 
 [`doctor`](operator-status.md#check-an-unattended-worker) tells you whether the
 worker process is healthy. A healthy worker can still have old or incomplete

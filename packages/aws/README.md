@@ -3,13 +3,12 @@
 This is Wharfie's version-matched AWS deployment companion. Wharfie's preview
 workflow quarantines the core package on npm, requires registry proof and
 reviewed promotion to the `preview` channel, and attaches this companion
-tarball to the matching GitHub prerelease. After verifying the release
-checksums, install both into the same clean builder:
+tarball to the matching [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.19).
+After verifying the release checksums, install both into the same clean builder:
 
 ```bash
-npm install \
-  @wharfie/wharfie@0.0.17 \
-  /absolute/path/to/wharfie-aws-0.0.17.tgz
+npm install --save-dev @wharfie/wharfie@0.0.19 \
+  /absolute/path/to/wharfie-aws-0.0.19.tgz --save-exact
 ```
 
 Wharfie validates the package identity and its exact SDK binding contract

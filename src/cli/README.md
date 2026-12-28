@@ -359,9 +359,9 @@ to start without it. Recovery resumes only a journaled purge decision; see
 [confirm cloud data loss](../../docs/guides/cli-reference.md#confirm-cloud-data-loss).
 
 Packaged `deployment inspect` and `deployment reconcile` are not exposed yet.
-AWS has completed a live packaged apply/activate/adopt/restart/destroy slice
-with independently verified cleanup. Hetzner completed the equivalent live
-slice in `fsn1`, including second-process adoption without replacement.
+The live packaged apply/activate/adopt/restart/destroy checks on AWS and
+Hetzner were for earlier builds. v0.0.19 had hosted checks only, with no
+live provider checks.
 
 ## Linux services
 

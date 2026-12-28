@@ -1,7 +1,6 @@
 # Run a batch that can stop and resume
 
-`runResumableBatch` and `createFileBatchStore` are in the development checkout,
-not the published v0.0.17 preview.
+v0.0.19 includes `runResumableBatch` and `createFileBatchStore`.
 
 Use `runResumableBatch` to work through a queue you own, one item at a time,
 within a time limit. It saves a checkpoint for each item, so the next pass

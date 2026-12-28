@@ -6,12 +6,14 @@ Node. You don't need a cloud account.
 
 ## 1. Run the starter
 
-Use the release checkout so the starter installs the matching published npm
-package. In a fresh directory:
+Copy the starter out of the v0.0.19 checkout. Its `package.json` pins
+`@wharfie/wharfie@0.0.19` from npm's `preview` channel. Start in an empty
+directory and run `npm install` in the copy:
 
 ```sh
-git clone --depth 1 --branch v0.0.17 https://github.com/wharfie/wharfie.git
-cd wharfie/examples/hello-world
+git clone --depth 1 --branch v0.0.19 https://github.com/wharfie/wharfie.git
+cp -R wharfie/examples/hello-world ./hello-world
+cd hello-world
 npm install
 npm run hello -- Ada
 ```
@@ -48,6 +50,7 @@ then resumes the same named run. Look for the retained greeting: the first
 step didn't have to run again.
 
 - [Build, share, and run a preview](recipient-preview.md) to hand an executable to someone else or keep a service running after logout.
+- [Bring an existing CLI](existing-cli.md) to use the same builder in your own project.
 - [Application structure](application-structure.md) shows how to add a manifest to your own CLI.
 - [CLI and runtime reference](cli-reference.md) lists source and packaged commands.
 - **Testing a development checkout instead?** From the repository root with the [contributor toolchain](../../contributing/contributing.md), run `npm ci` and `npm run verify:magnetic-first-run`. That tests the locally packed code rather than the published preview.

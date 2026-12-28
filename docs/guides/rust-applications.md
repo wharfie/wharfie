@@ -4,10 +4,9 @@ The Rust SDK in [`sdk/rust`](../../sdk/rust) turns one ordinary program into a
 Wharfie application. The program is the CLI, it maps CLI arguments to workflow
 input, and it runs the workflow's activities. You write no JavaScript.
 
-Use a development checkout. The SDK isn't on crates.io or in the npm package,
-and the published v0.0.17 preview can't package Rust apps. Build on the target
-platform: macOS on Apple silicon or glibc Linux on x64 or arm64. CI uses
-Rust 1.100.1.
+Cargo can fetch the SDK from the `v0.0.19` Git tag or use a local checkout.
+Build on the target platform: macOS on Apple silicon or glibc Linux on x64
+or arm64. CI uses Rust 1.100.1.
 
 ## Choose a host
 
@@ -29,12 +28,19 @@ data roots. You can't resume a run on the other host.
 
 ## Write the program
 
-Create a Cargo binary project. Add both crates from the same checkout and
-Serde for your own types to `Cargo.toml`:
+Create a Cargo binary project. In `Cargo.toml`, pin both Wharfie crates to
+the same Git tag and add Serde for your own types:
 
 ```toml
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
+```
+
+To use a local checkout instead, replace just the two Wharfie lines:
+
+```toml
 wharfie-app = { path = "/path/to/wharfie/sdk/rust" }
 wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident" }
 ```
@@ -525,7 +531,8 @@ For a persistent service, updates and recovery during an activity, see
 
 ## Serve local MCP tools
 
-Enable `mcp` on the resident dependency in your app's `Cargo.toml`:
+Add `features = ["mcp"]` to your existing `wharfie-resident` dependency
+in `Cargo.toml`. For example, with a local checkout:
 
 ```toml
 wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["mcp"] }

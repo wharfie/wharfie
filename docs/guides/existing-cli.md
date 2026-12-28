@@ -4,26 +4,16 @@
 project. Package your CLI first. When you have a unit of work that can run
 unattended, opt it into a workflow and try it locally before installing a service.
 
-## Use the development builder
+## Install the preview builder
 
-This command is in the development checkout, not the published v0.0.17
-preview. Use Node 24.13.1 on macOS or glibc Linux. With the
-[contributor toolchain](../../contributing/contributing.md), pack this checkout
-and install it in your CLI project. In one shell:
+Use Node 24.13.1 on macOS or glibc Linux. In your existing CLI project,
+install the exact [preview](installation.md):
 
 ```sh
-# From the Wharfie checkout:
-pkgdir=$(mktemp -d)
-tarball=$(npm pack --silent --ignore-scripts --pack-destination "$pkgdir")
-
-# Change this path to your existing project:
 cd /path/to/my-cli
-npm install --save-dev --ignore-scripts "$pkgdir/$tarball"
+npm install --save-dev @wharfie/wharfie@0.0.19 --save-exact
 wharfie=./node_modules/.bin/wharfie
 ```
-
-This local install records a file dependency. Keep the tarball available for
-reinstalls and review the npm changes before sharing your project.
 
 ## Package your CLI
 

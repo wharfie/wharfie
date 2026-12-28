@@ -1,7 +1,5 @@
 # Start a workflow with a webhook
 
-Webhooks are in the development checkout, not the published v0.0.17 preview.
-
 The Wharfie worker can receive a POST directly and start a named workflow.
 Declare a route alongside `workflows` in `wharfie.app.js`. This example assumes
 your manifest already declares the `investigate` workflow:

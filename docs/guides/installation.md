@@ -1,15 +1,23 @@
 # Installation
 
-Wharfie **v0.0.17** is published for evaluation on npm's `preview` channel and
-as a [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.17).
+Wharfie **v0.0.19** is published for evaluation on npm's `preview` channel and
+as a [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.19).
 It is experimental and not ready for production use. Start with the
-[build, share, and persistent-host guide](recipient-preview.md) for one complete
-tested journey. To install its exact Node-hosted builder version:
+[quickstart](quickstart.md) or install the exact Node-hosted builder in your
+own npm project:
 
 ```bash
-npm install --save-dev @wharfie/wharfie@0.0.17
+npm install --save-dev @wharfie/wharfie@0.0.19 --save-exact
 ./node_modules/.bin/wharfie --help
 ```
+
+The READMEs bundled with v0.0.19 still show v0.0.17 examples. Use the
+v0.0.19 command above or, for AWS, install the [matching pair](#aws-deployment-companion).
+Rebuild existing executables to get the [operator read fix](https://github.com/wharfie/wharfie/issues/183).
+
+Use a fresh data root or new deployment. v0.0.19 had
+[hosted checks only](recipient-preview.md#release-evidence):
+no in-place upgrade from v0.0.17, live AWS or Hetzner checks, or operational soak.
 
 Use `@wharfie/wharfie@preview` when you deliberately want the current preview
 channel instead of a pinned version. The channel moves only after matching
@@ -18,8 +26,8 @@ promotion. Preview publication does not move npm's `latest` tag.
 
 The exact preview package and provider-free Linux x64 glibc standalone builder
 binary release contract is documented in
-[Preview releases](./preview-release.md). v0.0.17 records source commit
-`ea93520d91d9020d8a192fd1fa0fa5779d6e02ad`; later changes on `master` are not
+[Preview releases](./preview-release.md). v0.0.19 records source commit
+`f1c396428850b2c00190f431dba2e8acb0d7d942`; later changes on `master` are not
 part of those published bytes.
 For development against current source instead:
 
@@ -41,13 +49,10 @@ standalone Wharfie CLI download is Linux x64 glibc only; adding a companion
 beside that finished binary cannot change its capabilities. Generated
 application executables are the portable deliverable for recipients.
 
-The smallest application example is the
-[magnetic hello-world starter](../../examples/hello-world/README.md). Its
-repository gate copies only that starter, installs Wharfie's freshly packed npm
-tarball, hides the disposable builder, and proves relocated Node-absent
-execution plus named durable resumption. The v0.0.17 publication gates also ran
-the matching public-registry consumer proof. For the service and fresh-controller
-journey, use the single [recipient handoff guide](recipient-preview.md).
+The smallest application example is the [hello-world starter](../../examples/hello-world/README.md).
+The [quickstart](quickstart.md) copies it from the release tag and installs
+its pinned npm dependency. For a service on a separate Linux host, follow the
+[recipient handoff guide](recipient-preview.md).
 
 The deeper tarball-based workflow for the completed service preview is the
 [single-host developer preview](./developer-preview.md). The tarball also
@@ -74,12 +79,12 @@ operations use the one version-matched `@wharfie/aws` companion. A source
 checkout receives it through `npm ci`; a clean consumer installs the matching
 companion tarball next to core. The preview workflow publishes core on npm and
 attaches the checksummed companion to the matching GitHub prerelease; it does
-not publish the companion to npm. For v0.0.17, download and verify
-[wharfie-aws-0.0.17.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.17/wharfie-aws-0.0.17.tgz)
+not publish the companion to npm. For v0.0.19, download and verify
+[wharfie-aws-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-aws-0.0.19.tgz)
 using that release's manifest and checksums, then install the exact pair:
 
 ```bash
-npm install --save-dev @wharfie/wharfie@0.0.17 /absolute/handoff/wharfie-aws-0.0.17.tgz
+npm install --save-dev @wharfie/wharfie@0.0.19 /absolute/handoff/wharfie-aws-0.0.19.tgz --save-exact
 ```
 
 If the companion is absent, malformed, or version-incompatible, a deployment
@@ -110,9 +115,9 @@ exercises both clean installs, keeps the canonical core install within its
 dependency and 85 MiB limits, and runs a provider-enabled SEA after hiding its
 source install and clearing `PATH`.
 
-With the **development builder**, `wharfie app package --self-deployable`
+With v0.0.19, `wharfie app package --self-deployable`
 creates an application SEA with [deployment preview and apply](cli-reference.md#try-the-experimental-deployment-lifecycle)
-and the commands below. The published v0.0.17 builder predates
+and the commands below, including
 [managed drain](graceful-updates.md) and
 [deployment rollback](remote-recovery.md#roll-back-a-settled-deployment).
 
@@ -156,15 +161,13 @@ Help and every Hetzner path remain available without the companion.
 The AWS path requires suitable default-VPC public-network prerequisites;
 Hetzner uses its public network and Wharfie creates no private network. Destroy
 removes the bounded resources Wharfie created, including the node and its
-root-disk data. In this checkout, use `journal.incarnationId` from
+root-disk data. Use `journal.incarnationId` from
 `deployment status --json` to [confirm permanent data loss](cli-reference.md#confirm-cloud-data-loss).
 An unconfirmed destroy refuses to start. Packaged `deployment inspect` and `deployment reconcile` are
 not exposed yet.
-The AWS path has completed a live packaged apply/activate/adopt/restart/destroy
-slice and independently verified cleanup. The Hetzner path has current-contract
-automated lifecycle coverage and completed the equivalent live slice in
-`fsn1`. Wharfie provisions only its fixed capability substrate and is not a
-general infrastructure-as-code system.
+The [live provider results](recipient-preview.md#release-evidence) are for
+older builds. Wharfie provisions only its fixed capability substrate and is
+not a general infrastructure-as-code system.
 
 ### Recovering an interrupted first apply
 
