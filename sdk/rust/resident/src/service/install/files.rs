@@ -1,7 +1,11 @@
-//! Private, immutable programs and the receipt for one GUI label. Never
-//! derive a command to run from the contents of a LaunchAgents directory.
+//! Private, immutable programs and the receipt for one login job. Never
+//! derive a command to run from the contents of a directory that the service
+//! manager reads.
 use super::{Job, State};
-use crate::{Host, ledger, service};
+use crate::{
+    Host, Identity, ledger,
+    service::{self, Manager},
+};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest, Sha256};
@@ -16,7 +20,10 @@ use tempfile::NamedTempFile;
 pub(super) struct Files {
     pub root: PathBuf,
     pub label: String,
-    pub plist: PathBuf,
+    /// The LaunchAgent or unit file. Its name is all that a manager calls it.
+    pub path: PathBuf,
+    manager: Manager,
+    app: String,
     dir: PathBuf,
     _lock: File,
 }
@@ -27,7 +34,8 @@ fn directory(path: &Path, private: bool) -> Result<()> {
         meta.is_dir()
             && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.mode() & if private { 0o077 } else { 0o022 } == 0,
-        "expected a safe, user-owned directory: {}",
+        "expected a safe, user-owned directory that no one else can {}: {}",
+        if private { "enter" } else { "write to" },
         path.display()
     );
     Ok(())
@@ -87,7 +95,9 @@ fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
 }
 
 impl Files {
-    pub fn open(home: &Path, root: &Path, app: &str) -> Result<Self> {
+    /// The layout is fixed below the home directory. If it followed a variable
+    /// like XDG_CONFIG_HOME, another shell could miss the receipt and lock.
+    pub fn open(home: &Path, root: &Path, app: &str, manager: Manager) -> Result<Self> {
         ensure!(wharfie_app::host::logical_id(app), "invalid application ID");
         let root = root
             .canonicalize()
@@ -96,10 +106,24 @@ impl Files {
         let home = home.canonicalize()?;
         directory(&home, false)?;
         let label = format!("io.wharfie.{app}");
-        let library = subdir(&home, "Library", false)?;
-        let agents = subdir(&library, "LaunchAgents", false)?;
-        let support = subdir(&library, "Application Support", false)?;
-        let dir = subdir(&subdir(&support, "Wharfie", false)?, &label, true)?;
+        let (definitions, extension, copies) = match manager {
+            Manager::Launchd => (
+                &["Library", "LaunchAgents"][..],
+                "plist",
+                &["Library", "Application Support", "Wharfie"][..],
+            ),
+            Manager::Systemd => (
+                &[".config", "systemd", "user"][..],
+                "service",
+                &[".local", "share", "wharfie"][..],
+            ),
+        };
+        let shared = |path: &[&str]| {
+            path.iter()
+                .try_fold(home.clone(), |dir, name| subdir(&dir, name, false))
+        };
+        let definitions = shared(definitions)?;
+        let dir = subdir(&shared(copies)?, &label, true)?;
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let lock = checked(
@@ -114,8 +138,10 @@ impl Files {
             .context("another installer owns this login job")?;
         Ok(Self {
             root,
-            plist: agents.join(format!("{label}.plist")),
+            path: definitions.join(format!("{label}.{extension}")),
             label,
+            manager,
+            app: app.into(),
             dir,
             _lock: lock,
         })
@@ -143,31 +169,34 @@ impl Files {
         publish(&path, &serde_json::to_vec(state)?, true)
     }
 
-    pub fn plist(&self) -> Result<Option<String>> {
-        read(&self.plist, false)?
+    /// What the service manager can read, if anything.
+    pub fn published(&self) -> Result<Option<String>> {
+        read(&self.path, false)?
             .map(|file| Ok(io::read_to_string(file.take(1024 * 1024 + 1))?))
             .transpose()
     }
 
     pub fn require(&self, job: Option<&Job>) -> Result<()> {
         ensure!(
-            self.plist()?.as_deref() == job.map(|job| job.definition.as_str()),
-            "missing, modified or unmanaged LaunchAgent; inspect the plist before proceeding"
+            self.published()?.as_deref() == job.map(|job| job.definition.as_str()),
+            "missing, modified or unmanaged {}; inspect {} before proceeding",
+            self.manager.definition(),
+            self.path.display()
         );
         Ok(())
     }
 
     pub fn remove(&self, job: &Job) -> Result<()> {
         self.require(Some(job))?;
-        fs::remove_file(&self.plist)?;
-        File::open(self.plist.parent().unwrap())?.sync_all()?;
+        fs::remove_file(&self.path)?;
+        File::open(self.path.parent().unwrap())?.sync_all()?;
         Ok(())
     }
 
     pub fn restore(&self, job: &Job) -> Result<()> {
         self.verify(job)?;
-        if self.plist()?.is_none() {
-            publish(&self.plist, job.definition.as_bytes(), false)?;
+        if self.published()?.is_none() {
+            publish(&self.path, job.definition.as_bytes(), false)?;
         }
         self.require(Some(job))
     }
@@ -237,8 +266,12 @@ impl Files {
             );
             Ok(())
         })?;
-        let definition = service::render(host, &self.root, &program, service::Manager::Launchd)?;
-        ensure!(definition.len() <= 1024 * 1024, "LaunchAgent too large");
+        let definition = service::render(host, &self.root, &program, self.manager)?;
+        ensure!(
+            definition.len() <= 1024 * 1024,
+            "{} too large",
+            self.manager.definition()
+        );
         Ok(Job {
             revision,
             program,
@@ -264,23 +297,15 @@ impl Files {
     }
 
     pub fn check_definition(&self, job: &Job) -> Result<()> {
-        let xml = |path: &Path| service::xml_text(&path.to_string_lossy());
-        let definition = &job.definition;
+        let id = Identity {
+            app_id: self.app.clone(),
+            revision_id: job.revision.clone(),
+        };
         ensure!(
-            definition.contains(&format!("<key>Label</key><string>{}</string>", self.label))
-                && definition.contains(&format!(
-                    "<string>{}</string>\n        <string>wharfie</string>",
-                    xml(&job.program)
-                ))
-                && definition.contains(&format!(
-                    "<string>--revision</string>\n        <string>{}</string>",
-                    job.revision
-                ))
-                && definition.contains(&format!(
-                    "<key>WHARFIE_DATA_ROOT</key><string>{}</string>",
-                    xml(&self.root)
-                )),
-            "wrong LaunchAgent identity, executable, revision or data root"
+            self.manager
+                .describes(&job.definition, &id, &job.program, &self.root)?,
+            "wrong {} identity, executable, revision or data root",
+            self.manager.definition()
         );
         Ok(())
     }

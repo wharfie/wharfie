@@ -1,31 +1,95 @@
-//! One installer per GUI label. Admission is the commit record: before
-//! handoff we can put back the old job; afterwards only the selected
-//! executable may start. Rollback is another reviewed handoff.
+//! One installer per login job, for either service manager. Admission is the
+//! commit record: before handoff we can put back the old job; afterwards only
+//! the selected executable may start. Rollback is another reviewed handoff.
 mod files;
 mod launchd;
+mod systemd;
 #[cfg(test)]
 mod tests;
 
-use super::Service;
+use super::{Manager, Service};
 use crate::{
     Host, Identity, Schedule,
     ledger::{Ledger, admission, inspect, jobs},
-    now_ms,
+    login, now_ms,
     operator::USAGE,
+    warning::warn,
 };
 use anyhow::{Context, Result, bail, ensure};
 use files::Files;
-use launchd::{Launchd, Loaded, Mac};
+use launchd::Mac;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
+use systemd::Systemd;
 
 const WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+enum Loaded {
+    /// Not running, and the next login won't start it either.
+    Absent,
+    Stopped,
+    Transition,
+    Running(u32),
+}
+
+/// One service manager, as launchd sees a job. What to do with the job, in
+/// which order and when to go back is decided here for all of them.
+trait Supervisor {
+    fn manager(&self) -> Manager;
+
+    /// Refuse a login that can't have the job before anything is paused.
+    fn prepare(&self, _: &Files) -> Result<()> {
+        Ok(())
+    }
+
+    /// Why an installed job might not be running when it's expected to.
+    fn advice(&self) -> Option<String> {
+        None
+    }
+
+    /// Refuses any other job than the expected one.
+    fn inspect(&self, files: &Files, expected: Option<&Job>) -> Result<Loaded>;
+
+    /// The definition is in place, perhaps again. Every login must find it.
+    fn published(&self, _: &Files) -> Result<()> {
+        Ok(())
+    }
+
+    /// The definition of an absent job is gone.
+    fn removed(&self, _: &Files) -> Result<()> {
+        Ok(())
+    }
+
+    /// Ask the job to stop, now and for good. It can outlive this call.
+    fn bootout(&self, files: &Files) -> Result<()>;
+    fn bootstrap(&self, files: &Files, job: &Job) -> Result<()>;
+    fn kickstart(&self, files: &Files, job: &Job) -> Result<()>;
+
+    fn legacy(&self, executable: &Path) -> Result<String> {
+        // Only the operator's explicit --adopt argument, never an executable
+        // discovered in a definition. Reproduce plain settings in the
+        // caller's env.
+        let action = self.manager().action();
+        let (status, definition) = login::capture(
+            Command::new(executable).args(["wharfie", "service", action]),
+            WAIT,
+        )
+        .with_context(|| format!("could not render the old {}", self.manager().definition()))?;
+        ensure!(
+            status.success(),
+            "old service {action} failed; check its settings"
+        );
+        Ok(definition)
+    }
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Job {
@@ -93,11 +157,15 @@ impl<'a> Request<'a> {
 
 pub(crate) fn run(host: &dyn Host, root: &Path, action: &str, options: &[String]) -> Result<Value> {
     let request = Request::parse(action, options)?;
-    let mac = Mac::login()?;
+    let manager: Box<dyn Supervisor> = if cfg!(target_os = "macos") {
+        Box::new(Mac::login()?)
+    } else {
+        Box::new(Systemd::login()?)
+    };
     let home = env::home_dir()
         .filter(|p| p.is_absolute())
         .context("expected an absolute home directory")?;
-    let installer = Installer::open(host, &home, root, &mac)?;
+    let installer = Installer::open(host, &home, root, manager.as_ref())?;
     installer.apply(&env::current_exe()?, request)
 }
 
@@ -106,7 +174,7 @@ struct Installer<'a> {
     id: Identity,
     schedules: Vec<Schedule>,
     files: Files,
-    launch: &'a dyn Launchd,
+    launch: &'a dyn Supervisor,
     wait: Duration,
 }
 
@@ -161,10 +229,15 @@ fn approve(status: &Value, named: &[String]) -> Result<()> {
 }
 
 impl<'a> Installer<'a> {
-    fn open(host: &'a dyn Host, home: &Path, root: &Path, launch: &'a dyn Launchd) -> Result<Self> {
+    fn open(
+        host: &'a dyn Host,
+        home: &Path,
+        root: &Path,
+        launch: &'a dyn Supervisor,
+    ) -> Result<Self> {
         let id = host.identity();
         Ok(Self {
-            files: Files::open(home, root, &id.app_id)?,
+            files: Files::open(home, root, &id.app_id, launch.manager())?,
             schedules: host.triggers()?.schedules,
             id,
             host,
@@ -193,8 +266,9 @@ impl<'a> Installer<'a> {
         let digest = files::digest(std::fs::File::open(&program)?)?;
         let definition = self.launch.legacy(&program)?;
         ensure!(
-            self.files.plist()?.as_ref() == Some(&definition),
-            "old service launch-agent output does not match; check app, root and settings"
+            self.files.published()?.as_ref() == Some(&definition),
+            "old service {} output does not match; check app, root and settings",
+            self.launch.manager().action()
         );
         let job = Job {
             program,
@@ -206,7 +280,8 @@ impl<'a> Installer<'a> {
         if let Loaded::Running(pid) = self.launch.inspect(&self.files, Some(&job))? {
             ensure!(
                 self.owns(&job, status, pid)?,
-                "cannot verify the worker of the LaunchAgent to adopt"
+                "cannot verify the worker of the {} to adopt",
+                self.launch.manager().definition()
             );
         }
         self.files.stage(&job.program, revision, &job.digest, || {
@@ -220,6 +295,7 @@ impl<'a> Installer<'a> {
     }
 
     fn apply(&self, source: &Path, request: Request<'_>) -> Result<Value> {
+        self.launch.prepare(&self.files)?;
         self.recover(Some(&request))
             .context("interrupted service change; inspect admission status and the login job")?;
         self.apply_at(source, request, &self.status()?)
@@ -235,13 +311,21 @@ impl<'a> Installer<'a> {
         if unmanaged {
             state.root = self.files.root.clone();
             state.label = self.files.label.clone();
-            if self.files.plist()?.is_some() {
-                let path = request.adopt.context("unmanaged LaunchAgent; for an unedited generated plist use --adopt /absolute/path/to/old-executable")?;
+            if self.files.published()?.is_some() {
+                let path = request.adopt.with_context(|| {
+                    format!("unmanaged {}; for an unedited generated one use --adopt /absolute/path/to/old-executable",
+                        self.launch.manager().definition())
+                })?;
                 let job = self.adopt(path, status)?;
                 state.adopted_from = Some(path.to_owned());
                 state.current = Some(job);
             } else {
-                ensure!(request.adopt.is_none(), "no generated plist to adopt");
+                ensure!(
+                    request.adopt.is_none(),
+                    "no generated {} to adopt at {}",
+                    self.launch.manager().definition(),
+                    self.files.path.display()
+                );
             }
         }
         let old = state.current.as_ref();
@@ -269,10 +353,19 @@ impl<'a> Installer<'a> {
             drainable(status)?;
         }
         let next = if request.install {
+            // On macOS the installer itself needs the session this worker does.
+            ensure!(
+                self.launch.manager() == Manager::Launchd
+                    || !self.schedules.iter().any(|schedule| schedule.run_at_login),
+                "a schedule with runAtLogin requires a macOS GUI user session; this revision's worker can't start here"
+            );
             if handoff || unmanaged {
                 approve(status, request.reset)?;
             }
             super::warn_secrets(self.host);
+            if let Some(advice) = self.launch.advice() {
+                warn(format_args!("{advice}"));
+            }
             Some(self.files.candidate(self.host, source)?)
         } else {
             None
@@ -311,7 +404,12 @@ impl<'a> Installer<'a> {
             state = self.files.load()?;
         }
         if let Some(job) = &state.current {
-            self.worker(job, Target::Running).and_then(|()| self.health(job)).with_context(|| {
+            // Someone may have turned an installed job off for later logins.
+            let started = self
+                .launch
+                .published(&self.files)
+                .and_then(|()| self.worker(job, Target::Running));
+            started.and_then(|()| self.health(job)).with_context(|| {
                 format!("{} is selected; inspect doctor --require-worker and retry service install; previous executable: {}",
                     job.revision, state.previous.as_deref().map_or_else(|| "none".into(), |p| p.display().to_string()))
             })?;
@@ -451,6 +549,7 @@ impl<'a> Installer<'a> {
         }
         // During the gap, even a new login must not reload the old job.
         self.files.remove(old)?;
+        self.launch.removed(&self.files)?;
         if handoff {
             Ledger::open_with_identity(&self.files.root, false, self.id.clone(), false)?
                 .take_over(
@@ -594,7 +693,7 @@ impl<'a> Installer<'a> {
     }
 
     fn health(&self, job: &Job) -> Result<()> {
-        self.wait_for("no healthy managed worker for this LaunchAgent", || {
+        self.wait_for("no healthy managed worker for this login job", || {
             let (report, healthy) = inspect::doctor(
                 &self.files.root,
                 &self.id,
@@ -615,8 +714,9 @@ impl<'a> Installer<'a> {
         })
     }
 
-    // This also handles lost responses from SQLite and launchctl. Never
-    // guess whether a failed call committed, or reverse a committed handoff.
+    // This also handles lost responses from SQLite and the service manager.
+    // Never guess whether a failed call committed, or reverse a committed
+    // handoff.
     fn recover(&self, retry: Option<&Request<'_>>) -> Result<()> {
         let mut state = self.files.load()?;
         if state.current.is_none() && state.pending.is_none() {
@@ -635,7 +735,7 @@ impl<'a> Installer<'a> {
                     .next
                     .as_ref()
                     .is_some_and(|job| job.revision != old.revision)
-                    || self.files.plist()?.as_ref() == Some(&old.definition))
+                    || self.files.published()?.as_ref() == Some(&old.definition))
         } else {
             false
         };
@@ -661,7 +761,8 @@ impl<'a> Installer<'a> {
             let mut restored = Ok(());
             if let Some(pending) = &state.pending {
                 self.files.restore(old)?;
-                if pending.restart {
+                restored = self.launch.published(&self.files);
+                if restored.is_ok() && pending.restart {
                     restored = self.restore_worker(old, retry);
                 }
             }
@@ -692,6 +793,7 @@ impl<'a> Installer<'a> {
         self.launch.inspect(&self.files, pending.next.as_ref())?;
         if let Some(job) = &pending.next {
             self.files.restore(job)?;
+            self.launch.published(&self.files)?;
         } else {
             self.files.require(None)?;
         }
