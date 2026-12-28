@@ -3,7 +3,7 @@ use crate::{
     ledger::{Delivery, Event, Ledger, Session, Work},
     now_ms,
     operator::USAGE,
-    service::Service,
+    service::{Service, StopSignals},
     triggers,
     warning::warn,
 };
@@ -57,8 +57,9 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
     let mut triggers = triggers::Service::open(host, takeover.is_some())?;
     let mut db = Ledger::open(root, takeover.is_none())?;
     let service = managed.then(|| Service::claim(root)).transpose()?;
+    let signals = StopSignals::listen()?;
     let epoch = db.acquire(takeover, service.as_ref())?;
-    if service.as_ref().is_some_and(Service::take_stop) {
+    if signals.take_stop() {
         db.drain(epoch)?;
     }
     let status = db.worker_status()?;
@@ -91,7 +92,7 @@ pub fn serve(host: &dyn Host, root: &Path, options: &[String], managed: bool) ->
             &mut db,
             epoch,
             limit,
-            service.as_ref(),
+            &signals,
             triggers,
             &mut active,
         );
@@ -119,7 +120,7 @@ fn coordinate<'scope>(
     db: &mut Ledger,
     epoch: i64,
     limit: usize,
-    service: Option<&Service>,
+    signals: &StopSignals,
     mut triggers: triggers::Service<'_>,
     active: &mut Vec<Active<'scope>>,
 ) -> Result<()> {
@@ -127,7 +128,7 @@ fn coordinate<'scope>(
     let mut retry: Option<Instant> = None;
     let mut failure = None;
     loop {
-        if service.is_some_and(Service::take_stop) {
+        if signals.take_stop() {
             db.drain(epoch)?;
             triggers.close();
         }
@@ -186,6 +187,11 @@ fn coordinate<'scope>(
                     retry = Some(Instant::now() + Duration::from_secs(5));
                 }
             }
+        }
+        // A signal may have arrived while preparing a launch. Until the
+        // claim below we can still drop it without starting the activity.
+        if signals.take_stop() {
+            db.drain(epoch)?;
         }
         // Timers, draining and in-flight attempts continue during a pause.
         let sleep_ms = match db.next_work(epoch, launch.is_some())? {

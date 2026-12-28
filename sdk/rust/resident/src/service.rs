@@ -73,8 +73,6 @@ impl Drop for Presence {
 
 pub(crate) struct Service {
     _lock: File,
-    stopping: Arc<AtomicBool>,
-    signals: Vec<SigId>,
 }
 
 impl Service {
@@ -93,17 +91,29 @@ impl Service {
         );
         lock.try_lock()
             .context("another service holds this store")?;
-        let mut service = Self {
-            _lock: lock,
+        Ok(Self { _lock: lock })
+    }
+}
+
+/// Both kinds of worker drain on a signal. Only a service holds the lock
+/// that authorizes automatic recovery.
+pub(crate) struct StopSignals {
+    stopping: Arc<AtomicBool>,
+    signals: Vec<SigId>,
+}
+
+impl StopSignals {
+    pub fn listen() -> Result<Self> {
+        let mut listener = Self {
             stopping: Arc::default(),
             signals: vec![],
         };
         for signal in [SIGTERM, SIGINT] {
-            service
+            listener
                 .signals
-                .push(flag::register(signal, service.stopping.clone())?);
+                .push(flag::register(signal, listener.stopping.clone())?);
         }
-        Ok(service)
+        Ok(listener)
     }
 
     pub fn take_stop(&self) -> bool {
@@ -111,7 +121,7 @@ impl Service {
     }
 }
 
-impl Drop for Service {
+impl Drop for StopSignals {
     fn drop(&mut self) {
         for id in self.signals.drain(..) {
             unregister(id);
