@@ -254,12 +254,36 @@ immediate MCP calls and read-only activities cannot submit jobs.
   its retries. Missed intervals do not build up.
 - `retry` sets the total attempts per occurrence (2–32) and fixed backoff
   after failure or interruption. Both backoff and interval must be positive
-  and at most 2⁵² ms. **Only explicitly read-only handlers without managed
-  writes may repeat.** The declaration is your promise that repeating a
-  read is safe even after a crash. One-shot jobs can target writers.
+  and at most 2⁵² ms. Only explicitly read-only activities and writers
+  marked `repeatable` may repeat. Neither may have managed writes.
 
 See [operate runtime jobs](rust-operations.md#operate-runtime-jobs) for
 interruption, removal and upgrade behavior.
+
+### Restrict standalone execution and repeat interrupted steps
+
+Set `"direct": false` on a durable activity to allow it only as a workflow
+step. Direct `run`, `submit`, jobs and immediate MCP activity tools cannot
+start it. A workflow tool can still start the containing workflow. Omit
+`direct` to keep standalone execution available. Do not combine the option
+with `"durable": false`.
+
+Use `"uncertainty": {"writerGroup": "catalog", "repeatable": true}` only
+when repeating a partial or completed write is safe, for example replacing a
+page with the same content. A group alone only prevents overlapping writers;
+it does not make an append safe to repeat.
+
+To retry a workflow step whose outcome is unknown, add
+`"retryInterrupted": {"attempts": 3, "backoffMs": 300}` to that step.
+This permits up to three attempts **including the first**. The limits are
+2–32 attempts and 1–2⁵² ms. A worker or service must be running to retry.
+The interrupted writer holds its group through the backoff and until the
+previous attempt stops. Each retry has a new attempt ID and fence. A known
+step failure is final; a job's `retry` also covers known failures.
+
+Cancellation or exhaustion leaves an unknown outcome for reconciliation,
+with the group held. A coalesced schedule waits for the run to settle.
+See the [write-then-verify example](../../experiments/rust-runtime/apps/src/bin/repeatable/wharfie.app.json).
 
 ## Declare activity settings
 
