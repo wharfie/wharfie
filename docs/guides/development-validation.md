@@ -4,13 +4,13 @@ Wharfie's merge authority starts from a clean checkout with the exact Node pin
 in `.nvmrc`/`package.json#devEngines` and npm pin in
 `package.json#packageManager`:
 
-1. GitHub Actions runs four independent Linux jobs, each with its own `npm ci`:
-   `npm run test:ci`, the packed-install and real Linux SEA proof
-   (`npm run verify:package:sea`), the Python soak-controller tests, and the
-   preview dry run (`npm run verify:release:preview`). A failure in one job
-   cannot hide the others' results. The aggregate `build` check runs with
-   `always()` and passes only when all four jobs succeed. A failed, skipped,
-   or cancelled job makes `build` fail.
+1. GitHub Actions starts the non-Jest checks from `test:ci`, two Jest shards,
+   the packed-install and real Linux SEA proof (`npm run verify:package:sea`),
+   the Python soak-controller tests and the preview dry run
+   (`npm run verify:release:preview`) independently. Each Linux runner starts
+   with its own `npm ci`. The `coverage` job checks both shards on another
+   clean runner. `build` runs with `always()` and requires all these jobs to
+   succeed. A failure, skip or cancellation blocks the aggregate.
 2. RWX independently clones the proposed commit, runs `npm ci`, and runs lint,
    the ordinary test suite, and all four TypeScript programs.
 3. `test:ci` means lint, all four TypeScript programs, coverage thresholds,
@@ -20,6 +20,48 @@ in `.nvmrc`/`package.json#devEngines` and npm pin in
 `npm run test:full` is the local aggregate, but a developer machine that cannot
 build and load the target-native dependencies is not authoritative for the
 Linux SEA result.
+
+## Inspect hosted Jest coverage
+
+Ordinary PRs and master pushes run `--shard=1/2` and `--shard=2/2` with
+fail-fast disabled. Each uses the isolated wrapper with two workers and
+writes its reports under runner temp, outside the wrapper's disposable root.
+Local and release `npm run test:ci` still run one full coverage pass.
+Only superseded runs of this workflow for the same PR are cancelled.
+
+`coverage` rediscovers the complete test list and both partitions, checks the
+actual suite results and assertion counts, and requires every `src/**/*.js`
+file in **each** raw map, including untouched files. After normalizing paths,
+it merges Istanbul hits and checks the global thresholds in `package.json`
+(70% branches, 80% functions, 75% lines and statements). Missing, extra,
+duplicate or mismatched inputs fail the gate. **Re-run all jobs** if a shard
+or the merge needs another attempt: a partial retry cannot reuse an earlier
+attempt's reports. Record intermittent failures with the run ID, attempt,
+suite and diagnostic for #193 before retrying.
+
+To verify parity, include `[jest-parity]` in the PR description when opening
+the PR or before pushing the next head. Alternatively, dispatch **Wharfie CI**
+on the chosen ref. This adds `jest (full)` on the same `github.sha` (the test
+merge commit on PRs). `coverage` must match the full run's test names and
+statuses, including skips, and all four per-file totals and covered counts.
+Inspect the `Same-SHA parity` log line and `jest-summary.json` below. A
+divergence blocks rollout; restore the unsharded gate if parity fails.
+
+```sh
+gh run view "$RUN_ID" --attempt "$ATTEMPT" --json jobs
+gh run download "$RUN_ID" -n "wharfie-coverage-$RUN_ID-$ATTEMPT" -D "$OUT"
+jq '{run, shards, merged: .merged.global, reference: .reference.global, failures}' "$OUT/jest-summary.json"
+```
+
+The run retains `wharfie-jest-<run>-<attempt>-<1|2|full>` with `manifest.json`
+and `coverage-final.json` for seven days. On a test failure inspect the shard
+log and `jest-failure-…` wrapper diagnostic. For #305, measure ten comparable
+first-attempt PRs without the extra reference: report creation-to-completion
+median and nearest-rank p90 (ninth sorted value), queue delay, elapsed time
+including RWX, failures/reruns and summed GitHub job minutes against the
+issue baseline. The parity check alone does not establish the timing targets.
+
+## Packaged and service checks
 
 Run `npm run verify:mcp` for the packaged stdio check alone. It builds the
 greetings example for the host, connects the MCP client with no Node on

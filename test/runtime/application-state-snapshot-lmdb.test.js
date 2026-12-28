@@ -4769,13 +4769,61 @@ describe('LMDB application-state snapshot transport', () => {
 
   test('concurrent exact hydration retries converge on one physical activation', async () => {
     const harness = await createHarness();
-    const phases = await expectExactHydrations(
-      harness,
-      await harness.publish(),
+    const transport = await harness.publish();
+    const claim = join(harness.replacementPath, HYDRATION_CLAIM_FILE);
+    const activationIntent = join(
+      harness.replacementPath,
+      'lmdb',
+      `.wharfie-application-state-snapshot-activation-intent-${transport.snapshot.snapshotId}`,
     );
-    expect(
-      phases.filter((phase) => phase === 'hydration-committed'),
-    ).toHaveLength(1);
+    const staged = deferred();
+    const linked = deferred();
+    const retryReady = deferred();
+    const ownerReady = deferred();
+    const link = fsp.link.bind(fsp);
+    let publications = 0;
+    const publishing = jest
+      .spyOn(fsp, 'link')
+      .mockImplementation(async (source, destination) => {
+        // Both must inspect the sealed target and compete for the same intent.
+        if (destination === activationIntent && ++publications === 1) {
+          retryReady.resolve();
+          await ownerReady.promise;
+        } else if (destination === activationIntent) {
+          ownerReady.resolve();
+        }
+        return link(source, destination);
+      });
+    try {
+      const phases = await expectExactHydrations(
+        harness,
+        transport,
+        [staged, linked, retryReady, ownerReady],
+        async (phase, index) => {
+          if (phase === 'hydration-staged') {
+            if (index === 0) await staged.promise;
+            else {
+              staged.resolve();
+              await linked.promise;
+            }
+          }
+          if (phase === 'hydration-evidence-linked') {
+            // Let the exact retry finish the commit and remove the claim
+            // before its owner resumes and tries to release it again.
+            await expect(readOptionalFile(claim)).resolves.not.toBeNull();
+            linked.resolve();
+            await retryReady.promise;
+            await expect(readOptionalFile(claim)).resolves.toBeNull();
+          }
+        },
+      );
+      expect(publications).toBe(2);
+      expect(
+        phases.filter((phase) => phase === 'hydration-committed'),
+      ).toHaveLength(1);
+    } finally {
+      publishing.mockRestore();
+    }
   }, 45_000);
 
   test.each(['commits', 'cleans up'])(
@@ -4821,7 +4869,8 @@ describe('LMDB application-state snapshot transport', () => {
               await claimed.promise;
               if (interruption) throw interruption;
             }
-            if (!interruption && phase === 'hydration-committed')
+            // Keep the claim visible until the waiting peer has adopted it.
+            if (!interruption && phase === 'hydration-evidence-linked')
               await adopted.promise;
             if (phase === 'destination-adopted') adopted.resolve();
           },

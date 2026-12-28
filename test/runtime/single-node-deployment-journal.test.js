@@ -2774,6 +2774,28 @@ describe('single-node deployment journal persistence', () => {
     },
   );
 
+  it('skips a spent link removed after inspection but before the reaper rechecks it', async () => {
+    const { store } = await makeStore();
+    const initial = await store.initialize(authority);
+    const root = store.paths.journalRoot;
+    const record = join(root, 'journal-0000000000000000.json');
+    const temp = join(root, `${TEMP_PREFIX}.tmp`);
+    await link(record, temp);
+
+    let inspections = 0;
+    const cleanup = jest.spyOn(fs, 'unlink');
+    jest.spyOn(fs, 'lstat').mockImplementation(async (file, options) => {
+      // The first scan authenticates the alias. Its publisher then finishes
+      // cleanup just as this writer revalidates the name after reading the chain.
+      if (file === temp && ++inspections === 2) await unlink(temp);
+      return lstat(file, options);
+    });
+    await expect(store.initialize(authority)).resolves.toEqual(initial);
+    expect(inspections).toBe(2);
+    expect(cleanup).not.toHaveBeenCalledWith(temp);
+    expect((await lstat(record)).nlink).toBe(1);
+  });
+
   it('treats a temp stat that raced its unlink as gone', async () => {
     const { store } = await makeStore();
     const initial = await store.initialize(authority);

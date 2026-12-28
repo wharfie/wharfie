@@ -1113,21 +1113,44 @@ describe('Function Activity Protocol v1 attempt execution', () => {
     const activityId = 'unresponsive-deadline';
     const symbol = getActivityAttemptProtocolSymbol(activityId);
     const codeString = `globalThis[Symbol.for(${JSON.stringify(symbol)})] =
-      async () => { await new Promise(() => {}); };`;
-    await expectDiagnostic(
-      WharfieFunction.runPreparedActivityAttempt(
+      async ({ startFrame, transport }) => {
+        await transport.onComponentFrame({
+          protocol: 'wharfie.activity', protocolVersion: 1,
+          type: 'log', sequence: 1, attemptId: startFrame.attemptId,
+          level: 'info', message: 'entered', fields: {},
+        });
+        await new Promise(() => {});
+      };`;
+    const entered = deferred();
+    const terminate = jest.spyOn(Worker.prototype, 'terminate');
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'hrtime'],
+    });
+    try {
+      const start = Date.now();
+      const attempt = WharfieFunction.runPreparedActivityAttempt(
         activityId,
         { codeString },
-        startFrame(activityId, { deadlineUnixMs: Date.now() + 1000 }),
-        { cancellationGraceMs: 25 },
-      ),
-      {
+        startFrame(activityId, { deadlineUnixMs: start + 1000 }),
+        { cancellationGraceMs: 25, onComponentFrame: entered.resolve },
+      );
+      await Promise.race([entered.promise, attempt]);
+      // The timer wakes one millisecond before the wall-clock deadline.
+      // The host must rearm it and still grant the full grace period.
+      jest.setSystemTime(start - 1);
+      await jest.advanceTimersByTimeAsync(1000 + 25);
+      expect(terminate).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(terminate).toHaveBeenCalledTimes(1);
+      await expectDiagnostic(attempt, {
         category: 'deadline-exceeded',
         stage: 'execution',
         startFrame: 'sent',
         terminalFrame: 'none',
-      },
-    );
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it.each([
