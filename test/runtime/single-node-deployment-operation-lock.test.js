@@ -194,32 +194,53 @@ describe('single-node deployment operation lock', () => {
     },
   );
 
-  it('refuses an occupied v2 endpoint even when v1 is free', async () => {
-    const connected = jest.fn((/** @type {net.Socket} */ socket) =>
-      socket.destroy(),
-    );
-    const current = net.createServer(connected);
-    const legacy = net.createServer();
-    const { id } = await reserveEndpoints(legacy, current);
-    const endpoint = currentEndpoint(id);
-    try {
-      await legacy[Symbol.asyncDispose]();
-      await expect(
-        acquireSingleNodeDeploymentOperationLock(id),
-      ).rejects.toMatchObject({
-        code: 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY',
-        message: expect.stringContaining(
-          endpoint.path
-            ? `@${endpoint.path.slice(1)}`
-            : `127.0.0.1:${endpoint.port}`,
-        ),
-      });
-      expect(connected).not.toHaveBeenCalled();
-    } finally {
-      if (legacy.listening) await legacy[Symbol.asyncDispose]();
-      await current[Symbol.asyncDispose]();
-    }
-  });
+  // Exercise the portable TCP mapping with real sockets on Linux CI too.
+  // Only the endpoint selection is simulated, never the kernel bind.
+  it.each(
+    process.platform === 'linux' ? ['linux', 'darwin'] : [process.platform],
+  )(
+    'refuses a busy v2 endpoint with v1 free, then releases both (%s mapping)',
+    async (platform) => {
+      const original = process.platform;
+      const connected = jest.fn((/** @type {net.Socket} */ socket) =>
+        socket.destroy(),
+      );
+      const current = net.createServer(connected);
+      const legacy = net.createServer();
+      Object.defineProperty(process, 'platform', { value: platform });
+      try {
+        const { id } = await reserveEndpoints(legacy, current);
+        const endpoint = currentEndpoint(id);
+        await legacy[Symbol.asyncDispose]();
+        await expect(
+          acquireSingleNodeDeploymentOperationLock(id),
+        ).rejects.toMatchObject({
+          code: 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY',
+          message: expect.stringContaining(
+            endpoint.path
+              ? `@${endpoint.path.slice(1)}`
+              : `127.0.0.1:${endpoint.port}`,
+          ),
+        });
+        expect(connected).not.toHaveBeenCalled();
+        await current[Symbol.asyncDispose]();
+        const release = await acquireSingleNodeDeploymentOperationLock(id);
+        try {
+          await expect(listen(current, endpoint)).rejects.toMatchObject({
+            code: 'EADDRINUSE',
+          });
+        } finally {
+          await release();
+        }
+        await listen(current, endpoint);
+        await listen(legacy, legacyEndpoint(id));
+      } finally {
+        Object.defineProperty(process, 'platform', { value: original });
+        if (legacy.listening) await legacy[Symbol.asyncDispose]();
+        if (current.listening) await current[Symbol.asyncDispose]();
+      }
+    },
+  );
 
   it('excludes a controller with a different data root until the owner dies', async () => {
     const lockModule = new URL(
