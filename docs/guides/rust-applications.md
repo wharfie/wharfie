@@ -130,6 +130,22 @@ For the Node builder, use `app.run()` as the final expression instead, omit
 Register only what a program needs. A program that only runs activities has no
 `cli` or `mapper`. `cargo doc --open` in `sdk/rust` shows the whole API.
 
+### Keep a lookup out of the execution ledger
+
+The Node-free resident allows durable execution by default. For a transient
+lookup, declare `"lookup": { "durable": false }` under `activities` in the
+embedded manifest.
+
+An [immediate MCP tool](#serve-local-mcp-tools) can still call `lookup`.
+The resident rejects workflow steps that reference it when validating the
+manifest. It refuses both `wharfie run --activity lookup` and `wharfie submit
+--activity lookup` before opening the ledger or recording a name or input.
+Omit `durable` or set it to `true` to allow both paths.
+
+This is a retention policy for new requests to that activity ID. It doesn't
+erase earlier history, control the handler's own writes or restrict what an
+operator can do. Command-line arguments can still appear in shell history.
+
 ## Write application state
 
 The Node-free resident can commit a value once per key in the application's
