@@ -21,12 +21,19 @@ import {
 } from '../lib/db/tables/ledger-service-lifecycle.js';
 import { createLocalApplicationActivation } from '../lib/db/tables/local-application-activation.js';
 import { inspectScheduleHandoff } from '../lib/db/tables/local-schedule-handoff.js';
+import { readManualRequestId } from '../lib/db/tables/run-now-index.js';
 import { createScheduleControl } from '../lib/db/tables/schedule-control.js';
+import {
+  RUN_NOW_ACTOR_KIND,
+  readRunNowRequest,
+} from '../lib/db/tables/schedule-run-now.js';
 import { hasSameCanonicalJson } from '../lib/ledger/execution-ledger-contract.js';
 import {
   localPause,
   selectedLocalRevision,
 } from '../lib/ledger/local-admission.js';
+import { createRunNowRunId } from '../lib/ledger/run-now.js';
+import { createScheduleOccurrenceId } from '../lib/ledger/schedule-occurrence.js';
 import { createLocalExecutionPayloadStore } from '../lib/payload-store/local.js';
 import {
   assertSettledApplicationStateHistory,
@@ -86,7 +93,7 @@ export function checkPayloadFile(file, stats) {
  * Never release, adopt, repair a transition or reopen admissions here.
  * @param {Control} context - Cold control database.
  * @param {CheckpointIdentity} identity - Invoking executable.
- * @returns {Promise<{authority: Authority, rollbackArtifactId: string | null}>} - Last released authority and the other executable a managed service needs.
+ * @returns {Promise<{authority: Authority, rollbackArtifactId: string | null, pausedSchedules: Map<string, Readonly<Record<string, any>>>}>} - Last released authority, rollback executable and verified paused cursors.
  */
 async function stoppedAuthority(context, identity) {
   const { appId, revisionId, artifactId } = identity;
@@ -120,6 +127,8 @@ async function stoppedAuthority(context, identity) {
   if (pause && Object.hasOwn(pause, 'drain')) {
     throw new CheckpointRefusal('Finish the service drain before backup.');
   }
+  /** @type {Map<string, Readonly<Record<string, any>>>} */
+  const pausedSchedules = new Map();
   if (pause) {
     // The previous inventory, including its login receipts, must survive
     // intact. No candidate calendar or reset is being approved here.
@@ -135,6 +144,7 @@ async function stoppedAuthority(context, identity) {
       if (!current || !hasSameCanonicalJson(current, expected)) {
         throw new CheckpointRefusal('Cannot verify the paused schedule.');
       }
+      pausedSchedules.set(scheduleId, current);
     }
   }
   const selected = pause?.revisionId ?? selectedLocalRevision(barrier);
@@ -158,6 +168,7 @@ async function stoppedAuthority(context, identity) {
   return {
     authority,
     rollbackArtifactId: activation?.rollbackCandidate?.artifactId ?? null,
+    pausedSchedules,
   };
 }
 
@@ -243,10 +254,8 @@ export async function verifyColdHistory(layout, identity, hasState) {
   });
   try {
     const context = { db, tableName: layout.executionLedgerTable };
-    const { authority, rollbackArtifactId } = await stoppedAuthority(
-      context,
-      identity,
-    );
+    const { authority, rollbackArtifactId, pausedSchedules } =
+      await stoppedAuthority(context, identity);
     const storeId = await checkState(context, layout, authority, hasState);
     const ledger = createExecutionLedger({
       ...context,
@@ -285,6 +294,9 @@ export async function verifyColdHistory(layout, identity, hasState) {
         );
       }
     }
+    /** @type {Set<string>} */
+    const discoveredSchedules = new Set();
+    const manualSchedules = new Set();
     const history = await inventoryApplicationStateHistory({
       appId,
       ledger: {
@@ -292,6 +304,34 @@ export async function verifyColdHistory(layout, identity, hasState) {
         async rebuildRun(runId) {
           const view = await ledger.rebuildRun(runId);
           if (!view) return null;
+          if (typeof view.run.trigger?.cause?.scheduleId === 'string') {
+            discoveredSchedules.add(view.run.trigger.cause.scheduleId);
+          } else if (view.events[0]?.actor?.kind === RUN_NOW_ACTOR_KIND) {
+            // A manual run has no calendar cause, even after a minute joins.
+            // Its immutable creation event and request must agree offline.
+            try {
+              const id = await readManualRequestId(context, appId, runId);
+              const origin = await readRunNowRequest(context, appId, id);
+              if (
+                !origin ||
+                origin.decision !== 'created' ||
+                origin.originId !== id ||
+                origin.runId !== runId ||
+                origin.definitionId !== view.events[0].actor.id ||
+                origin.revisionId !== view.run.revisionId ||
+                origin.workflowId !== view.run.trigger.workflowId ||
+                origin.createdAt !== view.run.createdAt
+              ) {
+                throw new Error('Inconsistent manual schedule origin.');
+              }
+              manualSchedules.add(origin.scheduleId);
+            } catch {
+              refusal = new CheckpointRefusal(
+                'Cannot verify run-now request record.',
+              );
+              throw refusal;
+            }
+          }
           if (
             [RunStatus.RUNNING, RunStatus.BLOCKED].includes(view.run.status) &&
             view.run.revisionId !== revisionId
@@ -339,6 +379,79 @@ export async function verifyColdHistory(layout, identity, hasState) {
       );
     }
     assertSettledApplicationStateHistory(history);
+    const scheduleIds = new Set([
+      ...pausedSchedules.keys(),
+      ...discoveredSchedules,
+      ...manualSchedules,
+    ]);
+    if (scheduleIds.size > 0) {
+      const schedules = createScheduleControl(context);
+      for (const scheduleId of scheduleIds) {
+        const pausedCursor = pausedSchedules.get(scheduleId);
+        try {
+          const current =
+            pausedCursor ?? (await schedules.getCursor({ appId, scheduleId }));
+          if (!current) {
+            if (manualSchedules.has(scheduleId))
+              throw new Error('Missing run-now cursor.');
+            continue;
+          }
+          const hold = await schedules.getRunNowHold(current);
+          if (hold) {
+            const origin = await readRunNowRequest(
+              context,
+              appId,
+              hold.requestId,
+            );
+            const run = await ledger.getRun(
+              createRunNowRunId(appId, hold.requestId),
+            );
+            if (
+              !origin ||
+              !run ||
+              run.appId !== appId ||
+              run.revisionId !== current.revisionId ||
+              run.trigger?.kind !== 'workflow' ||
+              run.trigger.workflowId !== origin.workflowId ||
+              run.trigger.cause !== undefined
+            ) {
+              throw new Error('Cannot verify held run-now run.');
+            }
+          } else if (current.horizon > current.activationBoundary) {
+            const atBoundary = await schedules.getOccurrence({
+              occurrenceId: createScheduleOccurrenceId({
+                appId,
+                scheduleId,
+                scheduledAt: current.activationBoundary,
+              }),
+            });
+            if (
+              atBoundary?.runNowId &&
+              atBoundary.definitionId === current.definitionId
+            ) {
+              const run = await ledger.getRun(atBoundary.runId);
+              if (
+                !run ||
+                run.appId !== appId ||
+                run.revisionId !== current.revisionId ||
+                run.trigger?.kind !== 'workflow' ||
+                run.trigger.workflowId !== atBoundary.workflowId ||
+                run.trigger.planId !== atBoundary.planId ||
+                run.trigger.cause !== undefined
+              ) {
+                throw new Error('Cannot verify joined schedule run.');
+              }
+            }
+          }
+        } catch {
+          throw new CheckpointRefusal(
+            pausedCursor
+              ? 'Cannot verify the paused schedule.'
+              : 'Cannot verify retained schedule state.',
+          );
+        }
+      }
+    }
     return {
       rollbackArtifactId,
       payloadStoreId,

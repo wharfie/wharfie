@@ -173,6 +173,7 @@ import {
   reconcilePreparedScheduleWorkflowAdmission,
   resolvePreparedScheduleWorkflowAdmission,
 } from './schedule-control.js';
+import { prepareRunNowStart, readRunNowRequest } from './schedule-run-now.js';
 
 export {
   AttemptStatus,
@@ -13661,7 +13662,7 @@ export function createExecutionLedger({
   /**
    * Create the first persisted continuation of one static workflow, headed by
    * an activity, timer, or signal wait.
-   * @param {{runId: string, appId: string, revisionId: string, workflowId: string, definition: Record<string, any>, input?: any, callerMetadata?: Record<string, any>, cause?: Record<string, any>, scheduleAdmission?: unknown, transitionId: string, actor?: {kind: string, id: string}, observedAt?: number}} options - Immutable workflow start.
+   * @param {{runId: string, appId: string, revisionId: string, workflowId: string, definition: Record<string, any>, input?: any, callerMetadata?: Record<string, any>, cause?: Record<string, any>, scheduleAdmission?: unknown, runNow?: Record<string, any>, transitionId: string, actor?: {kind: string, id: string}, observedAt?: number}} options - Immutable workflow start.
    * @returns {Promise<Record<string, any>>} - Created or exactly deduplicated workflow.
    */
   async function createWorkflowRun(options) {
@@ -13690,6 +13691,7 @@ export function createExecutionLedger({
         'input',
         'callerMetadata',
         'cause',
+        'runNow',
         'transitionId',
         'actor',
         'observedAt',
@@ -13776,6 +13778,16 @@ export function createExecutionLedger({
         'createWorkflowRun cause and scheduleAdmission must be provided together.',
       );
     }
+    // This creation actor identifies off-calendar work in verified history.
+    // Ordinary workflow starts must never be able to claim schedule credit.
+    if (
+      actor.kind === 'resident-run-now' &&
+      (cause || !Object.hasOwn(value, 'runNow'))
+    ) {
+      throw new TypeError(
+        'The resident-run-now actor requires a manual schedule admission.',
+      );
+    }
     const observedAt = normalizeObservedAt(
       Object.prototype.hasOwnProperty.call(value, 'observedAt')
         ? value.observedAt
@@ -13788,6 +13800,34 @@ export function createExecutionLedger({
       actor,
       ...(cause === undefined ? {} : { cause }),
     };
+    const verifyManualRunNowRequest = async () => {
+      if (!Object.hasOwn(value, 'runNow') || cause) return;
+      const requestId = value.runNow?.requestId;
+      const scheduleId = value.runNow?.cursor?.scheduleId;
+      const retained =
+        typeof requestId === 'string'
+          ? await readRunNowRequest(
+              { db, tableName: resolvedTableName },
+              appId,
+              requestId,
+            )
+          : null;
+      if (
+        !retained ||
+        retained.decision !== 'created' ||
+        retained.originId !== requestId ||
+        retained.runId !== runId ||
+        retained.scheduleId !== scheduleId ||
+        retained.revisionId !== revisionId ||
+        retained.definitionId !== actor.id ||
+        retained.workflowId !== workflowId
+      ) {
+        throw new ExecutionLedgerProjectionError(
+          runId,
+          'run-now workflow run exists without its request record',
+        );
+      }
+    };
 
     const existing = await readVerifiedRun(runId);
     if (existing) {
@@ -13795,6 +13835,7 @@ export function createExecutionLedger({
       if (!creation || !existing.workflowCursor) {
         throw new ExecutionLedgerRunConflictError(runId);
       }
+      await verifyManualRunNowRequest();
       if (cause) {
         const scheduleReconciliation =
           await reconcilePreparedScheduleWorkflowAdmission(
@@ -14014,11 +14055,32 @@ export function createExecutionLedger({
         'scheduled workflow occurrence exists without its workflow run',
       );
     }
+    // The request that asked for this run commits with it or not at all.
+    const runNowStart = Object.hasOwn(value, 'runNow')
+      ? prepareRunNowStart(value.runNow, {
+          appId,
+          revisionId,
+          workflowId,
+          planId: materialized.planId,
+          runId,
+          actor,
+          cause,
+          startPayload,
+          observedAt,
+          coordinatorAuthority: resolvedCoordinatorAuthority,
+        })
+      : undefined;
     const scheduleMutation =
-      resolvedScheduleMutation?.mode === 'create'
+      resolvedScheduleMutation?.mode === 'create' || runNowStart
         ? {
-            conditionChecks: [...resolvedScheduleMutation.conditionChecks],
-            putRequests: [...resolvedScheduleMutation.putRequests],
+            conditionChecks: [
+              ...(resolvedScheduleMutation?.conditionChecks ?? []),
+              ...(runNowStart?.conditionChecks ?? []),
+            ],
+            putRequests: [
+              ...(resolvedScheduleMutation?.putRequests ?? []),
+              ...(runNowStart?.putRequests ?? []),
+            ],
           }
         : undefined;
     const admissionCoordinatorAuthority = cause
@@ -14104,6 +14166,7 @@ export function createExecutionLedger({
               scheduleReconciliation.occurrence,
             );
           }
+          await verifyManualRunNowRequest();
           const racedRequestDigest = createWorkflowRunRequestDigest({
             runId,
             activation: workflowCreationActivationDigest(racedCreation),
