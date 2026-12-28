@@ -1,5 +1,5 @@
 //! CLI dispatch for operational safety commands: `status`, `list`, `doctor`,
-//! `admission`, `backup`, and `restore`.
+//! `prune`, `admission`, `backup`, and `restore`.
 use crate::{
     backup,
     host::Host,
@@ -57,6 +57,17 @@ pub(crate) fn try_dispatch(
             let query = parse_list(rest)?;
             let page = ledger::inspect::list_runs(root, &identity, &query)?;
             println!("{page}");
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        "prune" => {
+            let (age, dry_run) = parse_prune(rest)?;
+            let mut db = if dry_run {
+                Ledger::read_only(root)?
+            } else {
+                Ledger::open(root, false)?
+            };
+            let report = db.prune(now_ms()?.saturating_sub(age), dry_run)?;
+            println!("{report}");
             Ok(Some(ExitCode::SUCCESS))
         }
         "doctor" => {
@@ -151,6 +162,61 @@ fn parse_list(args: &[String]) -> Result<ListQuery> {
         }
     }
     Ok(query)
+}
+
+fn parse_prune(args: &[String]) -> Result<(u64, bool)> {
+    let (mut age, mut dry_run, mut json) = (None, false, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--older-than" if age.is_none() => {
+                age = args
+                    .next()
+                    .and_then(|s| s.strip_suffix('d'))
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&days| days > 0)
+                    .and_then(|days| days.checked_mul(86_400_000));
+                ensure!(
+                    age.is_some(),
+                    "expected positive whole days, e.g. --older-than 30d"
+                );
+            }
+            "--dry-run" if !dry_run => dry_run = true,
+            "--json" if !json => json = true,
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok((age.context("missing --older-than")?, dry_run))
+}
+
+#[test]
+fn prune_requires_one_explicit_positive_age() {
+    let parse = |args: &str| {
+        parse_prune(
+            &args
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        parse("--dry-run --older-than 30d --json").unwrap(),
+        (2_592_000_000, true)
+    );
+    for invalid in [
+        "",
+        "--older-than",
+        "--older-than 0d",
+        "--older-than 24h",
+        "--older-than -1d",
+        "--older-than 1d --older-than 2d",
+        "--older-than 1d --dry-run --dry-run",
+        "--older-than 1d --json --json",
+        "--older-than 18446744073709551615d",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
 }
 
 fn parse_doctor(args: &[String]) -> Result<bool> {

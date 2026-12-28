@@ -37,6 +37,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie output --name NAME
 <app> wharfie status [--json]
 <app> wharfie list [--limit N] [--cursor TOKEN] [--status STATUS] [--revision REV] [--json]
+<app> wharfie prune --older-than 30d [--dry-run] [--json]
 <app> wharfie doctor [--require-worker] [--json]
 <app> wharfie admission status [--json]
 <app> wharfie admission pause --if-version VERSION [--json]

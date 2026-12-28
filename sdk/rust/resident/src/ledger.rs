@@ -6,6 +6,7 @@ pub(crate) mod inspect;
 pub(crate) mod jobs;
 pub(crate) mod logs;
 pub(crate) mod mcp;
+mod prune;
 mod queue;
 mod reconcile;
 mod retire;
@@ -949,7 +950,7 @@ pub(crate) fn check_schema_version(db: &Connection) -> Result<()> {
         version == 4,
         "incompatible store: use its original executable or a fresh WHARFIE_DATA_ROOT"
     );
-    Ok(())
+    prune::verify_guard(db)
 }
 
 fn check_store(db: &Connection, expected: &Identity, require_revision: bool) -> Result<()> {

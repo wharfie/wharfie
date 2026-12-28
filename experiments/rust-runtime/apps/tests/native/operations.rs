@@ -108,6 +108,53 @@ fn db_user_version(root: &Path) -> Result<i64> {
 }
 
 #[test]
+fn prune_previews_then_removes_an_old_revision_without_reopening_its_name() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let v1 = Bin::new(&app, TYPED);
+    let v2 = Bin::new(&app, TYPED_V2);
+    let preview = ["prune", "--dry-run", "--older-than", "30d", "--json"];
+    let apply = ["prune", "--older-than", "30d"];
+    v1.refused(&preview)?;
+    assert!(!app.path("rust-demo").exists());
+    let request = [
+        "run",
+        "--name",
+        "old",
+        "--workflow",
+        "fixed",
+        "--input",
+        "null",
+    ];
+    let first = v1.call(&request)?;
+    assert_eq!(v1.call(&preview)?["eligible"], 0);
+    rusqlite::Connection::open(app.path("rust-demo/app-typed-workflows.sqlite3"))?
+        .execute("UPDATE events SET observed_ms=1 WHERE name='old'", [])?;
+    v1.call(&["admission", "pause", "--if-version", "0"])?;
+    v2.call(&[
+        "admission",
+        "handoff",
+        "--from-revision",
+        first["revisionId"].as_str().context("missing revision")?,
+        "--if-version",
+        "1",
+    ])?;
+    v1.refused(&apply)?;
+    let plan = v2.call(&preview)?;
+    assert_eq!(plan["names"], json!(["old"]));
+    assert_eq!(plan["removed"], 0);
+    assert_eq!(
+        v2.call(&["output", "--name", "old"])?["output"],
+        first["output"]
+    );
+    assert_eq!(v2.call(&apply)?["removed"], 1);
+    assert_eq!(v2.call(&apply)?["removed"], 0);
+    v2.refused(&["inspect", "--name", "old"])?;
+    let (_, error) = v2.refused(&request)?;
+    assert!(error.contains("pruned"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn quiescent_upgrade_and_rollback_across_two_binaries_fences_old_writers_and_preserves_history()
 -> Result<()> {
     let app = Sandbox::new(TYPED)?;

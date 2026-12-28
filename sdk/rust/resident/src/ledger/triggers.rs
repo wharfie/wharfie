@@ -1193,6 +1193,91 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_trigger_progress_through_restore_handoff_and_rollback() -> Result<()> {
+        let mut schedules = refresh("0 * * * *");
+        schedules["refresh"]["workflow"] = json!("work");
+        let app = application(schedules)?;
+        let root = tempfile::tempdir()?;
+        let mut worker = Worker::login(root.path(), &app, START, "first")?;
+        let finish = |worker: &mut Worker, now| -> Result<()> {
+            let mut session = worker.claim()?;
+            let event = Event::Completed {
+                result: json!(42),
+                logs: vec![],
+            };
+            worker.db.commit(&mut session, event, now)
+        };
+        finish(&mut worker, START)?;
+        drop(worker);
+        let mut worker = Worker::login(root.path(), &app, ONE, "second")?;
+        finish(&mut worker, ONE)?;
+        for now in [ONE + HOUR, ONE + 2 * HOUR] {
+            worker.at(now)?;
+            finish(&mut worker, now)?;
+        }
+        let hook = ids::webhook_delivery("hook", "delivery");
+        let deliver = |worker: &mut Worker| {
+            let request = app.prepare(&hook, Start::Workflow("work".into(), json!(1)))?;
+            worker.db.deliver(worker.epoch, "hook", &hook, request, ONE)
+        };
+        assert!(matches!(deliver(&mut worker)?, Delivered::Started(_)));
+        finish(&mut worker, ONE)?;
+        let mut db = worker.stop()?;
+        let status = db.trigger_status()?;
+        let old = ids::occurrence("effects", "refresh", ONE + HOUR);
+        let report = db.prune(ONE + 3 * HOUR, false)?;
+        assert_eq!(report["names"], json!([old]));
+        assert_eq!(db.trigger_status()?, status);
+        assert_eq!(logins(&db)?, [only(START), catch_up(ONE)]);
+        assert!(Ledger::inspect(root.path(), &old).is_err());
+        db.pause_admission(0)?;
+        let archive = tempfile::tempdir()?;
+        let file = archive.path().join("store");
+        let restored = archive.path().join("restored");
+        let id = app.identity();
+        let receipt = crate::backup::backup(root.path(), &file, &id, &[], true, true)?;
+        crate::backup::restore(
+            &restored,
+            &file,
+            receipt["manifestSha256"].as_str().unwrap(),
+            &id,
+            &[],
+            true,
+        )?;
+        let next = Identity {
+            revision_id: "v2".into(),
+            ..id
+        };
+        let mut candidate = Ledger::open_with_identity(&restored, false, next, false)?;
+        candidate.handoff_revision("revision", 1, &app.0.triggers("v2")?.schedules, &[])?;
+        candidate.pause_admission(2)?;
+        let mut db = Ledger::open_for_handoff(&restored)?;
+        db.handoff_revision("v2", 3, &app.triggers()?.schedules, &[])?;
+        // A v4 binary that predates prune just tries the insert directly.
+        let error =
+            db.0.execute("INSERT INTO runs VALUES (?1,'{}')", [&old])
+                .unwrap_err();
+        assert!(error.to_string().contains("pruned"), "{error}");
+        let mut worker = Worker::login(&restored, &app, ONE + 2 * HOUR, "first")?;
+        assert!(matches!(deliver(&mut worker)?, Delivered::Started(_)));
+        let changed = app.prepare(&hook, Start::Workflow("work".into(), json!(2)))?;
+        assert!(matches!(
+            worker
+                .db
+                .deliver(worker.epoch, "hook", &hook, changed, ONE)?,
+            Delivered::Conflict
+        ));
+        // Each handoff makes the last decided minute the new boundary.
+        let mut status = status;
+        status["schedules"][0]["activationBoundary"] = json!(ONE + 2 * HOUR);
+        assert_eq!(worker.db.trigger_status()?, status);
+        assert_eq!(runs(&worker.db)?, 4);
+        worker.at(ONE + 3 * HOUR)?;
+        assert_eq!(runs(&worker.db)?, 5);
+        Ok(())
+    }
+
+    #[test]
     fn a_login_starts_one_run_whatever_restarts_or_replaces_the_worker() -> Result<()> {
         let app = application(refresh("0 * * * *"))?;
         let root = tempfile::tempdir()?;

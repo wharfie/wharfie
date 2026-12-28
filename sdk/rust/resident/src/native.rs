@@ -9,6 +9,7 @@ pub(crate) mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod program;
+pub(crate) mod prune;
 mod triggers;
 mod watch;
 
