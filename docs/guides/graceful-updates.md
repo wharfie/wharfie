@@ -1,8 +1,7 @@
 # Upgrade an installed service under load
 
-`--drain` is in the development checkout, not the published v0.0.17 preview.
-A v0.0.17 service can't drain, so its first update has to run without the flag
-while it's idle. No repository test covers that upgrade yet.
+v0.0.19 includes `--drain`. v0.0.17 can't drain and an in-place upgrade
+from it is unverified. Start with a fresh data root or new deployment.
 
 Use two packaged releases of the same app, both built with managed drain
 support. Keep both executables. On the Linux systemd user host use the same
@@ -20,9 +19,9 @@ use the original deployment journal root and exact deployment instance.
 
 For a remote drain the controller first reads A's selection and admission
 generation from the pinned guest. If A lacks generation support, this fails
-before the controller records intent. Update once without `--drain` when A
-is idle. If A explicitly rejects the pause (`source-rejected-drain`), A stays
-selected. The controller clears the request only after it verifies A's
+before the controller records intent. If A explicitly rejects the pause
+(`source-rejected-drain`), A stays selected. The controller clears the
+request only after it verifies A's
 health and the guest's retirement of that exact request.
 
 Without `--drain`, an ordinary busy update refuses the switch. A refused

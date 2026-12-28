@@ -2,15 +2,20 @@
 
 Build a CLI, share its executable, and leave a durable workflow running on an
 existing Linux server after you disconnect. This guide uses the published
-**v0.0.17** preview and its included `steady-file` example: two file checks
-separated by a one-minute durable timer. It is an evaluation release; the
-[release evidence below](#release-evidence) identifies what remains unproven.
+**v0.0.19** preview and its included `steady-file` example: two file checks
+separated by a one-minute durable timer.
+
+**Use a fresh data root or a new deployment.** v0.0.19 had
+[hosted checks only](#release-evidence): no live AWS or Hetzner checks,
+operational soak or in-place upgrade from v0.0.17. For this walkthrough,
+use a fresh recipient account with no previous `steady-file-demo` service
+or data, and keep its default data root throughout.
 
 ## Before you start
 
 | Role            | Requirements                                                                                                                                                                                                                                         |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Author/builder  | A Linux x64 glibc builder with a POSIX shell for this tested recipe, Node 24.13.1, npm 11.12.0, internet access for package/build downloads, and native build tools if npm needs to compile dependencies. The package supports Node `>=24.13.1 <25`. |
+| Author/builder  | A Linux x64 glibc builder with a POSIX shell, Node 24.13.1, npm 11.12.0, internet access for package/build downloads, and native build tools if npm needs to compile dependencies. The package supports Node `>=24.13.1 <25`.                        |
 | Recipient       | A Linux x64 glibc machine for the target below. The executable includes Node; the recipient needs neither Node/npm nor the author's checkout or `node_modules`.                                                                                      |
 | Persistent host | A non-root Linux account with a working systemd user manager and a retained writable home directory. An administrator must enable lingering for that account to keep the service running after logout.                                               |
 
@@ -27,15 +32,15 @@ supported recipient architecture; these commands select Linux x64 glibc.
 
 ## Obtain the published preview
 
-Use [v0.0.17](https://github.com/wharfie/wharfie/releases/tag/v0.0.17), whose
+Use [v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19), whose
 manifest source commit is
-[`ea93520d91d9020d8a192fd1fa0fa5779d6e02ad`](https://github.com/wharfie/wharfie/commit/ea93520d91d9020d8a192fd1fa0fa5779d6e02ad).
+[`f1c396428850b2c00190f431dba2e8acb0d7d942`](https://github.com/wharfie/wharfie/commit/f1c396428850b2c00190f431dba2e8acb0d7d942).
 Download these four files into one new directory:
 
-- [Core package: wharfie-wharfie-0.0.17.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.17/wharfie-wharfie-0.0.17.tgz)
-- [Matching AWS companion: wharfie-aws-0.0.17.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.17/wharfie-aws-0.0.17.tgz)
-- [preview-release.json](https://github.com/wharfie/wharfie/releases/download/v0.0.17/preview-release.json)
-- [SHA256SUMS](https://github.com/wharfie/wharfie/releases/download/v0.0.17/SHA256SUMS)
+- [Core package: wharfie-wharfie-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-wharfie-0.0.19.tgz)
+- [Matching AWS companion: wharfie-aws-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-aws-0.0.19.tgz)
+- [preview-release.json](https://github.com/wharfie/wharfie/releases/download/v0.0.19/preview-release.json)
+- [SHA256SUMS](https://github.com/wharfie/wharfie/releases/download/v0.0.19/SHA256SUMS)
 
 In that download directory, verify the files:
 
@@ -46,12 +51,12 @@ sha256sum --ignore-missing --check SHA256SUMS
 On macOS, use `shasum -a 256 --ignore-missing --check SHA256SUMS`. Check that
 both tarballs and `preview-release.json` report `OK`; `--ignore-missing`
 permits the standalone Wharfie download files to be absent. Confirm the
-manifest says version `0.0.17`, tag `v0.0.17`, and the source commit above.
+manifest says version `0.0.19`, tag `v0.0.19`, and the source commit above.
 The [release guide](preview-release.md) explains provenance verification.
 
-The core is also published on npm at the exact version and the `preview`
-channel. This recipe uses the verified tarballs to keep one matching handoff.
-The AWS companion is distributed with the GitHub release, and must match core
+The core is also on npm as `@wharfie/wharfie@0.0.19` (`preview`, not `latest`).
+This recipe uses the verified tarballs to keep one matching handoff.
+The AWS companion is a GitHub release download only and must match core
 exactly. It is required when building AWS support into the executable; placing
 it beside an already packaged app cannot add that support.
 
@@ -65,8 +70,8 @@ mkdir wharfie-preview-demo
 cd wharfie-preview-demo
 npm init -y
 npm install --save-dev \
-  /absolute/handoff/wharfie-wharfie-0.0.17.tgz \
-  /absolute/handoff/wharfie-aws-0.0.17.tgz
+  /absolute/handoff/wharfie-wharfie-0.0.19.tgz \
+  /absolute/handoff/wharfie-aws-0.0.19.tgz
 cp -R node_modules/@wharfie/wharfie/examples/steady-file ./app
 printf 'Wharfie preview recipient input.\n' > input.txt
 node ./app/local.js ./input.txt
@@ -180,54 +185,15 @@ supported automatic recovery path.
 
 ## Known issue: operator commands while the service writes
 
-**Recorded 2026-11-24; affects v0.0.17 and earlier previews.** Each
-operator command, such as `wharfie inspect`, `list`, `output`, `start`, or
-`service status`, briefly opens and closes the application's local store on
-the host. `deployment exec` runs those same commands on a cloud host. If the
-resident service is writing at that moment, you may see either of these:
+**Historical: v0.0.17 and earlier previews.** Opening and closing a live
+LMDB store from another process could cause stale reads or a resident exit.
+See the [v0.0.17 workarounds](https://github.com/wharfie/wharfie/blob/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes).
 
-- A briefly stale result. A command can miss the most recent committed step.
-  Running it again a second later shows it. In Wharfie's testing, the
-  missing step always reappeared within a second.
-- Rarely, the resident service exits with an error that mentions
-  `MDB_PROBLEM` or "No transaction to renew". A command such as `start` can
-  fail with the same error.
-
-In stress tests that opened and closed the store read-only every 5
-milliseconds next to a process that wrote continuously, the writer exited in
-four of six two-to-three-minute runs. At intervals from 50 milliseconds to one second, only
-stale results appeared. The 48-hour release soak opens the store this way about
-60 to 130 times every fifteen minutes on each provider, and its resident ran
-without a restart for the whole soak.
-
-What to do:
-
-- Do not poll in a tight loop. Run `inspect` by hand, or wait a few seconds
-  between calls. If a result looks one step behind, run it again.
-- If `start` fails, check `wharfie list` before submitting again, so you do not
-  start a second run.
-- The systemd user service restarts after a failure, about five seconds later.
-  Check it with `wharfie service status --json`, or `deployment status` for a
-  cloud host. If it does not return to health, or reports that the previous
-  coordinator is still active, follow the coordinator recovery for a
-  [local resident](../../src/cli/README.md#recover-a-local-coordinator)
-  or a [cloud deployment](remote-recovery.md). Do not delete the data
-  directory.
-- Report it through the
-  [preview feedback form](https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml)
-  with the bounded diagnostic.
-
-The issue comes from LMDB, the store's database, when one process opens and
-closes a store that another process writes
-([lmdb-js #370](https://github.com/kriszyp/lmdb-js/issues/370)). It is not new
-in v0.0.17. It is tracked in
-[issue #183](https://github.com/wharfie/wharfie/issues/183). It is fixed on
-`master` by [PR #181](https://github.com/wharfie/wharfie/pull/181) and
-[PR #182](https://github.com/wharfie/wharfie/pull/182), which send operator
-reads through the running service and keep each store open in one process at
-a time. The v0.0.18 tag includes the fix, but [publication stopped at the
-consumer audit](development-validation.md#production-dependency-audit).
-The published v0.0.17 preview still needs the workarounds above.
+v0.0.19 includes the fix for [#183](https://github.com/wharfie/wharfie/issues/183):
+[PR #181](https://github.com/wharfie/wharfie/pull/181) routes operator reads
+through the running service and [PR #182](https://github.com/wharfie/wharfie/pull/182)
+keeps each local store open in one process at a time. Installing a new
+builder doesn't change an existing executable.
 
 ## Remove the service and its data
 
@@ -281,12 +247,14 @@ durable workflow, the application arguments after `--` are
 `wharfie start --json -- /etc/hostname`. Use the same `deployment exec` wrapper
 for the `wharfie list`, `inspect`, and `output` commands above after reconnecting.
 `deployment exec` runs application/operator commands, not an arbitrary shell.
-When finished, use the reference's `deployment destroy` with the exact instance
-ID and retained controller data root, then independently confirm that the
-provider resources are absent. Destroy removes the provisioned host and its
-root-disk data; it does not preserve workflow state. Controllers built from
-this checkout require [explicit confirmation](cli-reference.md#confirm-cloud-data-loss)
-for that host's incarnation. The published v0.0.17 preview lacks this guard.
+
+**Destroy permanently removes the host and its root-disk data.** In v0.0.19,
+check `journal.incarnationId` in `deployment status --json` and pass that value
+to `deployment destroy --confirm-data-loss` together with the original
+`--deployment-instance` and `--data-root`. The deployment instance ID alone
+cannot confirm deletion ([#128](https://github.com/wharfie/wharfie/issues/128)).
+Follow the [confirmation and retry instructions](cli-reference.md#confirm-cloud-data-loss)
+and independently verify that the owned provider resources are gone.
 
 ## Completion worksheet
 
@@ -296,7 +264,7 @@ is the one-minute durable timer.
 
 | Record                                                                   | Your result                                           |
 | ------------------------------------------------------------------------ | ----------------------------------------------------- |
-| Wharfie version/source                                                   | `0.0.17` / `ea93520d91d9020d8a192fd1fa0fa5779d6e02ad` |
+| Wharfie version/source                                                   | `0.0.19` / `f1c396428850b2c00190f431dba2e8acb0d7d942` |
 | Builder OS/architecture, Node/npm; recipient OS/architecture             |                                                       |
 | Route: existing server, AWS, or Hetzner                                  |                                                       |
 | Setup/install time; package time; ordinary CLI time                      |                                                       |
@@ -315,8 +283,16 @@ acceptance evidence.
 
 ## Release evidence
 
-Release evidence recorded 2026-11-24; [publication status](../../ROADMAP.md#release-state)
-updated 2026-12-24.
+**v0.0.19 — hosted checks only.** See the [release workflow run](https://github.com/wharfie/wharfie/actions/runs/52350638009)
+for the registry, draft recipient and public download jobs. The full service
+check uses a disposable Linux account; the anonymous check only verifies
+downloads and runs the standalone CLI. Neither exercises live AWS or Hetzner.
+There was no operational soak or in-place upgrade from v0.0.17.
+
+**v0.0.18 — tagged, never published.** Publication stopped at the
+[consumer audit](development-validation.md#production-dependency-audit).
+
+### Historical evidence: v0.0.17 (2026-11-24)
 
 | Version or check                                                                          | Evidence and limit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -339,8 +315,8 @@ checkout's `package.json` version.
 
 ```bash
 node scripts/verify-preview-recipient.js \
-  --tag v0.0.17 \
-  --expected-commit ea93520d91d9020d8a192fd1fa0fa5779d6e02ad \
+  --tag v0.0.19 \
+  --expected-commit f1c396428850b2c00190f431dba2e8acb0d7d942 \
   --download-only --report /absolute/new/public-recipient.json
 ```
 

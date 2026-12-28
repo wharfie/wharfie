@@ -1,6 +1,6 @@
 # Wharfie Application Structure Guide
 
-This guide follows the development checkout. The published v0.0.17 preview
+Use the [v0.0.19 builder](installation.md). The older v0.0.17 preview
 rejects `mcp`, `webhooks`, `workloads`, `uncertainty`, `timeoutMs`, `timeZone`,
 `runAtLogin` and `overlap: 'coalesce'` in a manifest, and doesn't provide
 `runtime.helpers`.

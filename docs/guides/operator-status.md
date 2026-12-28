@@ -1,7 +1,7 @@
 # Check an application's status
 
-`status` and `doctor` are in the development checkout, not the published
-v0.0.17 preview. With v0.0.17, use `service status` and `inspect`.
+v0.0.19 includes `status` and `doctor`. With v0.0.17, use `service status`
+and `inspect`.
 
 Run `status` as the storage owner, using the same local LMDB configuration
 as the worker. The packaged command reads the embedded application and uses

@@ -24,8 +24,8 @@ npm install
 npm run demo -- Ada
 ```
 
-That published-package journey remains release acceptance work until the
-preview exists.
+The [quickstart](https://github.com/wharfie/wharfie/blob/master/docs/guides/quickstart.md) shows how to copy the matching
+starter from the release tag instead.
 
 ## Local MCP tools
 

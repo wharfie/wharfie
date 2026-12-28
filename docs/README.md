@@ -9,11 +9,11 @@ through a durable timer, reconnect, and cleanup. Use an existing Linux server
 first, or follow its optional AWS and Hetzner routes.
 
 The published preview is
-[v0.0.17](https://github.com/wharfie/wharfie/releases/tag/v0.0.17), built from
-[`ea93520d91d9020d8a192fd1fa0fa5779d6e02ad`](https://github.com/wharfie/wharfie/commit/ea93520d91d9020d8a192fd1fa0fa5779d6e02ad).
-The guide pins the matching downloads and checksums. npm's `preview` channel is
-separate from `latest`. The [v0.0.18 candidate](../ROADMAP.md#release-state)
-was never published. Use the exact version or source commit when reporting results.
+[v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19), built from
+[`f1c396428850b2c00190f431dba2e8acb0d7d942`](https://github.com/wharfie/wharfie/commit/f1c396428850b2c00190f431dba2e8acb0d7d942).
+Install `@wharfie/wharfie@0.0.19` from npm (`preview`, not `latest`).
+The matching AWS companion is a GitHub release download only.
+[v0.0.18](../ROADMAP.md#release-state) was tagged but never published.
 
 ## Find the right guide
 
@@ -28,9 +28,8 @@ was never published. Use the exact version or source commit when reporting resul
 | Look up source and packaged commands (development) | [CLI and runtime reference](guides/cli-reference.md)                                            |
 | Share what worked or where you got stuck           | [Preview feedback](https://github.com/wharfie/wharfie/issues/new?template=preview-feedback.yml) |
 
-These guides follow the development checkout, so some describe commands that
-v0.0.17 doesn't have. For the published preview, use the
-[guides reviewed for v0.0.17](https://github.com/wharfie/wharfie/tree/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides).
+These guides follow the development checkout. For a v0.0.17 executable, use
+the [historical v0.0.17 guides](https://github.com/wharfie/wharfie/tree/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides).
 
 ## Preview boundaries
 
@@ -47,21 +46,18 @@ application's data and, for cloud deployments, the controller's deployment
 journal and SSH authority. Destroying a cloud host removes its root-disk data.
 This preview does not provide automatic recovery from loss of that disk.
 
-Published-download and recipient acceptance passed for v0.0.17, and so did a
-48-hour operational soak on AWS and Hetzner. Unfamiliar-tester acceptance is
-still pending. Operator commands that run while the service writes have a
-[known issue](guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes)
-in this preview. The
-[handoff's evidence record](guides/recipient-preview.md#release-evidence) keeps
-these boundaries next to the version being tested.
+**v0.0.19: hosted checks only.** No live AWS or Hetzner checks, operational
+soak or in-place upgrade from v0.0.17. Use a fresh data root or a new
+deployment. The [48-hour soak](guides/recipient-preview.md#release-evidence)
+applies only to v0.0.17.
 
-## In the development checkout
+## Builder and packaged commands
 
-In addition to the LMDB concurrency fix (`#181`, `#182`, tagged in unpublished
-`v0.0.18`) and the `tar` 8 upgrade (`#213`), these features came after v0.0.17.
-Use the [contributor toolchain](../contributing/contributing.md) and rebuild
-the application to get new packaged commands. `wharfie app` and `wharfie ops`
-run on the builder; `<app> wharfie …` runs the embedded operator.
+The v0.0.19 Node builder includes the [LMDB concurrency fix](https://github.com/wharfie/wharfie/issues/183)
+and the Node features below. Rebuild the application to get new packaged
+commands. `wharfie app` and `wharfie ops` run on the builder; `<app> wharfie …`
+runs the embedded operator. For the Rust SDK or experiments, use a checkout
+with the [contributor toolchain](../contributing/contributing.md).
 
 - [Write an application in Rust](guides/rust-applications.md) — build a CLI, durable input mapper and typed activities with Cargo. [Operate the Node-free executable](guides/rust-operations.md) or package it with the checkout's Node builder.
 - [Bring an existing JS or TS CLI](guides/existing-cli.md) — generate a manifest with builder-only `wharfie app init`, then optionally add one durable operation.
@@ -80,6 +76,8 @@ run on the builder; `<app> wharfie …` runs the embedded operator.
 - [Back up and restore](guides/backup-restore.md) — export a stopped packaged app (`<app> wharfie backup` / `restore`) and recover to a new data root after fencing the original.
 - [Drain before updating](guides/graceful-updates.md) — let accepted work finish on the installed release before switching a packaged service or deployment. A v0.0.17 release can't drain.
 - [Roll back a settled deployment](guides/remote-recovery.md#roll-back-a-settled-deployment) — return to the retained guest release and recover an interrupted rollback.
+
+## In the development checkout
 
 **Checkout experiments (not generally available):** try the
 [JS/TS bridge to the Rust resident](../experiments/rust-runtime/README.md#build-and-run-a-javascript-application) and its

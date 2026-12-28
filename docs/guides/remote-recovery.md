@@ -5,10 +5,10 @@ the service does not replace that authority automatically. Use the packaged
 application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
-The published v0.0.17 preview includes the takeover commands. The wait
-described next, [recovery during a pending drain](#recover-a-source-killed-during-a-pending-drain)
-and [deployment rollback](#roll-back-a-settled-deployment) are in the
-development checkout only.
+v0.0.19 includes [recovery during a pending drain](#recover-a-source-killed-during-a-pending-drain)
+and [deployment rollback](#roll-back-a-settled-deployment). Its
+[hosted checks](recipient-preview.md#release-evidence) did not exercise live
+AWS or Hetzner deployments.
 
 If `deployment recover` finds the selected service `starting` after takeover,
 it waits up to 60 seconds for the resident to prove readiness. A process that
@@ -96,8 +96,6 @@ continues that update; the currently committed executable's `deployment recover`
 restores the committed release and clears the pending target.
 
 ## Recover a source killed during a pending drain
-
-This is in the development checkout, not the published v0.0.17 preview.
 
 While `deployment update --drain` from A to B is pending, A may die before
 it accepts the pause, while finishing accepted work, or while returning to A.
@@ -204,8 +202,6 @@ If the initial read-only preflight failed, check `deployment status` before
 retrying. With no intent recorded, use the settled recovery procedure above.
 
 ## Roll back a settled deployment
-
-This command is in the development checkout, not the published v0.0.17 preview.
 
 If an update from A to B completed but B is faulty, run this with B's packaged
 controller (or another rollback-capable controller for the same app):

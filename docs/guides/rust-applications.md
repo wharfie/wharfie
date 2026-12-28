@@ -4,8 +4,8 @@ The Rust SDK in [`sdk/rust`](../../sdk/rust) turns one ordinary program into a
 Wharfie application. The program is the CLI, it maps CLI arguments to workflow
 input, and it runs the workflow's activities. You write no JavaScript.
 
-Use a development checkout. The SDK isn't on crates.io or in the npm package,
-and the published v0.0.17 preview can't package Rust apps. Build on the target
+Use a checkout for the SDK. It isn't on crates.io or in the npm package.
+The v0.0.19 Node builder can package compiled Rust programs. Build on the target
 platform: macOS on Apple silicon or glibc Linux on x64 or arm64. CI uses
 Rust 1.100.1.
 
