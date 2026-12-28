@@ -596,7 +596,7 @@ mod tests {
         other.0.busy_timeout(std::time::Duration::ZERO)?;
         let key = "mcp-test";
         let mut request = workflow_request(&identity.app_id, &identity.revision_id, key)?;
-        request.mcp_tool = Some("save".into());
+        request.mcp_caller = Some(crate::ledger::McpCaller::new("save", json!({}))?);
         let mut checked = false;
         let result = Ledger::enqueue_while(root.path(), &identity, key, request.clone(), || {
             let Err(lock) = other.0.transaction_with_behavior(Immediate) else {

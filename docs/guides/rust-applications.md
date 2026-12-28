@@ -482,6 +482,59 @@ The Rust resident negotiates MCP `2024-10-07`, `2024-11-05`, `2025-06-18`
 and `2025-11-25`. For other versions, including `2025-03-26` (which requires
 batch support), it offers `2025-11-25`. Send one request per line.
 
+### Choose public failures and client context
+
+Neither option appears in `tools/list`. For example, declare this tool:
+
+```json
+{
+  "description": "Search a local snapshot.",
+  "activity": "lookup",
+  "inputSchema": { "type": "object" },
+  "publicErrors": {
+    "no-snapshot": "Build a local snapshot before searching.",
+    "too-broad": "Narrow your query and try again."
+  },
+  "callerMetadata": ["ai.opencode/sessionID"]
+}
+```
+
+An immediate activity returning `Err(ActivityError::new("no-snapshot", ...))`
+now gives the client `isError: true` and only the declared message. Use
+`publicErrors` for 1–32 exact activity error codes. Messages are literal,
+trimmed text (1–512 UTF-8 bytes, no control characters). Never put private
+data in them. Unmapped errors, crashes and invalid transcripts still say
+`Activity failed.` Workflow tools return admission receipts and cannot
+declare `publicErrors`.
+
+On either kind of tool, `callerMetadata` selects exact, case-sensitive keys
+from the call's `params._meta`. If the client sends
+`{"ai.opencode/sessionID":"ses_example","com.example/tenant":"a"}`,
+the example's `ctx.caller_metadata()` is
+`{"mcpTool":"lookup","mcpClient":{"ai.opencode/sessionID":"ses_example"}}`
+when exposed as `lookup`. Read the **untrusted** values separately:
+
+```rust
+let session = ctx.mcp_client_metadata()
+    .and_then(|meta| meta.get("ai.opencode/sessionID"))
+    .and_then(serde_json::Value::as_str);
+```
+
+Wharfie sets `mcpTool`. Clients choose the values in `mcpClient`; they
+are not proof of identity or authority. Without any matches (the default),
+`mcpClient` is absent. List at most 16 distinct `namespace/name` keys of
+up to 128 ASCII bytes each. Use dot-separated letters, digits and hyphens
+for the namespace, and letters, digits, dots, hyphens or underscores for
+the name. MCP protocol keys and secret-like names are reserved.
+
+The selected JSON object must fit in 4 KiB and 64 nesting levels, with no
+`__proto__` properties. Invalid or oversized selections fail before execution.
+**Workflow tools retain the selected values, including nested data**, with
+the run for every worker step. They count toward the workflow start limit.
+Choose only keys suitable for that storage. Other metadata is discarded.
+Immediate calls do not write the ledger. The greetings example accepts
+`"com.example/locale": "fr"` for either tool to say `Bonjour` instead.
+
 ## Add Rust to a JavaScript application
 
 An application can keep its JavaScript CLI and use Rust for one activity. The

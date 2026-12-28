@@ -72,9 +72,42 @@ test('the Node-free resident serves only declared tools and commits work before 
       assert.match(invalid.content[0].text, reason);
       assert.doesNotMatch(invalid.content[0].text, /Private/);
     }
-    const failure = await call('hello', { name: ' ' });
-    assert.equal(failure.isError, true);
-    assert.doesNotMatch(JSON.stringify(failure), /blank|Preparing a greeting/);
+    for (const [name, text] of [
+      [' ', 'Please provide a name with non-space characters.'],
+      ['Private\nName', 'Activity failed.'],
+    ]) {
+      const failure = await call('hello', { name });
+      assert.equal(failure.isError, true);
+      assert.deepEqual(failure.content, [{ type: 'text', text }]);
+      assert.equal(failure.structuredContent, undefined);
+      assert.doesNotMatch(
+        JSON.stringify(failure),
+        /Private|blank|Control character|invalid-|Preparing a greeting/,
+      );
+    }
+    const unlisted = {
+      mcpTool: 'forged',
+      mcpClient: { 'com.example/locale': 'fr' },
+      'ai.opencode/sessionID': 'private-session',
+      'com.example/other': 'x'.repeat(5000),
+    };
+    const french = { ...unlisted, 'com.example/locale': 'fr' };
+    const localized = await client.callTool({
+      name: 'hello',
+      arguments: { name: 'Ada' },
+      _meta: french,
+    });
+    assert.deepEqual(localized.structuredContent, { message: 'Bonjour, Ada!' });
+    for (const name of ['hello', 'queue-hello']) {
+      await assert.rejects(
+        client.callTool({
+          name,
+          arguments: { name: 'Ada' },
+          _meta: { 'com.example/locale': 'x'.repeat(4096) },
+        }),
+        { code: -32602, message: /Invalid or oversized caller metadata/ },
+      );
+    }
     const greeting = await call('hello', { name: 'Ada' });
     assert.deepEqual(greeting.structuredContent, { message: 'Hello, Ada!' });
     assert.deepEqual(
@@ -83,10 +116,15 @@ test('the Node-free resident serves only declared tools and commits work before 
     );
     assert.equal(existsSync(env.WHARFIE_DATA_ROOT), false);
 
-    const queued = await Promise.all([
-      call('queue-hello', { name: 'Grace' }),
-      call('queue-hello', { name: 'Grace' }),
-    ]);
+    const queued = await Promise.all(
+      [unlisted, french].map((_meta) =>
+        client.callTool({
+          name: 'queue-hello',
+          arguments: { name: 'Grace' },
+          _meta,
+        }),
+      ),
+    );
     for (const reply of queued) {
       const receipt = reply.structuredContent;
       assert.deepEqual(JSON.parse(reply.content[0].text), receipt);
@@ -109,7 +147,10 @@ test('the Node-free resident serves only declared tools and commits work before 
         },
         nextActivation: { kind: 'activity', status: 'RUNNABLE' },
       });
-      assert.doesNotMatch(JSON.stringify(reply), /Grace|Preparing a greeting/);
+      assert.doesNotMatch(
+        JSON.stringify(reply),
+        /Grace|Preparing a greeting|locale|private-session|forged/,
+      );
       receipts.push(receipt);
     }
     assert.notEqual(receipts[0].runId, receipts[1].runId);
@@ -120,6 +161,17 @@ test('the Node-free resident serves only declared tools and commits work before 
       join(env.WHARFIE_DATA_ROOT, 'rust-demo', 'app-mcp-greetings.sqlite3'),
     );
     try {
+      const selected = db
+        .prepare('SELECT name, metadata FROM mcp_client_metadata')
+        .all();
+      assert.equal(selected.length, 1);
+      assert.equal(selected[0].name, receipts[1].idempotencyKey);
+      assert.deepEqual(JSON.parse(selected[0].metadata), {
+        'com.example/locale': 'fr',
+      });
+      for (const { request } of db.prepare('SELECT request FROM runs').all()) {
+        assert.doesNotMatch(request, /locale|mcpClient|private-session|forged/);
+      }
       db.exec('BEGIN IMMEDIATE');
       const controller = new AbortController();
       const blocked = client.callTool(
@@ -149,6 +201,7 @@ test('the Node-free resident serves only declared tools and commits work before 
     const view = op('inspect', '--name', idempotencyKey);
     assert.equal(view.runId, runId);
     assert.equal(view.status, 'READY');
+    assert.doesNotMatch(JSON.stringify(view), /locale|private-session|forged/);
   }
 
   // The queue outlives the client. Start the worker only after disconnection.
@@ -159,13 +212,13 @@ test('the Node-free resident serves only declared tools and commits work before 
     const [first] = await once(lines, 'line');
     const { epoch } = JSON.parse(first);
     const end = Date.now() + 20_000;
-    for (const { idempotencyKey: name } of receipts) {
+    for (const [index, { idempotencyKey: name }] of receipts.entries()) {
       while (op('inspect', '--name', name).status !== 'COMPLETED') {
         assert.ok(worker.exitCode === null && Date.now() < end);
         await delay(50);
       }
       assert.deepEqual(op('output', '--name', name).output, {
-        message: 'Hello, Grace!',
+        message: index === 0 ? 'Hello, Grace!' : 'Bonjour, Grace!',
       });
       const logs = op('logs', '--name', name, '--confirm-sensitive-output');
       assert.equal(logs.items[0].fields.tool, 'queue-hello');
