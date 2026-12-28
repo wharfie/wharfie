@@ -63,6 +63,29 @@ function silenceCommander(command) {
 }
 
 describe('execution-ledger history command', () => {
+  it('reserves stdout until the asynchronous history read finishes', async () => {
+    const stdout = jest.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = jest.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const command = createExecutionLedgerHistoryCommand({
+      resolveIdentity: () => ({ appId: APP_ID }),
+      listRuns: async () => {
+        await Promise.resolve();
+        process.stdout.write('reading history\n');
+        return { items: [] };
+      },
+      output: { json: (page) => process.stdout.write(JSON.stringify(page)) },
+    });
+
+    await command.parseAsync(argv(['--json']));
+
+    expect(stderr.mock.calls[0]?.[0]).toBe('reading history\n');
+    expect(stdout).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(stdout.mock.calls[0][0]))).toMatchObject({
+      scope: { appId: APP_ID },
+      items: [],
+    });
+  });
+
   it('emits one app-scoped projected JSON page without interpreting cursors', async () => {
     const output = outputHarness();
     const resolveIdentity = jest.fn(async (selection) => {
