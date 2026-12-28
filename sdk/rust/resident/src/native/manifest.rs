@@ -39,6 +39,14 @@ struct Document {
     #[cfg(feature = "mcp")]
     #[serde(default, deserialize_with = "present")]
     mcp: Option<super::mcp::Tools>,
+    #[serde(default, deserialize_with = "present")]
+    backup: Option<Backup>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    sqlite: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -187,12 +195,23 @@ impl Manifest {
             "enable the mcp feature of wharfie-resident to declare MCP tools"
         );
         let document: Document = serde_json::from_value(value.clone())?;
+        if let Some(backup) = &document.backup {
+            ensure!(
+                value["backup"].is_object() && !backup.sqlite.is_empty(),
+                "expected backup with a nonempty sqlite list"
+            );
+            crate::backup::validate_paths(&backup.sqlite)?;
+        }
         document.check(registered.collect())?;
         Ok(Self { value, document })
     }
 
     pub fn app_id(&self) -> &str {
         &self.document.app.id
+    }
+
+    pub fn backup_sqlite(&self) -> &[String] {
+        self.document.backup.as_ref().map_or(&[], |b| &b.sqlite)
     }
 
     #[cfg(feature = "mcp")]
@@ -491,6 +510,60 @@ mod tests {
         let parsed = Manifest::parse(text, ["b", "a"].into_iter());
         let error = parsed.err().unwrap_or_else(|| panic!("accepted {text}"));
         format!("{error:#}")
+    }
+
+    #[test]
+    fn backup_sqlite_is_revision_bound_and_rejects_ambiguous_paths() -> Result<()> {
+        let mut value = valid();
+        let parse = |value: &Value| Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+        let plain = parse(&value)?;
+        assert!(plain.backup_sqlite().is_empty());
+        value["backup"] = json!({"sqlite":["app/library.sqlite", "index.db"]});
+        let declared = parse(&value)?;
+        assert_eq!(declared.backup_sqlite(), ["app/library.sqlite", "index.db"]);
+        assert_ne!(
+            ids::revision(&plain.value, "exe"),
+            ids::revision(&declared.value, "exe")
+        );
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!([["app.sqlite"]]),
+            json!({"sqlite":null}),
+            json!({"sqlite":[]}),
+            json!({"sqlite":["app.db"],"files":[]}),
+            json!({"sqlite":["app.db","app.db"]}),
+            json!({"sqlite":["app.db","APP.db"]}),
+            json!({"sqlite":["app.db/nested","APP.db"]}),
+            json!({"sqlite":(0..17).map(|i| format!("db{i}")).collect::<Vec<_>>()}),
+        ] {
+            value["backup"] = bad;
+            refusal(&value.to_string());
+        }
+        for path in [
+            "",
+            "/absolute",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "app/",
+            "a\\b",
+            "a\0b",
+            "file:db",
+            "rust-demo/app-app.sqlite3",
+            "RuSt-DEMO/attempts/foo",
+            "app.db-wal",
+            "app.db-SHM",
+            "x-journal/other",
+            &"x".repeat(241),
+            &"a/".repeat(17),
+        ] {
+            value["backup"] = json!({"sqlite":[path]});
+            refusal(&value.to_string());
+        }
+        Ok(())
     }
 
     #[cfg(feature = "mcp")]

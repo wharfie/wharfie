@@ -1,12 +1,16 @@
-//! Safe offline backup and restore of one application's SQLite store (and any
-//! bound destination store).
+//! Safe offline backup and restore of one application's SQLite stores.
 //!
-//! Exports require both SQLite writer locks, an IDLE active-revision store with
+//! Exports require all SQLite writer locks, an IDLE active-revision store with
 //! zero in-flight/uncertain runs or unsettled effects, and explicit operator
 //! confirmations. Restores verify the trusted manifest digest, application and
 //! executable revision identity, section hashes, SQLite integrity, foreign keys,
 //! and complete event replay in private staging before atomically publishing to
 //! an absent `WHARFIE_DATA_ROOT`.
+mod sqlite;
+#[cfg(test)]
+mod sqlite_tests;
+pub(crate) use sqlite::validate_paths;
+
 use crate::{
     host::Identity,
     ledger::{
@@ -32,8 +36,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 24] = b"WHARFIE-RESIDENT-BACKUP\0";
-const FORMAT_VERSION: u32 = 1;
-const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const STORES_ONLY: u32 = 1;
+const WITH_SQLITE: u32 = 2;
+const MAX_V2_PAYLOAD: u64 = 32 * 1024 * 1024 * 1024;
 const MANIFEST_KIND: &str = "wharfie.resident.backup-manifest";
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const COPY_BUF_SIZE: usize = 64 * 1024;
@@ -98,6 +103,107 @@ struct BackupManifest {
     runs: BackupRuns,
     control: BackupSection,
     destination: Option<BackupDestination>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "sqlite::read_sections"
+    )]
+    sqlite: Vec<sqlite::Section>,
+}
+
+fn payload_bytes(control: u64, destination: u64, sqlite: impl Iterator<Item = u64>) -> Result<u64> {
+    let mut bytes = control
+        .checked_add(destination)
+        .context("backup size overflow")?;
+    for size in sqlite {
+        ensure!(size > 0, "empty backup.sqlite database");
+        bytes = bytes.checked_add(size).context("backup size overflow")?;
+        ensure!(bytes <= MAX_V2_PAYLOAD, "backup exceeds v2 size limit");
+    }
+    Ok(bytes)
+}
+
+impl BackupManifest {
+    fn check_layout(&self, version: u32, declared: &[String]) -> Result<u64> {
+        let expected = if declared.is_empty() {
+            STORES_ONLY
+        } else {
+            WITH_SQLITE
+        };
+        ensure!(
+            self.kind == MANIFEST_KIND && self.schema_version == version && version == expected,
+            "unsupported backup manifest schema or backup scope"
+        );
+        ensure!(
+            self.sqlite.iter().map(|section| &section.path).eq(declared),
+            "backup SQLite sections disagree with this executable's backup.sqlite"
+        );
+        payload_bytes(
+            self.control.size,
+            self.destination.as_ref().map_or(0, |state| state.size),
+            self.sqlite.iter().map(|db| db.size),
+        )
+    }
+
+    // The same order, paths, lengths and checksums in both directions.
+    fn sections(
+        &self,
+        staging: &Path,
+        identity: &Identity,
+        declared: &[String],
+        mut copy: impl FnMut(&Path, u64, &str, &str) -> Result<()>,
+    ) -> Result<()> {
+        let demo = staging.join("rust-demo");
+        copy(
+            &demo.join(format!("app-{}.sqlite3", identity.app_id)),
+            self.control.size,
+            &self.control.sha256,
+            "control database",
+        )?;
+        if let Some(dest) = &self.destination {
+            copy(
+                &demo.join(format!("state-{}.sqlite3", identity.app_id)),
+                dest.size,
+                &dest.sha256,
+                "destination database",
+            )?;
+        }
+        for (relative, section) in declared.iter().zip(&self.sqlite) {
+            copy(
+                &sqlite::stage_path(staging, relative)?,
+                section.size,
+                &section.sha256,
+                relative,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn receipt(&self, digest: &str, restore: bool) -> Value {
+        let mut receipt = json!({
+            "schemaVersion": 1,
+            "archiveVersion": self.schema_version,
+            "scope": if self.sqlite.is_empty() { "wharfie-stores-only" } else { "wharfie-stores-and-declared-sqlite" },
+            "appId": self.app_id,
+            "revisionId": self.revision_id,
+            "manifestSha256": digest,
+            "createdAtUnixMs": self.created_at_unix_ms,
+            "authority": self.authority,
+            "admission": self.admission,
+            "runs": self.runs,
+            "controlBytes": self.control.size,
+            "destinationBytes": self.destination.as_ref().map_or(0, |state| state.size),
+            "sqlite": self.sqlite,
+        });
+        if restore {
+            receipt["kind"] = json!("wharfie.resident.restore");
+            receipt["destinationRestored"] = json!(self.destination.is_some());
+        } else {
+            receipt["kind"] = json!("wharfie.resident.backup");
+            receipt["destinationIncluded"] = json!(self.destination.is_some());
+        }
+        receipt
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -160,15 +266,13 @@ fn normal_target_in_existing_parent(raw: &Path, label: &str) -> Result<(PathBuf,
 }
 
 fn database_size(db: &Connection) -> Result<u64> {
-    Ok(db.query_row(
-        "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
-        [],
-        |row| row.get(0),
-    )?)
+    // A user table can shadow a table-valued pragma.
+    let pages: u64 = db.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let page_size: u64 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    pages.checked_mul(page_size).context("SQLite size overflow")
 }
 
-// Both stores are streamed. Bound staging by actual available storage, not
-// the age or size of a ledger. Concurrent allocations can still fail a write.
+// All stores are streamed. Concurrent allocations can still fail a write.
 fn require_space(directory: &Path, bytes: u64) -> Result<()> {
     let disk = statvfs(directory)?;
     ensure!(
@@ -179,7 +283,7 @@ fn require_space(directory: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-// The caller holds BEGIN IMMEDIATE without writes on both stores. Use a
+// The caller holds BEGIN IMMEDIATE without writes on all stores. Use a
 // separate SQLite reader for the backup API: copying the main file directly
 // can miss WAL commits, and closing a raw fd can drop process-wide locks.
 fn snapshot(source_path: &Path, dest_path: &Path) -> Result<(u64, String)> {
@@ -211,7 +315,7 @@ fn snapshot(source_path: &Path, dest_path: &Path) -> Result<(u64, String)> {
 
 fn copy_exact_stream_hashed(
     reader: &mut impl Read,
-    dest_path: &Path,
+    dst: &mut impl Write,
     expected_size: u64,
     expected_sha256: &str,
     label: &str,
@@ -220,29 +324,29 @@ fn copy_exact_stream_hashed(
         is_sha256_hex(expected_sha256),
         "{label} manifest hash is malformed"
     );
-    let mut dst = create_private_file(dest_path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut remaining = expected_size;
     while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
+        let want = remaining.min(buf.len() as u64) as usize;
         let read = reader.read(&mut buf[..want])?;
         ensure!(read > 0, "truncated backup archive while reading {label}");
         hasher.update(&buf[..read]);
         dst.write_all(&buf[..read])?;
         remaining -= read as u64;
     }
-    dst.sync_all()?;
     let actual = format!("{:x}", hasher.finalize());
     ensure!(actual == expected_sha256, "{label} checksum mismatch");
     Ok(())
 }
 
 fn verify_staged_store(
-    demo_dir: &Path,
+    staging: &Path,
     identity: &Identity,
     manifest: &BackupManifest,
+    declared: &[String],
 ) -> Result<()> {
+    let demo_dir = staging.join("rust-demo");
     let control_path = demo_dir.join(format!("app-{}.sqlite3", identity.app_id));
     let mut db = Connection::open_with_flags(
         &control_path,
@@ -334,6 +438,10 @@ fn verify_staged_store(
         (Some(_), None) => anyhow::bail!("backup is missing required bound destination database"),
         (None, Some(_)) => anyhow::bail!("backup includes unexpected unbound destination database"),
     }
+    for (relative, section) in declared.iter().zip(&manifest.sqlite) {
+        sqlite::verify_staged(staging, relative, section.size)
+            .with_context(|| format!("verify staged backup.sqlite {relative}"))?;
+    }
     Ok(())
 }
 
@@ -341,6 +449,7 @@ pub fn backup(
     root: &Path,
     file: &Path,
     identity: &Identity,
+    declared: &[String],
     confirm_stopped: bool,
     confirm_sensitive_output: bool,
 ) -> Result<Value> {
@@ -352,6 +461,7 @@ pub fn backup(
         confirm_sensitive_output,
         "backup archive is unencrypted and requires --confirm-sensitive-output"
     );
+    validate_paths(declared)?;
     let (parent, target) = normal_target_in_existing_parent(file, "--file")?;
     match fs::symlink_metadata(&target) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -362,10 +472,17 @@ pub fn backup(
         anyhow::bail!("no store found at WHARFIE_DATA_ROOT to back up");
     };
     let canonical_root = root.canonicalize()?;
+    if !declared.is_empty() {
+        ensure!(
+            fs::symlink_metadata(root)?.is_dir(),
+            "backup.sqlite requires a real data root"
+        );
+    }
     ensure!(
         !target.starts_with(&canonical_root),
         "backup --file must be outside WHARFIE_DATA_ROOT"
     );
+    let source_ids = sqlite::inspect(&canonical_root, &control_path, &identity.app_id, declared)?;
 
     let mut control_db = Connection::open_with_flags(
         &control_path,
@@ -460,9 +577,18 @@ pub fn backup(
             Some(tx) => database_size(tx)?,
             None => 0,
         };
-        let bytes = database_size(&control_tx)?
-            .checked_add(state_bytes)
-            .context("store size overflow")?;
+        let locks = declared
+            .iter()
+            .map(|path| {
+                sqlite::Locked::open(canonical_root.join(path))
+                    .with_context(|| format!("lock backup.sqlite {path}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes = payload_bytes(
+            database_size(&control_tx)?,
+            state_bytes,
+            locks.iter().map(|db| db.size),
+        )?;
         // Private snapshots and the finished archive coexist until publication.
         require_space(
             &parent,
@@ -507,11 +633,29 @@ pub fn backup(
         };
 
         let (control_size, control_sha256) = snapshot(&control_path, &staged_control)?;
+        let sqlite = locks
+            .iter()
+            .zip(declared)
+            .map(|(db, path)| {
+                db.copy(staging.path(), path)
+                    .with_context(|| format!("snapshot backup.sqlite {path}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            source_ids
+                == sqlite::inspect(&canonical_root, &control_path, &identity.app_id, declared)?,
+            "SQLite files changed during backup"
+        );
+        drop(locks);
         drop(state_tx.take());
         drop(control_tx);
 
         BackupManifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
+            schema_version: if declared.is_empty() {
+                STORES_ONLY
+            } else {
+                WITH_SQLITE
+            },
             kind: MANIFEST_KIND.into(),
             app_id: identity.app_id.clone(),
             revision_id: identity.revision_id.clone(),
@@ -543,12 +687,14 @@ pub fn backup(
                 sha256: control_sha256,
             },
             destination: destination_section,
+            sqlite,
         }
     };
     drop(control_db);
 
     // Independently verify the exact copied snapshot bytes before archiving.
-    verify_staged_store(&staged_demo, identity, &manifest)?;
+    manifest.check_layout(manifest.schema_version, declared)?;
+    verify_staged_store(staging.path(), identity, &manifest, declared)?;
 
     let manifest_bytes = serde_json::to_vec(&manifest)?;
     ensure!(
@@ -557,18 +703,27 @@ pub fn backup(
     );
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-    let archive_tmp = staging.path().join("archive.tmp");
+    let archive_tmp = staged_demo.join("archive.tmp");
     {
         let mut out = create_private_file(&archive_tmp)?;
         out.write_all(MAGIC)?;
-        out.write_all(&FORMAT_VERSION.to_be_bytes())?;
+        out.write_all(&manifest.schema_version.to_be_bytes())?;
         let manifest_len = u32::try_from(manifest_bytes.len()).context("manifest too large")?;
         out.write_all(&manifest_len.to_be_bytes())?;
         out.write_all(&manifest_bytes)?;
-        io::copy(&mut open_nofollow_readonly(&staged_control)?, &mut out)?;
-        if manifest.destination.is_some() {
-            io::copy(&mut open_nofollow_readonly(&staged_state)?, &mut out)?;
-        }
+        manifest.sections(
+            staging.path(),
+            identity,
+            declared,
+            |path, size, sha, label| {
+                let mut src = open_nofollow_readonly(path)?;
+                ensure!(
+                    src.metadata()?.len() == size,
+                    "{label} snapshot length changed"
+                );
+                copy_exact_stream_hashed(&mut src, &mut out, size, sha, label)
+            },
+        )?;
         out.sync_all()?;
     }
 
@@ -576,19 +731,7 @@ pub fn backup(
         .context("publish backup archive (destination may already exist)")?;
     sync_dir(&parent)?;
 
-    Ok(json!({
-        "schemaVersion": 1,
-        "kind": "wharfie.resident.backup",
-        "appId": manifest.app_id,
-        "revisionId": manifest.revision_id,
-        "manifestSha256": manifest_sha256,
-        "createdAtUnixMs": manifest.created_at_unix_ms,
-        "authority": manifest.authority,
-        "admission": manifest.admission,
-        "runs": manifest.runs,
-        "controlBytes": manifest.control.size,
-        "destinationIncluded": manifest.destination.is_some(),
-    }))
+    Ok(manifest.receipt(&manifest_sha256, false))
 }
 
 pub fn restore(
@@ -596,6 +739,7 @@ pub fn restore(
     file: &Path,
     expected_manifest_sha256: &str,
     identity: &Identity,
+    declared: &[String],
     confirm_source_fenced: bool,
 ) -> Result<Value> {
     ensure!(
@@ -606,6 +750,7 @@ pub fn restore(
         is_sha256_hex(expected_manifest_sha256),
         "--manifest-sha256 must be 64 lowercase hexadecimal characters"
     );
+    validate_paths(declared)?;
     let (canonical_parent, target_root) =
         normal_target_in_existing_parent(root, "WHARFIE_DATA_ROOT")?;
     match fs::symlink_metadata(&target_root) {
@@ -628,7 +773,7 @@ pub fn restore(
         .context("truncated backup format version")?;
     let version = u32::from_be_bytes(u32_buf);
     ensure!(
-        version == FORMAT_VERSION,
+        matches!(version, STORES_ONLY | WITH_SQLITE),
         "unsupported backup archive version {version}"
     );
     archive
@@ -651,10 +796,7 @@ pub fn restore(
 
     let manifest: BackupManifest =
         serde_json::from_slice(&manifest_bytes).context("invalid backup manifest JSON")?;
-    ensure!(
-        manifest.schema_version == MANIFEST_SCHEMA_VERSION && manifest.kind == MANIFEST_KIND,
-        "unsupported backup manifest schema"
-    );
+    let bytes = manifest.check_layout(version, declared)?;
     ensure!(
         manifest.app_id == identity.app_id,
         "backup belongs to a different application ({})",
@@ -668,11 +810,6 @@ pub fn restore(
         manifest.authority.mode == "IDLE",
         "backup authority is not IDLE"
     );
-    let bytes = manifest
-        .control
-        .size
-        .checked_add(manifest.destination.as_ref().map_or(0, |state| state.size))
-        .context("backup size overflow")?;
     ensure!(
         archive.stream_position()?.checked_add(bytes) == Some(archive.metadata()?.len()),
         "backup archive length disagrees with manifest"
@@ -685,30 +822,23 @@ pub fn restore(
         .tempdir_in(&canonical_parent)?;
     let staged_demo = staging.path().join("rust-demo");
     fs::DirBuilder::new().mode(0o700).create(&staged_demo)?;
-    let staged_control = staged_demo.join(format!("app-{}.sqlite3", identity.app_id));
-    copy_exact_stream_hashed(
-        &mut archive,
-        &staged_control,
-        manifest.control.size,
-        &manifest.control.sha256,
-        "control database",
+    manifest.sections(
+        staging.path(),
+        identity,
+        declared,
+        |path, size, sha, label| {
+            let mut dst = create_private_file(path)?;
+            copy_exact_stream_hashed(&mut archive, &mut dst, size, sha, label)?;
+            dst.sync_all()?;
+            Ok(())
+        },
     )?;
-    if let Some(dest) = &manifest.destination {
-        let staged_state = staged_demo.join(format!("state-{}.sqlite3", identity.app_id));
-        copy_exact_stream_hashed(
-            &mut archive,
-            &staged_state,
-            dest.size,
-            &dest.sha256,
-            "destination database",
-        )?;
-    }
     let mut trailing = [0u8; 1];
     ensure!(
         archive.read(&mut trailing)? == 0,
         "unexpected trailing bytes in backup archive"
     );
-    verify_staged_store(&staged_demo, identity, &manifest)?;
+    verify_staged_store(staging.path(), identity, &manifest, declared)?;
     sync_dir(&staged_demo)?;
     sync_dir(staging.path())?;
     // Never expose an empty data root, even if the process dies here. Do
@@ -724,18 +854,7 @@ pub fn restore(
     let _ = staging.keep();
     sync_dir(&canonical_parent)?;
 
-    Ok(json!({
-        "schemaVersion": 1,
-        "kind": "wharfie.resident.restore",
-        "appId": manifest.app_id,
-        "revisionId": manifest.revision_id,
-        "manifestSha256": actual_manifest_sha256,
-        "createdAtUnixMs": manifest.created_at_unix_ms,
-        "authority": manifest.authority,
-        "admission": manifest.admission,
-        "runs": manifest.runs,
-        "destinationRestored": manifest.destination.is_some(),
-    }))
+    Ok(manifest.receipt(&actual_manifest_sha256, true))
 }
 
 #[cfg(test)]
@@ -811,7 +930,7 @@ mod tests {
             let mut holder = Connection::open(&control_path)?;
             let _lock = holder.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let locked_archive = out_dir.path().join("locked.wharfie");
-            assert!(backup(src.path(), &locked_archive, &id, true, true).is_err());
+            assert!(backup(src.path(), &locked_archive, &id, &[], true, true).is_err());
             assert!(!locked_archive.exists());
         }
 
@@ -833,7 +952,10 @@ mod tests {
         reader.execute_batch("BEGIN; SELECT * FROM entries;")?;
         writer.execute("INSERT INTO entries VALUES ('k2','2','o2','d2')", [])?;
         let archive = out_dir.path().join("with-dest.wharfie");
-        let receipt = backup(src.path(), &archive, &id, true, true)?;
+        let receipt = backup(src.path(), &archive, &id, &[], true, true)?;
+        assert_eq!(receipt["archiveVersion"], 1);
+        assert_eq!(receipt["scope"], "wharfie-stores-only");
+        assert_eq!(receipt["sqlite"], json!([]));
         assert_eq!(receipt["destinationIncluded"], true);
         let sha = receipt["manifestSha256"].as_str().unwrap();
 
@@ -843,12 +965,12 @@ mod tests {
         let bad_archive = out_dir.path().join("tampered.wharfie");
         fs::write(&bad_archive, bad_bytes)?;
         let bad_root = out_dir.path().join("bad-restore");
-        assert!(restore(&bad_root, &bad_archive, sha, &id, true).is_err());
+        assert!(restore(&bad_root, &bad_archive, sha, &id, &[], true).is_err());
         assert!(!bad_root.exists());
 
         // Valid restore publishes both control and destination DBs intact.
         let good_root = out_dir.path().join("good-restore");
-        let restored = restore(&good_root, &archive, sha, &id, true)?;
+        let restored = restore(&good_root, &archive, sha, &id, &[], true)?;
         assert_eq!(
             fs::metadata(&good_root)?.permissions().mode() & 0o777,
             0o700
@@ -869,6 +991,20 @@ mod tests {
         let val: String =
             state_conn.query_row("SELECT value FROM entries WHERE key='k1'", [], |r| r.get(0))?;
         assert_eq!(val, "\"v1\"");
+
+        // All three types of section can coexist. v1 must never satisfy
+        // an executable that requires an additional database.
+        let paths = ["library.sqlite".into()];
+        let all_root = out_dir.path().join("all");
+        assert!(restore(&all_root, &archive, sha, &id, &paths, true).is_err());
+        assert!(!all_root.exists());
+        Connection::open(src.path().join(&paths[0]))?.execute_batch("CREATE TABLE books(id);")?;
+        let all = out_dir.path().join("all.wharfie");
+        let receipt = backup(src.path(), &all, &id, &paths, true, true)?;
+        let sha = receipt["manifestSha256"].as_str().unwrap();
+        let result = restore(&all_root, &all, sha, &id, &paths, true)?;
+        assert_eq!(result["destinationRestored"], true);
+        assert!(all_root.join(&paths[0]).is_file());
         Ok(())
     }
 
@@ -921,7 +1057,7 @@ mod tests {
 
         // Unresolved writer hold refuses backup.
         let blocked = out_dir.path().join("blocked-writer.wharfie");
-        let err = backup(src.path(), &blocked, &id, true, true)
+        let err = backup(src.path(), &blocked, &id, &[], true, true)
             .expect_err("backup must refuse unresolved writer hold");
         assert!(err.to_string().contains("writer fence disagrees"), "{err}");
         assert!(!blocked.exists());
@@ -932,17 +1068,17 @@ mod tests {
         Connection::open(&control_path)?.execute("DELETE FROM writers WHERE name='done'", [])?;
         fs::write(&stray_state, b"stray")?;
         let unbound = out_dir.path().join("unbound.wharfie");
-        let err = backup(src.path(), &unbound, &id, true, true)
+        let err = backup(src.path(), &unbound, &id, &[], true, true)
             .expect_err("backup must refuse unbound state database on disk");
         assert!(err.to_string().contains("unbound destination"), "{err}");
         fs::remove_file(&stray_state)?;
 
         // Clean backup + restore preserves both writers and managed_worker tables.
         let archive = out_dir.path().join("clean-aux.wharfie");
-        let receipt = backup(src.path(), &archive, &id, true, true)?;
+        let receipt = backup(src.path(), &archive, &id, &[], true, true)?;
         let sha = receipt["manifestSha256"].as_str().unwrap();
         let restored_root = out_dir.path().join("restored-aux");
-        restore(&restored_root, &archive, sha, &id, true)?;
+        restore(&restored_root, &archive, sha, &id, &[], true)?;
         let restored_db =
             Connection::open(restored_root.join("rust-demo/app-ops-aux-backup.sqlite3"))?;
         let held: usize =
@@ -983,16 +1119,16 @@ mod tests {
 
         // Clean backup + restore succeeds when schedule progress is intact.
         let good_archive = out_dir.path().join("good-sched.wharfie");
-        let receipt = backup(src.path(), &good_archive, &id, true, true)?;
+        let receipt = backup(src.path(), &good_archive, &id, &[], true, true)?;
         let sha = receipt["manifestSha256"].as_str().unwrap();
         let restored = out_dir.path().join("restored-sched");
-        restore(&restored, &good_archive, sha, &id, true)?;
+        restore(&restored, &good_archive, sha, &id, &[], true)?;
 
         // Missing cursor row refuses backup.
         let control_path = src.path().join("rust-demo/app-ops-sched-backup.sqlite3");
         Connection::open(&control_path)?.execute("DELETE FROM schedule_cursors", [])?;
         let broken_archive = out_dir.path().join("broken-sched.wharfie");
-        let err = backup(src.path(), &broken_archive, &id, true, true)
+        let err = backup(src.path(), &broken_archive, &id, &[], true, true)
             .expect_err("backup must refuse missing schedule progress");
         assert!(err.to_string().contains("schedule hourly"), "{err}");
         assert!(!broken_archive.exists());
@@ -1011,7 +1147,7 @@ mod tests {
             archive.read_exact(&mut bytes)?;
             serde_json::from_slice(&bytes)?
         };
-        let err = verify_staged_store(&restored_demo, &id, &manifest)
+        let err = verify_staged_store(&restored.canonicalize()?, &id, &manifest, &[])
             .expect_err("restore verification must refuse missing schedule progress");
         assert!(err.to_string().contains("schedule hourly"), "{err}");
         Ok(())

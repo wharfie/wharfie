@@ -307,9 +307,35 @@ Upgrading and rolling back use the same operation, with the roles reversed.
 
 ## Back up and restore one application
 
-Stop all producers and the worker. The authority must be `IDLE`. Queued
-work, timers and signal waits can be backed up. Started attempts, uncertain
-runs and unresolved writes must be settled first.
+By default the unencrypted archive contains only the control store and its
+bound application-state store, if any. To include your app's own SQLite
+databases, add a top-level field to the **embedded Rust manifest**:
+
+```json
+{ "backup": { "sqlite": ["app/library.sqlite", "app/search.db"] } }
+```
+
+This changes the revision. Declare the files before deployment or use the
+[handoff procedure](#upgrade-or-roll-back). The app must create and use those
+databases under `WHARFIE_DATA_ROOT`; the declaration neither creates them nor
+changes the activity environment. All declared files are required on export.
+Other files, the executable, service units and loose transcripts are excluded.
+
+Use 1–16 distinct relative paths, each at most 240 ASCII characters and 16
+slash-separated components. Start each component with a letter or digit and
+use only letters, digits, `.`, `_` and `-`. `rust-demo/`, SQLite sidecar
+suffixes (`-wal`, `-shm`, `-journal`), case aliases and file/directory
+collisions are reserved. Use single-link regular files on the root's local
+filesystem, with no symlinks, including directories and SQLite sidecars.
+Keep the root, backup directory and their ancestors private and stable.
+
+Stop all producers, the worker **and other database writers**. The authority
+must be `IDLE`. Queued work, timers and signal waits can be backed up. Started
+attempts, uncertain runs and unresolved writes must be settled first. Backup
+takes SQLite writer locks on all stores before copying any. It captures
+committed WAL changes through SQLite's backup API. A missing, busy or invalid
+database fails the whole export. Use databases that pass SQLite integrity
+and foreign key checks with the resident's bundled SQLite.
 
 ```sh
 "$app" wharfie backup --file /private/backups/check-1.wharfie \
@@ -317,10 +343,13 @@ runs and unresolved writes must be settled first.
 ```
 
 Choose a new file outside the data root. Save `manifestSha256` from the
-receipt separately with the exact executable. The unencrypted archive holds
-the control store and its bound application-state store. Allow space for both
-the SQLite snapshots and the archive, about twice the combined database size.
-It does not include external files, the executable, units or loose transcripts.
+receipt separately with the exact executable. Check `scope` on both receipts:
+`wharfie-stores-only` (archive v1) or `wharfie-stores-and-declared-sqlite`
+(v2). `controlBytes` and `destinationBytes` report Wharfie's sizes; `sqlite`
+lists each declared `path`, `size` in bytes and `sha256` in declaration order.
+Allow space for both the SQLite snapshots and the archive, about twice the
+combined database size. The manifest limit is 4 MiB. V2 allows at most
+32 GiB of combined database snapshots.
 
 Before restoring, fence the source so it cannot restart. Check for effects
 performed since the backup: an old snapshot cannot know about later work.
@@ -335,10 +364,15 @@ export WHARFIE_DATA_ROOT="$HOME/.local/share/steady-file-restored"
 "$app" wharfie admission status
 ```
 
-Restore verifies the manifest, both stores and retained history before
-publishing. A paused snapshot stays paused. Point the regenerated unit at the
-new root, start the service and resume admission when ready. Never let two
-copies of a store run against the same destinations.
+Restore requires exactly the declared databases. It checks the manifest,
+all section hashes, SQLite integrity, foreign keys and retained history in
+private staging before publishing the entire root in one rename. A v1 archive
+cannot satisfy a declaration. If interrupted without a receipt, keep the
+source and any restored copy fenced, protect leftover `.wharfie-backup-*` or
+`.wharfie-restore-*` directories as sensitive data and retry to a fresh name.
+Never merge partial stores. A paused snapshot stays paused. Point the
+regenerated unit at the new root, start the service and resume admission when
+ready. Never let two copies of a store run against the same destinations.
 
 ## Recover a stopped coordinator
 
