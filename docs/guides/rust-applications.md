@@ -478,9 +478,24 @@ The manifest and each newline-delimited JSON-RPC request must fit within
 calls per connection. Reserve stdout for the protocol. Ordinary arguments,
 including `mcp` without `wharfie`, still go to your CLI.
 
-The Rust resident negotiates MCP `2024-10-07`, `2024-11-05`, `2025-06-18`
-and `2025-11-25`. For other versions, including `2025-03-26` (which requires
-batch support), it offers `2025-11-25`. Send one request per line.
+For [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+send one request per line. Start with `server/discover` or go straight to
+`tools/list` or `tools/call`. Include both fields in `params._meta` on
+**every** request, for example:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+Clients can share a process across projects. Use distinct request IDs on the
+shared stream: `notifications/cancelled` identifies a call by ID. The executable
+and `WHARFIE_DATA_ROOT` still belong to the process. An unsupported version in
+`_meta` returns `-32022` with `error.data.requested` and `error.data.supported`.
+
+Older clients use `initialize` and `notifications/initialized`. This handshake
+negotiates `2024-10-07`, `2024-11-05`, `2025-06-18` and `2025-11-25`. For other
+versions, including `2025-03-26` (which requires batch support), it offers
+`2025-11-25`.
 
 ## Add Rust to a JavaScript application
 

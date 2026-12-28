@@ -22,7 +22,16 @@ use std::{
 use stdio::Output;
 use wharfie_app::host::{MAX_BYTES, decode};
 
-const LATEST: &str = "2025-11-25";
+const STATELESS: &str = "2026-07-28";
+const LATEST_LEGACY: &str = "2025-11-25";
+// 2025-03-26 requires receiving batches. We accept one request per line.
+const SUPPORTED: &[&str] = &[
+    STATELESS,
+    LATEST_LEGACY,
+    "2025-06-18",
+    "2024-11-05",
+    "2024-10-07",
+];
 const MAX_CALLS: usize = 8;
 
 fn error(code: i32, message: &str) -> Value {
@@ -33,11 +42,75 @@ fn result(value: Value) -> Value {
     json!({"result":value})
 }
 
+// Only the legacy handshake has connection state. Modern calls can interleave
+// with it, so choose the wire format before dispatch, never on completion.
 #[derive(PartialEq)]
-enum State {
+enum LegacyState {
     New,
     Initializing,
     Ready,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Protocol {
+    Legacy,
+    Stateless,
+}
+
+impl Protocol {
+    fn request(method: &str, params: &Value) -> Result<Self, Value> {
+        const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+        const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+        const INFO: &str = "io.modelcontextprotocol/clientInfo";
+        const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+        let meta = &params["_meta"];
+        if params.get("_meta").is_some() && !meta.is_object() {
+            return Err(error(-32602, "Expected a metadata object."));
+        }
+        // Legacy requests may also have _meta (e.g. a progressToken). Never
+        // downgrade incomplete modern metadata to an initialized legacy call.
+        if method != "server/discover"
+            && [VERSION, CAPABILITIES, INFO, LOG_LEVEL]
+                .into_iter()
+                .all(|key| meta.get(key).is_none())
+        {
+            return Ok(Self::Legacy);
+        }
+        let Some(version) = meta[VERSION].as_str() else {
+            return Err(error(-32602, "Expected an MCP protocol version."));
+        };
+        if version != STATELESS {
+            let mut reply = error(-32022, "Unsupported protocol version");
+            reply["error"]["data"] = json!({"supported":SUPPORTED, "requested":version});
+            return Err(reply);
+        }
+        if !meta[CAPABILITIES].is_object()
+            || meta
+                .get(INFO)
+                .is_some_and(|info| !info["name"].is_string() || !info["version"].is_string())
+        {
+            return Err(error(-32602, "Invalid MCP client metadata."));
+        }
+        Ok(Self::Stateless)
+    }
+
+    fn cacheable(self, mut value: Value) -> Value {
+        if self == Self::Stateless {
+            value["ttlMs"] = json!(0);
+            value["cacheScope"] = json!("private");
+        }
+        result(value)
+    }
+
+    fn response(self, session: &Session<'_>, mut reply: Value) -> Value {
+        if self == Self::Stateless
+            && let Some(result) = reply.get_mut("result")
+        {
+            result["resultType"] = json!("complete");
+            result["_meta"]["io.modelcontextprotocol/serverInfo"] = session.server_info();
+        }
+        reply
+    }
 }
 
 struct Session<'a> {
@@ -153,7 +226,7 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
             let _ = reader.send(Message::Closed(closed));
         })?;
         let mut pending = Pending::default();
-        let mut state = State::New;
+        let mut state = LegacyState::New;
         loop {
             let mut message = match output.recv(&rx)? {
                 Message::Closed(result) => {
@@ -195,9 +268,14 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
             let Some(id) = message.get("id") else {
                 match method {
                     "notifications/initialized"
-                        if state == State::Initializing && params.is_object() =>
+                        if state == LegacyState::Initializing
+                            && params.is_object()
+                            && matches!(
+                                Protocol::request(method, &params),
+                                Ok(Protocol::Legacy)
+                            ) =>
                     {
-                        state = State::Ready
+                        state = LegacyState::Ready
                     }
                     "notifications/cancelled" => pending.cancel(&params["requestId"]),
                     _ => {}
@@ -209,23 +287,36 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
             } else if !params.is_object() {
                 error(-32602, "Expected an object.")
             } else {
-                match method {
-                    "ping" => result(json!({})),
-                    "initialize" if state == State::New => {
+                let protocol = match Protocol::request(method, &params) {
+                    Ok(protocol) => protocol,
+                    Err(reply) => {
+                        output.send(id, reply)?;
+                        continue;
+                    }
+                };
+                let reply = match (protocol, method) {
+                    (Protocol::Legacy, "ping") => result(json!({})),
+                    (Protocol::Legacy, "initialize") if state == LegacyState::New => {
                         if let Some(reply) = session.initialize(&params) {
-                            state = State::Initializing;
+                            state = LegacyState::Initializing;
                             reply
                         } else {
                             error(-32602, "Invalid initialization parameters.")
                         }
                     }
-                    "initialize" => error(-32600, "Already initialized."),
-                    _ if state != State::Ready => error(-32600, "Initialize MCP first."),
-                    "tools/list" => {
-                        let list: Vec<_> = tools.tools.values().map(|tool| &tool.public).collect();
-                        result(json!({"tools":list}))
+                    (Protocol::Legacy, "initialize") => error(-32600, "Already initialized."),
+                    (Protocol::Legacy, _) if state != LegacyState::Ready => {
+                        error(-32600, "Initialize MCP first.")
                     }
-                    "tools/call" => {
+                    (Protocol::Stateless, "server/discover") => protocol.cacheable(json!({
+                        "supportedVersions": SUPPORTED,
+                        "capabilities": {"tools": {}},
+                    })),
+                    (_, "tools/list") => {
+                        let list: Vec<_> = tools.tools.values().map(|tool| &tool.public).collect();
+                        protocol.cacheable(json!({"tools":list}))
+                    }
+                    (_, "tools/call") => {
                         let Some(name) = params["name"].as_str() else {
                             output.send(id, error(-32602, "Expected a tool name."))?;
                             continue;
@@ -245,12 +336,14 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
                         let tx = tx.clone();
                         thread::Builder::new().spawn_scoped(scope, move || {
                             let reply = session.call(name, tool, params, &cancelled);
+                            let reply = protocol.response(session, reply);
                             let _ = tx.send(Message::Completed(id, reply));
                         })?;
                         continue;
                     }
                     _ => error(-32601, "Method not found."),
-                }
+                };
+                protocol.response(&session, reply)
             };
             output.send(id, reply)?;
         }
@@ -263,11 +356,14 @@ pub(super) fn serve(host: &Native) -> Result<ExitCode> {
 }
 
 impl Session<'_> {
+    fn server_info(&self) -> Value {
+        json!({"name":self.host.manifest.app_id(), "version":self.host.revision_id})
+    }
+
     fn initialize(&self, params: &Value) -> Option<Value> {
         let version = match params["protocolVersion"].as_str()? {
-            // 2025-03-26 requires receiving batches. We accept one request per line.
-            v @ ("2024-10-07" | "2024-11-05" | "2025-06-18" | LATEST) => v,
-            _ => LATEST,
+            v if v != STATELESS && SUPPORTED.contains(&v) => v,
+            _ => LATEST_LEGACY,
         };
         params["capabilities"].as_object()?;
         params["clientInfo"]["name"].as_str()?;
@@ -275,7 +371,7 @@ impl Session<'_> {
         Some(result(json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name":self.host.manifest.app_id(), "version":self.host.revision_id},
+            "serverInfo": self.server_info(),
         })))
     }
 }
