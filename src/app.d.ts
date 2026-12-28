@@ -163,7 +163,9 @@ export interface ExternalPackage {
 }
 
 /** Opt in for every activity together. A read-only activity must never write external state. */
-export type ActivityUncertaintyPolicy = 'read-only' | { writerGroup: LogicalId };
+export type ActivityUncertaintyPolicy =
+  | 'read-only'
+  | { writerGroup: LogicalId };
 
 export interface ActivityDefinition {
   entrypoint: NodeEntrypoint;
@@ -471,9 +473,7 @@ export type ExpandedWharfieAppShorthand<App extends WharfieAppShorthand> = {
   (App extends { readonly webhooks: infer Webhooks }
     ? { readonly webhooks: Webhooks }
     : unknown) &
-  (App extends { readonly mcp: infer Mcp }
-    ? { readonly mcp: Mcp }
-    : unknown);
+  (App extends { readonly mcp: infer Mcp } ? { readonly mcp: Mcp } : unknown);
 
 type StrictShape<Actual, Shape> = Shape extends unknown
   ? Actual extends Shape

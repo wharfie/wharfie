@@ -402,6 +402,14 @@ test('<app> wharfie inputs reports embedded inputs and fails for a missing requi
   expect(failed).toHaveBeenCalledWith(
     'This app was packaged without prepared inputs.\n',
   );
+  const broken = await run({
+    wharfieInputs() {
+      throw new Error(`Cannot open ${program}`);
+    },
+  });
+  expect(broken.code).toBe(1);
+  expect(written).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenLastCalledWith('Cannot inspect inputs.\n');
 });
 
 test('a prepared activity uses the real worker and supervisor for a named helper', async () => {

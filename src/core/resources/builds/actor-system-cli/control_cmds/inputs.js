@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import { unwrapModuleNamespace } from '../../../../lib/module-namespace.js';
 
 /**
  * Show what a prepared app embeds and which helpers this host still needs.
@@ -21,21 +22,25 @@ export function createPackagedInputsCommand(options = {}) {
     .option('--no-pretty', 'Disable pretty JSON output')
     .action(async ({ pretty }) => {
       try {
-        const inspect = (await options.loadCliModule?.())?.wharfieInputs;
+        const cli = unwrapModuleNamespace(await options.loadCliModule?.());
+        const inspect = cli?.wharfieInputs;
         if (typeof inspect !== 'function') {
-          throw new Error('This app was packaged without prepared inputs.');
+          process.stderr.write(
+            'This app was packaged without prepared inputs.\n',
+          );
+          process.exitCode = 1;
+          return;
         }
         const inputs = inspect();
-        write(`${JSON.stringify(inputs, null, pretty === false ? 0 : 2)}\n`);
         const blocked = inputs.host.some(
           (/** @type {{required: boolean, status: string}} */ helper) =>
             helper.required && helper.status !== 'verified',
         );
+        write(`${JSON.stringify(inputs, null, pretty === false ? 0 : 2)}\n`);
         if (blocked) process.exitCode = 1;
-      } catch (error) {
-        process.stderr.write(
-          `${error instanceof Error ? error.message : 'Cannot inspect inputs.'}\n`,
-        );
+      } catch {
+        // Loader and filesystem errors can name private installation paths.
+        process.stderr.write('Cannot inspect inputs.\n');
         process.exitCode = 1;
       }
     });

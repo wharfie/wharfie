@@ -32,7 +32,7 @@ function lowerApp(inputs) {
    * @param {string} label - Public manifest field.
    * @param {string} file - Wrapper name.
    * @param {string} name - Generated export.
-   * @returns {{file: string, exports: string[]}} - Selected application module.
+   * @returns {{file: string, exports: Record<string, string>}} - Selected application module and authored export for each role.
    */
   function select(entrypoint, label, file, name) {
     const source = String(entrypoint?.path).replace(/^\.\//u, '');
@@ -42,12 +42,12 @@ function lowerApp(inputs) {
       );
     }
     const authored = entrypoint.export;
-    if (!/^[A-Za-z_$][\w$]*$/u.test(String(authored))) {
+    if (typeof authored !== 'string' || !/^[A-Za-z_$][\w$]*$/u.test(authored)) {
       throw new Error(`${label} must select a named or default export.`);
     }
     entrypoint.path = `./${file}.cjs`;
     entrypoint.export = name;
-    return { file: source, exports: [authored] };
+    return { file: source, exports: { [name]: authored } };
   }
 
   const cli = select(manifest.cli?.entrypoint, 'app main', 'cli', 'main');
@@ -57,7 +57,7 @@ function lowerApp(inputs) {
     '  ({ ...inputs, host: inspectHelpers(inputs.install) });',
     'export async function main(argv) {',
     "  const app = await import('./cli.app.mjs');",
-    `  const command = app[${JSON.stringify(cli.exports[0])}];`,
+    '  const command = app.main;',
     "  return typeof command?.parseAsync === 'function'",
     '    ? command.parseAsync(argv)',
     '    : command(argv);',
@@ -65,15 +65,15 @@ function lowerApp(inputs) {
   ];
   const { durable } = manifest.cli;
   if (durable) {
-    const mapper = String(durable.export);
-    if (!/^[A-Za-z_$][\w$]*$/u.test(mapper)) {
+    const mapper = durable.export;
+    if (typeof mapper !== 'string' || !/^[A-Za-z_$][\w$]*$/u.test(mapper)) {
       throw new Error('app durable must select a named export.');
     }
-    if (!cli.exports.includes(mapper)) cli.exports.push(mapper);
+    cli.exports.toDurableInput = mapper;
     lines.push(
       'export async function toDurableInput(args) {',
       "  const app = await import('./cli.app.mjs');",
-      `  return app[${JSON.stringify(mapper)}](args);`,
+      '  return app.toDurableInput(args);',
       '}',
     );
     durable.export = 'toDurableInput';
@@ -96,7 +96,7 @@ function lowerApp(inputs) {
         'export async function run(input, runtime) {',
         '  const attempt = withHelpers(runtime, inputs.install);',
         `  const app = await import('./${file}.app.mjs');`,
-        `  return app[${JSON.stringify(app.exports[0])}](input, attempt);`,
+        '  return app.run(input, attempt);',
         '}',
       ],
     });

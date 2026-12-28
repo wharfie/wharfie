@@ -9,6 +9,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { importModuleNamespace } from '../../../src/core/lib/module-namespace.js';
+import { prepareInputs } from '../../../src/cli/app/package-inputs/prepare.js';
+import { createProject } from '../../helpers/package-inputs-project.js';
 import ActorSystem from '../../../src/core/resources/builds/actor-system.js';
 import SeaBuild from '../../../src/core/resources/builds/sea-build.js';
 import { invokeManifestActivity } from '../../../src/core/runtime/app-runs.js';
@@ -129,6 +131,7 @@ async function bundlePackagedEntry(options) {
   }
   const harnessCode = `
     import { runPackagedApp } from './builds/packaged-app-entry.js';
+    import { createPackagedInputsCommand } from './builds/actor-system-cli/control_cmds/inputs.js';
     import { projectVerifiedDurableCliInput } from '../runtime/operator/durable-workflow-start-command.js';
     ${loaderMatch[0]}
     runPackagedApp({
@@ -136,6 +139,12 @@ async function bundlePackagedEntry(options) {
       cliExportName: ${JSON.stringify(options.exportName)},
       runtimeModules: {
         operatorCli: async (opArgv, context) => {
+          if (opArgv[2] === 'inputs') {
+            await createPackagedInputsCommand({
+              loadCliModule: context.loadDeveloperCliModule,
+            }).parseAsync(opArgv.slice(3), { from: 'user' });
+            return;
+          }
           if (opArgv[2] === 'check-lazy') {
             console.log('lazy');
             return;
@@ -355,6 +364,60 @@ export function main() { process.stdout.write('RAN_MAIN\\n'); }
       exportName: 'main',
     });
     expect(run('wharfie', 'check-lazy')).toBe('lazy\n');
+  }, 60_000);
+
+  it('inspects a prepared app through the packaged loader before invoking its then export', async () => {
+    const project = createProject();
+    try {
+      project.write(
+        'src/cli.ts',
+        `console.log('loaded');
+         export function then(argv) { console.log(argv[2]); }
+         export function project(args) { return { name: args[0] }; }
+         export function work(input) { return input.name; }`,
+      );
+      const entrypoint = { kind: 'node', path: './src/cli.ts' };
+      project.declaration.app = {
+        schemaVersion: 4,
+        app: { id: 'prepared' },
+        cli: {
+          entrypoint: { ...entrypoint, export: 'then' },
+          durable: { workflow: 'task', export: 'project' },
+        },
+        activities: {
+          task: { entrypoint: { ...entrypoint, export: 'work' } },
+        },
+        workflows: {
+          task: {
+            steps: [
+              {
+                id: 'task',
+                kind: 'activity',
+                activity: 'task',
+                input: { kind: 'workflow-input' },
+              },
+            ],
+          },
+        },
+      };
+      project.declaration.assets = {};
+      project.save();
+      const receipt = await prepareInputs(project.dir, 'prepared');
+      const run = await bundlePackagedEntry({
+        entrypointPath: path.join(project.dir, 'prepared/cli.cjs'),
+        exportName: 'main',
+      });
+      const output = run('wharfie', 'inputs', '--no-pretty');
+      expect(JSON.parse(output)).toMatchObject({
+        appId: 'prepared',
+        embedded: receipt.embedded,
+      });
+      expect(output).not.toContain(project.root);
+      expect(run('Ada')).toBe('loaded\nAda\n');
+      expect(run('wharfie', 'project', 'Ada')).toBe('loaded\n{"name":"Ada"}\n');
+    } finally {
+      project.remove();
+    }
   }, 60_000);
 
   it.each([

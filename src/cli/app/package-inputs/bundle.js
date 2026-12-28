@@ -8,7 +8,7 @@ import { parse as parseJavaScript } from '@babel/parser';
 import { build } from '../../../core/lib/esbuild.js';
 import { portableSource } from './source-files.js';
 
-/** @typedef {{file: string, lines: string[], app: {file: string, exports: string[]}}} Wrapper */
+/** @typedef {{file: string, lines: string[], app: {file: string, exports: Record<string, string>}}} Wrapper */
 
 const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const APP_SPECIFIER = '@wharfie/wharfie/app';
@@ -365,11 +365,14 @@ export async function bundleInputs(work, inputs, wrappers) {
     path.join(work, 'entry/runtime.mjs'),
   );
   for (const { file, lines, app } of wrappers) {
-    // A static re-export makes a missing export a build error. The wrapper
-    // still imports this module lazily, after it has checked helpers.
+    // Keep missing exports a build error. Use fixed aliases so the lazy
+    // import's promise never calls an application export named `then`.
+    const specifiers = Object.entries(app.exports)
+      .map(([alias, authored]) => `${authored} as ${alias}`)
+      .join(', ');
     await fs.writeFile(
       path.join(work, `entry/${file}.app.mjs`),
-      `export { ${app.exports.join(', ')} } from ${JSON.stringify(`../app/${app.file}`)};\n`,
+      `export { ${specifiers} } from ${JSON.stringify(`../app/${app.file}`)};\n`,
     );
     await fs.writeFile(
       path.join(work, `entry/${file}.mjs`),
