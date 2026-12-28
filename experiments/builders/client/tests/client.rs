@@ -106,6 +106,7 @@ checksum="8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
         let out = self.command(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty() && out.stderr.len() <= 2048);
     }
 
     fn refuses_source(&self) {
@@ -247,7 +248,7 @@ fn local_ignores_and_build_outputs_never_enter_the_blob_store() {
     write(
         &f.app,
         ".gitignore",
-        "\u{feff}/src/private.rs\n!src/keep.rs\n",
+        "\u{feff}/src/private.rs\n/src/TARGET/\n!src/keep.rs\n",
     );
     write(&f.app, "src/nested/.gitignore", "/secret.rs\n");
     write(&f.app, "src/keep.rs", "mod new;");
@@ -258,6 +259,8 @@ fn local_ignores_and_build_outputs_never_enter_the_blob_store() {
         "src/TARGET/artifact.rs",
         "target/output.rs",
         "src/.env",
+        "src/credentials.rs",
+        "src/id_ed25519.rs",
     ] {
         write(&f.app, path, "excluded bytes");
     }
@@ -268,6 +271,45 @@ fn local_ignores_and_build_outputs_never_enter_the_blob_store() {
     f.ok(&["check", "--remote", "--submission", "selection"]);
     let excluded = format!("{:x}", Sha256::digest(b"excluded bytes"));
     assert!(!f.state.join("job-selection/blobs").join(excluded).exists());
+}
+
+#[test]
+fn linked_worktree_applies_operator_excludes_and_parent_rules() {
+    let mut f = Fixture::new();
+    let home = f.temp.path();
+    let repo = home.join("linked");
+    let common = home.join("main/.git");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(common.join("info")).unwrap();
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    write(home, ".config/git/ignore", "personal.rs\n");
+    write(&common, "info/exclude", "local.rs\n");
+    write(&repo, ".git", "gitdir: /never-follow-this\n");
+    write(&repo, ".gitignore", "/app/src/parent.rs\nkeep.rs\n");
+    fs::rename(&f.app, repo.join("app")).unwrap();
+    f.app = repo.join("app");
+    write(&f.app, ".gitignore", "!keep.rs\n");
+    for name in ["personal", "local", "parent", "keep"] {
+        write(&f.app, &format!("src/{name}.rs"), "");
+    }
+    fs::create_dir(f.app.join("src/target")).unwrap();
+    write(&f.app, "src/target/mod.rs", "pub fn target() {}");
+    let args = ["plan", "check", "--remote"];
+    f.refuse(&args);
+    let out = f
+        .command(&args)
+        .env("WHARFIE_BUILDER_GIT_COMMON_DIR", common)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files = plan["plan"]["manifest"]["files"].as_object().unwrap();
+    assert_eq!(files.len(), 6);
+    assert!(files.contains_key("src/keep.rs") && files.contains_key("src/target/mod.rs"));
 }
 
 #[test]
@@ -383,6 +425,14 @@ fn approval_and_retry_bind_the_entire_preview_including_expiry() {
     f.refuse(&other);
     assert!(!f.state.join("job-approval").exists());
     assert_eq!(f.ok(&args)["digest"], id);
+    fs::create_dir(f.app.join("target")).unwrap();
+    assert_eq!(f.ok(&args)["digest"], id);
+    // Model a job admitted before expiry. Expired previews only permit
+    // reading an identical existing request, never creating another job.
+    let recorded = f.state.join("job-approval/request");
+    fs::copy(f.state.join(format!("plan-{expired}")), &recorded).unwrap();
+    assert_eq!(f.ok(&other)["digest"], expired);
+    fs::write(recorded, &saved).unwrap();
     let fresh = with_expiration(expires + 1);
     other[5] = &fresh;
     f.refuse(&other);
@@ -440,4 +490,31 @@ fn concurrent_worktrees_and_case_distinct_keys_are_independent() {
     assert_eq!(other["state"], "cancelled");
     assert_eq!(f.ok(&first_args), first);
     assert_eq!(first["state"], "recorded");
+}
+
+#[test]
+fn identical_concurrent_requests_publish_one_complete_recording() {
+    let f = Fixture::new();
+    let args = ["check", "--remote", "--submission", "same"];
+    let a = f
+        .command(&args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let b = f.ok(&args);
+    let result = a.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&result.stdout).unwrap(), b);
+    assert_eq!(f.ok(&["inspect", "--submission", "same"]), b);
+    let names: Vec<_> = fs::read_dir(&f.state)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 3); // two profiles and the winning request
+    assert_eq!(
+        fs::read_dir(f.state.join("job-same/blobs"))
+            .unwrap()
+            .count(),
+        4
+    );
 }

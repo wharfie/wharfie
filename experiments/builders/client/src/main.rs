@@ -148,6 +148,10 @@ fn run() -> Result<serde_json::Value> {
             "--host" if placement.is_none() => {
                 let host = args.next().context("missing host")?;
                 identifier(&host)?;
+                ensure!(
+                    !host.bytes().any(|b| b.is_ascii_uppercase()),
+                    "use a lowercase host name"
+                );
                 placement = Some(format!("host-{host}"));
             }
             "--submission" if key.is_none() => {
@@ -220,7 +224,6 @@ fn run() -> Result<serde_json::Value> {
         let bytes = read(&state.join(format!("plan-{id}")))?;
         ensure!(digest(&bytes) == *id, "invalid saved plan");
         let plan: Plan = serde_json::from_slice(&bytes)?;
-        ensure!(plan.expires > now()?, "expired plan");
         plan.expires
     } else {
         now()? + 600
@@ -262,18 +265,25 @@ fn run() -> Result<serde_json::Value> {
             serde_json::from_slice::<Profile>(&read(&profile_path)?)? == plan.profile,
             "profile changed"
         );
-        ensure!(expires > now()?, "expired plan");
         Ok(())
     };
     if op == "plan" {
         let path = state.join(format!("plan-{id}"));
         verify()?;
+        ensure!(expires > now()?, "expired plan");
         save(&path, &data)?;
         return Ok(
             json!({"kind":"wharfie.builder.plan","schemaVersion":1,"digest":id,
             "computeMicros":u64::from(plan.profile.max_seconds)*u64::from(plan.profile.micros_per_second),"plan":plan}),
         );
     }
+    // Expiry prohibits new admissions, not reading an exact prior recording.
+    // Never use an expired approval to reach the publishing rename.
+    if job.try_exists()? {
+        verify()?;
+        return replay(&job, key, plan, approved.is_some(), snapshot.blobs);
+    }
+    ensure!(expires > now()?, "expired plan");
     let stage = tempfile::Builder::new()
         .prefix("submission-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -286,29 +296,41 @@ fn run() -> Result<serde_json::Value> {
         save(&stage.path().join("blobs").join(hash), bytes)?;
     }
     verify()?;
+    ensure!(expires > now()?, "expired plan");
     if let Err(err) = fs::rename(stage.path(), &job) {
-        trusted_dir(&job, 0o077).context(err)?;
-        let request = read(&job.join("request"))?;
-        let old: Plan = serde_json::from_slice(&request)?;
-        let mut expected = plan;
-        if approved.is_none() {
-            // A direct retry did not supply a new approval window.
-            expected.expires = old.expires;
+        if !job.try_exists()? {
+            return Err(err.into());
         }
-        ensure!(
-            serde_json::to_vec(&expected)? == request,
-            "submission conflict"
-        );
-        trusted_dir(&job.join("blobs"), 0o077)?;
-        for (hash, bytes) in snapshot.blobs {
-            ensure!(
-                read(&job.join("blobs").join(hash))? == bytes,
-                "damaged submission"
-            );
-        }
-        return receipt(&job, key, &old);
+        return replay(&job, key, plan, approved.is_some(), snapshot.blobs);
     }
     receipt(&job, key, &plan)
+}
+
+fn replay(
+    job: &Path,
+    key: Option<String>,
+    mut expected: Plan,
+    approved: bool,
+    blobs: std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<serde_json::Value> {
+    trusted_dir(job, 0o077)?;
+    let request = read(&job.join("request"))?;
+    let old: Plan = serde_json::from_slice(&request)?;
+    if !approved {
+        expected.expires = old.expires;
+    }
+    ensure!(
+        serde_json::to_vec(&expected)? == request,
+        "submission conflict"
+    );
+    trusted_dir(&job.join("blobs"), 0o077)?;
+    for (hash, bytes) in blobs {
+        ensure!(
+            read(&job.join("blobs").join(hash))? == bytes,
+            "damaged submission"
+        );
+    }
+    receipt(job, key, &old)
 }
 
 fn receipt(job: &Path, key: Option<String>, plan: &Plan) -> Result<serde_json::Value> {
@@ -332,7 +354,14 @@ fn main() {
     match run() {
         Ok(receipt) => println!("{receipt}"),
         Err(error) => {
-            eprintln!("{error}");
+            // Keep local refusals bounded and separate from machine receipts.
+            let message: String = error
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(480)
+                .collect();
+            eprintln!("{message}");
             std::process::exit(1);
         }
     }

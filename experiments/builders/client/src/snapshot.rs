@@ -5,10 +5,10 @@ use rustix::fs::{Dir, FileType, Mode, OFlags, open, openat};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
+    fs::{self, File},
     io::Read,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -88,23 +88,107 @@ fn add_rules(builder: &mut GitignoreBuilder, rules: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Read only in-tree Git metadata. Never follow a gitdir pointer outside
-// the source or run Git to discover ignore rules.
-fn local_excludes(root: &File) -> rustix::io::Result<File> {
-    let git = openat(root, ".git", READ | OFlags::DIRECTORY, Mode::empty())?;
+fn local_excludes(git: &File) -> rustix::io::Result<File> {
     let info = openat(git, "info", READ | OFlags::DIRECTORY, Mode::empty())?;
     Ok(openat(info, "exclude", READ, Mode::empty())?.into())
+}
+
+fn optional_rules(builder: &mut GitignoreBuilder, file: rustix::io::Result<File>) -> Result<()> {
+    match file {
+        Ok(file) => add_rules(builder, &read_regular(file, 65536)?.1),
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn ignored(rules: &[Gitignore], path: &Path, directory: bool) -> bool {
+    rules
+        .iter()
+        .rev()
+        .find_map(|rules| {
+            let m = rules.matched(path, directory);
+            (!m.is_none()).then(|| m.is_ignore())
+        })
+        .unwrap_or(false)
+}
+
+// Apply global, repository and ancestor rules in order. Never run Git or
+// follow a checkout-controlled gitdir/commondir pointer into the user's home.
+fn outer_rules(root: &Path) -> Result<Vec<Gitignore>> {
+    let mut rules = Vec::new();
+    for top in root.ancestors() {
+        let path = top.join(".git");
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let git = if meta.is_dir() {
+            path
+        } else {
+            ensure!(meta.is_file(), "unsupported Git metadata");
+            let common = PathBuf::from(
+                std::env::var_os("WHARFIE_BUILDER_GIT_COMMON_DIR")
+                    .context("set WHARFIE_BUILDER_GIT_COMMON_DIR for linked worktrees")?,
+            );
+            ensure!(
+                common.is_absolute(),
+                "expected an absolute Git common directory"
+            );
+            common
+        };
+        let mut builder = GitignoreBuilder::new(top);
+        if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
+            ensure!(global.is_absolute(), "unsupported relative global excludes");
+            optional_rules(
+                &mut builder,
+                open(global, READ, Mode::empty()).map(File::from),
+            )?;
+        }
+        let git = File::from(open(git, READ | OFlags::DIRECTORY, Mode::empty())?);
+        optional_rules(&mut builder, local_excludes(&git))?;
+        rules.push(builder.build()?);
+        let mut parent = top.to_owned();
+        for component in root.strip_prefix(top)?.components() {
+            ensure!(rules.len() <= 32, "deep workspace");
+            let mut builder = GitignoreBuilder::new(&parent);
+            optional_rules(
+                &mut builder,
+                open(parent.join(".gitignore"), READ, Mode::empty()).map(File::from),
+            )?;
+            rules.push(builder.build()?);
+            parent.push(component);
+            ensure!(
+                !ignored(&rules, &parent, true),
+                "application directory is ignored"
+            );
+        }
+        break;
+    }
+    Ok(rules)
+}
+
+fn credential(name: &str) -> bool {
+    matches!(
+        name.split('.').next(),
+        Some("credentials" | "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519")
+    )
 }
 
 impl Snapshot {
     fn walk(
         &mut self,
+        root: &Path,
         dir: &File,
         prefix: &str,
         parents: &mut Vec<Gitignore>,
         limit: usize,
+        remaining: &mut usize,
     ) -> Result<()> {
-        ensure!(prefix.len() <= 512 && parents.len() < 32, "deep input tree");
+        ensure!(
+            prefix.len() <= 512 && prefix.matches('/').count() < 32,
+            "deep input tree"
+        );
         let mut names = BTreeMap::new();
         let mut lower = BTreeSet::new();
         for entry in Dir::read_from(dir)? {
@@ -120,27 +204,17 @@ impl Snapshot {
                     && lower.insert(name.to_ascii_lowercase()),
                 "ambiguous input path"
             );
-            ensure!(names.len() < 2048, "too many entries");
+            ensure!(*remaining > 0, "too many entries");
+            *remaining -= 1;
             names.insert(name.to_owned(), entry.file_type());
         }
-        let mut builder = GitignoreBuilder::new(prefix.trim_end_matches('/'));
-        if prefix.is_empty() && names.get(".git") == Some(&FileType::Directory) {
-            match local_excludes(dir) {
-                Ok(file) => add_rules(&mut builder, &read_regular(file, 65536)?.1)?,
-                Err(rustix::io::Errno::NOENT) => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let mut builder = GitignoreBuilder::new(root.join(prefix));
         if names.contains_key(".gitignore") {
             let (_, rules) = regular(dir, ".gitignore", 65536)?;
             add_rules(&mut builder, &rules)?;
         }
         parents.push(builder.build()?);
         for (name, kind) in names {
-            ensure!(
-                self.manifest.files.len() + self.manifest.excluded.len() < 2048,
-                "too many inputs"
-            );
             let path = format!("{prefix}{name}");
             if matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -158,19 +232,10 @@ impl Snapshot {
                 matches!(name.as_str(), "Cargo.toml" | "Cargo.lock" | "src")
             } else {
                 !name.starts_with('.')
-                    && !name.eq_ignore_ascii_case("target")
+                    && !credential(&name.to_ascii_lowercase())
                     && (directory || name.ends_with(".rs") || path == "src/app.json")
             };
-            if !allowed
-                || parents
-                    .iter()
-                    .rev()
-                    .find_map(|rules| {
-                        let m = rules.matched(&path, directory);
-                        (!m.is_none()).then(|| m.is_ignore())
-                    })
-                    .unwrap_or(false)
-            {
+            if !allowed || ignored(parents, &root.join(&path), directory) {
                 self.manifest.excluded.insert(path);
                 continue;
             }
@@ -182,7 +247,7 @@ impl Snapshot {
                     READ | OFlags::DIRECTORY,
                     Mode::empty(),
                 )?);
-                self.walk(&sub, &format!("{path}/"), parents, limit)?;
+                self.walk(root, &sub, &format!("{path}/"), parents, limit, remaining)?;
             } else {
                 ensure!(name != "src", "expected source directory");
                 let (mode, bytes) = regular(
@@ -329,13 +394,23 @@ pub fn capture(root: &Path, limit: usize) -> Result<Snapshot> {
     let mut snapshot = Snapshot {
         manifest: Manifest {
             files: BTreeMap::new(),
-            excluded: BTreeSet::new(),
+            // Root build output is always outside this recipe. Creating it
+            // between a preview and an edit must not invalidate a retry.
+            excluded: BTreeSet::from(["target".to_owned()]),
             bytes: 0,
         },
         blobs: BTreeMap::new(),
     };
     let dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
-    snapshot.walk(&dir, "", &mut Vec::new(), limit)?;
+    let mut remaining = 2048;
+    snapshot.walk(
+        root,
+        &dir,
+        "",
+        &mut outer_rules(root)?,
+        limit,
+        &mut remaining,
+    )?;
     snapshot.validate()?;
     Ok(snapshot)
 }
