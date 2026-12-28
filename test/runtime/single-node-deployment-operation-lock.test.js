@@ -18,30 +18,33 @@ import {
   createSingleNodeDeploymentIntent,
 } from '../../src/core/runtime/single-node-deployment-intent.js';
 
-function makeServerFactory() {
+/** @param {net.ListenOptions[]} [attempts] */
+function makeServerFactory(attempts = []) {
   const bound = new Set();
   const createServer = () => {
     const server = new EventEmitter();
-    /** @type {number|undefined} */
-    let port;
+    /** @type {number|string|undefined} */
+    let owned;
     return Object.assign(server, {
-      /** @param {{port: number}} options */
+      /** @param {net.ListenOptions} options */
       listen(options) {
-        port = options.port;
+        attempts.push(options);
+        const address = options.path ?? options.port;
         queueMicrotask(() => {
-          if (bound.has(port)) {
+          if (bound.has(address)) {
             const error = new Error('address in use');
             /** @type {NodeJS.ErrnoException} */ (error).code = 'EADDRINUSE';
             server.emit('error', error);
             return;
           }
-          bound.add(port);
+          bound.add(address);
+          owned = address;
           server.emit('listening');
         });
       },
       /** @param {(error?: Error) => void} callback */
       close(callback) {
-        if (port !== undefined) bound.delete(port);
+        if (owned !== undefined) bound.delete(owned);
         queueMicrotask(() => callback());
       },
       unref() {},
@@ -74,23 +77,51 @@ function deploymentInstanceId(deployment = 'hello-production') {
   );
 }
 
+/** @param {string} id */
+function legacyEndpoint(id) {
+  const digest = createHash('sha256')
+    .update(`wharfie:single-node-deployment-operation-lock:v1\0${id}`)
+    .digest();
+  const port = 49_152 + (digest.readUInt16BE(0) % 16_384);
+  return { host: '127.0.0.1', port, exclusive: true };
+}
+
+/** @param {string} id */
+function currentEndpoint(id) {
+  const digest = createHash('sha256')
+    .update(`wharfie:single-node-deployment-operation-lock:v2\0${id}`)
+    .digest();
+  if (process.platform === 'linux') {
+    return {
+      path: `\0wharfie-lock-${digest.toString('base64url')}`,
+      exclusive: true,
+    };
+  }
+  const port = 16_384 + (digest.readUInt16BE(0) % 16_384);
+  return { host: '127.0.0.1', port, exclusive: true };
+}
+
+/** @param {net.Server} server @param {net.ListenOptions} endpoint */
+async function listen(server, endpoint) {
+  server.listen(endpoint);
+  await once(server, 'listening');
+}
+
 /**
- * Independently reproduce the v1 endpoint. Pick a different fixture deployment
- * if another test or application already has the port before setup.
- * @param {net.Server} server
+ * Pick another fixture deployment if either address is already in use.
+ * @param {net.Server} legacy
+ * @param {net.Server} current
  */
-async function listenOnLegacyPort(server) {
+async function reserveEndpoints(legacy, current) {
   for (let attempt = 0; attempt < 10; attempt++) {
     const id = deploymentInstanceId(`lock-${randomUUID()}`);
-    const digest = createHash('sha256')
-      .update(`wharfie:single-node-deployment-operation-lock:v1\0${id}`)
-      .digest();
-    const port = 49_152 + (digest.readUInt16BE(0) % 16_384);
+    const endpoint = legacyEndpoint(id);
     try {
-      server.listen({ host: '127.0.0.1', port, exclusive: true });
-      await once(server, 'listening');
-      return { id, port };
+      await listen(legacy, endpoint);
+      await listen(current, currentEndpoint(id));
+      return { id, port: endpoint.port };
     } catch (error) {
+      if (legacy.listening) await legacy[Symbol.asyncDispose]();
       if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EADDRINUSE')
         throw error;
     }
@@ -99,6 +130,34 @@ async function listenOnLegacyPort(server) {
 }
 
 describe('single-node deployment operation lock', () => {
+  it.each(['linux', 'darwin', 'win32'])(
+    'pins both lock generations for the #184 deployment on %s',
+    async (platform) => {
+      const original = process.platform;
+      /** @type {net.ListenOptions[]} */
+      const attempts = [];
+      Object.defineProperty(process, 'platform', { value: platform });
+      try {
+        const release = await acquireSingleNodeDeploymentOperationLock(
+          'wsnd1_gZbNBhSYokWF5Lltr21MMgfjMMVF9DcxB3_Kk7ismc8',
+          { createServer: makeServerFactory(attempts) },
+        );
+        await release();
+      } finally {
+        Object.defineProperty(process, 'platform', { value: original });
+      }
+      expect(attempts).toEqual([
+        platform === 'linux'
+          ? {
+              path: '\0wharfie-lock-E2NOv2Ar-1ZPpTpbRYj-hA5eeAI1YF0h-SOC6g-Avr8',
+              exclusive: true,
+            }
+          : { host: '127.0.0.1', port: 21347, exclusive: true },
+        { host: '127.0.0.1', port: 49629, exclusive: true },
+      ]);
+    },
+  );
+
   it.each([
     [
       'an unrelated service',
@@ -113,8 +172,10 @@ describe('single-node deployment operation lock', () => {
     async (_owner, accept) => {
       const connected = jest.fn(accept);
       const server = net.createServer(connected);
-      const { id, port } = await listenOnLegacyPort(server);
+      const successor = net.createServer();
+      const { id, port } = await reserveEndpoints(server, successor);
       try {
+        await successor[Symbol.asyncDispose]();
         await expect(
           acquireSingleNodeDeploymentOperationLock(id),
         ).rejects.toMatchObject({
@@ -123,11 +184,42 @@ describe('single-node deployment operation lock', () => {
           message: `The deployment lock port 127.0.0.1:${port} is in use. Check which process is using this TCP port and retry when it is free.`,
         });
         expect(connected).not.toHaveBeenCalled();
+        // A failed bridge acquisition must have released v2. Its successor
+        // endpoint can be bound independently of the occupied ephemeral port.
+        await listen(successor, currentEndpoint(id));
       } finally {
+        if (successor.listening) await successor[Symbol.asyncDispose]();
         await server[Symbol.asyncDispose]();
       }
     },
   );
+
+  it('refuses an occupied v2 endpoint even when v1 is free', async () => {
+    const connected = jest.fn((/** @type {net.Socket} */ socket) =>
+      socket.destroy(),
+    );
+    const current = net.createServer(connected);
+    const legacy = net.createServer();
+    const { id } = await reserveEndpoints(legacy, current);
+    const endpoint = currentEndpoint(id);
+    try {
+      await legacy[Symbol.asyncDispose]();
+      await expect(
+        acquireSingleNodeDeploymentOperationLock(id),
+      ).rejects.toMatchObject({
+        code: 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY',
+        message: expect.stringContaining(
+          endpoint.path
+            ? `@${endpoint.path.slice(1)}`
+            : `127.0.0.1:${endpoint.port}`,
+        ),
+      });
+      expect(connected).not.toHaveBeenCalled();
+    } finally {
+      if (legacy.listening) await legacy[Symbol.asyncDispose]();
+      await current[Symbol.asyncDispose]();
+    }
+  });
 
   it('excludes a controller with a different data root until the owner dies', async () => {
     const lockModule = new URL(
@@ -193,6 +285,18 @@ describe('single-node deployment operation lock', () => {
         throw new Error('All ten deployment lock test ports were in use.');
       }
       expect(id).toEqual(expect.stringMatching(/^wsnd1_/u));
+      // Neither a legacy executable nor a future v2-only executable can
+      // enter while the bridge is running, independently of its data root.
+      for (const endpoint of [legacyEndpoint(id), currentEndpoint(id)]) {
+        const contender = net.createServer();
+        try {
+          await expect(listen(contender, endpoint)).rejects.toMatchObject({
+            code: 'EADDRINUSE',
+          });
+        } finally {
+          if (contender.listening) await contender[Symbol.asyncDispose]();
+        }
+      }
       await expect(
         acquireSingleNodeDeploymentOperationLock(id),
       ).rejects.toBeInstanceOf(SingleNodeDeploymentOperationBusyError);
@@ -211,20 +315,56 @@ describe('single-node deployment operation lock', () => {
     }
   }, 30_000);
 
-  it('propagates a non-contention bind error unchanged', async () => {
-    const denied = Object.assign(new Error('permission denied'), {
-      code: 'EACCES',
+  it.each([1, 2])(
+    'fails closed on bind %i and cleans up all attempts',
+    async (failure) => {
+      const denied = Object.assign(new Error('permission denied'), {
+        code: 'EACCES',
+      });
+      const create = makeServerFactory();
+      const current = create();
+      const legacy = create();
+      const closeCurrent = jest.spyOn(current, 'close');
+      const closeLegacy = jest.spyOn(legacy, 'close');
+      const failing = failure === 1 ? current : legacy;
+      jest.spyOn(failing, 'listen').mockImplementation(() => {
+        if (failure === 2) throw denied;
+        queueMicrotask(() => failing.emit('error', denied));
+        return failing;
+      });
+      let attempts = 0;
+      await expect(
+        acquireSingleNodeDeploymentOperationLock(deploymentInstanceId(), {
+          createServer: () => (++attempts === 1 ? current : legacy),
+        }),
+      ).rejects.toBe(denied);
+      expect(attempts).toBe(failure);
+      expect(closeCurrent).toHaveBeenCalledTimes(1);
+      expect(closeLegacy).toHaveBeenCalledTimes(failure - 1);
+    },
+  );
+
+  it('releases v2 exactly once even when closing v1 fails', async () => {
+    const create = makeServerFactory();
+    const current = create();
+    const legacy = create();
+    const closeCurrent = jest.spyOn(current, 'close');
+    const error = new Error('close failed');
+    const closeLegacy = jest.spyOn(legacy, 'close').mockImplementation(() => {
+      throw error;
     });
-    const server = net.createServer();
-    jest.spyOn(server, 'listen').mockImplementation(() => {
-      queueMicrotask(() => server.emit('error', denied));
-      return server;
-    });
-    await expect(
-      acquireSingleNodeDeploymentOperationLock(deploymentInstanceId(), {
-        createServer: () => server,
-      }),
-    ).rejects.toBe(denied);
+    let attempts = 0;
+    const release = await acquireSingleNodeDeploymentOperationLock(
+      deploymentInstanceId(),
+      {
+        createServer: () => (++attempts === 1 ? current : legacy),
+      },
+    );
+    const first = release();
+    expect(release()).toBe(first);
+    await expect(first).rejects.toBe(error);
+    expect(closeCurrent).toHaveBeenCalledTimes(1);
+    expect(closeLegacy).toHaveBeenCalledTimes(1);
   });
 
   it('excludes another local coordinator and is reaped on release', async () => {
