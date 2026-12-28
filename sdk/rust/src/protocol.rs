@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::wire::{self, Controls};
@@ -121,7 +122,7 @@ fn parse_error(value: Value) -> Option<ActivityError> {
         code,
         name,
         message,
-        details,
+        details: details.into(),
     })
 }
 
@@ -209,6 +210,12 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
+    /// Return None for a result that isn't exact JSON of at most 1 MiB. The
+    /// frame around it can still make it too large.
+    pub(crate) fn completed(result: impl Serialize) -> Option<Self> {
+        json::to_value(result).map(Self::Completed)
+    }
+
     pub(crate) fn body(self) -> Option<Value> {
         let (kind, error) = match self {
             Self::Completed(result) => return Some(json!({"type":"completed", "result":result})),

@@ -210,13 +210,10 @@ impl App {
                 ));
             };
             match handler(input, ctx) {
-                Ok(result) => json::to_value(result).map_or_else(
-                    || {
-                        report("the activity result is not exact JSON of at most 1 MiB");
-                        Outcome::ProtocolFailed
-                    },
-                    Outcome::Completed,
-                ),
+                Ok(result) => Outcome::completed(result).unwrap_or_else(|| {
+                    report("the activity result is not exact JSON of at most 1 MiB");
+                    Outcome::ProtocolFailed
+                }),
                 Err(error) => Outcome::Failed(error.into()),
             }
         });

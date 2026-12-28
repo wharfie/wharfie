@@ -7,6 +7,7 @@
   "activities": {
     "echo": {},
     "hold": {},
+    "identify": {},
     "nested": {},
     "patient": {},
     "probe": {},
@@ -92,6 +93,27 @@
           "id": "second",
           "kind": "activity",
           "activity": "echo",
+          "input": {
+            "kind": "step-output",
+            "step": "first"
+          }
+        }
+      ]
+    },
+    "identities": {
+      "steps": [
+        {
+          "id": "first",
+          "kind": "activity",
+          "activity": "identify",
+          "input": {
+            "kind": "workflow-input"
+          }
+        },
+        {
+          "id": "second",
+          "kind": "activity",
+          "activity": "identify",
           "input": {
             "kind": "step-output",
             "step": "first"

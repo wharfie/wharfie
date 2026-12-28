@@ -74,6 +74,34 @@ fn sleeper() -> Result<u32, ActivityError> {
     Ok(child.map_err(failed)?.id())
 }
 
+/// Add the key that this invocation would use in another system.
+fn identify(mut keys: Vec<String>, ctx: &Context) -> Result<Vec<String>, ActivityError> {
+    let id = ctx.invocation();
+    let key = json!([
+        "typed-workflows",
+        id.revision_id,
+        id.run_id,
+        id.invocation_id
+    ]);
+    keys.push(key.to_string());
+    Ok(keys)
+}
+
+/// The longest text that `fits`.
+fn longest(fits: impl Fn(&str) -> bool) -> String {
+    let text = "x".repeat(1 << 20);
+    let (mut most, mut too_many) = (0, text.len());
+    while most + 1 < too_many {
+        let middle = most.midpoint(too_many);
+        if fits(&text[..middle]) {
+            most = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    text[..most].into()
+}
+
 fn probe(kind: String, ctx: &Context) -> Result<Value, ActivityError> {
     if kind == "vanish" {
         // Unlike the others, without writing to anything first.
@@ -86,6 +114,8 @@ fn probe(kind: String, ctx: &Context) -> Result<Value, ActivityError> {
         "exit" => exit(0),
         "abort" => abort(),
         "background" => Ok(json!(sleeper()?)),
+        "largest" => Ok(json!(longest(|text| ctx.result_fits(text)))),
+        "too-large" => Ok(json!(longest(|text| ctx.result_fits(text)) + "x")),
         "hang" => {
             let child = sleeper()?;
             ctx.log(
@@ -261,6 +291,7 @@ fn main() -> ExitCode {
         .cli(|args| println!("{args:?}"))
         .activity("echo", echo)
         .activity("hold", hold)
+        .activity("identify", identify)
         .activity("patient", patient)
         .activity("probe", probe)
         .activity("repeat", repeat)

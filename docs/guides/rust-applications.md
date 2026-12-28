@@ -4,7 +4,8 @@ The Rust SDK in [`sdk/rust`](../../sdk/rust) turns one ordinary program into a
 Wharfie application. The program is the CLI, it maps CLI arguments to workflow
 input, and it runs the workflow's activities. You write no JavaScript.
 
-Cargo can fetch the SDK from the `v0.0.19` Git tag or use a local checkout.
+Cargo fetches the SDK from the `v0.0.19` Git tag, so your project doesn't need
+a checkout of Wharfie. The crates aren't on crates.io.
 Build on the target platform: macOS on Apple silicon or glibc Linux on x64
 or arm64. CI uses Rust 1.100.1.
 
@@ -38,7 +39,12 @@ wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" 
 wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
 ```
 
-To use a local checkout instead, replace just the two Wharfie lines:
+This guide can be ahead of the tag. Whatever is marked **not in v0.0.19** needs
+a later commit: on both lines, replace `tag = "v0.0.19"` with the same
+`rev = "FULL_COMMIT_SHA"`. Everything else works with the tag.
+
+To change the SDK itself, use a local checkout and replace just the two
+Wharfie lines:
 
 ```toml
 wharfie-app = { path = "/path/to/wharfie/sdk/rust" }
@@ -136,7 +142,8 @@ For the Node builder, use `app.run()` as the final expression instead, omit
   types.
 
 Register only what a program needs. A program that only runs activities has no
-`cli` or `mapper`. `cargo doc --open` in `sdk/rust` shows the whole API.
+`cli` or `mapper`. To read the whole API at the version you depend on, run
+`cargo doc --open --no-deps -p wharfie-app -p wharfie-resident` in your project.
 
 ### Keep a lookup out of the execution ledger
 
@@ -314,8 +321,50 @@ the attempt stays [uncertain](rust-operations.md#cancel-a-run).
 `Context` stays on the handler's thread. If you start other threads or an async
 runtime, check from that thread and pass the news on yourself.
 
-`ctx.invocation()` has the revision, run, invocation, attempt and deadline. The
-invocation ID stays the same if the host starts another attempt.
+`ctx.invocation()` has the revision, run, invocation, attempt and deadline.
+
+## Use an idempotency key in another system
+
+The invocation ID stays the same if the host starts another attempt, but it is
+unique only within its run. **Every direct invocation is called `manual`.** As
+a key on its own, it would make a payment service treat your second run as a
+repeat of the first. Combine it with the run ID, using `serde_json = "1"`:
+
+```rust
+use wharfie_app::Invocation;
+
+fn external_key(environment: &str, id: &Invocation) -> String {
+    let scope = ["count-words", environment];
+    serde_json::json!([scope, id.revision_id, id.run_id, id.invocation_id]).to_string()
+}
+```
+
+| Compared with an earlier call                      | Key       |
+| -------------------------------------------------- | --------- |
+| Another attempt at the same invocation             | Same      |
+| Another direct run, although both are `manual`     | Different |
+| Another step of the same workflow run              | Different |
+| Another occurrence or retry of a runtime job       | Different |
+| Another immediate MCP call                         | Different |
+| The same run name and program in another data root | Same      |
+
+- **Scope.** A run ID comes from the application ID and the run name, not from
+  the data root. If staging and production run the same program against one
+  destination, tell them apart with a [declared setting](#declare-activity-settings)
+  such as `MYAPP_ENVIRONMENT`, and give a replacement worker the same value. On
+  the Node host, pass the environment through the input.
+- **Revision.** A run keeps its revision, so including it doesn't change the
+  key on a retry. It separates builds that use the same run name in different
+  data roots.
+- **Format.** Keep the JSON array. IDs are opaque, so joining them with a
+  separator could make two keys equal. Hash the result if the other system
+  limits its length or characters.
+- **Attempts.** Leave out the attempt ID and fencing token. They change.
+
+The key names one request to run something. To act once per order however often
+it is requested, use the order's own ID. The Node-free resident doesn't start
+another attempt after an unknown outcome: look the key up in the other system,
+then [settle the run](rust-operations.md#protect-writers-and-settle-unknown-outcomes).
 
 ## Know the outcomes
 
@@ -357,6 +406,14 @@ impl From<ActivityError> for Error {
 }
 ```
 
+Add structured data with `error.details.insert("limit".into(), 3.into())`.
+**Not in v0.0.19:** `details` is a `Box<Map<String, Value>>` instead of a plain
+`Map`. Inserting, reading and the JSON that the host receives are unchanged. If
+you assign a whole map, write `error.details = map.into()`. If you take it out,
+write `*error.details`. The box keeps the error under 128 bytes. With v0.0.19,
+Clippy's `result_large_err` rejects handlers if any dependency enables the
+`preserve_order` feature of `serde_json`.
+
 A panic is reported without its message, on stderr too, because the message may
 contain application data. Panics need the default `panic = "unwind"`. With
 `panic = "abort"` the attempt has no outcome.
@@ -377,7 +434,10 @@ empty one. A mapper's stdin isn't, so don't read it there.
   beyond ±(2⁵³ − 1), including floats, are refused. Send them as strings.
 - An activity's input has the same limits, but breaking them leaves no outcome.
   Check that an earlier JavaScript step can't return such a number.
-- An encoded frame holds at most 1 MiB. Pass larger data as a file path.
+- An encoded frame holds at most 1 MiB. Pass larger data as a file path, or
+  [check that a result fits](#check-that-a-result-fits).
+- The Node-free resident refuses a result, error or log with more than 64 levels
+  of nesting. That leaves the attempt uncertain.
 - One attempt can log 256 entries and 8 MiB. After that `ctx.log` returns an
   error, and the handler can still finish.
 - The Node host doesn't offer `runtime.effects` to native activities.
@@ -387,6 +447,37 @@ empty one. A mapper's stdin isn't, so don't read it there.
   Before `run()`, do nothing that needs the environment or has side effects.
 - A child process inherits `WHARFIE_NATIVE_MODE`. Remove that variable if you
   run your own program's CLI from a handler.
+
+### Check that a result fits
+
+**Not in v0.0.19.** A result that is too large ends the attempt as
+`protocol-failed` after the work is done. `ctx.result_fits(&result)` tells you
+first, so that you can return less:
+
+```rust
+fn list(mut rows: Vec<String>, ctx: &Context) -> Result<Vec<String>, ActivityError> {
+    while !ctx.result_fits(&rows) {
+        ctx.checkpoint()?;
+        if rows.is_empty() {
+            return Err(ActivityError::new("result-too-large", "No row fits."));
+        }
+        rows.truncate(rows.len() / 2);
+    }
+    Ok(rows)
+}
+```
+
+It encodes the real `completed` frame, including the protocol's own fields,
+escapes and multibyte text, and applies the JSON rules above. It sends nothing
+and uses up no log or attempt. Ask about the exact value that you return, after
+your last log and managed write.
+
+`false` can also mean that the value isn't exact JSON, for example because of a
+NaN, so always end the loop. `true` covers this frame only. An interruption
+still decides the outcome, and the resident's nesting limit still applies. A
+workflow step that takes the result as its input fails if its own frame, which
+has more fields, has no room for it. In-process MCP tools have no `Context` and
+can't ask.
 
 ## Try the example
 
@@ -400,8 +491,9 @@ One difference is deliberate: it keeps `..` and a trailing `/` in `path`, which
 JavaScript's `path.resolve` removes. After a symbolic link to a directory, `..`
 leads elsewhere, so removing it could check another file.
 
-For the Node-free executable, [build the resident example](#run-it-without-node).
-For the Node package, from `sdk/rust`:
+Only the example itself needs a checkout of the repository. For the Node-free
+executable, [build the resident example](#run-it-without-node). For the Node
+package, from `sdk/rust`:
 
 ```sh
 cargo build --release --locked --workspace
@@ -532,10 +624,10 @@ For a persistent service, updates and recovery during an activity, see
 ## Serve local MCP tools
 
 Add `features = ["mcp"]` to your existing `wharfie-resident` dependency
-in `Cargo.toml`. For example, with a local checkout:
+in `Cargo.toml`:
 
 ```toml
-wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["mcp"] }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19", features = ["mcp"] }
 ```
 
 Add an `mcp.tools` object to your embedded manifest. Each tool selects one
@@ -543,7 +635,7 @@ Add an `mcp.tools` object to your embedded manifest. Each tool selects one
 The client sees only the tool names,
 descriptions and input schemas. The declarations are part of the app revision.
 The [greetings example](../../sdk/rust/resident/examples/mcp-greetings.rs)
-shows all three. Build it from `sdk/rust`:
+shows all three. To try it, clone the repository and build it from `sdk/rust`:
 
 ```sh
 cargo build --locked --release -p wharfie-resident --features mcp --example mcp-greetings

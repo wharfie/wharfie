@@ -10,6 +10,7 @@ import {
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_CUMULATIVE_PAYLOAD_BYTES as MAX_LOG_BYTES,
   EXECUTION_LEDGER_ATTEMPT_LOG_MAX_ENTRIES as MAX_LOGS,
 } from '../../../src/core/lib/ledger/attempt-log.js';
+import { ACTIVITY_PROTOCOL_MAX_ENCODED_FRAME_BYTES as MAX_FRAME_BYTES } from '../../../src/core/runtime/activity-protocol.js';
 import {
   attempt,
   attemptWithEffects,
@@ -91,6 +92,32 @@ test('the context carries every host identity and separate metadata', async () =
   });
   const without = await attempt(GUEST, startFrame('context'));
   assert.equal(without.terminal.result.deadline, null);
+});
+
+test('the documented external key follows an invocation, not an attempt', async () => {
+  const key = async (/** @type {object} */ fields) => {
+    const start = startFrame('external-key', 'production', fields);
+    return (await attempt(GUEST, start)).terminal.result;
+  };
+  const direct = { runId: 'run-1', invocationId: 'manual' };
+  const first = await key(direct);
+  const retry = { attemptId: 'attempt-2', fencingToken: 'fence-2' };
+  assert.equal(await key({ ...direct, ...retry }), first);
+
+  const others = [
+    { runId: 'run-2', invocationId: 'manual' }, // Another direct run.
+    { runId: 'run-1', invocationId: 'wfi_first' }, // Two steps of one run.
+    { runId: 'run-1', invocationId: 'wfi_second' },
+    { ...direct, revisionId: `wrv1_${'B'.repeat(42)}A` },
+    { ...direct, input: 'staging' },
+    // IDs that would run together with a separator between them.
+    { runId: 'a:b', invocationId: 'c' },
+    { runId: 'a', invocationId: 'b:c' },
+    { runId: 'a","b', invocationId: 'c' },
+    { runId: 'a', invocationId: 'b","c' },
+  ];
+  const keys = await Promise.all(others.map(key));
+  assert.equal(new Set([first, ...keys]).size, others.length + 1);
 });
 
 test('a failed handler reports a typed error and still exits 0', async () => {
@@ -232,6 +259,48 @@ test('an unusable result or error is a protocol failure', async () => {
   for (const input of ['code', 'name', 'details', 'message']) {
     const { terminal } = await attempt(GUEST, startFrame('bad-error', input));
     assert.equal(terminal.type, 'protocol-failed', input);
+  }
+});
+
+test('asking whether a result fits predicts its outcome and sends nothing', async () => {
+  const attemptId = '"\\é';
+  // The tenth frame has a longer sequence number than the first.
+  for (const [unit, logs] of [
+    ['x', 0],
+    ['"\n\u0001', 9],
+    ['é😀', 0],
+  ]) {
+    const around = Buffer.byteLength(
+      JSON.stringify({
+        protocol: 'wharfie.activity',
+        protocolVersion: 1,
+        type: 'completed',
+        attemptId,
+        sequence: Number(logs) + 1,
+        result: '',
+      }),
+    );
+    const size = Buffer.byteLength(JSON.stringify(unit)) - 2;
+    const count = Math.floor((MAX_FRAME_BYTES - around) / size);
+    const padding = (MAX_FRAME_BYTES - around) % size;
+    for (const [extra, fits] of [
+      [0, true],
+      [1, false],
+    ]) {
+      const result = [unit, count, padding + Number(extra)];
+      const run = await attempt(
+        GUEST,
+        startFrame('preflight', { logs, result }, { attemptId }),
+      );
+      const { terminal, stdout, stderr } = run;
+      assert.equal(stderr, `fits: ${fits}\n`);
+      assert.equal(terminal.type, fits ? 'completed' : 'protocol-failed');
+      assert.equal(run.logs.length, logs);
+      assert.equal(terminal.sequence, Number(logs) + 1);
+      const sent = decode(stdout).at(-1);
+      const bytes = Buffer.byteLength(JSON.stringify(sent));
+      if (fits) assert.equal(bytes, MAX_FRAME_BYTES);
+    }
   }
 });
 
