@@ -1,13 +1,17 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  appendFileSync,
+  closeSync,
   constants,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   rmdirSync,
   rmSync,
@@ -108,10 +112,6 @@ for pid in $(pgrep -P "$parent"); do
     for child in $(pgrep -P "$pid"); do ps -o pid=,ppid=,stat=,etime= -p "$child"; done
     if [ -x /usr/bin/sample ]; then
       /usr/bin/sample "$pid" 2 -file "$staging/$pid.stack" > /dev/null 2>&1
-      if [ -f "$staging/$pid.stack" ]; then
-        echo "=== sample of pid $pid"
-        head -n 800 "$staging/$pid.stack"
-      fi
     else
       for task in /proc/$pid/task/*; do
         [ -d "$task" ] || continue
@@ -123,6 +123,71 @@ for pid in $(pgrep -P "$parent"); do
   : > "$staging/$pid.done"
 done
 `;
+
+// Only fixed labels can accompany addresses. A thread name can contain
+// arbitrary argv, including newlines that look like additional frames.
+const MAC_STACK_LABELS = new Set([
+  'uv_run',
+  'uv__io_poll',
+  'uv_sem_wait',
+  'kevent',
+  'kevent64',
+  'poll',
+  'select',
+  'read',
+  'write',
+  '_pthread_cond_wait',
+  '__psynch_cvwait',
+  '__psynch_mutexwait',
+  '__ulock_wait',
+  '__ulock_wait2',
+  'semaphore_wait_trap',
+  'mach_msg2_trap',
+]);
+
+/**
+ * Project the private macOS sample into numeric threads and stack frames.
+ * Never copy raw headers, paths, queue/thread names or unknown symbol text.
+ * @param {string} file - Staged process state, beside the raw stack.
+ * @param {number} pid - Timed-out command.
+ * @returns {void} - Unavailable stack data leaves process state intact.
+ */
+function appendMacStack(file, pid) {
+  try {
+    const bytes = Buffer.alloc(512 * 1024);
+    const fd = openSync(
+      `${file}.stack`,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    let size;
+    try {
+      size = readSync(fd, bytes);
+    } finally {
+      closeSync(fd);
+    }
+    const lines = bytes.toString('utf8', 0, size).split('\n', 800);
+    const start = lines.indexOf('Call graph:');
+    if (start < 0) return;
+    const stack = [];
+    for (const line of lines.slice(start + 1)) {
+      if (/^(Total number|Sort by|Binary Images:)/.test(line)) break;
+      const thread = /^ +\d+ Thread_\d+/.exec(line);
+      if (thread) {
+        stack.push(thread[0]);
+        continue;
+      }
+      const frame = /^([ +!:|]{1,512}\d+) +(\S+)/.exec(line);
+      const address = / \[(0x[0-9a-fA-F]{1,16})\]$/.exec(line);
+      if (!stack.length || !frame || !address) continue;
+      const label = MAC_STACK_LABELS.has(frame[2]) ? `${frame[2]} ` : '';
+      stack.push(`${frame[1]} ${label}[${address[1]}]`);
+    }
+    if (stack.length)
+      appendFileSync(file, `=== sample of pid ${pid}\n${stack.join('\n')}\n`);
+  } catch {
+    // Keep the process state even if the stack writer failed or was late.
+  }
+}
 
 /**
  * Sample a bounded command shortly before its deadline. Settle synchronously
@@ -220,6 +285,7 @@ export function startTimeoutSampler(timeoutMs, options = {}) {
           }
           const stat = lstatSync(file);
           if (!stat.isFile() || !stat.size) return undefined;
+          if (existsSync(`${file}.stack`)) appendMacStack(file, timedOutPid);
           ensureRealDirectory(path.dirname(path.dirname(directory)));
           ensureRealDirectory(path.dirname(directory));
           ensureRealDirectory(directory);

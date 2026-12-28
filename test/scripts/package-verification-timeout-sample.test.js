@@ -50,6 +50,9 @@ describeOnUnix('a bounded command that times out', () => {
       writeFileSync(process.argv[2], String(child.pid));
       writeFileSync(process.argv[1], String(process.pid));
       process.title = 'private-target';
+      new (require('node:worker_threads').Worker)('${hang}', {
+        eval: true, name: process.argv[4],
+      });
       ${hang}`;
     const sibling = spawn(process.execPath, ['-e', hang, 'private-sibling'], {
       stdio: 'ignore',
@@ -59,7 +62,14 @@ describeOnUnix('a bounded command that times out', () => {
     try {
       runCommand(
         process.execPath,
-        ['-e', target, pidPath, childPidPath, 'private-target'],
+        [
+          '-e',
+          target,
+          pidPath,
+          childPidPath,
+          'private-target',
+          'private-worker',
+        ],
         {
           timeoutMs: 12_000,
           killSignal: 'SIGKILL',
@@ -87,6 +97,7 @@ describeOnUnix('a bounded command that times out', () => {
     ]);
     expect(text).not.toContain('private-sibling');
     expect(text).not.toContain('private-target');
+    expect(text).not.toContain('private-worker');
     expect(text).not.toContain('private-descendant');
     expect(text).toMatch(
       new RegExp(
@@ -96,9 +107,55 @@ describeOnUnix('a bounded command that times out', () => {
     );
     expect(text).toMatch(/=== pid \d+\n\s*\d+\s+\d+\s+\S+/);
     expect(text).toMatch(
-      process.platform === 'linux' ? /-- task \d+/ : /=== sample of pid \d+/,
+      process.platform === 'linux'
+        ? /-- task \d+/
+        : /=== sample of pid \d+\n +\d+ Thread_\d+\n.*\[0x[0-9a-f]+\]/i,
     );
   }, 60_000);
+
+  test('keeps macOS stack addresses without raw titles, thread names or injected lines', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'wharfie-timeout-sample-'));
+    roots.push(root);
+    const directory = path.join(root, 'validation-failures', 'samples');
+    const sampler = startTimeoutSampler(60_000, {
+      directory,
+      stagingParent: root,
+    });
+    const staging = path.join(root, readdirSync(root)[0]);
+    const file = path.join(staging, '42');
+    writeFileSync(file, 'state\n');
+    writeFileSync(
+      `${file}.stack`,
+      [
+        'Process: npm run private-title',
+        'Call graph:',
+        '    10 Thread_123   DispatchQueue_1: private-queue',
+        '    + 10 uv_run  (in node) + 408  [0x1234]',
+        '    10 Thread_456: private-argument',
+        'private-continuation',
+        '',
+        '      10 private-symbol  (in private-image) + 8  [0x5678]',
+        '        10 kevent  (in libsystem_kernel.dylib) + 8  [0x9abc]',
+        'Binary Images:',
+        '/private/path',
+      ].join('\n'),
+    );
+    writeFileSync(`${file}.done`, '');
+    const sample = sampler?.settle(42);
+    expect(readFileSync(path.join(directory, String(sample)), 'utf8')).toBe(
+      [
+        'state',
+        '=== sample of pid 42',
+        '    10 Thread_123',
+        '    + 10 uv_run [0x1234]',
+        '    10 Thread_456',
+        '      10 [0x5678]',
+        '        10 kevent [0x9abc]',
+        '',
+      ].join('\n'),
+    );
+    expect(existsSync(staging)).toBe(false);
+  });
 
   test('keeps a late stack and ignores another PID’s completion marker', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'wharfie-timeout-sample-'));

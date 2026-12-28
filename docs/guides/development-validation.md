@@ -116,8 +116,10 @@ On macOS and Linux, a package command with a deadline of at least 12 seconds
 is sampled six seconds before that deadline. Only a timeout keeps the sample
 under `validation-failures/samples/` (up to ten files). The JSON report names
 it when available, including for coordinator inspection and takeover. Samples
-contain process state and may include stack frames and local paths. They omit
-command arguments and unrelated verifier children. A finished sample adds no
+contain process state and may include stack frames. They omit command arguments
+and unrelated verifier children. On macOS the report keeps numeric thread IDs,
+frame counts, addresses and selected wait functions, omitting raw process,
+thread and queue names that can contain arguments. A finished sample adds no
 wait. The verifier waits up to one second for a missing sample or up to five
 seconds total for a recording in progress, then keeps any partial evidence
 and stops the sampler.
