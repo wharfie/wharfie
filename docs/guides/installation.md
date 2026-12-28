@@ -122,7 +122,7 @@ and the commands below. The published v0.0.17 builder predates
 <app> wharfie deployment rollback --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment recover --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
-<app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment destroy --deployment-instance <id> --confirm-data-loss <incarnation-id> [--data-root <absolute>] [--json]
 ```
 
 AWS preview/apply requires a region and uses the ordinary credential chain;
@@ -156,7 +156,9 @@ Help and every Hetzner path remain available without the companion.
 The AWS path requires suitable default-VPC public-network prerequisites;
 Hetzner uses its public network and Wharfie creates no private network. Destroy
 removes the bounded resources Wharfie created, including the node and its
-root-disk data. Packaged `deployment inspect` and `deployment reconcile` are
+root-disk data. In this checkout, use `journal.incarnationId` from
+`deployment status --json` to [confirm permanent data loss](cli-reference.md#confirm-cloud-data-loss).
+An unconfirmed destroy refuses to start. Packaged `deployment inspect` and `deployment reconcile` are
 not exposed yet.
 The AWS path has completed a live packaged apply/activate/adopt/restart/destroy
 slice and independently verified cleanup. The Hetzner path has current-contract
@@ -170,7 +172,7 @@ Keep the original data root and credentials. On AWS, a first EC2 launch
 refused for a recognized quota or permission error (for example
 `VcpuLimitExceeded`) reports that code after Wharfie checks for an instance
 and disk. Fix the cause and repeat `deployment apply`, or run
-`deployment destroy` to remove the security group without launching a node.
+the confirmed `deployment destroy` to remove the security group without launching a node.
 An earlier request whose reply was lost is different: even a later refusal
 cannot prove that the first request failed. Wharfie keeps the paired create
 records and checks inventory. Recovery can replay the same fenced request

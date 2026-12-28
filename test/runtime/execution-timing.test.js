@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as realDelay } from 'node:timers/promises';
 
 import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
 import {
@@ -98,6 +99,7 @@ async function createRun(step = {}) {
   return {
     ledger,
     runId,
+    effect: join(directory, 'entered'),
     inspect,
     wait: (/** @type {number} */ ms) => {
       skew += ms;
@@ -143,6 +145,43 @@ async function createRun(step = {}) {
   };
 }
 
+/**
+ * The real worker must reach the chosen phase before its host watchdog fires.
+ * A wall-clock timer can fire at a floored 999 ms for a 1,000 ms delay.
+ * @param {Awaited<ReturnType<typeof createRun>>} run
+ * @param {'startup'|'handler'} phase
+ */
+async function runToTimeout(run, phase) {
+  const enter = `require('node:fs').writeFileSync(${JSON.stringify(run.effect)}, '');`;
+  const startup = phase === 'startup';
+  jest.useFakeTimers({
+    doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'hrtime'],
+  });
+  try {
+    const pending = startup
+      ? run.run(`${enter} ${pause(30_000)}`, 1000)
+      : run.run(
+          `${symbol} = () => { ${enter} return new Promise(() => {}); };`,
+        );
+    try {
+      const signal = AbortSignal.timeout(10_000);
+      while (!existsSync(run.effect)) {
+        const early = await Promise.race([
+          pending,
+          realDelay(10, undefined, { signal }),
+        ]);
+        if (early) throw new Error(`Worker ended before entering ${phase}.`);
+      }
+    } finally {
+      // Handler deadline plus cancellation grace. Worker I/O stays real.
+      await jest.advanceTimersByTimeAsync(startup ? 1000 : 1500 + 50);
+      await pending;
+    }
+  } finally {
+    jest.useRealTimers();
+  }
+}
+
 describe('execution timing', () => {
   test('attributes a long queue wait separately from a slow successful attempt', async () => {
     const run = await createRun();
@@ -169,15 +208,10 @@ describe('execution timing', () => {
     const loaded = await createRun();
     // Module initialization outlasts the ready limit, like a starved host. It
     // already had an effect, so an unsent start frame cannot justify a retry.
-    const effect = join(tmpdir(), `wharfie-timing-effect-${loaded.runId}`);
-    cleanups.push(async () => rmSync(effect, { force: true }));
-    await loaded.run(
-      `require('node:fs').writeFileSync(${JSON.stringify(effect)}, ''); ${pause(5000)}`,
-      1000,
-    );
-    expect(existsSync(effect)).toBe(true);
+    await runToTimeout(loaded, 'startup');
+    expect(existsSync(loaded.effect)).toBe(true);
     const slow = await createRun({ timeoutMs: 1500 });
-    await slow.run(`${symbol} = () => new Promise(() => {});`);
+    await runToTimeout(slow, 'handler');
 
     const [startup] = (await loaded.timing()).attempts;
     const [handler] = (await slow.timing()).attempts;
@@ -186,13 +220,14 @@ describe('execution timing', () => {
       startFrame: 'not-sent',
       outcome: 'uncertain',
     });
-    expect(startup.runnerMs).toBeGreaterThanOrEqual(1000);
+    expect(startup.runnerMs).toBe(1000);
     expect(handler).toMatchObject({
       lastPhase: 'handler',
       startFrame: 'sent',
       outcome: 'uncertain',
     });
-    expect(handler.attemptMs).toBeGreaterThanOrEqual(1000);
+    expect(handler.runnerMs).toBe(1550);
+    expect(handler.attemptMs).toBe(1550);
     for (const run of [loaded, slow]) {
       const view = createExecutionLedgerOperatorView(await run.inspect());
       expect(view.run.status).toBe('BLOCKED');

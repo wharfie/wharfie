@@ -146,7 +146,8 @@ The run:
     `deployment rollback` must verify A under the same request ID. Both completed
     run histories, outputs, and activity markers must survive. Replaying recovery
     must return `repair` and keep A selected.
-14. Uses the original A executable's packaged `wharfie deployment destroy`, then
+14. Uses the original A executable's packaged `wharfie deployment destroy`
+    with `--confirm-data-loss` for the disposable journal's pinned incarnation, then
     independently queries the provider for the recorded resource IDs and the
     run's ownership inventory. Cleanup accepts the recorded A/B release pair
     while keeping the original provider authority fixed. Success requires
@@ -160,7 +161,11 @@ as successful recovery. The supervising acceptance runner remains alive to
 observe faults and own cleanup; the process that submitted the application work
 has exited.
 
-The runner attempts cleanup after a failed acceptance phase as well. A failed
+The runner attempts cleanup after a failed acceptance phase as well. If apply
+lost its reply, cleanup can pin the first journal matching the run. A different
+incarnation blocks cleanup and preserves the workspace for investigation.
+Use controllers built with the confirmation option; cleanup never retries an
+unknown option as an unconfirmed destroy. A failed
 phase remains a failure even if cleanup succeeds. Unit tests and CI do not
 provision hosts or use live cloud credentials.
 

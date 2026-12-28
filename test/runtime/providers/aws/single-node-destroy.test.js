@@ -320,6 +320,7 @@ function makeDestroyedJournal(fixture) {
  * @property {Error} [closeError] Injected authority cleanup failure.
  * @property {Error} [releaseError] Injected lock cleanup failure.
  * @property {boolean} [crashAfterDestroyAttempt] Crash after a delete fence.
+ * @property {boolean} [losePolicyReply] Crash after committing purge consent.
  * @property {boolean} [crashAfterRecoveredResource] Crash after create recovery.
  * @property {boolean} [malformedAuthority] Add an unsupported authority field.
  */
@@ -446,6 +447,13 @@ function makeHarness(options = {}) {
           } else {
             events.push(`journal-${committed.generation}`);
           }
+          if (
+            options.losePolicyReply &&
+            !prior.rootDiskPolicy &&
+            committed.rootDiskPolicy
+          ) {
+            throw new Error('lost policy commit reply');
+          }
           return committed;
         },
       };
@@ -457,6 +465,7 @@ function makeHarness(options = {}) {
      */
     reconcilePreparedCreates: async function (value) {
       expect(this).toBeUndefined();
+      expect(journal?.rootDiskPolicy).toBe('purge');
       reconcileCalls += 1;
       events.push('reconcile');
       reconciliationInputs.push(value);
@@ -465,9 +474,6 @@ function makeHarness(options = {}) {
         (role) =>
           value.storedMutationAttempts[role] !== null &&
           value.storedResourceIds[role] === null,
-      );
-      await value.recordMutationAttempts(
-        pending.map((role) => value.storedMutationAttempts[role]),
       );
       /** @type {Record<string, string|null>} */
       const recoveredIds = {
@@ -508,6 +514,7 @@ function makeHarness(options = {}) {
      */
     convergeDestruction: async function (value) {
       expect(this).toBeUndefined();
+      expect(journal?.rootDiskPolicy).toBe('purge');
       destructionCalls += 1;
       events.push(`destroy-${destructionCalls}`);
       destructionInputs.push(value);
@@ -585,11 +592,69 @@ function destroyInput(harness) {
   };
 }
 
+/** @param {ReturnType<typeof makeHarness>} harness */
+function confirmDestroy(harness) {
+  return harness.coordinator.destroy(
+    destroyInput(harness),
+    harness.fixture.providerIntent.incarnationId,
+  );
+}
+
 describe('AWS single-node destroy coordinator', () => {
+  it.each(/** @type {const} */ (['provisioned', 'computePrepared', 'legacy']))(
+    'refuses unconfirmed root loss before AWS access, including %s',
+    async (state) => {
+      const fixture = makeFixture();
+      const journal =
+        state === 'legacy'
+          ? advanceSingleNodeDeploymentJournal(
+              makeJournal(fixture, 'provisioned'),
+              'destroying',
+            )
+          : makeJournal(fixture, state);
+      const harness = makeHarness({ journal });
+      for (const confirmation of [
+        undefined,
+        journal.deploymentInstanceId,
+        true,
+      ]) {
+        await expect(
+          harness.coordinator.destroy(destroyInput(harness), confirmation),
+        ).rejects.toThrow(`--confirm-data-loss ${journal.incarnationId}`);
+      }
+      expect(harness.getJournal()).toBe(journal);
+      expect(harness.createOperationAuthority).not.toHaveBeenCalled();
+      expect(harness.getDestructionCalls()).toBe(0);
+      if (state === 'legacy') {
+        await confirmDestroy(harness);
+        expect(harness.getJournal()?.rootDiskPolicy).toBe('purge');
+      }
+    },
+  );
+
+  it('commits consent before prepared-create replay and resumes after losing that commit reply', async () => {
+    const harness = makeHarness({
+      journal: makeJournal(makeFixture(), 'computePrepared'),
+      losePolicyReply: true,
+    });
+    await expect(confirmDestroy(harness)).rejects.toThrow(
+      'lost policy commit reply',
+    );
+    expect(harness.getReconcileCalls()).toBe(0);
+    expect(harness.getDestructionCalls()).toBe(0);
+    expect(harness.getJournal()).toMatchObject({
+      phase: 'destroying',
+      rootDiskPolicy: 'purge',
+      destroyAttempts: [],
+    });
+    await harness.coordinator.destroy(destroyInput(harness));
+    expect(harness.getJournal()?.phase).toBe('destroyed');
+  });
+
   it('persists ordered absence evidence and returns the stable result contract', async () => {
     const harness = makeHarness();
 
-    const result = await harness.coordinator.destroy(destroyInput(harness));
+    const result = await confirmDestroy(harness);
 
     expect(result).toEqual({
       schemaVersion: AWS_SINGLE_NODE_DESTROY_RESULT_SCHEMA_VERSION,
@@ -619,13 +684,13 @@ describe('AWS single-node destroy coordinator', () => {
       journal: makeJournal(fixture, 'securityGroupPrepared'),
     });
 
-    await harness.coordinator.destroy(destroyInput(harness));
+    await confirmDestroy(harness);
 
     expect(harness.getReconcileCalls()).toBe(1);
     expect(harness.reconciliationInputs[0].cloudInitBytes).toBeNull();
     expect(harness.ensureSshIdentity).not.toHaveBeenCalled();
-    expect(harness.events.indexOf('recovered-securityGroup')).toBeLessThan(
-      harness.events.indexOf('phase-destroying'),
+    expect(harness.events.indexOf('phase-destroying')).toBeLessThan(
+      harness.events.indexOf('reconcile'),
     );
     expect(harness.getJournal()?.phase).toBe('destroyed');
   });
@@ -636,7 +701,7 @@ describe('AWS single-node destroy coordinator', () => {
       journal: makeJournal(fixture, 'computePrepared'),
     });
 
-    await harness.coordinator.destroy(destroyInput(harness));
+    await confirmDestroy(harness);
 
     expect(harness.ensureSshIdentity).toHaveBeenCalledTimes(1);
     expect(Buffer.from(harness.reconciliationInputs[0].cloudInitBytes)).toEqual(
@@ -645,8 +710,8 @@ describe('AWS single-node destroy coordinator', () => {
     expect(harness.events.indexOf('identity')).toBeLessThan(
       harness.events.indexOf('reconcile'),
     );
-    expect(harness.events.indexOf('recovered-rootVolume')).toBeLessThan(
-      harness.events.indexOf('phase-destroying'),
+    expect(harness.events.indexOf('phase-destroying')).toBeLessThan(
+      harness.events.indexOf('reconcile'),
     );
   });
 
@@ -664,9 +729,7 @@ describe('AWS single-node destroy coordinator', () => {
     );
     const harness = makeHarness({ journal });
 
-    await expect(
-      harness.coordinator.destroy(destroyInput(harness)),
-    ).rejects.toThrow(
+    await expect(confirmDestroy(harness)).rejects.toThrow(
       'SSH identity conflicts with durable cloud-init authority',
     );
 
@@ -685,9 +748,7 @@ describe('AWS single-node destroy coordinator', () => {
     const harness = makeHarness({ authorityScope: otherScope });
     const initialId = harness.getJournal()?.journalId;
 
-    await expect(
-      harness.coordinator.destroy(destroyInput(harness)),
-    ).rejects.toThrow(
+    await expect(confirmDestroy(harness)).rejects.toThrow(
       'ambient credentials do not match durable provider scope',
     );
 
@@ -700,9 +761,9 @@ describe('AWS single-node destroy coordinator', () => {
   it('resumes a durably fenced deletion after a crash without replacing it', async () => {
     const harness = makeHarness({ crashAfterDestroyAttempt: true });
 
-    await expect(
-      harness.coordinator.destroy(destroyInput(harness)),
-    ).rejects.toThrow('injected crash after destroy attempt');
+    await expect(confirmDestroy(harness)).rejects.toThrow(
+      'injected crash after destroy attempt',
+    );
     const attempt = harness.getJournal()?.destroyAttempts[0];
     expect(attempt?.role).toBe('instance');
 
@@ -723,10 +784,10 @@ describe('AWS single-node destroy coordinator', () => {
       crashAfterRecoveredResource: true,
     });
 
-    await expect(
-      harness.coordinator.destroy(destroyInput(harness)),
-    ).rejects.toThrow('injected crash after recovered resource');
-    expect(harness.getJournal()?.phase).toBe('provisioning');
+    await expect(confirmDestroy(harness)).rejects.toThrow(
+      'injected crash after recovered resource',
+    );
+    expect(harness.getJournal()?.phase).toBe('destroying');
     expect(harness.getJournal()?.resources[0].providerResourceId).toBe(
       IDS.securityGroup,
     );
@@ -768,9 +829,9 @@ describe('AWS single-node destroy coordinator', () => {
   it('closes an opened authority whose remaining contract is malformed', async () => {
     const harness = makeHarness({ malformedAuthority: true });
 
-    await expect(
-      harness.coordinator.destroy(destroyInput(harness)),
-    ).rejects.toThrow('operationAuthority fields are invalid');
+    await expect(confirmDestroy(harness)).rejects.toThrow(
+      'operationAuthority fields are invalid',
+    );
 
     expect(harness.close).toHaveBeenCalledTimes(1);
     expect(harness.getDestructionCalls()).toBe(0);
@@ -792,7 +853,7 @@ describe('AWS single-node destroy coordinator', () => {
 
     let caught;
     try {
-      await harness.coordinator.destroy(destroyInput(harness));
+      await confirmDestroy(harness);
     } catch (error) {
       caught = error;
     }

@@ -15,9 +15,9 @@ use std::{
 
 pub(crate) const USAGE: &str = "\
 <app> [ARG...]
-<app> wharfie run --name NAME -- [ARG...]
-<app> wharfie run --name NAME --workflow ID --input JSON
-<app> wharfie run --name NAME --activity ID --input JSON
+<app> wharfie run --name NAME [--result-only] -- [ARG...]
+<app> wharfie run --name NAME [--result-only] --workflow ID --input JSON
+<app> wharfie run --name NAME [--result-only] --activity ID --input JSON
 <app> wharfie submit --name NAME --activity ID --input JSON
 <app> wharfie start --name NAME (-- [ARG...] | --workflow ID --input JSON)
 <app> wharfie worker [--concurrency N] [--takeover EPOCH]
@@ -49,6 +49,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie reconcile-effect --name NAME --effect-id ID --reconciliation-id ID --confirm-runner-stopped
 <app> wharfie retire-unknown --name NAME --decision-file PATH --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript
 
+With --result-only, run writes one JSON value to stdout on completion and nothing on failure.
 Set WHARFIE_DATA_ROOT to a private directory for durable commands.";
 
 /// Own one foreground run until it stops.
@@ -159,6 +160,15 @@ fn report(run: &Run, show_output: bool) -> Result<ExitCode> {
     })
 }
 
+fn report_result(run: &Run) -> Result<ExitCode> {
+    if !matches!(run.phase, Phase::Completed) {
+        warning::warn(format_args!("run status: {}", run.status()));
+        return Ok(ExitCode::FAILURE);
+    }
+    println!("{}", run.output()?);
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Serve one `<app> wharfie …` command. `args` are those after `wharfie`.
 pub fn operate(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
     let result = dispatch(host, args);
@@ -236,6 +246,10 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
         flag == "--name" && (1..=512).contains(&name.len()),
         "{USAGE}"
     );
+    let (rest, result_only) = match (command.as_str(), rest) {
+        ("run", [flag, options @ ..]) if flag == "--result-only" => (options, true),
+        _ => (rest, false),
+    };
     let mut db;
     let runner;
     let mut session = match (command.as_str(), rest) {
@@ -326,7 +340,11 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
         _ => bail!("{USAGE}"),
     };
     drive(&mut db, &mut session, runner.as_ref())?;
-    report(&session.run, true)
+    if result_only {
+        report_result(&session.run)
+    } else {
+        report(&session.run, true)
+    }
 }
 
 impl Run {

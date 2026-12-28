@@ -67,6 +67,14 @@ def verify(binary, root):
         )
 
     assert run("one", "two").strip() == "2"
+    # The second --result-only is an ordinary argument for the mapper.
+    foreground = ("wharfie", "run", "--name", "count")
+    words = ("--", "one", "--result-only")
+    assert run(*foreground, "--result-only", *words) == "2\n"
+    summary = json.loads(run(*foreground, *words))
+    assert summary["status"] == "COMPLETED" and summary["output"] == 2
+    assert run(*foreground, "--result-only", *words) == "2\n"
+
     start = ("wharfie", "start", "--name", "example", "--", "one", "two")
     accepted = json.loads(run(*start))
     # Exercise the generated job's real argument vector in the relocated

@@ -6,6 +6,7 @@ import process from 'node:process';
 import { assertLogicalId } from '../../logical-id.js';
 import {
   advanceSingleNodeDeploymentJournal,
+  authorizeSingleNodeDeploymentDestroy,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournalStore,
   getSingleNodeDeploymentDestructionRecoveryState,
@@ -247,7 +248,7 @@ function createResult(journal) {
 /**
  * Create the testable Hetzner destroy composition root.
  * @param {unknown} dependencies
- * @returns {Readonly<{destroy(value: unknown): Promise<Readonly<Record<string, any>>>}>}
+ * @returns {Readonly<{destroy(value: unknown, confirmDataLoss?: unknown): Promise<Readonly<Record<string, any>>>}>}
  */
 export function createHetznerSingleNodeDestroyCoordinator(dependencies) {
   const ports = validateDependencies(dependencies);
@@ -256,9 +257,10 @@ export function createHetznerSingleNodeDestroyCoordinator(dependencies) {
     /**
      * Destroy or recover one exact locally authorized deployment.
      * @param {unknown} value
+     * @param {unknown} [confirmDataLoss] - Exact incarnation authorized for root-disk purge.
      * @returns {Promise<Readonly<Record<string, any>>>}
      */
-    async destroy(value) {
+    async destroy(value, confirmDataLoss) {
       const input = validateInput(value);
       /** @type {undefined|(() => Promise<void>)} */
       let release;
@@ -305,6 +307,10 @@ export function createHetznerSingleNodeDestroyCoordinator(dependencies) {
             'hetznerSingleNodeDestroy journal conflicts with the requested deployment.',
           );
         }
+        const destroying = authorizeSingleNodeDeploymentDestroy(
+          journal,
+          confirmDataLoss,
+        );
         if (journal.phase === 'destroyed') {
           result = createResult(journal);
           succeeded = true;
@@ -362,11 +368,7 @@ export function createHetznerSingleNodeDestroyCoordinator(dependencies) {
           }
 
           const intent = journal.providerIntent.intent;
-          if (journal.phase !== 'destroying') {
-            await commit(
-              advanceSingleNodeDeploymentJournal(journal, 'destroying'),
-            );
-          }
+          await commit(destroying);
           for (const prepared of journal.mutationAttempts.filter(
             (/** @type {Record<string, any>} */ attempt) =>
               attempt.state === 'prepared',

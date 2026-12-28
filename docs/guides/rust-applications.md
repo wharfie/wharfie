@@ -104,13 +104,15 @@ declared activities.
 cargo run --release -- one two
 export WHARFIE_DATA_ROOT="$(mktemp -d)"
 cargo run --release -- wharfie run --name example -- one two
+cargo run --release -- wharfie run --name example --result-only -- one two
 cargo run --release -- wharfie inspect --name example
 ```
 
-The CLI prints `2`. The durable run prints JSON with `"output":2`. Repeat the
-same run command to read the recorded result. `inspect` shows one completed
-activity and omits its result. Copy the executable from `target/release` to run
-it elsewhere on the same target.
+The CLI prints `2`. The durable run prints a JSON summary with `"output":2`.
+Repeating it with `--result-only` prints just the recorded `2` without
+running the activity again. `inspect` shows one completed activity and omits
+its result. Copy the executable from `target/release` to run it elsewhere on
+the same target.
 
 For the Node builder, use `app.run()` as the final expression instead, omit
 `wharfie-resident`, and supply the target and entrypoints in an external
@@ -129,6 +131,22 @@ For the Node builder, use `app.run()` as the final expression instead, omit
 
 Register only what a program needs. A program that only runs activities has no
 `cli` or `mapper`. `cargo doc --open` in `sdk/rust` shows the whole API.
+
+### Keep a lookup out of the execution ledger
+
+The Node-free resident allows durable execution by default. For a transient
+lookup, declare `"lookup": { "durable": false }` under `activities` in the
+embedded manifest.
+
+An [immediate MCP tool](#serve-local-mcp-tools) can still call `lookup`.
+The resident rejects workflow steps that reference it when validating the
+manifest. It refuses both `wharfie run --activity lookup` and `wharfie submit
+--activity lookup` before opening the ledger or recording a name or input.
+Omit `durable` or set it to `true` to allow both paths.
+
+This is a retention policy for new requests to that activity ID. It doesn't
+erase earlier history, control the handler's own writes or restrict what an
+operator can do. Command-line arguments can still appear in shell history.
 
 ## Write application state
 
@@ -235,6 +253,39 @@ immediate MCP calls and read-only activities cannot submit jobs.
 See [operate runtime jobs](rust-operations.md#operate-runtime-jobs) for
 interruption, removal and upgrade behavior.
 
+## Declare activity settings
+
+The CLI and argument mapper see the caller's environment. By default the
+Node-free resident clears it for activities, including `HOME` and `PATH`.
+To use the same database for an interactive run and a scheduled job, add
+names, never values, to the embedded manifest:
+
+```json
+{
+  "environment": { "pass": ["MYAPP_HOME"], "secret": ["MYAPP_TOKEN"] }
+}
+```
+
+Set `MYAPP_HOME` to an absolute directory and read it with
+`std::env::var("MYAPP_HOME")` in the handler. Both lists are required at
+execution time: each declared setting must have a nonempty UTF-8 value.
+Only `pass` values are written into [generated services](rust-operations.md#configure-activity-settings).
+Use `secret` for credentials. Every activity in this app can read them, as
+can processes it starts unless you clear their environment. Keep values out
+of inputs, results, errors, logs and printed output.
+
+Use 1–64 distinct names across the two lists; omit either list if unused.
+Choose an app-specific prefix: names match `[A-Z][A-Z0-9]*_[A-Z0-9_]+`
+and are at most 128 characters. Wharfie, loader, runtime and supervisor
+prefixes such as `WHARFIE_`, `LD_`, `DYLD_`, `RUST_` and `SYSTEMD_` are
+reserved.
+
+`run` and `resume` use their own settings. `start` and `submit` only queue
+work: the worker supplies its settings, including for schedules, webhooks
+and workflows started by MCP. Immediate MCP activities use the MCP server's
+settings. Values aren't stored with a run or pinned by its revision, so
+configure the same destination on replacement workers.
+
 ## Handle interruptions
 
 An attempt can be cancelled or reach its deadline while your handler runs.
@@ -322,8 +373,8 @@ empty one. A mapper's stdin isn't, so don't read it there.
 - One attempt can log 256 entries and 8 MiB. After that `ctx.log` returns an
   error, and the handler can still finish.
 - The Node host doesn't offer `runtime.effects` to native activities.
-- Pass everything through the input. Don't rely on environment variables or on
-  the working directory in an activity.
+- Pass per-run data through the input. Activities have a private working
+  directory. Only the Node-free resident supports [declared settings](#declare-activity-settings).
 - `main` runs again for each attempt, and a host may also run it without one.
   Before `run()`, do nothing that needs the environment or has side effects.
 - A child process inherits `WHARFIE_NATIVE_MODE`. Remove that variable if you
@@ -523,9 +574,77 @@ The manifest and each newline-delimited JSON-RPC request must fit within
 calls per connection. Reserve stdout for the protocol. Ordinary arguments,
 including `mcp` without `wharfie`, still go to your CLI.
 
-The Rust resident negotiates MCP `2024-10-07`, `2024-11-05`, `2025-06-18`
-and `2025-11-25`. For other versions, including `2025-03-26` (which requires
-batch support), it offers `2025-11-25`. Send one request per line.
+For [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+send one request per line. Start with `server/discover` or go straight to
+`tools/list` or `tools/call`. Include both fields in `params._meta` on
+**every** request, for example:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+Clients can share a process across projects. Use distinct request IDs on the
+shared stream: `notifications/cancelled` identifies a call by ID. The executable
+and `WHARFIE_DATA_ROOT` still belong to the process. An unsupported version in
+`_meta` returns `-32022` with `error.data.requested` and `error.data.supported`.
+
+Older clients use `initialize` and `notifications/initialized`. This handshake
+negotiates `2024-10-07`, `2024-11-05`, `2025-06-18` and `2025-11-25`. For other
+versions, including `2025-03-26` (which requires batch support), it offers
+`2025-11-25`.
+
+### Choose public failures and client context
+
+Neither option appears in `tools/list`. For example, declare this tool:
+
+```json
+{
+  "description": "Search a local snapshot.",
+  "activity": "lookup",
+  "inputSchema": { "type": "object" },
+  "publicErrors": {
+    "no-snapshot": "Build a local snapshot before searching.",
+    "too-broad": "Narrow your query and try again."
+  },
+  "callerMetadata": ["ai.opencode/sessionID"]
+}
+```
+
+An immediate activity returning `Err(ActivityError::new("no-snapshot", ...))`
+now gives the client `isError: true` and only the declared message. Use
+`publicErrors` for 1–32 exact activity error codes. Messages are literal,
+trimmed text (1–512 UTF-8 bytes, no control characters). Never put private
+data in them. Unmapped errors, crashes and invalid transcripts still say
+`Activity failed.` Workflow tools return admission receipts and cannot
+declare `publicErrors`.
+
+On either kind of tool, `callerMetadata` selects exact, case-sensitive keys
+from the call's `params._meta`. If the client sends
+`{"ai.opencode/sessionID":"ses_example","com.example/tenant":"a"}`,
+the example's `ctx.caller_metadata()` is
+`{"mcpTool":"lookup","mcpClient":{"ai.opencode/sessionID":"ses_example"}}`
+when exposed as `lookup`. Read the **untrusted** values separately:
+
+```rust
+let session = ctx.mcp_client_metadata()
+    .and_then(|meta| meta.get("ai.opencode/sessionID"))
+    .and_then(serde_json::Value::as_str);
+```
+
+Wharfie sets `mcpTool`. Clients choose the values in `mcpClient`; they
+are not proof of identity or authority. Without any matches (the default),
+`mcpClient` is absent. List at most 16 distinct `namespace/name` keys of
+up to 128 ASCII bytes each. Use dot-separated letters, digits and hyphens
+for the namespace, and letters, digits, dots, hyphens or underscores for
+the name. MCP protocol keys and secret-like names are reserved.
+
+The selected JSON object must fit in 4 KiB and 64 nesting levels, with no
+`__proto__` properties. Invalid or oversized selections fail before execution.
+**Workflow tools retain the selected values, including nested data**, with
+the run for every worker step. They count toward the workflow start limit.
+Choose only keys suitable for that storage. Other metadata is discarded.
+Immediate calls do not write the ledger. The greetings example accepts
+`"com.example/locale": "fr"` for either tool to say `Bonjour` instead.
 
 ## Add Rust to a JavaScript application
 

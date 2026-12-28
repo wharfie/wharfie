@@ -128,8 +128,12 @@ const PAYLOAD_KEYS = new Set([
   'release',
 ]);
 const DOCUMENT_KEYS = new Set(['journalId', ...PAYLOAD_KEYS]);
-const AWS_PAYLOAD_KEYS = new Set([...PAYLOAD_KEYS, 'awsUntrackedIds']);
-const AWS_DOCUMENT_KEYS = new Set([...DOCUMENT_KEYS, 'awsUntrackedIds']);
+const PAYLOAD_OPTIONS = new Set([
+  ...PAYLOAD_KEYS,
+  'awsUntrackedIds',
+  'rootDiskPolicy',
+]);
+const DOCUMENT_OPTIONS = new Set(['journalId', ...PAYLOAD_OPTIONS]);
 const INITIALIZE_KEYS = new Set(['desired', 'providerIntent']);
 const PROVIDER_INTENT_KEYS = new Set(['provider', 'intent']);
 const RESOURCE_KEYS = new Set([
@@ -1478,7 +1482,7 @@ function canonicalizePayload(value, valuePath) {
     SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES,
     valuePath,
   );
-  exactOptionsObject(payload, PAYLOAD_KEYS, AWS_PAYLOAD_KEYS, valuePath);
+  exactOptionsObject(payload, PAYLOAD_KEYS, PAYLOAD_OPTIONS, valuePath);
   if (
     payload.schemaVersion !== SINGLE_NODE_DEPLOYMENT_JOURNAL_SCHEMA_VERSION ||
     payload.kind !== SINGLE_NODE_DEPLOYMENT_JOURNAL_KIND
@@ -1538,6 +1542,16 @@ function canonicalizePayload(value, valuePath) {
   if (!PHASES.has(payload.phase)) {
     throw new TypeError(`${valuePath}.phase is unsupported.`);
   }
+  // Older v3 records have no policy. Preserve their exact IDs; neither the
+  // phase nor a provider's per-resource destroy fence implies consent.
+  const hasPolicy = Object.hasOwn(payload, 'rootDiskPolicy');
+  if (
+    hasPolicy &&
+    (payload.rootDiskPolicy !== 'purge' ||
+      !['destroying', 'destroyed'].includes(payload.phase))
+  ) {
+    throw new Error(`${valuePath}.rootDiskPolicy is invalid.`);
+  }
   const hasUntrackedIds = Object.hasOwn(payload, 'awsUntrackedIds');
   if (
     hasUntrackedIds &&
@@ -1587,6 +1601,7 @@ function canonicalizePayload(value, valuePath) {
       incarnationId: payload.incarnationId,
       providerIntent,
       phase: payload.phase,
+      ...(hasPolicy ? { rootDiskPolicy: payload.rootDiskPolicy } : {}),
       ...(hasUntrackedIds
         ? { awsUntrackedIds: validateAwsUntrackedIds(payload.awsUntrackedIds) }
         : {}),
@@ -1697,7 +1712,7 @@ export function validateSingleNodeDeploymentJournal(
     SINGLE_NODE_DEPLOYMENT_JOURNAL_MAX_BYTES,
     valuePath,
   );
-  exactOptionsObject(document, DOCUMENT_KEYS, AWS_DOCUMENT_KEYS, valuePath);
+  exactOptionsObject(document, DOCUMENT_KEYS, DOCUMENT_OPTIONS, valuePath);
   assertDomainSeparatedSha256Id(
     document.journalId,
     SINGLE_NODE_DEPLOYMENT_JOURNAL_ID_PREFIX,
@@ -1705,7 +1720,7 @@ export function validateSingleNodeDeploymentJournal(
   );
   /** @type {Record<string, any>} */
   const payload = {};
-  for (const key of AWS_PAYLOAD_KEYS) {
+  for (const key of PAYLOAD_OPTIONS) {
     if (Object.hasOwn(document, key)) payload[key] = document[key];
   }
   const sealed = sealPayload(payload, valuePath);
@@ -1734,6 +1749,9 @@ function successor(prior, changes) {
       incarnationId: current.incarnationId,
       providerIntent: current.providerIntent,
       phase: current.phase,
+      ...(Object.hasOwn(current, 'rootDiskPolicy')
+        ? { rootDiskPolicy: current.rootDiskPolicy }
+        : {}),
       ...(current.awsUntrackedIds
         ? { awsUntrackedIds: current.awsUntrackedIds }
         : {}),
@@ -1793,6 +1811,45 @@ export function advanceSingleNodeDeploymentJournal(prior, phase) {
     );
   }
   return successor(current, { phase });
+}
+
+/**
+ * Treat every root as potentially nonempty, even during interrupted apply.
+ * Check at CLI admission and again under the provider coordinator's lock.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} [confirmDataLoss] - Operator-supplied incarnation ID.
+ */
+export function assertSingleNodeDeploymentDestroyPolicy(
+  prior,
+  confirmDataLoss,
+) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  if (
+    confirmDataLoss === undefined &&
+    (current.phase === 'destroyed' || Object.hasOwn(current, 'rootDiskPolicy'))
+  ) {
+    return;
+  }
+  if (confirmDataLoss !== current.incarnationId) {
+    throw new Error(
+      `Destroy permanently deletes all root-disk data, including application and workflow state. To authorize this incarnation, run deployment destroy with --confirm-data-loss ${current.incarnationId}.`,
+    );
+  }
+}
+
+/**
+ * Commit this successor before any provider mutation. An interrupted legacy
+ * destroy needs a standalone policy record; a fresh one takes just one CAS.
+ * @param {unknown} prior - Current journal.
+ * @param {unknown} [confirmDataLoss] - Operator-supplied incarnation ID.
+ * @returns {Readonly<Record<string, any>>} - Current or authorized successor.
+ */
+export function authorizeSingleNodeDeploymentDestroy(prior, confirmDataLoss) {
+  const current = validateSingleNodeDeploymentJournal(prior);
+  assertSingleNodeDeploymentDestroyPolicy(current, confirmDataLoss);
+  if (current.phase === 'destroyed' || Object.hasOwn(current, 'rootDiskPolicy'))
+    return current;
+  return successor(current, { phase: 'destroying', rootDiskPolicy: 'purge' });
 }
 
 /**
@@ -2933,6 +2990,16 @@ export function validateSingleNodeDeploymentJournalSuccessor(prior, next) {
 
   let expected;
   if (
+    Object.hasOwn(current, 'rootDiskPolicy') !==
+    Object.hasOwn(candidate, 'rootDiskPolicy')
+  ) {
+    // Reconstruct the only legal policy change. The final ID comparison also
+    // excludes piggybacked resource changes or a dropped policy on retry.
+    expected = authorizeSingleNodeDeploymentDestroy(
+      current,
+      current.incarnationId,
+    );
+  } else if (
     JSON.stringify(candidate.awsUntrackedIds) !==
     JSON.stringify(current.awsUntrackedIds)
   ) {
@@ -4029,6 +4096,8 @@ export default {
   SINGLE_NODE_DEPLOYMENT_JOURNAL_SCHEMA_VERSION,
   abandonSingleNodeDeploymentReleaseUpdate,
   advanceSingleNodeDeploymentJournal,
+  assertSingleNodeDeploymentDestroyPolicy,
+  authorizeSingleNodeDeploymentDestroy,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournal,
   createSingleNodeDeploymentJournalPaths,

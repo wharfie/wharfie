@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Triggers,
-    ledger::{Binding, MAX_DELAY_MS, Request, Step, normalize_payload},
+    ledger::{Binding, MAX_DELAY_MS, McpCaller, Request, Step, normalize_payload},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -24,6 +24,8 @@ struct Document {
     kind: String,
     schema_version: u32,
     app: Application,
+    #[serde(default)]
+    environment: crate::Environment,
     #[serde(default, deserialize_with = "present")]
     target: Option<Target>,
     #[serde(default)]
@@ -39,6 +41,14 @@ struct Document {
     #[cfg(feature = "mcp")]
     #[serde(default, deserialize_with = "present")]
     mcp: Option<super::mcp::Tools>,
+    #[serde(default, deserialize_with = "present")]
+    backup: Option<Backup>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    sqlite: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +94,8 @@ struct Activity {
     entrypoint: Option<Entrypoint>,
     #[serde(default)]
     uncertainty: Policy,
+    #[serde(default, deserialize_with = "present")]
+    durable: Option<bool>,
 }
 
 // Missing means no opt-in. In particular an explicit null is not read-only.
@@ -187,6 +199,13 @@ impl Manifest {
             "enable the mcp feature of wharfie-resident to declare MCP tools"
         );
         let document: Document = serde_json::from_value(value.clone())?;
+        if let Some(backup) = &document.backup {
+            ensure!(
+                value["backup"].is_object() && !backup.sqlite.is_empty(),
+                "expected backup with a nonempty sqlite list"
+            );
+            crate::backup::validate_paths(&backup.sqlite)?;
+        }
         document.check(registered.collect())?;
         Ok(Self { value, document })
     }
@@ -199,6 +218,14 @@ impl Manifest {
         self.document.activities.get(id).is_some_and(
             |activity| matches!(&activity.uncertainty, Policy::Reader(kind) if kind == "read-only"),
         )
+    }
+
+    pub(super) fn environment(&self) -> &crate::Environment {
+        &self.document.environment
+    }
+
+    pub fn backup_sqlite(&self) -> &[String] {
+        self.document.backup.as_ref().map_or(&[], |b| &b.sqlite)
     }
 
     #[cfg(feature = "mcp")]
@@ -237,7 +264,7 @@ impl Manifest {
         name: &str,
         workflow_id: &str,
         input: Value,
-        mcp_tool: Option<String>,
+        mcp_caller: Option<McpCaller>,
     ) -> Result<Request> {
         let workflow = self.document.workflows.get(workflow_id);
         let workflow = workflow.with_context(|| format!("unknown workflow {workflow_id}"))?;
@@ -284,7 +311,7 @@ impl Manifest {
         });
         let steps = steps.collect();
         let workflow = Some((workflow_id.to_owned(), plan_id));
-        self.request(revision_id, workflow, run_id, input, steps, mcp_tool)
+        self.request(revision_id, workflow, run_id, input, steps, mcp_caller)
     }
 
     pub fn start_activity(
@@ -294,15 +321,12 @@ impl Manifest {
         activity_id: &str,
         input: Value,
     ) -> Result<Request> {
-        ensure!(
-            self.document.activities.contains_key(activity_id),
-            "unknown activity {activity_id}"
-        );
+        let activity = self.document.durable_activity(activity_id)?;
         let run_id = ids::direct_run(self.app_id(), name);
         let step = Step::Activity {
             id: activity_id.to_owned(),
             activity: activity_id.to_owned(),
-            writer_group: self.document.activities[activity_id].writer_group(),
+            writer_group: activity.writer_group(),
             invocation_id: "manual".into(),
             attempt_id: ids::attempt(&run_id, "manual"),
             input: Binding::WorkflowInput {},
@@ -318,7 +342,7 @@ impl Manifest {
         run_id: String,
         input: Value,
         steps: Vec<Step>,
-        mcp_tool: Option<String>,
+        mcp_caller: Option<McpCaller>,
     ) -> Result<Request> {
         let (workflow_id, plan_id) = workflow.unzip();
         let request = Request {
@@ -328,7 +352,7 @@ impl Manifest {
             workflow_id,
             plan_id,
             run_id,
-            mcp_tool,
+            mcp_caller,
             input,
             steps,
         };
@@ -345,6 +369,20 @@ impl Manifest {
 }
 
 impl Document {
+    // Gate new requests here, before the operator opens the ledger. Historical
+    // requests replay their own saved steps, not this revision's declarations.
+    fn durable_activity(&self, id: &str) -> Result<&Activity> {
+        let activity = self
+            .activities
+            .get(id)
+            .with_context(|| format!("unknown activity {id}"))?;
+        ensure!(
+            activity.durable.unwrap_or(true),
+            "activity {id} does not allow durable execution"
+        );
+        Ok(activity)
+    }
+
     fn check(&self, registered: BTreeSet<&str>) -> Result<()> {
         ensure!(
             self.kind == "wharfie.native-app" && self.schema_version == 1,
@@ -385,7 +423,7 @@ impl Document {
         for (id, workflow) in &self.workflows {
             ensure!(logical_id(id), "invalid workflow ID {id}");
             workflow
-                .check(&declared)
+                .check(self)
                 .with_context(|| format!("workflow {id}"))?;
         }
         if let Some(Durable { workflow }) = &self.cli.durable {
@@ -423,7 +461,7 @@ impl Document {
 }
 
 impl Workflow {
-    fn check(&self, activities: &BTreeSet<&str>) -> Result<()> {
+    fn check(&self, document: &Document) -> Result<()> {
         ensure!(
             (1..=64).contains(&self.steps.len()),
             "expected 1 to 64 steps"
@@ -443,10 +481,9 @@ impl Workflow {
                         timeout_ms.is_none_or(|limit| (1..=MAX_DELAY_MS).contains(&limit)),
                         "step {id}: timeoutMs must be from 1 to {MAX_DELAY_MS}"
                     );
-                    ensure!(
-                        activities.contains(activity.as_str()),
-                        "step {id}: unknown activity {activity}"
-                    );
+                    document
+                        .durable_activity(activity)
+                        .with_context(|| format!("step {id}"))?;
                     if let Binding::StepOutput { step } = input {
                         ensure!(
                             earlier.contains(step.as_str()),
@@ -497,6 +534,60 @@ mod tests {
         let parsed = Manifest::parse(text, ["b", "a"].into_iter());
         let error = parsed.err().unwrap_or_else(|| panic!("accepted {text}"));
         format!("{error:#}")
+    }
+
+    #[test]
+    fn backup_sqlite_is_revision_bound_and_rejects_ambiguous_paths() -> Result<()> {
+        let mut value = valid();
+        let parse = |value: &Value| Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+        let plain = parse(&value)?;
+        assert!(plain.backup_sqlite().is_empty());
+        value["backup"] = json!({"sqlite":["app/library.sqlite", "index.db"]});
+        let declared = parse(&value)?;
+        assert_eq!(declared.backup_sqlite(), ["app/library.sqlite", "index.db"]);
+        assert_ne!(
+            ids::revision(&plain.value, "exe"),
+            ids::revision(&declared.value, "exe")
+        );
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!([["app.sqlite"]]),
+            json!({"sqlite":null}),
+            json!({"sqlite":[]}),
+            json!({"sqlite":["app.db"],"files":[]}),
+            json!({"sqlite":["app.db","app.db"]}),
+            json!({"sqlite":["app.db","APP.db"]}),
+            json!({"sqlite":["app.db/nested","APP.db"]}),
+            json!({"sqlite":(0..17).map(|i| format!("db{i}")).collect::<Vec<_>>()}),
+        ] {
+            value["backup"] = bad;
+            refusal(&value.to_string());
+        }
+        for path in [
+            "",
+            "/absolute",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "app/",
+            "a\\b",
+            "a\0b",
+            "file:db",
+            "rust-demo/app-app.sqlite3",
+            "RuSt-DEMO/attempts/foo",
+            "app.db-wal",
+            "app.db-SHM",
+            "x-journal/other",
+            &"x".repeat(241),
+            &"a/".repeat(17),
+        ] {
+            value["backup"] = json!({"sqlite":[path]});
+            refusal(&value.to_string());
+        }
+        Ok(())
     }
 
     #[cfg(feature = "mcp")]
@@ -609,6 +700,34 @@ mod tests {
         manifest["workflows"]["work"]["steps"][0]["input"] =
             json!({"kind": "literal", "value": null});
         Manifest::parse(&manifest.to_string(), ["a", "b"].into_iter())?;
+        Ok(())
+    }
+
+    #[test]
+    fn durable_execution_is_optional_per_activity() -> Result<()> {
+        let mut value = valid();
+        let parse = |value: &Value| Manifest::parse(&value.to_string(), ["a", "b"].into_iter());
+        let original = parse(&value)?;
+        let direct = original.start_activity("v", "named", "b", Value::Null)?;
+        value["activities"]["b"]["durable"] = json!(true);
+        let enabled = parse(&value)?;
+        assert_eq!(
+            enabled.start_activity("v", "named", "b", Value::Null)?,
+            direct
+        );
+
+        value["activities"]["b"]["durable"] = json!(false);
+        let refused = refusal(&value.to_string());
+        let reason = "activity b does not allow durable execution";
+        assert_eq!(refused, format!("workflow work: step two: {reason}"));
+
+        value["workflows"]["work"]["steps"][2]["activity"] = json!("a");
+        let restricted = parse(&value)?;
+        restricted.start_workflow("v", "named", "work", Value::Null)?;
+        let error = restricted
+            .start_activity("v", "private-name", "b", json!("private-input"))
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), reason);
         Ok(())
     }
 
@@ -729,6 +848,13 @@ mod tests {
                 json!("read-only"),
                 "activity b: declare read-only or a valid writerGroup",
             ),
+            ("/activities/a/durable", Value::Null, "expected a boolean"),
+            (
+                "/activities/a/durable",
+                json!("false"),
+                "expected a boolean",
+            ),
+            ("/activities/a/durable", json!(0), "expected a boolean"),
             (
                 "/workflows/work/steps/0/timeoutMs",
                 json!(0),
@@ -848,17 +974,20 @@ mod tests {
         assert!(start(largest).is_ok());
         assert!(start(largest + 1).is_err());
         #[cfg(feature = "mcp")]
-        assert!(
-            manifest
-                .workflow_request(
+        {
+            let mcp = |length: usize, client| {
+                manifest.workflow_request(
                     "wrv1_",
                     "n",
                     "work",
-                    json!("x".repeat(largest)),
-                    Some("tool".into())
+                    json!("x".repeat(length)),
+                    Some(McpCaller::new("tool", client)?),
                 )
-                .is_err()
-        );
+            };
+            assert!(mcp(largest, json!({})).is_err());
+            assert!(mcp(largest - 100, json!({})).is_ok());
+            assert!(mcp(largest - 100, json!({"com.example/key":"x".repeat(100)})).is_err());
+        }
         Ok(())
     }
 }

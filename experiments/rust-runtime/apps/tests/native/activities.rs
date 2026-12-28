@@ -21,6 +21,60 @@ impl Sandbox {
 }
 
 #[test]
+fn result_only_prints_one_json_value_on_completion_and_replay() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let check = |name: &str, request: &[&str], expected: &str| -> Result<()> {
+        let mut run = app.command(&["run", "--name", name, "--result-only"]);
+        run.args(request);
+        for _ in 0..2 {
+            let output = run.output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+        }
+        Ok(())
+    };
+    for (name, input) in [
+        ("null", "null"),
+        ("boolean", "false"),
+        ("number", "0"),
+        ("string", r#""a\n\"b""#),
+        ("receipt", r#"{"output":[false,null]}"#),
+    ] {
+        check(name, &["--activity", "echo", "--input", input], input)?;
+    }
+
+    let gate = Gate::new()?;
+    gate.release()?;
+    let input = gate.input("once").to_string();
+    let workflow = ["--workflow", "gated", "--input", &input];
+    check("work", &workflow, r#""once""#)?;
+    assert_eq!(gate.visits(), "once\n");
+    Ok(())
+}
+
+#[test]
+fn result_only_leaves_stdout_empty_unless_completed() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    app.start("cancelled", "fixed", Value::Null)?;
+    app.cancel("cancelled")?;
+    for (name, selector, id, input, status) in [
+        ("cancelled", "--workflow", "fixed", "null", "CANCELLED"),
+        ("failed", "--activity", "probe", r#""refuse""#, "FAILED"),
+        ("lost", "--activity", "probe", r#""exit""#, "UNCERTAIN"),
+    ] {
+        let run = ["run", "--name", name, "--result-only"];
+        let args = [run, [selector, id, "--input", input]].concat();
+        for _ in 0..2 {
+            let (stdout, stderr) = app.refused(&args)?;
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(stderr.contains(status), "{stderr}");
+        }
+        assert_eq!(app.inspect(name)?["status"], status);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_activity_sees_only_its_role_and_a_private_directory() -> Result<()> {
     let app = Sandbox::new(TYPED)?;
     let (completed, _) = app.probe("surroundings")?;

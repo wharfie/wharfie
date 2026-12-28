@@ -328,6 +328,13 @@ class SupervisorTests(unittest.TestCase):
         supervisor.STOP.clear()
         supervisor.STOP_REASON = None
 
+    def finished_diagnostics(self, campaign):
+        # finish() deliberately does not wait for its optional daemon. A real
+        # restart cannot share the old process's writer or its temporary file.
+        campaign.diagnostic_thread.join(5)
+        self.assertFalse(campaign.diagnostic_thread.is_alive())
+        return json.loads(self.client.objects['fixture-campaign/supervisor-diagnostics.json'])
+
     def test_signal_stop_reason_reaches_the_outcome_and_survives_a_restarted_run(self):
         # 2026-11-27: needrestart restarted the service during a soak wait. The
         # restarted supervisor finished again and erased the recorded reason.
@@ -356,6 +363,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(outcome['stopReason'], 'signal-SIGTERM')
         self.assertTrue(outcome['cleanupVerifiedAbsent'])
         self.assertEqual(campaign.finish(), 0)
+        self.assertTrue(self.finished_diagnostics(campaign)['processStopRequested'])
         first = supervisor.read_json(campaign.state_path)
         self.assertEqual(first['stopReason']['cause'], 'signal-SIGTERM')
         self.assertEqual(first['stopReason']['signal'], 15)
@@ -366,7 +374,7 @@ class SupervisorTests(unittest.TestCase):
         with patch.object(restarted, 'invoke') as invoke:
             self.assertEqual(restarted.run(), 0)
         invoke.assert_not_called()
-        restarted.diagnostic_thread.join(5)
+        diagnostics = self.finished_diagnostics(restarted)
         for summary in (supervisor.read_json(restarted.state_path),
                         json.loads(self.client.objects['fixture-campaign/supervisor.json'])):
             self.assertEqual(summary['stopReason'], first['stopReason'])
@@ -374,7 +382,6 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(summary['runs'], first['runs'])
             self.assertEqual(summary['replays'], 1)
         # The post-restart diagnostics keep the campaign cause.
-        diagnostics = json.loads(self.client.objects['fixture-campaign/supervisor-diagnostics.json'])
         self.assertEqual(diagnostics['pid'], os.getpid())
         self.assertEqual(diagnostics['stopReason'], first['stopReason'])
         self.assertEqual(diagnostics['status'], 'failed')
@@ -675,19 +682,18 @@ class SupervisorTests(unittest.TestCase):
         for label in LABELS_FOR_TEST:
             self.saved_outcome(campaign, label, passed=True, settled=True)
         self.assertEqual(campaign.finish(), 0)
-        campaign.diagnostic_thread.join(5)
+        self.assertFalse(self.finished_diagnostics(campaign)['processStopRequested'])
         first = supervisor.read_json(campaign.state_path)
         self.assertIsNone(first['stopReason'])
         self.reset_process()
         restarted = self.campaign(creator=False)
         supervisor.request_stop('signal-SIGHUP', 1)
         self.assertEqual(restarted.run(), 0)
-        restarted.diagnostic_thread.join(5)
+        diagnostics = self.finished_diagnostics(restarted)
         restarted.record_stop()
         final = supervisor.read_json(restarted.state_path)
         self.assertIsNone(final['stopReason'])
         self.assertEqual((final['status'], final['finishedAt']), ('passed', first['finishedAt']))
-        diagnostics = json.loads(self.client.objects['fixture-campaign/supervisor-diagnostics.json'])
         self.assertIsNone(diagnostics['stopReason'])
         self.assertEqual(diagnostics['processStopReason']['cause'], 'signal-SIGHUP')
         # Nor does a later restart adopt the replay's own stop record.

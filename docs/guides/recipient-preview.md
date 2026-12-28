@@ -284,7 +284,9 @@ for the `wharfie list`, `inspect`, and `output` commands above after reconnectin
 When finished, use the reference's `deployment destroy` with the exact instance
 ID and retained controller data root, then independently confirm that the
 provider resources are absent. Destroy removes the provisioned host and its
-root-disk data; it does not preserve workflow state.
+root-disk data; it does not preserve workflow state. Controllers built from
+this checkout require [explicit confirmation](cli-reference.md#confirm-cloud-data-loss)
+for that host's incarnation. The published v0.0.17 preview lacks this guard.
 
 ## Completion worksheet
 

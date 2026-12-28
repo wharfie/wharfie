@@ -1582,7 +1582,7 @@ and `deployment rollback` require the development checkout.
 <app> wharfie deployment exec --deployment-instance <id> [--data-root <absolute>] [-- <application argv...>]
 <app> wharfie deployment coordinator inspect --deployment-instance <id> [--data-root <absolute>] [--json]
 <app> wharfie deployment coordinator takeover --deployment-instance <id> [--data-root <absolute>] --inspection-file <local-path> --coordinator-id <stable-id> --request-id <stable-id> --confirm-authority-replacement [--json]
-<app> wharfie deployment destroy --deployment-instance <id> [--data-root <absolute>] [--json]
+<app> wharfie deployment destroy --deployment-instance <id> --confirm-data-loss <incarnation-id> [--data-root <absolute>] [--json]
 ```
 
 The command authenticates its embedded revision and Linux deployment SEA,
@@ -1596,6 +1596,28 @@ Credentials are never CLI arguments. AWS uses the ordinary credential chain;
 Hetzner reads `HCLOUD_TOKEN` from the ambient process. Receipts and human
 output omit credentials. Use a dedicated Hetzner project for this preview
 because its token is project-wide.
+
+**Deployment lock upgrades.** Controllers built from this checkout take two
+kernel locks for the entire operation, keyed by the deployment instance ID
+across users and data roots in the same host network namespace:
+
+- v2 uses a Linux abstract socket, or loopback TCP port 16384–32767 on
+  macOS and Windows, below their default ephemeral ranges.
+- v1 still reserves the original loopback TCP port (49152–65535) for
+  compatibility with older packaged executables, including v0.0.17.
+
+Both are released on process exit. If either address is busy, inspect the
+reported endpoint and retry when it is free. An unrelated listener can still
+block this transition release, including on the old ephemeral port. A failed
+bind cannot identify the owner, and even a known unrelated listener could
+exit and let an older controller start mid-operation. There is no bypass.
+
+A future v2-only controller can run alongside these dual-lock controllers,
+**never alongside v1-only ones**. Before dropping the v1 bind, require a
+host-wide cutover: drain older commands and retire or fence every v1-only
+controller across all accounts, including retained executables used for
+recovery and automation. Upgrading the builder or waiting one release does
+not establish that condition. Until it can be guaranteed, keep both locks.
 
 Preview authenticates the same embedded desired state but never prepares the
 data root, takes the operation lock, generates deployment secrets, or calls a
@@ -1662,11 +1684,33 @@ addresses, has address and instance-type capacity, and has working internet
 route, gateway, and network-ACL evidence. Hetzner uses its public network in
 the selected location; Wharfie does not create a private network.
 
-AWS apply owns one security group, EC2 instance, and encrypted root EBS volume.
-Hetzner apply owns one firewall, primary IPv4, and server. Application and
-control data currently live on the node's root disk. Destroy removes these
-owned resources and permanently deletes that root-disk data; it does not
-retain an application data volume.
+### Confirm cloud data loss
+
+**Destroy permanently deletes the node's root disk, including application
+data, workflow history and control state.** It does not back up data or
+retain a separate application volume. If you need the data, keep the node
+and the controller journal. The node can continue to incur charges.
+
+In this checkout, destroy treats every root as potentially nonempty, even
+after an interrupted apply. It refuses to start without confirmation. Get
+`journal.incarnationId` from `deployment status --json` or the local refusal
+message if the guest is unavailable. Check the deployment, then pass that
+value to `--confirm-data-loss`. The `--deployment-instance` ID identifies a
+placement; it cannot confirm deletion of a specific host. Use a controller
+built from this checkout: older binaries such as v0.0.17 lack this guard.
+
+Wharfie records the purge decision before provider mutation. Keep the same
+controller data root. Repeat the confirmed command after interruption, or
+use `deployment recover` once the decision is recorded. A legacy `destroying`
+journal without that decision requires the confirmed command. A completed
+destroy needs no further confirmation.
+
+AWS removes the owned EC2 instance, its encrypted root EBS volume (including
+an owned root left behind by termination) and security group. Hetzner removes
+the server with its disk, Primary IPv4 and firewall. Confirmation never
+overrides ownership checks or authorizes cleanup of other disks or external
+network resources. Resolve conflicting ownership or unsafe attachments before
+retrying. Verify absence independently in the provider account.
 
 Packaged `deployment inspect` and `deployment reconcile` are not exposed yet.
 For a crashed cloud resident, use the [remote recovery procedure](remote-recovery.md).

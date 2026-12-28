@@ -5,6 +5,7 @@ mod effects;
 pub(crate) mod inspect;
 pub(crate) mod jobs;
 pub(crate) mod logs;
+pub(crate) mod mcp;
 mod queue;
 mod reconcile;
 mod retire;
@@ -19,6 +20,7 @@ pub(crate) use effects::{
     EffectCancelled, RequestFrame, is_dispatchable as is_dispatchable_effect,
 };
 pub use inspect::ListQuery;
+pub(crate) use mcp::McpCaller;
 pub use queue::Work;
 pub use reconcile::Resolution;
 pub use triggers::{Bind, Delivered, Observation};
@@ -144,17 +146,17 @@ pub struct Request {
     pub(crate) plan_id: Option<String>,
     pub run_id: String,
     // Older v4 binaries reject unknown request fields when scanning runs for
-    // rollback. Store the tool in mcp_starts, atomically with the request.
+    // rollback. Store caller data separately, atomically with the request.
     #[serde(skip)]
-    pub(crate) mcp_tool: Option<String>,
+    pub(crate) mcp_caller: Option<McpCaller>,
     pub(crate) input: Value,
     pub(crate) steps: Vec<Step>,
 }
 
 impl Request {
     pub(crate) fn caller_metadata(&self) -> Value {
-        match &self.mcp_tool {
-            Some(name) => json!({"mcpTool": name}),
+        match &self.mcp_caller {
+            Some(caller) => caller.metadata(),
             None => json!({}),
         }
     }
@@ -377,12 +379,10 @@ impl Run {
     fn from_stored(name: &str, mut request: Request, expected_app_id: &str) -> Result<Self> {
         // Includes input from the application's durable CLI mapper.
         normalize_payload(&mut request.input)?;
-        if let Some(tool) = &request.mcp_tool {
-            ensure!(
-                request.workflow_id.is_some() && wharfie_app::host::logical_id(tool),
-                "invalid workflow caller"
-            );
-        }
+        ensure!(
+            request.mcp_caller.is_none() || request.workflow_id.is_some(),
+            "invalid workflow caller"
+        );
         ensure!(
             request.version == 4
                 && !request.revision_id.is_empty()
@@ -828,15 +828,7 @@ fn replay(
         return Ok(None);
     };
     let mut request: Request = serde_json::from_str(&request)?;
-    // The name is only a lookup hint. An operator-supplied name cannot set
-    // caller metadata, and older stores may not have any MCP starts.
-    if name.starts_with("mcp-") && db.table_exists(Some("main"), "mcp_starts")? {
-        request.mcp_tool = db
-            .query_row("SELECT tool FROM mcp_starts WHERE name=?1", [name], |r| {
-                r.get(0)
-            })
-            .optional()?;
-    }
+    request.mcp_caller = McpCaller::load(db, name)?;
     let mut run = Run::from_stored(name, request, expected_app_id)?;
     run.cancellation = cancel::Cancellation::find(db, &run.request.run_id)?;
     let mut statement = db.prepare(
@@ -916,17 +908,8 @@ fn create(db: &Connection, name: &str, request: Request, expected: &Identity) ->
         "INSERT INTO runs VALUES (?1, ?2)",
         params![name, serde_json::to_string(&run.request)?],
     )?;
-    if let Some(tool) = &run.request.mcp_tool {
-        ensure!(name.starts_with("mcp-"), "invalid MCP run name");
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mcp_starts (
-                name TEXT PRIMARY KEY REFERENCES runs(name), tool TEXT NOT NULL
-            ) STRICT;",
-        )?;
-        db.execute(
-            "INSERT INTO mcp_starts(name, tool) VALUES (?1, ?2)",
-            params![name, tool],
-        )?;
+    if let Some(caller) = &run.request.mcp_caller {
+        caller.save(db, name)?;
     }
     Ok(run)
 }
@@ -1139,7 +1122,7 @@ impl Ledger {
         if let Some(run) = load_for_app(&tx, name, &expected.app_id)? {
             // MCP generates a fresh name per call. A collision can never
             // attest to a new start, even for identical arguments.
-            ensure!(request.mcp_tool.is_none(), "MCP run name already in use");
+            ensure!(request.mcp_caller.is_none(), "MCP run name already in use");
             ensure!(
                 run.request == request,
                 "run name conflicts with retained input or plan"

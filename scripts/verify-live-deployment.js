@@ -1162,6 +1162,8 @@ async function runAcceptance(options, dependencies) {
         );
         const journal = await ports.readJournal(state, dataRoot);
         assert.ok(journal !== null && journal.phase === 'active');
+        state.incarnationId = journal.incarnationId;
+        writeJson(runDir, 'run.json', state);
         writeJson(runDir, 'apply.json', value);
         return { receipt: value, journalId: journal.journalId, journal };
       });
@@ -1389,6 +1391,13 @@ async function runAcceptance(options, dependencies) {
           writeJson(runDir, 'cleanup.json', cleanup);
           throw new Error('Apply journal missing; manual inventory required.');
         }
+        // A lost apply reply can make cleanup the first scoped journal read.
+        // Pin this disposable lifetime before authorizing its root-disk purge.
+        if (state.incarnationId === undefined) {
+          state.incarnationId = journal.incarnationId;
+          writeJson(runDir, 'run.json', state);
+        }
+        assert.equal(journal.incarnationId, state.incarnationId);
         if (journal.phase !== 'destroyed') {
           const result = JSON.parse(
             (
@@ -1399,6 +1408,8 @@ async function runAcceptance(options, dependencies) {
                   'deployment',
                   'destroy',
                   ...selectedArgs(),
+                  '--confirm-data-loss',
+                  state.incarnationId,
                   '--json',
                 ],
                 600_000,
@@ -1415,6 +1426,8 @@ async function runAcceptance(options, dependencies) {
           });
           journal = await ports.readJournal(state, dataRoot);
           assert.ok(journal !== null && journal.phase === 'destroyed');
+          assert.equal(journal.incarnationId, state.incarnationId);
+          assert.equal(journal.rootDiskPolicy, 'purge');
         }
         const deadline = performance.now() + 120_000;
         do {

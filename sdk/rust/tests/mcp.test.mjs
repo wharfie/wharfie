@@ -72,9 +72,42 @@ test('the Node-free resident serves only declared tools and commits work before 
       assert.match(invalid.content[0].text, reason);
       assert.doesNotMatch(invalid.content[0].text, /Private/);
     }
-    const failure = await call('hello', { name: ' ' });
-    assert.equal(failure.isError, true);
-    assert.doesNotMatch(JSON.stringify(failure), /blank|Preparing a greeting/);
+    for (const [name, text] of [
+      [' ', 'Please provide a name with non-space characters.'],
+      ['Private\nName', 'Activity failed.'],
+    ]) {
+      const failure = await call('hello', { name });
+      assert.equal(failure.isError, true);
+      assert.deepEqual(failure.content, [{ type: 'text', text }]);
+      assert.equal(failure.structuredContent, undefined);
+      assert.doesNotMatch(
+        JSON.stringify(failure),
+        /Private|blank|Control character|invalid-|Preparing a greeting/,
+      );
+    }
+    const unlisted = {
+      mcpTool: 'forged',
+      mcpClient: { 'com.example/locale': 'fr' },
+      'ai.opencode/sessionID': 'private-session',
+      'com.example/other': 'x'.repeat(5000),
+    };
+    const french = { ...unlisted, 'com.example/locale': 'fr' };
+    const localized = await client.callTool({
+      name: 'hello',
+      arguments: { name: 'Ada' },
+      _meta: french,
+    });
+    assert.deepEqual(localized.structuredContent, { message: 'Bonjour, Ada!' });
+    for (const name of ['hello', 'queue-hello']) {
+      await assert.rejects(
+        client.callTool({
+          name,
+          arguments: { name: 'Ada' },
+          _meta: { 'com.example/locale': 'x'.repeat(4096) },
+        }),
+        { code: -32602, message: /Invalid or oversized caller metadata/ },
+      );
+    }
     const greeting = await call('hello', { name: 'Ada' });
     assert.deepEqual(greeting.structuredContent, { message: 'Hello, Ada!' });
     assert.deepEqual(
@@ -83,10 +116,15 @@ test('the Node-free resident serves only declared tools and commits work before 
     );
     assert.equal(existsSync(env.WHARFIE_DATA_ROOT), false);
 
-    const queued = await Promise.all([
-      call('queue-hello', { name: 'Grace' }),
-      call('queue-hello', { name: 'Grace' }),
-    ]);
+    const queued = await Promise.all(
+      [unlisted, french].map((_meta) =>
+        client.callTool({
+          name: 'queue-hello',
+          arguments: { name: 'Grace' },
+          _meta,
+        }),
+      ),
+    );
     for (const reply of queued) {
       const receipt = reply.structuredContent;
       assert.deepEqual(JSON.parse(reply.content[0].text), receipt);
@@ -109,7 +147,10 @@ test('the Node-free resident serves only declared tools and commits work before 
         },
         nextActivation: { kind: 'activity', status: 'RUNNABLE' },
       });
-      assert.doesNotMatch(JSON.stringify(reply), /Grace|Preparing a greeting/);
+      assert.doesNotMatch(
+        JSON.stringify(reply),
+        /Grace|Preparing a greeting|locale|private-session|forged/,
+      );
       receipts.push(receipt);
     }
     assert.notEqual(receipts[0].runId, receipts[1].runId);
@@ -120,6 +161,17 @@ test('the Node-free resident serves only declared tools and commits work before 
       join(env.WHARFIE_DATA_ROOT, 'rust-demo', 'app-mcp-greetings.sqlite3'),
     );
     try {
+      const selected = db
+        .prepare('SELECT name, metadata FROM mcp_client_metadata')
+        .all();
+      assert.equal(selected.length, 1);
+      assert.equal(selected[0].name, receipts[1].idempotencyKey);
+      assert.deepEqual(JSON.parse(selected[0].metadata), {
+        'com.example/locale': 'fr',
+      });
+      for (const { request } of db.prepare('SELECT request FROM runs').all()) {
+        assert.doesNotMatch(request, /locale|mcpClient|private-session|forged/);
+      }
       db.exec('BEGIN IMMEDIATE');
       const controller = new AbortController();
       const blocked = client.callTool(
@@ -149,6 +201,7 @@ test('the Node-free resident serves only declared tools and commits work before 
     const view = op('inspect', '--name', idempotencyKey);
     assert.equal(view.runId, runId);
     assert.equal(view.status, 'READY');
+    assert.doesNotMatch(JSON.stringify(view), /locale|private-session|forged/);
   }
 
   // The queue outlives the client. Start the worker only after disconnection.
@@ -159,13 +212,13 @@ test('the Node-free resident serves only declared tools and commits work before 
     const [first] = await once(lines, 'line');
     const { epoch } = JSON.parse(first);
     const end = Date.now() + 20_000;
-    for (const { idempotencyKey: name } of receipts) {
+    for (const [index, { idempotencyKey: name }] of receipts.entries()) {
       while (op('inspect', '--name', name).status !== 'COMPLETED') {
         assert.ok(worker.exitCode === null && Date.now() < end);
         await delay(50);
       }
       assert.deepEqual(op('output', '--name', name).output, {
-        message: 'Hello, Grace!',
+        message: index === 0 ? 'Hello, Grace!' : 'Bonjour, Grace!',
       });
       const logs = op('logs', '--name', name, '--confirm-sensitive-output');
       assert.equal(logs.items[0].fields.tool, 'queue-hello');
@@ -180,6 +233,41 @@ test('the Node-free resident serves only declared tools and commits work before 
 
 const slow = { name: 'hello', arguments: { name: 'Ada', delayMs: 30000 } };
 const largeId = 'p'.repeat(900 * 1024);
+const version = '2026-07-28';
+const versionKey = 'io.modelcontextprotocol/protocolVersion';
+const capabilitiesKey = 'io.modelcontextprotocol/clientCapabilities';
+const infoKey = 'io.modelcontextprotocol/serverInfo';
+const meta = { [versionKey]: version, [capabilitiesKey]: {} };
+
+test('a 2026-07-28-only SDK client discovers and calls the Rust tools', async (t) => {
+  const cwd = scratch(t);
+  const client = new Client(
+    { name: 'wharfie-tests', version: '1' },
+    { versionNegotiation: { mode: { pin: version } } },
+  );
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command,
+        args: ['wharfie', 'mcp'],
+        cwd,
+        env: { PATH: '', HOME: cwd },
+      }),
+    );
+    assert.equal(client.getProtocolEra(), 'modern');
+    assert.equal(client.getServerVersion().name, 'mcp-greetings');
+    assert.deepEqual(client.getServerCapabilities(), { tools: {} });
+    const { tools } = await client.listTools();
+    assert.ok(tools.some((tool) => tool.name === 'hello'));
+    const greeting = await client.callTool({
+      name: 'hello',
+      arguments: { name: 'Ada' },
+    });
+    assert.deepEqual(greeting.structuredContent, { message: 'Hello, Ada!' });
+  } finally {
+    await client.close();
+  }
+});
 
 /**
  * @param {import('node:test').TestContext} t - Owns the child and its files.
@@ -234,6 +322,139 @@ function stdio(t, withLedger = false) {
     tmp,
   };
 }
+
+test('each stateless request carries its own version and capabilities', async (t) => {
+  const { child, closed, read, send } = stdio(t, true);
+  let next = 1;
+  const request = async (method, params) => {
+    const id = next++;
+    send(method, id, params);
+    const reply = await read();
+    assert.equal(reply.id, id);
+    return reply;
+  };
+  // A client can start with a tool request, without even a discovery probe.
+  const queue = { name: 'queue-hello', arguments: { name: 'Ada' } };
+  const { result: call } = await request('tools/call', {
+    ...queue,
+    _meta: {
+      ...meta,
+      'io.modelcontextprotocol/clientInfo': { name: 'private', version: '1' },
+    },
+  });
+  const info = {
+    name: 'mcp-greetings',
+    version: call.structuredContent.revisionId,
+  };
+  assert.match(info.version, /^wrv1_/);
+  assert.match(call.structuredContent.runId, /^wfr_/);
+  assert.equal(call.ttlMs, undefined);
+  assert.equal(call.cacheScope, undefined);
+  const modern = { _meta: meta };
+  const { result: list } = await request('tools/list', modern);
+  const { result: discovery } = await request('server/discover', modern);
+  assert.deepEqual(discovery.capabilities, { tools: {} });
+  assert.deepEqual(discovery.supportedVersions, [
+    version,
+    '2025-11-25',
+    '2025-06-18',
+    '2024-11-05',
+    '2024-10-07',
+  ]);
+  for (const result of [list, discovery]) {
+    assert.equal(result.ttlMs, 0);
+    assert.equal(result.cacheScope, 'private');
+  }
+  for (const result of [call, list, discovery]) {
+    assert.equal(result.resultType, 'complete');
+    assert.deepEqual(result._meta, { [infoKey]: info });
+  }
+  assert.equal((await request('tools/list')).error.code, -32600);
+  assert.equal((await request('server/discover')).error.code, -32602);
+  assert.equal((await request('ping', modern)).error.code, -32601);
+  const init = await request('initialize', {
+    protocolVersion: version,
+    capabilities: {},
+    clientInfo: { name: 'legacy', version: '1' },
+  });
+  assert.deepEqual(init.result, {
+    protocolVersion: '2025-11-25',
+    capabilities: discovery.capabilities,
+    serverInfo: info,
+  });
+  send('notifications/initialized', undefined, modern);
+  assert.equal((await request('tools/list')).error.code, -32600);
+  send('notifications/initialized');
+
+  // Even after legacy initialization, never dispatch partial or unsupported
+  // modern requests under the legacy protocol.
+  for (const _meta of [
+    null,
+    { [capabilitiesKey]: {} },
+    { [versionKey]: version },
+    { 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' } },
+    { 'io.modelcontextprotocol/logLevel': 'info' },
+    { ...meta, [versionKey]: 1 },
+    { ...meta, [capabilitiesKey]: [] },
+    { ...meta, 'io.modelcontextprotocol/clientInfo': { name: 'test' } },
+  ]) {
+    const reply = await request('tools/call', { ...queue, _meta });
+    assert.equal(reply.error.code, -32602);
+  }
+  for (const method of ['server/discover', 'tools/list', 'tools/call']) {
+    const requested = '2099-01-01';
+    const reply = await request(method, {
+      ...(method === 'tools/call' ? queue : {}),
+      _meta: { ...meta, [versionKey]: requested },
+    });
+    assert.equal(reply.error.code, -32022);
+    assert.deepEqual(reply.error.data, {
+      requested,
+      supported: discovery.supportedVersions,
+    });
+  }
+  const legacy = await request('tools/list', { _meta: { progressToken: 7 } });
+  assert.deepEqual(legacy.result, { tools: list.tools });
+  const invalid = await request('tools/call', { ...modern, name: 'hello' });
+  assert.equal(invalid.result.isError, true);
+  assert.equal(invalid.result.resultType, 'complete');
+  assert.deepEqual(invalid.result._meta, { [infoKey]: info });
+  const malformed = await request('tools/call', {
+    ...modern,
+    name: 'hello',
+    arguments: [],
+  });
+  assert.equal(malformed.error.code, -32602);
+  assert.equal(malformed.result, undefined);
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null]);
+});
+
+test('stateless cancellation is scoped by ID across a legacy handshake', async (t) => {
+  const { child, closed, lines, read, send, initialize, waitForAttempts } =
+    stdio(t);
+  send('tools/call', '2', { ...slow, _meta: meta });
+  await waitForAttempts(1);
+  assert.equal(await initialize('2025-11-25'), '2025-11-25');
+  send('tools/list', '2');
+  assert.equal((await read()).error.code, -32600);
+  send('tools/call', 2, { name: 'hello', arguments: { name: 'Grace' } });
+  send('notifications/cancelled', undefined, { requestId: '2' });
+  const legacy = await read();
+  assert.equal(legacy.id, 2);
+  assert.deepEqual(legacy.result.structuredContent, {
+    message: 'Hello, Grace!',
+  });
+  assert.equal(legacy.result.resultType, undefined);
+  assert.equal(legacy.result._meta, undefined);
+  await waitForAttempts(0);
+  send('tools/call', 3, { ...slow, _meta: meta });
+  await waitForAttempts(1);
+  child.stdin.end();
+  await waitForAttempts(0);
+  assert.deepEqual(await closed, [0, null]);
+  assert.equal((await lines.next()).done, true);
+});
 
 test('a March 2025 client can accept the offered version and drain replies after EOF', async (t) => {
   const { child, closed, read, send, initialize } = stdio(t);

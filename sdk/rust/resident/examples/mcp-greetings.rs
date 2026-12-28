@@ -14,14 +14,20 @@ struct Input {
 
 fn greet(input: Input, ctx: &Context) -> Result<Value, ActivityError> {
     ctx.checkpoint()?;
-    if input.name.trim().is_empty() {
-        return Err(ActivityError::new("invalid-name", "The name is blank."));
-    }
     ctx.log(
         LogLevel::Info,
         "Preparing a greeting",
         json!({"tool": ctx.caller_metadata().get("mcpTool")}),
     )?;
+    if input.name.trim().is_empty() {
+        return Err(ActivityError::new("invalid-name", "The name is blank."));
+    }
+    if input.name.contains(char::is_control) {
+        return Err(ActivityError::new(
+            "invalid-character",
+            "Control character.",
+        ));
+    }
     // An immediate call can be cancelled while the client is waiting.
     let mut remaining = input.delay_ms.min(30_000);
     while remaining > 0 {
@@ -30,12 +36,22 @@ fn greet(input: Input, ctx: &Context) -> Result<Value, ActivityError> {
         ctx.checkpoint()?;
         remaining -= chunk;
     }
-    Ok(json!({"message": format!("Hello, {}!", input.name)}))
+    // Client metadata is a preference, never proof of identity.
+    let greeting = match ctx
+        .mcp_client_metadata()
+        .and_then(|meta| meta.get("com.example/locale"))
+        .and_then(Value::as_str)
+    {
+        Some("fr") => "Bonjour",
+        _ => "Hello",
+    };
+    Ok(json!({"message": format!("{greeting}, {}!", input.name)}))
 }
 
 fn main() -> ExitCode {
     let app = App::new()
         .cli(|args| println!("Hello, {}!", args.join(" ".as_ref()).to_string_lossy()))
+        .activity("greet-durably", greet)
         .activity("greet", greet);
     let schema = json!({
         "type": "object", "additionalProperties": false, "required": ["name"],
@@ -46,14 +62,24 @@ fn main() -> ExitCode {
     });
     let manifest = json!({
         "kind": "wharfie.native-app", "schemaVersion": 1, "app": {"id": "mcp-greetings"},
-        "activities": {"greet": {"uncertainty": "read-only"}},
+        "activities": {
+            "greet": {"uncertainty": "read-only", "durable": false},
+            "greet-durably": {"uncertainty": "read-only"}
+        },
         "workflows": {"save-greeting": {"steps": [{
-            "id": "greeting", "kind": "activity", "activity": "greet",
+            "id": "greeting", "kind": "activity", "activity": "greet-durably",
             "input": {"kind": "workflow-input"}
         }]}},
         "mcp": {"tools": {
-            "hello": {"description": "Return a greeting now.", "inputSchema": schema, "activity": "greet"},
-            "queue-hello": {"description": "Start a durable greeting.", "inputSchema": schema, "workflow": "save-greeting"}
+            "hello": {
+                "description": "Return a greeting now.", "inputSchema": schema, "activity": "greet",
+                "publicErrors": {"invalid-name": "Please provide a name with non-space characters."},
+                "callerMetadata": ["com.example/locale"]
+            },
+            "queue-hello": {
+                "description": "Start a durable greeting.", "inputSchema": schema, "workflow": "save-greeting",
+                "callerMetadata": ["com.example/locale"]
+            }
         }}
     });
     wharfie_resident::run(app, &manifest.to_string())

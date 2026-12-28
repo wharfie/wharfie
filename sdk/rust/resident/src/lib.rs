@@ -29,6 +29,7 @@
 //! reserve the key, or `wharfie --help` for all operator commands.
 mod backup;
 pub mod calendar;
+mod environment;
 mod host;
 pub mod ledger;
 mod login;
@@ -42,6 +43,7 @@ mod triggers;
 mod warning;
 mod webhook;
 
+pub use environment::Environment;
 pub use host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start};
 pub use ledger::jobs::{Job, JobStatus};
 pub use native::{Jobs, run};

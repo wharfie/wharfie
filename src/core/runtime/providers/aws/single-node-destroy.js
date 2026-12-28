@@ -8,6 +8,7 @@ import { createDeploymentSshIdentityStore } from '../../deployment-ssh-identity.
 import { createSingleNodeCloudInit } from '../../single-node-cloud-init.js';
 import {
   advanceSingleNodeDeploymentJournal,
+  authorizeSingleNodeDeploymentDestroy,
   completeSingleNodeDeploymentMutation,
   createSingleNodeDeploymentJournalStore,
   getSingleNodeDeploymentDestructionRecoveryState,
@@ -15,7 +16,6 @@ import {
   getSingleNodeDeploymentMutationAttempt,
   getSingleNodeDeploymentProvisioningRecoveryState,
   prepareSingleNodeDeploymentDestruction,
-  prepareSingleNodeDeploymentMutations,
   recordSingleNodeDeploymentAbsentAwsRootVolume,
   recordSingleNodeDeploymentAwsComputeObservation,
   recordSingleNodeDeploymentAwsUntrackedIds,
@@ -514,7 +514,7 @@ async function invoke(capability, value) {
 /**
  * Create the testable AWS destroy composition root.
  * @param {unknown} dependencies
- * @returns {Readonly<{destroy(value: unknown): Promise<Readonly<Record<string, any>>>}>}
+ * @returns {Readonly<{destroy(value: unknown, confirmDataLoss?: unknown): Promise<Readonly<Record<string, any>>>}>}
  */
 export function createAwsSingleNodeDestroyCoordinator(dependencies) {
   const ports = validateDependencies(dependencies);
@@ -523,9 +523,10 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
     /**
      * Destroy or recover one exact locally authorized AWS deployment.
      * @param {unknown} value
+     * @param {unknown} [confirmDataLoss] - Exact incarnation authorized for root-disk purge.
      * @returns {Promise<Readonly<Record<string, any>>>}
      */
-    async destroy(value) {
+    async destroy(value, confirmDataLoss) {
       const input = validateInput(value);
       /** @type {undefined|(() => Promise<void>)} */
       let release;
@@ -570,6 +571,10 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
             'awsSingleNodeDestroy journal conflicts with the requested deployment.',
           );
         }
+        const destroying = authorizeSingleNodeDeploymentDestroy(
+          journal,
+          confirmDataLoss,
+        );
         if (journal.phase === 'destroyed') {
           result = createResult(journal);
           succeeded = true;
@@ -636,38 +641,40 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
             (/** @type {Record<string, any>} */ attempt) =>
               attempt.state === 'prepared',
           );
-          if (prepared.length > 0) {
-            const needsCloudInit = prepared.some(
-              (/** @type {Record<string, any>} */ attempt) =>
-                ['instance', 'rootVolume'].includes(attempt.role),
-            );
-            /** @type {Buffer|null} */
-            let cloudInitBytes = null;
-            if (needsCloudInit) {
-              const identity = validateSshIdentity(
-                await invoke(ports.ensureSshIdentity, {
-                  dataRoot: input.dataRoot,
-                  deploymentInstanceId: journal.deploymentInstanceId,
-                  incarnationId: journal.incarnationId,
-                }),
-              );
-              const cloudInit = createSingleNodeCloudInit({
+          const needsCloudInit = prepared.some(
+            (/** @type {Record<string, any>} */ attempt) =>
+              ['instance', 'rootVolume'].includes(attempt.role),
+          );
+          /** @type {Buffer|null} */
+          let cloudInitBytes = null;
+          if (needsCloudInit) {
+            const identity = validateSshIdentity(
+              await invoke(ports.ensureSshIdentity, {
+                dataRoot: input.dataRoot,
                 deploymentInstanceId: journal.deploymentInstanceId,
                 incarnationId: journal.incarnationId,
-                publicKey: identity.publicKey,
-                publicKeyFingerprint: identity.publicKeyFingerprint,
-              });
-              if (
-                cloudInit.digest.algorithm !==
-                  intent.cloudInitDigest.algorithm ||
-                cloudInit.digest.value !== intent.cloudInitDigest.value
-              ) {
-                throw new Error(
-                  'awsSingleNodeDestroy SSH identity conflicts with durable cloud-init authority.',
-                );
-              }
-              cloudInitBytes = cloudInit.bytes;
+              }),
+            );
+            const cloudInit = createSingleNodeCloudInit({
+              deploymentInstanceId: journal.deploymentInstanceId,
+              incarnationId: journal.incarnationId,
+              publicKey: identity.publicKey,
+              publicKeyFingerprint: identity.publicKeyFingerprint,
+            });
+            if (
+              cloudInit.digest.algorithm !== intent.cloudInitDigest.algorithm ||
+              cloudInit.digest.value !== intent.cloudInitDigest.value
+            ) {
+              throw new Error(
+                'awsSingleNodeDestroy SSH identity conflicts with durable cloud-init authority.',
+              );
             }
+            cloudInitBytes = cloudInit.bytes;
+          }
+          // Even prepared-create recovery can replay a fenced provider call.
+          // A crash from here on must resume destroy, never ordinary apply.
+          await commit(destroying);
+          if (prepared.length > 0) {
             const provisioningRecovery =
               getSingleNodeDeploymentProvisioningRecoveryState(journal);
             const verifiedInstanceId =
@@ -692,27 +699,19 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
               api: authority.api,
               recordComputeObservation,
               recordUntrackedIds,
-              recordMutationAttempts: async (
-                /** @type {unknown} */ attempts,
-              ) => {
-                await commit(
-                  prepareSingleNodeDeploymentMutations(journal, attempts),
-                );
+              recordMutationAttempts: async () => {
+                throw new Error('Destroy cannot prepare new AWS creates.');
               },
               recordAbsentRootVolume: async (
                 /** @type {unknown} */ attempt,
               ) => {
                 await authenticateAuthorityScope(authority, providerScope);
-                const destroying =
-                  journal.phase === 'destroying'
-                    ? journal
-                    : advanceSingleNodeDeploymentJournal(journal, 'destroying');
-                const settled = recordSingleNodeDeploymentAbsentAwsRootVolume(
-                  destroying,
-                  attempt,
+                await commit(
+                  recordSingleNodeDeploymentAbsentAwsRootVolume(
+                    journal,
+                    attempt,
+                  ),
                 );
-                await commit(destroying);
-                await commit(settled);
               },
               recordResource: async (/** @type {unknown} */ resourceRecord) => {
                 if (verifiedInstanceId !== null)
@@ -735,12 +734,6 @@ export function createAwsSingleNodeDestroyCoordinator(dependencies) {
               'awsSingleNodeDestroy cannot destroy while a prepared create remains unresolved.',
             );
           }
-          if (journal.phase !== 'destroying') {
-            await commit(
-              advanceSingleNodeDeploymentJournal(journal, 'destroying'),
-            );
-          }
-
           const destructionRecovery =
             getSingleNodeDeploymentDestructionRecoveryState(journal);
           const destroyed = await invoke(ports.convergeDestruction, {
