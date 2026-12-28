@@ -42,6 +42,7 @@ struct Pending {
     version: u64,
     next: Option<Job>,
     reset: Vec<String>,
+    restart: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -52,6 +53,7 @@ struct State {
     previous: Option<PathBuf>,
     pending: Option<Pending>,
     last_reset: Vec<String>,
+    adopted_from: Option<PathBuf>,
 }
 
 struct Request<'a> {
@@ -133,6 +135,14 @@ fn drainable(status: &Value) -> Result<()> {
     Ok(())
 }
 
+fn dead_service(status: &Value) -> bool {
+    let r = &status["recorded"];
+    (r["mode"] == "RUNNING" || r["mode"] == "DRAINING")
+        && r["workerAlive"] == false
+        && r["epoch"].is_i64()
+        && r["managedWorkerEpoch"] == r["epoch"]
+}
+
 fn approve(status: &Value, named: &[String]) -> Result<()> {
     let expected: Vec<String> = serde_json::from_value(status["resetSchedules"].clone())?;
     let mut actual = named.to_vec();
@@ -177,28 +187,38 @@ impl<'a> Installer<'a> {
             .as_str()
             .context("no selected revision to adopt")?;
         let program = path.canonicalize()?;
+        let digest = files::digest(std::fs::File::open(&program)?)?;
         let definition = self.launch.legacy(&program)?;
         ensure!(
             self.files.plist()?.as_ref() == Some(&definition),
             "old service launch-agent output does not match; check app, root and settings"
         );
-        let mut job = Job {
+        let job = Job {
             program,
             revision: revision.into(),
-            digest: String::new(),
+            digest,
             definition,
         };
         self.files.check_definition(&job)?;
         self.launch.inspect(&self.files, Some(&job))?;
-        job.digest = self.files.stage(&job.program, revision)?.1;
+        self.files.stage(&job.program, revision, &job.digest, || {
+            ensure!(
+                files::digest(std::fs::File::open(&job.program)?)? == job.digest,
+                "adopted executable changed"
+            );
+            Ok(())
+        })?;
         Ok(job)
     }
 
     fn apply(&self, source: &Path, request: Request<'_>) -> Result<Value> {
         self.recover()
             .context("interrupted service change; inspect admission status and the login job")?;
+        self.apply_at(source, request, &self.status()?)
+    }
+
+    fn apply_at(&self, source: &Path, request: Request<'_>, status: &Value) -> Result<Value> {
         let mut state = self.files.load()?;
-        let status = self.status()?;
         ensure!(
             status["state"] == "OPEN",
             "admission already paused; inspect admission status"
@@ -207,9 +227,24 @@ impl<'a> Installer<'a> {
         if unmanaged {
             state.root = self.files.root.clone();
             state.label = self.files.label.clone();
-            if let Some(path) = request.adopt {
-                state.current = Some(self.adopt(path, &status)?);
+            if self.files.plist()?.is_some() {
+                let path = request.adopt.context("unmanaged LaunchAgent; for an unedited generated plist use --adopt /absolute/path/to/old-executable")?;
+                let job = self.adopt(path, status)?;
+                state.adopted_from = Some(job.program.clone());
+                state.current = Some(job);
+            } else {
+                ensure!(
+                    !request.install || request.adopt.is_none(),
+                    "no generated plist to adopt"
+                );
             }
+        } else if let Some(path) = request.adopt {
+            ensure!(
+                request.install
+                    && state.adopted_from.as_deref() == Some(&path.canonicalize()?)
+                    && status["selectedRevisionId"] == self.id.revision_id,
+                "already managed; omit --adopt"
+            );
         }
         let old = state.current.as_ref();
         self.files.require(old)?;
@@ -228,45 +263,42 @@ impl<'a> Installer<'a> {
             ensure!(
                 status["controlStore"] == "absent"
                     || status["selectedRevisionId"] == self.id.revision_id,
-                "install the selected executable first, or --adopt its generated LaunchAgent"
+                "install the selected executable first"
             );
         }
-        let switching =
-            old.is_some_and(|job| !request.install || job.revision != self.id.revision_id);
-        if switching {
-            drainable(&status)?;
+        let handoff = request.install && old.is_some_and(|job| job.revision != self.id.revision_id);
+        if handoff {
+            drainable(status)?;
         }
         let next = if request.install {
             // A lost reply can cause an exact retry after handoff committed.
-            // The old approval is valid only for a no-op, never a new change.
-            if switching || request.reset != state.last_reset {
-                approve(&status, request.reset)?;
+            // A previous approval can never authorize another handoff.
+            if handoff || request.reset != state.last_reset {
+                approve(status, request.reset)?;
             }
             super::warn_secrets(self.host);
             Some(self.files.candidate(self.host, source)?)
         } else {
             None
         };
-        if old != next.as_ref() || loaded == Loaded::Stopped {
-            if let Some(job) = old {
-                if !switching {
-                    drainable(&status)?;
-                    approve(&status, request.reset)?;
-                }
-                if unmanaged {
-                    self.owner(job, &status)?;
-                    self.files.save(&state)?;
-                }
-            }
-            let change = self.change(&mut state, next, request.reset, &status);
+        if old != next.as_ref() || unmanaged {
+            ensure!(
+                status["scheduleError"].is_null(),
+                "check scheduleError in admission status"
+            );
+        }
+        if unmanaged && old.is_some() {
+            self.files.save(&state)?;
+        }
+        if old != next.as_ref() {
+            let change = self.change(&mut state, next, request.reset, status);
             if let Err(error) = change {
                 if let Err(recovery) = self.recover() {
                     return Err(error.context(format!(
                         "recovery incomplete ({recovery:#}); inspect admission status and rerun"
                     )));
                 }
-                return Err(error
-                    .context("service change failed; inspect admission status before retrying"));
+                return Err(error.context("service change failed; check admission status and doctor --require-worker; retry service install with the selected revision if offline"));
             }
             self.recover()
                 .context("selection committed; rerun to finish publishing the job")?;
@@ -317,54 +349,98 @@ impl<'a> Installer<'a> {
                 version,
                 next,
                 reset: vec![],
+                restart: false,
             });
             return self.files.save(state);
         };
-        self.owner(old, status)?;
-        let mut db = self.ledger(old)?;
-        db.pause(version, Some(&self.files.label))?;
-        let paused = version + 1;
-        self.wait_for(
-            "work did not drain; check timers, signals and writers in admission status",
-            || {
-                let status = self.paused(old, paused)?;
-                self.owner(old, &status)?;
-                Ok(status["quiescence"]["runsQuiescent"] == true)
-            },
-        )?;
-        self.files.require(Some(old))?;
-        if self.launch.inspect(&self.files, Some(old))? != Loaded::Absent {
-            self.launch.bootout(&self.files)?;
-        }
-        self.wait_for(
-            "worker did not stop or store not ready for handoff; inspect admission status",
-            || {
-                let status = self.paused(old, paused)?;
-                Ok(
-                    self.launch.inspect(&self.files, Some(old))? == Loaded::Absent
-                        && status["quiescence"]["readyForHandoff"] == true,
-                )
-            },
-        )?;
-        let _exclusive = Service::claim_for(&self.files.root, &self.id.app_id)?;
-        let status = self.paused(old, paused)?;
-        ensure!(
-            status["quiescence"]["readyForHandoff"] == true,
-            "store no longer ready for handoff"
-        );
-        if let Some(job) = &next {
-            self.files.verify(job)?;
-            approve(&status, reset)?;
-        }
         let handoff = next
             .as_ref()
             .is_some_and(|job| job.revision != old.revision);
+        if !dead_service(status) {
+            self.owner(old, status)?;
+        }
+        let mut db = self.ledger(old)?;
+        db.pause(version, Some(&self.files.label))?;
+        let paused = version + 1;
+        let status = self.paused(old, paused, handoff)?;
+        if dead_service(&status)
+            || (handoff
+                && status["quiescence"]["runsQuiescent"] != true
+                && status["quiescence"]["authorityIdle"] == true)
+        {
+            // A stopped worker may be the only way to drain queued work.
+            // service run alone can recover its own dead epoch.
+            self.restart(old)?;
+        }
+        if handoff {
+            self.wait_for(
+                "work did not drain; check timers, signals and writers in admission status",
+                || {
+                    let status = self.paused(old, paused, true)?;
+                    self.owner(old, &status)?;
+                    Ok(status["quiescence"]["runsQuiescent"] == true)
+                },
+            )?;
+        }
+        self.files.require(Some(old))?;
+        let status = self.paused(old, paused, handoff)?;
+        self.owner(old, &status)?;
+        let restart = status["recorded"]["managedWorkerActive"] == true;
         state.pending = Some(Pending {
             version: paused + 1,
             next,
             reset: reset.to_vec(),
+            restart,
         });
         self.files.save(state)?;
+        if !handoff && restart && old.program == self.files.copy_path(&old.revision)? {
+            // Removal and settings changes keep the selection and all
+            // waiting work. Drain attempts, not timers, signals or jobs.
+            db.request_stop(
+                status["recorded"]["epoch"]
+                    .as_i64()
+                    .context("missing worker epoch")?,
+            )?;
+            self.wait_for(
+                "active attempts still draining; inspect worker-status",
+                || {
+                    self.launch.inspect(&self.files, Some(old))?;
+                    Ok(self.paused(old, paused, false)?["quiescence"]["authorityIdle"] == true)
+                },
+            )?;
+        }
+        self.files.require(Some(old))?;
+        if self.launch.inspect(&self.files, Some(old))? != Loaded::Absent {
+            self.launch.bootout(&self.files)?;
+        }
+        let mut exclusive = None;
+        self.wait_for(
+            "worker did not stop or store not ready for handoff; inspect admission status",
+            || {
+                let status = self.paused(old, paused, handoff)?;
+                if self.launch.inspect(&self.files, Some(old))? != Loaded::Absent
+                    || status["quiescence"]["authorityIdle"] != true
+                    || (handoff && status["quiescence"]["readyForHandoff"] != true)
+                {
+                    return Ok(false);
+                }
+                // release_worker commits IDLE before the service lock drops.
+                exclusive = self.try_claim()?;
+                Ok(exclusive.is_some())
+            },
+        )?;
+        let status = self.paused(old, paused, handoff)?;
+        ensure!(
+            status["quiescence"]["authorityIdle"] == true
+                && (!handoff || status["quiescence"]["readyForHandoff"] == true),
+            "store no longer ready"
+        );
+        if let Some(job) = state.pending.as_ref().and_then(|p| p.next.as_ref()) {
+            self.files.verify(job)?;
+        }
+        if handoff {
+            approve(&status, reset)?;
+        }
         // During the gap, even a new login must not reload the old job.
         self.files.remove(old)?;
         if handoff {
@@ -376,21 +452,35 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
-    fn paused(&self, old: &Job, paused: u64) -> Result<Value> {
+    fn try_claim(&self) -> Result<Option<Service>> {
+        match Service::claim_for(&self.files.root, &self.id.app_id) {
+            Ok(service) => Ok(Some(service)),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<std::fs::TryLockError>(),
+                    Some(std::fs::TryLockError::WouldBlock)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn paused(&self, old: &Job, paused: u64, handoff: bool) -> Result<Value> {
         let status = self.status()?;
         ensure!(
             status["pausedRevisionId"] == old.revision && status["version"] == paused,
             "admission changed during drain"
         );
-        drainable(&status)?;
+        if handoff {
+            drainable(&status)?;
+        }
         Ok(status)
     }
 
-    fn owner(&self, job: &Job, status: &Value) -> Result<()> {
+    fn owns(&self, job: &Job, status: &Value) -> Result<bool> {
         let recorded = &status["recorded"];
-        if recorded["mode"] == "IDLE" {
-            return Ok(());
-        }
         if recorded["mode"] == "RUNNING"
             && recorded["managedWorkerActive"] == true
             && let Loaded::Running(pid) = self.launch.inspect(&self.files, Some(job))?
@@ -400,10 +490,25 @@ impl<'a> Installer<'a> {
             if job.program != self.files.copy_path(&job.revision)?
                 || self.files.ready(&self.id.app_id, pid, epoch)?
             {
-                return Ok(());
+                return Ok(true);
             }
         }
-        bail!("cannot prove the login job owns the store; inspect worker-status")
+        Ok(false)
+    }
+
+    fn owner(&self, job: &Job, status: &Value) -> Result<()> {
+        if status["recorded"]["mode"] == "IDLE" {
+            return Ok(());
+        }
+        let reason = "cannot prove the login job owns the store; inspect worker-status";
+        ensure!(
+            status["recorded"]["managedWorkerActive"] == true
+                && status["recorded"]["mode"] == "RUNNING",
+            "{reason}"
+        );
+        // An automatic restart acquires its epoch before starting triggers
+        // and publishing readiness. Only accept a witness for this epoch.
+        self.wait_for(reason, || self.owns(job, status))
     }
 
     fn wait_for(&self, message: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -418,16 +523,37 @@ impl<'a> Installer<'a> {
     fn start(&self, job: &Job) -> Result<()> {
         self.files.require(Some(job))?;
         self.files.verify(job)?;
-        if self.launch.inspect(&self.files, Some(job))? == Loaded::Absent {
+        let loaded = self.launch.inspect(&self.files, Some(job))?;
+        if matches!(loaded, Loaded::Absent | Loaded::Stopped) {
             let status = self.status()?;
+            let own_pause = status["pausedRevisionId"] == job.revision
+                && self
+                    .ledger(job)?
+                    .service_paused(&self.files.label, version(&status)?)?;
             ensure!(
-                status["selectedRevisionId"] == job.revision
-                    && status["quiescence"]["authorityIdle"] == true,
-                "expected an idle store selected for this job; inspect worker-status"
+                (status["selectedRevisionId"] == job.revision || own_pause)
+                    && (status["quiescence"]["authorityIdle"] == true || dead_service(&status)),
+                "expected an idle store or dead managed worker for this job; inspect worker-status"
             );
-            self.launch.bootstrap(&self.files, job)?;
+            self.wait_for("another service still holds the store", || {
+                Ok(self.try_claim()?.is_some())
+            })?;
+            if loaded == Loaded::Absent {
+                self.launch.bootstrap(&self.files, job)?;
+            } else {
+                // The job can be loaded but stopped, with a queue that
+                // cannot drain until this same worker starts again.
+                self.launch.kickstart(&self.files, job)?;
+            }
         }
         Ok(())
+    }
+
+    fn restart(&self, job: &Job) -> Result<()> {
+        self.start(job)?;
+        self.wait_for("previous worker not confirmed running; inspect worker-status and retry service install", || {
+            self.owns(job, &self.status()?)
+        })
     }
 
     fn health(&self, job: &Job) -> Result<()> {
@@ -460,29 +586,63 @@ impl<'a> Installer<'a> {
         }
         let status = self.status()?;
         let version = version(&status)?;
-        if status["state"] == "PAUSED" {
+        let paused = status["state"] == "PAUSED";
+        // The operator may have followed the manual recovery procedure
+        // (resume OLD) while our pre-handoff receipt was still on disk.
+        let resumed = if let (Some(old), Some(pending)) = (&state.current, &state.pending) {
+            !paused
+                && version == pending.version
+                && status["selectedRevisionId"] == old.revision
+                && (pending
+                    .next
+                    .as_ref()
+                    .is_some_and(|job| job.revision != old.revision)
+                    || self.files.plist()?.as_ref() == Some(&old.definition))
+        } else {
+            false
+        };
+        if paused || resumed {
             let old = state
                 .current
                 .as_ref()
                 .context("unexpected pause on initial install")?;
             let mut db = self.ledger(old)?;
+            let pause_version = if paused {
+                version
+            } else {
+                version.checked_sub(1).context("invalid resume")?
+            };
             ensure!(
-                db.service_paused(&self.files.label, version)?
+                db.service_paused(&self.files.label, pause_version)?
                     && state
                         .pending
                         .as_ref()
-                        .is_none_or(|p| p.version == version + 1),
+                        .is_none_or(|p| p.version == pause_version + 1),
                 "admission already paused by another operator"
             );
-            if state.pending.take().is_some() {
+            let mut restored = Ok(());
+            if let Some(pending) = state.pending.take() {
                 self.files.restore(old)?;
+                if pending.restart {
+                    // Even a failed bootout may already be terminating the
+                    // process. Never mistake that PID for a restored worker.
+                    restored = self.wait_for("shutdown not confirmed; the old job may go offline; check doctor --require-worker and rerun service install", || {
+                        let loaded = self.launch.inspect(&self.files, Some(old))?;
+                        let status = self.status()?;
+                        Ok(matches!(loaded, Loaded::Absent | Loaded::Stopped)
+                            && (status["quiescence"]["authorityIdle"] == true || dead_service(&status)))
+                    }).and_then(|()| self.restart(old));
+                }
                 self.files.save(&state)?;
             }
-            db.resume_admission(version)?;
-            return self.start(old);
+            if paused {
+                db.resume_admission(version)?;
+            }
+            self.forget_manual(&mut state)?;
+            return restored;
         }
         let Some(pending) = state.pending.take() else {
-            return Ok(());
+            return self.forget_manual(&mut state);
         };
         let selected = pending
             .next
@@ -503,9 +663,23 @@ impl<'a> Installer<'a> {
             && old.revision != selected.revision
         {
             state.previous = Some(self.files.copy_path(&old.revision)?);
+            if old.program == self.files.copy_path(&old.revision)? {
+                state.adopted_from = None;
+            }
         }
         state.current = pending.next;
         state.last_reset = pending.reset;
         self.files.save(&state)
+    }
+
+    // Adoption is not permanent until the managed copy becomes current.
+    fn forget_manual(&self, state: &mut State) -> Result<()> {
+        if let Some(job) = &state.current
+            && job.program != self.files.copy_path(&job.revision)?
+        {
+            state.current = None;
+            self.files.save(state)?;
+        }
+        Ok(())
     }
 }

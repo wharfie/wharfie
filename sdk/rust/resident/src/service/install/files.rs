@@ -66,7 +66,7 @@ fn read(path: &Path, private: bool) -> Result<Option<File>> {
     }
 }
 
-fn digest(mut file: File) -> Result<String> {
+pub(super) fn digest(mut file: File) -> Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
@@ -183,9 +183,14 @@ impl Files {
         Ok(self.dir.join(revision))
     }
 
-    pub fn stage(&self, source: &Path, revision: &str) -> Result<(PathBuf, String)> {
+    pub fn stage(
+        &self,
+        source: &Path,
+        revision: &str,
+        hash: &str,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<PathBuf> {
         let path = self.copy_path(revision)?;
-        let hash = digest(File::open(source)?)?;
         if read(&path, true)?.is_none() {
             let mut tmp = NamedTempFile::new_in(&self.dir)?;
             io::copy(&mut File::open(source)?, &mut tmp)?;
@@ -196,21 +201,23 @@ impl Files {
                 digest(tmp.reopen()?)? == hash,
                 "executable changed during copy"
             );
+            // A rebuild during staging must never occupy the immutable name
+            // reserved for the executable that started the installer.
+            check()?;
             tmp.persist_noclobber(&path)?;
             File::open(&self.dir)?.sync_all()?;
+        } else {
+            check()?;
         }
         ensure!(
             digest(read(&path, true)?.context("missing worker copy")?)? == hash,
             "stored worker copy changed"
         );
-        Ok((path, hash))
+        Ok(path)
     }
 
     pub fn candidate(&self, host: &dyn Host, source: &Path) -> Result<Job> {
         let revision = host.identity().revision_id;
-        let (program, digest) = self.stage(source, &revision)?;
-        let definition = service::render(host, &self.root, &program, service::Manager::Launchd)?;
-        ensure!(definition.len() <= 1024 * 1024, "LaunchAgent too large");
         let health = host.health(&self.root);
         ensure!(
             health.program_intact != Some(false),
@@ -222,6 +229,16 @@ impl Files {
             "set required settings for doctor: {}",
             health.missing_environment.join(", ")
         );
+        let digest = digest(File::open(source)?)?;
+        let program = self.stage(source, &revision, &digest, || {
+            ensure!(
+                host.health(&self.root).program_intact != Some(false),
+                "installer executable changed"
+            );
+            Ok(())
+        })?;
+        let definition = service::render(host, &self.root, &program, service::Manager::Launchd)?;
+        ensure!(definition.len() <= 1024 * 1024, "LaunchAgent too large");
         Ok(Job {
             revision,
             program,

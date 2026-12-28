@@ -1,5 +1,6 @@
 //! Real admission, schedule, presence and service locks. No launchctl, GUI,
-//! subprocess, signal, system folder or actual service.
+//! signal, system folder or actual service. The settings test re-execs only
+//! this test harness so that it never mutates the shared test environment.
 use super::*;
 use crate::{
     Runner, Start, Triggers,
@@ -57,11 +58,35 @@ struct Fake {
     events: RefCell<Vec<String>>,
     fail_bootstrap: Cell<bool>,
     wrong_pid: Cell<bool>,
+    stopped: Cell<bool>,
+    fail_bootout: Cell<bool>,
+    exiting: RefCell<Option<Service>>,
+    hold_lock: Cell<bool>,
+    polls: Cell<usize>,
     legacy: RefCell<String>,
 }
 
 impl Launchd for Fake {
     fn inspect(&self, _: &Files, job: Option<&Job>) -> Result<Loaded> {
+        if self.exiting.borrow().is_some() {
+            self.polls.set(self.polls.get() + 1);
+            if self.polls.get() >= 2 {
+                self.exiting.take();
+            }
+        }
+        if let Some((db, _, epoch)) = self.worker.borrow().as_ref()
+            && db.worker_status()?["status"] == "DRAINING"
+        {
+            db.release_worker(*epoch)?;
+            self.events
+                .borrow_mut()
+                .push(format!("stop {}", db.1.revision_id));
+            self.stopped.set(true);
+        }
+        if self.stopped.get() {
+            self.worker.take();
+            return Ok(Loaded::Stopped);
+        }
         let worker = self.worker.borrow();
         let Some((db, _, _)) = worker.as_ref() else {
             return Ok(Loaded::Absent);
@@ -75,6 +100,9 @@ impl Launchd for Fake {
         ))
     }
     fn bootout(&self, files: &Files) -> Result<()> {
+        if self.stopped.replace(false) {
+            return Ok(());
+        }
         let (db, _lock, epoch) = self.worker.take().context("double bootout")?;
         let status = admission::admission_status(&files.root, &db.1, &[], now_ms()?)?;
         assert_eq!(status["state"], "PAUSED");
@@ -84,9 +112,14 @@ impl Launchd for Fake {
         self.events
             .borrow_mut()
             .push(format!("stop {}", db.1.revision_id));
+        if self.hold_lock.get() {
+            self.exiting.replace(Some(_lock));
+        }
+        ensure!(!self.fail_bootout.get(), "lost bootout response");
         Ok(())
     }
     fn bootstrap(&self, files: &Files, job: &Job) -> Result<()> {
+        assert!(!self.stopped.get(), "can't bootstrap a loaded job");
         ensure!(!self.fail_bootstrap.get(), "bootstrap refused");
         assert!(self.worker.borrow().is_none(), "overlapping login jobs");
         files.require(Some(job))?;
@@ -101,6 +134,10 @@ impl Launchd for Fake {
             .push(format!("start {}", job.revision));
         self.worker.replace(Some((db, service, epoch)));
         Ok(())
+    }
+    fn kickstart(&self, files: &Files, job: &Job) -> Result<()> {
+        assert!(self.stopped.replace(false));
+        self.bootstrap(files, job)
     }
     fn legacy(&self, _: &Path) -> Result<String> {
         Ok(self.legacy.borrow().clone())
@@ -202,6 +239,69 @@ fn install_upgrade_rollback_and_uninstall_preserve_data_and_require_exact_resets
     Ok(())
 }
 
+fn enqueue(db: &mut Ledger) -> Result<()> {
+    db.enqueue(
+        "work",
+        serde_json::from_value(json!({
+            "version": 4, "appId":"demo", "revisionId":OLD.0, "workflowId":"work",
+            "planId":"plan", "runId":"run", "input":null,
+            "steps":[{"kind":"activity","id":"step","activity":"run","invocationId":"inv",
+                "attemptId":"att","input":{"kind":"workflow-input"}}],
+        }))?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_loaded_but_stopped_job_can_restart_to_process_queued_work() -> Result<()> {
+    let s = Sandbox::new()?;
+    s.apply(&OLD, &["install"])?;
+    {
+        let (mut db, _lock, epoch) = s.launch.worker.take().unwrap();
+        db.drain(epoch)?;
+        db.release_worker(epoch)?;
+        enqueue(&mut db)?;
+    }
+    s.launch.stopped.set(true);
+    s.apply(&OLD, &["install"])?;
+    s.assert_running(&OLD)?;
+    assert_eq!(s.installer(&OLD)?.status()?["version"], 0);
+    s.apply(&OLD, &["uninstall"])?;
+    assert_eq!(s.db(&OLD)?.worker_status()?["ready"], 1);
+    Ok(())
+}
+
+#[test]
+fn asynchronous_unlock_lost_bootout_and_dead_managed_epoch() -> Result<()> {
+    let s = Sandbox::new()?;
+    s.apply(&OLD, &["install"])?;
+    s.launch.fail_bootout.set(true);
+    let error = s.apply(&NEXT, APPROVED).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("lost bootout response"),
+        "{error:#}"
+    );
+    s.assert_running(&OLD)?;
+    s.launch.fail_bootout.set(false);
+    // No release_worker: the previous managed epoch is dead, not IDLE.
+    s.launch.worker.take();
+    assert!(dead_service(&s.installer(&OLD)?.status()?));
+    s.apply(&OLD, &["install"])?;
+    s.assert_running(&OLD)?;
+    s.launch.hold_lock.set(true);
+    {
+        let mut i = s.installer(&NEXT)?;
+        i.wait = Duration::from_secs(3);
+        let args = ["--reset-schedule".into(), "hourly".into()];
+        i.apply(
+            &s.home.path().join(NEXT.0),
+            Request::parse("install", &args)?,
+        )?;
+    }
+    assert_eq!(s.launch.polls.get(), 2);
+    s.assert_running(&NEXT)
+}
+
 #[test]
 fn blocked_work_aborts_before_bootout_and_never_resumes_an_operator_pause() -> Result<()> {
     for uncertain in [false, true] {
@@ -212,15 +312,7 @@ fn blocked_work_aborts_before_bootout_and_never_resumes_an_operator_pause() -> R
         assert!(s.apply(&NEXT, APPROVED).is_err());
         assert_eq!(s.installer(&OLD)?.status()?["state"], "PAUSED");
         db.resume_admission(1)?;
-        db.enqueue(
-            "work",
-            serde_json::from_value(json!({
-                "version": 4, "appId":"demo", "revisionId":OLD.0, "workflowId":"work",
-                "planId":"plan", "runId":"run", "input":null,
-                "steps":[{"kind":"activity","id":"step","activity":"run","invocationId":"inv",
-                    "attemptId":"att","input":{"kind":"workflow-input"}}],
-            }))?,
-        )?;
+        enqueue(&mut db)?;
         if uncertain {
             let Work::Attempt(mut session, _) = db.next_work(1, true)? else {
                 unreachable!()
@@ -240,14 +332,37 @@ fn blocked_work_aborts_before_bootout_and_never_resumes_an_operator_pause() -> R
         assert_eq!(status["selectedRevisionId"], OLD.0);
         assert_eq!(status["recorded"]["managedWorkerActive"], true);
         assert_eq!(s.launch.events.borrow().len(), 1);
+        s.apply(&OLD, &["uninstall"])?;
+        let retained = s.installer(&OLD)?.status()?;
+        assert_eq!(retained["quiescence"]["openOrUncertain"], 1);
+        assert_eq!(retained["recorded"]["mode"], "IDLE");
     }
-    let blocked = json!({"quiescence":{"scheduledJobs":2,"uncertain":0,"runsQuiescent":true,"readyForHandoff":false}});
-    assert!(
-        drainable(&blocked)
-            .unwrap_err()
-            .to_string()
-            .contains("scheduledJobs=2")
-    );
+    Ok(())
+}
+
+#[test]
+fn reported_runtime_jobs_block_upgrade_before_pause_or_bootout() -> Result<()> {
+    let s = Sandbox::new()?;
+    s.apply(&OLD, &["install"])?;
+    let i = s.installer(&NEXT)?;
+    let mut reported = i.status()?;
+    let args = ["--reset-schedule".into(), "hourly".into()];
+    let upgrade = |status: &Value| {
+        i.apply_at(
+            &s.home.path().join(NEXT.0),
+            Request::parse("install", &args)?,
+            status,
+        )
+    };
+    reported["quiescence"]["scheduledJobs"] = json!(2);
+    reported["quiescence"]["runsQuiescent"] = json!(false);
+    let error = upgrade(&reported).unwrap_err();
+    assert!(error.to_string().contains("scheduledJobs=2"), "{error:#}");
+    assert_eq!(i.status()?["version"], 0);
+    assert_eq!(s.launch.events.borrow().len(), 1);
+    reported["quiescence"]["scheduledJobs"] = json!(0);
+    reported["quiescence"]["runsQuiescent"] = json!(true);
+    upgrade(&reported)?;
     Ok(())
 }
 
@@ -284,7 +399,7 @@ fn failed_handoff_restores_the_old_job_and_bootstrap_failure_keeps_the_new_selec
 
 #[test]
 fn interrupted_before_or_after_commit_recovers_in_the_correct_direction() -> Result<()> {
-    for committed in [false, true] {
+    for (committed, manual_resume) in [(false, false), (false, true), (true, false)] {
         let s = Sandbox::new()?;
         s.apply(&OLD, &["install"])?;
         {
@@ -301,18 +416,22 @@ fn interrupted_before_or_after_commit_recovers_in_the_correct_direction() -> Res
                     version: 2,
                     next: Some(next),
                     reset: vec!["hourly".into()],
+                    restart: true,
                 });
                 i.files.save(&state)?;
                 i.files.remove(state.current.as_ref().unwrap())?;
             }
             assert!(i.files.plist()?.is_none());
         }
-        let selected = if committed { NEXT } else { OLD };
-        s.apply(&selected, if committed { APPROVED } else { &["install"] })?;
-        s.assert_running(&selected)?;
+        if manual_resume {
+            s.db(&OLD)?.resume_admission(1)?;
+        }
+        s.apply(&NEXT, APPROVED)?;
+        s.assert_running(&NEXT)?;
+        assert_eq!(s.installer(&NEXT)?.status()?["handoffCount"], 1);
         assert_eq!(
-            s.installer(&selected)?.status()?["handoffCount"],
-            u64::from(committed)
+            s.launch.events.borrow().len(),
+            if committed { 3 } else { 5 }
         );
     }
     Ok(())
@@ -338,9 +457,11 @@ fn adoption_is_explicit_and_modified_files_and_foreign_owners_are_refused() -> R
     ];
     let manual = db.acquire_worker(None)?;
     assert!(s.apply(&NEXT, &args).is_err());
+    assert!(s.installer(&OLD)?.files.load()?.current.is_none());
     db.drain(manual)?;
     db.release_worker(manual)?;
     s.apply(&NEXT, &args)?;
+    assert!(s.apply(&NEXT, &["uninstall", "--adopt", "/wrong"]).is_err());
     let foreign = tempfile::tempdir()?;
     fs::set_permissions(foreign.path(), fs::Permissions::from_mode(0o700))?;
     let other = Installer::open(&NEXT, s.home.path(), foreign.path(), &s.launch)?;
@@ -358,5 +479,123 @@ fn adoption_is_explicit_and_modified_files_and_foreign_owners_are_refused() -> R
     assert!(s.apply(&OLD, APPROVED).is_err());
     assert_eq!(fs::read_to_string(&old)?, OLD.0);
     assert_eq!(s.launch.events.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn uninstall_adopts_a_live_legacy_job_without_a_pid_receipt() -> Result<()> {
+    let s = Sandbox::new()?;
+    let old = s.home.path().join(OLD.0).canonicalize()?;
+    let job = {
+        let i = s.installer(&OLD)?;
+        let definition =
+            crate::service::render(&OLD, &i.files.root, &old, crate::service::Manager::Launchd)?;
+        s.launch.legacy.replace(definition.clone());
+        fs::write(&i.files.plist, &definition)?;
+        let mut db = Ledger::open_with_identity(&i.files.root, true, OLD.identity(), true)?;
+        let lock = Service::claim_for(&i.files.root, "demo")?;
+        let epoch = db.acquire(None, Some(&lock))?;
+        s.launch.worker.replace(Some((db, lock, epoch)));
+        i.files.plist
+    };
+    let args = ["uninstall", "--adopt", old.to_str().unwrap()];
+    assert_eq!(s.apply(&NEXT, &args)?["installed"], false);
+    assert!(!job.exists());
+    assert!(old.exists());
+    assert_eq!(s.db(&OLD)?.worker_status()?["status"], "IDLE");
+    Ok(())
+}
+
+struct Config {
+    environment: crate::Environment,
+    health: crate::HostHealth,
+}
+
+impl Host for Config {
+    fn identity(&self) -> Identity {
+        OLD.identity()
+    }
+    fn environment(&self) -> &crate::Environment {
+        &self.environment
+    }
+    fn health(&self, _: &Path) -> crate::HostHealth {
+        self.health.clone()
+    }
+    fn prepare(&self, _: &str, _: Start) -> Result<Run> {
+        unreachable!()
+    }
+    fn runner(&self, _: &Path) -> Result<Box<dyn Runner>> {
+        unreachable!()
+    }
+    fn evidence(&self, _: &Path) -> Result<Value> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn invalid_preflight_or_rebuild_cannot_occupy_a_revision_name() -> Result<()> {
+    let s = Sandbox::new()?;
+    let i = s.installer(&OLD)?;
+    let source = s.home.path().join(OLD.0);
+    let copy = i.files.copy_path(OLD.0)?;
+    for health in [
+        crate::HostHealth {
+            program_intact: Some(false),
+            ..Default::default()
+        },
+        crate::HostHealth {
+            disk_space_ok: Some(false),
+            ..Default::default()
+        },
+        crate::HostHealth {
+            missing_environment: vec!["DEMO_TOKEN".into()],
+            ..Default::default()
+        },
+    ] {
+        let config = Config {
+            health,
+            environment: Default::default(),
+        };
+        assert!(i.files.candidate(&config, &source).is_err());
+        assert!(!copy.exists());
+    }
+    let hash = files::digest(fs::File::open(&source)?)?;
+    assert!(
+        i.files
+            .stage(&source, OLD.0, &hash, || bail!("rebuilt"))
+            .is_err()
+    );
+    assert!(!copy.exists());
+    Ok(())
+}
+
+#[test]
+fn declared_settings_are_refreshed_without_persisting_secrets() -> Result<()> {
+    const CHILD: &str = "WHARFIE_INSTALL_TEST_SETTINGS";
+    if env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(env::current_exe()?)
+            .args(["--exact", "service::install::tests::declared_settings_are_refreshed_without_persisting_secrets"])
+            .env(CHILD, "1").env("DEMO_ONE", "one & two").env("DEMO_TWO", "next")
+            .env("DEMO_SECRET", "sentinel").status()?;
+        ensure!(status.success(), "settings child failed");
+        return Ok(());
+    }
+    let s = Sandbox::new()?;
+    for (name, expected) in [("DEMO_ONE", "one &amp; two"), ("DEMO_TWO", "next")] {
+        let config = Config {
+            environment: serde_json::from_value(json!({"pass":[name], "secret":["DEMO_SECRET"]}))?,
+            health: Default::default(),
+        };
+        let i = Installer::open(&config, s.home.path(), s.root.path(), &s.launch)?;
+        let receipt = i.apply(&s.home.path().join(OLD.0), Request::parse("install", &[])?)?;
+        let plist = i.files.plist()?.unwrap();
+        assert!(plist.contains(expected));
+        let state = serde_json::to_string(&i.files.load()?)?;
+        for text in [plist, state, receipt.to_string()] {
+            assert!(!text.contains("sentinel"));
+            assert!(!text.contains("DEMO_SECRET"));
+        }
+    }
+    assert_eq!(s.installer(&OLD)?.status()?["handoffCount"], 0);
     Ok(())
 }

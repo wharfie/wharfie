@@ -275,13 +275,15 @@ Added or changed schedules start at handoff, removed schedules stop and
 unchanged ones keep their progress. Check time zone rules and make a
 [backup](#back-up-and-restore-one-application) before upgrading. Each rollback
 is another handoff, with its own reset decision. It keeps intervening work.
-Running the same build again updates changed plain settings or checks the
-existing worker.
+Running the same build again updates changed plain settings, starts a stopped
+job or checks the existing worker.
 
-The installer pauses admission, lets the current worker finish queued work,
-unloads the job and waits for `readyForHandoff`. It refuses a manual owner,
-an operator's pause, uncertain work or outstanding scheduled runtime jobs.
-Check `wharfie admission status` for blockers. If work doesn't drain in
+For a revision change, the installer pauses admission, lets the current
+worker finish queued work, unloads the job and waits for `readyForHandoff`.
+It refuses a manual owner, an operator's pause, uncertain work or
+outstanding scheduled runtime jobs.
+Check `wharfie admission status` for blockers, including
+`quiescence.scheduledJobs` on builds with runtime jobs. If work doesn't drain in
 30 seconds, the installer resumes its own pause without stopping the worker.
 Don't run other service or admission commands during the change.
 
@@ -291,11 +293,14 @@ resume its pause. After handoff the new revision is already selected, even
 if bootstrap or `doctor --require-worker` failed. Repair the settings or job
 and retry `service install` with that revision. The installer checks that the
 healthy worker's PID and epoch belong to the loaded job. It never reverses a
-handoff on a failed health check.
+handoff on a failed health check. If shutdown couldn't be confirmed, check
+`worker-status` and `doctor --require-worker` again once the worker finishes
+exiting. Rerun `service install` with the selected executable if it's offline.
 
-**Uninstall** with `"$app" wharfie service uninstall`. It drains the worker,
-removes the login job and reopens admission. The data root, run history,
-schedule progress and saved executables remain.
+**Uninstall** with `"$app" wharfie service uninstall`. It drains active
+attempts, removes the login job and reopens admission. Like a settings-only
+update, it keeps the selected revision. Queued work, timers, signal waits,
+uncertain outcomes, schedules, run history and saved executables remain.
 
 **Existing manual job.** To switch from the unedited generated plist below,
 run `"$next" wharfie service install --adopt "$app"` with the absolute path
