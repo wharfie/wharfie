@@ -1,0 +1,222 @@
+"""Decide from recorded trials whether a warm builder lease needs an experiment.
+
+Reads local files only. It never runs a trial, estimates a missing number or
+approves spend. See README.md for the trial format."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import benchmark as bench  # noqa: E402
+
+
+# The gate in ../README.md. Compare exact values, never rounded ones.
+DIAGNOSTIC_P90_S = 5
+ELAPSED_P90_S = 10
+MICROS_PER_USEFUL_EDIT = 50_000
+LAPTOP_CPU_FACTOR = 5  # At least 80% less is at most one fifth.
+MIN_WARM_PAIRS = 5
+WORKERS = ('worktree-0', 'worktree-1')
+WASTE = ('idle', 'cancelled', 'failed_launches')
+OTHER = ('storage', 'network', 'logs')
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def number(value, message, integer=False):
+    need(type(value) in ((int,) if integer else (int, float)) and math.isfinite(value)
+         and value >= 0, message)
+    return value
+
+
+def read(path):
+    def constant(name):
+        raise ValueError(f'{path}: {name} is not a measurement')
+    data = Path(path).read_bytes()
+    try:
+        rows = [json.loads(line, parse_constant=constant) for line in data.splitlines()]
+    except json.JSONDecodeError as error:
+        raise ValueError(f'{path}: invalid JSON: {error}') from error
+    need(rows and all(isinstance(row, dict) for row in rows), f'{path}: expected JSON objects')
+    return rows, hashlib.sha256(data).hexdigest()
+
+
+def check_edits(rows, name):
+    """Require the benchmark's complete two-worktree sequence. Return warm rows."""
+    last = max((r.get('edit') for r in rows if type(r.get('edit')) is int), default=-1)
+    need(last % 2 == 1 and last >= 2 * MIN_WARM_PAIRS + 1,
+         f'{name}: need {MIN_WARM_PAIRS} complete warm pairs')
+    expected = sorted((worker, edit) for worker in WORKERS for edit in range(last + 1))
+    need(all(type(r.get('edit')) is int and isinstance(r.get('worker'), str) for r in rows)
+         and sorted((r['worker'], r['edit']) for r in rows) == expected,
+         f'{name}: missing, repeated or extra edits')
+    for r in rows:
+        where = f"{name}: {r['worker']} edit {r['edit']}"
+        need(r.get('worktrees') == 2 and r.get('jobs') == rows[0].get('jobs'), f'{where}: mixed setup')
+        need(r.get('phase') == ('cold' if r['edit'] == 0 else 'edit')
+             and r.get('broken') is (r['edit'] % 2 == 0), f'{where}: wrong phase or edit')
+        elapsed = number(r.get('elapsed_s'), f'{where}: missing elapsed_s')
+        cpu = number(r.get('cpu_s'), f'{where}: missing cpu_s')
+        number(r.get('max_rss_bytes'), f'{where}: missing max_rss_bytes', integer=True)
+        need(elapsed > 0 and cpu > 0, f'{where}: zero is not a measurement')
+        if r['broken']:
+            diagnostic = number(r.get('diagnostic_s'), f'{where}: missing diagnostic_s')
+            need(0 < diagnostic <= elapsed, f'{where}: diagnostic after completion')
+        else:
+            need('diagnostic_s' in r and r['diagnostic_s'] is None, f'{where}: diagnostic on the fix')
+    return [r for r in rows if r['edit'] >= 2]
+
+
+def mean_cpu(rows):
+    return math.fsum(r['cpu_s'] for r in rows) / len(rows)
+
+
+def load_baseline(path):
+    rows, digest = read(path)
+    need(rows[0].get('recipe') == bench.RECIPE and 'preflight' in rows[0], f'{path}: not a benchmark run')
+    limited = [r for r in rows[1:] if r.get('worktrees') == 2 and r.get('jobs') == 2 and 'edit' in r]
+    warm = check_edits(limited, path)
+    return dict(sha256=digest, system=rows[0].get('system'), cpu_s=mean_cpu(warm), warm=bench.summary(warm))
+
+
+def fixture():
+    """Content hashes for each side of the edit, and the expected diagnostic."""
+    files = {name: (bench.FIXTURE / name).read_bytes()
+             for name in ('Cargo.toml', 'Cargo.lock', 'src/app.json', 'src/main.rs')}
+    fixed = files['src/main.rs']
+    need(fixed.count(b'words.len()') == 1, 'expected exactly one words.len() edit site')
+    broken = fixed.replace(b'words.len()', b'words.lun()')
+    line = broken[:broken.index(b'words.lun()')].count(b'\n') + 1
+    hashes = {}
+    for key, main in ((True, broken), (False, fixed)):
+        hashes[key] = {name: hashlib.sha256(data).hexdigest()
+                       for name, data in dict(files, **{'src/main.rs': main}).items()}
+    return hashes, dict(code='E0599', path='src/main.rs', line=line)
+
+
+def load_trial(path, baseline):
+    rows, digest = read(path)
+    header, *edits, total = rows if len(rows) > 2 else [{}, {}]
+    need(header.get('kind') == 'wharfie.builder.latency-trial' and header.get('schemaVersion') == 1,
+         f'{path}: not a latency trial')
+    need(header.get('evidence') == 'measured', f'{path}: not measured, cannot support a decision')
+    mode, seed = header.get('mode'), header.get('seed')
+    need(mode in ('cold', 'seeded'), f'{path}: compare cold and seeded checks before a warm lease')
+    need(seed is None if mode == 'cold' else hex_digest(seed), f'{path}: seed does not match mode')
+    need(header.get('baseline') == baseline['sha256'] and header.get('system') == baseline['system'],
+         f'{path}: different baseline or laptop')
+    rust = str(header.get('rust')).splitlines()
+    need('release: 1.100.1' in rust and 'host: x86_64-unknown-linux-gnu' in rust
+         and header.get('gcc') == '13.3.0' and header.get('glibc') == '2.39', f'{path}: wrong worker toolchain')
+    warm = check_edits(edits, path)
+
+    expected, diagnostic = fixture()
+    plans = []
+    for r in edits:
+        where = f"{path}: {r['worker']} edit {r['edit']}"
+        try:
+            plan = json.loads(r['request'])
+            files = {name: entry['sha256'] for name, entry in plan['manifest']['files'].items()}
+            plan = {key: plan[key] for key in ('recipe', 'policy', 'placement', 'profile')}
+            image, destination = plan['profile']['image'], plan['profile']['destination']
+        except (KeyError, TypeError, AttributeError, ValueError) as error:
+            raise ValueError(f'{where}: missing or invalid request') from error
+        need(plan['recipe'] == 'count-words/resident-check-v1', f'{where}: wrong recipe')
+        need(plan['placement'] == 'serverless' or str(plan['placement']).startswith('host-'),
+             f'{where}: unknown placement')
+        need(not str(plan['policy']).startswith('local-recording-only'), f'{where}: recorded but never executed')
+        need(hex_digest(image) and len(set(image)) > 1 and not str(destination).startswith('111111111111/'),
+             f'{where}: example profile')
+        need(files == expected[r['broken']], f'{where}: request is not this edit')
+        need(r.get('digest') == hashlib.sha256(r['request'].encode()).hexdigest(),
+             f'{where}: result for another request')
+        need(r.get('exit_code') == (101 if r['broken'] else 0)
+             and r.get('diagnostic', '') == (diagnostic if r['broken'] else None),
+             f'{where}: outcome differs from a clean check')
+        need(isinstance(r.get('submission'), str) and r['submission'], f'{where}: missing submission')
+        number(r.get('transfer_bytes'), f'{where}: missing transfer_bytes', integer=True)
+        number(r.get('compute_micros'), f'{where}: missing compute_micros', integer=True)
+        plans.append(plan)
+    need(all(plan == plans[0] for plan in plans), f'{path}: mixed placements or profiles')
+
+    charges = {}
+    for group, names in (('waste_micros', WASTE), ('other_micros', OTHER)):
+        values = total.get(group)
+        need(isinstance(values, dict) and sorted(values) == sorted(names),
+             f'{path}: {group} needs {", ".join(names)}; write 0 only if observed')
+        charges[group] = {name: number(values[name], f'{path}: invalid {name}', integer=True) for name in names}
+    compute = sum(r['compute_micros'] for r in edits) + sum(charges['waste_micros'].values())
+    need(compute > 0, f'{path}: no compute charge recorded')
+
+    measured = bench.summary(warm)
+    cpu = mean_cpu(warm)
+    missed = [name for name, bad in (
+        ('diagnostic_p90', measured['diagnostic_s']['p90'] > DIAGNOSTIC_P90_S),
+        ('elapsed_p90', measured['elapsed_s']['p90'] > ELAPSED_P90_S),
+        ('compute_spend', compute > MICROS_PER_USEFUL_EDIT * len(edits)),
+        ('laptop_cpu', cpu * LAPTOP_CPU_FACTOR > baseline['cpu_s'])) if bad]
+    return dict(mode=mode, plan=plans[0], jobs=edits[0]['jobs'], submissions=[r['submission'] for r in edits],
+                report=dict(sha256=digest, missed=missed, warm=measured,
+                            laptop_cpu_reduction=1 - cpu / baseline['cpu_s'],
+                            usd_per_useful_edit=compute / len(edits) / 1e6, useful_edits=len(edits),
+                            transfer_bytes=sum(r['transfer_bytes'] for r in edits), **charges))
+
+
+def hex_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def decide(baseline_path, trial_paths):
+    baseline = load_baseline(baseline_path)
+    placements = {}
+    submissions = set()
+    for path in trial_paths:
+        trial = load_trial(path, baseline)
+        modes = placements.setdefault(trial['plan']['placement'], {})
+        need(trial['mode'] not in modes, f'{path}: second {trial["mode"]} trial for one placement')
+        need(all((other['plan'], other['jobs']) == (trial['plan'], trial['jobs']) for other in modes.values()),
+             f'{path}: cold and seeded trials used different setups')
+        need(submissions.isdisjoint(trial['submissions'])
+             and len(set(trial['submissions'])) == len(trial['submissions']), f'{path}: reused submission')
+        submissions.update(trial['submissions'])
+        modes[trial['mode']] = trial
+    placements.setdefault('serverless', {})
+    if not any(name.startswith('host-') for name in placements):
+        placements['host'] = {}
+    result = {}
+    for name, modes in sorted(placements.items()):
+        reports = {mode: modes[mode]['report'] for mode in sorted(modes)}
+        missing = [mode for mode in ('cold', 'seeded') if mode not in modes]
+        # A lease changes worker latency and spend. It cannot reduce what the
+        # laptop client costs, so report that miss without letting it buy one.
+        enough = [mode for mode, r in reports.items() if not set(r['missed']) - {'laptop_cpu'}]
+        result[name] = dict(
+            decision='absent-data' if missing else 'defer' if enough else 'need-experiment',
+            missing=missing, meets_all_targets=[mode for mode, r in reports.items() if not r['missed']],
+            trials=reports)
+    return dict(baseline=baseline, placements=result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('trials', nargs='*', help='one JSONL file per placement and mode')
+    parser.add_argument('--baseline', required=True, help='benchmark.py output from the same laptop')
+    args = parser.parse_args()
+    try:
+        result = decide(args.baseline, args.trials)
+    except (OSError, ValueError) as error:
+        print(f'No decision: {error}', file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2))
+    return 3 if any(p['decision'] == 'absent-data' for p in result['placements'].values()) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
