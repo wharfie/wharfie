@@ -170,7 +170,7 @@ describe('guest maintenance evidence', () => {
   });
 
   test('keeps the worst-case receipt inside the 256 KiB export limit', () => {
-    /** @param {string} name @param {string} line @returns {string} - Full tail. */
+    /** @param {keyof typeof LIVE_DEPLOYMENT_GUEST_MAINTENANCE_FILES} name @param {string} line @returns {string} - Full tail. */
     const full = (name, line) => {
       const { maximumBytes } = LIVE_DEPLOYMENT_GUEST_MAINTENANCE_FILES[name];
       return read(name, line.repeat(maximumBytes).slice(-maximumBytes), {
