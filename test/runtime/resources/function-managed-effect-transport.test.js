@@ -212,7 +212,10 @@ describe('Function managed-effect worker transport', () => {
     const controller = new AbortController();
     const result = {
       2: 'two',
-      10: [{ 2: 'nested two', 10: 'nested ten' }, { 1: 'one', $ref: 'ref' }],
+      10: [
+        { 2: 'nested two', 10: 'nested ten' },
+        { 1: 'one', $ref: 'ref' },
+      ],
       $ref: { '01': 'text', 1: { 9: 9, 80: 80, 700: 700 } },
     };
     /** @type {any} */

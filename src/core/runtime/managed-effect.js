@@ -391,10 +391,7 @@ function isLiveAttempt({ run, invocation, attempt }, fence) {
     invocation.invocationId === attempt.invocationId &&
     invocation.generation === attempt.generation &&
     hasSameAttemptFence(attempt, fence) &&
-    hasSameCanonicalJson(
-      invocation.cancellationRequest ?? null,
-      cancellation,
-    ) &&
+    hasSameCanonicalJson(invocation.cancellationRequest ?? null, cancellation) &&
     hasSameCanonicalJson(attempt.cancellationRequest ?? null, cancellation)
   );
 }
@@ -1095,8 +1092,7 @@ export async function executeManagedEffect(options) {
 
   let delivery = await readDelivery();
 
-  const readRun = () =>
-    readSettledView(runId, () => ledger.rebuildRun(runId));
+  const readRun = () => readSettledView(runId, () => ledger.rebuildRun(runId));
   /** @type {{error: unknown, version: number} | undefined} */
   let requestConflict;
   for (let conflicts = 0; !delivery; ) {

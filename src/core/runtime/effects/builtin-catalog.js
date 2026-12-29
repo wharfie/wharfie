@@ -776,9 +776,10 @@ export function createBuiltinManagedEffectHandler(options) {
       ...(controls?.signal ? { signal: controls.signal } : {}),
     });
   };
-  return Object.defineProperty(handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS, {
+  Object.defineProperty(handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS, {
     value: true,
   });
+  return handleEffect;
 }
 
 export default createBuiltinManagedEffectCatalog;

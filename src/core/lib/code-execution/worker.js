@@ -1168,7 +1168,8 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
       if (state.activityAttempts.get(id) !== attempt) return;
       // The verified ledger read can beat the cancellation writer's reply.
       // Deliver that same durable reason before releasing the pending request.
-      const cancelled = error instanceof ActivityEffectCancelledBeforeStartError;
+      const cancelled =
+        error instanceof ActivityEffectCancelledBeforeStartError;
       if (cancelled) {
         requestActivityAttemptCancellation(state, id, error.reason);
         if (

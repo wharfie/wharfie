@@ -933,11 +933,10 @@ export async function runNodeActivityAttempt(options) {
             'Activity component-frame delivery failed.',
           ),
         );
-      if (
-        controller.signal.aborted &&
-        !(abortState?.type === 'cancelled' &&
-          Object.hasOwn(effectHandler, RETAINS_CANCELLED_EFFECT_REQUESTS))
-      ) {
+      const retainCancelled =
+        abortState?.type === 'cancelled' &&
+        Object.hasOwn(effectHandler, RETAINS_CANCELLED_EFFECT_REQUESTS);
+      if (controller.signal.aborted && !retainCancelled) {
         throw controller.signal.reason;
       }
       let rawResponse;
