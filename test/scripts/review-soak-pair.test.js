@@ -27,21 +27,26 @@ function receipts(provider, hours) {
   const startedAt = 1_800_000_000_000;
   const intervalMs = 900_000;
   const durationMs = hours * 3_600_000;
+  const runId = `00000000-0000-4000-8000-00000000000${provider === 'aws' ? 1 : 3}`;
+  const version = '0.0.18';
   const run = /** @type {Record<string, any>} */ ({
     format: 'wharfie.live-deployment.run.v1',
     appId: 'steady-file-demo',
-    runId: `00000000-0000-4000-8000-00000000000${provider === 'aws' ? 1 : 3}`,
+    runId,
     provider,
-    deploymentId: 'acceptance',
-    deploymentInstanceId: `instance-${provider}`,
-    guestRevisionId: 'guest-revision',
+    deploymentId: `acceptance-${runId}`,
+    deploymentInstanceId: `wsnd1_${Buffer.alloc(32, provider === 'aws' ? 1 : 2).toString('base64url')}`,
+    guestRevisionId: `wrv1_${'A'.repeat(43)}`,
     applyAttempted: true,
     packageSource: {
+      kind: 'verified-release-assets',
+      tag: `v${version}`,
+      version,
       sourceCommit: 'c'.repeat(40),
       packages: [
-        { name: '@wharfie/wharfie', sha256: 'a'.repeat(64) },
+        { name: '@wharfie/wharfie', version, sha256: 'a'.repeat(64) },
         ...(provider === 'aws'
-          ? [{ name: '@wharfie/aws', sha256: 'b'.repeat(64) }]
+          ? [{ name: '@wharfie/aws', version, sha256: 'b'.repeat(64) }]
           : []),
       ],
     },
@@ -90,7 +95,7 @@ function receipts(provider, hours) {
       }),
       submittedAt: startedAt + index * intervalMs + 1000,
       completedAt: startedAt + index * intervalMs + 24_000,
-      ledgerDigest: '1'.repeat(64),
+      ledgerDigest: (index + 1).toString(16).padStart(64, '0'),
       markerDigest: '2'.repeat(64),
     })),
     samples: Array.from({ length: total + 1 }, (_, index) => ({
@@ -119,6 +124,22 @@ function receipts(provider, hours) {
   return {
     run,
     soak,
+    'soak-progress': {
+      schemaVersion: 1,
+      kind: 'wharfie.live-deployment.soak-progress',
+      startedAt,
+      endAt: soak.endAt,
+      complete: true,
+      completedRuns: total,
+      expectedRuns: total,
+      observationCount: total + 1,
+      firstRunId: soak.completed[0].runId,
+      lastRunId: soak.completed[total - 1].runId,
+      controllerExitedBetweenCommands: true,
+      committedHistoryVerified: true,
+      physicalExecutionVerified: true,
+      finalAllPhysicalMarkersVerified: true,
+    },
     report: {
       format: 'wharfie.live-deployment.run.v1',
       mode: 'soak',
@@ -148,11 +169,15 @@ function receipts(provider, hours) {
       kind: 'wharfie.live-deployment.guest-maintenance',
       runId: run.runId,
       startedAt,
+      endAt: soak.endAt,
+      observedAt: soak.endAt + 31_000,
       status: 'collected',
+      utcOffset: '+00:00',
       files: {
         aptHistory: { status: 'read', coversWindow: true },
         dpkgLog: { status: 'read', coversWindow: false },
         rebootRequired: { status: 'absent' },
+        rebootRequiredPackages: { status: 'absent' },
       },
     },
   };
@@ -253,8 +278,54 @@ describe('two-provider soak review', () => {
         (d.soak.samples.at(-1).observedAt = d.soak.endAt - 1),
     ],
     ['checkpoint', (/** @type {any} */ d) => (d.soak.complete = false)],
+    ['checkpoint', (/** @type {any} */ d) => (d.soak.timerDelayMs = 2000)],
+    [
+      'checkpoint',
+      (/** @type {any} */ d) =>
+        (d.soak.completed[1].ledgerDigest = d.soak.completed[0].ledgerDigest),
+    ],
+    [
+      'checkpoint',
+      (/** @type {any} */ d) => {
+        const [a, b] = d.soak.completed.slice(3);
+        [a.runId, b.runId] = [b.runId, a.runId];
+      },
+    ],
+    [
+      'duration',
+      (/** @type {any} */ d) =>
+        (d.soak.samples.at(-1).observationStartedAt = d.soak.endAt - 1000),
+    ],
+    [
+      'duration',
+      (/** @type {any} */ d) => {
+        const sample = d.soak.samples.at(-2);
+        sample.observationStartedAt = d.soak.endAt - 60_000;
+        sample.observedAt = d.soak.endAt - 1000;
+        d.soak.completed.at(-1).submittedAt = d.soak.endAt - 59_000;
+        d.soak.completed.at(-1).completedAt = d.soak.endAt - 10_000;
+      },
+    ],
+    ['progress', (/** @type {any} */ d) => delete d['soak-progress']],
+    [
+      'progress',
+      (/** @type {any} */ d) =>
+        (d['soak-progress'].finalAllPhysicalMarkersVerified = false),
+    ],
+    ['report', (/** @type {any} */ d) => (d.failure = { phase: 'soak' })],
     ['report', (/** @type {any} */ d) => (d.report.status = 'failed')],
     ['cleanup', (/** @type {any} */ d) => delete d.retirement],
+    [
+      'cleanup',
+      (/** @type {any} */ d) =>
+        (d['cleanup-report'] = {
+          ...d.report,
+          mode: 'cleanup',
+          status: 'failed',
+          cleanup: { status: 'manual-inventory-required' },
+        }),
+    ],
+    ['cleanup', (/** @type {any} */ d) => (d.cleanup = { status: 'present' })],
     ['cleanup', (/** @type {any} */ d) => (d.run.placement = 'elsewhere')],
     [
       'cleanup',
@@ -276,6 +347,8 @@ describe('two-provider soak review', () => {
   });
 
   test.each([
+    (/** @type {any} */ d) => (d.run.packageSource.kind = 'local'),
+    (/** @type {any} */ d) => (d.run.packageSource.tag = 'v0.0.17'),
     (/** @type {any} */ d) =>
       (d.run.packageSource.packages[0].sha256 = 'd'.repeat(64)),
     (/** @type {any} */ d) => delete d.run.packageSource,
@@ -298,6 +371,75 @@ describe('two-provider soak review', () => {
     });
   });
 
+  test('a matching retirement hash does not validate a foreign deployment ID', () => {
+    const result = review(48, ({ run, retirement }) => {
+      run.deploymentId = 'other';
+      retirement.binding.deploymentId = run.deploymentId;
+      retirement.binding.runStateId = createCanonicalJsonSha256Id({
+        domain: 'wharfie:live-deployment-run:v1',
+        prefix: 'wlrs1',
+        value: run,
+      });
+    });
+    expect(result.runs.hetzner.checks.scope).toBe('failed');
+    expect(result.status).toBe('checks-failed');
+  });
+
+  test('a failed controller campaign cannot pass on two good runner reports', () => {
+    const pair = review(48);
+    const directories = {
+      aws: path.join(root, 'aws'),
+      hetzner: path.join(root, 'hetzner'),
+    };
+    const outcome = {
+      status: 'passed',
+      observerExitCode: 0,
+      endAt: pair.runs.aws.endAt,
+      complete: true,
+      completedRuns: 192,
+      cleanupVerifiedAbsent: true,
+      proofExported: true,
+    };
+    const summary = {
+      format: 'wharfie.soak.supervisor.v1',
+      campaignId: 'test-campaign',
+      specSha256: 'a'.repeat(64),
+      status: 'passed',
+      runs: {
+        'rehearsal-aws': { ...outcome, completedRuns: 3 },
+        'rehearsal-hetzner': { ...outcome, completedRuns: 3 },
+        'soak-aws': outcome,
+        'soak-hetzner': outcome,
+      },
+    };
+    for (const [provider, directory] of Object.entries(directories)) {
+      writeFileSync(
+        path.join(directory, 'export.json'),
+        JSON.stringify({
+          label: `soak-${provider}`,
+          campaignId: summary.campaignId,
+        }),
+      );
+    }
+    const file = path.join(root, 'supervisor.json');
+    writeFileSync(file, JSON.stringify(summary));
+    expect(reviewSoakPair(directories).status).toBe('checks-passed');
+    summary.status = 'failed';
+    writeFileSync(file, JSON.stringify(summary));
+    expect(reviewSoakPair(directories).status).toBe('checks-failed');
+  });
+
+  test('accepts resumed work, legacy sample times and repeated successful cleanup', () => {
+    const result = review(72, (d) => {
+      d.soak.samples[1].observationStartedAt += 5000;
+      delete d.soak.samples[2].observationStartedAt;
+      d['cleanup-report'] = { ...d.report, mode: 'cleanup' };
+      d.cleanup = d.report.cleanup;
+      delete d['guest-maintenance'];
+    });
+    expect(result.status).toBe('checks-passed');
+  });
+
   test('reports missing or foreign maintenance evidence without failing the proof', () => {
     const missing = review(48, (d) => delete d['guest-maintenance']);
     expect(missing.status).toBe('checks-passed');
@@ -307,6 +449,16 @@ describe('two-provider soak review', () => {
     const foreign = review(48, (d) => (d['guest-maintenance'].runId = 'x'));
     expect(foreign.runs.hetzner.guestMaintenance).toEqual({
       status: 'invalid',
+    });
+    const early = review(48, (d) => {
+      d['guest-maintenance'].observedAt = d.soak.endAt - 1;
+    });
+    expect(early.runs.hetzner.guestMaintenance).toEqual({ status: 'invalid' });
+    const absent = review(48, (d) => {
+      d['guest-maintenance'].files.aptHistory.status = 'absent';
+    });
+    expect(absent.runs.hetzner.guestMaintenance).toMatchObject({
+      aptHistoryCoversWindow: false,
     });
   });
 

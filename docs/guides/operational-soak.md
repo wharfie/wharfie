@@ -202,8 +202,13 @@ acceptance run. A soak failure remains a failure after successful cleanup.
 
 ## Review a finished pair
 
-Use both private run directories from the same frozen candidate. The
-review requires version 2 resource samples. Older samples such as v0.0.17
+Use both private run directories from the same frozen candidate. Keep the
+terminal `soak-progress.json` with the checkpoint, run, report and retirement
+receipts. For controller exports, keep both `export.json` files and the
+parent `supervisor.json` in the collected layout so the reviewer can check
+the campaign result. Use the controller's collection and teardown checks
+for file integrity and independent cleanup verification.
+The review requires version 2 resource samples. Older samples such as v0.0.17
 lack the RSS breakdown; use their reported totals for historical comparison
 only. This command reads receipts only:
 
