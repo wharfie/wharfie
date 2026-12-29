@@ -638,6 +638,32 @@ describe('opt-in account inventory', () => {
     expect(read(setup.runDir, 'run.json').applyAttempted).toBe(false);
   });
 
+  test.each([false, true])(
+    'cancellation at prepare-apply leaves no attempt marker (inventory: %s)',
+    async (accountInventory) => {
+      const controller = new AbortController();
+      const setup = inventoried([[foreign]], {
+        options: { accountInventory, signal: controller.signal },
+      });
+      setup.ports.log = (/** @type {Record<string, any>} */ { phase }) => {
+        if (phase === 'prepare-apply') controller.abort();
+      };
+      const run = setup.ports.run;
+      setup.ports.run = async (/** @type {Record<string, any>} */ request) => {
+        request.signal?.throwIfAborted();
+        return run(request);
+      };
+      expect(await setup.run()).toMatchObject({
+        status: 'failed',
+        failure: { phase: 'prepare-apply', aborted: true },
+        cleanup: { status: 'not-created' },
+        workspaceRemoved: true,
+      });
+      expect(read(setup.runDir, 'run.json').applyAttempted).toBe(false);
+      expect(setup.requests).toHaveLength(accountInventory ? 1 : 0);
+    },
+  );
+
   test('an unreadable baseline stops before apply', async () => {
     const setup = inventoried([]);
     const result = await setup.run();

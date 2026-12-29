@@ -1194,6 +1194,7 @@ async function runAcceptance(options, dependencies) {
           writeJson(runDir, 'run.json', state);
         });
       await phase('prepare-apply', async () => {
+        options.signal?.throwIfAborted();
         // Persist the selected identity and possible cloud mutation BEFORE spawning apply.
         if (state.soak) state.soak.provisionAttemptAt = ports.wallNow();
         state.applyAttempted = true;
