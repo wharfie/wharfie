@@ -1,5 +1,61 @@
 # Deployment journal capacity
 
+## How long can one deployment run?
+
+**Keep the finite journal for now.** A deployment updated daily has about
+3.7 years of ordinary updates in the example below. A 15-minute **observation**
+schedule does not use up that budget. A 15-minute **release** schedule would
+exhaust it in just over two weeks. Do not use this deployment model for that
+cadence without planning a replacement.
+
+The limit is 4,096 immutable records including generation zero. The last
+32 are reserved for recovery and destruction. For a settled deployment at
+generation `g`, the ordinary update budget is:
+
+```text
+used records       = g + 1
+remaining switches = max(0, floor((4096 - 32 - used records) / 3))
+```
+
+Use the latest validated generation, not elapsed time, disk bytes or the
+number of files including temporary files. A pending switch must settle first.
+The [journal admission check](../../src/core/runtime/single-node-deployment-journal.js)
+requires room for all three writes before starting a switch.
+
+| Operation | Added records | What advances the controller journal |
+| --- | ---: | --- |
+| First apply, Hetzner fixture | 16 | Initial record and provisioning, three prepare/complete pairs, two address observations, provisioned, SSH host, activating, activation evidence, settlement, active |
+| [Update](../../src/core/runtime/single-node-deployment-update.js) or [rollback](../../src/core/runtime/single-node-deployment-rollback.js) | 3 | Intent, activation evidence, settlement |
+| Lost activation reply followed by successful recovery | 3 total | Recovery finishes the existing transition; the intent is not written twice |
+| Prepared transition abandoned before activation evidence | 2 total | Intent and abandonment; a new request consumes its own budget |
+| Repair of an already active release, settled rollback replay, status, exec or normal soak tick | 0 | No new deployment transition; guest workflow history and controller sample receipts are separate |
+| Interrupted purge and resumed destruction, Hetzner fixture | 8 total | Start destruction, three prepare/complete pairs, destroyed |
+
+These are counts from the [capacity proof](../../scripts/verify-deployment-journal-capacity.js)
+and the paths above, not a provider-independent upper bound on apply or
+cleanup. Other observations and retries can advance the journal. In the proof
+report, check `seed.initialActiveGeneration + 1`, `update.recordsWritten`,
+`repair.recordsWritten` and `destroy.recordsWritten`. The seed inserts some
+abandonments to hit the exact reserve boundary; exclude those from a
+success-only estimate. Use the observed generation for AWS as well.
+
+Starting at generation 15 leaves 4,048 ordinary records:
+
+- **1,349** successful switches, or **674** update/rollback pairs plus one
+  switch. One abandoned attempt before each success reduces this to **809**
+  successes. A refusal before intent costs nothing.
+- **192** scheduled workflows in 48 hours or **288** in 72 hours add no
+  deployment records in steady state. Apply, release switches and teardown
+  remain separate. The same interval used to ship releases instead would
+  consume 288 records **per day**.
+
+Revisit rollover before adopting a cadence that cannot fit the intended
+deployment lifetime. Until then, plan migration with time for rollback, data
+transfer and independent cleanup. Never remove generations, reset the counter
+or spend the recovery reserve to admit an update.
+
+## Reproduce the boundary
+
 Run the local near-limit acceptance proof from a checkout using the pinned Node
 version:
 
