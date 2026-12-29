@@ -379,6 +379,8 @@ describe('trusted workflow dispatch', () => {
       /** @type {Set<import('node:net').Socket>} */
       const sockets = new Set();
       const link = createServer();
+      /** @type {ReturnType<typeof driveResident> | undefined} */
+      let running;
       try {
         const { bound, token } = await f.acquire();
         await f.registry.enroll(f.grant, token);
@@ -421,7 +423,8 @@ describe('trusted workflow dispatch', () => {
             input: { value: wait ? 30 : 50, wait },
           });
         const interrupted = await start(true);
-        const running = driveResident({
+        const startedAt = performance.now();
+        running = driveResident({
           ...drive,
           port: address.port,
           stopAfter: 1,
@@ -439,8 +442,12 @@ describe('trusted workflow dispatch', () => {
           }
         } while (Date.now() < deadline);
         expect(readFileSync(log, 'utf8')).toBe('30\n');
+        expect(sockets.size).toBe(2);
+        for (const socket of sockets) expect(socket.readyState).toBe('open');
         for (const socket of sockets) socket.destroy();
         await running;
+        // The session's own 30-second timeout would also leave a blocked run.
+        expect(performance.now() - startedAt).toBeLessThan(30_000);
         expect(child.exit).toBeUndefined();
         const blocked = {
           run: { status: 'BLOCKED' },
@@ -468,7 +475,9 @@ describe('trusted workflow dispatch', () => {
         expect(await rebuild()).toMatchObject(blocked);
       } finally {
         for (const socket of sockets) socket.destroy();
-        if (link.listening) link.close();
+        if (link.listening) await new Promise((resolve) => link.close(resolve));
+        // A failed entry check can leave the resident using the fixture store.
+        if (running) await Promise.allSettled([running]);
         await f.cleanup();
       }
     },
