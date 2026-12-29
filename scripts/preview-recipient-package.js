@@ -20,6 +20,7 @@ import {
   runLiveDeploymentProcess,
   verifyLiveDeploymentPackageOutput,
 } from './live-deployment-package.js';
+import { assertRegistryLock } from './verify-preview-consumer.js';
 
 export const PREVIEW_RECIPIENT_INPUT = 'Wharfie preview recipient input.\n';
 
@@ -110,7 +111,7 @@ export async function verifyPreviewRecipientStandalone(options) {
 }
 
 /**
- * Install only the verified core and AWS release tarballs, copy the installed
+ * Install the verified core and AWS pair, copy the installed
  * starter, and build through its public CLI. The caller retires this complete
  * builder before a recipient process runs the copied application handoff.
  * @param {{candidate: import('./publish-preview-release.js').PreviewReleaseCandidate, workspace: string, handoff: string, signal?: AbortSignal, onPhase?: (phase: string) => void}} options - Verified release and new private directories.
@@ -159,17 +160,43 @@ export async function buildPreviewRecipientApplication(options) {
       (/** @type {Record<string, any>} */ entry) => entry.kind === kind,
     );
     assert.ok(artifact);
-    return path.join(candidate.artifactDir, artifact.fileName);
+    return artifact;
   });
+  const registry = packages[1].publication === 'npm-preview';
+  const specs = packages.map((entry) =>
+    registry
+      ? `${entry.package}@${entry.version}`
+      : path.join(candidate.artifactDir, entry.fileName),
+  );
   const installed = await run(
     'recipient-install',
-    [npm, 'install', '--no-audit', '--no-fund', ...packages],
+    [
+      npm,
+      'install',
+      '--no-audit',
+      '--no-fund',
+      ...(registry
+        ? [
+            '--ignore-scripts',
+            '--save-dev',
+            '--save-exact',
+            '--registry=https://registry.npmjs.org',
+          ]
+        : []),
+      ...specs,
+    ],
     600_000,
   );
   const coreRoot = path.join(consumer, 'node_modules/@wharfie/wharfie');
   const awsRoot = path.join(consumer, 'node_modules/@wharfie/aws');
   const json = async (/** @type {string} */ file) =>
     JSON.parse(await readFile(file, 'utf8'));
+  if (registry) {
+    const lock = await json(path.join(consumer, 'package-lock.json'));
+    for (const entry of packages) {
+      assertRegistryLock(lock, entry.version, entry.integrity, entry.package);
+    }
+  }
   assertLiveDeploymentPackageVersions(
     await json(path.join(coreRoot, 'package.json')),
     await json(path.join(awsRoot, 'package.json')),

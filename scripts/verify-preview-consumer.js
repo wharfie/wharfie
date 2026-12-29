@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_ROOT = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(SCRIPT_ROOT, '..');
 export const PACKAGE_NAME = '@wharfie/wharfie';
+const AWS_NAME = '@wharfie/aws';
 export const SUPPORTED_NODE_RANGE = '>=24.13.1 <25';
 export const CANONICAL_NPM_REGISTRY = 'https://registry.npmjs.org';
 const CANONICAL_REPOSITORY = 'https://github.com/wharfie/wharfie';
@@ -122,9 +124,10 @@ function decodeSha512Integrity(value, label) {
 /**
  * @param {unknown} value - Candidate canonical registry URL.
  * @param {string} label - Diagnostic label.
+ * @param {string} [expectedPath] - Decoded registry resource path.
  * @returns {void}
  */
-function assertCanonicalRegistry(value, label) {
+function assertCanonicalRegistry(value, label, expectedPath = '/') {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a canonical registry URL.`);
   }
@@ -141,7 +144,11 @@ function assertCanonicalRegistry(value, label) {
     CANONICAL_NPM_REGISTRY,
     `${label} must use the canonical npm registry`,
   );
-  assert.equal(registry.pathname, '/', `${label} must name the registry root`);
+  assert.equal(
+    decodeURIComponent(registry.pathname),
+    expectedPath,
+    `${label} must identify ${expectedPath}`,
+  );
   assert.equal(registry.username, '', `${label} must not contain credentials`);
   assert.equal(registry.password, '', `${label} must not contain credentials`);
   assert.equal(registry.search, '', `${label} must not contain a query`);
@@ -332,6 +339,14 @@ export function assertRegistryReleaseManifest(manifest, packageMetadata) {
  * @returns {Record<string, any>} Validated SLSA v1 statement.
  */
 export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
+  const name = artifact.package;
+  assert.ok(name === PACKAGE_NAME || name === AWS_NAME);
+  assert.equal(artifact.version, manifest.version);
+  assert.equal(artifact.publication, 'npm-preview');
+  assert.equal(
+    artifact.kind,
+    name === PACKAGE_NAME ? 'npm-package' : 'npm-companion-package',
+  );
   const audit = requireObject(rawAudit, 'npm signature audit');
   assert.deepEqual(
     audit.invalid,
@@ -347,17 +362,15 @@ export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
     Array.isArray(audit.verified),
     'npm signature audit must expose verified attestation details',
   );
-  const packageEntries = audit.verified.filter(
-    (entry) => entry?.name === PACKAGE_NAME,
-  );
+  const packageEntries = audit.verified.filter((entry) => entry?.name === name);
   assert.equal(
     packageEntries.length,
     1,
-    `npm signature audit must contain one verified ${PACKAGE_NAME} entry`,
+    `npm signature audit must contain one verified ${name} entry`,
   );
   const entry = requireObject(
     packageEntries[0],
-    `npm signature audit ${PACKAGE_NAME} entry`,
+    `npm signature audit ${name} entry`,
   );
   assert.equal(
     entry.version,
@@ -366,7 +379,7 @@ export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
   );
   assert.equal(
     entry.location,
-    `node_modules/${PACKAGE_NAME}`,
+    `node_modules/${name}`,
     'npm verified package location must select the installed release package',
   );
   assertCanonicalRegistry(entry.registry, 'npm verified package registry');
@@ -374,6 +387,11 @@ export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
   const attestations = requireObject(
     entry.attestations,
     'npm verified package attestation metadata',
+  );
+  assertCanonicalRegistry(
+    attestations.url,
+    'npm verified package attestation URL',
+    `/-/npm/v1/attestations/${name}@${manifest.version}`,
   );
   const provenanceMetadata = requireObject(
     attestations.provenance,
@@ -422,7 +440,7 @@ export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
   );
   assert.equal(
     subject.name,
-    `pkg:npm/%40wharfie/wharfie@${manifest.version}`,
+    `pkg:npm/%40wharfie/${name.split('/')[1]}@${manifest.version}`,
     'npm provenance subject must bind the exact package and version',
   );
   const subjectDigest = requireObject(
@@ -522,13 +540,22 @@ export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
  * @param {Record<string, any>} lock - Generated consumer lock.
  * @param {string} version - Expected exact version.
  * @param {string} integrity - Expected manifest integrity.
+ * @param {string} [name] - Exact scoped npm package.
  * @returns {void}
  */
-export function assertRegistryLock(lock, version, integrity) {
+export function assertRegistryLock(
+  lock,
+  version,
+  integrity,
+  name = PACKAGE_NAME,
+) {
   assert.equal(lock.lockfileVersion, 3);
-  assert.equal(lock.packages?.['']?.devDependencies?.[PACKAGE_NAME], version);
-  const installed = lock.packages?.[`node_modules/${PACKAGE_NAME}`];
+  assert.equal(lock.packages?.['']?.devDependencies?.[name], version);
+  const installed = lock.packages?.[`node_modules/${name}`];
   assert.equal(installed?.version, version);
+  if (installed.name !== undefined) assert.equal(installed.name, name);
+  assert.ok(!installed.link, `Expected a registry install of ${name}`);
+  assert.equal(typeof installed.resolved, 'string');
   assert.equal(
     installed?.integrity,
     integrity,
@@ -554,6 +581,13 @@ export function assertRegistryLock(lock, version, integrity) {
     assert.equal(resolved.password, '');
     assert.equal(resolved.search, '');
     assert.equal(resolved.hash, '');
+    if (packagePath === `node_modules/${name}`) {
+      assert.equal(
+        decodeURIComponent(resolved.pathname),
+        `/${name}/-/${name.split('/')[1]}-${version}.tgz`,
+        `Consumer lock must resolve the exact ${name}@${version} tarball.`,
+      );
+    }
   }
 }
 
@@ -655,6 +689,8 @@ export function verifyPreviewConsumer(options) {
     /** @type {Record<string, any> | undefined} */
     let registryArtifact;
     /** @type {Record<string, any> | undefined} */
+    let companion;
+    /** @type {Record<string, any> | undefined} */
     let registryManifest;
     /** @type {string} */
     let tarballPath;
@@ -691,6 +727,16 @@ export function verifyPreviewConsumer(options) {
         registryManifest,
         packageMetadata,
       );
+      const companions = registryManifest.artifacts.filter(
+        (/** @type {Record<string, any>} */ entry) =>
+          entry.kind === 'npm-companion-package',
+      );
+      assert.equal(companions.length, 1);
+      const [aws] = companions;
+      assert.equal(aws.package, AWS_NAME);
+      assert.equal(aws.version, packageMetadata.version);
+      if (aws.publication === 'npm-preview') companion = aws;
+      else assert.equal(aws.publication, 'github-release-only');
       const registryPackRoot = path.join(proofRoot, 'registry-pack');
       mkdirSync(registryPackRoot);
       const packed = runCommand(
@@ -836,6 +882,8 @@ export function verifyPreviewConsumer(options) {
           timeout: 240_000,
         },
       );
+      // Keep the core-only starter unchanged. For pair releases run a
+      // second, exact install in the recipient proof below.
       let auditResult;
       try {
         auditResult = JSON.parse(signatureAudit.stdout);
@@ -850,6 +898,53 @@ export function verifyPreviewConsumer(options) {
         /** @type {Record<string, any>} */ (registryManifest),
         registryArtifact,
       );
+      if (companion) {
+        const pair = path.join(proofRoot, 'registry-pair');
+        mkdirSync(pair);
+        const pairOptions = {
+          cwd: pair,
+          env: commandEnvironment,
+          capture: true,
+          timeout: 240_000,
+        };
+        writeFileSync(path.join(pair, 'package.json'), '{"private":true}\n');
+        const registry = `--registry=${CANONICAL_NPM_REGISTRY}`;
+        const artifacts = [registryArtifact, companion];
+        runCommand(
+          npmCommand,
+          [
+            'install',
+            '--ignore-scripts',
+            '--no-audit',
+            '--no-fund',
+            '--save-dev',
+            '--save-exact',
+            registry,
+            ...artifacts.map((entry) => `${entry.package}@${entry.version}`),
+          ],
+          pairOptions,
+        );
+        const lock = readJson(path.join(pair, 'package-lock.json'));
+        const audit = runCommand(
+          npmCommand,
+          ['audit', 'signatures', '--json', '--include-attestations', registry],
+          pairOptions,
+        );
+        const verified = JSON.parse(audit.stdout);
+        for (const entry of artifacts) {
+          assertRegistryLock(
+            lock,
+            entry.version,
+            entry.integrity,
+            entry.package,
+          );
+          assertRegistryAuditProvenance(
+            verified,
+            /** @type {Record<string, any>} */ (registryManifest),
+            entry,
+          );
+        }
+      }
       process.stdout.write(signatureAudit.stdout);
       process.stderr.write(signatureAudit.stderr);
     }

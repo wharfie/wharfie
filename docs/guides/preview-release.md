@@ -59,12 +59,37 @@ sizes, and SHA-256 digests.
 Every release also carries a checksummed and attested
 `wharfie-aws-<version>.tgz` companion. Its exact package name, version, npm
 integrity, npm shasum, size, and SHA-256 are recorded in
-`preview-release.json`. This is a GitHub-release handoff, not a second npm
-publication: the preview workflow publishes only `@wharfie/wharfie`. A
+`preview-release.json`. By default, including for v0.0.19, this is a
+GitHub-release handoff. A
 provider-enabled evaluator must download and checksum the matching companion
 tarball, then install that exact local tarball alongside the matching core
 version. Publishing `@wharfie/aws` later requires its own deliberately
 configured trusted-publisher boundary.
+
+### Opt in one future tag to paired npm publication
+
+First confirm ownership of `@wharfie/aws` and configure a separate npm
+trusted publisher for `wharfie/wharfie`, `release-preview.yml`, environment
+`npm-preview`. Confirm first-publication eligibility before tagging. Set
+the repository variable `WHARFIE_AWS_NPM_TAG` to the exact reviewed future
+tag (including `v`). An unset variable keeps the asset-only handoff. Never
+change it to retrofit an already built candidate.
+
+Check that the frozen manifest lists **both** packages as `npm-preview`.
+Approve the usual held publish job only after reviewing that candidate.
+It checks both registries before mutation, publishes the retained core then
+companion with provenance under `preview-candidate`, and leaves the draft
+held. npm has no atomic two-package promotion. On partial failure, check the
+registry against the manifest and resume the same candidate. Never replace
+bytes at a published version.
+
+Both registry consumers check the installed pair's lock and verified
+attestations against the same source and tag. The draft recipient packages
+from those exact registry versions. After all checks pass, promote **both**
+exact versions to `preview` using the reviewed promotion procedure below.
+Check both tags before approving finalization. A split pair blocks
+finalization, including in recovery. Do not move `latest`. Clear the
+opt-in variable after the campaign.
 
 The downloadable standalone Wharfie CLI is deliberately sealed provider-free.
 Putting the companion beside that finished executable cannot add AWS support.
@@ -187,16 +212,27 @@ the build nor the target receives the GitHub download credential. Finalization
 waits for both registry jobs and this recipient proof.
 
 After those checks pass, a maintainer with an interactive, short-lived
-npm session promotes only that immutable version:
+npm session promotes only the frozen manifest's exact `version` (without
+`v`). Set `VERSION` to that reviewed value. For a **paired** release,
+promote the companion first and verify it before moving core:
 
 ```bash
-npm dist-tag add @wharfie/wharfie@0.0.19 preview \
+npm dist-tag add "@wharfie/aws@${VERSION:?}" preview \
+  --registry=https://registry.npmjs.org
+```
+
+For every release, promote core:
+
+```bash
+npm dist-tag add "@wharfie/wharfie@${VERSION:?}" preview \
   --registry=https://registry.npmjs.org
 ```
 
 No npm credential or long-lived write token belongs in the workflow. Configure
 the `npm-preview-promotion` GitHub environment with required reviewers, and
-approve its finalizer only after that exact command succeeds. The finalizer has
+approve its finalizer only after verifying `preview` on every package marked
+`npm-preview`. If promotion was interrupted, recheck both tags and complete
+only the missing promotion for the same candidate. The finalizer has
 GitHub contents authority but no npm trusted-publishing identity. It revalidates
 the local artifact set, exact npm bytes and provenance metadata, `preview`
 dist-tag, current source authority, and complete matching draft before its sole
@@ -261,8 +297,8 @@ run and attempt. The full recipient proof and both registry consumers use that
 same artifact; the recipient job has read access and no download token. A
 download receipt and independent recipient cleanup report accompany the proof.
 
-After all three checks pass, promote the exact npm version to `preview` using
-the interactive command above, then approve `npm-preview-promotion`. Recovery
+After all three checks pass, follow the same interactive promotion steps above
+for every `npm-preview` package, then approve `npm-preview-promotion`. Recovery
 can only finalize an existing candidate. It cannot publish npm bytes, create a
 release, upload assets, or move a dist-tag. Its finalizer repeats the original
 byte, provenance, tag, source ancestry, and promotion checks before exposing the

@@ -1207,10 +1207,12 @@ export async function verifyPreviewReleaseAssets(
   if (
     companionArtifact.package !== '@wharfie/aws' ||
     companionArtifact.version !== manifest.version ||
-    companionArtifact.publication !== 'github-release-only'
+    !['github-release-only', 'npm-preview'].includes(
+      companionArtifact.publication,
+    )
   ) {
     throw new TypeError(
-      'Preview AWS companion must be an exact GitHub-release-only handoff.',
+      'Preview AWS companion must match the release and publication channel.',
     );
   }
   for (const artifact of [npmArtifact, companionArtifact]) {
@@ -1696,16 +1698,16 @@ async function readNpmVersion(candidate, command) {
 }
 
 /**
- * @param {PreviewReleaseCandidate} candidate - Local release candidate.
+ * @param {string} spec - Package selector for registry metadata.
  * @param {CommandRunner} command - Command boundary.
  * @param {'preview' | 'preview-candidate'} distTag - Exact dist-tag.
  * @returns {Promise<string | null>} Current dist-tag version, when present.
  */
-async function readNpmDistTag(candidate, command, distTag) {
+async function readNpmDistTag(spec, command, distTag) {
   try {
     const result = await command('npm', [
       'view',
-      candidate.manifest.package,
+      spec,
       `dist-tags.${distTag}`,
       '--json',
       `--registry=${NPM_REGISTRY}`,
@@ -1730,21 +1732,25 @@ async function readNpmDistTag(candidate, command, distTag) {
 }
 
 /**
- * @param {PreviewReleaseCandidate} candidate - Local release candidate.
+ * @param {string} spec - Package selector for registry metadata.
  * @param {CommandRunner} command - Command boundary.
- * @returns {Promise<string[]>} Canonical published version set.
+ * @returns {Promise<string[] | null>} Canonical published version set, or null when the selector matched no version.
  */
-async function readNpmVersions(candidate, command) {
+async function readNpmVersions(spec, command) {
   try {
     const result = await command('npm', [
       'view',
-      candidate.manifest.package,
+      spec,
       'versions',
       '--json',
       `--registry=${NPM_REGISTRY}`,
     ]);
-    const value = parseJson(result.stdout, 'npm versions inspection');
-    if (value === null) return [];
+    if (result.stdout.trim() === '') return null;
+    const response = parseJson(result.stdout, 'npm versions inspection');
+    if (response === null) return [];
+    // npm view unwraps a one-element array, even with --json. A newly
+    // registered package therefore reports its only version as a string.
+    const value = typeof response === 'string' ? [response] : response;
     if (!Array.isArray(value)) {
       throw new TypeError('npm versions inspection must return an array.');
     }
@@ -1834,14 +1840,64 @@ function assertNpmVersion(version, candidate) {
  * @returns {Promise<{version: Record<string, any> | null, previewTag: string | null, quarantineTag: string | null, versions: string[]}>} Registry snapshot.
  */
 async function assertNpmPublicationPreflight(candidate, command, mode) {
-  const [version, previewTag, quarantineTag, versions] = await Promise.all([
-    readNpmVersion(candidate, command),
-    readNpmDistTag(candidate, command, PREVIEW_DIST_TAG),
-    readNpmDistTag(candidate, command, QUARANTINE_DIST_TAG),
-    readNpmVersions(candidate, command),
-  ]);
+  const pkg = candidate.manifest.package;
+  const version = await readNpmVersion(candidate, command);
+  const readSnapshot = (/** @type {string} */ spec) =>
+    Promise.all([
+      readNpmDistTag(spec, command, PREVIEW_DIST_TAG),
+      readNpmDistTag(spec, command, QUARANTINE_DIST_TAG),
+      readNpmVersions(spec, command),
+    ]);
+  // A package published only under preview dist-tags need not have a latest
+  // tag. Once visible, select that exact version; otherwise fall back to an
+  // existing preview or quarantine dist-tag before treating it as absent.
+  let [previewTag, quarantineTag, versions] = await readSnapshot(
+    version ? `${pkg}@${candidate.manifest.version}` : pkg,
+  );
   if (!version && mode === 'finalize') {
-    return { version, previewTag, quarantineTag, versions };
+    return { version, previewTag, quarantineTag, versions: versions ?? [] };
+  }
+  if (
+    !version &&
+    previewTag === null &&
+    quarantineTag === null &&
+    (versions === null || versions.length === 0)
+  ) {
+    const [fallbackPreview, fallbackQuarantine] = await Promise.all([
+      readNpmDistTag(`${pkg}@${PREVIEW_DIST_TAG}`, command, PREVIEW_DIST_TAG),
+      readNpmDistTag(
+        `${pkg}@${QUARANTINE_DIST_TAG}`,
+        command,
+        QUARANTINE_DIST_TAG,
+      ),
+    ]);
+    const anchor = fallbackPreview ?? fallbackQuarantine;
+    if (anchor !== null) {
+      [previewTag, quarantineTag, versions] = await readSnapshot(
+        `${pkg}@${anchor}`,
+      );
+      if (
+        quarantineTag === candidate.manifest.version ||
+        fallbackQuarantine === candidate.manifest.version
+      ) {
+        throw new TypeError(
+          `npm ${pkg} quarantine selects the missing candidate version.`,
+        );
+      }
+      if (!versions || versions.length === 0) {
+        throw new TypeError(
+          `npm ${pkg} registry version metadata is inconsistent with dist-tag ${anchor}.`,
+        );
+      }
+    }
+  }
+  if (versions === null) {
+    throw new TypeError('npm versions inspection did not return valid JSON.');
+  }
+  if (!version && quarantineTag === candidate.manifest.version) {
+    throw new TypeError(
+      `npm ${pkg} quarantine selects the missing candidate version.`,
+    );
   }
   const candidateVersion = parseCanonicalSemver(
     candidate.manifest.version,
@@ -2051,33 +2107,34 @@ async function withRetainedNpmCandidate(candidate, action) {
     path.join(os.tmpdir(), 'wharfie-preview-npm-candidate-'),
   );
   try {
-    const artifact = candidate.npmArtifact;
-    const tarballPath = path.join(root, artifact.fileName);
-    await fsp.copyFile(
-      path.join(candidate.artifactDir, artifact.fileName),
-      tarballPath,
-      fsConstants.COPYFILE_EXCL,
-    );
-    const bytes = await fsp.readFile(tarballPath);
-    if (
-      bytes.length !== artifact.size ||
-      digest(bytes, 'sha256', 'hex') !== artifact.sha256 ||
-      `sha512-${digest(bytes, 'sha512', 'base64')}` !== artifact.integrity
-    ) {
-      throw new Error(
-        'Retained npm candidate does not match the validated release.',
+    const retained = { ...candidate, assets: [...candidate.assets] };
+    for (const artifact of candidate.manifest.artifacts) {
+      if (artifact.publication !== 'npm-preview') continue;
+      const tarballPath = path.join(root, artifact.fileName);
+      await fsp.copyFile(
+        path.join(candidate.artifactDir, artifact.fileName),
+        tarballPath,
+        fsConstants.COPYFILE_EXCL,
       );
-    }
-    await fsp.chmod(tarballPath, 0o400);
-    const retained = {
-      ...candidate,
-      assets: candidate.assets.map((asset) =>
+      const bytes = await fsp.readFile(tarballPath);
+      if (
+        bytes.length !== artifact.size ||
+        digest(bytes, 'sha256', 'hex') !== artifact.sha256 ||
+        `sha512-${digest(bytes, 'sha512', 'base64')}` !== artifact.integrity
+      ) {
+        throw new Error(
+          'Retained npm candidate does not match the validated release.',
+        );
+      }
+      await fsp.chmod(tarballPath, 0o400);
+      retained.assets = retained.assets.map((asset) =>
         asset.name === artifact.fileName
           ? { ...asset, filePath: tarballPath }
           : asset,
-      ),
-    };
-    return await action(tarballPath, retained);
+      );
+    }
+    const corePath = path.join(root, candidate.npmArtifact.fileName);
+    return await action(corePath, retained);
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
   }
@@ -2444,6 +2501,24 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
   const authorize =
     dependencies.authorize || (() => assertPreviewPublishEnvironment());
   await authorize(candidate);
+  const aws = candidate.manifest.artifacts.find(
+    (/** @type {Record<string, any>} */ entry) =>
+      entry.kind === 'npm-companion-package' &&
+      entry.publication === 'npm-preview',
+  );
+  const paired = process.env.WHARFIE_AWS_NPM_TAG === candidate.manifest.tag;
+  if (!options.finalizeOnly && Boolean(aws) !== paired) {
+    throw new Error('AWS npm release tag does not match the frozen candidate.');
+  }
+  // Only npm lookups use the package-specific view. The canonical source,
+  // draft and complete asset set remain bound to the same release.
+  const companion = aws
+    ? {
+        ...candidate,
+        manifest: { ...candidate.manifest, package: aws.package },
+        npmArtifact: aws,
+      }
+    : null;
   return await withRetainedNpmCandidate(
     candidate,
     async (npmTarballPath, retainedCandidate) => {
@@ -2462,20 +2537,31 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
       };
       const beforeRemoteMutation = async () =>
         await assertCanonicalSourceAuthority(candidate, command);
+      const verifyPromotion = async () => {
+        for (const item of [candidate, companion]) {
+          if (!item) continue;
+          const registry = await assertNpmPublicationPreflight(
+            item,
+            command,
+            'finalize',
+          );
+          if (!registry.version) {
+            if (!options.finalizeOnly) {
+              throw new TypeError(
+                `Final GitHub release ${candidate.manifest.tag} exists without its npm version.`,
+              );
+            }
+            throw new TypeError(
+              `Finalize-only requires existing npm ${item.manifest.package}@${candidate.manifest.version}.`,
+            );
+          }
+        }
+      };
 
       /** @type {Record<string, any>} */
       let release;
       if (options.finalizeOnly === true) {
-        const npmPreflight = await assertNpmPublicationPreflight(
-          candidate,
-          command,
-          'finalize',
-        );
-        if (!npmPreflight.version) {
-          throw new TypeError(
-            `Finalize-only requires existing npm ${candidate.manifest.package}@${candidate.manifest.version}.`,
-          );
-        }
+        await verifyPromotion();
         const existing = await readGithubRelease(candidate, command);
         if (!existing) {
           throw new TypeError(
@@ -2489,16 +2575,7 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
           existing,
           command,
           async () => {
-            const freshRegistry = await assertNpmPublicationPreflight(
-              candidate,
-              command,
-              'finalize',
-            );
-            if (!freshRegistry.version) {
-              throw new TypeError(
-                `Finalize-only requires existing npm ${candidate.manifest.package}@${candidate.manifest.version}.`,
-              );
-            }
+            await verifyPromotion();
             const freshRelease = await readGithubRelease(candidate, command);
             if (!freshRelease) {
               throw new TypeError(
@@ -2513,6 +2590,9 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
         );
       } else {
         await assertNpmPublicationPreflight(candidate, command, 'phase-one');
+        if (companion) {
+          await assertNpmPublicationPreflight(companion, command, 'phase-one');
+        }
         release = await ensureGithubRelease(
           candidate,
           command,
@@ -2533,6 +2613,26 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
           visibilityClock,
           npmTarballPath,
         );
+        if (companion) {
+          await reconcileNpm(
+            companion,
+            release,
+            command,
+            beforeRemoteMutation,
+            visibilityClock,
+            path.join(path.dirname(npmTarballPath), aws.fileName),
+          );
+          // The companion visibility wait can outlast the core observation
+          // by 15 minutes. Require core to still be recoverable as this pair.
+          const core = await assertNpmPublicationPreflight(
+            candidate,
+            command,
+            'phase-one',
+          );
+          if (!core.version) {
+            throw new TypeError('Core disappeared during paired publication.');
+          }
+        }
         await assertCanonicalSourceAuthority(candidate, command);
         const observed = await readGithubRelease(candidate, command);
         if (!observed) {
@@ -2543,16 +2643,7 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
         assertGithubReleaseMetadata(observed, candidate);
         inspectGithubAssets(observed, candidate, true);
         if (observed.draft !== true) {
-          const promotedRegistry = await assertNpmPublicationPreflight(
-            candidate,
-            command,
-            'finalize',
-          );
-          if (!promotedRegistry.version) {
-            throw new TypeError(
-              `Final GitHub release ${candidate.manifest.tag} exists without its npm version.`,
-            );
-          }
+          await verifyPromotion();
         }
         release = observed;
       }

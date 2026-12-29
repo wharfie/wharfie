@@ -254,6 +254,10 @@ describe('preview release contract', () => {
     );
     const finalizeJob = workflow.slice(finalizeIndex, publicRecipientIndex);
     const publicRecipientJob = workflow.slice(publicRecipientIndex);
+    const optIn = 'WHARFIE_AWS_NPM_TAG: ${{ vars.WHARFIE_AWS_NPM_TAG }}';
+    expect(buildJob).toContain(optIn);
+    expect(publishJob).toContain(optIn);
+    expect(finalizeJob).not.toContain('WHARFIE_AWS_NPM_TAG');
     expect(jobPermissions(buildJob)).toEqual([]);
     expect(attestJob).toContain('needs: build');
     expect(jobPermissions(attestJob)).toEqual([
@@ -268,6 +272,8 @@ describe('preview release contract', () => {
     ]);
     expect(publishJob).toContain('fetch-depth: 0');
     expect(publishJob).toContain('--defer-finalize');
+    // Two sequential npm visibility waits plus the draft wait and consumer audit.
+    expect(publishJob).toContain('timeout-minutes: 60');
     expect(publishJob.indexOf('verify publication guard')).toBeLessThan(
       publishJob.indexOf('install pinned npm'),
     );

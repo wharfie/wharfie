@@ -240,6 +240,46 @@ describe('preview consumer contract', () => {
     ).toThrow(/outside the canonical npm registry/u);
   });
 
+  it('rejects a mismatched companion even when the core lock is correct', () => {
+    const { version } = PACKAGE_METADATA;
+    const aws = '@wharfie/aws';
+    const integrity = `sha512-${Buffer.alloc(64, 7).toString('base64')}`;
+    const core = {
+      version,
+      integrity: INTEGRITY,
+      resolved: `https://registry.npmjs.org/${PACKAGE_NAME}/-/wharfie-${version}.tgz`,
+    };
+    const companion = {
+      version,
+      integrity,
+      resolved: `https://registry.npmjs.org/${aws}/-/aws-${version}.tgz`,
+    };
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        '': { devDependencies: { [PACKAGE_NAME]: version, [aws]: version } },
+        [`node_modules/${PACKAGE_NAME}`]: core,
+        [`node_modules/${aws}`]: companion,
+      },
+    };
+    const verify = () => assertRegistryLock(lock, version, integrity, aws);
+    expect(verify).not.toThrow();
+    for (const mismatch of [
+      { name: PACKAGE_NAME },
+      { link: true },
+      { resolved: core.resolved },
+    ]) {
+      const changed = structuredClone(lock);
+      Object.assign(changed.packages['node_modules/@wharfie/aws'], mismatch);
+      expect(() =>
+        assertRegistryLock(changed, version, integrity, aws),
+      ).toThrow();
+    }
+    companion.integrity = INTEGRITY;
+    expect(() => assertRegistryLock(lock, version, INTEGRITY)).not.toThrow();
+    expect(verify).toThrow(/generated consumer lock/u);
+  });
+
   it('requires the authoritative repository and a full lowercase source commit', () => {
     const wrongRepository = makeRegistryManifest({
       source: {
@@ -280,6 +320,45 @@ describe('preview consumer contract', () => {
       statement.predicate.buildDefinition.resolvedDependencies[0].digest
         .gitCommit,
     ).toBe(COMMIT);
+  });
+
+  it('requires a distinct verified AWS subject for the same commit', () => {
+    const manifest = makeRegistryManifest();
+    const aws = {
+      ...manifest.artifacts[0],
+      package: '@wharfie/aws',
+      kind: 'npm-companion-package',
+      integrity: `sha512-${Buffer.alloc(64, 7).toString('base64')}`,
+    };
+    manifest.artifacts.push(aws);
+    const audit = makeSignatureAudit({
+      manifest,
+      mutateStatement(statement) {
+        statement.subject[0].name = `pkg:npm/%40wharfie/aws@${manifest.version}`;
+        statement.subject[0].digest.sha512 = '07'.repeat(64);
+      },
+    });
+    const entry = audit.verified[0];
+    entry.name = aws.package;
+    entry.location = `node_modules/${aws.package}`;
+    expect(() => assertRegistryAuditProvenance(audit, manifest, aws)).toThrow(
+      /attestation URL/u,
+    );
+    entry.attestations.url = `https://registry.npmjs.org/-/npm/v1/attestations/%40wharfie%2Faws@${manifest.version}`;
+    audit.verified.push(makeSignatureAudit({ manifest }).verified[0]);
+    expect(() =>
+      assertRegistryAuditProvenance(audit, manifest, aws),
+    ).not.toThrow();
+    expect(() =>
+      assertRegistryAuditProvenance(audit, manifest, manifest.artifacts[0]),
+    ).not.toThrow();
+    manifest.source.commit = 'b'.repeat(40);
+    expect(() => assertRegistryAuditProvenance(audit, manifest, aws)).toThrow(
+      /source commit/u,
+    );
+    expect(() =>
+      assertRegistryAuditProvenance(makeSignatureAudit(), manifest, aws),
+    ).toThrow(/one verified/u);
   });
 
   /** @type {Array<[string, (statement: Record<string, any>) => void]>} */

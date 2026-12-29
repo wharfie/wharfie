@@ -702,7 +702,10 @@ export async function buildPreviewRelease(options = {}) {
         version: contract.release.version,
         integrity: companion.manifest.integrity,
         npmShasum: companion.manifest.shasum,
-        publication: 'github-release-only',
+        publication:
+          process.env.WHARFIE_AWS_NPM_TAG === tag
+            ? 'npm-preview'
+            : 'github-release-only',
       }),
     );
     const artifacts = await Promise.all(artifactDescriptions);

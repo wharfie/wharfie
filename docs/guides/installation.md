@@ -77,7 +77,7 @@ or Smithy packages. Local `app` and `ops` commands, AWS-provider-free applicatio
 builds, and deployment help need only the core package. AWS deployment
 operations use the one version-matched `@wharfie/aws` companion. A source
 checkout receives it through `npm ci`; a clean consumer installs the matching
-companion tarball next to core. The preview workflow publishes core on npm and
+companion tarball next to core. The default preview publishes core on npm and
 attaches the checksummed companion to the matching GitHub prerelease; it does
 not publish the companion to npm. For v0.0.19, download and verify
 [wharfie-aws-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-aws-0.0.19.tgz)
@@ -86,6 +86,11 @@ using that release's manifest and checksums, then install the exact pair:
 ```bash
 npm install --save-dev @wharfie/wharfie@0.0.19 /absolute/handoff/wharfie-aws-0.0.19.tgz --save-exact
 ```
+
+For a future [paired npm release](preview-release.md#opt-in-one-future-tag-to-paired-npm-publication),
+check that both `preview` tags point to the same reviewed version first.
+Only then use `npm install --save-dev --save-exact @wharfie/wharfie@preview @wharfie/aws@preview`.
+Keep the lockfile. If the tags differ, wait for promotion to finish.
 
 If the companion is absent, malformed, or version-incompatible, a deployment
 operation stops before Wharfie creates or mutates local state or contacts AWS,
