@@ -9,14 +9,19 @@ pub(crate) mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod program;
+#[cfg(feature = "mcp")]
+pub use mcp::RunningProgram;
 pub(crate) mod prune;
+mod tools;
+pub use tools::{Tool, ToolHealth, ToolStatus};
 mod triggers;
 mod watch;
 
 use crate::{
+    data_root,
     environment::Settings,
     host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start},
-    ledger::{Event, Request, Requests, database_path},
+    ledger::{Event, Request, Requests, database_path, database_path_for, layout::ATTEMPTS},
     now_ms,
     operator::operate,
     transcript::{self, MAX_FRAME, MAX_TRANSCRIPT},
@@ -42,10 +47,11 @@ use std::{
     },
     path::{Path, PathBuf, absolute},
     process::{Child, ExitCode, Stdio},
-    sync::{Arc, Mutex, atomic::Ordering, mpsc::Receiver},
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering, mpsc::Receiver},
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
+use tools::Tools;
 use watch::{Input, PATIENCE, Watch};
 use wharfie_app::{
     App,
@@ -53,6 +59,7 @@ use wharfie_app::{
 };
 
 /// Return this from `main` to make `app` durable without any other program.
+/// It is [`Resident::new`] without any options.
 ///
 /// `<app> wharfie …` is Wharfie's. Every other command line goes to the
 /// application's CLI, which starts without reading `manifest`.
@@ -62,45 +69,173 @@ use wharfie_app::{
 /// left out, because this program is both. Enable the `mcp` Cargo feature
 /// and declare `mcp.tools` to serve those tools over `wharfie mcp` on stdio.
 pub fn run(app: App, manifest: &str) -> ExitCode {
-    if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
-        return guard::run();
-    }
-    let mut args = env::args_os().skip(1);
-    // A host has already chosen a role, whatever the arguments are.
-    if env::var_os(MODE).is_some() || args.next().is_none_or(|word| word != "wharfie") {
-        jobs::register(&app, manifest);
-        return app.run();
-    }
-    let result = args
-        .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
-        .collect::<Result<Vec<_>>>()
-        .and_then(|args| {
-            let host = Native::open(&app, manifest)?;
-            host.manifest.check_mcp_tools(app.mcp_tools().names())?;
-            #[cfg(feature = "mcp")]
-            if let [cmd] = args.as_slice() {
-                if cmd == "mcp" {
-                    return mcp::serve(&host, app.mcp_tools());
-                }
-                if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some()
-                {
-                    println!("<app> wharfie mcp");
-                }
-            }
-            operate(&host, &args)
-        });
-    result.unwrap_or_else(|error| {
-        warning::warn(format_args!("Error: {error:?}"));
-        warning::flush();
-        ExitCode::FAILURE
-    })
+    Resident::new(app, manifest).run()
 }
 
+type OperatorArgs<'a> = Box<dyn FnOnce(Vec<String>) -> Vec<String> + 'a>;
+
+/// A durable application with defaults of its own. [`run`] has none.
+///
+/// ```no_run
+/// use std::{env, process::ExitCode};
+/// use wharfie_resident::Resident;
+///
+/// # const MANIFEST: &str = "";
+/// fn main() -> ExitCode {
+///     Resident::new(wharfie_app::App::new(), MANIFEST)
+///         .default_data_root(|| {
+///             let home = env::home_dir().ok_or("no home directory")?;
+///             Ok::<_, &str>(home.join(".local/share/count-words"))
+///         })
+///         .operator_args(|mut args| {
+///             // `run --name NAME -- ARG...` prints only the result.
+///             if matches!(&args[..], [run, name, _, end, ..]
+///                 if run == "run" && name == "--name" && end == "--")
+///             {
+///                 args.insert(3, "--result-only".into());
+///             }
+///             args
+///         })
+///         .run()
+/// }
+/// ```
+#[must_use = "return `Resident::run` from `main`"]
+pub struct Resident<'a> {
+    app: App,
+    manifest: &'a str,
+    default_data_root: Option<data_root::Default>,
+    operator_args: Option<OperatorArgs<'a>>,
+}
+
+impl<'a> Resident<'a> {
+    /// See [`run`] for what `manifest` must contain.
+    pub fn new(app: App, manifest: &'a str) -> Self {
+        Self {
+            app,
+            manifest,
+            default_data_root: None,
+            operator_args: None,
+        }
+    }
+
+    /// Choose a data root for whenever `WHARFIE_DATA_ROOT` is unset or empty.
+    /// A nonempty setting always wins. The same rule holds for operator
+    /// commands, MCP workflow tools and [`Jobs::open`]. The argument mapper
+    /// gets the chosen root in `WHARFIE_DATA_ROOT`, and so does a generated or
+    /// installed service. Activities use [`Jobs::for_activity`] instead.
+    ///
+    /// Return the same absolute path every time. This is called only when a
+    /// data root is needed, and never in an activity, which doesn't have the
+    /// operator's environment. An error is shown together with the setting.
+    ///
+    /// # Panics
+    ///
+    /// If there already is a default.
+    #[track_caller]
+    pub fn default_data_root<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
+        mut self,
+        root: impl Fn() -> Result<PathBuf, E> + Send + Sync + 'static,
+    ) -> Self {
+        assert!(self.default_data_root.is_none(), "duplicate data root");
+        self.default_data_root = Some(Arc::new(move || {
+            root().map_err(|error| anyhow::Error::from_boxed(error.into()))
+        }));
+        self
+    }
+
+    /// Change the arguments of an operator command, for example to add an
+    /// option by default. `args` are those after `<app> wharfie`, and what this
+    /// returns is checked like anything that an operator typed.
+    ///
+    /// It gets every operator command, including the `service run` of an
+    /// installed service, so return those that you don't mean to change as they
+    /// are. It is not called for the ordinary CLI, the argument mapper, an
+    /// activity or its guard. Their arguments never change, and neither does
+    /// what follows `--` unless you change it here.
+    ///
+    /// # Panics
+    ///
+    /// If there already is such a function.
+    #[track_caller]
+    pub fn operator_args(mut self, args: impl FnOnce(Vec<String>) -> Vec<String> + 'a) -> Self {
+        assert!(self.operator_args.is_none(), "duplicate operator arguments");
+        self.operator_args = Some(Box::new(args));
+        self
+    }
+
+    /// Take the role that this process was started for. Return the result from
+    /// `main` without printing anything first.
+    pub fn run(self) -> ExitCode {
+        if env::var_os(MODE).is_some_and(|role| role == guard::ROLE) {
+            return guard::run();
+        }
+        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        #[cfg(feature = "mcp")]
+        let args = match mcp::launched(args) {
+            Ok(args) => args,
+            Err(error) => {
+                warning::warn(format_args!("Error: {error:?}"));
+                warning::flush();
+                return ExitCode::FAILURE;
+            }
+        };
+        // A host has already chosen a role, whatever the arguments are.
+        if env::var_os(MODE).is_some() || args.first().is_none_or(|word| word != "wharfie") {
+            jobs::register(&self.app, self.manifest, self.default_data_root);
+            return self.app.run_with(args);
+        }
+        let result = args
+            .into_iter()
+            .skip(1)
+            .map(|arg| arg.into_string().ok().context("expected UTF-8 arguments"))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|args| self.operate(args));
+        result.unwrap_or_else(|error| {
+            warning::warn(format_args!("Error: {error:?}"));
+            warning::flush();
+            ExitCode::FAILURE
+        })
+    }
+
+    fn operate(self, mut args: Vec<String>) -> Result<ExitCode> {
+        let app = &self.app;
+        let mut host = Native::open(app, self.manifest)?;
+        host.default_data_root = self.default_data_root;
+        host.manifest.check_mcp_tools(app.mcp_tools().names())?;
+        if let Some(change) = self.operator_args {
+            args = change(args);
+        }
+        if let [cmd, args @ ..] = args.as_slice()
+            && cmd == "tools"
+        {
+            return host.tools.operate(args, &host);
+        }
+        if matches!(args.as_slice(), [cmd] if matches!(cmd.as_str(), "--help" | "-h" | "help"))
+            && !host.tools.is_empty()
+        {
+            println!("{}", tools::USAGE);
+        }
+        #[cfg(feature = "mcp")]
+        if let [cmd] = args.as_slice() {
+            if cmd == "mcp" {
+                return mcp::serve(&host, app.mcp_tools());
+            }
+            if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some() {
+                println!("<app> wharfie mcp");
+            }
+        }
+        operate(&host, &args)
+    }
+}
+
+#[derive(Clone)]
 struct Native {
     program: Arc<Program>,
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     revision_id: String,
     managed_effects: BTreeSet<String>,
+    tools: Arc<Tools>,
+    default_data_root: Option<data_root::Default>,
 }
 
 impl Native {
@@ -115,12 +250,18 @@ impl Native {
     ) -> Result<Self> {
         let manifest = Manifest::parse(manifest, activities)
             .context("invalid wharfie.app.json in this program")?;
+        let managed_effects = managed.map(str::to_owned).collect();
+        manifest
+            .check_managed(&managed_effects)
+            .context("invalid wharfie.app.json in this program")?;
         let program = Program::open().context("read this program")?;
         Ok(Self {
             revision_id: ids::revision(&manifest.value, &program.digest),
             program: Arc::new(program),
-            manifest,
-            managed_effects: managed.map(str::to_owned).collect(),
+            tools: Arc::new(Tools::new(manifest.app_id(), manifest.tools())),
+            manifest: Arc::new(manifest),
+            managed_effects,
+            default_data_root: None,
         })
     }
 
@@ -130,6 +271,11 @@ impl Native {
     fn map(&self, args: &[String]) -> Result<Value> {
         let mut reply = tempfile::tempfile()?;
         let mut mapper = self.program.role("map");
+        if data_root::setting().is_none()
+            && let Some(root) = self.default_data_root()?
+        {
+            mapper.env(data_root::SETTING, root);
+        }
         mapper
             .args(args)
             .stdin(Stdio::null())
@@ -150,6 +296,7 @@ fn activity_command(
     transcript: &fs::File,
     mode: &str,
     settings: &Settings,
+    tools: Vec<(String, PathBuf)>,
 ) -> Result<std::process::Command> {
     let mut command = program.role(mode);
     command
@@ -160,6 +307,7 @@ fn activity_command(
         .stdin(Stdio::piped())
         .stdout(transcript.try_clone()?);
     settings.apply(&mut command);
+    command.envs(tools);
     Ok(command)
 }
 
@@ -200,6 +348,11 @@ impl Host for Native {
         self.manifest.environment()
     }
 
+    fn default_data_root(&self) -> Result<Option<PathBuf>> {
+        let default = self.default_data_root.as_ref();
+        default.map(|default| default()).transpose()
+    }
+
     fn prepare(&self, name: &str, start: Start) -> Result<Request> {
         let revision = &self.revision_id;
         match start {
@@ -217,16 +370,19 @@ impl Host for Native {
     }
 
     fn repeatable_job(&self, activity: &str) -> bool {
-        self.manifest.read_only(activity) && !self.managed_effects.contains(activity)
+        self.manifest.repeatable(activity) && !self.managed_effects.contains(activity)
     }
 
     fn runner(&self, root: &Path) -> Result<Box<dyn Runner>> {
+        // Say so before anything takes ownership.
+        self.tools.environment(root)?;
         let attempts = Attempts {
             settings: self.environment().settings()?,
+            tools: self.tools.clone(),
             program: self.program.clone(),
             revision_id: self.revision_id.clone(),
             root: absolute(root)?,
-            directory: root.join(ATTEMPTS),
+            directory: OnceLock::new(),
             managed_effects: !self.managed_effects.is_empty(),
             rehearsed: Mutex::default(),
         };
@@ -238,11 +394,27 @@ impl Host for Native {
     }
 
     fn running(&self, root: &Path, fence: &str) -> Result<bool> {
-        match fs::File::open(root.join(ATTEMPTS).join(transcript_name(fence))) {
+        let directory = attempts_directory(root, self.manifest.app_id())?;
+        match fs::File::open(directory.join(transcript_name(fence))) {
             Ok(transcript) => Ok(guard::is_shared(&transcript)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error).context("open the transcript of this attempt"),
         }
+    }
+
+    fn stopped(&self, root: &Path, fence: &str) -> Result<bool> {
+        let directory = attempts_directory(root, self.manifest.app_id())?;
+        match fs::File::open(directory.join(transcript_name(fence))) {
+            Ok(transcript) => Ok(guard::is_released(&transcript)),
+            // It gets this name before the activity gets its start frame, so
+            // without one no handler has run.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error).context("open the transcript of this attempt"),
+        }
+    }
+
+    fn tools(&self, root: &Path, check: bool) -> Vec<ToolHealth> {
+        self.tools.health(root, check)
     }
 
     fn triggers(&self) -> Result<Triggers> {
@@ -282,8 +454,10 @@ impl Host for Native {
     }
 }
 
-/// In the data root.
-const ATTEMPTS: &str = "rust-demo/attempts";
+/// It belongs to a store, so it is wherever that is.
+fn attempts_directory(root: &Path, app: &str) -> Result<PathBuf> {
+    Ok(database_path_for(root, app)?.with_file_name(ATTEMPTS))
+}
 
 /// A fence is `epoch:attempt:nonce`, and no two attempts share a nonce.
 fn transcript_name(fence: &str) -> String {
@@ -294,10 +468,12 @@ fn transcript_name(fence: &str) -> String {
 /// Starts one activity and its guard for each attempt.
 struct Attempts {
     settings: Settings,
+    tools: Arc<Tools>,
     program: Arc<Program>,
     revision_id: String,
     root: PathBuf,
-    directory: PathBuf,
+    /// Known since the first launch, once there is a store.
+    directory: OnceLock<PathBuf>,
     managed_effects: bool,
     /// The file that can run an activity.
     rehearsed: Mutex<Option<FileId>>,
@@ -311,8 +487,16 @@ impl Attempts {
         } else {
             "activity"
         };
-        let mut command =
-            activity_command(&self.program, directory, transcript, mode, &self.settings)?;
+        // Check the tools again. One can update itself while a worker runs.
+        let tools = self.tools.environment(&self.root)?;
+        let mut command = activity_command(
+            &self.program,
+            directory,
+            transcript,
+            mode,
+            &self.settings,
+            tools,
+        )?;
         self.program.spawn(&mut command, file)
     }
 
@@ -387,14 +571,14 @@ impl Attempts {
     }
 
     /// A full disk would lose the outcome of any activity that runs now.
-    fn check_space(&self) -> Result<()> {
-        let disk = statvfs(&self.directory)?;
+    fn check_space(directory: &Path) -> Result<()> {
+        let disk = statvfs(directory)?;
         let free = disk.f_bavail.saturating_mul(disk.f_frsize);
         // A filesystem without a size of its own reports no blocks at all.
         ensure!(
             disk.f_blocks == 0 || free >= MAX_FRAME + MAX_TRANSCRIPT,
             "less than 10 MiB is free in {}",
-            self.directory.display()
+            directory.display()
         );
         Ok(())
     }
@@ -402,24 +586,27 @@ impl Attempts {
 
 impl Runner for Attempts {
     fn launch(&self) -> Result<Box<dyn Launch + '_>> {
+        // The run is already in the store, so this can't choose another one.
+        let ledger = database_path(&self.root)?;
+        let directory = ledger.with_file_name(ATTEMPTS);
+        let _ = self.directory.set(directory.clone());
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&self.directory)
-            .with_context(|| format!("create {}", self.directory.display()))?;
-        self.check_space()?;
-        let file = self.rehearse(&self.directory)?;
+            .create(&directory)
+            .with_context(|| format!("create {}", directory.display()))?;
+        Self::check_space(&directory)?;
+        let file = self.rehearse(&directory)?;
         let transcript = tempfile::Builder::new()
             .prefix("unclaimed-")
             .append(true)
-            .tempfile_in(&self.directory)?;
+            .tempfile_in(&directory)?;
         // The activity shares this lock through its stdout, unlike anything
         // that it starts.
         guard::share(transcript.as_file());
         let scratch = tempfile::Builder::new()
             .prefix("scratch-")
-            .tempdir_in(&self.directory)?;
-        let ledger = database_path(&self.root)?;
+            .tempdir_in(&directory)?;
         let child = self.activity(file, scratch.path(), transcript.as_file())?;
         // From here on, dropping this ends the activity.
         let mut waiting = Waiting {
@@ -428,7 +615,9 @@ impl Runner for Attempts {
             guard: None,
             input: Input::new(),
             ledger,
+            directory,
             transcript: Some(transcript),
+            lock: None,
             _scratch: scratch,
         };
         waiting.guard = Some(Guard::start(
@@ -436,14 +625,16 @@ impl Runner for Attempts {
             file,
             &waiting.child,
             &waiting.ledger,
-            &self.directory,
+            &waiting.directory,
         )?);
         Ok(Box::new(waiting))
     }
 
     fn committed(&self, fence: &str) {
         // Only a duplicate of the ledger is left if this fails.
-        let _ = fs::remove_file(self.directory.join(transcript_name(fence)));
+        if let Some(directory) = self.directory.get() {
+            let _ = fs::remove_file(directory.join(transcript_name(fence)));
+        }
     }
 }
 
@@ -456,7 +647,11 @@ struct Waiting<'a> {
     guard: Option<Guard>,
     input: Input,
     ledger: PathBuf,
+    directory: PathBuf,
     transcript: Option<NamedTempFile>,
+    /// Shares the lock on the claimed transcript for as long as anything in
+    /// the activity's group may still be running.
+    lock: Option<fs::File>,
     _scratch: TempDir,
 }
 
@@ -481,6 +676,17 @@ impl Launch for Waiting<'_> {
                 }),
                 logs: vec![],
             }),
+            Err(error) => {
+                // The whole group has been killed, but a process can take a
+                // while to end. Until then nothing may repeat this attempt.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.guard = None;
+                if confirm_exit(Pid::from_child(&self.child), PATIENCE).is_err() {
+                    std::mem::forget(self.lock.take());
+                }
+                Err(error)
+            }
             outcome => outcome,
         }
     }
@@ -493,8 +699,9 @@ impl Waiting<'_> {
         let fence = start["fencingToken"].as_str().context("missing fence")?;
         let transcript = self.transcript.take().context("already claimed")?;
         let name = transcript_name(fence);
-        let path = self.attempts.directory.join(&name);
+        let path = self.directory.join(&name);
         let mut transcript = transcript.persist(&path)?;
+        self.lock = Some(transcript.try_clone()?);
         write_frame(&mut transcript, &frame)?;
         // Only a guard that somebody killed can refuse this. It matters once
         // this resident is killed too, and not to the outcome.
@@ -562,6 +769,23 @@ fn verify_interruption(event: &Event, deadline: Option<u64>, cancelled: bool) ->
 fn write_frame(out: &mut impl Write, frame: &[u8]) -> io::Result<()> {
     let length = u32::try_from(frame.len()).map_err(io::Error::other)?;
     out.write_all(&[&length.to_be_bytes(), frame].concat())
+}
+
+/// Read a start frame, if all of it was written.
+fn read_first_frame(mut file: fs::File) -> Result<Option<Value>> {
+    let mut length = [0; 4];
+    let read = file.read_exact(&mut length).and_then(|()| {
+        let length = u64::from(u32::from_be_bytes(length)).min(MAX_FRAME + 1);
+        let mut frame = Vec::new();
+        file.take(length).read_to_end(&mut frame)?;
+        Ok((frame.len() as u64 == length).then_some(frame))
+    });
+    match read {
+        Ok(Some(frame)) => Ok(Some(decode(&frame).context("invalid start frame")?)),
+        Ok(None) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Read a start frame and everything after it. A partial frame is an error.

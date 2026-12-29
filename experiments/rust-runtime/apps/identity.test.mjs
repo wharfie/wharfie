@@ -134,7 +134,7 @@ for (const app of ['typed-workflows', 'workflow-crash', 'writers']) {
     const direct = ['--activity', activityId, '--input', 'null'];
     call('submit', '--name', name, ...direct);
 
-    const store = path.join(root, `rust-demo/app-${appId}.sqlite3`);
+    const store = path.join(root, `wharfie/app-${appId}.sqlite3`);
     const database = new DatabaseSync(store, { readOnly: true });
     const rows = database.prepare('SELECT name, request FROM runs').all();
     database.close();
@@ -219,7 +219,7 @@ test('a retained transcript is valid Activity Protocol v1', async (t) => {
   await exited;
   writeFileSync(path.join(root, 'release'), '');
 
-  const attempts = path.join(root, 'rust-demo/attempts');
+  const attempts = path.join(root, 'wharfie/attempts');
   const [name] = readdirSync(attempts).filter((f) => f.endsWith('.frames'));
   let bytes;
   do {
@@ -273,7 +273,7 @@ test('a retained managed-effect transcript is valid Activity Protocol v1 with ma
   await exited;
   writeFileSync(path.join(gate, 'release'), '');
 
-  const attempts = path.join(root, 'rust-demo/attempts');
+  const attempts = path.join(root, 'wharfie/attempts');
   const [name] = readdirSync(attempts).filter((f) => f.endsWith('.frames'));
   let bytes;
   do {
@@ -359,7 +359,7 @@ test('triggers start what Wharfie would start, under the same identities', async
   const status = call('trigger-status');
   assert.equal(status.inspectingRevisionId, revisionId);
   assert.match(status.inspectingTimeZoneData, /^\d{4}[a-z]+$/);
-  const store = path.join(root, `rust-demo/app-${appId}.sqlite3`);
+  const store = path.join(root, `wharfie/app-${appId}.sqlite3`);
   // The worker below commits while this reads.
   const database = new DatabaseSync(store, { timeout: 10_000 });
   t.after(() => database.close());

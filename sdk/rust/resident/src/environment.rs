@@ -1,21 +1,29 @@
 //! Application settings. The manifest, revision, operator reports and queue
 //! know names only. Resolve values in the process that will launch an activity.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeSet, env, process::Command};
+use std::{
+    collections::BTreeSet,
+    env::{self, VarError},
+    process::Command,
+};
 
-/// Required application settings in the embedded manifest. Only `pass` values
-/// may appear in a generated service definition.
+/// Application settings in the embedded manifest. `pass` and `secret` are
+/// required to run an activity. An `optional` setting stays absent unless it
+/// is set. A generated service definition may hold `pass` and `optional`
+/// values, but never a `secret`.
 #[derive(Default, Deserialize)]
 #[serde(try_from = "Value")]
 pub struct Environment {
     pass: Vec<String>,
+    optional: Vec<String>,
     secret: Vec<String>,
 }
 
 pub(crate) static EMPTY: Environment = Environment {
     pass: Vec::new(),
+    optional: Vec::new(),
     secret: Vec::new(),
 };
 
@@ -80,8 +88,8 @@ impl TryFrom<Value> for Environment {
         ensure!(
             fields
                 .keys()
-                .all(|k| matches!(k.as_str(), "pass" | "secret")),
-            "expected only environment.pass and environment.secret"
+                .all(|k| matches!(k.as_str(), "pass" | "optional" | "secret")),
+            "expected only environment.pass, environment.optional and environment.secret"
         );
         let mut seen = BTreeSet::new();
         let mut names = |key: &str| -> Result<Vec<String>> {
@@ -103,12 +111,17 @@ impl TryFrom<Value> for Environment {
             Ok(names)
         };
         let pass = names("pass")?;
+        let optional = names("optional")?;
         let secret = names("secret")?;
         ensure!(
             (1..=64).contains(&seen.len()),
             "expected 1 to 64 environment settings"
         );
-        Ok(Self { pass, secret })
+        Ok(Self {
+            pass,
+            optional,
+            secret,
+        })
     }
 }
 
@@ -129,29 +142,47 @@ fn required(name: &str) -> Result<String> {
         .with_context(|| format!("set {name} to a nonempty UTF-8 value"))
 }
 
-impl Environment {
-    fn names(&self) -> impl Iterator<Item = &String> {
-        self.pass.iter().chain(&self.secret)
+/// Only an unset variable is absent. Dropping a broken value instead would run
+/// the activity with a default that nobody chose.
+fn optional(name: &str) -> Result<Option<String>> {
+    match env::var(name) {
+        Err(VarError::NotPresent) => Ok(None),
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        _ => bail!("unset {name} or set it to a nonempty UTF-8 value"),
     }
+}
 
+impl Environment {
+    /// Names of the settings that keep an activity from running here: a
+    /// required one without a usable value, or an optional one that is set to
+    /// an unusable value.
     pub(crate) fn missing(&self) -> Vec<String> {
-        self.names()
+        let needed = self.pass.iter().chain(&self.secret);
+        needed
             .filter(|name| required(name).is_err())
+            .chain(self.optional.iter().filter(|name| optional(name).is_err()))
             .cloned()
             .collect()
     }
 
     pub(crate) fn settings(&self) -> Result<Settings> {
-        self.names()
-            .map(|name| Ok((name.clone(), required(name)?)))
+        let secrets = self.secret.iter();
+        self.plain()
+            .chain(secrets.map(|name| Ok((name.as_str(), required(name)?))))
+            .map(|setting| setting.map(|(name, value)| (name.to_owned(), value)))
             .collect::<Result<_>>()
             .map(Settings)
     }
 
+    /// Everything that a service definition may hold.
     pub(crate) fn plain(&self) -> impl Iterator<Item = Result<(&str, String)>> {
-        self.pass
-            .iter()
+        let needed = self.pass.iter();
+        needed
             .map(|name| Ok((name.as_str(), required(name)?)))
+            .chain(self.optional.iter().filter_map(|name| {
+                let value = optional(name).transpose()?;
+                Some(value.map(|value| (name.as_str(), value)))
+            }))
     }
 
     pub(crate) fn secrets(&self) -> &[String] {
@@ -177,6 +208,8 @@ mod tests {
             json!({"pass":["MYAPP_HOME"]}),
             json!({"secret":["DB2_TOKEN"]}),
             json!({"pass":["MYAPP_HOME"],"secret":["MYAPP_TOKEN"]}),
+            json!({"optional":["MYAPP_MODE"]}),
+            json!({"pass":["MYAPP_HOME"],"optional":["MYAPP_MODE"],"secret":["MYAPP_TOKEN"]}),
         ] {
             assert!(parse(good).is_ok());
         }
@@ -191,6 +224,18 @@ mod tests {
             json!({"pass":["MYAPP_HOME", "MYAPP_HOME"]}),
             json!({"pass":["MYAPP_TOKEN"],"secret":["MYAPP_TOKEN"]}),
             json!({"secret":["MYAPP_TOKEN","MYAPP_TOKEN"]}),
+            json!({"optional":null}),
+            json!({"optional":[]}),
+            json!({"optional":"sentinel"}),
+            json!({"optional":{"MYAPP_MODE":"sentinel"}}),
+            json!({"optional":["MYAPP_MODE=sentinel"]}),
+            json!({"optional":["MYAPP_MODE","MYAPP_MODE"]}),
+            json!({"pass":["MYAPP_MODE"],"optional":["MYAPP_MODE"]}),
+            json!({"optional":["MYAPP_MODE"],"secret":["MYAPP_MODE"]}),
+            json!({
+                "pass": (0..32).map(|n| format!("MYAPP_{n}")).collect::<Vec<_>>(),
+                "optional": (32..65).map(|n| format!("MYAPP_{n}")).collect::<Vec<_>>(),
+            }),
             json!({"pass":(0..65).map(|n| format!("MYAPP_{n}")).collect::<Vec<_>>()}),
         ] {
             let error = parse(bad).err().expect("invalid declaration");
@@ -225,7 +270,7 @@ mod tests {
             "__CF_USER_TEXT_ENCODING",
             &"A_B".repeat(43),
         ] {
-            for key in ["pass", "secret"] {
+            for key in ["pass", "optional", "secret"] {
                 assert!(parse(json!({(key):[name]})).is_err(), "{key}: {name:?}");
             }
         }

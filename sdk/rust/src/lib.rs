@@ -62,14 +62,14 @@ use serde_json::Value;
 pub use context::{
     ActivityError, Context, Effects, Interruption, Invocation, LogLevel, PutIfAbsentResult,
 };
-pub use mcp::McpContext;
+pub use mcp::{McpContext, McpError};
 use protocol::Outcome;
 
 /// What a host written in Rust shares with this crate. Not a stable API.
 #[doc(hidden)]
 pub mod host {
     pub use crate::json::{MAX_BYTES, decode, encode};
-    pub use crate::mcp::{McpOutcome, McpTools};
+    pub use crate::mcp::{McpOutcome, McpTools, TOOL_NAME_RULE, public_text, tool_name};
     pub use crate::protocol::logical_id;
 
     /// Selects a role other than the CLI.
@@ -263,7 +263,12 @@ impl App {
     /// It also replaces the panic hook, because a panic message may contain
     /// application data.
     pub fn run(self) -> ExitCode {
-        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        self.run_with(env::args_os().skip(1).collect())
+    }
+
+    /// [`App::run`] for a host that received the arguments some other way.
+    #[doc(hidden)]
+    pub fn run_with(self, args: Vec<OsString>) -> ExitCode {
         let Some(mode) = env::var_os(host::MODE) else {
             return match self.cli {
                 Some(cli) => cli(args),

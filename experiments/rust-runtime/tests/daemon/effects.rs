@@ -15,10 +15,9 @@ fn expect_worker_failure(mut command: Command) -> Result<()> {
 impl App {
     fn store(&self, kind: &str) -> Result<Connection> {
         Ok(Connection::open_with_flags(
-            self.0.path().join(format!(
-                "rust-demo/{kind}-{}.sqlite3",
-                env!("WHARFIE_APP_ID")
-            )),
+            self.0
+                .path()
+                .join(format!("wharfie/{kind}-{}.sqlite3", env!("WHARFIE_APP_ID"))),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?)
     }
@@ -642,7 +641,7 @@ mod manual {
     fn unavailable_proof_stays_uncertain_until_the_original_store_is_verified() -> Result<()> {
         let app = interrupted_put(true)?;
         // Missing and damaged physical proof cannot justify a new decision.
-        let path = app.0.path().join("rust-demo/state-typed-workflows.sqlite3");
+        let path = app.0.path().join("wharfie/state-typed-workflows.sqlite3");
         let moved = path.with_extension("saved");
         fs::rename(&path, &moved)?;
         let blocked = app.recover_and_drain("test", "2", "3")?;
@@ -778,7 +777,7 @@ mod manual {
         assert!(
             !app.0
                 .path()
-                .join("rust-demo/state-typed-workflows.sqlite3")
+                .join("wharfie/state-typed-workflows.sqlite3")
                 .exists()
         );
         Ok(())

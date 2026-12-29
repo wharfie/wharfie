@@ -2,15 +2,19 @@
 //! environment and a `PATH` that holds no programs.
 mod activities;
 mod cutoff;
+mod defaults;
 mod effects;
 mod environment;
 mod interruption;
 mod jobs;
+mod layout;
 mod operations;
 mod recovery;
+mod retries;
 mod service;
 mod steady_file;
 mod support;
+mod tools;
 mod triggers;
 mod writers;
 

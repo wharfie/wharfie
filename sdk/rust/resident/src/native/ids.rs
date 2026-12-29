@@ -163,10 +163,15 @@ pub fn job(app_id: &str, key: &str) -> String {
 
 /// Even a runtime job retry gets its own v4 run, with one physical attempt.
 pub fn attempt(run_id: &str, invocation_id: &str) -> String {
+    repeated_attempt(run_id, invocation_id, 1)
+}
+
+/// A later attempt at the same step of the same run, counted from one.
+pub fn repeated_attempt(run_id: &str, invocation_id: &str, generation: u32) -> String {
     id(
         "wla",
         "wharfie:execution-ledger-attempt:v10",
-        json!({"runId": run_id, "invocationId": invocation_id, "generation": 1}),
+        json!({"runId": run_id, "invocationId": invocation_id, "generation": generation}),
     )
 }
 

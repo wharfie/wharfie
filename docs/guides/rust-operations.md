@@ -14,11 +14,34 @@ echo before > "$WHARFIE_DATA_ROOT/sample"
 "$app" wharfie inspect --name check
 ```
 
-The root holds SQLite databases and private attempt transcripts under
-`rust-demo/`. This on-disk directory name is retained for compatibility.
-Each app ID has its own queue. Keep the exact executable, including signing
+If the app has a [default data root](rust-applications.md#set-defaults-for-your-app),
+you can leave the variable unset. A nonempty value always wins.
+
+The root holds SQLite databases, locks and private attempt transcripts under
+`wharfie/`. A store that an earlier build created under `rust-demo/`
+[stays there](#stores-from-earlier-builds). Each app ID has its own queue.
+Keep the exact executable, including signing
 and stripping, with its data. A different filename is fine; different bytes
 mean a different revision. The Node host uses a different store.
+
+### Stores from earlier builds
+
+Builds up to 0.0.19 kept stores in `rust-demo/`. Newer builds look there first
+and keep using such a store in place, including its locks and transcripts.
+Upgrade, rollback, backup and restore need no extra steps. A restored copy
+keeps the directory name that its source had. Don't rename the directory:
+the executables of earlier builds look nowhere else.
+
+Those executables can't see a store in `wharfie/`. Started on the same root,
+they create an empty one in `rust-demo/`. If both directories hold a database
+for one app ID, every command that opens the store fails with an error that
+names them, and a running worker starts no more activities. To settle it:
+
+1. Stop every worker, service and producer that uses the root.
+2. Copy the root and give each copy only one of the two directories. Compare
+   `wharfie status` and `wharfie list` on the copies.
+3. Move the other directory's `app-<app-id>.*` and `state-<app-id>.*` files out
+   of the original root. Keep them until you are sure. Never merge two stores.
 
 ## Choose how to run work
 
@@ -204,22 +227,149 @@ If your app [declares settings](rust-applications.md#declare-activity-settings),
 run `"$app" wharfie doctor` in the environment you intend to use for the
 worker. `missing-environment` (exit 2) lists absent, empty or non-UTF-8
 settings by name in `checks.missingEnvironment`, even before a store exists.
+An `optional` setting is listed only if it is set to such a value.
 This checks the calling process, not another process's environment.
 Workers and foreground runs check settings before taking ownership.
 
-`service unit` and `service launch-agent` copy the current `pass` values
-into the generated file. Set them before generating it, use printable text
-without control characters and regenerate when they change. Both commands
-list required `secret` names on stderr. Supply those separately to the
+To check the settings alone, for example from the launcher of an MCP client:
+
+```sh
+"$app" wharfie doctor --environment-only --json
+```
+
+This needs no `WHARFIE_DATA_ROOT` and ignores one that is set. It opens and
+creates no store and starts no worker or activity. It exits 0 or 2 like
+`doctor` and reports names, never values, in `checks.missingEnvironment`.
+
+`service unit`, `service launch-agent` and `service install` copy the current
+`pass` values, and each `optional` value that is set, into the generated file.
+Set them before generating it, use printable text without control characters
+and regenerate when they change. If you regenerate or reinstall with an
+`optional` setting unset, the service loses it. All three commands list
+required `secret` names on stderr. Supply those separately to the
 worker, for example with a private systemd `EnvironmentFile` in an override
 or a supervisor that retrieves the secrets before starting `service run`.
 A login job doesn't inherit exports from your terminal.
 
+## Install external tools and sign in
+
+If your app [declares tools](rust-applications.md#run-a-pinned-external-tool),
+prepare them as the service user, with the worker's `WHARFIE_DATA_ROOT`:
+
+```sh
+"$app" wharfie tools install
+"$app" wharfie tools login example
+"$app" wharfie doctor
+```
+
+**Install** downloads each pinned file with `/usr/bin/curl`, which must exist.
+It passes on `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (or their lowercase forms),
+`CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, and ignores `.curlrc`.
+A file gets its final name only after its SHA-256 and format match, so an
+interrupted or failed download leaves nothing to run. Repeat the command after
+a failure. An installed version is checked again, not downloaded.
+
+**Login** runs the vendor's own sign-in in your terminal and returns its exit
+status. Wharfie doesn't see what you type. The tool gets its private `HOME`, a
+`PATH` of system directories and `TERM`, but nothing else from your shell. If it
+can't open a browser, open the address that it prints.
+
+**Doctor** checks each file, then runs its `check` command for at most 15
+seconds with the same `HOME` and `PATH` that activities use. It discards the
+command's output and lists only `name`, `version` and `status` in
+`checks.tools`. Any status except `ready` and `installed` adds the issue
+`tool-not-ready`:
+
+| Status                 | What to do                                                 |
+| ---------------------- | ---------------------------------------------------------- |
+| `ready`                | Nothing. The check succeeded                               |
+| `installed`            | Nothing. The tool declares no check                        |
+| `not-installed`        | Run `tools install`                                        |
+| `check-failed`         | Run `tools login NAME`                                     |
+| `check-timed-out`      | Check the network, then the tool                           |
+| `invalid`              | Run `tools install` to see which file or directory changed |
+| `unsupported-platform` | Use a build that declares a source for this machine        |
+
+Workers and foreground runs refuse to start without the pinned files, but don't
+run `check`. A worker verifies them again before each activity. If a tool
+updates itself, new activities pause and their runs stay `READY`: turn off its
+automatic updates. Wharfie never replaces an unexpected file. After inspecting
+it, stop the worker, remove that version's directory and install again.
+
+Files are in `$WHARFIE_DATA_ROOT/wharfie/tools/<app-id>/<name>/`
+(`rust-demo/tools/` for legacy stores), in
+`versions/<version>/<name>` and `home/`. These directories are mode `0700`, and
+links in their place are refused. One home serves every version, so an upgrade
+keeps the login. Run `tools install` with the next executable **before** a
+[handoff](#upgrade-or-roll-back) or `service install`. Old versions stay for
+rollback until you remove them.
+
+Wharfie never opens files in `home/`, and [backups](#back-up-and-restore-one-application)
+exclude them. After a restore, install and sign in again. To forget a login,
+sign out with the vendor, stop the worker and remove `home/`, then run
+`tools install` to create an empty one. The home is private from other users,
+not from the app itself or your other programs. A tool that uses the system
+keychain instead of `HOME` isn't isolated, and a service may not reach that
+login.
+
 ## Install a Linux service
+
+As the user who will own the service, not root, set `WHARFIE_DATA_ROOT` to an
+existing private directory (mode `0700`) and run the executable:
+
+```sh
+"$app" wharfie service install
+```
+
+This needs systemd with a user manager and changes nothing system-wide. It
+writes, enables and starts `~/.config/systemd/user/io.wharfie.<app-id>.service`
+and keeps private, revision-named executables under
+`~/.local/share/wharfie/io.wharfie.<app-id>/`. `XDG_CONFIG_HOME` and
+`XDG_DATA_HOME` don't move either. These directories must be yours and not
+writable by your group or others (`chmod go-w`).
+
+Upgrade, roll back, approve schedule resets, change settings, recover from an
+interruption and uninstall [as on macOS](#run-at-login-on-macos), with this
+unit in place of the LaunchAgent. v0.0.19 and older builds can't install
+themselves on Linux. To go back to one, uninstall the service and then use the
+[manual rollback procedure](#upgrade-or-roll-back).
+
+- **No user manager:** log in directly, for example with SSH, and not with
+  `su` or `sudo`. Without systemd, run `service run` under your own supervisor.
+- **Lingering:** the installer warns if it's off. The service then stops after
+  your last logout and doesn't start at boot. Run `loginctl enable-linger`,
+  which can need an administrator. The installer never does that for you.
+- **Login schedules:** a revision with `runAtLogin` is refused before anything
+  changes. Its worker can only run on macOS.
+- **Errors:** use `systemctl --user status io.wharfie.<app-id>.service` and
+  `journalctl --user -u io.wharfie.<app-id>.service`.
+
+Supply secrets in an override, which applies to every revision and stays after
+an uninstall. For the app ID `steady-file-rs` and a private (`0600`) file with
+`NAME=value` lines:
+
+```sh
+unit=io.wharfie.steady-file-rs.service
+mkdir -p "$HOME/.config/systemd/user/$unit.d"
+printf '[Service]\nEnvironmentFile=%s\n' "$HOME/.config/steady-file.env" \
+  > "$HOME/.config/systemd/user/$unit.d/secrets.conf"
+```
+
+On an installed service, apply a change with `systemctl --user daemon-reload`
+and `systemctl --user restart "$unit"`. The installer refuses an override that
+replaces `ExecStart`.
+
+**Existing manual unit.** An unedited generated unit with the name above can be
+adopted with `--adopt "$app"`, as on macOS. For any other name, run
+`systemctl --user disable --now NAME` and delete its file. Then run
+`service install` from the selected executable before you upgrade.
+
+### Generate and manage the unit yourself
 
 With a systemd user manager, place the executable at its permanent absolute
 path before generating the unit. The unit pins the executable revision and
-data root. Use a unique unit name for each installation.
+data root. Use a unique unit name for each installation. The installer can
+only adopt `io.wharfie.<app-id>.service` later.
 
 ```sh
 mkdir -p "$HOME/.config/systemd/user"
@@ -260,8 +410,9 @@ after an upgrade, `previousExecutable`. The installer keeps private,
 revision-named copies under `~/Library/Application Support/Wharfie/io.wharfie.<app-id>/`.
 You can now rebuild the original. Keep the installed files and the root
 stable. Set [activity settings](#configure-activity-settings) for each install:
-`pass` values are written to the plist and private installer receipt. Set
-secrets separately for the login worker and for your terminal's health check.
+`pass` values and the `optional` values that are set are written to the plist
+and private installer receipt. Set secrets separately for the login worker and
+for your terminal's health check.
 The installer never copies secrets into either file.
 
 **Upgrade or roll back.** Run `service install` from the new build, or from
@@ -283,10 +434,11 @@ same install with the same settings and options. Omit `--adopt` and
 
 For a revision change, the installer pauses admission, lets the current
 worker finish queued work, unloads the job and waits for `readyForHandoff`.
-It refuses a manual owner, an operator's pause, uncertain work or
-outstanding scheduled runtime jobs.
+It refuses a manual owner, an operator's pause, uncertain work or a
+[runtime job that can't go on](#runtime-jobs-across-revisions) in the new
+build. The other recurring jobs keep their due times and history.
 Check `wharfie admission status` for blockers, including
-`quiescence.scheduledJobs` on builds with runtime jobs. If work doesn't drain in
+`quiescence.jobBlockers` for runtime jobs. If work doesn't drain in
 30 seconds, the installer resumes its own pause without stopping the worker.
 Don't run other service or admission commands during the change.
 
@@ -378,7 +530,46 @@ transaction the worker records `RETIRED_UNKNOWN` with request ID
 `automatic-read-only-job-retry` and enqueues the next attempt. The old
 result is never inferred. A cancelled attempt, an interruption with no
 budget left or a run with managed effects gets no automatic recovery.
-Resolve remaining uncertainty as below.
+For a repeatable writer, the request ID is `automatic-repeatable-writer-job-retry`.
+The worker confirms the previous attempt has stopped and transfers the
+writer group to the next attempt in the same transaction. Resolve remaining
+uncertainty as below.
+
+With a `timeout`, `lastRun.deadlineUnixMs` shows when the claimed attempt has
+to end. One that stopped in time is `FAILED` with `terminalType`
+`deadline-exceeded`, and one that had to be killed is `UNCERTAIN`.
+
+Every `generation` of a key is listed. Those after the first have an ID that
+ends in `.2`, `.3` and so on, and `remove-job` affects only the one you name.
+
+### Runtime jobs across revisions
+
+A handoff, including `service install`, carries on each recurring read that
+is between two attempts, including one waiting for a retry. It keeps its due
+time, occurrence count and runs. Anything that fell due during the switch runs
+once when the next worker starts. Its earlier runs keep the revision that ran
+them. `carriedJobs` in the receipt counts these jobs.
+
+`admission status` of the **candidate** checks each scheduled job against its
+own activities, as do its `status` and `doctor`. `quiescence.scheduledJobs`
+counts them all, and `blockedJobs` those that stop the handoff. `jobBlockers`
+gives the ID and the reason for up to 20:
+
+| Blocker                                               | What to do                                             |
+| ----------------------------------------------------- | ------------------------------------------------------ |
+| A one-shot job is pending or waits for a retry        | Let it finish **before** you pause, or `remove-job`    |
+| A recurring writer is scheduled                       | Remove it and explicitly replace it after handoff      |
+| The candidate has no such durable, read-only activity | `remove-job`, or build a candidate that still has it   |
+| The outcome of the last attempt is unknown            | `admission resume` to let a worker retry, or settle it |
+
+Use the executable of the selected revision for `remove-job`. See how to
+[settle unknown outcomes](#protect-writers-and-settle-unknown-outcomes). A job
+that is running isn't listed: its open run blocks the handoff until it ends.
+
+Executables up to 0.0.19 can't carry jobs. Before you roll back to one, remove
+every scheduled job with the current executable. They also can't read a store
+in which any job, even a removed one, ever had a `timeout` or recurring
+writer policy.
 
 ## Prune old runs
 
@@ -415,7 +606,7 @@ and recorded transcripts are deleted. SQLite reuses space; the file need
 not shrink. This isn't secure erasure.
 
 Normal commits already remove loose transcripts. Prune checks only matching
-native `.frames` files in the private `rust-demo/attempts` directory. Keep
+native `.frames` files in the private `attempts` directory of the store. Keep
 that directory stable. It never cleans arbitrary evidence paths or scratch
 files. A busy or unverifiable copy stops the operation. If interrupted,
 retry: duplicate files may already be gone, but the ledger keeps the run
@@ -434,24 +625,25 @@ Upgrading and rolling back use the same operation, with the roles reversed.
    "$app" wharfie admission pause --if-version VERSION
    ```
 
-2. Pause also freezes due job admissions. Check `wharfie jobs` and remove
-   any schedules and pending retries with `remove-job` before handoff.
-   `quiescence.scheduledJobs` must be zero. Jobs are revision-bound; use
-   new keys for jobs in the next revision. A stopped backup retains job
-   definitions, inputs, due times and progress.
+2. Pause also freezes due job admissions. Compatible recurring reads go on in
+   the next revision. Check other jobs with
+   [`quiescence.jobBlockers`](#runtime-jobs-across-revisions). A stopped
+   backup retains job definitions, inputs, due times and progress.
 
    Leave the worker running until `admission status` shows
    `quiescence.runsQuiescent: true`. Pause blocks new submissions, not
    existing work. Deliver pending signals, let timers fire and resolve
    uncertainty before switching. If you abandon the update, use the current
    binary's `admission resume --if-version PAUSED_VERSION`.
+
 3. Stop the service. Check `admission status` again. Require `PAUSED`,
    `quiescence.readyForHandoff: true` and the expected `pausedRevisionId`.
    Use the **new** `version` from the pause, not the one you started with.
    Make a backup before switching.
 4. With the **candidate** binary for the same app ID, run
    `"$next" wharfie admission status`. Check `scheduleError` and review
-   `resetSchedules`. Missing progress blocks handoff and resume; check the
+   `resetSchedules` and `quiescence.jobBlockers`. Only the candidate knows
+   which jobs it can run. Missing progress blocks handoff and resume; check the
    selected revision and recover the original store before proceeding.
    Compare the two binaries' `trigger-status` time zone data as well.
 
@@ -492,14 +684,16 @@ This changes the revision. Declare the files before deployment or use the
 [handoff procedure](#upgrade-or-roll-back). The app must create and use those
 databases under `WHARFIE_DATA_ROOT`; the declaration neither creates them nor
 changes the activity environment. All declared files are required on export.
-Other files, the executable, service units and loose transcripts are excluded.
+Other files, the executable, service units, loose transcripts and
+[external tools](#install-external-tools-and-sign-in) with their logins are excluded.
 
 Use 1–16 distinct relative paths, each at most 240 ASCII characters and 16
 slash-separated components. Start each component with a letter or digit and
-use only letters, digits, `.`, `_` and `-`. `rust-demo/`, SQLite sidecar
-suffixes (`-wal`, `-shm`, `-journal`), case aliases and file/directory
-collisions are reserved. Use single-link regular files on the root's local
-filesystem, with no symlinks, including directories and SQLite sidecars.
+use only letters, digits, `.`, `_` and `-`. `wharfie/`, `rust-demo/`, SQLite
+sidecar suffixes (`-wal`, `-shm`, `-journal`), case aliases and file/directory
+collisions are reserved. If an app already declares a path under `wharfie/`,
+move that database before rebuilding with a newer resident.
+Use single-link regular files on the root's local filesystem, with no symlinks, including directories and SQLite sidecars.
 Keep the root, backup directory and their ancestors private and stable.
 
 Stop all producers, the worker **and other database writers**. The authority
@@ -564,6 +758,26 @@ waits survive. An attempt that started without a committed outcome becomes
 `UNCERTAIN`. Starting another worker does not retry it unless it is an
 [explicitly retryable runtime job](#operate-runtime-jobs).
 
+These commands can execute work, so they need every
+[activity setting](#configure-activity-settings) before they take over. To
+settle a crashed attempt without the app's settings or secrets, append
+`--recovery-only`:
+
+```sh
+"$app" wharfie resume --name NAME --takeover EPOCH --recovery-only
+"$app" wharfie worker --takeover EPOCH --recovery-only
+```
+
+Use the first for a foreground run and the second for a worker or service.
+Each needs the same executable revision and the current epoch, and at least
+one `STARTED` attempt. It fences the old coordinator, marks its started
+attempts `UNCERTAIN` and leaves the store `IDLE`. It launches nothing and
+leaves queued work, timers and signal waits as they were. It exits 0 once that
+is recorded. If a check fails, nothing changes. It also refuses a worker that
+is still running. A foreground run has no such check, so confirm that its
+process is gone. Then [settle the attempt](#protect-writers-and-settle-unknown-outcomes).
+Continuing the queue still takes a worker with valid settings.
+
 ## Protect writers and settle unknown outcomes
 
 To serialize writes, declare `uncertainty` on **every** activity in the
@@ -576,7 +790,8 @@ while readers and other groups can run. `inspect` shows `writerGroup` and
 Stop the worker and confirm that the original attempt and helpers have stopped.
 Check the external system before making a decision. If a complete transcript
 exists, match the attempt ID from `inspect` to its private `.frames` file
-in `$WHARFIE_DATA_ROOT/rust-demo/attempts/`:
+in `$WHARFIE_DATA_ROOT/wharfie/attempts/` (or `rust-demo/attempts/` for a
+[store from an earlier build](#stores-from-earlier-builds)):
 
 ```sh
 "$app" wharfie reconcile --name NAME --reconciliation-id review-1 \

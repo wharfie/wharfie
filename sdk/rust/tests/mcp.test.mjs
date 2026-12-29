@@ -15,6 +15,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { program, scratch } from './host.mjs';
 
 const command = program('examples/mcp-greetings');
+const instructions =
+  'Use hello for a greeting now.\nUse queue-hello for one that must outlive this session.';
 
 test('the Node-free resident serves only declared tools and commits work before replying', async (t) => {
   const cwd = scratch(t);
@@ -46,10 +48,11 @@ test('the Node-free resident serves only declared tools and commits work before 
     assert.equal(info.name, 'mcp-greetings');
     assert.match(info.version, /^wrv1_/);
     assert.deepEqual(client.getServerCapabilities(), { tools: {} });
+    assert.equal(client.getInstructions(), instructions);
     const { tools } = await client.listTools();
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      ['counted-hello', 'hello', 'queue-hello'],
+      ['counted-hello', 'find_greeting', 'hello', 'queue-hello'],
     );
     assert.deepEqual(Object.keys(tools[0]).sort(), [
       'description',
@@ -57,7 +60,7 @@ test('the Node-free resident serves only declared tools and commits work before 
       'name',
     ]);
     assert.deepEqual(tools[0].inputSchema.required, ['name']);
-    assert.deepEqual(tools[0].inputSchema, tools[1].inputSchema);
+    assert.deepEqual(tools[0].inputSchema, tools[2].inputSchema);
     for (const name of ['greet', 'save-greeting', 'logs', 'constructor']) {
       await assert.rejects(call(name, {}), { code: -32602 });
     }
@@ -159,7 +162,7 @@ test('the Node-free resident serves only declared tools and commits work before 
     // Keep admission blocked even on a fast machine. The second ping is a
     // barrier: the server must have processed the cancellation before unlock.
     const db = new DatabaseSync(
-      join(env.WHARFIE_DATA_ROOT, 'rust-demo', 'app-mcp-greetings.sqlite3'),
+      join(env.WHARFIE_DATA_ROOT, 'wharfie', 'app-mcp-greetings.sqlite3'),
     );
     try {
       const selected = db
@@ -240,21 +243,80 @@ const capabilitiesKey = 'io.modelcontextprotocol/clientCapabilities';
 const infoKey = 'io.modelcontextprotocol/serverInfo';
 const meta = { [versionKey]: version, [capabilitiesKey]: {} };
 
-test('a 2026-07-28-only SDK client discovers and calls the Rust tools', async (t) => {
+/**
+ * @param {import('node:test').TestContext} t - Owns the server's directory.
+ * @param {object} [options] - SDK client options.
+ * @returns {Promise<Client>} A connected client.
+ */
+async function connect(t, options) {
   const cwd = scratch(t);
-  const client = new Client(
-    { name: 'wharfie-tests', version: '1' },
-    { versionNegotiation: { mode: { pin: version } } },
+  const client = new Client({ name: 'wharfie-tests', version: '1' }, options);
+  await client.connect(
+    new StdioClientTransport({
+      command,
+      args: ['wharfie', 'mcp'],
+      cwd,
+      env: { PATH: '', HOME: cwd },
+    }),
   );
+  return client;
+}
+
+const modern = { versionNegotiation: { mode: { pin: version } } };
+
+for (const [era, options] of [
+  ['legacy', undefined],
+  ['modern', modern],
+]) {
+  test(`a ${era} SDK client sees the public description, bursts and failures`, async (t) => {
+    const client = await connect(t, options);
+    try {
+      assert.equal(client.getProtocolEra(), era);
+      assert.equal(client.getInstructions(), instructions);
+      const { tools } = await client.listTools();
+      const hello = tools.find((tool) => tool.name === 'hello');
+      assert.equal(hello.title, 'Say hello');
+      assert.deepEqual(hello.annotations, {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+      const find = (language) =>
+        client.callTool({ name: 'find_greeting', arguments: { language } });
+      assert.deepEqual((await find('fr')).structuredContent, {
+        greeting: 'Bonjour',
+      });
+      const failure = await find('de\n');
+      assert.equal(failure.isError, true);
+      assert.equal(failure.structuredContent, undefined);
+      assert.deepEqual(failure.content, [
+        { type: 'text', text: 'No greeting for "de\\n". Try en or fr.' },
+      ]);
+
+      // More calls than slots, from both isolated and in-process tools.
+      const replies = await Promise.all(
+        Array.from({ length: 30 }, (_, i) =>
+          client.callTool({
+            name: i % 3 ? 'counted-hello' : 'hello',
+            arguments: { name: `Caller ${i}`, delayMs: 50 },
+          }),
+        ),
+      );
+      for (const [i, reply] of replies.entries()) {
+        const { message, otherActive = 0 } = reply.structuredContent;
+        assert.equal(message, `Hello, Caller ${i}!`);
+        assert.ok(otherActive < 8);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+}
+
+test('a 2026-07-28-only SDK client discovers and calls the Rust tools', async (t) => {
+  const client = await connect(t, modern);
   try {
-    await client.connect(
-      new StdioClientTransport({
-        command,
-        args: ['wharfie', 'mcp'],
-        cwd,
-        env: { PATH: '', HOME: cwd },
-      }),
-    );
     assert.equal(client.getProtocolEra(), 'modern');
     assert.equal(client.getServerVersion().name, 'mcp-greetings');
     assert.deepEqual(client.getServerCapabilities(), { tools: {} });
@@ -380,7 +442,7 @@ test('only the opted-in handler shares state across calls and protocol versions'
   assert.deepEqual(await fresh.closed, [0, null]);
 });
 
-test('shared and isolated calls compete for eight slots and observe cancellation and EOF', async (t) => {
+test('shared and isolated calls queue for eight slots and observe cancellation and EOF', async (t) => {
   const { child, closed, lines, read, send, initialize, waitForAttempts, tmp } =
     stdio(t);
   const name = 'counted-hello';
@@ -393,11 +455,7 @@ test('shared and isolated calls compete for eight slots and observe cancellation
       send('tools/call', ++id, { name, arguments: { name: 'Ada' } });
       const reply = await read();
       assert.equal(reply.id, id);
-      if (reply.error) {
-        assert.equal(reply.error.code, -32000);
-      } else if (reply.result.structuredContent.otherActive === count) {
-        return;
-      }
+      if (reply.result.structuredContent.otherActive === count) return;
       assert.ok(Date.now() < end);
       await delay(25);
     }
@@ -409,13 +467,21 @@ test('shared and isolated calls compete for eight slots and observe cancellation
   send('tools/call', 2, slow);
   await waitForAttempts(1);
   for (let i = 3; i <= 8; i++) send('tools/call', i, waiting);
+  // The ninth call waits, without a process, while the server stays responsive.
   send('tools/call', 9, { name: 'hello', arguments: { name: 'Ada' } });
-  const busy = await read();
-  assert.equal(busy.id, 9);
-  assert.equal(busy.error.code, -32000);
+  send('ping', 10);
+  assert.equal((await read()).id, 10);
+  assert.equal(readdirSync(tmp).length, 1);
+  send('tools/call', 9, { name, arguments: { name: 'Ada' } });
+  assert.equal((await read()).error.code, -32600);
   send('notifications/cancelled', undefined, { requestId: '2' });
+  const queued = await read();
+  assert.equal(queued.id, 9);
+  assert.deepEqual(queued.result.structuredContent, { message: 'Hello, Ada!' });
   await waitForActive(6);
   assert.equal(readdirSync(tmp).length, 1);
+  // Leave calls in the queue. None of them may delay or outlive the server.
+  for (let i = 11; i <= 40; i++) send('tools/call', i, waiting);
   child.stdin.end();
   await once(child, 'exit', { signal: AbortSignal.timeout(5000) });
   assert.deepEqual(await closed, [0, null]);
@@ -481,7 +547,9 @@ test('each stateless request carries its own version and capabilities', async (t
     protocolVersion: '2025-11-25',
     capabilities: discovery.capabilities,
     serverInfo: info,
+    instructions,
   });
+  assert.equal(discovery.instructions, instructions);
   send('notifications/initialized', undefined, modern);
   assert.equal((await request('tools/list')).error.code, -32600);
   send('notifications/initialized');
@@ -634,7 +702,7 @@ for (const disconnect of [false, true]) {
     send('tools/call', 2, queue);
     const first = (await read()).result.structuredContent;
     const db = new DatabaseSync(
-      join(server.root, 'rust-demo', 'app-mcp-greetings.sqlite3'),
+      join(server.root, 'wharfie', 'app-mcp-greetings.sqlite3'),
     );
     t.after(() => db.close());
     const names = () =>

@@ -1,6 +1,6 @@
 //! Keep one ordered stream of replies. A full pipe must never hold up the
 //! message that cancels a call or tells us the client has gone away.
-use super::{MAX_CALLS, Message};
+use super::Message;
 use anyhow::{Result, ensure};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -19,20 +19,19 @@ use std::{
 };
 use wharfie_app::host::MAX_BYTES;
 
-// Allow a burst of large concurrent calls (ID, structured result and its
-// quoted text). Beyond that, fail the connection rather than block on space.
-const MAX_BACKLOG: usize = 4 * MAX_BYTES * (MAX_CALLS + 1);
+// The largest reply to a call: ID, structured result and its quoted text.
+const MAX_REPLY: usize = 4 * MAX_BYTES;
 
 // Only the server may read requests or write replies. Take close-on-exec
 // copies before starting threads: even a handler's children or stray println!
 // must not consume cancellations, inject replies or keep the pipes open.
-pub(super) fn take() -> io::Result<(Input, Output)> {
+pub(super) fn take(concurrency: usize) -> io::Result<(Input, Output)> {
     let stdin = io::stdin().as_fd().try_clone_to_owned()?;
     let stdout = io::stdout().as_fd().try_clone_to_owned()?;
     let null = File::options().read(true).write(true).open("/dev/null")?;
     dup2_stdin(&null)?;
     dup2_stdout(&null)?;
-    Ok((Input(stdin), Output::new(stdout)?))
+    Ok((Input(stdin), Output::new(stdout, concurrency)?))
 }
 
 // stdin and stdout can share an open file description (a terminal or a
@@ -56,17 +55,27 @@ pub(super) struct Output {
     stdout: OwnedFd,
     flags: OFlags,
     bytes: VecDeque<u8>,
+    max: usize,
 }
 
 impl Output {
-    fn new(stdout: OwnedFd) -> io::Result<Self> {
+    // Allow a large reply from every active call. Beyond that, fail the
+    // connection rather than block on space.
+    fn new(stdout: OwnedFd, concurrency: usize) -> io::Result<Self> {
         let flags = fcntl_getfl(&stdout)?;
         fcntl_setfl(&stdout, flags | OFlags::NONBLOCK)?;
         Ok(Self {
             stdout,
             flags,
             bytes: VecDeque::new(),
+            max: MAX_REPLY * (concurrency + 1),
         })
+    }
+
+    /// Whether one more call can start. If the client is this far behind on
+    /// reading, let calls wait in the queue instead of buffering their results.
+    pub fn has_room(&self) -> bool {
+        self.bytes.len() < MAX_REPLY
     }
 
     pub fn send(&mut self, id: &Value, mut reply: Value) -> Result<()> {
@@ -74,7 +83,7 @@ impl Output {
         reply["id"] = id.clone();
         let line = serde_json::to_vec(&reply)?;
         ensure!(
-            self.bytes.len() + line.len() < MAX_BACKLOG,
+            self.bytes.len() + line.len() < self.max,
             "MCP output backlog exceeded"
         );
         self.bytes.extend(line);
@@ -96,26 +105,31 @@ impl Output {
         }
     }
 
-    pub fn recv(&mut self, rx: &Receiver<Message>) -> Result<Message> {
+    /// Write while waiting for a message. If a call is only `waiting` for
+    /// room, return without a message as soon as there is some.
+    pub fn recv(&mut self, rx: &Receiver<Message>, waiting: bool) -> Result<Option<Message>> {
         let mut retry = Duration::from_millis(1);
         while !self.bytes.is_empty() {
             if self.write()? {
                 retry = Duration::from_millis(1);
+                if waiting && self.has_room() {
+                    return Ok(None);
+                }
                 if let Ok(message) = rx.try_recv() {
-                    return Ok(message);
+                    return Ok(Some(message));
                 }
             } else {
                 // Wait on *input*, so even a completely stalled client can
                 // interrupt the wait immediately with cancellation or EOF.
                 match rx.recv_timeout(retry) {
-                    Ok(message) => return Ok(message),
+                    Ok(message) => return Ok(Some(message)),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(e) => return Err(e.into()),
                 }
                 retry = (retry * 2).min(Duration::from_millis(50));
             }
         }
-        Ok(rx.recv()?)
+        Ok(Some(rx.recv()?))
     }
 
     // A client may close its input and still read an earlier reply. Give it

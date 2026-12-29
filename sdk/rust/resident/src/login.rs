@@ -8,6 +8,7 @@
 use crate::native::ids;
 use anyhow::{Context, Result, ensure};
 use std::{
+    ffi::OsStr,
     io::Read,
     process::{Command, ExitStatus, Stdio},
     sync::mpsc,
@@ -77,14 +78,14 @@ pub(crate) fn system_command(
     arguments: &[&str],
     limit: Duration,
 ) -> Option<(ExitStatus, String)> {
-    capture(
-        Command::new(program)
-            .args(arguments)
-            .env_clear()
-            .env("LC_ALL", "C")
-            .env("PATH", ""),
-        limit,
-    )
+    capture(clean(program).args(arguments), limit)
+}
+
+/// A program of the system that inherits no variable of the caller.
+pub(crate) fn clean(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().env("LC_ALL", "C").env("PATH", "");
+    command
 }
 
 pub(crate) fn capture(command: &mut Command, limit: Duration) -> Option<(ExitStatus, String)> {

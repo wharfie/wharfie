@@ -30,7 +30,7 @@ fn ended(transcript: &Path) -> Result<bool> {
 impl Sandbox {
     fn store(&self, kind: &str) -> Result<Connection> {
         Ok(Connection::open_with_flags(
-            self.path(&format!("rust-demo/{kind}-typed-workflows.sqlite3")),
+            self.path(&format!("wharfie/{kind}-typed-workflows.sqlite3")),
             OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?)
     }
@@ -95,7 +95,7 @@ fn a_new_control_store_cannot_adopt_unbound_receipts() -> Result<()> {
     original.warm()?;
     let other = Sandbox::new(TYPED)?;
     other.start("ready", "fixed", Value::Null)?;
-    let path = "rust-demo/state-typed-workflows.sqlite3";
+    let path = "wharfie/state-typed-workflows.sqlite3";
     fs::copy(original.path(path), other.path(path))?;
     other
         .save("submit", "foreign", json!([{"key":"new","value":1}]))
@@ -233,7 +233,7 @@ fn workflow_and_unopted_activities_fail_closed_without_creating_state_store() ->
     let plain: Value = serde_json::from_slice(&wf.stdout)?;
     assert_eq!(plain["status"], "FAILED");
     assert_eq!(plain["error"]["code"], "effect-handler-unavailable");
-    assert!(!app.path("rust-demo/state-typed-workflows.sqlite3").exists());
+    assert!(!app.path("wharfie/state-typed-workflows.sqlite3").exists());
 
     // Direct activity that did NOT opt in via activity_with_effects fails closed.
     let unopted = app
@@ -245,7 +245,7 @@ fn workflow_and_unopted_activities_fail_closed_without_creating_state_store() ->
     assert_eq!(unopted["status"], "FAILED");
     assert_eq!(unopted["error"]["code"], "effect-handler-unavailable");
     assert_eq!(unopted["effects"], json!([]));
-    assert!(!app.path("rust-demo/state-typed-workflows.sqlite3").exists());
+    assert!(!app.path("wharfie/state-typed-workflows.sqlite3").exists());
     Ok(())
 }
 
@@ -262,7 +262,7 @@ fn sdk_validation_limits_fail_cleanly_and_keep_earlier_writes_intact() -> Result
     assert_eq!(invalid["status"], "FAILED");
     assert_eq!(invalid["error"]["code"], "invalid-effect-request");
     assert_eq!(invalid["effects"], json!([]));
-    assert!(!app.path("rust-demo/state-typed-workflows.sqlite3").exists());
+    assert!(!app.path("wharfie/state-typed-workflows.sqlite3").exists());
 
     // Duplicate effect ID fails cleanly after the first write; second key is untouched.
     let dup = app
@@ -448,7 +448,7 @@ fn stopped_before_delivery_requires_explicit_negative_finalization() -> Result<(
 #[test]
 fn unavailable_or_damaged_destination_proof_stays_uncertain_until_restored() -> Result<()> {
     let app = interrupted_put(true)?;
-    let path = app.path("rust-demo/state-typed-workflows.sqlite3");
+    let path = app.path("wharfie/state-typed-workflows.sqlite3");
     let moved = path.with_extension("saved");
     fs::rename(&path, &moved)?;
     let blocked = app.recover_and_drain("test", "2", "3")?;

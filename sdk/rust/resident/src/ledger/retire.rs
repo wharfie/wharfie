@@ -44,31 +44,44 @@ impl Run {
     /// Only after the job scheduler revalidates the manifest, explicit retry
     /// budget and original attempt. Record an automatic decision, never a
     /// fabricated failure, completion or operator confirmation.
-    pub(super) fn retire_read_only_job(
+    pub(super) fn retire_repeatable_job(
         &mut self,
         db: &rusqlite::Connection,
         now: u64,
     ) -> Result<()> {
         let Some(Step::Activity {
             attempt_id,
-            writer_group: None,
+            writer_group,
             ..
         }) = self.step()
         else {
-            anyhow::bail!("expected a reader");
+            anyhow::bail!("expected an activity");
         };
         ensure!(
             self.manual() && self.effects.is_empty() && self.cancellation.is_none(),
             "cannot retry a cancelled or effectful attempt"
         );
+        let (request_id, effect_check_ref, reason) = if writer_group.is_none() {
+            (
+                "automatic-read-only-job-retry",
+                "explicit-read-only-no-managed-effects",
+                "Runtime job opted into repeating an interrupted read.",
+            )
+        } else {
+            (
+                "automatic-repeatable-writer-job-retry",
+                "explicit-repeatable-no-managed-effects",
+                "Runtime job opted into repeating an interrupted write.",
+            )
+        };
         let decision = Retirement {
             run_id: self.request.run_id.clone(),
             expected_version: self.seq,
             attempt_id: attempt_id.clone(),
             uncertainty_event_id: self.uncertainty_id().context("missing uncertainty ID")?,
-            request_id: "automatic-read-only-job-retry".into(),
-            effect_check_ref: "explicit-read-only-no-managed-effects".into(),
-            reason: "Runtime job opted into repeating an interrupted read.".into(),
+            request_id: request_id.into(),
+            effect_check_ref: effect_check_ref.into(),
+            reason: reason.into(),
         };
         append(
             db,
@@ -93,7 +106,7 @@ impl Run {
         ensure!(
             decision.run_id == self.request.run_id
                 && decision.expected_version == self.seq
-                && matches!(self.step(), Some(Step::Activity {attempt_id, ..}) if *attempt_id == decision.attempt_id)
+                && self.attempt_id().as_ref() == Some(&decision.attempt_id)
                 && self.uncertainty_id().as_ref() == Some(&decision.uncertainty_event_id),
             "retirement does not match this uncertain attempt; inspect again"
         );

@@ -1,4 +1,5 @@
 use crate::{
+    data_root,
     host::{Host, Runner, Start},
     ledger::{self, Event, Ledger, Phase, Resolution, Run, Session, Step},
     now_ms, scheduler, warning,
@@ -6,8 +7,7 @@ use crate::{
 use anyhow::{Context, Error, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    env,
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
     thread,
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie submit --name NAME --activity ID --input JSON
 <app> wharfie start --name NAME (-- [ARG...] | --workflow ID --input JSON)
 <app> wharfie worker [--concurrency N] [--takeover EPOCH]
+<app> wharfie worker --takeover EPOCH --recovery-only
 <app> wharfie service unit
 <app> wharfie service launch-agent
 <app> wharfie service install [--adopt OLD_EXECUTABLE] [--reset-schedule ID...]
@@ -41,19 +42,20 @@ pub(crate) const USAGE: &str = "\
 <app> wharfie list [--limit N] [--cursor TOKEN] [--status STATUS] [--revision REV] [--json]
 <app> wharfie prune --older-than 30d [--dry-run] [--json]
 <app> wharfie doctor [--require-worker] [--json]
+<app> wharfie doctor --environment-only [--json]
 <app> wharfie admission status [--json]
 <app> wharfie admission pause --if-version VERSION [--json]
 <app> wharfie admission resume --if-version VERSION [--json]
 <app> wharfie admission handoff --from-revision REV --if-version VERSION [--reset-schedule ID...] [--json]
 <app> wharfie backup --file PATH --confirm-stopped --confirm-sensitive-output [--json]
 <app> wharfie restore --file PATH --manifest-sha256 SHA256 --confirm-source-fenced [--json]
-<app> wharfie resume --name NAME --takeover EPOCH
+<app> wharfie resume --name NAME --takeover EPOCH [--recovery-only]
 <app> wharfie reconcile --name NAME --reconciliation-id ID --evidence-file PATH --confirm-runner-stopped
 <app> wharfie reconcile-effect --name NAME --effect-id ID --reconciliation-id ID --confirm-runner-stopped
 <app> wharfie retire-unknown --name NAME --decision-file PATH --confirm-runner-stopped --confirm-helpers-stopped --confirm-no-transcript
 
 With --result-only, run writes one JSON value to stdout on completion and nothing on failure.
-Set WHARFIE_DATA_ROOT to a private directory for durable commands.";
+Set WHARFIE_DATA_ROOT to a private directory for durable commands, unless this app has a default.";
 
 /// Own one foreground run until it stops.
 pub fn drive(db: &mut Ledger, session: &mut Session, runner: &dyn Runner) -> Result<()> {
@@ -184,13 +186,34 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
-    let root = PathBuf::from(env::var_os("WHARFIE_DATA_ROOT").context(USAGE)?);
-    ensure!(!root.as_os_str().is_empty(), "{USAGE}");
+    // The only check that needs no data root. Don't even look for one.
+    if let [cmd, options @ ..] = args
+        && cmd == "doctor"
+        && options.iter().any(|option| option == "--environment-only")
+    {
+        return crate::ops::check_environment(host, options);
+    }
+    ensure!(!args.is_empty(), "{USAGE}");
+    let root = data_root::resolve(|| host.default_data_root())?;
     ledger::identify(host.identity());
     if let Some(code) = crate::ops::try_dispatch(host, &root, args)? {
         return Ok(code);
     }
     match args {
+        // Never ask the host for a runner here. That would need settings, and
+        // nothing may run.
+        [cmd, takeover, epoch, only]
+            if cmd == "worker" && takeover == "--takeover" && only == "--recovery-only" =>
+        {
+            let expected = epoch.parse().context("invalid worker epoch")?;
+            let (epoch, runs) = Ledger::open(&root, false)?.recover(None, expected)?;
+            let names: Vec<_> = runs.iter().map(Run::name).collect();
+            println!(
+                "{}",
+                json!({"status":"IDLE", "epoch":epoch, "uncertain":names})
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
         [cmd, options @ ..] if cmd == "worker" => {
             scheduler::serve(host, &root, options, false)?;
             return Ok(ExitCode::SUCCESS);
@@ -342,6 +365,17 @@ fn dispatch(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
             db = Ledger::open(&root, true)?;
             db.start(name, request)?
         }
+        // As for a worker above: no runner, so no settings and no execution.
+        ("resume", [confirm, epoch, only])
+            if confirm == "--takeover" && only == "--recovery-only" =>
+        {
+            let expected = epoch.parse().context("expected an inspected epoch")?;
+            let (_, runs) = Ledger::open(&root, false)?.recover(Some(name), expected)?;
+            let [run] = runs.as_slice() else {
+                bail!("expected one foreground run");
+            };
+            return report(run, false);
+        }
         ("resume", [confirm, epoch]) if confirm == "--takeover" => {
             runner = host.runner(&root)?;
             db = Ledger::open(&root, false)?;
@@ -363,7 +397,6 @@ impl Run {
         let Some(Step::Activity {
             activity,
             invocation_id,
-            attempt_id,
             input,
             ..
         }) = self.step()
@@ -386,7 +419,7 @@ impl Run {
             "revisionId": request.revision_id,
             "activityId": activity,
             "invocationId": invocation_id,
-            "attemptId": attempt_id,
+            "attemptId": self.attempt_id(),
             "fencingToken": fence,
             "caller": {"metadata": request.caller_metadata()},
             "input": self.resolve(input)?,

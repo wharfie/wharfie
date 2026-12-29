@@ -145,7 +145,7 @@ if [[ "$(uname -s)" == Linux ]]; then
     exit 1
   fi
   grep -q 'runAtLogin requires a macOS GUI user session' "$root/refusal"
-  [[ ! -e "$root/rust-demo/app-count-words.sqlite3" ]]
+  [[ ! -e "$root/wharfie/app-count-words.sqlite3" ]]
 elif [[ "$domain" == gui/* ]]; then
   job="$root/io.wharfie.count-words.plist"
   target="$domain/io.wharfie.count-words"

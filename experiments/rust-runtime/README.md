@@ -166,7 +166,7 @@ evidence. While any of its processes is left, this only reports
 ```sh
 attempt_id=ID_FROM_INSPECT
 "$app" wharfie reconcile --name NAME --reconciliation-id report-1 \
-  --evidence-file "$WHARFIE_DATA_ROOT"/rust-demo/attempts/"$attempt_id"-*.frames \
+  --evidence-file "$WHARFIE_DATA_ROOT"/wharfie/attempts/"$attempt_id"-*.frames \
   --confirm-runner-stopped
 ```
 
@@ -407,7 +407,7 @@ rejection, can leave the activity `UNCERTAIN`.
 
 1. Rust checks the active attempt, fence, preceding logs, request and Wharfie
    destination ID. It commits `STARTED` for the effect with the exact request
-   and the identity of a separate `rust-demo/state-<id>.sqlite3` database.
+   and the identity of a separate `wharfie/state-<id>.sqlite3` database.
 2. Rust rechecks authority and event sequence under the control writer lock.
    The destination commits the immutable value, if absent, and a permanent
    receipt in its **own** transaction. An existing key is a successful
@@ -490,7 +490,7 @@ Repurposing the ID within that run is a conflict.
   It polls SQLite at most 200 ms apart while idle. Only physical attempts
   use worker threads.
 - [The ledger](../../sdk/rust/resident/src/ledger.rs) stores bound requests, events, authority, an indexed pending
-  queue and delivery receipts in `$WHARFIE_DATA_ROOT/rust-demo/app-<id>.sqlite3`.
+  queue and delivery receipts in `$WHARFIE_DATA_ROOT/wharfie/app-<id>.sqlite3`.
   A `BEGIN IMMEDIATE` transaction guards each claim or mutation. `STARTED`
   commits before an activity gets its input. Completion checks both the epoch and the run's event
   sequence. An old activity may finish after takeover but its coordinator

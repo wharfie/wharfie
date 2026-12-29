@@ -14,6 +14,11 @@ mcp = ["dep:getrandom", "dep:jsonschema", "dep:percent-encoding"]
 name = "mcp-greetings"
 required-features = ["mcp"]
 
+[[test]]
+name = "mcp_handlers"
+harness = false
+required-features = ["mcp"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

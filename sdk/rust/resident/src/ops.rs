@@ -1,13 +1,14 @@
 //! CLI dispatch for operational safety commands: `status`, `list`, `doctor`,
 //! `prune`, `admission`, `backup`, and `restore`.
 use crate::{
-    backup,
+    ToolHealth, backup,
     host::Host,
     ledger::{self, Ledger, ListQuery},
     now_ms,
     operator::USAGE,
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -38,7 +39,7 @@ pub(crate) fn try_dispatch(
             let [flag, id] = rest else { bail!("{USAGE}") };
             ensure!(flag == "--id", "{USAGE}");
             let status = Ledger::open(root, false)?
-                .remove_job_id(None, id)?
+                .remove_job_id(id)?
                 .context("unknown runtime job")?;
             println!("{}", serde_json::to_string(&status)?);
             Ok(Some(ExitCode::SUCCESS))
@@ -49,7 +50,7 @@ pub(crate) fn try_dispatch(
         }
         "status" => {
             parse_only_json_flag(rest)?;
-            let report = ledger::inspect::operator_status(root, &identity, now_ms()?)?;
+            let report = ledger::inspect::operator_status(root, &identity, Some(host), now_ms()?)?;
             println!("{report}");
             Ok(Some(ExitCode::SUCCESS))
         }
@@ -73,8 +74,24 @@ pub(crate) fn try_dispatch(
         "doctor" => {
             let require_worker = parse_doctor(rest)?;
             let health = host.health(root);
-            let (report, healthy) =
-                ledger::inspect::doctor(root, &identity, health, now_ms()?, require_worker)?;
+            let (mut report, mut healthy) = ledger::inspect::doctor(
+                root,
+                &identity,
+                Some(host),
+                health,
+                now_ms()?,
+                require_worker,
+            )?;
+            let tools = host.tools(root, true);
+            if !tools.iter().all(ToolHealth::ok) {
+                healthy = false;
+                report["healthy"] = json!(false);
+                let issues = report["issues"].as_array_mut();
+                issues
+                    .context("missing issues")?
+                    .push(json!("tool-not-ready"));
+            }
+            report["checks"]["tools"] = json!(tools);
             println!("{report}");
             Ok(Some(if healthy {
                 ExitCode::SUCCESS
@@ -83,7 +100,7 @@ pub(crate) fn try_dispatch(
             }))
         }
         "admission" => {
-            let receipt = dispatch_admission(host, root, &identity, rest)?;
+            let receipt = dispatch_admission(host, root, rest)?;
             println!("{receipt}");
             Ok(Some(ExitCode::SUCCESS))
         }
@@ -219,6 +236,42 @@ fn prune_requires_one_explicit_positive_age() {
     }
 }
 
+/// Check the environment of this process, and nothing else. The caller has not
+/// looked for a data root: a missing, foreign or damaged one can't matter.
+/// Report names only.
+pub(crate) fn check_environment(host: &dyn Host, args: &[String]) -> Result<ExitCode> {
+    let mut saw_only = false;
+    let mut saw_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--environment-only" if !saw_only => saw_only = true,
+            "--json" if !saw_json => saw_json = true,
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let identity = host.identity();
+    let missing = host.environment().missing();
+    let healthy = missing.is_empty();
+    println!(
+        "{}",
+        json!({
+            "schemaVersion": 1,
+            "kind": "wharfie.resident.environment",
+            "authority": "none",
+            "healthy": healthy,
+            "issues": if healthy { vec![] } else { vec!["missing-environment"] },
+            "appId": identity.app_id,
+            "revisionId": identity.revision_id,
+            "checks": {"missingEnvironment": missing},
+        })
+    );
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
 fn parse_doctor(args: &[String]) -> Result<bool> {
     let mut require_worker = false;
     let mut saw_json = false;
@@ -300,12 +353,7 @@ fn parse_handoff(args: &[String]) -> Result<(String, u64, Vec<String>)> {
     ))
 }
 
-fn dispatch_admission(
-    host: &dyn Host,
-    root: &Path,
-    identity: &crate::host::Identity,
-    args: &[String],
-) -> Result<serde_json::Value> {
+fn dispatch_admission(host: &dyn Host, root: &Path, args: &[String]) -> Result<serde_json::Value> {
     let Some((action, rest)) = args.split_first() else {
         bail!("{USAGE}");
     };
@@ -313,7 +361,7 @@ fn dispatch_admission(
         "status" => {
             parse_only_json_flag(rest)?;
             let schedules = host.triggers()?.schedules;
-            ledger::admission::admission_status(root, identity, &schedules, now_ms()?)
+            ledger::admission::host_status(root, host, &schedules, now_ms()?)
         }
         "pause" => {
             let version = parse_version_only(rest)?;
@@ -327,7 +375,7 @@ fn dispatch_admission(
             let (from_revision, version, reset) = parse_handoff(rest)?;
             let schedules = host.triggers()?.schedules;
             let mut ledger = Ledger::open_for_handoff(root)?;
-            ledger.handoff_revision(&from_revision, version, &schedules, &reset)
+            ledger.take_over(Some(host), &from_revision, version, &schedules, &reset)
         }
         _ => bail!("{USAGE}"),
     }

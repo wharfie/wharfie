@@ -1,0 +1,62 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "repeatable" },
+  "activities": {
+    "replace": {
+      "uncertainty": { "writerGroup": "catalog", "repeatable": true }
+    },
+    "append": { "uncertainty": { "writerGroup": "catalog" } },
+    "verify": { "uncertainty": "read-only", "direct": false }
+  },
+  "workflows": {
+    "publish": {
+      "steps": [
+        {
+          "id": "write",
+          "kind": "activity",
+          "activity": "replace",
+          "input": { "kind": "workflow-input" },
+          "retryInterrupted": { "attempts": 3, "backoffMs": 300 }
+        },
+        {
+          "id": "verify",
+          "kind": "activity",
+          "activity": "verify",
+          "input": { "kind": "step-output", "step": "write" },
+          "retryInterrupted": { "attempts": 2, "backoffMs": 300 }
+        }
+      ]
+    },
+    "publish-later": {
+      "steps": [
+        {
+          "id": "write",
+          "kind": "activity",
+          "activity": "replace",
+          "input": { "kind": "workflow-input" },
+          "retryInterrupted": { "attempts": 2, "backoffMs": 3600000 }
+        }
+      ]
+    },
+    "import": {
+      "steps": [
+        {
+          "id": "write",
+          "kind": "activity",
+          "activity": "append",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "daily": {
+      "cron": "0 0 * * *",
+      "workflow": "publish",
+      "input": { "name": "daily", "fates": ["hang"] },
+      "missed": "latest",
+      "overlap": "coalesce"
+    }
+  }
+}

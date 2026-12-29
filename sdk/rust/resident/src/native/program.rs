@@ -27,7 +27,7 @@ use wharfie_app::host::MODE;
 /// modification time, nobody can set that back.
 pub type FileId = (u64, u64, u64, i64, i64);
 
-fn file_id(meta: &fs::Metadata) -> FileId {
+pub fn file_id(meta: &fs::Metadata) -> FileId {
     let changed = (meta.ctime(), meta.ctime_nsec());
     (meta.dev(), meta.ino(), meta.len(), changed.0, changed.1)
 }
@@ -61,6 +61,10 @@ impl Program {
         } else {
             env::current_exe()?.canonicalize()?
         };
+        Self::at(path)
+    }
+
+    pub(super) fn at(path: PathBuf) -> Result<Self> {
         let (digest, seen) = read(&path)?;
         Ok(Self {
             path,
@@ -86,17 +90,24 @@ impl Program {
         Ok(now)
     }
 
-    /// Run this program in one of the SDK's roles.
-    pub fn role(&self, mode: &str) -> Command {
+    pub fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
         if let Some(name) = env::args_os().next() {
             command.arg0(name);
         }
+        command
+    }
+
+    /// Run this program in one of the SDK's roles.
+    pub fn role(&self, mode: &str) -> Command {
+        let mut command = self.command();
         command.env(MODE, mode);
         command
     }
 
-    /// Start one of those roles from a file that was just checked.
+    /// Start one of those roles from a file that was just checked. Another
+    /// file can run until this returns an error, so a child must wait for its
+    /// input before it does anything.
     pub fn spawn(&self, command: &mut Command, file: FileId) -> Result<Child> {
         let mut child = command.spawn().context("start this program again")?;
         // The same file before and after means that the child is that file.
@@ -249,12 +260,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("program");
         fs::write(&path, "original")?;
-        let (digest, seen) = read(&path)?;
-        let program = Program {
-            path: path.clone(),
-            digest,
-            seen: Mutex::new(seen),
-        };
+        let program = Program::at(path.clone())?;
         program.check()?;
 
         // Overwrite it in place, then hide that as well as anyone can. Linux

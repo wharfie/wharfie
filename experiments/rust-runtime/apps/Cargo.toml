@@ -16,5 +16,6 @@ wharfie-resident = { path = "../../../sdk/rust/resident" }
 [dev-dependencies]
 anyhow = "1"
 rustix = { version = "1", features = ["event", "process"] }
+sha2 = "0.10"
 tempfile = "3"
 wait-timeout = "0.2"

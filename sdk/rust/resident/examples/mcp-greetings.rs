@@ -1,4 +1,5 @@
-//! A Node-free CLI and three kinds of local MCP tool.
+//! A Node-free CLI and three kinds of local MCP tool. `find_greeting` also
+//! explains a failure to the client in its own words.
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -7,7 +8,7 @@ use std::{
     thread,
     time::Duration,
 };
-use wharfie_app::{ActivityError, App, Context, LogLevel};
+use wharfie_app::{ActivityError, App, Context, LogLevel, McpError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -60,6 +61,23 @@ fn greeting(
     Ok(json!({"message": format!("{greeting}, {}!", input.name)}))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    language: String,
+}
+
+fn find(input: Lookup) -> Result<Value, McpError> {
+    match input.language.as_str() {
+        "en" => Ok(json!({"greeting": "Hello"})),
+        "fr" => Ok(json!({"greeting": "Bonjour"})),
+        // The client sees exactly this text, so quote only its own input.
+        other => Err(McpError::public(format!(
+            "No greeting for {other:?}. Try en or fr."
+        ))),
+    }
+}
+
 fn main() -> ExitCode {
     // Keep only counts, never names, across calls to this server.
     let completed = AtomicUsize::new(0);
@@ -76,7 +94,8 @@ fn main() -> ExitCode {
             result["number"] = json!(completed.fetch_add(1, Ordering::Relaxed) + 1);
             result["otherActive"] = json!(others);
             Ok::<_, ActivityError>(result)
-        });
+        })
+        .mcp_tool_with_public_errors("find_greeting", |input, _| find(input));
     let schema = json!({
         "type": "object", "additionalProperties": false, "required": ["name"],
         "properties": {
@@ -94,8 +113,15 @@ fn main() -> ExitCode {
             "id": "greeting", "kind": "activity", "activity": "greet-durably",
             "input": {"kind": "workflow-input"}
         }]}},
-        "mcp": {"tools": {
+        "mcp": {
+            "instructions": "Use hello for a greeting now.\nUse queue-hello for one that must outlive this session.",
+            "tools": {
             "hello": {
+                "title": "Say hello",
+                "annotations": {
+                    "readOnlyHint": true, "destructiveHint": false,
+                    "idempotentHint": true, "openWorldHint": false
+                },
                 "description": "Return a greeting now.", "inputSchema": schema, "activity": "greet",
                 "publicErrors": {"invalid-name": "Please provide a name with non-space characters."},
                 "callerMetadata": ["com.example/locale"]
@@ -105,6 +131,13 @@ fn main() -> ExitCode {
                 "inProcess": true,
                 "publicErrors": {"invalid-name": "Please provide a name with non-space characters."},
                 "callerMetadata": ["com.example/locale"]
+            },
+            "find_greeting": {
+                "description": "Find the greeting for a language code.", "inProcess": true,
+                "inputSchema": {
+                    "type": "object", "additionalProperties": false, "required": ["language"],
+                    "properties": {"language": {"type": "string", "maxLength": 20}}
+                }
             },
             "queue-hello": {
                 "description": "Start a durable greeting.", "inputSchema": schema, "workflow": "save-greeting",

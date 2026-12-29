@@ -3,10 +3,13 @@
 use super::{
     Ledger, Phase, Run, Step,
     admission::{AdmissionSnapshot, AuthoritySnapshot, read_admission, read_authority},
-    check_schema_version, destination, load_for_app,
+    check_schema_version, destination,
+    jobs::{self, Successor},
+    layout::{ATTEMPTS, Layout},
+    load_for_app,
     triggers::handoff,
 };
-use crate::host::{HostHealth, Identity};
+use crate::host::{Host, HostHealth, Identity};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::Connection;
@@ -123,9 +126,9 @@ fn redacted_blocker(run: &Run) -> Value {
     });
     if let Some(step) = run.step() {
         match step {
-            Step::Activity { id, attempt_id, .. } => {
+            Step::Activity { id, .. } => {
                 item["step"] = json!(id);
-                item["attemptId"] = json!(attempt_id);
+                item["attemptId"] = json!(run.attempt_id());
             }
             Step::Timer { id, timer_id, .. } => {
                 item["step"] = json!(id);
@@ -141,6 +144,9 @@ fn redacted_blocker(run: &Run) -> Value {
             }
         }
     }
+    if let Some(at) = run.retry_at() {
+        item["retryAtUnixMs"] = json!(at);
+    }
     if run.has_unsettled_effect() {
         item["unsettledEffects"] = json!(true);
     }
@@ -150,7 +156,7 @@ fn redacted_blocker(run: &Run) -> Value {
 #[derive(Debug)]
 pub(crate) struct RunScan {
     pub total: usize,
-    pub scheduled_jobs: usize,
+    pub jobs: jobs::Scheduled,
     pub completed: usize,
     pub failed: usize,
     pub cancelled: usize,
@@ -181,16 +187,15 @@ impl RunScan {
 
     pub fn runs_quiescent(&self) -> bool {
         self.open_or_uncertain() == 0
-            && self.scheduled_jobs == 0
+            && self.jobs.blocked == 0
             && self.unsettled_effects == 0
             && self.unresolved_writers == 0
             && self.foreign_nonterminal == 0
     }
 
     pub fn work_json(&self) -> Value {
-        json!({
+        let mut report = json!({
             "total": self.total,
-            "scheduledJobs": self.scheduled_jobs,
             "completed": self.completed,
             "failed": self.failed,
             "cancelled": self.cancelled,
@@ -210,19 +215,20 @@ impl RunScan {
             "byRevision": self.by_revision,
             "blockers": self.blockers,
             "blockersTruncated": self.blockers_truncated,
-        })
+        });
+        self.jobs.report(&mut report);
+        report
     }
 
     pub fn quiescence_json(&self, authority: &AuthoritySnapshot, ready_for_handoff: bool) -> Value {
         let runs_quiescent = self.runs_quiescent();
         let authority_idle = authority.is_idle();
-        json!({
+        let mut report = json!({
             "quiescent": runs_quiescent && authority_idle,
             "authorityIdle": authority_idle,
             "runsQuiescent": runs_quiescent,
             "readyForHandoff": ready_for_handoff,
             "totalRuns": self.total,
-            "scheduledJobs": self.scheduled_jobs,
             "openOrUncertain": self.open_or_uncertain(),
             "nonterminal": self.nonterminal(),
             "uncertain": self.uncertain,
@@ -231,12 +237,14 @@ impl RunScan {
             "unresolvedWriterGroups": self.unresolved_writer_groups,
             "blockers": self.blockers,
             "blockersTruncated": self.blockers_truncated,
-        })
+        });
+        self.jobs.report(&mut report);
+        report
     }
 }
 
 /// Whether nothing in this store holds up another revision. That one may still
-/// have to name schedules.
+/// have to name schedules, and only its own executable can check the jobs.
 fn ready_for_handoff(
     admission: &AdmissionSnapshot,
     quiescent: bool,
@@ -292,8 +300,9 @@ pub(crate) fn scan_runs(
     app_id: &str,
     authority: &AuthoritySnapshot,
     now_ms: u64,
+    next: Successor<'_>,
 ) -> Result<RunScan> {
-    visit_runs(tx, app_id, authority, now_ms, |_| Ok(()))
+    visit_runs(tx, app_id, authority, now_ms, next, |_| Ok(()))
 }
 
 pub(super) fn visit_runs(
@@ -301,13 +310,14 @@ pub(super) fn visit_runs(
     app_id: &str,
     authority: &AuthoritySnapshot,
     now_ms: u64,
+    next: Successor<'_>,
     mut visit: impl FnMut(&Run) -> Result<()>,
 ) -> Result<RunScan> {
     let mut stmt = tx.prepare("SELECT name FROM runs ORDER BY name ASC")?;
     let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut scan = RunScan {
         total: 0,
-        scheduled_jobs: super::jobs::verify(tx, app_id)?,
+        jobs: jobs::verify(tx, app_id, next)?,
         completed: 0,
         failed: 0,
         cancelled: 0,
@@ -421,7 +431,8 @@ pub(crate) fn existing_database_path(root: &Path, app_id: &str) -> Result<Option
     } else {
         ensure!(root_meta.is_dir(), "WHARFIE_DATA_ROOT must be a directory");
     }
-    let dir = root.canonicalize()?.join("rust-demo");
+    let root = root.canonicalize()?;
+    let dir = Layout::find(&root, app_id)?.directory(&root);
     let dir_meta = match fs::symlink_metadata(&dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -430,10 +441,6 @@ pub(crate) fn existing_database_path(root: &Path, app_id: &str) -> Result<Option
     ensure!(
         !dir_meta.is_symlink() && dir_meta.is_dir(),
         "corrupt store directory in WHARFIE_DATA_ROOT"
-    );
-    ensure!(
-        !dir.join("control.sqlite3").try_exists()?,
-        "v1 experiment store: recover with its original binary or choose a new WHARFIE_DATA_ROOT"
     );
     let db_path = dir.join(format!("app-{app_id}.sqlite3"));
     let db_meta = match fs::symlink_metadata(&db_path) {
@@ -543,12 +550,11 @@ pub(crate) fn check_destination_status(
     Ok((status, true))
 }
 
-fn count_attempt_entries(root: &Path) -> (usize, usize) {
-    let Ok(canonical) = root.canonicalize() else {
-        return (0, 0);
-    };
-    let dir = canonical.join("rust-demo/attempts");
-    let Ok(entries) = fs::read_dir(dir) else {
+fn count_attempt_entries(control: &Connection) -> (usize, usize) {
+    let directory = control
+        .path()
+        .map(|path| Path::new(path).with_file_name(ATTEMPTS));
+    let Some(Ok(entries)) = directory.map(fs::read_dir) else {
         return (0, 0);
     };
     let mut transcripts = 0usize;
@@ -605,10 +611,10 @@ fn build_next_steps(
         }));
     }
     if admission.state == "PAUSED" {
-        if scan.scheduled_jobs > 0 {
+        if scan.jobs.blocked > 0 {
             steps.push(json!({
                 "code": "remove-runtime-jobs",
-                "message": "Remove scheduled runtime jobs before handoff.",
+                "message": "Resume to let pending runtime jobs finish, or remove them before handoff; see jobBlockers.",
                 "argv": ["jobs"],
             }));
         }
@@ -655,7 +661,12 @@ fn build_next_steps(
     steps
 }
 
-pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<Value> {
+pub fn operator_status(
+    root: &Path,
+    identity: &Identity,
+    host: Option<&dyn Host>,
+    now_ms: u64,
+) -> Result<Value> {
     let Some(mut ledger) = open_read_only_app_for(root, identity)? else {
         return Ok(json!({
             "schemaVersion": 1,
@@ -670,6 +681,9 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
             "work": {
                 "total": 0,
                 "scheduledJobs": 0,
+                "blockedJobs": 0,
+                "jobBlockers": [],
+                "jobBlockersTruncated": false,
                 "completed": 0,
                 "failed": 0,
                 "cancelled": 0,
@@ -706,7 +720,8 @@ pub fn operator_status(root: &Path, identity: &Identity, now_ms: u64) -> Result<
     let authority = read_authority(&tx)?;
     let managed_worker_epoch = read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
-    let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
+    let next = Successor::inspecting(&authority.revision, identity, host);
+    let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms, next)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
     let schedule_ok = handoff::progress(&tx, &identity.app_id, &authority.revision).is_ok();
     let runs_quiescent = scan.runs_quiescent();
@@ -769,6 +784,7 @@ pub(crate) fn verify_sqlite_integrity(db: &Connection) -> Result<()> {
 pub fn doctor(
     root: &Path,
     identity: &Identity,
+    host: Option<&dyn Host>,
     health: HostHealth,
     now_ms: u64,
     require_worker: bool,
@@ -807,6 +823,9 @@ pub fn doctor(
                 "work": {
                     "total": 0,
                     "scheduledJobs": 0,
+                    "blockedJobs": 0,
+                    "jobBlockers": [],
+                    "jobBlockersTruncated": false,
                     "completed": 0,
                     "failed": 0,
                     "cancelled": 0,
@@ -850,10 +869,11 @@ pub fn doctor(
     let authority = read_authority(&tx)?;
     let managed_worker_epoch = read_managed_worker(&tx, &authority)?;
     let admission = read_admission(&tx, &authority)?;
-    let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms)?;
+    let next = Successor::inspecting(&authority.revision, identity, host);
+    let scan = scan_runs(&tx, &identity.app_id, &authority, now_ms, next)?;
     let (destination_status, destination_bound) = check_destination_status(&tx, &identity.app_id)?;
     let schedule_ok = handoff::progress(&tx, &identity.app_id, &authority.revision).is_ok();
-    let (attempt_transcripts, attempt_other) = count_attempt_entries(root);
+    let (attempt_transcripts, attempt_other) = count_attempt_entries(&tx);
 
     if destination_status == "error" {
         issues.push("destination-error");

@@ -397,6 +397,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "steady-file-example",
  "tempfile",
  "wait-timeout",

@@ -1,6 +1,6 @@
 //! Application-owned databases. Only the executable supplies filesystem paths;
 //! archive paths are assertions about the ordered sections, never instructions.
-use super::{configure_writer, database_size, snapshot, sync_dir};
+use super::{Layout, configure_writer, database_size, snapshot, sync_dir};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
@@ -45,7 +45,9 @@ pub(crate) fn validate_paths(paths: &[String]) -> Result<()> {
         ensure!(
             path.len() <= 240
                 && folded.split('/').count() <= 16
-                && folded.split('/').next() != Some("rust-demo")
+                && !Layout::ALL
+                    .iter()
+                    .any(|store| folded.split('/').next() == Some(store.name()))
                 && folded.split('/').all(|part| {
                     part.as_bytes()
                         .first()

@@ -2,7 +2,9 @@
 //! changes in the transaction that also admits its run, and only while the
 //! epoch of this worker is RUNNING. So there is no selected but unstarted work
 //! that a crash, a drain or a takeover could lose or repeat.
-use super::{Ledger, Phase, Request, Run, admission, check_store, create, load_for_app, publish};
+use super::{
+    Ledger, Phase, Request, Run, admission, check_store, create, load_for_app, publish, retries,
+};
 use crate::{
     calendar::{Due, minute},
     native::ids,
@@ -66,7 +68,7 @@ const SCHEMA: &str = "
 /// use one first, that work would never start.
 pub(super) fn check_name(name: &str) -> Result<()> {
     ensure!(
-        !name.starts_with("wj1_"),
+        !super::jobs::is_run(name),
         "run names that begin with wj1_ are reserved for runtime jobs"
     );
     ensure!(
@@ -583,7 +585,8 @@ impl Ledger {
         let run_id = request.run_id.clone();
         if let Some(retained) = retained {
             // Replaying the exact request is safe even while paused.
-            let retained: Request = serde_json::from_str(&retained)?;
+            let mut retained: Request = serde_json::from_str(&retained)?;
+            retries::load(&tx, name, &mut retained)?;
             return Ok(if retained == request {
                 Delivered::Started(run_id)
             } else {
@@ -1535,7 +1538,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let refused = || Err(anyhow::anyhow!("no GUI login"));
         assert!(Worker::start_in(root.path(), &app, START, refused).is_err());
-        assert!(!root.path().join("rust-demo").exists());
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 //! Native commits normally unlink their own transcript. A crash between
 //! commit and unlink, or reconciliation, can leave a duplicate behind.
-use super::{ids, read_frames, transcript, transcript_name};
+use super::{ids, read_first_frame, read_frames, transcript, transcript_name};
 use crate::ledger::{Phase, Run, Step};
 use anyhow::{Context, Result, ensure};
 use rustix::{
@@ -8,6 +8,15 @@ use rustix::{
     io::Errno,
 };
 use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
+
+/// Which attempt of a run a transcript belongs to.
+pub(crate) struct Attempt {
+    pub step: usize,
+    /// Counted from one for each step.
+    pub generation: u32,
+    /// A later attempt at the same step took its place.
+    pub replaced: bool,
+}
 
 struct Transcript {
     name: String,
@@ -18,6 +27,7 @@ struct Transcript {
     run_id: String,
     revision: String,
     launch_failed: bool,
+    replaced: bool,
 }
 
 pub(crate) struct Transcripts {
@@ -49,7 +59,7 @@ impl Transcripts {
 
     // The directory can contain another app's files. Never glob, use a path
     // from a request or follow an operator-supplied reconciliation path.
-    pub fn check(&mut self, run: &Run, step: usize, epoch: i64, nonce: String) -> Result<()> {
+    pub fn check(&mut self, run: &Run, attempt: Attempt, epoch: i64, nonce: &str) -> Result<()> {
         let Some(dir) = &self.directory else {
             return Ok(());
         };
@@ -59,7 +69,7 @@ impl Transcripts {
             attempt_id,
             invocation_id,
             ..
-        }) = request.steps.get(step)
+        }) = request.steps.get(attempt.step)
         else {
             anyhow::bail!("missing recorded activity")
         };
@@ -80,6 +90,7 @@ impl Transcripts {
             request.run_id == run_id && *attempt_id == ids::attempt(&run_id, invocation_id),
             "attempt identity disagrees with its run"
         );
+        let attempt_id = ids::repeated_attempt(&run_id, invocation_id, attempt.generation);
         let fence = format!("{epoch}:{attempt_id}:{nonce}");
         let name = transcript_name(&fence);
         match statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
@@ -90,10 +101,11 @@ impl Transcripts {
             name,
             activity: activity.clone(),
             invocation_id: invocation_id.clone(),
-            attempt_id: attempt_id.clone(),
+            attempt_id,
             launch_failed: run.attempt_fence.as_ref() == Some(&fence)
                 && matches!(&run.phase, Phase::Failed { error }
                     if error["code"] == "activity-not-started" && error["name"] == "ActivityLaunchError"),
+            replaced: attempt.replaced,
             fence,
             run_id,
             revision: request.revision_id.clone(),
@@ -133,28 +145,37 @@ impl Transcript {
             "expected an operator-owned, single-link transcript"
         );
         flock(&file, FlockOperation::NonBlockingLockExclusive).context("attempt still in use")?;
-        let frames = read_frames(file.try_clone()?)?;
-        let (start, rest) = frames.split_first().context("empty transcript")?;
-        ensure!(
-            start["runId"] == self.run_id
-                && start["revisionId"] == self.revision
-                && start["activityId"] == self.activity
-                && start["invocationId"] == self.invocation_id
-                && start["attemptId"] == self.attempt_id
-                && start["fencingToken"] == self.fence,
-            "transcript belongs to another attempt"
-        );
-        // Waiting persists the start before sending it to the child. If
-        // delivery failed there is a committed failure but no child reply.
-        if self.launch_failed && rest.is_empty() {
-            ensure!(
-                start["protocol"] == "wharfie.activity"
-                    && start["protocolVersion"] == 1
-                    && start["type"] == "start",
-                "invalid start frame"
-            );
+        // An interruption can cut off any frame, even the first. The name has
+        // the nonce of that attempt, and nobody can settle it any more.
+        let frames = if self.replaced {
+            read_first_frame(file.try_clone()?)?.into_iter().collect()
         } else {
-            transcript::verify_evidence(start, rest)?;
+            read_frames(file.try_clone()?)?
+        };
+        if let Some((start, rest)) = frames.split_first() {
+            ensure!(
+                start["runId"] == self.run_id
+                    && start["revisionId"] == self.revision
+                    && start["activityId"] == self.activity
+                    && start["invocationId"] == self.invocation_id
+                    && start["attemptId"] == self.attempt_id
+                    && start["fencingToken"] == self.fence,
+                "transcript belongs to another attempt"
+            );
+            // Waiting persists the start before sending it to the child. If
+            // delivery failed there is a committed failure but no child reply.
+            if self.launch_failed && rest.is_empty() {
+                ensure!(
+                    start["protocol"] == "wharfie.activity"
+                        && start["protocolVersion"] == 1
+                        && start["type"] == "start",
+                    "invalid start frame"
+                );
+            } else if !self.replaced {
+                transcript::verify_evidence(start, rest)?;
+            }
+        } else {
+            ensure!(self.replaced, "empty transcript");
         }
         if !dry_run {
             let actual = fstat(&file)?;
@@ -175,9 +196,9 @@ impl Transcript {
 mod tests {
     use super::*;
     use crate::{
-        Identity,
-        ledger::{Event, Ledger, McpCaller, Resolution, identify},
-        native::{ATTEMPTS, manifest::Manifest, write_frame},
+        Host, Identity, Start,
+        ledger::{Event, Ledger, McpCaller, Resolution, Work, identify, retries::Repeat},
+        native::{attempts_directory, manifest::Manifest, write_frame},
     };
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::symlink, path::PathBuf};
@@ -222,7 +243,7 @@ mod tests {
         let app = app()?;
         let root = tempfile::tempdir()?;
         let mut db = Ledger::open(root.path(), true)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let mut session = db.start(
             "failed",
@@ -256,11 +277,91 @@ mod tests {
     }
 
     #[test]
+    fn prune_removes_what_is_left_of_a_replaced_attempt() -> Result<()> {
+        let step = json!({
+            "id":"only", "kind":"activity", "activity":"read", "input":{"kind":"workflow-input"},
+            "retryInterrupted":{"attempts":4, "backoffMs":1}
+        });
+        let manifest = json!({
+            "kind":"wharfie.native-app", "schemaVersion":1, "app":{"id":"effects"},
+            "activities":{"read":{"uncertainty":"read-only"}},
+            "workflows":{"work":{"steps":[step]}}
+        });
+        let host = super::super::Native::registered(
+            &manifest.to_string(),
+            ["read"].into_iter(),
+            std::iter::empty(),
+        )?;
+        let root = tempfile::tempdir()?;
+        let identity = host.identity();
+        let mut db = Ledger::open_with_identity(root.path(), true, identity, true)?;
+        let dir = attempts_directory(root.path(), host.manifest.app_id())?;
+        fs::create_dir(&dir)?;
+        let start = Start::Workflow("work".into(), json!("secret"));
+        db.enqueue("work", host.prepare("work", start)?)?;
+        let epoch = db.acquire_worker(None)?;
+        let Work::Attempt(mut session, mut frame) = db.next_work(epoch, true)? else {
+            anyhow::bail!("expected an attempt");
+        };
+        let mut files = Vec::new();
+        let mut now = crate::now_ms()?;
+        // Cut off before the start, inside a later frame and nowhere.
+        for cut in [0, 1, 2] {
+            let path = leftover(&dir, &frame)?;
+            let length = path.metadata()?.len();
+            let kept = [3, length - 1, length][cut];
+            File::options().write(true).open(&path)?.set_len(kept)?;
+            files.push(path);
+            db.abandon(&mut session, now)?;
+            now += 2000;
+            let claimed = db.repeat(&host, root.path(), epoch, now, true)?;
+            let Repeat::Claimed(next, start) = claimed else {
+                anyhow::bail!("expected a retry");
+            };
+            (session, frame) = (next, start);
+        }
+        // The attempt that counts still needs its whole transcript.
+        let last = leftover(&dir, &frame)?;
+        let length = last.metadata()?.len();
+        let done = Event::Completed {
+            result: json!("secret"),
+            logs: vec![],
+        };
+        db.commit(&mut session, done, now)?;
+        db.request_stop(epoch)?;
+        db.release_worker(epoch)?;
+        File::options()
+            .write(true)
+            .open(&last)?
+            .set_len(length - 1)?;
+        assert!(db.prune(u64::MAX, false).is_err());
+        leftover(&dir, &frame)?;
+        for path in &files {
+            File::create(path)?;
+        }
+        // Not even a replaced attempt accepts another one's transcript.
+        fs::copy(&last, &files[0])?;
+        assert!(db.prune(u64::MAX, false).is_err());
+        File::create(&files[0])?;
+        let locked = File::open(&files[0])?;
+        super::super::guard::share(&locked);
+        assert!(db.prune(u64::MAX, false).is_err());
+        drop(locked);
+        leftover(&dir, &frame)?;
+        assert_eq!(db.prune(u64::MAX, false)?["removed"], 1);
+        assert!(files.iter().chain([&last]).all(|path| !path.exists()));
+        let policies: usize =
+            db.0.query_row("SELECT count(*) FROM step_retries", [], |r| r.get(0))?;
+        assert_eq!(policies, 0);
+        Ok(())
+    }
+
+    #[test]
     fn prune_uses_the_original_fence_after_takeover_and_reconciliation() -> Result<()> {
         let app = app()?;
         let root = tempfile::tempdir()?;
         let mut db = Ledger::open(root.path(), true)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let mut session = db.start(
             "lost",
@@ -289,8 +390,8 @@ mod tests {
     fn prune_checks_every_attempt_and_retries_after_interrupted_cleanup() -> Result<()> {
         let app = app()?;
         let root = tempfile::tempdir()?;
-        let dir = root.path().join(ATTEMPTS);
         let mut db = Ledger::open(root.path(), true)?;
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let request = app.start_workflow("revision", "old", "two", json!("secret"))?;
         let mut session = db.start("old", request.clone())?;
@@ -368,7 +469,7 @@ mod tests {
         let frame = db.begin_attempt(&mut session, 1)?;
         assert!(db.prune(3, false).is_err());
         db.abandon(&mut session, 2)?;
-        let dir = root.path().join(ATTEMPTS);
+        let dir = attempts_directory(root.path(), "effects")?;
         fs::create_dir(&dir)?;
         let evidence = leftover(&dir, &frame)?;
         db.enqueue("ready", request("ready")?)?;
@@ -393,8 +494,12 @@ mod tests {
         mcp.mcp_caller = Some(McpCaller::new("tool", json!({"client":"secret"}))?);
         db.enqueue("mcp-call", mcp.clone())?;
         db.cancel("mcp-call", "stop")?;
+        let mut named = app.start_workflow("revision", "mcp-named", "two", Value::Null)?;
+        named.mcp_caller = Some(McpCaller::new("Tool_v2", json!({"client":"secret"}))?);
+        db.enqueue("mcp-named", named)?;
+        db.cancel("mcp-named", "stop-named")?;
         let report = db.prune(u64::MAX, false)?;
-        assert_eq!(report["byStatus"], json!({"FAILED":1, "CANCELLED":1}));
+        assert_eq!(report["byStatus"], json!({"FAILED":1, "CANCELLED":2}));
         assert_eq!(report["logs"], 1);
         assert!(!report.to_string().contains("secret"));
         assert!(evidence.exists());
@@ -420,9 +525,14 @@ mod tests {
         );
         assert!(db.cancel("mcp-call", "stop").is_err());
         assert!(db.enqueue("mcp-call", mcp).is_err());
-        for table in ["mcp_starts", "mcp_client_metadata", "cancellations"] {
+        for table in [
+            "mcp_starts",
+            "mcp_client_metadata",
+            "mcp_named_starts",
+            "cancellations",
+        ] {
             let count: usize = db.0.query_row(
-                &format!("SELECT count(*) FROM {table} WHERE name='mcp-call'"),
+                &format!("SELECT count(*) FROM {table} WHERE name IN ('mcp-call', 'mcp-named')"),
                 [],
                 |r| r.get(0),
             )?;
@@ -445,7 +555,7 @@ mod tests {
         for name in ["pruned_runs", "writers", "cancellations"] {
             assert!(!db.0.table_exists(Some("main"), name)?);
         }
-        assert!(!path.join(ATTEMPTS).exists());
+        assert!(!attempts_directory(&path, "effects")?.exists());
         Ok(())
     }
 }

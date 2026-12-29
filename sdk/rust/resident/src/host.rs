@@ -1,10 +1,11 @@
 use crate::{
+    ToolHealth,
     ledger::{Delivery, Event, Request},
     triggers::Triggers,
 };
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// An executable is exactly one revision of one application.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,11 +42,19 @@ pub trait Host {
         &crate::environment::EMPTY
     }
 
+    /// Where this application keeps its data if the operator doesn't set
+    /// `WHARFIE_DATA_ROOT`. It must be absolute. Without one, commands that
+    /// need a data root ask for the setting.
+    fn default_data_root(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// Bind a run name to its input, steps and durable identities.
     fn prepare(&self, name: &str, start: Start) -> Result<Request>;
 
-    /// Explicit permission to repeat a runtime job. Absence of a writer
-    /// group alone says nothing about whether an activity can write.
+    /// Explicit permission to repeat an activity as a runtime job, for a
+    /// reader or for a writer that declares it. Absence of a writer group
+    /// alone says nothing about whether an activity can write.
     fn repeatable_job(&self, _activity: &str) -> bool {
         false
     }
@@ -58,6 +67,19 @@ pub trait Host {
     /// operator, who has to confirm it anyway.
     fn running(&self, _root: &Path, _fence: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Proof that nothing of that attempt is running any more. Only this lets
+    /// a worker repeat a writer or a step without an operator, so a host that
+    /// can't tell must not claim it.
+    fn stopped(&self, _root: &Path, _fence: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// External tools of this revision, without creating anything in `root`.
+    /// With `check`, also run the status command that each one declares.
+    fn tools(&self, _root: &Path, _check: bool) -> Vec<ToolHealth> {
+        vec![]
     }
 
     /// What starts workflows while a worker owns the store.

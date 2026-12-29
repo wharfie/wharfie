@@ -154,6 +154,47 @@ This is a retention policy for new requests to that activity ID. It doesn't
 erase earlier history, control the handler's own writes or restrict what an
 operator can do. Command-line arguments can still appear in shell history.
 
+## Set defaults for your app
+
+`wharfie_resident::run` requires `WHARFIE_DATA_ROOT` and passes operator
+arguments on unchanged. Use `Resident` to give your app defaults of its own:
+
+```rust
+use std::env;
+use wharfie_resident::Resident;
+
+Resident::new(app, include_str!("app.json"))
+    .default_data_root(|| {
+        let home = env::home_dir().ok_or("no home directory")?;
+        Ok::<_, &str>(home.join(".local/share/count-words"))
+    })
+    .operator_args(|mut args| {
+        if matches!(&args[..], [run, name, _, end, ..]
+            if run == "run" && name == "--name" && end == "--")
+        {
+            args.insert(3, "--result-only".into());
+        }
+        args
+    })
+    .run()
+```
+
+- **`default_data_root`** applies whenever `WHARFIE_DATA_ROOT` is unset or
+  empty. A nonempty setting always wins. Return the same absolute path each
+  time. The operator, `Jobs::open()`, MCP workflow tools and generated or
+  installed services all follow this rule. The mapper gets the chosen root in
+  `WHARFIE_DATA_ROOT`. Activities don't: use `Jobs::for_activity(ctx)` there.
+  Durable commands create the root with mode `0700`; the `service` commands
+  need it to exist. An error from this function is printed with the name of
+  the setting.
+- **`operator_args`** gets the arguments after `<app> wharfie` and returns the
+  ones to use. This example makes `run --name NAME -- ARG...` print only the
+  result, as if `--result-only` had been typed. `--workflow` and `--activity`
+  runs keep their JSON summary. Wharfie checks what you return like any other
+  command line. The function also sees commands such as `service run`, so
+  return those unchanged. It isn't called for your CLI, mapper or activities.
+  Read a run's summary with `output --name NAME`.
+
 ## Write application state
 
 The Node-free resident can commit a value once per key in the application's
@@ -234,11 +275,12 @@ fn watch(first_due_ms: u64) -> Result<String, Box<dyn std::error::Error>> {
 }
 ```
 
-`Jobs::open()` uses `WHARFIE_DATA_ROOT`. In a durable **writer-group**
+`Jobs::open()` uses `WHARFIE_DATA_ROOT` or your
+[app's default](#set-defaults-for-your-app). In a durable **writer-group**
 activity, use `Jobs::for_activity(ctx)?` before changing directory. Each
 operation checks the live attempt fence, cancellation and deadline. A
 committed job survives a subsequent failure of its producer. Mapping,
-immediate MCP calls and read-only activities cannot submit jobs.
+supervised immediate MCP activities and read-only activities cannot submit jobs.
 
 - `put` binds an app-wide key (1–512 UTF-8 bytes) to the exact revision,
   activity, normalized JSON input and schedule. Repeat it to read current
@@ -246,20 +288,62 @@ immediate MCP calls and read-only activities cannot submit jobs.
   the same status. `jobs.remove("page:42")?` stops future work and requests
   cancellation of any active attempt. In the CLI, both return `None` for an
   unknown key or a missing store without creating one. An activity needs an
-  existing store to verify its fence. History and key bindings survive removal.
-  Choose a fresh key to start again.
+  existing store to verify its fence. History and key bindings survive removal,
+  so `put` fails for a removed key.
+- `jobs.replace("page:42", generation, job)?` starts a removed key over, with
+  the same definition or another one. Pass the `generation` from the removed
+  job's status. The new one gets the next generation, its own `id` and its own
+  run names. If you lose the reply, repeat the call: it returns the same
+  successor. It fails while an attempt of the removed job is still running or
+  `UNCERTAIN`.
 - The default is one execution as soon as a worker or service is available.
   `at` takes an absolute Unix time in milliseconds. `every` waits that many
   milliseconds after a completed or definitively failed occurrence, including
   its retries. Missed intervals do not build up.
 - `retry` sets the total attempts per occurrence (2–32) and fixed backoff
   after failure or interruption. Both backoff and interval must be positive
-  and at most 2⁵² ms. **Only explicitly read-only handlers without managed
-  writes may repeat.** The declaration is your promise that repeating a
-  read is safe even after a crash. One-shot jobs can target writers.
+  and at most 2⁵² ms. Only explicitly read-only activities and writers
+  marked `repeatable` may repeat. Neither may have managed writes.
+- `timeout` limits each attempt to that many milliseconds (at most 2⁵²),
+  counted from the moment a worker claims it. Time in the queue is free, and
+  every retry gets the whole limit again. It works like `timeoutMs` of a
+  workflow step: call `ctx.checkpoint()?` or watch the deadline to stop in
+  time. A handler that ignores it for 5 more seconds is killed and becomes
+  `UNCERTAIN`. A timeout never repeats anything by itself. Without `timeout` an attempt has no deadline.
+- After an [upgrade](rust-operations.md#upgrade-or-roll-back), an idle
+  recurring read continues if the new revision still allows the same direct,
+  read-only activity without managed writes. The new handler gets the old
+  input, so keep accepting it. `put` with the same definition returns the
+  progress so far. A repeatable writer's permission applies only to its
+  revision. Remove the job before upgrading and use `replace` afterwards.
 
 See [operate runtime jobs](rust-operations.md#operate-runtime-jobs) for
 interruption, removal and upgrade behavior.
+
+### Restrict standalone execution and repeat interrupted steps
+
+Set `"direct": false` on a durable activity to allow it only as a workflow
+step. Direct `run`, `submit`, jobs and immediate MCP activity tools cannot
+start it. A workflow tool can still start the containing workflow. Omit
+`direct` to keep standalone execution available. Do not combine the option
+with `"durable": false`.
+
+Use `"uncertainty": {"writerGroup": "catalog", "repeatable": true}` only
+when repeating a partial or completed write is safe, for example replacing a
+page with the same content. A group alone only prevents overlapping writers;
+it does not make an append safe to repeat.
+
+To retry a workflow step whose outcome is unknown, add
+`"retryInterrupted": {"attempts": 3, "backoffMs": 300}` to that step.
+This permits up to three attempts **including the first**. The limits are
+2–32 attempts and 1–2⁵² ms. A worker or service must be running to retry.
+The interrupted writer holds its group through the backoff and until the
+previous attempt stops. Each retry has a new attempt ID and fence. A known
+step failure is final; a job's `retry` also covers known failures.
+
+Cancellation or exhaustion leaves an unknown outcome for reconciliation,
+with the group held. A coalesced schedule waits for the run to settle.
+See the [write-then-verify example](../../experiments/rust-runtime/apps/src/bin/repeatable/wharfie.app.json).
 
 ## Declare activity settings
 
@@ -270,19 +354,29 @@ names, never values, to the embedded manifest:
 
 ```json
 {
-  "environment": { "pass": ["MYAPP_HOME"], "secret": ["MYAPP_TOKEN"] }
+  "environment": {
+    "pass": ["MYAPP_HOME"],
+    "optional": ["MYAPP_MODE"],
+    "secret": ["MYAPP_TOKEN"]
+  }
 }
 ```
 
 Set `MYAPP_HOME` to an absolute directory and read it with
-`std::env::var("MYAPP_HOME")` in the handler. Both lists are required at
-execution time: each declared setting must have a nonempty UTF-8 value.
-Only `pass` values are written into [generated services](rust-operations.md#configure-activity-settings).
-Use `secret` for credentials. Every activity in this app can read them, as
-can processes it starts unless you clear their environment. Keep values out
-of inputs, results, errors, logs and printed output.
+`std::env::var("MYAPP_HOME")` in the handler. `pass` and `secret` are required
+at execution time: each needs a nonempty UTF-8 value. An `optional` setting is
+passed if it is set and absent otherwise, so give it a default in the handler.
+If it is set, it needs a nonempty UTF-8 value too: an empty or invalid one
+stops execution instead of selecting your default.
 
-Use 1–64 distinct names across the two lists; omit either list if unused.
+`pass` values and the `optional` values that are set are written into
+[generated services](rust-operations.md#configure-activity-settings).
+Use `secret` for every credential, never `optional`. Every activity in this
+app can read all of them, as can processes it starts unless you clear their
+environment. Keep values out of inputs, results, errors, logs and printed
+output.
+
+Use 1–64 distinct names across the three lists; omit any list that is unused.
 Choose an app-specific prefix: names match `[A-Z][A-Z0-9]*_[A-Z0-9_]+`
 and are at most 128 characters. Wharfie, loader, runtime and supervisor
 prefixes such as `WHARFIE_`, `LD_`, `DYLD_`, `RUST_` and `SYSTEMD_` are
@@ -291,8 +385,73 @@ reserved.
 `run` and `resume` use their own settings. `start` and `submit` only queue
 work: the worker supplies its settings, including for schedules, webhooks
 and workflows started by MCP. Immediate MCP activities use the MCP server's
-settings. Values aren't stored with a run or pinned by its revision, so
+settings. If one is unusable, the client only sees `Activity failed.`;
+[check the server's environment](rust-operations.md#configure-activity-settings)
+to find its name. Values aren't stored with a run or pinned by its revision, so
 configure the same destination on replacement workers.
+
+## Run a pinned external tool
+
+An activity can run another vendor's command-line program without relying on
+the machine's `PATH` or on the operator's own login. Declare the exact version
+in the embedded manifest of a Node-free app:
+
+```json
+{
+  "tools": {
+    "example": {
+      "version": "1.4.2",
+      "sources": {
+        "darwin-arm64": { "url": "https://…/example-macos", "sha256": "…" },
+        "linux-arm64": { "url": "https://…/example-linux-arm64", "sha256": "…" }
+      },
+      "login": ["auth", "login"],
+      "check": ["auth", "status"]
+    }
+  }
+}
+```
+
+The operator [installs it and signs in](rust-operations.md#install-external-tools-and-sign-in).
+In an activity, find it by name:
+
+```rust
+use wharfie_resident::Tool;
+
+fn refresh(_: (), _: &Context) -> Result<bool, ActivityError> {
+    let tool = Tool::open("example")
+        .map_err(|_| ActivityError::new("tool-unavailable", "Can't find example."))?;
+    let status = tool.command().args(["refresh", "--quiet"]).status()
+        .map_err(|_| ActivityError::new("tool-failed", "Can't start example."))?;
+    Ok(status.success())
+}
+```
+
+`command()` is an ordinary `std::process::Command`. It starts with only the
+tool's private `HOME` and `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, the environment
+that `doctor` checks. Add what the tool needs, such as one of your
+[settings](#declare-activity-settings), with `.env(…)`. `path()` and `home()`
+return the absolute paths. They are also in `WHARFIE_TOOL_PATH_EXAMPLE` and
+`WHARFIE_TOOL_HOME_EXAMPLE`: uppercase the name and replace `-` with `_`.
+The activity's own `PATH` and `HOME` stay unset. The ordinary CLI, the argument
+mapper and in-process MCP tools don't get these variables.
+
+- Declare 1–16 tools. A name is lowercase words joined by hyphens. `version`
+  is a label of at most 64 letters, digits, `.`, `_`, `+` and `-`; the checksum
+  is what pins the file. Changing any of this changes the revision.
+- `sources` accepts `darwin-arm64`, `darwin-x64`, `linux-arm64` and
+  `linux-x64`. Each URL must be HTTPS and may redirect to HTTPS. It is part of
+  the executable, so never put a credential in it. `sha256` is 64 lowercase
+  hexadecimal characters.
+- **Each source must be one raw executable** of at most 1 GiB for exactly that
+  platform: ELF on Linux, Mach-O or a universal binary on macOS. Archives,
+  installers, scripts and programs that need files beside them aren't
+  supported. On Apple silicon the file must already be signed.
+- `login` and `check` are argument lists, not shell commands. Both are
+  optional, but `login` requires `check`. A check must exit 0 only when the
+  tool is usable, finish within 15 seconds and never prompt.
+- Every activity needs every declared tool. If one is missing or changed, no
+  activity starts.
 
 ## Handle interruptions
 
@@ -541,7 +700,9 @@ wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["m
 Add an `mcp.tools` object to your embedded manifest. Each tool selects one
 `activity`, `workflow` or [in-process handler](#share-state-between-tool-calls).
 The client sees only the tool names,
-descriptions and input schemas. The declarations are part of the app revision.
+descriptions and input schemas, and any
+[public hints](#name-and-describe-tools) you add. The declarations are part
+of the app revision.
 The [greetings example](../../sdk/rust/resident/examples/mcp-greetings.rs)
 shows all three. Build it from `sdk/rust`:
 
@@ -564,7 +725,7 @@ absolute paths. For example:
 }
 ```
 
-Call any of these tools with `{"name":"Ada"}`:
+Call these tools with `{"name":"Ada"}`:
 
 - `hello` runs `greet` in a supervised process and returns
   `{"message":"Hello, Ada!"}`. Immediate activities need no data root,
@@ -573,8 +734,11 @@ Call any of these tools with `{"name":"Ada"}`:
   activities that declare a writer group.
 - `counted-hello` runs in the server. It returns the greeting, its `number`
   in this process and how many other calls to this handler are active.
+- `find_greeting` takes `{"language":"fr"}` instead. For an unknown language
+  it [explains the failure](#choose-public-failures-and-client-context).
 - `queue-hello` admits `save-greeting` to the local queue and returns a
-  redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools and
+  redacted start receipt. Set `WHARFIE_DATA_ROOT` for these tools, unless
+  your [app has a default](#set-defaults-for-your-app), and
   [run a worker with the same executable](rust-operations.md#follow-a-workflow-started-by-mcp).
 
 Arguments go directly to the target as JSON. `ctx.caller_metadata()` includes
@@ -582,8 +746,8 @@ Arguments go directly to the target as JSON. `ctx.caller_metadata()` includes
 [schema and input rules](cli-reference.md#serve-local-mcp-tools); schemas
 are checked offline. Use `~1` for a slash inside a JSON Pointer token.
 The manifest and each newline-delimited JSON-RPC request must fit within
-1 MiB. The resident allows up to eight active
-calls per connection. Reserve stdout for the protocol. Ordinary arguments,
+1 MiB. Calls beyond the first eight [wait in a queue](#limit-concurrent-calls).
+Reserve stdout for the protocol. Ordinary arguments,
 including `mcp` without `wharfie`, still go to your CLI.
 
 For [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
@@ -591,6 +755,7 @@ send one request per line. Start with `server/discover` or go straight to
 `tools/list` or `tools/call`. Include both fields in `params._meta` on
 **every** request, for example:
 
+<!-- prettier-ignore -->
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
@@ -604,6 +769,55 @@ Older clients use `initialize` and `notifications/initialized`. This handshake
 negotiates `2024-10-07`, `2024-11-05`, `2025-06-18` and `2025-11-25`. For other
 versions, including `2025-03-26` (which requires batch support), it offers
 `2025-11-25`.
+
+### Name and describe tools
+
+A tool name is 1–128 ASCII letters, digits, underscores, dots or hyphens, such
+as `get_item`. It is case-sensitive, and secret-like words such as `token` are
+refused. IDs of activities and workflows keep Wharfie's stricter form. This
+section and the next are for the Rust resident: the Node builder accepts only
+`mcp.tools`, with logical IDs as names. Add optional text and hints for the
+client:
+
+```json
+"mcp": {
+  "instructions": "Call find_page first.\nThen read one page at a time.",
+  "tools": {
+    "find_page": {
+      "title": "Find a page",
+      "description": "Search the local snapshot.",
+      "annotations": { "readOnlyHint": true, "openWorldHint": false },
+      "inputSchema": { "type": "object" },
+      "activity": "find-page"
+    }
+  }
+}
+```
+
+`instructions` appears in `server/discover` and `initialize`. Use up to 8 KiB
+of text; newlines and tabs are allowed. `title` is one line of up to 512
+bytes. `annotations` accepts only `readOnlyHint`, `destructiveHint`,
+`idempotentHint` and `openWorldHint`, each `true` or `false`. These are claims
+for the client. They don't change how Wharfie runs a tool or what it may do.
+
+All of this is public, so leave out private data. The manifest checks refuse
+some inline credentials, but can't recognize every secret.
+
+### Limit concurrent calls
+
+By default eight calls run at once and 64 more wait in order. To change this,
+add `"concurrency": 4` or `"queue": 100` next to `"tools"` in `mcp`.
+
+`concurrency` is 1–32, shared by all tools and projects on the connection.
+`queue` is 0–256; with 0, a call without a free slot is refused at once. Each
+waiting call keeps its request, up to 1 MiB, in memory. Beyond both limits a
+call fails with `-32000` without running; retry it once others finish.
+
+Cancelling a waiting call removes it, and disconnecting drops the whole queue,
+so none of those calls start. The server answers pings and cancellations
+throughout. If the client falls behind on reading results, waiting calls also
+stay in the queue until it catches up. A request ID must differ from those of
+all active and waiting calls.
 
 ### Share state between tool calls
 
@@ -657,8 +871,30 @@ server replaces the panic hook to log locations without private payloads;
 panics on background threads you start are yours to handle. The server
 reserves stdin and stdout; keep private data out of stderr and successful
 results. In-process tools are not
-activities: no managed effects, writer groups, job admission or run history.
+activities: no managed effects, writer groups or run history of their own.
 Use a workflow for durable work.
+
+### Queue a job or start the same executable
+
+With the resident's `mcp` feature, add `"jobs": true` next to `"inProcess":
+true` for a trusted handler that needs `Jobs::for_mcp(ctx)?`. This grants
+access to jobs in the server's data root, for this app and revision. No client
+metadata grants access. Other handlers still work without a data root.
+
+Use a stable application key with `put`. Cancellation before admission stops
+the request. After commit, the job survives even if the connection drops.
+Repeat the same key and definition to recover its status; a different
+definition conflicts. See the [example handler](../../sdk/rust/resident/tests/mcp_handlers.rs).
+
+For a self-launch, use `RunningProgram::for_mcp(ctx)?`. Call `check()?`
+before spending a key, and use `spawn(args, |_| {})?` to start the CLI.
+Linux can reuse the running image; where the path must be reopened, a changed
+image requires reconnecting. Propagate the `ActivityError` to give the caller
+that instruction. Both `put` and `replace` check again under the store lock.
+You can still inspect and remove jobs after the executable changes.
+`spawn` delivers arguments over stdin after checking the launch; read them
+in `App::cli`, not `std::env::args`. The handler owns the child: close its
+stdin, supervise it and wait for it. Do not direct stdout to the MCP stream.
 
 ### Choose public failures and client context
 
@@ -685,6 +921,28 @@ data in them. Unmapped errors, crashes and invalid transcripts for supervised
 activities still say `Activity failed.` In-process tools may also declare
 `publicErrors`; unmapped errors or invalid results say `Tool failed.`
 Workflow tools return admission receipts and cannot declare `publicErrors`.
+
+A message that depends on the call needs another opt-in, for in-process tools
+only. Register the handler with `mcp_tool_with_public_errors` and return
+`McpError::public`:
+
+```rust
+use wharfie_app::{App, McpError};
+
+let app = App::new().mcp_tool_with_public_errors("read_page", |page: u32, ctx| {
+    ctx.checkpoint()?;
+    if page > 12 {
+        return Err(McpError::public(format!("Page {page} is after the last page, 12.")));
+    }
+    Ok(format!("Page {page}"))
+});
+```
+
+The client reads exactly that text with `isError: true`, so build it only from
+values it may see. The same limits apply as for `publicErrors` messages. Text
+outside them becomes `Tool failed.`, with a warning on stderr that doesn't
+quote it. An `ActivityError`, including one passed on by `?`, stays private and
+can still select a `publicErrors` message by its code.
 
 On any tool, `callerMetadata` selects exact, case-sensitive keys
 from the call's `params._meta`. If the client sends

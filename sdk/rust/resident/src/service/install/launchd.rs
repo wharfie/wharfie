@@ -1,25 +1,9 @@
 //! The only interface to launchd. Never log a report: even an unrelated
 //! service can have credentials in its environment.
-use super::{Files, Job, WAIT};
-use crate::login;
+use super::{Files, Job, Loaded, Supervisor, WAIT};
+use crate::{login, service::Manager};
 use anyhow::{Context, Result, ensure};
-use std::{path::Path, process::Command, time::Duration};
-
-#[derive(Debug, PartialEq)]
-pub(super) enum Loaded {
-    Absent,
-    Stopped,
-    Transition,
-    Running(u32),
-}
-
-pub(super) trait Launchd {
-    fn inspect(&self, files: &Files, expected: Option<&Job>) -> Result<Loaded>;
-    fn bootout(&self, files: &Files) -> Result<()>;
-    fn bootstrap(&self, files: &Files, job: &Job) -> Result<()>;
-    fn kickstart(&self, files: &Files, job: &Job) -> Result<()>;
-    fn legacy(&self, executable: &Path) -> Result<String>;
-}
+use std::time::Duration;
 
 pub(super) struct Mac {
     domain: String,
@@ -27,10 +11,6 @@ pub(super) struct Mac {
 
 impl Mac {
     pub fn login() -> Result<Self> {
-        ensure!(
-            cfg!(target_os = "macos"),
-            "service install and uninstall require macOS"
-        );
         login::session().context("run as the logged-in macOS GUI user")?;
         Ok(Self {
             domain: format!("gui/{}", rustix::process::geteuid().as_raw()),
@@ -39,7 +19,7 @@ impl Mac {
 
     fn change(&self, action: &str, files: &Files) -> Result<()> {
         let path = files
-            .plist
+            .path
             .to_str()
             .context("expected UTF-8 LaunchAgent path")?;
         let (status, _) =
@@ -55,7 +35,11 @@ impl Mac {
     }
 }
 
-impl Launchd for Mac {
+impl Supervisor for Mac {
+    fn manager(&self) -> Manager {
+        Manager::Launchd
+    }
+
     fn inspect(&self, files: &Files, expected: Option<&Job>) -> Result<Loaded> {
         let target = format!("{}/{}", self.domain, files.label);
         let (status, report) = login::system_command(
@@ -90,21 +74,6 @@ impl Launchd for Mac {
         ensure!(status.success(), "launchctl kickstart: {status}");
         Ok(())
     }
-
-    fn legacy(&self, executable: &Path) -> Result<String> {
-        // Only the operator's explicit --adopt argument, never an executable
-        // discovered in a plist. Reproduce plain settings in the caller's env.
-        let (status, definition) = login::capture(
-            Command::new(executable).args(["wharfie", "service", "launch-agent"]),
-            WAIT,
-        )
-        .context("could not render the old LaunchAgent")?;
-        ensure!(
-            status.success(),
-            "old service launch-agent failed; check its settings"
-        );
-        Ok(definition)
-    }
 }
 
 fn identify(report: &str, files: &Files, job: &Job) -> Result<Loaded> {
@@ -125,7 +94,7 @@ fn identify(report: &str, files: &Files, job: &Job) -> Result<Loaded> {
         job.revision
     );
     ensure!(
-        field("\tpath = ") == files.plist.to_str()
+        field("\tpath = ") == files.path.to_str()
             && report
                 .lines()
                 .filter_map(|line| line.strip_prefix("\tprogram = "))
@@ -156,6 +125,35 @@ fn identify(report: &str, files: &Files, job: &Job) -> Result<Loaded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn an_executable_to_adopt_gets_the_root_of_this_installation() -> Result<()> {
+        use std::{
+            fs::{Permissions, set_permissions, write},
+            os::unix::fs::PermissionsExt,
+        };
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        set_permissions(root.path(), Permissions::from_mode(0o700))?;
+        let files = Files::open(home.path(), root.path(), "demo", Manager::Launchd)?;
+        let script = home.path().join("script");
+        write(
+            &script,
+            "#!/bin/sh\nprintf '%s %s' \"$*\" \"$WHARFIE_DATA_ROOT\"\n",
+        )?;
+        set_permissions(&script, Permissions::from_mode(0o700))?;
+        // Linux can't run a file that a parallel test holds open for writing.
+        let old = home.path().join("old");
+        let copied = Command::new("cp").arg(&script).arg(&old).status()?;
+        assert!(copied.success());
+        let mac = Mac {
+            domain: String::new(),
+        };
+        let expected = format!("wharfie service launch-agent {}", files.root.display());
+        assert_eq!(mac.legacy(&files, &old)?, expected);
+        Ok(())
+    }
 
     #[test]
     fn print_must_identify_the_exact_job_without_disclosing_its_environment() -> Result<()> {
@@ -163,7 +161,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
-        let files = Files::open(home.path(), root.path(), "demo")?;
+        let files = Files::open(home.path(), root.path(), "demo", Manager::Launchd)?;
         let job = Job {
             program: "/private/some app".into(),
             revision: "wrv1_a".into(),
@@ -172,7 +170,7 @@ mod tests {
         };
         let report = format!(
             "gui/501/io.wharfie.demo = {{\n\tpath = {}\n\tstate = running\n\targuments = {{\n\t\t/private/some app\n\t\twharfie\n\t\tservice\n\t\trun\n\t\t--revision\n\t\twrv1_a\n\t}}\n\tenvironment = {{\n\t\tWHARFIE_DATA_ROOT => {}\n\t\tTOKEN => sentinel\n\t}}\n\tpid = 123\n}}",
-            files.plist.display(),
+            files.path.display(),
             files.root.display()
         );
         assert_eq!(identify(&report, &files, &job)?, Loaded::Running(123));
