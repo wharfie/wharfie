@@ -26,12 +26,18 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
+import { createAwsProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
 import { assertSingleNodeDeploymentInstanceId } from '../src/core/runtime/single-node-deployment-identity.js';
 import { acquireSingleNodeDeploymentOperationLock } from '../src/core/runtime/single-node-deployment-operation-lock.js';
 import { createSingleNodeDeploymentJournalStore } from '../src/core/runtime/single-node-deployment-journal.js';
 import { validateSingleNodeDeploymentPreview } from '../src/core/runtime/single-node-deployment-preview.js';
 import { validateSingleNodeDeploymentStatus } from '../src/core/runtime/single-node-deployment-status.js';
 import { auditLiveDeploymentCleanupInChild } from './live-deployment-audit-child.js';
+import {
+  compareLiveDeploymentAccountInventory,
+  liveDeploymentAccountInventoryId,
+  readLiveDeploymentAccountInventoryInChild,
+} from './live-deployment-account-inventory.js';
 import { checkedAwsSearchIds } from './live-deployment-provider-audit.js';
 import {
   buildLiveDeploymentCandidates,
@@ -82,6 +88,8 @@ Builds a fresh installed candidate and provisions one real host. The default run
 verifies crashes, reboots and release updates. --soak-hours instead measures
 periodic durable work and resource growth. Both modes destroy and independently
 verify cleanup; --step retains a running soak for a later --resume.
+--account-inventory also requires the account's hosts, disks or addresses and
+firewalls to match a listing taken before apply. Not available for soaks.
 Optional candidate input: --artifact-dir <private-assets> --expected-commit <SHA>.
 Credentials: ambient AWS credential chain or HCLOUD_TOKEN. One provider per run.
 Unconfirmed cleanup retains the executable and controller state for --cleanup.
@@ -107,12 +115,13 @@ export function parseLiveDeploymentArguments(args) {
     '--artifact-dir',
     '--expected-commit',
     '--step',
+    '--account-inventory',
   ]);
   for (let i = 0; i < args.length; ) {
     const key = args[i];
     assert.ok(allowed.has(key), 'Unknown acceptance option.');
     assert.ok(!Object.hasOwn(options, key), 'Duplicate acceptance option.');
-    if (key === '--step') {
+    if (['--step', '--account-inventory'].includes(key)) {
       options[key] = 'true';
       i++;
       continue;
@@ -163,6 +172,10 @@ export function parseLiveDeploymentArguments(args) {
     !options['--step'] || soakHours !== undefined,
     '--step requires a soak or resume.',
   );
+  assert.ok(
+    !options['--account-inventory'] || soakHours === undefined,
+    '--account-inventory requires an acceptance run.',
+  );
   const provider = options['--provider'];
   assert.ok(
     ['aws', 'hetzner'].includes(provider),
@@ -199,6 +212,7 @@ export function parseLiveDeploymentArguments(args) {
         }
       : {}),
     ...(options['--step'] ? { step: true } : {}),
+    ...(options['--account-inventory'] ? { accountInventory: true } : {}),
     ...(options['--output-dir']
       ? { outputDir: path.resolve(options['--output-dir']) }
       : {}),
@@ -359,6 +373,16 @@ function assertTerminalCleanup(cleanup, state) {
           resource.status === 'absent' && resource.count === 0,
       ),
   );
+  if (state.account) {
+    assert.equal(cleanup.account?.status, 'unchanged');
+    assert.equal(cleanup.account.differenceCount, 0);
+    assert.equal(cleanup.account.baselineId, state.account.baselineId);
+    assert.ok(Number.isSafeInteger(cleanup.account.beforeCount));
+    assert.ok(cleanup.account.beforeCount >= 0);
+    assert.equal(cleanup.account.afterCount, cleanup.account.beforeCount);
+    for (const field of ['added', 'removed', 'changed'])
+      assert.deepEqual(cleanup.account[field], []);
+  }
   for (const collection of [cleanup.resources, cleanup.inventory]) {
     assert.deepEqual(
       collection
@@ -725,6 +749,7 @@ export async function runLiveDeploymentAcceptance(options, dependencies = {}) {
         ? []
         : ['--soak-hours', String(options.soakHours)]),
       ...(options.step ? ['--step'] : []),
+      ...(options.accountInventory ? ['--account-inventory'] : []),
       ...(options.artifactDir ? ['--artifact-dir', options.artifactDir] : []),
       ...(options.expectedCommit
         ? ['--expected-commit', options.expectedCommit]
@@ -780,6 +805,7 @@ async function runAcceptance(options, dependencies) {
     run: runLiveDeploymentProcess,
     readJournal,
     audit: auditLiveDeploymentCleanupInChild,
+    accountInventory: readLiveDeploymentAccountInventoryInChild,
     verifyExecutable,
     validatePreview: validateSingleNodeDeploymentPreview,
     validateStatus: assertHealthyStatus,
@@ -836,6 +862,7 @@ async function runAcceptance(options, dependencies) {
         'fresh-controller.json',
         'cleanup.json',
         'destroy.json',
+        'account-after.json',
         'gate-request.json',
         'soak.json',
       ]) {
@@ -889,6 +916,7 @@ async function runAcceptance(options, dependencies) {
         ? []
         : ['--soak-hours', String(options.soakHours)]),
       ...(options.step ? ['--step'] : []),
+      ...(options.accountInventory ? ['--account-inventory'] : []),
       ...(options.artifactDir ? ['--artifact-dir', options.artifactDir] : []),
       ...(options.expectedCommit
         ? ['--expected-commit', options.expectedCommit]
@@ -917,6 +945,7 @@ async function runAcceptance(options, dependencies) {
       guestRevisionId: null,
       artifactRecord: null,
       applyAttempted: false,
+      ...(options.accountInventory ? { account: { baselineId: null } } : {}),
       ...(options.soakHours === undefined
         ? {}
         : {
@@ -1127,6 +1156,10 @@ async function runAcceptance(options, dependencies) {
           next.deployment.deploymentInstanceId,
           state.deploymentInstanceId,
         );
+        if (state.account && state.provider === 'aws') {
+          const { scope } = preview.providerSpec;
+          assert.deepEqual(next.providerSpec.scope, scope);
+        }
         assert.notEqual(next.deployment.revisionId, state.guestRevisionId);
         assert.notEqual(
           next.deployment.artifact.artifactId,
@@ -1140,7 +1173,29 @@ async function runAcceptance(options, dependencies) {
         writeJson(runDir, 'run.json', state);
         writeJson(runDir, 'preview-next.json', next);
       });
+      if (state.account)
+        await phase('account-before', async () => {
+          const before = await ports.accountInventory({
+            provider: state.provider,
+            placement: state.placement,
+            deploymentInstanceId: state.deploymentInstanceId,
+            dataRoot: null,
+            env: environment,
+            signal: options.signal,
+          });
+          // Never record an apply attempt that cancellation already ruled out:
+          // without a journal, cleanup could not retire the run.
+          options.signal?.throwIfAborted();
+          if (state.provider === 'aws') {
+            const scope = createAwsProviderScope(preview.providerSpec.scope);
+            assert.equal(before.providerScopeId, scope.providerScopeId);
+          }
+          writeJson(runDir, 'account-before.json', before);
+          state.account.baselineId = liveDeploymentAccountInventoryId(before);
+          writeJson(runDir, 'run.json', state);
+        });
       await phase('prepare-apply', async () => {
+        options.signal?.throwIfAborted();
         // Persist the selected identity and possible cloud mutation BEFORE spawning apply.
         if (state.soak) state.soak.provisionAttemptAt = ports.wallNow();
         state.applyAttempted = true;
@@ -1164,6 +1219,12 @@ async function runAcceptance(options, dependencies) {
         assert.ok(journal !== null && journal.phase === 'active');
         state.incarnationId = journal.incarnationId;
         writeJson(runDir, 'run.json', state);
+        if (state.account && state.provider === 'aws') {
+          const { providerSpec } = journal.providerIntent.intent.plan;
+          const scope = createAwsProviderScope(preview.providerSpec.scope);
+          const { providerScopeId } = providerSpec.providerScope;
+          assert.equal(providerScopeId, scope.providerScopeId);
+        }
         writeJson(runDir, 'apply.json', value);
         return { receipt: value, journalId: journal.journalId, journal };
       });
@@ -1456,8 +1517,61 @@ async function runAcceptance(options, dependencies) {
         throw new Error('Provider resources remain after destruction.');
       });
     }
+    if (state.applyAttempted && state.account && retirement === null) {
+      await phase('account-after', async () => {
+        const journal = await ports.readJournal(state, dataRoot);
+        assert.equal(journal?.phase, 'destroyed');
+        assert.equal(journal.incarnationId, state.incarnationId);
+        assert.equal(journal.rootDiskPolicy, 'purge');
+        const before = readJson(runDir, 'account-before.json');
+        assert.equal(
+          liveDeploymentAccountInventoryId(before),
+          state.account.baselineId,
+          'Account baseline changed after apply was authorized.',
+        );
+        // A fresh credential chain can resolve differently for each child.
+        // Matching endpoints alone do not identify the account that ran apply.
+        if (state.provider === 'aws') {
+          const { providerSpec } = journal.providerIntent.intent.plan;
+          const { providerScopeId } = providerSpec.providerScope;
+          assert.equal(before.providerScopeId, providerScopeId);
+        }
+        const deadline = ports.now() + 120_000;
+        for (;;) {
+          const account = compareLiveDeploymentAccountInventory(
+            before,
+            await ports.accountInventory({
+              provider: state.provider,
+              placement: state.placement,
+              deploymentInstanceId: state.deploymentInstanceId,
+              dataRoot,
+              env: environment,
+            }),
+          );
+          cleanup = { ...cleanup, account };
+          writeJson(runDir, 'account-after.json', account);
+          if (account.status === 'unchanged') return;
+          assert.ok(
+            ports.now() < deadline,
+            'Account inventory differs from its pre-apply baseline.',
+          );
+          await ports.wait(2_000);
+        }
+      });
+    }
     if (retirement === null) {
       await phase('prepare-removal', async () => {
+        // A lost opt-in marker must not downgrade an inventoried run to an
+        // ownership-only pass. Still allow journal-directed cleanup above.
+        if (!state.account) {
+          assert.equal(state.account, undefined);
+          const files = ['account-before.json', 'account-after.json'];
+          for (const name of files) {
+            const file = path.join(runDir, name);
+            const entry = lstatSync(file, { throwIfNoEntry: false });
+            assert.equal(entry, undefined);
+          }
+        }
         assertTerminalCleanup(cleanup, state);
         const binding = retirementBinding(readJson(runDir, 'run.json'));
         assert.deepEqual(

@@ -21,6 +21,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
+import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
 import {
   liveDeploymentControllerEnvironment,
   liveDeploymentFailureDiagnostic,
@@ -189,7 +190,18 @@ function fixture(settings = {}) {
             phase: 'active',
             deploymentInstanceId: INSTANCE_ID,
             incarnationId: `wsnc1:${'d'.repeat(43)}`,
-            providerIntent: { provider: options.provider },
+            providerIntent: {
+              provider: options.provider,
+              ...(settings.journalScope
+                ? {
+                    intent: {
+                      plan: {
+                        providerSpec: { providerScope: settings.journalScope },
+                      },
+                    },
+                  }
+                : {}),
+            },
             resources: [
               { role: 'server', id: '123' },
               { role: 'primaryIp', id: '456' },
@@ -231,6 +243,9 @@ function fixture(settings = {}) {
           schemaVersion: 1,
           kind: 'wharfie.single-node-deployment.preview',
           provider: options.provider,
+          ...(settings.previewScope
+            ? { providerSpec: { scope: settings.previewScope } }
+            : {}),
           status: 'actionable',
           deployment: {
             appId: 'steady-file-demo',
@@ -452,6 +467,299 @@ afterEach(() => {
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe('opt-in account inventory', () => {
+  const owned = { role: 'server', id: '123', fingerprint: 'o'.repeat(43) };
+  const foreign = { role: 'server', id: '9', fingerprint: 'f'.repeat(43) };
+  /** @param {Record<string, any>[]} resources */
+  const inventory = (resources) => ({
+    schemaVersion: 1,
+    kind: 'wharfie.live-deployment.account-inventory',
+    provider: 'hetzner',
+    placement: 'fsn1',
+    providerScopeId: null,
+    resources,
+  });
+  /** @param {Record<string, any>[][]} reads @param {Record<string, any>} [settings] */
+  function inventoried(reads, settings = {}) {
+    let index = 0;
+    let clock = 0;
+    /** @type {Record<string, any>[]} */
+    const requests = [];
+    const setup = fixture({
+      ...settings,
+      options: { accountInventory: true, ...settings.options },
+      soakPorts: {
+        now: () => (clock += 30_000),
+        /** @param {Record<string, any>} request */
+        accountInventory: async (request) => {
+          requests.push(request);
+          settings.onInventory?.();
+          setup.events.push('account-inventory');
+          const resources = reads[Math.min(index++, reads.length - 1)];
+          if (!resources) throw commandFailure();
+          return inventory(resources);
+        },
+      },
+    });
+    return { ...setup, requests };
+  }
+  /** @param {string} runDir @param {string} name */
+  const read = (runDir, name) =>
+    JSON.parse(readFileSync(path.join(runDir, name), 'utf8'));
+
+  test('AWS requires both the previews and the deployment to match the inventoried account', async () => {
+    const scope = {
+      partition: 'aws',
+      accountId: '123456789012',
+      region: 'us-east-2',
+    };
+    const other = { ...scope, accountId: '210987654321' };
+    const baseline = createAwsProviderScope(scope);
+    const settings = {
+      options: {
+        provider: 'aws',
+        placement: scope.region,
+        accountInventory: true,
+      },
+      previewScope: scope,
+      journalScope: baseline,
+      soakPorts: {
+        accountInventory: async () => ({
+          ...inventory([]),
+          provider: 'aws',
+          placement: scope.region,
+          providerScopeId: baseline.providerScopeId,
+        }),
+      },
+    };
+    expect(await fixture(settings).run()).toMatchObject({ status: 'passed' });
+    const wrongPreview = fixture({ ...settings, previewScope: other });
+    expect(await wrongPreview.run()).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'account-before' },
+    });
+    expect(wrongPreview.events).not.toContain('apply');
+
+    const switched = fixture({
+      ...settings,
+      journalScope: createAwsProviderScope(other),
+    });
+    expect(await switched.run()).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'apply' },
+      cleanup: { failure: { phase: 'account-after' } },
+      workspaceRemoved: false,
+    });
+    expect(switched.events).toContain('destroy');
+    expect(switched.events).toContain('audit');
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: switched.runDir },
+      switched.ports,
+    );
+    expect(retry).toMatchObject({
+      status: 'failed',
+      cleanup: { failure: { phase: 'account-after' } },
+      workspaceRemoved: false,
+    });
+  });
+
+  test('records a baseline before apply and retires only after the account matches it', async () => {
+    const setup = inventoried([[foreign], [owned, foreign], [foreign]]);
+    const result = await setup.run();
+    expect(result).toMatchObject({ status: 'passed', workspaceRemoved: true });
+    expect(setup.events.indexOf('account-inventory')).toBeLessThan(
+      setup.events.indexOf('apply'),
+    );
+    expect(setup.events.lastIndexOf('audit')).toBeLessThan(
+      setup.events.lastIndexOf('account-inventory'),
+    );
+    expect(setup.requests.map(({ dataRoot }) => dataRoot)).toEqual([
+      null,
+      path.join(setup.workspace, 'controller'),
+      path.join(setup.workspace, 'controller'),
+    ]);
+    expect(read(setup.runDir, 'retirement.json').cleanup.account).toMatchObject(
+      {
+        status: 'unchanged',
+        baselineId: read(setup.runDir, 'run.json').account.baselineId,
+        beforeCount: 1,
+        afterCount: 1,
+      },
+    );
+  });
+
+  test.each([
+    ['an untagged leftover', [owned, foreign], { added: ['server/123'] }],
+    ['a deleted foreign resource', [], { removed: ['server/9'] }],
+    [
+      'a modified foreign resource',
+      [{ ...foreign, fingerprint: 'g'.repeat(43) }],
+      { changed: ['server/9'] },
+    ],
+  ])(
+    'fails and keeps the workspace after %s',
+    async (_name, after, difference) => {
+      const setup = inventoried([[foreign], after]);
+      const result = await setup.run();
+      expect(result).toMatchObject({
+        status: 'failed',
+        workspaceRemoved: false,
+        cleanup: { failure: { phase: 'account-after' } },
+      });
+      expect(read(setup.runDir, 'account-after.json')).toMatchObject({
+        status: 'changed',
+        differenceCount: 1,
+        ...difference,
+      });
+      expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(
+        false,
+      );
+    },
+  );
+
+  test('cancellation during the baseline read never records an apply attempt', async () => {
+    const controller = new AbortController();
+    const setup = inventoried([[foreign]], {
+      options: { signal: controller.signal },
+      onInventory: () => controller.abort(),
+    });
+    const result = await setup.run();
+    expect(result).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'account-before', aborted: true },
+      cleanup: { status: 'not-created' },
+      workspaceRemoved: true,
+    });
+    expect(setup.requests).toHaveLength(1);
+    expect(setup.requests[0].signal).toBe(controller.signal);
+    expect(setup.events).not.toContain('apply');
+    expect(read(setup.runDir, 'run.json').applyAttempted).toBe(false);
+  });
+
+  test.each([false, true])(
+    'cancellation at prepare-apply leaves no attempt marker (inventory: %s)',
+    async (accountInventory) => {
+      const controller = new AbortController();
+      const setup = inventoried([[foreign]], {
+        options: { accountInventory, signal: controller.signal },
+      });
+      setup.ports.log = (/** @type {Record<string, any>} */ { phase }) => {
+        if (phase === 'prepare-apply') controller.abort();
+      };
+      const run = setup.ports.run;
+      setup.ports.run = async (/** @type {Record<string, any>} */ request) => {
+        request.signal?.throwIfAborted();
+        return run(request);
+      };
+      expect(await setup.run()).toMatchObject({
+        status: 'failed',
+        failure: { phase: 'prepare-apply', aborted: true },
+        cleanup: { status: 'not-created' },
+        workspaceRemoved: true,
+      });
+      expect(read(setup.runDir, 'run.json').applyAttempted).toBe(false);
+      expect(setup.requests).toHaveLength(accountInventory ? 1 : 0);
+    },
+  );
+
+  test('an unreadable baseline stops before apply', async () => {
+    const setup = inventoried([]);
+    const result = await setup.run();
+    expect(result).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'account-before' },
+      cleanup: { status: 'not-created' },
+    });
+    expect(setup.events).not.toContain('apply');
+  });
+
+  test('later cleanup still requires the original baseline', async () => {
+    const setup = inventoried([[foreign], [owned, foreign]]);
+    await setup.run();
+    const cleanup = (/** @type {Record<string, any>[]} */ resources) =>
+      runLiveDeploymentAcceptance(
+        { cleanup: setup.runDir },
+        { ...setup.ports, accountInventory: async () => inventory(resources) },
+      );
+    const file = path.join(setup.runDir, 'account-before.json');
+    const original = readFileSync(file, 'utf8');
+    writeFileSync(file, JSON.stringify(inventory([owned, foreign])));
+    expect(await cleanup([owned, foreign])).toMatchObject({
+      status: 'failed',
+      workspaceRemoved: false,
+    });
+    writeFileSync(file, original);
+    expect(await cleanup([foreign])).toMatchObject({
+      status: 'passed',
+      workspaceRemoved: true,
+    });
+  });
+
+  test('cleanup cannot forget an inventory mismatch if the opt-in marker is lost', async () => {
+    const setup = inventoried([[foreign], [owned, foreign]]);
+    expect(await setup.run()).toMatchObject({
+      cleanup: { account: { status: 'changed' } },
+      workspaceRemoved: false,
+    });
+    const state = read(setup.runDir, 'run.json');
+    delete state.account;
+    writeFileSync(path.join(setup.runDir, 'run.json'), JSON.stringify(state));
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: setup.runDir },
+      setup.ports,
+    );
+    expect(retry).toMatchObject({
+      status: 'failed',
+      workspaceRemoved: false,
+      cleanup: { failure: { phase: 'prepare-removal' } },
+    });
+    expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(false);
+  });
+
+  test('interrupted removal requires consistent account evidence and no further cloud reads', async () => {
+    const setup = inventoried([[foreign]], { interruptRemoval: 'partial' });
+    expect(await setup.run()).toMatchObject({
+      cleanup: { failure: { phase: 'remove-workspace' } },
+    });
+    setup.settings.interruptRemoval = undefined;
+    const file = path.join(setup.runDir, 'retirement.json');
+    const original = readFileSync(file, 'utf8');
+    const retry = () =>
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports);
+    for (const change of [{ afterCount: 2 }, { added: ['server/123'] }]) {
+      const receipt = JSON.parse(original);
+      Object.assign(receipt.cleanup.account, change);
+      writeFileSync(file, JSON.stringify(receipt));
+      await expect(retry()).rejects.toThrow();
+      expect(existsSync(setup.workspace)).toBe(true);
+    }
+    writeFileSync(file, original);
+    expect(await retry()).toMatchObject({
+      status: 'passed',
+      workspaceRemoved: true,
+    });
+    expect(setup.requests).toHaveLength(2);
+  });
+
+  test('is an explicit flag that a soak refuses', () => {
+    const args = [
+      '--provider',
+      'aws',
+      '--region',
+      'us-east-2',
+      '--allow-ssh-from',
+      '203.0.113.42/32',
+      '--account-inventory',
+    ];
+    expect(parseLiveDeploymentArguments(args)).toMatchObject({
+      accountInventory: true,
+    });
+    expect(() =>
+      parseLiveDeploymentArguments([...args, '--soak-hours', '48']),
+    ).toThrow('requires an acceptance run');
+  });
 });
 
 describe('live acceptance argument boundary', () => {

@@ -489,6 +489,37 @@ describe('Hetzner API client', () => {
     ]);
   });
 
+  it.each([
+    [1, 2],
+    [2, 2],
+    [2, 1],
+  ])(
+    'rejects a gap in unfiltered server inventory with null totals (%i -> %i)',
+    async (firstSize, secondSize) => {
+      const client = clientWith(
+        fetchMock(async (url) => {
+          const page = Number(new URL(url).searchParams.get('page'));
+          return jsonResponse(
+            listDocument(
+              { servers: [server({ id: page === 1 ? 6 : 9 })] },
+              {
+                page,
+                per_page: page === 1 ? firstSize : secondSize,
+                previous_page: page === 1 ? null : 1,
+                next_page: page === 1 ? 2 : null,
+                last_page: null,
+                total_entries: null,
+              },
+            ),
+          );
+        }),
+      );
+      await expect(client.listServers({})).rejects.toMatchObject({
+        code: 'HETZNER_API_PAGINATION_INVALID',
+      });
+    },
+  );
+
   it('rejects malformed, looping, duplicate, and excessive pagination', async () => {
     const malformed = clientWith(
       fetchMock(async () =>
@@ -511,12 +542,13 @@ describe('Hetzner API client', () => {
     const duplicateResponses = [
       listDocument(
         { locations: [location()] },
-        { next_page: 2, last_page: 2, total_entries: 2 },
+        { per_page: 1, next_page: 2, last_page: 2, total_entries: 2 },
       ),
       listDocument(
         { locations: [location()] },
         {
           page: 2,
+          per_page: 1,
           previous_page: 1,
           last_page: 2,
           total_entries: 2,
