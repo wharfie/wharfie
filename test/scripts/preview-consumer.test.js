@@ -283,6 +283,35 @@ describe('preview consumer contract', () => {
   });
 
   /** @type {Array<[string, (statement: Record<string, any>) => void]>} */
+  it('requires a distinct verified AWS subject for the same commit', () => {
+    const manifest = makeRegistryManifest();
+    const aws = {
+      ...manifest.artifacts[0],
+      package: '@wharfie/aws',
+      kind: 'npm-companion-package',
+    };
+    manifest.artifacts.push(aws);
+    const audit = makeSignatureAudit({
+      manifest,
+      mutateStatement(statement) {
+        statement.subject[0].name = `pkg:npm/%40wharfie/aws@${manifest.version}`;
+      },
+    });
+    const entry = audit.verified[0];
+    entry.name = aws.package;
+    entry.location = `node_modules/${aws.package}`;
+    expect(() =>
+      assertRegistryAuditProvenance(audit, manifest, aws),
+    ).not.toThrow();
+    manifest.source.commit = 'b'.repeat(40);
+    expect(() => assertRegistryAuditProvenance(audit, manifest, aws)).toThrow(
+      /source commit/u,
+    );
+    expect(() =>
+      assertRegistryAuditProvenance(makeSignatureAudit(), manifest, aws),
+    ).toThrow(/one verified/u);
+  });
+
   const provenanceMismatches = [
     [
       'package name',

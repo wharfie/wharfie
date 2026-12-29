@@ -1914,6 +1914,69 @@ describe('preview publication reconciliation', () => {
     expect(fake.state.calls).toEqual([]);
   });
 
+  it('recovers partial pair publication and requires both promotions', async () => {
+    const artifactDir = writeCandidate({
+      mutateManifest(manifest) {
+        const companion = manifest.artifacts.find(
+          (entry) => entry.package === '@wharfie/aws',
+        );
+        companion.publication = 'npm-preview';
+      },
+    });
+    roots.push(artifactDir);
+    const candidate = await loadPreviewReleaseCandidate(artifactDir, {
+      expectedCommit: COMMIT,
+    });
+    const aws = candidate.manifest.artifacts.find(
+      (entry) => entry.package === '@wharfie/aws',
+    );
+    const core = createFakeCommands(candidate);
+    const companion = createFakeCommands({
+      ...candidate,
+      manifest: { ...candidate.manifest, package: aws.package },
+      npmArtifact: aws,
+    });
+    const dependencies = {
+      ...publicationDependencies(core),
+      runCommand(command, args, options) {
+        if (
+          command === 'npm' &&
+          ((args[0] === 'view' && args[1].startsWith('@wharfie/aws')) ||
+            (args[0] === 'publish' && args[1].endsWith(aws.fileName)))
+        ) {
+          return companion.runCommand(command, args, options);
+        }
+        return core.runCommand(command, args, options);
+      },
+    };
+    const publish = () =>
+      publishPreviewRelease({ artifactDir, deferFinalize: true }, dependencies);
+    const finalize = () =>
+      publishPreviewRelease({ artifactDir, finalizeOnly: true }, dependencies);
+    const env = jest.replaceProperty(process, 'env', { ...process.env });
+    try {
+      delete process.env.WHARFIE_AWS_NPM_TAG;
+      await expect(publish()).rejects.toThrow(/AWS npm release tag/u);
+      expect(mutationCalls(core.state)).toHaveLength(0);
+      process.env.WHARFIE_AWS_NPM_TAG = candidate.manifest.tag;
+      companion.state.failPublishAfterMutation = true;
+      await publish();
+      await publish();
+      const calls = mutationCalls(companion.state);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args).toContain('--tag=preview-candidate');
+      expect(calls[0].args).toContain('--provenance');
+      expect(core.state.release.draft).toBe(true);
+      core.state.tags.preview = VERSION;
+      await expect(finalize()).rejects.toThrow(/manually promoted/u);
+      expect(core.state.release.draft).toBe(true);
+      companion.state.tags.preview = VERSION;
+      await expect(finalize()).resolves.toMatchObject({ finalized: true });
+    } finally {
+      env.restore();
+    }
+  });
+
   it('publishes phase one only to preview-candidate and guards every mutation from canonical Git state', async () => {
     const { artifactDir, candidate } = await fixture();
     const fake = createFakeCommands(candidate);

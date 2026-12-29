@@ -81,6 +81,8 @@ jobs:
           name: wharfie-${{ github.ref_name }}-npm-candidate
           path: ${{ runner.temp }}/wharfie-preview-candidate
       - name: build clean-install preview artifacts
+        env:
+          WHARFIE_AWS_NPM_TAG: ${{ vars.WHARFIE_AWS_NPM_TAG }}
         run: npm run build:release:preview -- --tag "$GITHUB_REF_NAME" --output-dir "$GITHUB_WORKSPACE/dist/preview-release"
       - name: verify release tarball matches the no-root-install candidate
         run: |
@@ -187,6 +189,7 @@ jobs:
       - name: reconcile the GitHub draft and quarantined npm candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          WHARFIE_AWS_NPM_TAG: ${{ vars.WHARFIE_AWS_NPM_TAG }}
           NPM_CONFIG_REGISTRY: https://registry.npmjs.org
           WHARFIE_PREVIEW_PUBLISH: '1'
           WHARFIE_PREVIEW_PUBLISH_ENABLED: ${{ vars.WHARFIE_PREVIEW_PUBLISH_ENABLED }}

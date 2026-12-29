@@ -59,12 +59,37 @@ sizes, and SHA-256 digests.
 Every release also carries a checksummed and attested
 `wharfie-aws-<version>.tgz` companion. Its exact package name, version, npm
 integrity, npm shasum, size, and SHA-256 are recorded in
-`preview-release.json`. This is a GitHub-release handoff, not a second npm
-publication: the preview workflow publishes only `@wharfie/wharfie`. A
+`preview-release.json`. By default, including for v0.0.19, this is a
+GitHub-release handoff. A
 provider-enabled evaluator must download and checksum the matching companion
 tarball, then install that exact local tarball alongside the matching core
 version. Publishing `@wharfie/aws` later requires its own deliberately
 configured trusted-publisher boundary.
+
+### Opt in one future tag to paired npm publication
+
+First confirm ownership of `@wharfie/aws` and configure a separate npm
+trusted publisher for `wharfie/wharfie`, `release-preview.yml`, environment
+`npm-preview`. Confirm first-publication eligibility before tagging. Set
+the repository variable `WHARFIE_AWS_NPM_TAG` to the exact reviewed future
+tag (including `v`). An unset variable keeps the asset-only handoff. Never
+change it to retrofit an already built candidate.
+
+Check that the frozen manifest lists **both** packages as `npm-preview`.
+Approve the usual held publish job only after reviewing that candidate.
+It checks both registries before mutation, publishes the retained core then
+companion with provenance under `preview-candidate`, and leaves the draft
+held. npm has no atomic two-package promotion. On partial failure, check the
+registry against the manifest and resume the same candidate. Never replace
+bytes at a published version.
+
+Both registry consumers check the installed pair's lock and verified
+attestations against the same source and tag. The draft recipient packages
+from those exact registry versions. After all checks pass, promote **both**
+exact versions to `preview` using the reviewed promotion procedure below.
+Check both tags before approving finalization. A split pair blocks
+finalization, including in recovery. Do not move `latest`. Clear the
+opt-in variable after the campaign.
 
 The downloadable standalone Wharfie CLI is deliberately sealed provider-free.
 Putting the companion beside that finished executable cannot add AWS support.
