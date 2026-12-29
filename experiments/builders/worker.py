@@ -220,7 +220,9 @@ class Evidence:
                     and any(f.startswith(f'/work/target/{TARGET}/debug/')
                             for f in event['filenames']), 'wrong output')
             self.artifact = True
-        elif binary and event['reason'] == 'compiler-message':
+        elif (event['reason'] == 'compiler-message'
+              and unit.get('src_path', '').removeprefix('/source/') in self.paths):
+            # Cargo also checks a recorded src/lib.rs as a dependency of the binary.
             message = event['message']
             if message['level'] != 'error':
                 return

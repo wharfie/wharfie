@@ -248,6 +248,24 @@ class WorkerTests(unittest.TestCase):
         proof.observe(b'{"reason":"build-finished","success":true}')
         self.assertEqual(proof.result(0), 'worker-error')
 
+    def test_recorded_library_error_is_a_mapped_compile_error(self):
+        # Cargo infers this target from src/lib.rs and checks it before the binary.
+        manifest = dict(self.plan['manifest'],
+                        files=self.files | {'src/lib.rs': self.files['src/main.rs']})
+        span = dict(file_name='src/lib.rs', is_primary=True, line_start=3, column_start=5)
+        for path, outcome, mapped in [('/source/src/lib.rs', 'compile-error', ['src/lib.rs']),
+                                      ('/work/cargo/dep/src/lib.rs', 'worker-error', [])]:
+            emitted = []
+            proof = Evidence(self.reserve(), manifest, emitted.append)
+            proof.observe(json.dumps(dict(
+                reason='compiler-message',
+                target=dict(kind=['lib'], name='count_words', src_path=path),
+                message=dict(level='error', message='mismatched types',
+                             code=dict(code='E0308'), spans=[span]))))
+            proof.observe(b'{"reason":"build-finished","success":false}')
+            self.assertEqual(proof.result(101), outcome)
+            self.assertEqual([item['path'] for item in emitted], mapped)
+
     def test_host_requires_pinned_identity_and_capabilities(self):
         cap = dict(protocol=1, state='accepting', slots=2, architecture='x86_64', system='Linux',
                    target=TARGET, image=PROFILE['image'], recipe=CHECK, isolation='private-no-network-v1',
