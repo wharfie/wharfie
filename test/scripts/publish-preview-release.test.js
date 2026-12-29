@@ -2490,6 +2490,42 @@ describe('preview publication reconciliation', () => {
     },
   );
 
+  it.each(['version', 'versions', 'dist-tags.preview-candidate'])(
+    'waits without republishing when only the npm %s observation lags',
+    async (lagging) => {
+      const { artifactDir, candidate } = await fixture();
+      const fake = createFakeCommands(candidate);
+      const dependencies = delayedVisibilityDependencies(fake);
+      const run = dependencies.runCommand;
+      let lagged = false;
+      dependencies.runCommand = async (command, args, options) => {
+        const value = await run(command, args, options);
+        if (
+          lagged ||
+          command !== 'npm' ||
+          args[0] !== 'view' ||
+          !options?.timeoutMs
+        )
+          return value;
+        const read = args[2] === '--json' ? 'version' : args[2];
+        if (read !== lagging) return value;
+        lagged = true;
+        if (read === 'version') throw makeNpmNotFoundFailure();
+        return { stdout: read === 'versions' ? '[]' : 'null', stderr: '' };
+      };
+      await expect(
+        publishPreviewRelease(
+          { artifactDir, deferFinalize: true },
+          dependencies,
+        ),
+      ).resolves.toMatchObject({ published: true, finalized: false });
+      expect(dependencies.waits).toHaveLength(1);
+      expect(
+        mutationCalls(fake.state).filter(({ args }) => args[0] === 'publish'),
+      ).toHaveLength(1);
+    },
+  );
+
   it('does not wait on an absent initial registry or release preflight', async () => {
     const { artifactDir, candidate } = await fixture();
     const fake = createFakeCommands(candidate);
