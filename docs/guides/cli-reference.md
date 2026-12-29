@@ -1601,14 +1601,34 @@ across users and data roots in the same host network namespace:
 
 - v2 uses a Linux abstract socket, or loopback TCP port 16384–32767 on
   macOS and Windows, below their default ephemeral ranges.
-- v1 still reserves the original loopback TCP port (49152–65535) for
-  compatibility with older packaged executables, including v0.0.17.
+- v1 still reserves the original loopback TCP port (49152–65535) so that
+  v1-only executables are excluded. Those are any built with Wharfie v0.0.18
+  or earlier. v0.0.19 is the first release that takes both locks.
 
-Both are released on process exit. If either address is busy, inspect the
-reported endpoint and retry when it is free. An unrelated listener can still
-block this transition release, including on the old ephemeral port. A failed
-bind cannot identify the owner, and even a known unrelated listener could
-exit and let an older controller start mid-operation. There is no bypass.
+Both are released on process exit. If either address is busy, the command
+stops. The error names the lock (`current (v2)` or `legacy (v1)`), its address
+and a read-only command that lists the holder:
+
+| Controller | TCP port                            | v2 socket                                      |
+| ---------- | ----------------------------------- | ---------------------------------------------- |
+| Linux      | `sudo ss -tanp 'sport = :<port>'`   | `sudo ss -xap \| grep -F '@wharfie-lock-<id>'` |
+| macOS      | `sudo lsof -nP -iTCP:<port>`        | Not used                                       |
+| Windows    | `netstat -ano \| findstr ":<port>"` | Not used                                       |
+
+Run it on the controller's host, inside the same container if there is one,
+and omit `sudo` if you are already root. The holder has `<port>` as its
+local port; ignore connections to that port on
+another host. Without `ss`, `/proc/net/unix` still shows whether the v2 socket
+is held, but not by which process.
+
+If the holder is a Wharfie command, let it finish. Otherwise wait for the
+port to become free or reconfigure the other program. An empty
+result means the address may already be free, so retry.
+
+An unrelated program can still block this transition release on the old
+ephemeral port. Wharfie does not try to identify the holder or continue
+without v1: even a known unrelated listener could exit and let an older
+controller start mid-operation. There is no bypass.
 
 A future v2-only controller can run alongside these dual-lock controllers,
 **never alongside v1-only ones**. Before dropping the v1 bind, require a
