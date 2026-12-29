@@ -569,7 +569,10 @@ fn a_restarted_worker_starts_only_the_latest_missed_minute() -> Result<()> {
     assert_eq!(app.output(missed)?, json!({"from": "every-minute"}));
     let completed = schedule(&app, "every-minute")?;
     assert_eq!(completed["health"]["lastTerminal"]["status"], "COMPLETED");
-    assert!(completed["health"]["lastSuccess"].is_number(), "{completed}");
+    assert!(
+        completed["health"]["lastSuccess"].is_number(),
+        "{completed}"
+    );
     let waiting = schedule(&app, "one-approval")?;
     assert_eq!(waiting["health"]["running"], 1, "{waiting}");
     assert_eq!(waiting["health"]["lastSuccess"], Value::Null);

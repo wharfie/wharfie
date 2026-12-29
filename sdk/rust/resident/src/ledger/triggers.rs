@@ -712,6 +712,8 @@ mod tests {
     };
     use std::path::Path;
 
+    mod health;
+
     const MINUTE: u64 = 60_000;
     const HOUR: u64 = 60 * MINUTE;
     /// 2026-05-01T12:30Z
@@ -760,10 +762,13 @@ mod tests {
         let step = json!({
             "id": "one", "kind": "activity", "activity": "a", "input": {"kind": "workflow-input"},
         });
+        let mut timed = step.clone();
+        timed["timeoutMs"] = json!(1000);
         let mut manifest = json!({
             "kind": "wharfie.native-app", "schemaVersion": 1,
             "app": {"id": "effects"}, "activities": {"a": {}},
             "workflows": {
+                "timed": {"steps": [timed]},
                 "work": {"steps": [step]},
                 "approval": {"steps": [{"id": "approve", "kind": "signal"}]},
             },
@@ -1240,11 +1245,18 @@ mod tests {
         assert!(matches!(deliver(&mut worker)?, Delivered::Started(_)));
         finish(&mut worker, ONE)?;
         let mut db = worker.stop()?;
-        let status = db.trigger_status()?;
+        // What is known about outcomes does shrink; see the tests of health.
+        let progress = |db: &mut Ledger| -> Result<Value> {
+            let mut status = db.trigger_status()?;
+            let schedule = status["schedules"][0].as_object_mut();
+            schedule.context("schedule")?.remove("health");
+            Ok(status)
+        };
+        let status = progress(&mut db)?;
         let old = ids::occurrence("effects", "refresh", ONE + HOUR);
         let report = db.prune(ONE + 3 * HOUR, false)?;
         assert_eq!(report["names"], json!([old]));
-        assert_eq!(db.trigger_status()?, status);
+        assert_eq!(progress(&mut db)?, status);
         assert_eq!(logins(&db)?, [only(START), catch_up(ONE)]);
         assert!(Ledger::inspect(root.path(), &old).is_err());
         db.pause_admission(0)?;
@@ -1287,7 +1299,7 @@ mod tests {
         // Each handoff makes the last decided minute the new boundary.
         let mut status = status;
         status["schedules"][0]["activationBoundary"] = json!(ONE + 2 * HOUR);
-        assert_eq!(worker.db.trigger_status()?, status);
+        assert_eq!(progress(&mut worker.db)?, status);
         assert_eq!(runs(&worker.db)?, 4);
         worker.at(ONE + 3 * HOUR)?;
         assert_eq!(runs(&worker.db)?, 5);
