@@ -1,0 +1,27 @@
+name: Builder latency evidence
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'experiments/builders/latency/**'
+      - 'experiments/builders/benchmark.py'
+      - 'experiments/builders/macos-arm64.jsonl'
+      - 'test/fixtures/apps/builder-count-words/**'
+      - '.github/workflows/builder-latency.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -B experiments/builders/latency/decide_test.py
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: python3 -B experiments/builders/latency/parity_test.py
