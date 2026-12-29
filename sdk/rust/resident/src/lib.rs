@@ -39,6 +39,7 @@ mod login;
 mod native;
 mod operator;
 mod ops;
+mod power;
 mod scheduler;
 mod service;
 pub mod transcript;

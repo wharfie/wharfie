@@ -64,19 +64,21 @@ pub(super) fn verify_holders(db: &Connection, app: &str) -> Result<()> {
 
 /// Skip fenced writers without blocking unrelated work. Repeat this selection
 /// under the claim transaction after launching a child.
-pub(super) fn ready(db: &Connection, epoch: i64, revision: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT p.name FROM pending p
+pub(super) fn ready(
+    db: &Connection,
+    epoch: i64,
+    revision: &str,
+    source: &crate::power::Source,
+) -> Result<Option<String>> {
+    let mut select = db.prepare(
+        "SELECT p.name FROM pending p
          LEFT JOIN writers w ON w.name=p.name
          WHERE p.phase='READY'
            AND EXISTS(SELECT 1 FROM authority WHERE mode='RUNNING' AND epoch=?1 AND revision=?2)
            AND NOT EXISTS(SELECT 1 FROM writers h WHERE h.writer_group=w.writer_group AND h.held=1)
-         ORDER BY p.due_ms, p.rowid LIMIT 1",
-            params![epoch, revision],
-            |r| r.get(0),
-        )
-        .optional()?)
+         ORDER BY p.due_ms, p.rowid",
+    )?;
+    super::triggers::wake::first(db, source, select.query(params![epoch, revision])?)
 }
 
 // A foreground session holds exclusive authority. Refuse before installing

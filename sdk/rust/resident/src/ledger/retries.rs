@@ -166,16 +166,13 @@ enum Interrupted {
     Job(String),
 }
 
-fn due(db: &Connection, now: u64) -> Result<Option<Interrupted>> {
+fn due(db: &Connection, now: u64, source: &crate::power::Source) -> Result<Option<Interrupted>> {
     if exists(db)? {
-        let name: Option<String> = db
-            .query_row(
-                "SELECT name FROM step_retries WHERE due_ms<=?1 AND poll_ms<=?1
-                 ORDER BY due_ms, rowid LIMIT 1",
-                [now],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let mut select = db.prepare(
+            "SELECT name FROM step_retries WHERE due_ms<=?1 AND poll_ms<=?1
+                 ORDER BY due_ms, rowid",
+        )?;
+        let name = super::triggers::wake::first(db, source, select.query([now])?)?;
         if let Some(name) = name {
             return Ok(Some(Interrupted::Step(name)));
         }
@@ -220,7 +217,7 @@ impl Ledger {
         now: u64,
         claim: bool,
     ) -> Result<Repeat> {
-        if due(&self.0, now)?.is_none() {
+        if due(&self.0, now, &self.3)?.is_none() {
             return Ok(Repeat::Nothing);
         }
         // Repeat the selection under the write lock. A drain, a takeover, a
@@ -234,7 +231,7 @@ impl Ledger {
         if authority.mode != "RUNNING" {
             return Ok(Repeat::Nothing);
         }
-        let Some(interrupted) = due(&tx, now)? else {
+        let Some(interrupted) = due(&tx, now, &self.3)? else {
             return Ok(Repeat::Nothing);
         };
         let later = |table: &str, key: &str, id: &str| -> Result<()> {

@@ -8,6 +8,7 @@ use crate::{
     login,
     native::ids,
     now_ms,
+    power::Wake,
     warning::warn,
     webhook::{Answer, Delivery, Endpoint, Listener},
 };
@@ -288,9 +289,16 @@ impl<'a> Service<'a> {
         }
         let mut decided = true;
         let mut observations = Vec::new();
+        let mut wake = None;
         // Search outside of the write transaction. Only the owner of the store
         // moves a cursor, and `observe` checks that it is still where it was.
         for schedule in &self.schedules {
+            if schedule.wait_for_full_wake && *wake.get_or_insert_with(db.3.wake) != Wake::Full {
+                // Neither consume a login nor advance the horizon. The normal
+                // one-second look will reconsider even within this minute.
+                decided = false;
+                continue;
+            }
             let observation = self
                 .decide(db, schedule, now)
                 .with_context(|| format!("schedule {}", schedule.id))?;
