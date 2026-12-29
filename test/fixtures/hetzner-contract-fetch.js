@@ -4,7 +4,10 @@ const fixture = JSON.parse(process.env.HETZNER_CONTRACT_FIXTURE ?? '{}');
 /** @type {string[]} */
 const requests = [];
 
-globalThis.fetch = async (input, init) => {
+globalThis.fetch = async (
+  /** @type {unknown} */ input,
+  /** @type {{method?: string}} */ init = {},
+) => {
   const { origin, pathname } = new URL(String(input));
   requests.push(`${init?.method} ${origin}${pathname}`);
   const key = pathname.replace('/v1/', '');
