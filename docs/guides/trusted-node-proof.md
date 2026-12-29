@@ -137,6 +137,12 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
   generation. A connection lost between claim and start releases the claim as
   an `ABANDONED` attempt and waits for the same retry. There is no
   unmanaged-effect exactly-once guarantee.
+- A separate connection-loss case breaks only the data connection after
+  physical entry. It keeps the lease broker reachable and reconnects to the
+  same worker PID. Repeating the original submission must return the same
+  blocked run. The physical entry log must show `30` just once, followed by
+  `50` and `51` from new work. A successful reconnect does not resolve the
+  earlier uncertainty.
 - The coordinator-loss fixtures deliberately cut a settled, sealed LMDB
   checkpoint under a closed barrier. One kills the owner before the second
   start. Another pauses renewal and holds a real terminal transaction until
