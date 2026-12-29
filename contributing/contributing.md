@@ -66,6 +66,8 @@ have separate checks. Run the ones relevant to the change and distinguish a
 local pass from hosted Linux or live-provider evidence. The
 [development validation guide](../docs/guides/development-validation.md)
 defines each gate, its exclusions, and failure diagnostics.
+The [scheduled Hetzner check](hetzner-contract.md) runs outside the merge gate
+and needs its own read-only token.
 
 Application examples meant for users belong in `examples/`. Repository-only
 application fixtures belong in `test/fixtures/apps/` and participate in test

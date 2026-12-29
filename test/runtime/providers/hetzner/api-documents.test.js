@@ -631,4 +631,36 @@ describe('Hetzner API response documents', () => {
       new TypeError('Hetzner API response document is invalid.'),
     );
   });
+
+  it.each([
+    [
+      'deprecation.unavailable_after',
+      () =>
+        decodeHetznerImage(
+          image({ deprecation: { announced: '2026-11-01T00:00:00Z' } }),
+        ),
+    ],
+    [
+      'location.network_zone',
+      () =>
+        decodeHetznerServer(
+          server({ location: location({ network_zone: null }) }),
+        ),
+    ],
+    [
+      'meta.pagination.last_page',
+      () =>
+        decodeHetznerPagination({
+          meta: {
+            pagination: {
+              ...PRODUCTION_IMAGES_RESPONSE.meta.pagination,
+              last_page: 'one',
+            },
+          },
+        }),
+    ],
+    ['meta.pagination', () => decodeHetznerPagination({ images: [] })],
+  ])('locates the rejected field at %s', (path, decode) => {
+    expect(decode).toThrow(expect.objectContaining({ path }));
+  });
 });

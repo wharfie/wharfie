@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { describe, expect, it } from '@jest/globals';
 
@@ -117,12 +118,36 @@ const SCRIPT = path.join(
   'verify-hetzner-api-contract.js',
 );
 
-/** @param {Record<string, string>} env - Exact child environment. */
+const FAKE_FETCH = pathToFileURL(
+  path.join(process.cwd(), 'test', 'fixtures', 'hetzner-contract-fetch.js'),
+).href;
+
+/**
+ * Run the real command with every request answered by the preloaded fixture.
+ * @param {Record<string, string>} env - Exact child environment.
+ */
 function runScript(env) {
-  return spawnSync(process.execPath, [SCRIPT], {
+  return spawnSync(process.execPath, ['--import', FAKE_FETCH, SCRIPT], {
     env: { PATH: process.env.PATH ?? '', ...env },
     encoding: 'utf8',
     timeout: 30000,
+  });
+}
+
+/** @param {Record<string, any>} image - The only image in the catalog. */
+function catalogFixture(image) {
+  return JSON.stringify({
+    locations: [
+      {
+        id: 1,
+        name: 'fsn1',
+        city: 'Falkenstein',
+        country: 'DE',
+        network_zone: 'eu-central',
+      },
+    ],
+    server_types: [serverType('cpx12', true)],
+    images: [image],
   });
 }
 
@@ -180,6 +205,45 @@ describe('verify-hetzner-api-contract', () => {
     expect(report.reads.images).toEqual({
       decoded: false,
       error: 'Hetzner API response document is invalid.',
+      path: 'images[0].deprecation',
+    });
+  });
+
+  it.each([
+    [
+      'images',
+      { images: [productionImage(), productionImage({ id: 2, os_flavor: 7 })] },
+      'images[1].os_flavor',
+    ],
+    [
+      'serverTypes',
+      {
+        serverTypes: [
+          {
+            ...serverType('cx23', true),
+            locations: [{ id: 1, name: 'fsn1', recommended: false }],
+          },
+        ],
+      },
+      'server_types[0].locations[0].available',
+    ],
+    [
+      'serverTypes',
+      { serverTypes: [{ ...serverType('cx23', true), locations: undefined }] },
+      'server_types[0].locations',
+    ],
+    ['images', { images: [null] }, 'images[0]'],
+  ])('locates a malformed %s response', async (name, options, location) => {
+    const report = await checkHetznerApiContract({
+      api: clientFor(options),
+      location: 'fsn1',
+    });
+
+    expect(report.result).toBe('failed');
+    expect(report.reads[name]).toEqual({
+      decoded: false,
+      error: 'Hetzner API response document is invalid.',
+      path: location,
     });
   });
 
@@ -227,17 +291,50 @@ describe('verify-hetzner-api-contract', () => {
     },
   );
 
+  it('sends only GET requests from the real command and keeps the token out of its output', () => {
+    const { deprecation: _omitted, ...withoutDeprecation } = productionImage({
+      description: 'provider-value',
+    });
+    const token = 'fixture-secret-token';
+    const passed = runScript({
+      HCLOUD_TOKEN: token,
+      HETZNER_CONTRACT_FIXTURE: catalogFixture(productionImage()),
+    });
+    const failed = runScript({
+      HCLOUD_TOKEN: token,
+      HETZNER_CONTRACT_FIXTURE: catalogFixture(withoutDeprecation),
+    });
+
+    for (const run of [passed, failed]) {
+      expect(JSON.parse(run.stderr)).toEqual([
+        'GET https://api.hetzner.cloud/v1/images',
+        'GET https://api.hetzner.cloud/v1/locations',
+        'GET https://api.hetzner.cloud/v1/server_types',
+      ]);
+      expect(run.stdout + run.stderr).not.toContain(token);
+    }
+    expect(passed.status).toBe(0);
+    expect(JSON.parse(passed.stdout).result).toBe('passed');
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).not.toContain('provider-value');
+    expect(JSON.parse(failed.stdout)).toMatchObject({
+      result: 'failed',
+      reads: { images: { decoded: false, path: 'images[0].deprecation' } },
+    });
+  });
+
   it('exits cleanly without a usable token and never makes a request', () => {
-    const missing = runScript({});
+    // Actions passes an unset secret as an empty string.
+    const missing = runScript({ HCLOUD_TOKEN: '' });
     const malformed = runScript({ HCLOUD_TOKEN: ' not-a-trimmed-token ' });
 
     expect(missing.status).toBe(2);
     expect(missing.stderr).toBe(
-      'verify:hetzner:contract requires HCLOUD_TOKEN.\n',
+      'verify:hetzner:contract requires HCLOUD_TOKEN.\n[]\n',
     );
     expect(malformed.status).toBe(2);
     expect(malformed.stderr).toBe(
-      'verify:hetzner:contract could not create a read client: Hetzner API client options are invalid.\n',
+      'verify:hetzner:contract could not create a read client: Hetzner API client options are invalid.\n[]\n',
     );
     expect(malformed.stdout).toBe('');
   });

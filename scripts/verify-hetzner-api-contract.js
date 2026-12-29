@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { createHetznerPreviewApiClient } from '../src/core/runtime/providers/hetzner/api-client.js';
+import { HetznerDocumentError } from '../src/core/runtime/providers/hetzner/api-documents.js';
 import {
   selectImage,
   selectLocation,
@@ -18,7 +19,7 @@ import {
 /**
  * @param {string} name - Read label.
  * @param {() => Promise<unknown>} request - Provider read.
- * @returns {Promise<{name: string, decoded: boolean, value?: any, error?: string}>} - Outcome.
+ * @returns {Promise<{name: string, decoded: boolean, value?: any, error?: string, path?: string}>} - Outcome.
  */
 async function read(name, request) {
   try {
@@ -29,6 +30,8 @@ async function read(name, request) {
       decoded: false,
       // Client and decoder errors carry fixed, body-free messages.
       error: error instanceof Error ? error.message : 'unknown failure',
+      // Decoder-owned field names and list indexes, never provider data.
+      ...(error instanceof HetznerDocumentError ? { path: error.path } : {}),
     };
   }
 }
@@ -78,7 +81,11 @@ export async function checkHetznerApiContract({ api, location }) {
         outcome.name,
         outcome.decoded
           ? { decoded: true, count: outcome.value.length }
-          : { decoded: false, error: outcome.error },
+          : {
+              decoded: false,
+              error: outcome.error,
+              ...(outcome.path === undefined ? {} : { path: outcome.path }),
+            },
       ]),
     ),
     selection,

@@ -1,6 +1,68 @@
 const INVALID_DOCUMENT = 'Hetzner API response document is invalid.';
 
 /**
+ * A fixed-message decoder failure that also locates the rejected field. The
+ * path holds only names this module reads and list indexes, never provider
+ * keys or values.
+ */
+export class HetznerDocumentError extends TypeError {
+  /** @param {string} path - Location in the response, e.g. `images[0].type`. */
+  constructor(path) {
+    super(INVALID_DOCUMENT);
+    this.path = path;
+  }
+}
+
+/**
+ * Locate a decoder failure under one response field or list index.
+ * @template T
+ * @param {string} segment - Decoder-owned field name or `[index]`.
+ * @param {() => T} decode - Nested decoder.
+ * @returns {T} - Decoded value.
+ */
+function at(segment, decode) {
+  try {
+    return decode();
+  } catch (error) {
+    if (!(error instanceof TypeError) || error.message !== INVALID_DOCUMENT) {
+      throw error;
+    }
+    const nested = error instanceof HetznerDocumentError ? error.path : '';
+    const separator = nested === '' || nested.startsWith('[') ? '' : '.';
+    throw new HetznerDocumentError(`${segment}${separator}${nested}`);
+  }
+}
+
+/**
+ * @template T
+ * @param {Record<string, any>} value - Object holding the field.
+ * @param {string} name - Provider field name.
+ * @param {(field: unknown) => T} decode - Field decoder.
+ * @returns {T} - Decoded field.
+ */
+function field(value, name, decode) {
+  return at(name, () =>
+    decode(Object.hasOwn(value, name) ? value[name] : undefined),
+  );
+}
+
+/**
+ * @template T
+ * @param {Record<string, any>} value - Object holding the list.
+ * @param {string} name - Provider field name.
+ * @param {(item: unknown) => T} decode - Item decoder.
+ * @returns {Readonly<T[]>} - Frozen decoded list.
+ */
+function listField(value, name, decode) {
+  return field(value, name, (items) => {
+    if (!Array.isArray(items)) throw new TypeError(INVALID_DOCUMENT);
+    return Object.freeze(
+      items.map((item, index) => at(`[${index}]`, () => decode(item))),
+    );
+  });
+}
+
+/**
  * @param {unknown} value - Candidate object.
  * @returns {value is Record<string, any>} - Whether the value is an object.
  */
@@ -39,6 +101,15 @@ function nonEmptyString(value) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TypeError(INVALID_DOCUMENT);
   }
+  return value;
+}
+
+/**
+ * @param {unknown} value - Candidate boolean.
+ * @returns {boolean} - Validated boolean.
+ */
+function booleanValue(value) {
+  if (typeof value !== 'boolean') throw new TypeError(INVALID_DOCUMENT);
   return value;
 }
 
@@ -88,8 +159,8 @@ function deprecation(value) {
   if (value === null) return null;
   if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
   return Object.freeze({
-    announced: nonEmptyString(value.announced),
-    unavailableAfter: nonEmptyString(value.unavailable_after),
+    announced: field(value, 'announced', nonEmptyString),
+    unavailableAfter: field(value, 'unavailable_after', nonEmptyString),
   });
 }
 
@@ -113,11 +184,11 @@ function resourceReference(value) {
 export function decodeHetznerLocation(value) {
   if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
   return Object.freeze({
-    id: identifier(value.id),
-    name: nonEmptyString(value.name),
-    city: nonEmptyString(value.city),
-    country: nonEmptyString(value.country),
-    networkZone: nonEmptyString(value.network_zone),
+    id: field(value, 'id', identifier),
+    name: field(value, 'name', nonEmptyString),
+    city: field(value, 'city', nonEmptyString),
+    country: field(value, 'country', nonEmptyString),
+    networkZone: field(value, 'network_zone', nonEmptyString),
   });
 }
 
@@ -126,20 +197,14 @@ export function decodeHetznerLocation(value) {
  * @returns {Readonly<{id: number, name: string, available: boolean, recommended: boolean, deprecation: Readonly<{announced: string, unavailableAfter: string}>|null}>} - Location availability.
  */
 function serverTypeLocation(value) {
-  if (
-    !isObject(value) ||
-    typeof value.available !== 'boolean' ||
-    typeof value.recommended !== 'boolean' ||
-    !Object.hasOwn(value, 'deprecation')
-  ) {
-    throw new TypeError(INVALID_DOCUMENT);
-  }
+  if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
   return Object.freeze({
-    id: identifier(value.id),
-    name: nonEmptyString(value.name),
-    available: value.available,
-    recommended: value.recommended,
-    deprecation: deprecation(value.deprecation),
+    id: field(value, 'id', identifier),
+    name: field(value, 'name', nonEmptyString),
+    available: field(value, 'available', booleanValue),
+    recommended: field(value, 'recommended', booleanValue),
+    // An absent field is undefined, which `deprecation` rejects.
+    deprecation: field(value, 'deprecation', deprecation),
   });
 }
 
@@ -148,17 +213,15 @@ function serverTypeLocation(value) {
  * @returns {Readonly<{id: number, name: string, architecture: string, cores: number, memory: number, disk: number, locations: Readonly<ReturnType<typeof serverTypeLocation>[]>}>} - Server type.
  */
 export function decodeHetznerServerType(value) {
-  if (!isObject(value) || !Array.isArray(value.locations)) {
-    throw new TypeError(INVALID_DOCUMENT);
-  }
+  if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
   return Object.freeze({
-    id: identifier(value.id),
-    name: nonEmptyString(value.name),
-    architecture: nonEmptyString(value.architecture),
-    cores: numberValue(value.cores),
-    memory: numberValue(value.memory),
-    disk: numberValue(value.disk),
-    locations: Object.freeze(value.locations.map(serverTypeLocation)),
+    id: field(value, 'id', identifier),
+    name: field(value, 'name', nonEmptyString),
+    architecture: field(value, 'architecture', nonEmptyString),
+    cores: field(value, 'cores', numberValue),
+    memory: field(value, 'memory', numberValue),
+    disk: field(value, 'disk', numberValue),
+    locations: listField(value, 'locations', serverTypeLocation),
   });
 }
 
@@ -169,24 +232,19 @@ export function decodeHetznerServerType(value) {
  * @returns {Readonly<{id: number, name: string|null, description: string, type: string, status: string, architecture: string, osFlavor: string, osVersion: string|null, rapidDeploy: boolean, deprecation: Readonly<{announced: string, unavailableAfter: string}>|null}>} - Image.
  */
 export function decodeHetznerImage(value) {
-  if (
-    !isObject(value) ||
-    typeof value.rapid_deploy !== 'boolean' ||
-    !Object.hasOwn(value, 'deprecation')
-  ) {
-    throw new TypeError(INVALID_DOCUMENT);
-  }
+  if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
   return Object.freeze({
-    id: identifier(value.id),
-    name: optionalString(value.name),
-    description: nonEmptyString(value.description),
-    type: nonEmptyString(value.type),
-    status: nonEmptyString(value.status),
-    architecture: nonEmptyString(value.architecture),
-    osFlavor: nonEmptyString(value.os_flavor),
-    osVersion: optionalString(value.os_version),
-    rapidDeploy: value.rapid_deploy,
-    deprecation: deprecation(value.deprecation),
+    id: field(value, 'id', identifier),
+    name: field(value, 'name', optionalString),
+    description: field(value, 'description', nonEmptyString),
+    type: field(value, 'type', nonEmptyString),
+    status: field(value, 'status', nonEmptyString),
+    architecture: field(value, 'architecture', nonEmptyString),
+    osFlavor: field(value, 'os_flavor', nonEmptyString),
+    osVersion: field(value, 'os_version', optionalString),
+    rapidDeploy: field(value, 'rapid_deploy', booleanValue),
+    // An absent field is undefined, which `deprecation` rejects.
+    deprecation: field(value, 'deprecation', deprecation),
   });
 }
 
@@ -289,7 +347,7 @@ export function decodeHetznerPrimaryIp(value) {
     assigneeType: nonEmptyString(value.assignee_type),
     autoDelete: value.auto_delete,
     blocked: value.blocked,
-    location: decodeHetznerLocation(value.location),
+    location: field(value, 'location', decodeHetznerLocation),
     labels: labels(value.labels),
     deleteProtected: value.protection.delete,
   });
@@ -346,7 +404,7 @@ export function decodeHetznerServer(value) {
     id: identifier(value.id),
     name: nonEmptyString(value.name),
     status: nonEmptyString(value.status),
-    location: decodeHetznerLocation(value.location),
+    location: field(value, 'location', decodeHetznerLocation),
     // Provisioning waits for an ID. Destroy must distinguish that transient
     // projection from an explicitly empty IPv4 slot.
     ...(publicIpv4HasNoIdentifier ? { publicIpv4Unidentified: true } : {}),
@@ -407,10 +465,8 @@ export function decodeHetznerAction(value) {
  * @returns {Readonly<T[]>} - Frozen decoded list.
  */
 function decodeList(value, key, decode) {
-  if (!isObject(value) || !Array.isArray(value[key])) {
-    throw new TypeError(INVALID_DOCUMENT);
-  }
-  return Object.freeze(value[key].map((item) => decode(item)));
+  if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
+  return listField(value, key, decode);
 }
 
 /**
@@ -433,16 +489,22 @@ function decodeSingle(value, key, decode) {
  * @returns {Readonly<{page: number, perPage: number, previousPage: number|null, nextPage: number|null, lastPage: number|null, totalEntries: number|null}>} - Pagination.
  */
 export function decodeHetznerPagination(value) {
-  if (
-    !isObject(value) ||
-    !isObject(value.meta) ||
-    !isObject(value.meta.pagination)
-  ) {
-    throw new TypeError(INVALID_DOCUMENT);
-  }
-  const pagination = value.meta.pagination;
-  const page = identifier(pagination.page);
-  const perPage = identifier(pagination.per_page);
+  return at('meta.pagination', () => {
+    if (!isObject(value) || !isObject(value.meta)) {
+      throw new TypeError(INVALID_DOCUMENT);
+    }
+    return paginationEvidence(value.meta.pagination);
+  });
+}
+
+/**
+ * @param {unknown} pagination - Candidate pagination object.
+ * @returns {ReturnType<typeof decodeHetznerPagination>} - Pagination.
+ */
+function paginationEvidence(pagination) {
+  if (!isObject(pagination)) throw new TypeError(INVALID_DOCUMENT);
+  const page = field(pagination, 'page', identifier);
+  const perPage = field(pagination, 'per_page', identifier);
   /**
    * @param {unknown} candidate - Candidate nullable page.
    * @returns {number|null} - Page number.
@@ -451,13 +513,13 @@ export function decodeHetznerPagination(value) {
     if (candidate === null) return null;
     return identifier(candidate);
   };
-  const previousPage = nullablePage(pagination.previous_page);
-  const nextPage = nullablePage(pagination.next_page);
-  const lastPage = nullablePage(pagination.last_page);
+  const previousPage = field(pagination, 'previous_page', nullablePage);
+  const nextPage = field(pagination, 'next_page', nullablePage);
+  const lastPage = field(pagination, 'last_page', nullablePage);
   const totalEntries =
     pagination.total_entries === null
       ? null
-      : numberValue(pagination.total_entries);
+      : field(pagination, 'total_entries', numberValue);
   if (
     totalEntries !== null &&
     (!Number.isSafeInteger(totalEntries) || totalEntries < 0)

@@ -57,6 +57,9 @@ or exactly one current Ubuntu 24.04 image cannot be selected:
 HCLOUD_TOKEN="$HETZNER_TOKEN" npm run verify:hetzner:contract -- --location fsn1
 ```
 
+The same check [runs daily in CI](../../contributing/hetzner-contract.md) with a
+read-only token.
+
 ## Run one provider
 
 From the checkout, substitute your controller's public IPv4 `/32`:
