@@ -182,3 +182,30 @@ pub fn bind_webhooks(webhooks: &Section<DeclaredWebhook>) -> Vec<Webhook> {
     });
     webhooks.collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn waiting_for_full_wake_is_an_explicit_calendar_policy() -> Result<()> {
+        let mut definition = json!({
+            "cron":"* * * * *", "workflow":"report", "input":null,
+            "missed":"latest", "overlap":"coalesce"
+        });
+        let parse = |value: &Value| -> Result<()> {
+            serde_json::from_value::<DeclaredSchedule>(value.clone())?.check()
+        };
+        parse(&definition)?;
+        let default_policy = ids::schedule_policy(&definition);
+        definition["waitForFullWake"] = json!(true);
+        parse(&definition)?;
+        assert_ne!(ids::schedule_policy(&definition), default_policy);
+        for invalid in [Value::Null, json!("true"), json!(1)] {
+            definition["waitForFullWake"] = invalid;
+            assert!(parse(&definition).is_err());
+        }
+        Ok(())
+    }
+}
