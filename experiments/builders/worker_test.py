@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from host.placement import preflight
 from serverless.reservations import Reservations
-from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, qualify, reconcile, run, sha, submit
+from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, consume, qualify, reconcile, run, sha, submit
 
 
 PROFILE = dict(destination='SHA256:' + 'b' * 64, image='a' * 64, target=TARGET,
@@ -55,11 +55,11 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.reserve()
         self.plan['recipe'] = CHECK
-        self.files['src/../other.rs'] = self.files['src/main.rs']
+        self.files['src/sub/../other.rs'] = self.files['src/main.rs']
         self.record()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'unsupported source path'):
             self.reserve()
-        del self.files['src/../other.rs']
+        del self.files['src/sub/../other.rs']
         self.record()
         (self.job / 'blobs' / self.files['src/main.rs']['sha256']).write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'wrong blob'):
@@ -247,6 +247,22 @@ class WorkerTests(unittest.TestCase):
         proof = Evidence(self.reserve(), self.plan['manifest'], print)
         proof.observe(b'{"reason":"build-finished","success":true}')
         self.assertEqual(proof.result(0), 'worker-error')
+
+    def test_incomplete_or_overlong_output_cannot_certify_a_check(self):
+        process = Mock()
+        proof = Mock()
+        with patch('worker.selectors.DefaultSelector'), \
+                patch('worker.os.read', side_effect=[b'{"reason":', b'']), \
+                self.assertRaisesRegex(ValueError, 'truncated output'):
+            consume(process, proof, lambda: False, 30)
+        with patch('worker.selectors.DefaultSelector'), \
+                patch('worker.os.read', side_effect=[b'x' * 65536] * 64 + [b'\n']):
+            self.assertEqual(consume(process, proof, lambda: False, 30), 'output-limit')
+        with patch('worker.selectors.DefaultSelector'), \
+                patch('worker.time.monotonic', side_effect=[0, 41]):
+            self.assertEqual(consume(process, proof, lambda: False, 30), 'timeout')
+        proof.result.assert_not_called()
+        process.wait.assert_not_called()
 
     def test_recorded_library_error_is_a_mapped_compile_error(self):
         # Cargo infers this target from src/lib.rs and checks it before the binary.
