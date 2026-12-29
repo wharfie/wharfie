@@ -59,9 +59,10 @@ HCLOUD_TOKEN="$HETZNER_TOKEN" npm run verify:hetzner:contract -- --location fsn1
 
 ## Compare the account before and after a run
 
-For the clean-account proof, add `--account-inventory` to each non-soak
-command below. Use a dedicated, quiet AWS account and region or Hetzner
-project. Keep the same credentials until cleanup finishes. In addition to
+For the clean-account proof, add `--account-inventory` to the initial
+`--provider` command only. `--cleanup` reads the saved setting; do not
+repeat the flag or use it with a soak. Use a dedicated, quiet AWS account
+and region or Hetzner project. Keep the same credentials until cleanup finishes. In addition to
 the normal ownership checks, the controller needs to **list without
 ownership filters**:
 
@@ -70,8 +71,9 @@ ownership filters**:
 - Hetzner: servers, primary IPs and firewalls in the project.
 
 The controller saves `account-before.json` before authorizing apply. It
-records IDs and fingerprints of the provider descriptions, not the raw
-descriptions. Incomplete or oversized listings fail the proof. After destroy,
+records IDs and fingerprints, not raw descriptions. On Hetzner the fingerprint
+covers only fields retained by the status decoder. Changes to other fields
+are invisible. Incomplete or oversized listings fail the proof. After destroy,
 it checks the journal's `purge` policy, verifies owned resources are absent
 and compares the listing with the pinned baseline. Inspect `account-after.json`
 for added, removed or changed resources. A passing comparison requires
