@@ -73,7 +73,10 @@ function awsPorts(overrides = {}) {
 /** @param {Record<string, any>} [overrides] */
 function hetznerPorts(overrides = {}) {
   const api = {
-    listServers: jest.fn(async () => [{ id: 7, name: 'private-name' }]),
+    listServers: jest.fn(async (/** @type {object} */ filters) => {
+      expect(filters).toEqual({});
+      return [{ id: 7, name: 'private-name' }];
+    }),
     listPrimaryIps: jest.fn(async () => [{ id: 8 }]),
     listFirewalls: jest.fn(async () => []),
   };
@@ -172,7 +175,7 @@ describe('live deployment account inventory', () => {
     const ports = hetznerPorts();
     const before = await readLiveDeploymentAccountInventory(HETZNER, ports);
     expect(ports.requireHetznerBinding).not.toHaveBeenCalled();
-    expect(ports.api.listServers).toHaveBeenCalledWith({});
+    expect(ports.api.listServers).toHaveBeenCalledTimes(1);
     const ids = before.resources.map((/** @type {any} */ { id }) => id);
     expect(ids).toEqual(['8', '7']);
     expect(JSON.stringify(before)).not.toContain('private');
