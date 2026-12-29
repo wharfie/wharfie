@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { createCanonicalJsonSha256Id } from '../src/core/runtime/content-id.js';
+import { createAwsProviderScope } from '../src/core/runtime/deployment-provider-scope.js';
 import { assertSingleNodeDeploymentInstanceId } from '../src/core/runtime/single-node-deployment-identity.js';
 import { acquireSingleNodeDeploymentOperationLock } from '../src/core/runtime/single-node-deployment-operation-lock.js';
 import { createSingleNodeDeploymentJournalStore } from '../src/core/runtime/single-node-deployment-journal.js';
@@ -1149,6 +1150,8 @@ async function runAcceptance(options, dependencies) {
           next.deployment.deploymentInstanceId,
           state.deploymentInstanceId,
         );
+        if (state.account && state.provider === 'aws')
+          assert.deepEqual(next.providerSpec.scope, preview.providerSpec.scope);
         assert.notEqual(next.deployment.revisionId, state.guestRevisionId);
         assert.notEqual(
           next.deployment.artifact.artifactId,
@@ -1175,6 +1178,11 @@ async function runAcceptance(options, dependencies) {
           // Never record an apply attempt that cancellation already ruled out:
           // without a journal, cleanup could not retire the run.
           options.signal?.throwIfAborted();
+          if (state.provider === 'aws')
+            assert.equal(
+              before.providerScopeId,
+              createAwsProviderScope(preview.providerSpec.scope).providerScopeId,
+            );
           writeJson(runDir, 'account-before.json', before);
           state.account.baselineId = liveDeploymentAccountInventoryId(before);
           writeJson(runDir, 'run.json', state);
@@ -1203,6 +1211,12 @@ async function runAcceptance(options, dependencies) {
         assert.ok(journal !== null && journal.phase === 'active');
         state.incarnationId = journal.incarnationId;
         writeJson(runDir, 'run.json', state);
+        if (state.account && state.provider === 'aws')
+          assert.equal(
+            journal.providerIntent.intent.plan.providerSpec.providerScope
+              .providerScopeId,
+            createAwsProviderScope(preview.providerSpec.scope).providerScopeId,
+          );
         writeJson(runDir, 'apply.json', value);
         return { receipt: value, journalId: journal.journalId, journal };
       });
@@ -1507,6 +1521,14 @@ async function runAcceptance(options, dependencies) {
           state.account.baselineId,
           'Account baseline changed after apply was authorized.',
         );
+        // A fresh credential chain can resolve differently for each child.
+        // Matching endpoints alone do not identify the account that ran apply.
+        if (state.provider === 'aws')
+          assert.equal(
+            before.providerScopeId,
+            journal.providerIntent.intent.plan.providerSpec.providerScope
+              .providerScopeId,
+          );
         const deadline = ports.now() + 120_000;
         for (;;) {
           const account = compareLiveDeploymentAccountInventory(

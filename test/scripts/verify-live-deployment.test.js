@@ -21,6 +21,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
+import { createAwsProviderScope } from '../../src/core/runtime/deployment-provider-scope.js';
 import {
   liveDeploymentControllerEnvironment,
   liveDeploymentFailureDiagnostic,
@@ -189,7 +190,18 @@ function fixture(settings = {}) {
             phase: 'active',
             deploymentInstanceId: INSTANCE_ID,
             incarnationId: `wsnc1:${'d'.repeat(43)}`,
-            providerIntent: { provider: options.provider },
+            providerIntent: {
+              provider: options.provider,
+              ...(settings.journalScope
+                ? {
+                    intent: {
+                      plan: {
+                        providerSpec: { providerScope: settings.journalScope },
+                      },
+                    },
+                  }
+                : {}),
+            },
             resources: [
               { role: 'server', id: '123' },
               { role: 'primaryIp', id: '456' },
@@ -231,6 +243,9 @@ function fixture(settings = {}) {
           schemaVersion: 1,
           kind: 'wharfie.single-node-deployment.preview',
           provider: options.provider,
+          ...(settings.previewScope
+            ? { providerSpec: { scope: settings.previewScope } }
+            : {}),
           status: 'actionable',
           deployment: {
             appId: 'steady-file-demo',
@@ -493,6 +508,62 @@ describe('opt-in account inventory', () => {
   /** @param {string} runDir @param {string} name */
   const read = (runDir, name) =>
     JSON.parse(readFileSync(path.join(runDir, name), 'utf8'));
+
+  test('AWS requires both the previews and the deployment to match the inventoried account', async () => {
+    const scope = {
+      partition: 'aws',
+      accountId: '123456789012',
+      region: 'us-east-2',
+    };
+    const other = { ...scope, accountId: '210987654321' };
+    const baseline = createAwsProviderScope(scope);
+    const settings = {
+      options: {
+        provider: 'aws',
+        placement: scope.region,
+        accountInventory: true,
+      },
+      previewScope: scope,
+      journalScope: baseline,
+      soakPorts: {
+        accountInventory: async () => ({
+          ...inventory([]),
+          provider: 'aws',
+          placement: scope.region,
+          providerScopeId: baseline.providerScopeId,
+        }),
+      },
+    };
+    expect(await fixture(settings).run()).toMatchObject({ status: 'passed' });
+    const wrongPreview = fixture({ ...settings, previewScope: other });
+    expect(await wrongPreview.run()).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'account-before' },
+    });
+    expect(wrongPreview.events).not.toContain('apply');
+
+    const switched = fixture({
+      ...settings,
+      journalScope: createAwsProviderScope(other),
+    });
+    expect(await switched.run()).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'apply' },
+      cleanup: { failure: { phase: 'account-after' } },
+      workspaceRemoved: false,
+    });
+    expect(switched.events).toContain('destroy');
+    expect(switched.events).toContain('audit');
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: switched.runDir },
+      switched.ports,
+    );
+    expect(retry).toMatchObject({
+      status: 'failed',
+      cleanup: { failure: { phase: 'account-after' } },
+      workspaceRemoved: false,
+    });
+  });
 
   test('records a baseline before apply and retires only after the account matches it', async () => {
     const setup = inventoried([[foreign], [owned, foreign], [foreign]]);
