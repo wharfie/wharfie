@@ -1,0 +1,34 @@
+name: Builder worker conformance
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'experiments/builders/**'
+      - 'test/fixtures/apps/builder-count-words/**'
+      - '.github/workflows/builder-worker.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  local-worker:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -B experiments/builders/worker_test.py
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Build the recording client on the runner
+        run: cargo build --locked --manifest-path experiments/builders/client/Cargo.toml
+      - name: Seed a disposable image and check a broken edit and its fix
+        run: |
+          context=$(mktemp -d)
+          cp -R "$(rustc --print sysroot)" "$context/rust"
+          cp -R test/fixtures/apps/builder-count-words "$context/fixture"
+          docker build --file experiments/builders/Workerfile --iidfile "$RUNNER_TEMP/image" "$context"
+          python3 -B experiments/builders/worker_proof.py \
+            experiments/builders/client/target/debug/wharfie-builder "$(cat "$RUNNER_TEMP/image")"

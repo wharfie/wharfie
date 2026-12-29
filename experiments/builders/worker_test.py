@@ -1,0 +1,532 @@
+"""Provider-free lifecycle, placement and lost-reply conformance cases."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from host.placement import preflight, probe
+from serverless.reservations import Reservations
+from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, consume, qualify, reconcile, run, sha, submit
+
+
+PROFILE = dict(destination='SHA256:' + 'b' * 64, image='a' * 64, target=TARGET,
+               max_seconds=300, max_bytes=MIB, micros_per_second=1)
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.db = self.root / 'jobs'
+        self.ledger = Ledger(self.db, 1)
+        self.addCleanup(self.ledger.db.close)
+        self.job = self.root / 'job-first'
+        (self.job / 'blobs').mkdir(parents=True)
+        self.files = {}
+        for name in ('Cargo.lock', 'Cargo.toml', 'src/app.json', 'src/main.rs'):
+            data = (FIXTURE / name).read_bytes()
+            (self.job / 'blobs' / sha(data)).write_bytes(data)
+            self.files[name] = dict(sha256=sha(data), mode=420, size=len(data))
+        self.expires = int(time.time()) + 600
+        self.plan = dict(policy='local-recording-only/locked-source-v1', recipe=CHECK,
+                         profile=PROFILE, placement='host-forge', expires=self.expires,
+                         manifest=dict(files=self.files, excluded=[],
+                                       bytes=sum(item['size'] for item in self.files.values())))
+        self.record()
+
+    def record(self):
+        request = json.dumps(self.plan).encode()
+        (self.job / 'request').write_bytes(request)
+        self.receipt = dict(kind='wharfie.builder.job', schemaVersion=1, submission='first',
+                            digest=sha(request), placement='host-forge', state='recorded')
+
+    def reserve(self):
+        return submit(self.ledger, self.job, self.receipt, PROFILE, 'host-forge')
+
+    def test_identical_plans_cannot_exchange_recordings_or_withdrawals(self):
+        other = self.root / 'job-_first'
+        shutil.copytree(self.job, other)
+        with self.assertRaisesRegex(ValueError, 'wrong receipt'):
+            submit(self.ledger, self.job, dict(self.receipt, submission='First'),
+                   PROFILE, 'host-forge')
+        self.assertIsNone(self.ledger.inspect('First'))
+        row = self.reserve()
+        (other / 'cancelled').touch()
+        with self.assertRaisesRegex(ValueError, 'wrong receipt'):
+            submit(self.ledger, other, self.receipt, PROFILE, 'host-forge')
+        self.assertEqual(self.ledger.inspect('first'), row)
+        (other / 'cancelled').unlink()
+        self.ledger.cancel('first', row['attempt'])
+        accepted = submit(self.ledger, other, dict(self.receipt, submission='First'),
+                          PROFILE, 'host-forge')
+        self.assertEqual(accepted['submission'], 'First')
+
+    def test_run_cannot_admit_an_unknown_or_substitute_a_stale_attempt(self):
+        self.assertEqual(self.launch('lost')['state'], 'unknown')
+        self.assertIsNone(self.ledger.inspect('first'))
+        row = self.reserve()
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            self.launch('lost')
+        self.assertEqual(self.ledger.inspect('first'), row)
+
+    def test_profile_limits_must_match_in_type_as_well_as_value(self):
+        self.plan['profile'] = dict(PROFILE, max_seconds=1)
+        self.record()
+        for limit in (True, 1.0):
+            with self.assertRaisesRegex(ValueError, 'invalid limit'):
+                submit(self.ledger, self.job, self.receipt, dict(PROFILE, max_seconds=limit),
+                       'host-forge')
+        self.assertIsNone(self.ledger.inspect('first'))
+
+    def test_refusal_is_before_reservation(self):
+        self.plan['recipe'] = 'build'
+        self.record()
+        with self.assertRaises(ValueError):
+            self.reserve()
+        self.plan['recipe'] = CHECK
+        self.files['src/sub/../other.rs'] = self.files['src/main.rs']
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'unsupported source path'):
+            self.reserve()
+        del self.files['src/sub/../other.rs']
+        self.record()
+        (self.job / 'blobs' / self.files['src/main.rs']['sha256']).write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'wrong blob'):
+            self.reserve()
+        self.assertIsNone(self.ledger.inspect('first'))
+
+    def test_unstageable_name_does_not_strand_a_claim(self):
+        self.files['src/' + 'z' * 253 + '.rs'] = self.files['src/main.rs']
+        self.plan['manifest']['bytes'] += self.files['src/main.rs']['size']
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'unsupported source path'):
+            self.reserve()
+        self.assertIsNone(self.ledger.inspect('first'))
+
+    def test_race_and_lost_responses_across_clients(self):
+        gate = threading.Barrier(2)
+
+        def claim(_):
+            db = Ledger(self.db, 1)
+            try:
+                gate.wait(timeout=5)
+                row = submit(db, self.job, self.receipt, PROFILE, 'host-forge')
+                return row['attempt'], db.claim('first', row['attempt'])
+            finally:
+                db.db.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(claim, range(2))
+        self.assertEqual(a[0], b[0])
+        self.assertEqual(a[1] + b[1], 1)
+        self.assertEqual(self.reserve()['state'], 'claimed')
+        with self.assertRaisesRegex(ValueError, 'conflict'):
+            self.ledger.reserve(dict(self.receipt, digest='0' * 64), self.expires)
+        self.ledger.settle('first', 'stale', 'success', stopped=True)
+        self.assertEqual(self.reserve()['releases'], 0)
+        self.ledger.settle('first', a[0], 'success', stopped=True)
+        self.ledger.cancel('first', a[0])
+        self.ledger.settle('first', a[0], 'worker-error', stopped=True)
+        self.assertEqual(self.reserve()['outcome'], 'success')
+        self.assertEqual(self.reserve()['releases'], 1)
+
+    def test_bad_image_target_and_lock_are_separate_preflight_failures(self):
+        for status, reason in [(78, 'unsupported-toolchain'), (66, 'unavailable-input'),
+                               (124, 'timeout'), (125, 'worker-error')]:
+            with patch('worker.subprocess.run', return_value=Mock(returncode=status)), \
+                    self.assertRaisesRegex(ValueError, reason):
+                qualify(PROFILE['image'])
+        self.plan['profile'] = dict(PROFILE, target='aarch64-unknown-linux-gnu')
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'unsupported target'):
+            self.reserve()
+        self.plan['profile'] = PROFILE
+        data = b'# stale'
+        (self.job / 'blobs' / sha(data)).write_bytes(data)
+        self.files['Cargo.lock'] = dict(sha256=sha(data), mode=420, size=len(data))
+        self.plan['manifest']['bytes'] = sum(entry['size'] for entry in self.files.values())
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'stale-lock'):
+            self.reserve()
+        self.assertIsNone(self.ledger.inspect('first'))
+
+    def test_cancel_and_expire_before_start(self):
+        attempt = self.reserve()['attempt']
+        self.ledger.cancel('first', attempt)
+        with patch('worker.subprocess.check_output') as launch:
+            result = run(self.ledger, self.job, self.receipt, PROFILE, 'host-forge', attempt, print)
+            launch.assert_not_called()
+        self.assertEqual(result['state'], 'cancelled')
+        next_job = self.ledger.reserve(dict(self.receipt, submission='second'), self.expires)
+        with patch('worker.time.time', return_value=self.expires):
+            self.assertFalse(self.ledger.claim('second', next_job['attempt']))
+        self.assertEqual(self.ledger.inspect('second')['state'], 'expired')
+
+    def test_lost_reply_and_delayed_visibility_never_authorize_another_start(self):
+        lookup = lambda: reconcile(self.ledger, 'first', self.receipt['digest'])
+        self.assertEqual(lookup()['state'], 'unknown')
+        row = self.reserve()
+        attempt = row['attempt']
+        self.assertTrue(self.ledger.claim('first', attempt))
+        with patch.object(self.ledger, 'inspect', return_value=None):
+            self.assertEqual(lookup()['state'], 'unknown')
+        self.assertEqual(lookup()['attempt'], attempt)
+        self.assertFalse(self.ledger.claim('first', attempt))
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            reconcile(self.ledger, 'first', row['digest'], 'stale')
+        self.ledger.settle('first', attempt, 'success', stopped=True)
+        self.assertEqual(lookup()['outcome'], 'success')
+
+    def launch(self, attempt):
+        with patch('worker.os.getuid', return_value=1000):
+            return run(self.ledger, self.job, self.receipt, PROFILE, 'host-forge', attempt, print)
+
+    def test_expired_queued_job_does_not_hold_the_slot(self):
+        attempt = self.reserve()['attempt']
+        second = dict(self.receipt, submission='second')
+        with patch('worker.time.time', return_value=self.expires):
+            self.assertEqual(self.ledger.reserve(second, self.expires + 600)['state'], 'queued')
+            self.assertFalse(self.ledger.claim('first', attempt))
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['releases']), ('expired', 1))
+
+    def test_native_withdrawal_releases_a_queued_job(self):
+        attempt = self.reserve()['attempt']
+        (self.job / 'cancelled').touch()
+        with patch('worker.subprocess.check_output') as docker:
+            result = self.launch(attempt)
+            docker.assert_not_called()
+        self.assertEqual((result['state'], result['releases']), ('cancelled', 1))
+
+    def test_native_withdrawal_racing_the_claim_never_launches(self):
+        attempt = self.reserve()['attempt']
+        claim = self.ledger.claim
+
+        def withdraw_then_claim(*args):
+            (self.job / 'cancelled').touch()
+            return claim(*args)
+
+        with patch.object(self.ledger, 'claim', side_effect=withdraw_then_claim), \
+                patch('worker.subprocess.check_output') as docker:
+            result = self.launch(attempt)
+            docker.assert_not_called()
+        self.assertEqual((result['state'], result['releases']), ('cancelled', 1))
+
+    def test_native_withdrawal_wins_over_a_later_success(self):
+        attempt = self.reserve()['attempt']
+
+        def finish(*_):
+            (self.job / 'cancelled').touch()
+            return 'success'
+
+        with patch('worker.subprocess.check_output', return_value='c' * 64 + '\n'), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', side_effect=finish):
+            result = self.launch(attempt)
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('cancelled', None, 1))
+
+    def test_withdrawal_during_container_creation_prevents_start(self):
+        attempt = self.reserve()['attempt']
+
+        def create_or_remove(command, **_):
+            if command[1] == 'create':
+                (self.job / 'cancelled').touch()
+            return 'c' * 64
+
+        with patch('worker.subprocess.check_output', side_effect=create_or_remove) as docker, \
+                patch('worker.subprocess.Popen') as launch:
+            result = self.launch(attempt)
+        launch.assert_not_called()
+        self.assertEqual([args[0][1] for args, _ in docker.call_args_list], ['create', 'rm'])
+        self.assertEqual(result['state'], 'cancelled')
+
+    def test_expiry_during_creation_requires_removal_without_start(self):
+        attempt = self.reserve()['attempt']
+
+        def create_or_remove(command, **_):
+            if command[1] == 'create':
+                clock.return_value = self.expires
+            self.assertEqual(self.ledger.inspect('first')['releases'], 0)
+            return 'c' * 64
+
+        with patch('worker.time.time', return_value=self.expires - 1) as clock, \
+                patch('worker.subprocess.check_output', side_effect=create_or_remove) as docker, \
+                patch('worker.subprocess.Popen') as launch:
+            result = self.launch(attempt)
+        launch.assert_not_called()
+        self.assertEqual([args[0][1] for args, _ in docker.call_args_list], ['create', 'rm'])
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('expired', None, 1))
+
+    def test_withdrawal_before_settlement_beats_success(self):
+        attempt = self.reserve()['attempt']
+        settle = self.ledger.settle
+
+        def withdraw_then_settle(*args, **kwargs):
+            (self.job / 'cancelled').touch()
+            return settle(*args, **kwargs)
+
+        with patch('worker.subprocess.check_output', return_value='c' * 64), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'), \
+                patch.object(self.ledger, 'settle', side_effect=withdraw_then_settle):
+            result = self.launch(attempt)
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('cancelled', None, 1))
+
+    def test_failed_source_cleanup_keeps_the_slot(self):
+        attempt = self.reserve()['attempt']
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('worker.tempfile.TemporaryDirectory') as staging, \
+                patch('worker.subprocess.check_output', return_value='c' * 64), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'):
+            staging.return_value.__enter__.return_value = directory
+            staging.return_value.__exit__.side_effect = OSError('cleanup failed')
+            with self.assertRaisesRegex(OSError, 'cleanup failed'):
+                self.launch(attempt)
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['outcome'], row['releases']), ('claimed', None, 0))
+
+    def test_failed_removal_keeps_the_slot(self):
+        attempt = self.reserve()['attempt']
+        with patch('worker.subprocess.check_output', side_effect=['c' * 64 + '\n', TimeoutError()]), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'), \
+                self.assertRaises(TimeoutError):
+            self.launch(attempt)
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['releases']), ('claimed', 0))
+
+    def test_root_refusal_is_before_claim(self):
+        attempt = self.reserve()['attempt']
+        with patch('worker.os.getuid', return_value=0), \
+                self.assertRaisesRegex(ValueError, 'unprivileged'):
+            run(self.ledger, self.job, self.receipt, PROFILE, 'host-forge', attempt, print)
+        self.assertEqual(self.ledger.inspect('first')['state'], 'queued')
+
+    def test_stop_requested_keeps_slot_until_all_descendants_gone(self):
+        attempt = self.reserve()['attempt']
+        self.assertTrue(self.ledger.claim('first', attempt))
+        self.assertEqual(self.ledger.cancel('first', attempt)['state'], 'stopping')
+        with self.assertRaises(ValueError):
+            self.ledger.settle('first', attempt, 'success', stopped=False)
+        second = dict(self.receipt, submission='second')
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            self.ledger.reserve(second, self.expires)
+        result = self.ledger.settle('first', attempt, 'success', stopped=True)
+        self.assertEqual(result['state'], 'cancelled')
+        self.assertIsNone(result['outcome'])
+        self.assertNotEqual(self.ledger.reserve(second, self.expires)['attempt'], attempt)
+
+    def test_drain_cancels_the_queue_and_cannot_undo_revocation(self):
+        attempt = self.reserve()['attempt']
+        self.ledger.retire()
+        self.assertFalse(self.ledger.claim('first', attempt))
+        row = self.reserve()
+        self.assertEqual((row['state'], row['releases']), ('cancelled', 1))
+        self.ledger.retire(revoke=True)
+        self.ledger.retire()
+        state = self.ledger.db.execute('SELECT state FROM policy').fetchone()[0]
+        self.assertEqual(state, 'revoked')
+        self.assertEqual(self.reserve(), row)
+
+    def test_drain_then_revoke(self):
+        attempt = self.reserve()['attempt']
+        self.assertTrue(self.ledger.claim('first', attempt))
+        self.ledger.retire()
+        self.assertEqual(self.reserve()['state'], 'claimed')
+        self.ledger.retire(revoke=True)
+        self.assertEqual(self.reserve()['state'], 'stopping')
+        self.ledger.settle('first', attempt, 'timeout', stopped=True)
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            self.ledger.reserve(dict(self.receipt, submission='next'), self.expires)
+
+    def test_finish_alone_cannot_certify_the_selected_binary(self):
+        proof = Evidence(self.reserve(), self.plan['manifest'], print)
+        proof.observe(b'{"reason":"build-finished","success":true}')
+        self.assertEqual(proof.result(0), 'worker-error')
+
+    def test_only_current_target_output_can_certify_success(self):
+        target = dict(kind=['bin'], crate_types=['bin'], name='count-words',
+                      src_path='/source/src/main.rs')
+        output = f'/work/target/{TARGET}/debug/'
+        event = dict(reason='compiler-artifact', target=target, features=['resident'],
+                     fresh=False, filenames=[output + 'deps/libcount_words-123.rmeta'])
+        for change in [dict(fresh=True), dict(features=[]),
+                       dict(filenames=[output + '../release/other.rmeta'])]:
+            proof = Evidence(self.reserve(), self.plan['manifest'], print)
+            with self.assertRaisesRegex(ValueError, 'wrong output'):
+                proof.observe(json.dumps(event | change))
+        proof = Evidence(self.reserve(), self.plan['manifest'], print)
+        proof.observe(json.dumps(event))
+        proof.observe(b'{"reason":"build-finished","success":true}')
+        self.assertEqual(proof.result(0), 'success')
+        self.assertEqual(proof.result(101), 'worker-error')
+
+    def test_target_failure_without_primary_source_evidence_is_not_a_compile_error(self):
+        target = dict(kind=['bin'], name='count-words', src_path='/source/src/main.rs')
+        for spans in [[], [dict(file_name='/work/tmp/out', is_primary=True)],
+                      [dict(file_name='src/main.rs', is_primary=False)]]:
+            emitted = []
+            proof = Evidence(self.reserve(), self.plan['manifest'], emitted.append)
+            proof.observe(json.dumps(dict(
+                reason='compiler-message', target=target,
+                message=dict(level='error', message='failed to write metadata', spans=spans))))
+            proof.observe(b'{"reason":"build-finished","success":false}')
+            self.assertEqual(proof.result(101), 'worker-error')
+            self.assertEqual(emitted, [])
+
+    def test_incomplete_or_overlong_output_cannot_certify_a_check(self):
+        process = Mock()
+        proof = Mock()
+        with patch('worker.selectors.DefaultSelector'), \
+                patch('worker.os.read', side_effect=[b'{"reason":', b'']), \
+                self.assertRaisesRegex(ValueError, 'truncated output'):
+            consume(process, proof, lambda: False, 30)
+        with patch('worker.selectors.DefaultSelector'), \
+                patch('worker.os.read', side_effect=[b'x' * 65536] * 64 + [b'\n']):
+            self.assertEqual(consume(process, proof, lambda: False, 30), 'output-limit')
+        with patch('worker.selectors.DefaultSelector'), \
+                patch('worker.time.monotonic', side_effect=[0, 41]):
+            self.assertEqual(consume(process, proof, lambda: False, 30), 'timeout')
+        proof.result.assert_not_called()
+        process.wait.assert_not_called()
+
+    def test_recorded_library_error_is_a_mapped_compile_error(self):
+        # Cargo infers this target from src/lib.rs and checks it before the binary.
+        manifest = dict(self.plan['manifest'],
+                        files=self.files | {'src/lib.rs': self.files['src/main.rs']})
+        span = dict(file_name='src/lib.rs', is_primary=True, line_start=3, column_start=5)
+        for path, outcome, mapped in [('/source/src/lib.rs', 'compile-error', ['src/lib.rs']),
+                                      ('/work/cargo/dep/src/lib.rs', 'worker-error', [])]:
+            emitted = []
+            proof = Evidence(self.reserve(), manifest, emitted.append)
+            proof.observe(json.dumps(dict(
+                reason='compiler-message',
+                target=dict(kind=['lib'], name='count_words', src_path=path),
+                message=dict(level='error', message='mismatched types',
+                             code=dict(code='E0308'), spans=[span]))))
+            proof.observe(b'{"reason":"build-finished","success":false}')
+            self.assertEqual(proof.result(101), outcome)
+            self.assertEqual([item['path'] for item in emitted], mapped)
+
+    def test_host_requires_pinned_identity_and_capabilities(self):
+        cap = dict(protocol=1, state='accepting', slots=2, architecture='x86_64', system='Linux',
+                   target=TARGET, image=PROFILE['image'], recipe=CHECK, isolation='private-no-network-v1',
+                   rust='1.100.1', gcc='13.3.0', glibc='2.39')
+        pin = bytes.fromhex('b' * 64)
+        self.assertFalse(preflight('forge', self.plan, pin, cap)['sourceTransferred'])
+        for wrong in [dict(protocol=True), dict(architecture='arm64'), dict(state='draining'),
+                      dict(state='revoked'), dict(slots=0), dict(image='1' * 64)]:
+            with self.assertRaises(ValueError):
+                preflight('forge', self.plan, pin, cap | wrong)
+        with self.assertRaises(ValueError):
+            preflight('forge', self.plan, bytes(32), cap)
+
+        # Exercise the source-free probe with a dummy public key and an offline port.
+        blob = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(32)
+        key = 'ssh-ed25519 ' + base64.b64encode(blob).decode()
+        args = ('builder.invalid', 'worker', self.root / 'identity', key)
+        port = Mock(return_value=Mock(stdout=json.dumps(cap).encode()))
+        observed, answer = probe(*args, call=port)
+        command = port.call_args.args[0]
+        for option in ('IdentityAgent=none', 'ClearAllForwardings=yes', 'ForwardAgent=no',
+                       'StrictHostKeyChecking=yes'):
+            self.assertIn(option, command)
+        self.assertEqual(command[-1], 'wharfie-builder-host capabilities --json')
+        fingerprint = base64.b64encode(bytes.fromhex(sha(blob))).decode().rstrip('=')
+        plan = dict(self.plan, profile=dict(PROFILE, destination='SHA256:' + fingerprint))
+        self.assertFalse(preflight('forge', plan, observed, answer)['sourceTransferred'])
+        port.return_value.stdout = b' ' * 4097
+        with self.assertRaisesRegex(ValueError, 'oversized'):
+            probe(*args, call=port)
+
+    def test_only_a_proven_non_dispatch_can_release_the_budget_at_expiry(self):
+        region = '111111111111/us-east-1'
+        plan = dict(self.plan, placement='serverless',
+                    profile=dict(PROFILE, destination=region, max_seconds=60))
+        request = json.dumps(plan).encode()
+        budget = Reservations(self.root / 'budget', region, 1, 60, 60, 60, 1)
+        self.addCleanup(budget.db.close)
+        start = Mock(return_value='next-build')
+        ambiguous = request.replace(b'"max_seconds": 60', b'"max_seconds": 900, "max_seconds": 60')
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            budget.submit('ambiguous', ambiguous, start)
+        with patch('serverless.reservations.time.time', side_effect=[self.expires - 1, self.expires]), \
+                self.assertRaisesRegex(ValueError, 'expired'):
+            budget.submit('first', request, start)
+        replay = budget.submit('first', request, start)
+        self.assertEqual((replay['status'], replay['micros']), ('expired', 0))
+        start.assert_not_called()
+        self.assertEqual(budget.submit('next', request, start)['status'], 'accepted')
+        start.assert_called_once()
+
+    def test_unknown_cloud_launch_is_never_reissued_or_refunded(self):
+        region = '111111111111/us-east-1'
+        plan = dict(self.plan, placement='serverless',
+                    profile=dict(PROFILE, destination=region, max_seconds=61))
+        request = json.dumps(plan).encode()
+        args = (self.root / 'budget', region, 1, 180, 60, 60, 1)
+        original = Reservations(*args)
+        start = Mock(side_effect=TimeoutError())
+        with patch('serverless.reservations.time.time', return_value=self.expires), \
+                self.assertRaisesRegex(ValueError, 'expired'):
+            original.submit('first', request, start)
+        start.assert_not_called()
+        self.assertIsNone(original.inspect('first'))
+        with self.assertRaises(TimeoutError):
+            original.submit('first', request, start)
+        original.db.close()
+        recovered = Reservations(*args)
+        self.addCleanup(recovered.db.close)
+        # A lost reply can still be joined after the plan expires.
+        with patch('serverless.reservations.time.time', return_value=self.expires):
+            row = recovered.submit('first', request, start)
+        self.assertEqual((row['status'], row['micros']), ('unknown', 120))
+        with self.assertRaises(ValueError):
+            recovered.submit('second', request, start)
+        with self.assertRaises(ValueError):
+            recovered.reconcile('first', 'other', row['digest'], 'id')
+        recovered.reconcile('first', row['dispatch'], row['digest'], 'id')
+        with self.assertRaises(ValueError):
+            recovered.settle('first', 'id', False)
+        recovered.settle('first', 'id', True)
+        with self.assertRaises(ValueError):
+            recovered.submit('second', request, start)
+        start.assert_called_once_with(row['dispatch'], row['digest'])
+
+    def test_racing_dispatches_cannot_double_spend_a_slot_or_allowance(self):
+        region = '111111111111/us-east-1'
+        plan = dict(self.plan, placement='serverless',
+                    profile=dict(PROFILE, destination=region, max_seconds=61))
+        request = json.dumps(plan).encode()
+        for slots, budget in [(1, 240), (2, 180)]:
+            args = (self.root / f'budget-{slots}', region, slots, budget, 60, 60, 1)
+            Reservations(*args).db.close()
+            gate = threading.Barrier(2)
+            start = Mock(return_value='only-build')
+
+            def send(key):
+                db = Reservations(*args)
+                try:
+                    gate.wait(timeout=5)
+                    return db.submit(key, request, start)['status']
+                except ValueError as error:
+                    return str(error)
+                finally:
+                    db.db.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(send, ['one', 'two']))
+            self.assertCountEqual(results, ['accepted', 'slot or compute allowance exhausted'])
+            start.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

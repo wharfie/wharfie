@@ -1,0 +1,113 @@
+"""Offline dispatch ledger for the CodeBuild feasibility experiment."""
+
+import hashlib
+import json
+import re
+import sqlite3
+import time
+
+
+def unique(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('ambiguous request')
+    return fields
+
+
+class Reservations:
+    """One private controller database for an operator's fixed project and budget."""
+
+    def __init__(self, path, destination, slots, allowance, quantum, minimum, rate):
+        if not re.fullmatch(r'[0-9]{12}/[a-z]{2}-[a-z-]+-[0-9]+', destination):
+            raise ValueError('expected account/region')
+        if not all(type(n) is int and 0 < n < 2**63 for n in
+                   (slots, allowance, quantum, minimum, rate)):
+            raise ValueError('invalid capacity or price')
+        self.db = sqlite3.connect(path, isolation_level='IMMEDIATE')
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('''CREATE TABLE IF NOT EXISTS policy (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), config TEXT NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
+            submission TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL,
+            micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
+        config = json.dumps([destination, slots, allowance, quantum, minimum, rate])
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO policy VALUES(1,?)', (config,))
+            if self.db.execute('SELECT config FROM policy').fetchone()[0] != config:
+                raise ValueError('existing budget policy differs')
+        self.destination, self.slots, self.allowance = destination, slots, allowance
+        self.quantum, self.minimum, self.rate = quantum, minimum, rate
+
+    def inspect(self, submission):
+        row = self.db.execute('SELECT * FROM jobs WHERE submission=?', (submission,)).fetchone()
+        return dict(row) if row else None
+
+    def submit(self, submission, request, start):
+        """Commit a single launch right before the call. Never repeat even on timeout."""
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,79}', submission):
+            raise ValueError('invalid submission')
+        digest = hashlib.sha256(request).hexdigest()
+        plan = json.loads(request, object_pairs_hook=unique)
+        profile = plan['profile']
+        seconds = profile['max_seconds']
+        if (plan['placement'] != 'serverless' or profile['destination'] != self.destination
+                or plan['recipe'] != 'count-words/resident-check-v1'
+                or profile['target'] != 'x86_64-unknown-linux-gnu'
+                or not re.fullmatch('[0-9a-f]{64}', profile['image'])
+                or type(profile['micros_per_second']) is not int
+                or profile['micros_per_second'] != self.rate
+                or type(seconds) is not int or not 1 <= seconds <= 900):
+            raise ValueError('incompatible placement or budget')
+        units = (max(seconds, self.minimum) + self.quantum - 1) // self.quantum
+        charge = units * self.quantum * self.rate
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            prior = self.inspect(submission)
+            if prior:
+                if prior['digest'] != digest:
+                    raise ValueError('conflicting submission')
+                return prior
+            # Expiry prohibits a new launch, not reading an earlier one.
+            if type(plan['expires']) is not int or time.time() >= plan['expires']:
+                raise ValueError('expired')
+            used, spent = self.db.execute(
+                """SELECT count(CASE WHEN status NOT IN ('stopped','expired') THEN 1 END),
+                          coalesce(sum(micros),0) FROM jobs""").fetchone()
+            if used >= self.slots or charge + spent > self.allowance:
+                raise ValueError('slot or compute allowance exhausted')
+            dispatch = hashlib.sha256((submission + ':' + digest).encode()).hexdigest()
+            self.db.execute("INSERT INTO jobs VALUES(?,?,'unknown',?,NULL,?)",
+                            (submission, digest, charge, dispatch))
+        # The commit itself can wait for readers. Only this first caller can
+        # prove that the port has not been invoked; replay must retain unknowns.
+        if time.time() >= plan['expires']:
+            with self.db:
+                self.db.execute("""UPDATE jobs SET status='expired', micros=0
+                                   WHERE dispatch=? AND status='unknown'""", (dispatch,))
+            raise ValueError('expired')
+        build = start(dispatch, digest)
+        return self.reconcile(submission, dispatch, digest, build)
+
+    def reconcile(self, submission, dispatch, digest, build):
+        """A trusted observation must bind all three identities, even after token expiry."""
+        if not isinstance(build, str) or not build:
+            raise ValueError('missing launch identity')
+        with self.db:
+            self.db.execute("""UPDATE jobs SET build=?,status='accepted'
+                               WHERE submission=? AND dispatch=? AND digest=? AND status='unknown'""",
+                            (build, submission, dispatch, digest))
+            record = self.inspect(submission)
+            if not record or (record['build'], record['dispatch'], record['digest']) != (
+                    build, dispatch, digest):
+                raise ValueError('mismatched observed launch')
+            return record
+
+    def settle(self, submission, build, verified_stopped):
+        """Retain the full compute allowance even for cancelled attempts."""
+        if verified_stopped is not True:
+            raise ValueError('physical stop unconfirmed')
+        with self.db:
+            if self.db.execute("""UPDATE jobs SET status='stopped'
+                                  WHERE submission=? AND build=? AND status='accepted'""",
+                               (submission, build)).rowcount != 1:
+                raise ValueError('unmatched or already settled build')
