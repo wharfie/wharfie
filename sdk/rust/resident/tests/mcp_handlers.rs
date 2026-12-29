@@ -310,7 +310,9 @@ fn usage(directory: &Path) {
             .env("WHARFIE_USAGE", "1");
     });
     for name in ["peek", "claim", "peek"] {
-        server.call(name, json!({"secret":"usage-input-canary"})).unwrap();
+        server
+            .call(name, json!({"secret":"usage-input-canary"}))
+            .unwrap();
     }
     server.finish();
     let report = operate(&program, &root, &["usage", "--since", "7d", "--json"]);

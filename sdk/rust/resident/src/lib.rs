@@ -49,9 +49,9 @@ mod webhook;
 pub use environment::Environment;
 pub use host::{Effects, Host, HostHealth, Identity, Launch, Runner, Start};
 pub use ledger::jobs::{Job, JobStatus};
-#[cfg(feature = "mcp")]
-pub use native::RunningProgram;
 pub use native::{Jobs, Resident, Tool, ToolHealth, ToolStatus, run};
+#[cfg(feature = "mcp")]
+pub use native::{RunningProgram, usage};
 pub use operator::{drive, operate};
 pub use triggers::{Schedule, Triggers, Webhook};
 

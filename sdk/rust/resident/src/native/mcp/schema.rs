@@ -311,7 +311,7 @@ impl TryFrom<Value> for Tools {
 
 // Discovery is public to the client. As in manifest-security.js, catch
 // secret-like property names, including compounds such as `pageToken`.
-fn secret_name(key: &str) -> bool {
+pub(super) fn secret_name(key: &str) -> bool {
     let mut name = String::new();
     let mut lower = false;
     for c in key.chars() {
