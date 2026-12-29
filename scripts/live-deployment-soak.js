@@ -5,7 +5,10 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { assertDomainSeparatedSha256Id } from '../src/core/runtime/content-id.js';
-import { createLiveDeploymentHost } from './live-deployment-host.js';
+import {
+  LIVE_DEPLOYMENT_HOST_FAULT_CODES,
+  createLiveDeploymentHost,
+} from './live-deployment-host.js';
 import {
   assertActivities,
   assertLiveDeploymentFileOutput,
@@ -17,6 +20,13 @@ import { LIVE_DEPLOYMENT_INPUT_BYTES } from './live-deployment-package.js';
 export const LIVE_DEPLOYMENT_SOAK_MAX_CHECKPOINT_BYTES = 256 * 1024;
 export const LIVE_DEPLOYMENT_SOAK_MAX_RUNS = 299;
 export const LIVE_DEPLOYMENT_SOAK_TICK_BUDGET_MS = 300_000;
+/** Fixed resource guards, shared with the completed-pair review. */
+export const LIVE_DEPLOYMENT_SOAK_LIMITS = Object.freeze({
+  maximumResidentRssBytes: 512 * 1024 * 1024,
+  minimumDiskAvailableBytes: 256 * 1024 * 1024,
+  maximumStateBytes: 512 * 1024 * 1024,
+  maximumUserJournalBytes: 256 * 1024 * 1024,
+});
 export const LIVE_DEPLOYMENT_SOAK_FAULT_STAGES = Object.freeze([
   'scope',
   'coverage',
@@ -743,31 +753,34 @@ export async function advanceLiveDeploymentSoak(options, dependencies = {}) {
       // Still the total, including reclaimable file-backed pages; the anon and
       // file parts are recorded beside it so a later guard can use them.
       guard(
-        resource.residentRssBytes <= 512 * 1024 * 1024,
+        resource.residentRssBytes <=
+          LIVE_DEPLOYMENT_SOAK_LIMITS.maximumResidentRssBytes,
         'resident-rss-limit',
         resource.residentRssBytes,
-        512 * 1024 * 1024,
+        LIVE_DEPLOYMENT_SOAK_LIMITS.maximumResidentRssBytes,
         'bytes',
       );
       guard(
-        resource.diskAvailableBytes >= 256 * 1024 * 1024,
+        resource.diskAvailableBytes >=
+          LIVE_DEPLOYMENT_SOAK_LIMITS.minimumDiskAvailableBytes,
         'disk-headroom-limit',
         resource.diskAvailableBytes,
-        256 * 1024 * 1024,
+        LIVE_DEPLOYMENT_SOAK_LIMITS.minimumDiskAvailableBytes,
         'bytes',
       );
       guard(
-        resource.stateBytes <= 512 * 1024 * 1024,
+        resource.stateBytes <= LIVE_DEPLOYMENT_SOAK_LIMITS.maximumStateBytes,
         'state-size-limit',
         resource.stateBytes,
-        512 * 1024 * 1024,
+        LIVE_DEPLOYMENT_SOAK_LIMITS.maximumStateBytes,
         'bytes',
       );
       guard(
-        resource.userJournalBytesApprox <= 256 * 1024 * 1024,
+        resource.userJournalBytesApprox <=
+          LIVE_DEPLOYMENT_SOAK_LIMITS.maximumUserJournalBytes,
         'user-journal-size-limit',
         resource.userJournalBytesApprox,
-        256 * 1024 * 1024,
+        LIVE_DEPLOYMENT_SOAK_LIMITS.maximumUserJournalBytes,
         'bytes',
       );
       check();
@@ -819,6 +832,37 @@ export async function advanceLiveDeploymentSoak(options, dependencies = {}) {
       resources: checkpoint.samples.at(-1).resource,
     };
     receipt('soak-progress.json', value);
+    // The proof is already durable. This evidence explains package activity
+    // for the reviewer, so failing to read it is recorded, not a soak failure.
+    if (checkpoint.complete) {
+      let maintenance;
+      try {
+        maintenance = {
+          status: 'collected',
+          ...(await phase('soak-guest-maintenance', async () =>
+            host.readGuestMaintenance(checkpoint.startedAt),
+          )),
+        };
+      } catch (error) {
+        const code = /** @type {Record<string, any>} */ (error)?.diagnostic
+          ?.hostFaultCode;
+        maintenance = {
+          status: 'unavailable',
+          reason: LIVE_DEPLOYMENT_HOST_FAULT_CODES.includes(code)
+            ? code
+            : 'unexpected-error',
+        };
+      }
+      receipt('guest-maintenance.json', {
+        schemaVersion: 1,
+        kind: 'wharfie.live-deployment.guest-maintenance',
+        runId: state.runId,
+        startedAt: checkpoint.startedAt,
+        endAt: checkpoint.endAt,
+        observedAt: ports.wallNow(),
+        ...maintenance,
+      });
+    }
     return { checkpoint, complete: checkpoint.complete, nextAt: nextAt() };
   } catch (error) {
     const source = /** @type {Record<string, any>} */ (error);

@@ -46,7 +46,7 @@ REPORT_NAMES = (
     'run.json', 'report.json', 'cleanup-report.json', 'retirement.json',
     'failure.json', 'soak-progress.json', 'soak.json', 'preview.json',
     'preview-next.json', 'apply.json', 'package.json', 'status.json',
-    'gate-request.json', 'gate-approved.json',
+    'gate-request.json', 'gate-approved.json', 'guest-maintenance.json',
 )
 SOAK_HOURS = (48, 72)
 LABELS = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner')

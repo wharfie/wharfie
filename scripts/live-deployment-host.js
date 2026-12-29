@@ -28,6 +28,11 @@ import {
 } from '../src/core/runtime/local-app-storage.js';
 import { runLiveDeploymentProcess } from './live-deployment-package.js';
 import { rebootLiveDeploymentInChild } from './live-deployment-reboot-child.js';
+import {
+  LIVE_DEPLOYMENT_GUEST_MAINTENANCE_PROBE,
+  decodeLiveDeploymentGuestMaintenance,
+  liveDeploymentGuestMaintenanceArguments,
+} from './live-deployment-guest-maintenance.js';
 
 const MAX_BYTES = 256 * 1024;
 export const LIVE_DEPLOYMENT_HOST_FAULT_STAGES = Object.freeze([
@@ -719,6 +724,26 @@ export async function createLiveDeploymentHost(input, dependencies = {}) {
             assert.match(digest, /^[0-9a-f]{64}$/);
             return { sequence: index + 1, digest };
           });
+        });
+      },
+      /**
+       * Read the fixed world-readable package and reboot evidence as wharfie.
+       * @param {number} startedAt
+       */
+      async readGuestMaintenance(startedAt) {
+        return await guarded('host-guest-maintenance', async () => {
+          assert.equal(selection, 'current');
+          await bootstrap();
+          return decodeLiveDeploymentGuestMaintenance(
+            await remote([
+              '/bin/sh',
+              '-c',
+              LIVE_DEPLOYMENT_GUEST_MAINTENANCE_PROBE,
+              'wharfie-live-soak-guest-maintenance',
+              ...liveDeploymentGuestMaintenanceArguments(),
+            ]),
+            startedAt,
+          );
         });
       },
       /** @param {Record<string, any>} before */
