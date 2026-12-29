@@ -1,0 +1,44 @@
+name: Hetzner API contract
+
+# Setup and failure triage: contributing/hetzner-contract.md
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'wharfie/wharfie' &&
+      github.ref == 'refs/heads/master'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    # Holds the read-only HCLOUD_TOKEN and admits only the master branch.
+    environment: hetzner-contract
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: install pinned npm
+        working-directory: ${{ runner.temp }}
+        run: npm install --global --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "$(node --print "require('${GITHUB_WORKSPACE}/package.json').packageManager")"
+      - run: npm ci --ignore-scripts
+      - name: decode the live Hetzner catalog with GET requests only
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: npm run verify:hetzner:contract

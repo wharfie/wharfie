@@ -3,6 +3,7 @@ import {
   decodeHetznerAction,
   decodeHetznerFirewall,
   decodeHetznerImage,
+  decodeHetznerImageResponse,
   decodeHetznerImagesResponse,
   decodeHetznerLocation,
   decodeHetznerPagination,
@@ -10,6 +11,7 @@ import {
   decodeHetznerPrimaryIpCreationResponse,
   decodeHetznerServer,
   decodeHetznerServerCreationResponse,
+  decodeHetznerServerResponse,
   decodeHetznerServerType,
 } from '../../../../src/core/runtime/providers/hetzner/api-documents.js';
 
@@ -630,5 +632,61 @@ describe('Hetzner API response documents', () => {
     expect(decode).toThrow(
       new TypeError('Hetzner API response document is invalid.'),
     );
+  });
+
+  it.each([
+    [
+      'deprecation.unavailable_after',
+      () =>
+        decodeHetznerImage(
+          image({ deprecation: { announced: '2026-11-01T00:00:00Z' } }),
+        ),
+    ],
+    [
+      'location.network_zone',
+      () =>
+        decodeHetznerServer(
+          server({ location: location({ network_zone: null }) }),
+        ),
+    ],
+    [
+      'meta.pagination.last_page',
+      () =>
+        decodeHetznerPagination({
+          meta: {
+            pagination: {
+              ...PRODUCTION_IMAGES_RESPONSE.meta.pagination,
+              last_page: 'one',
+            },
+          },
+        }),
+    ],
+    [
+      'meta.pagination.total_entries',
+      () =>
+        decodeHetznerPagination({
+          meta: {
+            pagination: {
+              ...PRODUCTION_IMAGES_RESPONSE.meta.pagination,
+              total_entries: -1,
+            },
+          },
+        }),
+    ],
+    [
+      'image.os_flavor',
+      () => decodeHetznerImageResponse({ image: image({ os_flavor: 7 }) }),
+    ],
+    ['image', () => decodeHetznerImageResponse({})],
+    [
+      'server.location.network_zone',
+      () =>
+        decodeHetznerServerResponse({
+          server: server({ location: location({ network_zone: null }) }),
+        }),
+    ],
+    ['meta.pagination', () => decodeHetznerPagination({ images: [] })],
+  ])('locates the rejected field at %s', (path, decode) => {
+    expect(decode).toThrow(expect.objectContaining({ path }));
   });
 });
