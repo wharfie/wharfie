@@ -77,4 +77,5 @@ def capabilities(config, state):
                 target=TARGET, image=config['profile']['image'], recipe=CHECK,
                 isolation='private-no-network-v1', rust='1.100.1', gcc='13.3.0',
                 cargo='1.100.1', glibc='2.39', slots=config['slots'], placement=config['placement'],
-                profile=config['profile'], recipes=[CHECK, BUILD] if config['builds'] else [CHECK])
+                profile=config['profile'], seed=config.get('seed'),
+                recipes=[CHECK, BUILD] if config['builds'] else [CHECK])

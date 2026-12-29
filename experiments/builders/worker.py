@@ -76,7 +76,10 @@ def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
     plan = json.loads(data, object_pairs_hook=unique)
     require(profile['target'] == TARGET and plan['profile']['target'] == TARGET,
             'unsupported target')
-    require(set(plan) == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
+    if 'seed' in plan:
+        require(policy == DISPATCH and plan['recipe'] == CHECK and placement.startswith('host-')
+                and re.fullmatch('[0-9a-f]{64}', plan['seed']), 'invalid check seed')
+    require(set(plan) - {'seed'} == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
             and plan['policy'] == policy
             and (plan['recipe'] == CHECK or (policy == DISPATCH and plan['recipe'] == BUILD))
             and plan['placement'] == placement
@@ -317,10 +320,13 @@ rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu' || exit 78
 '''
 
 
-def qualify(image):
+def qualify(image, seed=None):
     """Check the operator-selected local image before admitting any requests."""
     require(re.fullmatch('[0-9a-f]{64}', image), 'expected local image digest')
     check = TOOLCHAIN + 'test -r /seed/git && test -r /seed/registry || exit 66'
+    if seed is not None:
+        require(re.fullmatch('[0-9a-f]{64}', seed), 'invalid dependency seed')
+        check += '\necho "' + seed + '  /dependencies.tar" | sha256sum -c - || exit 66'
     result = subprocess.run(['docker', 'run', '--rm', '--pull=never', '--network=none',
                              '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                              '--pids-limit=64', '--cpus=1', '--memory=512m', '--log-driver=none',
@@ -438,9 +444,16 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
         return ledger.settle(key, attempt, 'worker-error', stopped=True)
     seconds = profile['max_seconds']
     recipe = list(RECIPE)
+    prepare = PREPARE
     if linked:
         recipe[0] = 'build'
         recipe[recipe.index('--profile') + 1] = 'release'
+        prepare = LINK
+    elif 'seed' in plan:
+        # This exact immutable image/seed pair passed qualification. Extract
+        # into private scratch; never commit outputs back to the seed.
+        prepare = PREPARE.replace('exec "$@"', '''tar -xf /dependencies.tar -C /work || exit 66
+exec "$@"''')
     with tempfile.TemporaryDirectory(dir=workspace, prefix='source-' + attempt + '-') as directory:
         root = Path(directory)
         for name, blob in source.items():
@@ -458,8 +471,8 @@ def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
                    '--workdir=/source', '--env=HOME=/work/home', '--env=TMPDIR=/work/tmp',
                    '--env=CARGO_HOME=/work/cargo', '--env=CARGO_TARGET_DIR=/work/target',
                    '--entrypoint=/usr/bin/timeout', 'sha256:' + profile['image'],
-                    '-k', '3s', f'{seconds}s', '/bin/sh', '-c', LINK if linked else PREPARE, 'prepare',
-                    'cargo', *recipe, '--target', TARGET, '--jobs', '2']
+                   '-k', '3s', f'{seconds}s', '/bin/sh', '-c', prepare, 'prepare',
+                   'cargo', *recipe, '--target', TARGET, '--jobs', '2']
         container = subprocess.check_output(command, text=True, timeout=30).strip()
         require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
         outcome = 'worker-error'

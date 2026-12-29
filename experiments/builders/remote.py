@@ -36,8 +36,9 @@ class Host:
     def verify(self, pin, cap, op):
         preflight(self.placement[5:], self.plan, pin, cap, control=op in ('inspect', 'cancel'))
         policy = dict(placement=self.placement, profile=self.profile,
-                      slots=self.config['slots'], builds=self.config['builds'])
+                      slots=self.config['slots'], builds=self.config['builds'], seed=self.config.get('seed'))
         expected = capabilities(policy, cap['state'])
+        require('seed' not in self.plan or self.plan['seed'] == expected['seed'], 'seed changed')
         require(type(policy['builds']) is bool and type(policy['slots']) is int
                 and cap == expected and all(type(x) is type(cap['profile'][n])
                                             for n, x in self.profile.items()), 'host policy changed')

@@ -69,6 +69,7 @@ class Supervisor:
             cap = self.status()
             require(cap['state'] == 'accepting' and plan['recipe'] in cap['recipes'],
                     'inactive placement or recipe')
+            require('seed' not in plan or cap['seed'] == plan['seed'], 'wrong dependency seed')
             db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))
 
         return self.ledger.reserve(receipt, plan['expires'], persist)
@@ -158,7 +159,7 @@ class Supervisor:
         lock = (self.root / 'daemon.lock').open('a')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.recover()
-        qualify(self.profile['image'])
+        qualify(self.profile['image'], self.config.get('seed'))
         active = {}
 
         def launch(attempt):

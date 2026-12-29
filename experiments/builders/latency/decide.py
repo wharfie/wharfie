@@ -154,6 +154,7 @@ def load_trial(path, baseline):
         where = f"{path}: {r['worker']} edit {r['edit']}"
         try:
             plan = json.loads(r['request'], object_pairs_hook=unique)
+            request_seed = plan.get('seed')
             manifest = plan['manifest']
             files = {name: entry['sha256'] for name, entry in manifest['files'].items()}
             plan = {key: plan[key] for key in ('recipe', 'policy', 'placement', 'profile')}
@@ -162,6 +163,7 @@ def load_trial(path, baseline):
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             raise ValueError(f'{where}: missing or invalid request') from error
         need(plan['recipe'] == 'count-words/resident-check-v1', f'{where}: wrong recipe')
+        need(request_seed == seed, f'{where}: recorded seed differs from trial')
         serverless = plan['placement'] == 'serverless'
         need(isinstance(plan['placement'], str) and (serverless or re.fullmatch(
              'host-[a-z0-9][a-z0-9-]{0,79}', plan['placement'])), f'{where}: unknown placement')

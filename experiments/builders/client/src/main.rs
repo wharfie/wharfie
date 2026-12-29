@@ -59,6 +59,8 @@ fn valid_destination(placement: &str, destination: &str) -> bool {
 struct Plan {
     recipe: String,
     policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<String>,
     placement: String,
     profile: Profile,
     manifest: snapshot::Manifest,
@@ -138,6 +140,7 @@ fn run() -> Result<serde_json::Value> {
         op.clone()
     };
     let mut dispatch = false;
+    let mut seed = None;
     let mut placement = None;
     let mut key = None;
     let mut approved = None;
@@ -145,6 +148,17 @@ fn run() -> Result<serde_json::Value> {
         match flag.as_str() {
             "--json" => (),
             "--for-dispatch" if !dispatch => dispatch = true,
+            "--seed" if seed.is_none() => {
+                let hash = args.next().context("missing seed digest")?;
+                ensure!(
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                    "invalid seed digest"
+                );
+                seed = Some(hash);
+            }
             "--remote" if placement.is_none() => placement = Some("serverless".to_string()),
             "--host" if placement.is_none() => {
                 let host = args.next().context("missing host")?;
@@ -188,7 +202,11 @@ fn run() -> Result<serde_json::Value> {
     let job = state.join(job);
     if matches!(op.as_str(), "inspect" | "cancel") {
         ensure!(
-            key.is_some() && placement.is_none() && approved.is_none() && !dispatch,
+            key.is_some()
+                && placement.is_none()
+                && approved.is_none()
+                && !dispatch
+                && seed.is_none(),
             "only --submission accepted"
         );
         trusted_dir(&job, 0o077)?;
@@ -210,6 +228,10 @@ fn run() -> Result<serde_json::Value> {
         "expected plan check/build or a submission ID; build requires --for-dispatch"
     );
     let placement = placement.context("choose --remote or --host NAME")?;
+    ensure!(
+        seed.is_none() || (dispatch && recipe == "check" && placement.starts_with("host-")),
+        "dependency seed requires a named host check for dispatch"
+    );
     let root = env::current_dir()?;
     ensure!(
         !state.starts_with(&root) && !root.starts_with(&state),
@@ -258,6 +280,7 @@ fn run() -> Result<serde_json::Value> {
             "local-recording-only/locked-source-v1"
         }
         .to_owned(),
+        seed,
         placement,
         profile,
         manifest: snapshot.manifest,

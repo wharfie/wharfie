@@ -32,7 +32,7 @@ def until(call, seconds=90):
 
 
 @contextmanager
-def transport(root, service, state):
+def transport(root, service, state, seed):
     user = getpass.getuser()
     for name in ('host', 'client'):
         subprocess.check_call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root / name])
@@ -41,7 +41,7 @@ def transport(root, service, state):
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     ssh = dict(user=user, host='127.0.0.1', port=port, public_key=host_key,
-               identity=str(root / 'client'), slots=2, builds=True)
+               identity=str(root / 'client'), slots=2, builds=True, seed=seed)
     (state / 'host-forge.ssh.json').write_bytes(encode(ssh))
     force = shlex.join([sys.executable, '-B', str(HERE / 'supervisor.py'), str(service), 'exchange'])
     config = root / 'sshd_config'
@@ -118,22 +118,28 @@ def prove(root, client, image):
     state.mkdir(mode=0o700)
     service.mkdir(mode=0o700)
 
-    def record(name, *, broken=False, recipe='check'):
+    seed = subprocess.check_output(['docker', 'run', '--rm', '--pull=never', '--network=none',
+                                    '--read-only', '--workdir=/', '--user=65534:65534',
+                                    '--entrypoint=sha256sum', 'sha256:' + image, '/dependencies.tar'],
+                                   text=True, timeout=60).split()[0]
+
+    def record(name, *, broken=False, recipe='check', seeded=False):
         app = root / name
         shutil.copytree(FIXTURE, app, ignore=shutil.ignore_patterns('target'))
         if broken:
             main = app / 'src/main.rs'
             main.write_text(main.read_text().replace('words.len()', 'words.lun()'))
         subprocess.check_call([client, recipe, '--host', 'forge', '--for-dispatch',
+                               *(['--seed', seed] if seeded else []),
                                '--submission', name], cwd=app, env={'HOME': str(root), 'PATH': ''})
         shutil.rmtree(app)
         return Host(state, name)
 
-    with transport(root, service, state) as pin:
+    with transport(root, service, state, seed) as pin:
         profile = dict(destination=pin, image=image, target=TARGET, max_seconds=900,
                        max_bytes=MIB, micros_per_second=0)
         (state / 'host-forge.json').write_bytes(encode(profile))
-        config = dict(placement='host-forge', profile=profile, slots=2, builds=True)
+        config = dict(placement='host-forge', profile=profile, slots=2, builds=True, seed=seed)
         (service / 'config.json').write_bytes(encode(config))
         ledger = Supervisor(service, initialize=True)
         with daemon(service, ledger):
@@ -162,6 +168,16 @@ def prove(root, client, image):
             finally:
                 subprocess.check_call(['docker', 'unpause', held])
             require(settled(lost)['outcome'] == 'success', 'fixed edit failed')
+            for key, broken_edit, outcome in [('seeded-error', True, 'compile-error'),
+                                               ('seeded-fix', False, 'success')]:
+                host = record(key, broken=broken_edit, seeded=True)
+                before = time.monotonic()
+                host.request('submit')
+                result = settled(host)
+                require(result['outcome'] == outcome and (not broken_edit or any(
+                    e['code'] == 'E0599' and e['path'] == 'src/main.rs'
+                    for e in result['diagnostics'])), 'seeded result differs')
+                print(key, 'loopback completion seconds:', time.monotonic() - before, flush=True)
             cancelled = record('cancel')
             running(cancelled.request('submit'))
             cancelled.request('cancel')

@@ -52,6 +52,8 @@ class DecisionTests(unittest.TestCase):
             for worker in decide.WORKERS:
                 broken = edit % 2 == 0
                 request = self.request(placement, broken)
+                if mode == 'seeded':
+                    request = json.dumps(dict(json.loads(request), seed=rows[0]['seed']), separators=(',', ':'))
                 rows.append(dict(
                     worktrees=2, jobs=None, worker=worker, phase='edit' if edit else 'cold', edit=edit,
                     broken=broken, diagnostic_s=diagnostic if broken else None, elapsed_s=elapsed,
@@ -91,6 +93,11 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(list(result['placements']), ['host', 'serverless'])
         # The README's limited-local warm row comes from the same samples.
         self.assertAlmostEqual(result['baseline']['warm']['diagnostic_s']['p90'], 0.322, 3)
+
+    def test_relabelled_cold_trial_is_not_a_seeded_measurement(self):
+        rows = self.trial()
+        rows[0].update(mode='seeded', seed='5e' * 32)
+        self.refuse('recorded seed differs', rows)
 
     def test_each_placement_needs_both_modes_and_gets_its_own_decision(self):
         slow = [self.trial(mode=mode, diagnostic=6) for mode in ('cold', 'seeded')]

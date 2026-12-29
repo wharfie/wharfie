@@ -8,4 +8,15 @@ COPY fixture /fixture
 WORKDIR /fixture
 # Only the fixed recipe and public lock are present during this network step.
 RUN CARGO_HOME=/seed cargo fetch --locked --target x86_64-unknown-linux-gnu && \
-    chmod -R a+rX /seed /opt/rust && rm -rf /fixture
+    chmod -R a+rX /seed /opt/rust
+# An optional, read-only check seed. Never retain the fixture's own outputs.
+RUN --network=none set -eu; \
+    export CARGO_HOME=/work/cargo CARGO_TARGET_DIR=/work/target; \
+    mkdir -p /work/cargo; cp -R /seed/. /work/cargo/; \
+    cargo check --frozen --target x86_64-unknown-linux-gnu --package count-words \
+      --bin count-words --no-default-features --features resident --profile dev --jobs 2; \
+    cargo clean --frozen --package count-words --target x86_64-unknown-linux-gnu; \
+    rm -rf /work/target/*/debug/incremental /work/target/*/debug/.fingerprint/count-words-*; \
+    test -z "$(find /work/target \( -name '*count_words*' -o -name '*count-words*' \) -print -quit)"; \
+    tar --format=posix -cf /dependencies.tar -C /work target; \
+    chmod 444 /dependencies.tar; rm -rf /work /fixture
