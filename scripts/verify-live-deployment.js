@@ -1170,7 +1170,11 @@ async function runAcceptance(options, dependencies) {
             deploymentInstanceId: state.deploymentInstanceId,
             dataRoot: null,
             env: environment,
+            signal: options.signal,
           });
+          // Never record an apply attempt that cancellation already ruled out:
+          // without a journal, cleanup could not retire the run.
+          options.signal?.throwIfAborted();
           writeJson(runDir, 'account-before.json', before);
           state.account.baselineId = liveDeploymentAccountInventoryId(before);
           writeJson(runDir, 'run.json', state);

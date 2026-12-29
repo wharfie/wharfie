@@ -638,9 +638,12 @@ describe('live release acceptance without provider calls', () => {
     { rollbackReplayChanges: { priorArtifactId: 'another-artifact' } },
     { rollbackReplayCommits: true },
     { repairChanges: { requestId: 'another-request' } },
-  ])('requires one rollback request through recovery and replay: %j', async (change) => {
-    await expect(fixture(change).run()).rejects.toThrow();
-  });
+  ])(
+    'requires one rollback request through recovery and replay: %j',
+    async (change) => {
+      await expect(fixture(change).run()).rejects.toThrow();
+    },
+  );
 
   test('polls a transient target status with the interruption observer signal', async () => {
     const setup = fixture({ targetProbeTransient: true });

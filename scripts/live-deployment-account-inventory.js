@@ -250,11 +250,11 @@ export function compareLiveDeploymentAccountInventory(before, after) {
 /**
  * Read in an owned process group so a stalled credential helper cannot outlive
  * its deadline. Credentials stay in the explicit environment.
- * @param {Selection & {env: NodeJS.ProcessEnv}} options
+ * @param {Selection & {env: NodeJS.ProcessEnv, signal?: AbortSignal}} options
  * @param {{run?: typeof runLiveDeploymentProcess}} [dependencies]
  */
 export async function readLiveDeploymentAccountInventoryInChild(
-  { env, ...input },
+  { env, signal, ...input },
   dependencies = {},
 ) {
   const selection = checkedSelection(input);
@@ -266,6 +266,7 @@ export async function readLiveDeploymentAccountInventoryInChild(
     stdin: JSON.stringify(selection),
     timeoutMs: TIMEOUT_MS,
     phase: 'account-inventory',
+    signal,
   });
   try {
     assert.ok(Buffer.byteLength(result.stdout) <= MAX_BYTES);

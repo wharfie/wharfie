@@ -64,7 +64,10 @@ function awsPorts(overrides = {}) {
       ...overrides,
     },
   };
-  return { authority, ports: { createAwsReadAuthority: async () => authority } };
+  return {
+    authority,
+    ports: { createAwsReadAuthority: async () => authority },
+  };
 }
 
 /** @param {Record<string, any>} [overrides] */
@@ -87,9 +90,8 @@ describe('live deployment account inventory', () => {
   it('lists every page without ownership filters and ignores only tombstones', async () => {
     const { authority, ports } = awsPorts();
     const result = await readLiveDeploymentAccountInventory(AWS, ports);
-    expect(
-      result.resources.map((/** @type {any} */ { id }) => id),
-    ).toEqual([
+    const ids = result.resources.map((/** @type {any} */ { id }) => id);
+    expect(ids).toEqual([
       'i-0000000000000000a',
       'vol-0000000000000000a',
       'vol-0000000000000000b',
@@ -171,9 +173,8 @@ describe('live deployment account inventory', () => {
     const before = await readLiveDeploymentAccountInventory(HETZNER, ports);
     expect(ports.requireHetznerBinding).not.toHaveBeenCalled();
     expect(ports.api.listServers).toHaveBeenCalledWith({});
-    expect(
-      before.resources.map((/** @type {any} */ { id }) => id),
-    ).toEqual(['8', '7']);
+    const ids = before.resources.map((/** @type {any} */ { id }) => id);
+    expect(ids).toEqual(['8', '7']);
     expect(JSON.stringify(before)).not.toContain('private');
     const after = { ...HETZNER, dataRoot: '/private/run/controller' };
     await readLiveDeploymentAccountInventory(after, ports);
@@ -206,11 +207,14 @@ describe('live deployment account inventory', () => {
         durationMs: 1,
       }));
     const run = runner(inventory);
+    const { signal } = new AbortController();
+    const options = { ...HETZNER, env, signal };
     await expect(
-      readLiveDeploymentAccountInventoryInChild({ ...HETZNER, env }, { run }),
+      readLiveDeploymentAccountInventoryInChild(options, { run }),
     ).resolves.toEqual(inventory);
     const { env: childEnv, ...request } = run.mock.calls[0][0];
     expect(childEnv).toBe(env);
+    expect(request.signal).toBe(signal);
     expect(JSON.stringify(request)).not.toContain('private-token');
     for (const change of [
       { provider: 'aws' },

@@ -474,12 +474,13 @@ describe('opt-in account inventory', () => {
     const requests = [];
     const setup = fixture({
       ...settings,
-      options: { accountInventory: true },
+      options: { accountInventory: true, ...settings.options },
       soakPorts: {
         now: () => (clock += 30_000),
         /** @param {Record<string, any>} request */
         accountInventory: async (request) => {
           requests.push(request);
+          settings.onInventory?.();
           setup.events.push('account-inventory');
           const resources = reads[Math.min(index++, reads.length - 1)];
           if (!resources) throw commandFailure();
@@ -526,20 +527,44 @@ describe('opt-in account inventory', () => {
       [{ ...foreign, fingerprint: 'g'.repeat(43) }],
       { changed: ['server/9'] },
     ],
-  ])('fails and keeps the workspace after %s', async (_name, after, difference) => {
-    const setup = inventoried([[foreign], after]);
+  ])(
+    'fails and keeps the workspace after %s',
+    async (_name, after, difference) => {
+      const setup = inventoried([[foreign], after]);
+      const result = await setup.run();
+      expect(result).toMatchObject({
+        status: 'failed',
+        workspaceRemoved: false,
+        cleanup: { failure: { phase: 'account-after' } },
+      });
+      expect(read(setup.runDir, 'account-after.json')).toMatchObject({
+        status: 'changed',
+        differenceCount: 1,
+        ...difference,
+      });
+      expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(
+        false,
+      );
+    },
+  );
+
+  test('cancellation during the baseline read never records an apply attempt', async () => {
+    const controller = new AbortController();
+    const setup = inventoried([[foreign]], {
+      options: { signal: controller.signal },
+      onInventory: () => controller.abort(),
+    });
     const result = await setup.run();
     expect(result).toMatchObject({
       status: 'failed',
-      workspaceRemoved: false,
-      cleanup: { failure: { phase: 'account-after' } },
+      failure: { phase: 'account-before', aborted: true },
+      cleanup: { status: 'not-created' },
+      workspaceRemoved: true,
     });
-    expect(read(setup.runDir, 'account-after.json')).toMatchObject({
-      status: 'changed',
-      differenceCount: 1,
-      ...difference,
-    });
-    expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(false);
+    expect(setup.requests).toHaveLength(1);
+    expect(setup.requests[0].signal).toBe(controller.signal);
+    expect(setup.events).not.toContain('apply');
+    expect(read(setup.runDir, 'run.json').applyAttempted).toBe(false);
   });
 
   test('an unreadable baseline stops before apply', async () => {
