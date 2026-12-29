@@ -1,0 +1,25 @@
+# Receiving a linked fixture
+
+This is the local receiving boundary for #367. The [hosted proof](../../../.github/workflows/builder-artifact.yml)
+builds a Linux x64 glibc 2.39 fixture with Rust/Cargo 1.100.1 and GCC
+13.3.0. It models an immutable supervisor receipt with an in-memory stream
+and a synthetic image identifier derived from the runner version. No
+artifact or source is uploaded. A Cargo check cannot supply this receipt.
+
+`receive` takes a bounded binary stream, exact expected build identity and
+a trusted lookup of the winning receipt. The supervisor must permanently
+exclude a cancelled attempt from winning and authorize only the selected
+release binary. A missing, stale or expired receipt fails the transfer.
+The caller owns the private destination directory and the transfer deadline.
+The receiver checks the digest, ELF target, entry and loader, then atomically
+links the file without replacing a previous download. It never executes it.
+
+Only the hosted target test executes the moved fixture, with an empty search
+path and a fresh data root. It checks ordinary arguments, durable output,
+replay and the resident revision computed from the actual executable and the
+fixture's embedded manifest. The receipt is not application verification.
+
+Keep remote build dispatch gated on check parity. Real remote work will need
+the exact approved image digest, the client's ordered source manifest, a
+separate build authorization and terminal-attempt lookup, bounded upload
+and retention, repeat-build measurements and a clean recipient machine.
