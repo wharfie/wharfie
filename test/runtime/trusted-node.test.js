@@ -1,9 +1,11 @@
 import { describe, expect, test } from '@jest/globals';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFileSync, existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createServer as createTlsServer } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { loadPreparedDurableExecution } from '../../src/cli/app/load-durable-execution.js';
 import {
@@ -20,8 +22,13 @@ import {
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
 } from '../../src/core/runtime/activity-protocol.js';
-import { resolveManifestActivityExecutionIdentity } from '../../src/core/runtime/app-runs.js';
+import {
+  invokeManifestActivityAttemptWithStart,
+  resolveManifestActivityExecutionIdentity,
+} from '../../src/core/runtime/app-runs.js';
+import { submitDurableManifestActivity } from '../../src/core/runtime/durable-activity-host.js';
 import { startDurableManifestWorkflow } from '../../src/core/runtime/durable-workflow-host.js';
+import { runManualLedgerActivity } from '../../src/core/runtime/manual-ledger-run.js';
 import { EXECUTION_LEDGER_CANCEL_OWNER_COMMAND } from '../../src/core/runtime/operator/execution-ledger-operator.js';
 import { LOCAL_ADMISSION_COMMAND } from '../../src/core/runtime/services/local-admission.js';
 import { createTrustedWorkflowDispatch } from '../../src/core/runtime/trusted-nodes/dispatch.js';
@@ -77,6 +84,67 @@ function message(child, kind) {
     kind,
     65_000,
   );
+}
+
+/**
+ * A worker which completes mutual TLS, answers with a hello and never serves
+ * an assignment. By default it then ends the connection.
+ * @param {string} root
+ * @param {import('../../src/core/runtime/trusted-nodes/registry.js').Grant} grant
+ */
+async function openHelloWorker(root, grant) {
+  const { key, cert, peerCert } = credentials(root);
+  const worker = {
+    port: 0,
+    /** @type {number[]} */
+    connectedAt: [],
+    /** @type {import('node:tls').TLSSocket | undefined} */
+    socket: undefined,
+    /** @type {(socket: import('node:tls').TLSSocket, hello: Record<string, any>) => void} */
+    answer: (socket, hello) => {
+      socket.end(`${JSON.stringify(hello)}\n`);
+    },
+    // The coordinator closes its own side only after it has seen this end.
+    async hangUp() {
+      if (!worker.socket) throw new Error('No coordinator connection.');
+      const closed = once(worker.socket, 'close');
+      worker.socket.end();
+      await closed;
+    },
+    async close() {
+      worker.socket?.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+  const server = createTlsServer(
+    {
+      key,
+      cert,
+      ca: peerCert,
+      requestCert: true,
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.3',
+    },
+    (socket) => {
+      worker.connectedAt.push(performance.now());
+      worker.socket = socket;
+      socket.on('error', () => socket.destroy());
+      socket.resume();
+      worker.answer(socket, {
+        version: 1,
+        challenge: randomBytes(32).toString('base64url'),
+        grantId: grantId(grant),
+        capabilities: trustedNodeCapabilities(),
+      });
+    },
+  );
+  server.listen(0, host);
+  await once(server, 'listening');
+  const address = /** @type {import('node:net').AddressInfo} */ (
+    server.address()
+  );
+  worker.port = address.port;
+  return worker;
 }
 
 /** @param {Parameters<typeof openControl>[2]} [intercept] */
@@ -778,6 +846,293 @@ describe('trusted workflow dispatch', () => {
         expect(f.entries()).toEqual([60, 61]);
       } finally {
         silent.close();
+        await f.cleanup();
+      }
+    },
+    120_000,
+  );
+
+  unix(
+    'keeps work queued when its worker disconnects between a valid hello and the claim',
+    async () => {
+      const f = await fixture();
+      /** @type {Awaited<ReturnType<typeof openHelloWorker>> | undefined} */
+      let worker;
+      try {
+        const { bound, token } = await f.acquire();
+        await f.registry.enroll(f.grant, token);
+        worker = await openHelloWorker(f.worker, f.grant);
+        const { runId } = await startDurableManifestWorkflow({
+          ledger: bound,
+          execution: f.execution,
+          workflowId: 'count',
+          idempotencyKey: 'disconnected',
+          input: { value: 70 },
+        });
+        const resident = {
+          ledger: bound,
+          context: f.context,
+          execution: f.execution,
+          grant: f.grant,
+          root: f.primary,
+          observedAt: minute,
+        };
+        // The resident survives the first connection to make a second one.
+        await driveResident({ ...resident, port: worker.port, stopAfter: 2 });
+        const [first, second, ...others] = worker.connectedAt;
+        expect(others).toEqual([]);
+        expect(second - first).toBeGreaterThan(900);
+        expect(await bound.rebuildRun(runId)).toMatchObject({
+          run: { status: 'RUNNING' },
+          invocations: [{ status: 'RUNNABLE', generation: 0 }],
+          attempts: [],
+        });
+
+        const { port } = await f.launchWorker();
+        await driveResident({ ...resident, port, stopAfter: 2 });
+        expect(await bound.rebuildRun(runId)).toMatchObject({
+          run: { status: 'COMPLETED' },
+          attempts: [
+            { status: 'COMPLETED', generation: 1 },
+            { status: 'COMPLETED', generation: 1 },
+          ],
+        });
+        expect(f.entries()).toEqual([70, 71]);
+      } finally {
+        await worker?.close();
+        await f.cleanup();
+      }
+    },
+    90_000,
+  );
+
+  unix(
+    'separates a lost connection from a refused claim, a claimed attempt and a refused worker',
+    async () => {
+      /** @type {((write: () => Promise<void>) => Promise<void>) | undefined} */
+      let onClaim;
+      const f = await fixture(async (tx, write) => {
+        const claim = tx.putRequests?.some(
+          ({ record }) =>
+            record.record_type === 'execution_ledger_attempt_projection' &&
+            record.status === 'CLAIMED',
+        );
+        if (!claim || !onClaim) return await write();
+        const intercept = onClaim;
+        onClaim = undefined;
+        await intercept(write);
+      });
+      /** @type {Awaited<ReturnType<typeof openHelloWorker>> | undefined} */
+      let opened;
+      try {
+        const { bound, token } = await f.acquire();
+        await f.registry.enroll(f.grant, token);
+        const worker = await openHelloWorker(f.worker, f.grant);
+        opened = worker;
+        const start = (/** @type {string} */ idempotencyKey) =>
+          startDurableManifestWorkflow({
+            ledger: bound,
+            execution: f.execution,
+            workflowId: 'count',
+            idempotencyKey,
+            input: { value: 1 },
+          });
+        const drive = (/** @type {number} */ stopAfter) =>
+          driveResident({
+            ledger: bound,
+            context: f.context,
+            execution: f.execution,
+            grant: f.grant,
+            root: f.primary,
+            port: worker.port,
+            observedAt: minute,
+            stopAfter,
+          });
+        const { runId } = await start('boundary');
+        const untouched = {
+          run: { status: 'RUNNING' },
+          invocations: [{ status: 'RUNNABLE', generation: 0 }],
+          attempts: [],
+        };
+
+        // Without a valid hello the peer may have refused this identity.
+        const endAfterHello = worker.answer;
+        worker.answer = (socket) => socket.end();
+        await expect(drive(1)).rejects.toThrow('authentication or placement');
+        worker.answer = (socket, hello) =>
+          endAfterHello(socket, { ...hello, grantId: fixtureId('wtng1') });
+        await expect(drive(1)).rejects.toThrow('authentication or placement');
+        expect(await bound.rebuildRun(runId)).toMatchObject(untouched);
+
+        // The run head moved under the first claim, then the worker left.
+        worker.answer = (socket, hello) => {
+          socket.write(`${JSON.stringify(hello)}\n`);
+        };
+        onClaim = async () => {
+          await worker.hangUp();
+          throw Object.assign(new Error('Conflict.'), {
+            name: 'ConditionalCheckFailedException',
+          });
+        };
+        await drive(1);
+        expect(onClaim).toBeUndefined();
+        expect(await bound.rebuildRun(runId)).toMatchObject(untouched);
+
+        // A recorded claim is released with its evidence, not forgotten. It
+        // waits like any other lost connection before the next generation.
+        onClaim = async (write) => {
+          await write();
+          await worker.hangUp();
+        };
+        worker.connectedAt.length = 0;
+        const answer = worker.answer;
+        worker.answer = (socket, hello) =>
+          worker.connectedAt.length === 1
+            ? answer(socket, hello)
+            : endAfterHello(socket, hello);
+        await drive(2);
+        const [first, second] = worker.connectedAt;
+        expect(second - first).toBeGreaterThan(900);
+        expect(await bound.rebuildRun(runId)).toMatchObject({
+          run: { status: 'RUNNING' },
+          invocations: [{ status: 'RUNNABLE', generation: 1 }],
+          attempts: [{ status: 'ABANDONED', generation: 1 }],
+        });
+
+        // Losing the worker must not hide that its grant refused the claim.
+        worker.answer = answer;
+        onClaim = async (write) => {
+          await f.registry.revoke(f.grant, token);
+          await worker.hangUp();
+          await write();
+        };
+        await expect(drive(1)).rejects.toThrow('Could not claim');
+        expect((await bound.rebuildRun(runId))?.attempts).toHaveLength(1);
+        expect(existsSync(join(f.worker, 'entries'))).toBe(false);
+      } finally {
+        await opened?.close();
+        await f.cleanup();
+      }
+    },
+    90_000,
+  );
+
+  unix(
+    'an unreachable worker holds back only its own queue and keeps being retried',
+    async () => {
+      const f = await fixture();
+      const previousRoot = process.env.TRUSTED_NODE_TEST_ROOT;
+      const closed = createServer();
+      try {
+        closed.listen(0, host);
+        await once(closed, 'listening');
+        const address = /** @type {import('node:net').AddressInfo} */ (
+          closed.address()
+        );
+        await new Promise((resolve) => closed.close(resolve));
+        const { bound, token } = await f.acquire();
+        await f.registry.enroll(f.grant, token);
+        const start = (/** @type {number} */ value) =>
+          startDurableManifestWorkflow({
+            ledger: bound,
+            execution: f.execution,
+            workflowId: 'count',
+            idempotencyKey: `queued-${value}`,
+            input: { value },
+          });
+        const oldest = await start(80);
+        const sibling = await start(90);
+        // Same activity, submitted last, but a manual run is always local.
+        const input = { value: 5 };
+        const actor = { kind: 'operator', id: 'fixture' };
+        const manual = await submitDurableManifestActivity({
+          ledger: bound,
+          execution: f.execution,
+          activityName: 'increment',
+          idempotencyKey: 'later',
+          input,
+          actor,
+        });
+        /** @type {Array<{runId: string, at: number}>} */
+        const dispatched = [];
+        const onDispatch = (/** @type {string} */ runId) => {
+          dispatched.push({ runId, at: performance.now() });
+        };
+        const resident = {
+          ledger: bound,
+          context: f.context,
+          execution: f.execution,
+          grant: f.grant,
+          root: f.primary,
+          observedAt: minute,
+          onDispatch,
+        };
+        process.env.TRUSTED_NODE_TEST_ROOT = f.primary;
+        await driveResident({
+          ...resident,
+          port: address.port,
+          stopAfter: 3,
+          // The ordinary manual runner and executor. Only the unused
+          // application-state store is left out.
+          runActivity: async ({ ledger, execution, runId, signal }) => {
+            onDispatch(runId);
+            const { revisionId } = f.grant;
+            const activityName = 'increment';
+            const outcome = await runManualLedgerActivity({
+              ledger,
+              runId,
+              appId,
+              revisionId,
+              activityId: activityName,
+              input,
+              actor,
+              ...(signal && { signal }),
+              executeAttempt: async (startFrame, options) =>
+                await invokeManifestActivityAttemptWithStart({
+                  execution,
+                  activityName,
+                  startFrame,
+                  ...options,
+                }),
+            });
+            return { appId, revisionId, activityName, runId, outcome };
+          },
+        });
+        expect(dispatched.map(({ runId }) => runId)).toEqual([
+          oldest.runId,
+          manual.runId,
+          oldest.runId,
+          oldest.runId,
+        ]);
+        // Every retry waits its turn, even with a 10ms resident poll.
+        const [first, , second, third] = dispatched;
+        expect(second.at - first.at).toBeGreaterThan(900);
+        expect(third.at - second.at).toBeGreaterThan(900);
+        expect(await bound.rebuildRun(manual.runId)).toMatchObject({
+          run: { status: 'COMPLETED' },
+          attempts: [{ status: 'COMPLETED', generation: 1 }],
+        });
+        expect(readFileSync(join(f.primary, 'entries'), 'utf8')).toBe('5\n');
+        for (const { runId } of [oldest, sibling]) {
+          expect(await bound.rebuildRun(runId)).toMatchObject({
+            invocations: [{ status: 'RUNNABLE', generation: 0 }],
+            attempts: [],
+          });
+        }
+
+        const { port } = await f.launchWorker();
+        await driveResident({ ...resident, port, stopAfter: 4 });
+        for (const { runId } of [oldest, sibling]) {
+          expect((await bound.rebuildRun(runId))?.run.status).toBe('COMPLETED');
+        }
+        expect(f.entries().sort((a, b) => a - b)).toEqual([80, 81, 90, 91]);
+      } finally {
+        if (previousRoot === undefined) {
+          delete process.env.TRUSTED_NODE_TEST_ROOT;
+        } else {
+          process.env.TRUSTED_NODE_TEST_ROOT = previousRoot;
+        }
+        closed.close();
         await f.cleanup();
       }
     },

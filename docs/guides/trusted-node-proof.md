@@ -77,10 +77,16 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
    as `runWorkflowActivity`. Endpoints are explicit `{host, port}`
    pairs. One port selects one activity/worker; an ineligible selection fails
    instead of silently executing locally. This port does not place manual
-   activities. If the worker cannot be reached, the resident stays up, leaves
-   the step `RUNNABLE` without a claim and tries again about once a second.
+   activities. If the worker cannot be reached, or ends the connection after
+   a valid hello and before the claim, the resident stays up and leaves
+   the step `RUNNABLE` without a claim. It holds back the workflow steps for
+   that activity, serves other ready work and tries the oldest held step again
+   after about a second, or once the current local attempt ends.
    Nothing reports that wait except the queued run itself. A refused identity,
-   placement or revoked grant still stops the resident with an error.
+   placement or revoked grant still stops the resident with an error. So does
+   a connection that ends before a valid hello: TLS 1.3 can report a refused
+   certificate that late. Each try runs in the resident's single work loop, so
+   an address that never answers can delay other work by up to 30 seconds.
    The harness rejects local dispatch. See
    [the resident wiring](../../test/helpers/trusted-node.js) and
    [child process](../../test/fixtures/trusted-node-child.js).
@@ -128,7 +134,9 @@ The checkout modules are [registry.js](../../src/core/runtime/trusted-nodes/regi
   and `UNCERTAIN` invocation. Rejoining permits fresh work; it does not retry
   a possibly executed handler. Resolve uncertainty from independent evidence.
   A retained pre-start claim instead permits ordinary recovery and a fresh
-  generation. There is no unmanaged-effect exactly-once guarantee.
+  generation. A connection lost between claim and start releases the claim as
+  an `ABANDONED` attempt and waits for the same retry. There is no
+  unmanaged-effect exactly-once guarantee.
 - The coordinator-loss fixtures deliberately cut a settled, sealed LMDB
   checkpoint under a closed barrier. One kills the owner before the second
   start. Another pauses renewal and holds a real terminal transaction until

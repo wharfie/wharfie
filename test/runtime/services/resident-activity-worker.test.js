@@ -829,6 +829,70 @@ describe('resident activity worker', () => {
     });
   });
 
+  it('serves other work between placement retries that are already due', async () => {
+    const execution = makeEmbeddedExecution();
+    const harness = makeHarness(execution);
+    const controller = new AbortController();
+    const { appId } = harness;
+    const remote = ['remote-1', 'remote-2'].map((idempotencyKey) =>
+      createWorkflowRunId({ appId, idempotencyKey }),
+    );
+    const local = ['local-1', 'local-2'].map((idempotencyKey) =>
+      createManualLedgerRunId({ appId, idempotencyKey }),
+    );
+    const planId = workflowPlanId(execution);
+    const completed = new Set();
+    const ledger = {
+      // The unreachable placement holds the oldest rows throughout.
+      listReadyWork: async () => ({
+        items: [
+          ...remote.map((runId) => makeWorkflowRow({ ...harness, runId })),
+          ...local
+            .filter((runId) => !completed.has(runId))
+            .map((runId) => makeRow({ ...harness, runId })),
+        ],
+      }),
+      rebuildRun: async (/** @type {string} */ runId) =>
+        remote.includes(runId)
+          ? makeWorkflowView({ ...harness, runId, planId })
+          : makeView({ ...harness, runId }),
+    };
+    /** @type {string[]} */
+    const dispatched = [];
+    await expect(
+      runResidentActivityWorker({
+        ledger: asExecutionLedger(ledger),
+        execution,
+        controlContext: harness.controlContext,
+        owner: harness.owner,
+        signal: controller.signal,
+        // Due before the next scan, like a probe slower than its own delay.
+        runWorkflowActivity: asRunWorkflowActivity(
+          async (/** @type {RunWorkflowActivityOptions} */ { runId }) => {
+            dispatched.push(runId);
+            if (dispatched.length === 6) controller.abort();
+            return { retryAfterMs: 0 };
+          },
+        ),
+        runActivity: asRunActivity(
+          async (/** @type {RunActivityOptions} */ { runId }) => {
+            dispatched.push(runId);
+            completed.add(runId);
+          },
+        ),
+        createCommandServer: harness.createCommandServer,
+      }),
+    ).resolves.toEqual({ processed: 2 });
+    expect(dispatched).toEqual([
+      remote[0],
+      local[0],
+      remote[0],
+      local[1],
+      remote[0],
+      remote[0],
+    ]);
+  });
+
   it('skips a stale locator before dispatching later exact ready work', async () => {
     const execution = makeEmbeddedExecution();
     const harness = makeHarness(execution);
