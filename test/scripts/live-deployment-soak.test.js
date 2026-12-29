@@ -249,6 +249,7 @@ function fixture(settings = /** @type {Record<string, any>} */ ({})) {
     },
     /** @param {string} name @param {Record<string, any>} value */
     receipt: (name, value) => {
+      if (name === settings.unwritableReceipt) throw new Error('write failed');
       receipts[name] = value;
     },
     /** @param {Record<string, any>} value */
@@ -370,6 +371,19 @@ describe('bounded periodic live soak', () => {
       expect(JSON.stringify(f.receipts)).not.toContain('private remote text');
     },
   );
+
+  test('only the maintenance receipt is optional at publication', async () => {
+    const f = fixture({ unwritableReceipt: 'guest-maintenance.json' });
+    let result = await f.tick();
+    while (!result.complete) {
+      f.setWall(result.nextAt);
+      result = await f.tick();
+    }
+    expect(f.receipts['soak-progress.json'].complete).toBe(true);
+    expect(f.receipts).not.toHaveProperty(['guest-maintenance.json']);
+    const required = fixture({ unwritableReceipt: 'soak-progress.json' });
+    await expect(required.tick()).rejects.toThrow();
+  });
 
   test('holds the original deadline and does no guest work between scheduled ticks', async () => {
     const f = fixture();

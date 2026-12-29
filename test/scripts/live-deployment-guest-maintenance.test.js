@@ -137,7 +137,8 @@ describe('guest maintenance evidence', () => {
     expect(covers(read('aptHistory', '', { rotated: BEFORE }))).toBe(true);
     // Rotated during the window: the earlier part is in the rotated file.
     expect(covers(read('aptHistory', RUN, { rotated: AFTER }))).toBe(false);
-    expect(covers(`aptHistory absent - - ${BEFORE} -`)).toBe(true);
+    // An old rotation cannot establish what happened to a missing current log.
+    expect(covers(`aptHistory absent - - ${BEFORE} -`)).toBe(false);
     expect(covers(`aptHistory absent - - ${AFTER} -`)).toBe(false);
     expect(covers('aptHistory absent - - - -')).toBe(false);
     for (const status of ['symlink', 'not-regular', 'unreadable', 'changed'])
@@ -160,6 +161,7 @@ describe('guest maintenance evidence', () => {
       'aptHistory absent 1 - - -',
       'dpkgLog absent - - - -',
       `aptHistory read 100 ${AFTER} - eA==`,
+      `aptHistory read 0 ${AFTER} - eA==`,
       `aptHistory read 1 ${AFTER} - !!!!`,
       read('aptHistory', 'x'.repeat(48 * 1024 + 1)),
     ])
@@ -226,19 +228,19 @@ onLinux('guest maintenance probe', () => {
   };
 
   test('bounds regular files and never follows links or opens special files', () => {
-    writeFileSync(path.join(root, 'log'), 'first\nsecond\n');
-    writeFileSync(path.join(root, 'log.1'), 'rotated');
-    utimesSync(path.join(root, 'log.1'), 1000, 1000);
-    symlinkSync('/etc/passwd', path.join(root, 'log.1.gz'));
+    writeFileSync(path.join(root, 'dpkgLog'), 'first\nsecond\n');
+    writeFileSync(path.join(root, 'dpkgLog.1'), 'rotated');
+    utimesSync(path.join(root, 'dpkgLog.1'), 1000, 1000);
+    symlinkSync('/etc/passwd', path.join(root, 'dpkgLog.1.gz'));
     writeFileSync(path.join(root, 'empty'), '');
-    symlinkSync('log', path.join(root, 'link'));
+    symlinkSync('dpkgLog', path.join(root, 'link'));
     symlinkSync('missing', path.join(root, 'dangling'));
     mkdirSync(path.join(root, 'real'));
     writeFileSync(path.join(root, 'real/log'), 'x');
     symlinkSync('real', path.join(root, 'parent'));
     expect(spawnSync('mkfifo', [path.join(root, 'fifo')]).status).toBe(0);
     const lines = probe([
-      'log',
+      'dpkgLog',
       'empty',
       'link',
       'dangling',
@@ -249,7 +251,7 @@ onLinux('guest maintenance probe', () => {
     ]);
     expect(lines[0]).toMatch(
       new RegExp(
-        `^log read 13 [0-9]+ 1000 ${Buffer.from('\nsecond\n').toString('base64')}$`,
+        `^dpkgLog read 13 [0-9]+ 1000 ${Buffer.from('\nsecond\n').toString('base64')}$`,
       ),
     );
     expect(lines[1]).toMatch(/^empty read 0 [0-9]+ - -$/);
@@ -270,6 +272,15 @@ onLinux('guest maintenance probe', () => {
       '/bin/rm -f "$1"; /bin/ln -s /etc/passwd "$1"; exec 3<"$1"',
     );
     expect(raced).not.toBe(LIVE_DEPLOYMENT_GUEST_MAINTENANCE_PROBE);
+    expect(probe(['log'], raced)).toEqual(['log changed - - - -']);
+  });
+
+  test('does not label a tail as complete after a concurrent append', () => {
+    writeFileSync(path.join(root, 'log'), 'short');
+    const raced = LIVE_DEPLOYMENT_GUEST_MAINTENANCE_PROBE.replace(
+      'data=$(',
+      'printf "more data" >> "$1"; data=$(',
+    );
     expect(probe(['log'], raced)).toEqual(['log changed - - - -']);
   });
 

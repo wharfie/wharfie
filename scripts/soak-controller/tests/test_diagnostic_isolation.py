@@ -109,6 +109,17 @@ class DiagnosticIsolationTests(unittest.TestCase):
                          ['fixture-campaign/runs/soak-aws/report.json'])
         self.assertEqual(manifest['optionalDiagnosticsUnavailable'], ['observer.json', 'diagnostics.tar.gz'])
 
+    def test_guest_maintenance_export_failure_preserves_required_manifest(self):
+        run = supervisor.safe_relative_run(self.label)
+        run.mkdir(parents=True)
+        supervisor.atomic_json(run / 'report.json', {'status': 'passed'})
+        supervisor.atomic_json(run / 'guest-maintenance.json', {'status': 'unavailable'})
+        self.client.fail_once_suffix = '/guest-maintenance.json'
+        self.campaign.export_run(self.label)
+        manifest = json.loads(self.client.objects['fixture-campaign/runs/soak-aws/export.json'])
+        self.assertIn('guest-maintenance.json', manifest['optionalDiagnosticsUnavailable'])
+        self.assertIn('fixture-campaign/runs/soak-aws/report.json', [entry['key'] for entry in manifest['files']])
+
     def test_required_report_failure_still_prevents_manifest(self):
         run = supervisor.safe_relative_run(self.label)
         run.mkdir(parents=True)
@@ -279,6 +290,13 @@ class DiagnosticIsolationTests(unittest.TestCase):
         self.assertIn((label, 'guest-maintenance.json', hashlib.sha256(receipt).hexdigest()),
                       [(entry['label'], entry['name'], entry['sha256'])
                        for entry in ops.read_json(self.root / 'collection.json')['files']])
+        self.client.objects['fixture-campaign/runs/' + label + '/guest-maintenance.json'] = b'corrupt'
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+            operator.teardown()
+        self.assertFalse(collected.exists())
+        self.assertIn(label + '/guest-maintenance.json',
+                      ops.read_json(self.root / 'collection.json')['optionalDiagnosticsUnavailable'])
 
     def test_any_local_approval_entry_contradicts_a_prelaunch_refusal(self):
         operator = self.refused_soak()

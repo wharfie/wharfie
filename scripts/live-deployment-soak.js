@@ -853,15 +853,19 @@ export async function advanceLiveDeploymentSoak(options, dependencies = {}) {
             : 'unexpected-error',
         };
       }
-      receipt('guest-maintenance.json', {
-        schemaVersion: 1,
-        kind: 'wharfie.live-deployment.guest-maintenance',
-        runId: state.runId,
-        startedAt: checkpoint.startedAt,
-        endAt: checkpoint.endAt,
-        observedAt: ports.wallNow(),
-        ...maintenance,
-      });
+      try {
+        receipt('guest-maintenance.json', {
+          schemaVersion: 1,
+          kind: 'wharfie.live-deployment.guest-maintenance',
+          runId: state.runId,
+          startedAt: checkpoint.startedAt,
+          endAt: checkpoint.endAt,
+          observedAt: ports.wallNow(),
+          ...maintenance,
+        });
+      } catch {
+        // The offline review reports missing diagnostics separately.
+      }
     }
     return { checkpoint, complete: checkpoint.complete, nextAt: nextAt() };
   } catch (error) {

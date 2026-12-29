@@ -46,10 +46,15 @@ content() {
   test "$(/usr/bin/readlink /proc/self/fd/3)" = "$1" || return 1
   meta=$(/usr/bin/stat -L -c '%s %Y' /proc/self/fd/3) || return 1
   data=$(/usr/bin/tail -c "$2" <&3 | /usr/bin/head -c "$2" | /usr/bin/base64 -w0) || return 1
+  test "$(/usr/bin/stat -L -c '%s %Y' /proc/self/fd/3)" = "$meta" || return 1
+  test "$(/usr/bin/readlink /proc/self/fd/3)" = "$1" || return 1
   printf '%s %s' "$meta" "\${data:--}"
 }
 probe() {
-  old=$(rotated "$2")
+  old=-
+  case "$1" in
+    aptHistory|dpkgLog) old=$(rotated "$2") ;;
+  esac
   if test ! -e "$2" && test ! -L "$2"; then status=absent
   elif test "$(/usr/bin/readlink -f -- "$2")" != "$2"; then status=symlink
   elif test ! -f "$2"; then status=not-regular
@@ -141,8 +146,9 @@ export function decodeLiveDeploymentGuestMaintenance(bytes, startedAt) {
     const log = name === 'aptHistory' || name === 'dpkgLog';
     // Rotation keeps the old file's mtime: its last write. A later write than
     // the window start means part of the window is only in the rotated file.
+    // stat reports whole seconds. A write in the starting second may overlap.
     const rotatedInWindow =
-      rotatedModifiedAt !== null && rotatedModifiedAt >= startedAt;
+      rotatedModifiedAt !== null && rotatedModifiedAt + 999 >= startedAt;
     const result = /** @type {Record<string, any>} */ ({
       path: file.path,
       status,
@@ -156,16 +162,13 @@ export function decodeLiveDeploymentGuestMaintenance(bytes, startedAt) {
         ),
       );
       assert.deepEqual([size, modified, data], ['-', '-', '-']);
-      if (log && status === 'absent')
-        result.coversWindow = rotatedModifiedAt !== null && !rotatedInWindow;
       continue;
     }
     const total = count(size);
     const raw = Buffer.from(data === '-' ? '' : data, 'base64');
     assert.equal(raw.toString('base64'), data === '-' ? '' : data);
     assert.ok(raw.length <= file.maximumBytes);
-    // An append between stat and read may only add bytes.
-    assert.ok(raw.length >= Math.min(total, file.maximumBytes));
+    assert.equal(raw.length, Math.min(total, file.maximumBytes));
     const truncated = total > file.maximumBytes;
     const source = raw.toString('latin1').split('\n');
     if (truncated) source.shift();

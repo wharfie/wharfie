@@ -46,7 +46,7 @@ REPORT_NAMES = (
     'run.json', 'report.json', 'cleanup-report.json', 'retirement.json',
     'failure.json', 'soak-progress.json', 'soak.json', 'preview.json',
     'preview-next.json', 'apply.json', 'package.json', 'status.json',
-    'gate-request.json', 'gate-approved.json', 'guest-maintenance.json',
+    'gate-request.json', 'gate-approved.json',
 )
 SOAK_HOURS = (48, 72)
 LABELS = ('rehearsal-aws', 'rehearsal-hetzner', 'soak-aws', 'soak-hetzner')
@@ -990,6 +990,13 @@ class Campaign:
                 read_json(path)
                 entries.append(self.evidence.put_file('runs/' + label + '/' + name, path))
         diagnostic_failures = []
+        maintenance = run_dir / 'guest-maintenance.json'
+        try:
+            if path_present(maintenance):
+                read_json(maintenance)
+                entries.append(self.evidence.put_file('runs/' + label + '/' + maintenance.name, maintenance))
+        except Exception:
+            diagnostic_failures.append(maintenance.name)
         observer = ROOT / (label + '-observer.json')
         try:
             if observer.exists():
