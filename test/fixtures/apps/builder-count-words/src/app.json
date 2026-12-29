@@ -1,0 +1,19 @@
+{
+  "kind": "wharfie.native-app",
+  "schemaVersion": 1,
+  "app": { "id": "count-words" },
+  "cli": { "durable": { "workflow": "words" } },
+  "activities": { "count": { "uncertainty": "read-only" } },
+  "workflows": {
+    "words": {
+      "steps": [
+        {
+          "kind": "activity",
+          "id": "total",
+          "activity": "count",
+          "input": { "kind": "workflow-input" }
+        }
+      ]
+    }
+  }
+}

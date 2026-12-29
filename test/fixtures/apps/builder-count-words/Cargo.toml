@@ -1,0 +1,20 @@
+[package]
+name = "count-words"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "count-words"
+path = "src/main.rs"
+required-features = ["resident"]
+
+[features]
+resident = ["dep:wharfie-resident"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19", optional = true }
