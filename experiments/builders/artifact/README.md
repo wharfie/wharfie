@@ -17,7 +17,9 @@ links the file without replacing a previous download. It never executes it.
 Only the hosted target test executes the moved fixture, with an empty search
 path and a fresh data root. It checks ordinary arguments, durable output,
 replay and the resident revision computed from the actual executable and the
-fixture's embedded manifest. The receipt is not application verification.
+fixture's embedded manifest. The job prints both digests after a clean second
+link. It also checks and links a copy with an invalid embedded manifest and
+requires the resident to reject it. The receipt is not application verification.
 
 Keep remote build dispatch gated on check parity. Real remote work will need
 the exact approved image digest, the client's ordered source manifest, a
