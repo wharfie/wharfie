@@ -202,8 +202,10 @@ acceptance run. A soak failure remains a failure after successful cleanup.
 
 ## Review a finished pair
 
-Use both private run directories from the same frozen candidate. This
-command reads receipts only:
+Use both private run directories from the same frozen candidate. The
+review requires version 2 resource samples. Older samples such as v0.0.17
+lack the RSS breakdown; use their reported totals for historical comparison
+only. This command reads receipts only:
 
 ```sh
 node scripts/review-soak-pair.js --aws /path/to/aws-run --hetzner /path/to/hetzner-run
@@ -245,6 +247,8 @@ On the default persistent journal, systemd uses up to 10% of the filesystem
 partition growth can lower the effective cap. Check `journalctl --disk-usage`
 on the host. To set a smaller host-wide budget, put `[Journal]` followed by
 `SystemMaxUse=200M` on its own line in `/etc/systemd/journald.conf.d/size.conf`.
+Apply the setting before the campaign with `sudo systemctl restart systemd-journald`.
+
 In the v0.0.17 soak the user journal grew from 8 to 28–29 MiB in 48 hours.
 The [login measurements](https://github.com/wharfie/wharfie/issues/200)
 found about 2.4 KB per SSH login on the test VM. This is one reason to
