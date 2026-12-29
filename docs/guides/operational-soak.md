@@ -200,6 +200,65 @@ The same resident and host boot must remain present throughout this soak.
 Crash, reboot, and update recovery are separate scenarios in the existing live
 acceptance run. A soak failure remains a failure after successful cleanup.
 
+## Review a finished pair
+
+Use both private run directories from the same frozen candidate. Keep the
+terminal `soak-progress.json` with the checkpoint, run, report and retirement
+receipts. For controller exports, keep both `export.json` files and the
+parent `supervisor.json` in the collected layout so the reviewer can check
+the campaign result. Use the controller's collection and teardown checks
+for file integrity and independent cleanup verification.
+The review requires version 2 resource samples. Older samples such as v0.0.17
+lack the RSS breakdown; use their reported totals for historical comparison
+only. This command reads receipts only:
+
+```sh
+node scripts/review-soak-pair.js --aws /path/to/aws-run --hetzner /path/to/hetzner-run
+```
+
+The default is 48 hours (192 workflows per provider). Pass `--hours 72` only
+for a separate 288-workflow experiment. Record the candidate commit and
+core digest, workflow counts, boot and resident continuity, guard results,
+and cleanup for both providers. A failure or a missing shared candidate
+is not a pass. Even with `checks-passed`, record your judgment of:
+
+1. First-half and second-half growth in anonymous and file-backed RSS,
+   available disk, application state and journal size. Compare the same
+   metrics from the shorter campaign before claiming growth has levelled off.
+2. Guest package activity around any spike. In `guest-maintenance.json`,
+   compare the timestamps and `utcOffset` with the samples. The final
+   observation reads bounded tails of `/var/log/apt/history.log` and
+   `/var/log/dpkg.log` plus the two `/run/reboot-required` and
+   `/run/reboot-required.pkgs` indicators over the existing SSH transport.
+   Only recognized lines are retained. Check file status, `truncated`,
+   `omittedLines` and `coversWindow`. Missing or rotated logs may leave
+   gaps. Record an unknown cause when evidence is incomplete. The controller
+   diagnostics archive is not the guest journal.
+
+### OS updates and journal growth
+
+On the stock Ubuntu 24.04 images, unattended upgrades remain enabled.
+The daily timer has a randomized delay. Disabling package upgrades during
+cloud-init does not disable that timer. Wharfie does not enable automatic
+reboot. A pending kernel update can require an operator reboot. The stock
+`needrestart` policy excludes the
+per-user service manager, so a running resident can keep old libraries
+until a restart, update or reboot. With lingering enabled, the user service
+starts again after reboot; a reboot still breaks the soak continuity test.
+
+Repeated SSH logins also grow the journal even when the app logs nothing.
+On the default persistent journal, systemd uses up to 10% of the filesystem
+(capped at 4 GiB) and aims to leave 15% free. Initial free space and
+partition growth can lower the effective cap. Check `journalctl --disk-usage`
+on the host. To set a smaller host-wide budget, put `[Journal]` followed by
+`SystemMaxUse=200M` on its own line in `/etc/systemd/journald.conf.d/size.conf`.
+Apply the setting before the campaign with `sudo systemctl restart systemd-journald`.
+
+In the v0.0.17 soak the user journal grew from 8 to 28–29 MiB in 48 hours.
+The [login measurements](https://github.com/wharfie/wharfie/issues/200)
+found about 2.4 KB per SSH login on the test VM. This is one reason to
+compare login counts as well as workflow counts between campaigns.
+
 ## Cleanup, cost, and state retention
 
 The observer always attempts packaged destruction after completion, failure, or

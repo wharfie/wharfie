@@ -821,7 +821,7 @@ class Operator:
                         raise RuntimeError('downloaded-export-mismatch')
                     destination.chmod(0o600)
                 except Exception:
-                    if name not in ('observer.json', 'diagnostics.tar.gz'):
+                    if name not in ('observer.json', 'diagnostics.tar.gz', 'guest-maintenance.json'):
                         raise
                     destination.unlink(missing_ok=True)
                     optional_diagnostics_unavailable.append(label + '/' + name)

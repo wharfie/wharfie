@@ -91,7 +91,16 @@ async function hostFixture() {
     } else if (argv[0] === '/usr/bin/sha256sum') {
       output = `${Buffer.from(observed.artifactDigest, 'base64url').toString('hex')}  ${argv.at(-1)}\n`;
     } else if (argv[0] === '/bin/sh') {
-      if (argv[3] === 'wharfie-live-soak-marker-audit') {
+      if (argv[3] === 'wharfie-live-soak-guest-maintenance') {
+        output = [
+          'offset +0000',
+          'aptHistory absent - - - -',
+          'dpkgLog absent - - - -',
+          'rebootRequired absent - - - -',
+          'rebootRequiredPackages absent - - - -',
+          '',
+        ].join('\n');
+      } else if (argv[3] === 'wharfie-live-soak-marker-audit') {
         output = Array.from(
           { length: Number(argv[5]) },
           (_, index) =>
@@ -400,6 +409,43 @@ describe('live acceptance pinned host operations', () => {
     for (const count of [0, 300, 1.5])
       await expect(host.readSoakMarkerAudit(count)).rejects.toThrow();
     expect(remote).not.toHaveBeenCalled();
+  });
+
+  it('reads guest maintenance through one bounded unprivileged pinned command', async () => {
+    const { host, remote, observed } = await hostFixture();
+    const value = await host.readGuestMaintenance(1_800_000_000_000);
+    expect(value.files.rebootRequired).toEqual({
+      path: '/run/reboot-required',
+      status: 'absent',
+    });
+    const commands = remote.mock.calls
+      .map(([request]) => request)
+      .filter((request) => request.argv[0] === '/bin/sh');
+    expect(commands).toHaveLength(1);
+    expect(commands[0].argv.slice(4)).toEqual([
+      'aptHistory',
+      '/var/log/apt/history.log',
+      '49152',
+      'dpkgLog',
+      '/var/log/dpkg.log',
+      '90112',
+      'rebootRequired',
+      '/run/reboot-required',
+      '1024',
+      'rebootRequiredPackages',
+      '/run/reboot-required.pkgs',
+      '4096',
+    ]);
+    expect(commands[0].timeoutMilliseconds).toBe(30_000);
+    expect(commands[0].argv[2]).not.toMatch(/sudo|journalctl|term\.log/);
+    remote.mockClear();
+    observed.bootstrap = { ...observed.bootstrap, incarnationId: 'other' };
+    await expect(
+      host.readGuestMaintenance(1_800_000_000_000),
+    ).rejects.toMatchObject({
+      diagnostic: { phase: 'host-guest-maintenance' },
+    });
+    expect(remote).toHaveBeenCalledTimes(1);
   });
 
   it('observes exact uploaded target bytes before the local journal settles them', async () => {

@@ -990,6 +990,13 @@ class Campaign:
                 read_json(path)
                 entries.append(self.evidence.put_file('runs/' + label + '/' + name, path))
         diagnostic_failures = []
+        maintenance = run_dir / 'guest-maintenance.json'
+        try:
+            if path_present(maintenance):
+                read_json(maintenance)
+                entries.append(self.evidence.put_file('runs/' + label + '/' + maintenance.name, maintenance))
+        except Exception:
+            diagnostic_failures.append(maintenance.name)
         observer = ROOT / (label + '-observer.json')
         try:
             if observer.exists():

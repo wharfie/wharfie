@@ -169,6 +169,14 @@ function fixture(settings = /** @type {Record<string, any>} */ ({})) {
       wall += settings.resourceDurationMs ?? 0;
       return { ...resource };
     },
+    /** @param {number} startedAt */
+    readGuestMaintenance: async (startedAt) => {
+      // The passing checkpoint must already be durable.
+      expect(saves.at(-1)?.complete).toBe(true);
+      expect(startedAt).toBe(checkpoint.startedAt);
+      if (settings.maintenanceFailure) throw settings.maintenanceFailure;
+      return { utcOffset: '+00:00', files: {} };
+    },
   };
   const options = () => ({
     state,
@@ -241,6 +249,7 @@ function fixture(settings = /** @type {Record<string, any>} */ ({})) {
     },
     /** @param {string} name @param {Record<string, any>} value */
     receipt: (name, value) => {
+      if (name === settings.unwritableReceipt) throw new Error('write failed');
       receipts[name] = value;
     },
     /** @param {Record<string, any>} value */
@@ -312,10 +321,68 @@ describe('bounded periodic live soak', () => {
       physicalExecutionVerified: true,
       committedHistoryVerified: true,
     });
-    expect(Object.keys(f.receipts)).toEqual(['soak-progress.json']);
+    expect(Object.keys(f.receipts)).toEqual([
+      'soak-progress.json',
+      'guest-maintenance.json',
+    ]);
+    expect(f.receipts['guest-maintenance.json']).toMatchObject({
+      status: 'collected',
+      runId: f.state.runId,
+      startedAt: f.checkpoint.startedAt,
+      endAt: f.checkpoint.endAt,
+      utcOffset: '+00:00',
+    });
+    expect(
+      f.phases.filter((name) => name === 'soak-guest-maintenance'),
+    ).toHaveLength(1);
     const count = f.commands.length;
     await f.tick();
     expect(f.commands).toHaveLength(count);
+  });
+
+  test.each([
+    [
+      Object.assign(new Error('private remote text'), {
+        diagnostic: { hostFaultCode: 'command-failed' },
+      }),
+      'command-failed',
+    ],
+    [
+      Object.assign(new Error('private remote text'), {
+        diagnostic: { hostFaultCode: 'private remote text' },
+      }),
+      'unexpected-error',
+    ],
+  ])(
+    'records unreadable guest maintenance without failing a finished soak (%#)',
+    async (maintenanceFailure, reason) => {
+      const f = fixture({ maintenanceFailure });
+      let result = await f.tick();
+      while (!result.complete) {
+        expect(f.receipts).not.toHaveProperty(['guest-maintenance.json']);
+        f.setWall(result.nextAt);
+        result = await f.tick();
+      }
+      expect(f.checkpoint.complete).toBe(true);
+      expect(f.receipts['guest-maintenance.json']).toMatchObject({
+        status: 'unavailable',
+        reason,
+      });
+      expect(JSON.stringify(f.receipts)).not.toContain('private remote text');
+    },
+  );
+
+  test('only the maintenance receipt is optional at publication', async () => {
+    const f = fixture({ unwritableReceipt: 'guest-maintenance.json' });
+    let result = await f.tick();
+    while (!result.complete) {
+      f.setWall(result.nextAt);
+      result = await f.tick();
+    }
+    expect(f.receipts['soak-progress.json'].complete).toBe(true);
+    expect(f.receipts).not.toHaveProperty(['guest-maintenance.json']);
+    const required = fixture({ unwritableReceipt: 'soak-progress.json' });
+    await expect(required.tick()).rejects.toThrow();
   });
 
   test('holds the original deadline and does no guest work between scheduled ticks', async () => {

@@ -295,7 +295,7 @@ function ensureParentDirectories(directory) {
  * @param {string} name
  * @returns {any}
  */
-function readJson(directory, name) {
+export function readJson(directory, name) {
   const selected = path.join(directory, name);
   const stat = lstatSync(selected);
   assert.ok(
@@ -375,7 +375,7 @@ function assertTerminalCleanup(cleanup, state) {
  * @param {Record<string, any>} state
  * @returns {Record<string, any>|null}
  */
-function readRetirement(runDir, state) {
+export function readRetirement(runDir, state) {
   if (
     lstatSync(path.join(runDir, 'retirement.json'), {
       throwIfNoEntry: false,
