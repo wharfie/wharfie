@@ -223,7 +223,7 @@ const SEA_CRASH_CASES = Object.freeze([
     label: 'managed-effect request transaction',
     breakpoint: {
       sourceSuffix: 'src/core/runtime/managed-effect.js',
-      anchor: 'delivery = delivery ?? (await readDelivery());',
+      anchor: 'if (!delivery) {',
     },
     runVersion: 4,
     effectBefore: 'PENDING',
@@ -243,7 +243,7 @@ const SEA_CRASH_CASES = Object.freeze([
     label: 'managed-effect start transaction',
     breakpoint: {
       sourceSuffix: 'src/core/runtime/managed-effect.js',
-      anchor: 'outcome = await adapter.execute({',
+      anchor: 'const result = await adapter.execute({',
     },
     runVersion: 5,
     effectBefore: 'STARTED',
@@ -390,7 +390,9 @@ const SEA_MIXED_SETTLEMENT_CRASH_CASES = Object.freeze([
     label: 'mixed-effect compound settlement transaction',
     breakpoint: {
       sourceSuffix: 'src/core/lib/db/tables/execution-ledger.js',
-      anchor: 'const next = await readVerifiedRun(input.runId);',
+      // appendOrReplay's post-commit read, after the two creation paths.
+      anchor: 'const next = await readVerifiedRun(',
+      occurrence: 3,
     },
     settledAtBoundary: true,
   },
