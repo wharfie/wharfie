@@ -2455,8 +2455,8 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
       entry.kind === 'npm-companion-package' &&
       entry.publication === 'npm-preview',
   );
-  const pairEnabled = process.env.WHARFIE_AWS_NPM_TAG === candidate.manifest.tag;
-  if (!options.finalizeOnly && Boolean(aws) !== pairEnabled) {
+  const paired = process.env.WHARFIE_AWS_NPM_TAG === candidate.manifest.tag;
+  if (!options.finalizeOnly && Boolean(aws) !== paired) {
     throw new Error('AWS npm release tag does not match the frozen candidate.');
   }
   // Only npm lookups use the package-specific view. The canonical source,
