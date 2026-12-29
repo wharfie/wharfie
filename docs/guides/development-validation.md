@@ -61,6 +61,57 @@ median and nearest-rank p90 (ninth sorted value), queue delay, elapsed time
 including RWX, failures/reruns and summed GitHub job minutes against the
 issue baseline. The parity check alone does not establish the timing targets.
 
+### Sharded timing for #305
+
+Collected 2026-12-29 from ordinary 22-job PR runs after #334. The first ten
+are the earliest ten distinct PRs whose attempt 1 completed, including one
+failure. Superseded cancellations, later runs of the same PR and runs with
+the extra full reference are excluded. The baseline contains only first-attempt
+successes, so the last column replaces failed #335 with the next PR, #377.
+
+| Median / p90, min:s | #305 baseline | First ten | Ten successes |
+| --- | ---: | ---: | ---: |
+| Creation → Actions result | 35:59 / 43:12 | 16:44.5 / 17:56 | 16:44.5 / 17:56 |
+| Creation → both results | 35:59 / 43:12 | 16:44.5 / 17:56 | 16:44.5 / 17:56 |
+| Creation → first job start | 0:03 / 0:04 | 0:03.5 / 0:06 | 0:03.5 / 0:06 |
+| Sum of Actions job durations | 93:41 / 104:01 | 100:58 / 104:08 | 101:36.5 / 107:44 |
+| Actions failures | 0 (selected) | 1 | 0 (selected) |
+| RWX failures | 2 | 0 | 0 |
+| Reruns | unknown | 1 | 0 |
+
+RWX finished after Actions in 0 of 11 runs.
+
+p90 is the ninth sorted value. Against the baseline, the first ten's median
+time to both results fell 53% and p90 fell 58%. Summed job time did **not**
+fall: its median rose 8% and p90 was level. That sum is runner time across
+overlapping jobs, not billing. These are different PRs before and after, and
+the later runs also include #334, so this is not a controlled test of sharding
+alone. RWX's own elapsed time was not kept.
+
+In #335, `node-free (ubuntu-26.04)` failed and one rerun succeeded; the table
+uses attempt 1. One failure in ten runs is too few to compare reliability.
+
+[The rows](ci-jest-shards.csv) are PR and Actions run:
+#335 52354424377, #368 52398521913, #369 52398967682, #370 52399785052,
+#371 52400792677, #372 52401063090, #374 52402105993, #375 52402738745,
+#376 52402929542, #378 52404034057 and, for sensitivity, #377 52404110689.
+They came from `collect(('current', run, 1))` in `scripts/ci-overlap.py`.
+PR numbers were checked against each run's head branch and SHA, because
+GitHub may now attribute the heads of #374, #376, #377 and #378 to
+aggregate #382. The baseline is
+[#305's comment](https://github.com/wharfie/wharfie/issues/305#issuecomment-8155180254).
+Do not combine either set with the 19-job sample in [the #361 comparison](ci-overlap.md).
+Recompute the table offline and check this section with:
+
+```sh
+python3 -B scripts/ci-jest-shards.py
+```
+
+Coverage parity is separate evidence: #320's
+[run 52330382664, job 161860891088](https://github.com/wharfie/wharfie/actions/runs/52330382664/job/161860891088)
+matched the unsharded reference on all 446 suites and 423 source files, with
+11,374 tests passed and 14 skipped. It predates #334's worker recycling.
+
 ## Packaged and service checks
 
 Run `npm run verify:mcp` for the packaged stdio check alone. It builds the
