@@ -430,13 +430,15 @@ describe('trusted workflow dispatch', () => {
           throw new Error('Settled before the transport cut.');
         });
         const deadline = Date.now() + 15_000;
-        while (
-          !existsSync(join(f.worker, 'entries')) &&
-          Date.now() < deadline
-        ) {
+        const log = join(f.worker, 'entries');
+        // Creation precedes the write. Wait for the complete physical record.
+        do {
           await Promise.race([delay(25), premature]);
-        }
-        expect(f.entries()).toEqual([30]);
+          if (existsSync(log) && readFileSync(log, 'utf8').endsWith('\n')) {
+            break;
+          }
+        } while (Date.now() < deadline);
+        expect(readFileSync(log, 'utf8')).toBe('30\n');
         for (const socket of sockets) socket.destroy();
         await running;
         expect(child.exit).toBeUndefined();
@@ -447,7 +449,11 @@ describe('trusted workflow dispatch', () => {
         };
         const rebuild = () => bound.rebuildRun(interrupted.runId);
         expect(await rebuild()).toMatchObject(blocked);
-        expect((await start(true)).runId).toBe(interrupted.runId);
+        expect(await start(true)).toMatchObject({
+          runId: interrupted.runId,
+          outcome: { applied: false },
+        });
+        expect(await rebuild()).toMatchObject(blocked);
         const fresh = await start(false);
         await driveResident({ ...drive, port, stopAfter: 2 });
         expect(f.entries()).toEqual([30, 50, 51]);
