@@ -110,6 +110,8 @@ function validateLocalPath(value, valuePath) {
     typeof value !== 'string' ||
     value.length === 0 ||
     Buffer.byteLength(value, 'utf8') > MAX_LOCAL_PATH_BYTES ||
+    // A lone surrogate would become U+FFFD in the subprocess argv.
+    Buffer.from(value, 'utf8').toString('utf8') !== value ||
     value.includes('\0') ||
     value.includes('\n') ||
     value.includes('\r') ||

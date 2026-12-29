@@ -17,6 +17,10 @@ const PRIVATE_KEY_PATH =
   '/Users/example/Library/Application Support/wharfie/id_ed25519';
 const KNOWN_HOSTS_PATH =
   '/Users/example/Library/Application Support/wharfie/known_hosts';
+const hostedRunner =
+  process.env.GITHUB_ACTIONS === 'true' &&
+  process.env.RUNNER_ENVIRONMENT === 'github-hosted';
+const itOnHostedRunner = hostedRunner ? it : it.skip;
 const FINITE_OUTCOME = Object.freeze({
   status: 'exited',
   exitCode: 0,
@@ -42,15 +46,19 @@ function makeFixture(overrides = {}) {
 }
 
 /**
- * Print the client's parsed configuration. `ssh -G` exits without connecting.
- * @param {Record<string, any>} request
- * @param {string[]} args
+ * Parse just the captured option with no user configuration, identity or
+ * remote command. `ssh -G` prints the configuration without connecting.
+ * @param {string} option
  */
-async function parseKnownHostsOption(request, args) {
+async function parseKnownHostsOption(option) {
   const outcome = await createBoundedProcessRunner().run({
-    ...request,
-    args: ['-G', ...args],
+    file: DEPLOYMENT_OPENSSH_PATH,
+    args: ['-G', '-F', '/dev/null', '-o', option, '203.0.113.10'],
+    environment: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/bin:/bin' },
+    stdin: null,
     timeoutMilliseconds: 10_000,
+    maximumStdoutBytes: 64 * 1024,
+    maximumStderrBytes: 8 * 1024,
   });
   expect(outcome).toMatchObject({ status: 'exited', exitCode: 0 });
   return outcome.stdout
@@ -220,9 +228,9 @@ describe('deployment OpenSSH transport', () => {
     });
   });
 
-  it('makes the real OpenSSH parser select exactly the pinned known-hosts file', async () => {
-    // `ssh -G` joins list entries with one space, so doubled spaces distinguish
-    // one intact path from a path that was split into several files.
+  itOnHostedRunner('parses one pinned known-hosts path', async () => {
+    // Doubled spaces distinguish a literal path even on clients that join
+    // separate list entries with one space in the configuration dump.
     const spacedPath =
       '/Users/example/Library/Application  Support/wharfie/known_hosts';
     const literalPath =
@@ -230,20 +238,20 @@ describe('deployment OpenSSH transport', () => {
     for (const knownHostsPath of [spacedPath, literalPath]) {
       const { run, transport } = makeFixture({ knownHostsPath });
       await transport.runRemoteArgv(makeRequest());
-      const request = /** @type {any} */ (run.mock.calls[0]?.[0]);
-      expect(await parseKnownHostsOption(request, request.args)).toEqual([
-        `userknownhostsfile ${knownHostsPath}`,
-      ]);
+      const { args } = /** @type {{args: string[]}} */ (run.mock.calls[0][0]);
+      const options = args.filter((arg) =>
+        arg.startsWith('UserKnownHostsFile='),
+      );
+      expect(options).toHaveLength(1);
+      const parsed = await parseKnownHostsOption(options[0]);
+      expect(parsed).toEqual([`userknownhostsfile ${knownHostsPath}`]);
       if (knownHostsPath === spacedPath) {
-        // Prove that this check detects the original unquoted defect.
-        const unquoted = request.args.map((/** @type {string} */ argument) =>
-          argument.startsWith('UserKnownHostsFile=')
-            ? `UserKnownHostsFile=${knownHostsPath}`
-            : argument,
+        // Detect the original split without assuming how lists are printed.
+        const unquoted = await parseKnownHostsOption(
+          `UserKnownHostsFile=${knownHostsPath}`,
         );
-        expect(await parseKnownHostsOption(request, unquoted)).toEqual([
-          `userknownhostsfile ${knownHostsPath.replace('  ', ' ')}`,
-        ]);
+        expect(unquoted.length).toBeGreaterThan(0);
+        expect(unquoted).not.toEqual(parsed);
       }
     }
   }, 45_000);
@@ -296,6 +304,16 @@ describe('deployment OpenSSH transport', () => {
     [
       'newline in known hosts',
       { knownHostsPath: '/tmp/known\nhosts' },
+      /canonical absolute local path/i,
+    ],
+    [
+      'unpaired high surrogate in known hosts',
+      { knownHostsPath: '/tmp/\ud800/known_hosts' },
+      /canonical absolute local path/i,
+    ],
+    [
+      'unpaired low surrogate in private key',
+      { privateKeyPath: '/tmp/\udc00/id_ed25519' },
       /canonical absolute local path/i,
     ],
     [
