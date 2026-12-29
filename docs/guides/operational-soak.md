@@ -231,8 +231,10 @@ is not a pass. Even with `checks-passed`, record your judgment of:
 ### OS updates and journal growth
 
 On the stock Ubuntu 24.04 images, unattended upgrades remain enabled.
-Wharfie does not enable automatic reboot. A pending kernel update can
-require an operator reboot. The stock `needrestart` policy excludes the
+The daily timer has a randomized delay. Disabling package upgrades during
+cloud-init does not disable that timer. Wharfie does not enable automatic
+reboot. A pending kernel update can require an operator reboot. The stock
+`needrestart` policy excludes the
 per-user service manager, so a running resident can keep old libraries
 until a restart, update or reboot. With lingering enabled, the user service
 starts again after reboot; a reboot still breaks the soak continuity test.
@@ -241,8 +243,12 @@ Repeated SSH logins also grow the journal even when the app logs nothing.
 On the default persistent journal, systemd uses up to 10% of the filesystem
 (capped at 4 GiB) and aims to leave 15% free. Initial free space and
 partition growth can lower the effective cap. Check `journalctl --disk-usage`
-on the host. An operator can set `SystemMaxUse` in a journald drop-in for
-a smaller budget. The probe needs no extra group membership or root access.
+on the host. To set a smaller host-wide budget, put `[Journal]` followed by
+`SystemMaxUse=200M` on its own line in `/etc/systemd/journald.conf.d/size.conf`.
+In the v0.0.17 soak the user journal grew from 8 to 28–29 MiB in 48 hours.
+The [login measurements](https://github.com/wharfie/wharfie/issues/200)
+found about 2.4 KB per SSH login on the test VM. This is one reason to
+compare login counts as well as workflow counts between campaigns.
 
 ## Cleanup, cost, and state retention
 
