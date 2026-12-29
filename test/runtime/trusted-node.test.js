@@ -2,7 +2,7 @@ import { describe, expect, test } from '@jest/globals';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFileSync, existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer as createTlsServer } from 'node:tls';
@@ -366,6 +366,118 @@ describe('trusted workflow dispatch', () => {
         expect(await registry.inspect(rotated)).toBe('ACTIVE');
         expect(existsSync(join(f.worker, 'entries'))).toBe(false);
       } finally {
+        await f.cleanup();
+      }
+    },
+    90_000,
+  );
+
+  unix(
+    'a broken transport after entry leaves the worker alive and fences replay on rejoin',
+    async () => {
+      const f = await fixture();
+      /** @type {Set<import('node:net').Socket>} */
+      const sockets = new Set();
+      const link = createServer();
+      /** @type {ReturnType<typeof driveResident> | undefined} */
+      let running;
+      try {
+        const { bound, token } = await f.acquire();
+        await f.registry.enroll(f.grant, token);
+        const { child, port } = await f.launchWorker();
+        // Relay sealed TLS records. Disconnect only this connection, leaving
+        // the worker, the parent redemption channel and both identities intact.
+        link.on('connection', (client) => {
+          const server = connect(port, host);
+          for (const socket of [client, server]) {
+            sockets.add(socket);
+            socket.on('error', () => socket.destroy());
+            socket.once('close', () => {
+              sockets.delete(socket);
+              client.destroy();
+              server.destroy();
+            });
+          }
+          client.pipe(server).pipe(client);
+        });
+        link.listen(0, host);
+        await once(link, 'listening');
+        const address = link.address();
+        if (!address || typeof address === 'string') {
+          throw new Error('No port.');
+        }
+        const drive = {
+          ledger: bound,
+          context: f.context,
+          execution: f.execution,
+          grant: f.grant,
+          root: f.primary,
+          observedAt: minute,
+        };
+        const start = (/** @type {boolean} */ wait) =>
+          startDurableManifestWorkflow({
+            ledger: bound,
+            execution: f.execution,
+            workflowId: 'count',
+            idempotencyKey: wait ? 'lost-link' : 'new-work',
+            input: { value: wait ? 30 : 50, wait },
+          });
+        const interrupted = await start(true);
+        const startedAt = performance.now();
+        running = driveResident({
+          ...drive,
+          port: address.port,
+          stopAfter: 1,
+        });
+        const premature = running.then(() => {
+          throw new Error('Settled before the transport cut.');
+        });
+        const deadline = Date.now() + 15_000;
+        const log = join(f.worker, 'entries');
+        // Creation precedes the write. Wait for the complete physical record.
+        do {
+          await Promise.race([delay(25), premature]);
+          if (existsSync(log) && readFileSync(log, 'utf8').endsWith('\n')) {
+            break;
+          }
+        } while (Date.now() < deadline);
+        expect(readFileSync(log, 'utf8')).toBe('30\n');
+        expect(sockets.size).toBe(2);
+        for (const socket of sockets) expect(socket.readyState).toBe('open');
+        for (const socket of sockets) socket.destroy();
+        await running;
+        // The session's own 30-second timeout would also leave a blocked run.
+        expect(performance.now() - startedAt).toBeLessThan(30_000);
+        expect(child.exit).toBeUndefined();
+        const blocked = {
+          run: { status: 'BLOCKED' },
+          invocations: [{ status: 'UNCERTAIN' }],
+          attempts: [{ status: 'ABANDONED', generation: 1 }],
+        };
+        const rebuild = () => bound.rebuildRun(interrupted.runId);
+        expect(await rebuild()).toMatchObject(blocked);
+        expect(await start(true)).toMatchObject({
+          runId: interrupted.runId,
+          outcome: { applied: false },
+        });
+        expect(await rebuild()).toMatchObject(blocked);
+        const fresh = await start(false);
+        await driveResident({ ...drive, port, stopAfter: 2 });
+        expect(f.entries()).toEqual([30, 50, 51]);
+        const result = await bound.readRunOutput({ appId, runId: fresh.runId });
+        expect(result).toMatchObject({
+          snapshot: { status: 'COMPLETED' },
+          outputs: [
+            { value: { value: 51 } },
+            { value: { value: 52, pid: child.child.pid } },
+          ],
+        });
+        expect(await rebuild()).toMatchObject(blocked);
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        if (link.listening) await new Promise((resolve) => link.close(resolve));
+        // A failed entry check can leave the resident using the fixture store.
+        if (running) await Promise.allSettled([running]);
         await f.cleanup();
       }
     },
