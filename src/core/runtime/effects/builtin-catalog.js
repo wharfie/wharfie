@@ -24,6 +24,7 @@ import {
   createApplicationStateOutcomeFromReceipt,
   normalizeApplicationStateDestination,
   normalizeApplicationStatePutIfAbsentRequest,
+  normalizeRetainedPutIfAbsentRequest,
 } from './application-state.js';
 
 const CATALOG_OPTION_KEYS = new Set([
@@ -242,9 +243,7 @@ function createApplicationStateRecoverySurface(options) {
       'Application-state recovery input',
     );
     assertSameDestination(input.destination, options.destination);
-    const normalized = normalizeApplicationStatePutIfAbsentRequest(
-      input.request,
-    );
+    const normalized = normalizeRetainedPutIfAbsentRequest(input.request);
     const contractDigest = createApplicationStateEffectContractDigest({
       destinationEffectId: input.destinationEffectId,
       identity: input.identity,
@@ -283,9 +282,7 @@ function createApplicationStateReconciliationSurface(options) {
       'Application-state reconciliation input',
     );
     assertSameDestination(input.destination, options.destination);
-    const normalized = normalizeApplicationStatePutIfAbsentRequest(
-      input.request,
-    );
+    const normalized = normalizeRetainedPutIfAbsentRequest(input.request);
     const contractDigest = createApplicationStateEffectContractDigest({
       destinationEffectId: input.destinationEffectId,
       identity: input.identity,

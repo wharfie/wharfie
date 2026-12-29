@@ -1,4 +1,8 @@
-import { cloneJsonObject } from './json-value.js';
+import {
+  assertWellFormedJsonText,
+  cloneJsonObject,
+  cloneJsonValue,
+} from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import {
   ACTIVITY_PROTOCOL_NAME,
@@ -304,6 +308,32 @@ function normalizeLogicalEffectRequest(value) {
   return /** @type {{effectId: any, capability: any, operation: any, input: any, requestedReplayProperties: any}} */ (
     normalized
   );
+}
+
+/**
+ * Refuse text the application-state store cannot keep before the request
+ * becomes attempt evidence. The host refuses it too, but by then the request
+ * is in the transcript without a durable effect and the attempt cannot close
+ * cleanly. This is an ordinary input error, so activity code can catch it.
+ * @param {{capability: any, operation: any, input: any}} request - Exact logical request.
+ * @returns {void}
+ */
+function assertStorableEffectText(request) {
+  if (
+    request.capability !== 'application-state' ||
+    request.operation !== 'put-if-absent'
+  ) {
+    return;
+  }
+  const label = 'application-state effect request.input';
+  let input;
+  try {
+    input = cloneJsonValue(request.input, label);
+  } catch {
+    // Frame validation reports input that is not JSON.
+    return;
+  }
+  assertWellFormedJsonText(input, label);
 }
 
 /**
@@ -873,6 +903,7 @@ export async function runNodeActivityAttempt(options) {
         latchProtocolFailure(error);
         throw error;
       }
+      assertStorableEffectText(logicalRequest);
 
       const effectRequest = acceptComponentFrame({
         protocol: ACTIVITY_PROTOCOL_NAME,
