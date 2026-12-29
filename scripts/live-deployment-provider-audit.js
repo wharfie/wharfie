@@ -25,7 +25,7 @@ import { validateSingleNodeDeploymentJournal } from '../src/core/runtime/single-
 const MAX_PAGES = 16;
 const MAX_RECORDS = 4096;
 const READ_TIMEOUT_MS = 30_000;
-const AWS_ROLES = Object.freeze([
+export const AWS_ROLES = Object.freeze([
   {
     role: 'instance',
     method: 'describeInstances',
@@ -51,7 +51,7 @@ const AWS_ROLES = Object.freeze([
     pattern: /^sg-[0-9a-f]{8,32}$/u,
   },
 ]);
-const HETZNER_ROLES = Object.freeze([
+export const HETZNER_ROLES = Object.freeze([
   { role: 'server', get: 'getServer', list: 'listServers' },
   { role: 'primaryIp', get: 'getPrimaryIp', list: 'listPrimaryIps' },
   { role: 'firewall', get: 'getFirewall', list: 'listFirewalls' },
@@ -122,7 +122,7 @@ function records(value) {
  * @param {(item: Record<string, any>, filter: Readonly<{Name: string, Values: readonly string[]}>) => void} observe
  * @returns {Promise<Record<string, any>[]>}
  */
-async function awsRecords(api, role, filters, observe) {
+export async function awsRecords(api, role, filters, observe) {
   /** @type {Record<string, any>[]} */
   const result = [];
   const tokens = new Set();

@@ -454,6 +454,146 @@ afterEach(() => {
   }
 });
 
+describe('opt-in account inventory', () => {
+  const owned = { role: 'server', id: '123', fingerprint: 'o'.repeat(43) };
+  const foreign = { role: 'server', id: '9', fingerprint: 'f'.repeat(43) };
+  /** @param {Record<string, any>[]} resources */
+  const inventory = (resources) => ({
+    schemaVersion: 1,
+    kind: 'wharfie.live-deployment.account-inventory',
+    provider: 'hetzner',
+    placement: 'fsn1',
+    providerScopeId: null,
+    resources,
+  });
+  /** @param {Record<string, any>[][]} reads @param {Record<string, any>} [settings] */
+  function inventoried(reads, settings = {}) {
+    let index = 0;
+    let clock = 0;
+    /** @type {Record<string, any>[]} */
+    const requests = [];
+    const setup = fixture({
+      ...settings,
+      options: { accountInventory: true },
+      soakPorts: {
+        now: () => (clock += 30_000),
+        /** @param {Record<string, any>} request */
+        accountInventory: async (request) => {
+          requests.push(request);
+          setup.events.push('account-inventory');
+          const resources = reads[Math.min(index++, reads.length - 1)];
+          if (!resources) throw commandFailure();
+          return inventory(resources);
+        },
+      },
+    });
+    return { ...setup, requests };
+  }
+  /** @param {string} runDir @param {string} name */
+  const read = (runDir, name) =>
+    JSON.parse(readFileSync(path.join(runDir, name), 'utf8'));
+
+  test('records a baseline before apply and retires only after the account matches it', async () => {
+    const setup = inventoried([[foreign], [owned, foreign], [foreign]]);
+    const result = await setup.run();
+    expect(result).toMatchObject({ status: 'passed', workspaceRemoved: true });
+    expect(setup.events.indexOf('account-inventory')).toBeLessThan(
+      setup.events.indexOf('apply'),
+    );
+    expect(setup.events.lastIndexOf('audit')).toBeLessThan(
+      setup.events.lastIndexOf('account-inventory'),
+    );
+    expect(setup.requests.map(({ dataRoot }) => dataRoot)).toEqual([
+      null,
+      path.join(setup.workspace, 'controller'),
+      path.join(setup.workspace, 'controller'),
+    ]);
+    expect(read(setup.runDir, 'retirement.json').cleanup.account).toMatchObject(
+      {
+        status: 'unchanged',
+        baselineId: read(setup.runDir, 'run.json').account.baselineId,
+        beforeCount: 1,
+        afterCount: 1,
+      },
+    );
+  });
+
+  test.each([
+    ['an untagged leftover', [owned, foreign], { added: ['server/123'] }],
+    ['a deleted foreign resource', [], { removed: ['server/9'] }],
+    [
+      'a modified foreign resource',
+      [{ ...foreign, fingerprint: 'g'.repeat(43) }],
+      { changed: ['server/9'] },
+    ],
+  ])('fails and keeps the workspace after %s', async (_name, after, difference) => {
+    const setup = inventoried([[foreign], after]);
+    const result = await setup.run();
+    expect(result).toMatchObject({
+      status: 'failed',
+      workspaceRemoved: false,
+      cleanup: { failure: { phase: 'account-after' } },
+    });
+    expect(read(setup.runDir, 'account-after.json')).toMatchObject({
+      status: 'changed',
+      differenceCount: 1,
+      ...difference,
+    });
+    expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(false);
+  });
+
+  test('an unreadable baseline stops before apply', async () => {
+    const setup = inventoried([]);
+    const result = await setup.run();
+    expect(result).toMatchObject({
+      status: 'failed',
+      failure: { phase: 'account-before' },
+      cleanup: { status: 'not-created' },
+    });
+    expect(setup.events).not.toContain('apply');
+  });
+
+  test('later cleanup still requires the original baseline', async () => {
+    const setup = inventoried([[foreign], [owned, foreign]]);
+    await setup.run();
+    const cleanup = (/** @type {Record<string, any>[]} */ resources) =>
+      runLiveDeploymentAcceptance(
+        { cleanup: setup.runDir },
+        { ...setup.ports, accountInventory: async () => inventory(resources) },
+      );
+    const file = path.join(setup.runDir, 'account-before.json');
+    const original = readFileSync(file, 'utf8');
+    writeFileSync(file, JSON.stringify(inventory([owned, foreign])));
+    expect(await cleanup([owned, foreign])).toMatchObject({
+      status: 'failed',
+      workspaceRemoved: false,
+    });
+    writeFileSync(file, original);
+    expect(await cleanup([foreign])).toMatchObject({
+      status: 'passed',
+      workspaceRemoved: true,
+    });
+  });
+
+  test('is an explicit flag that a soak refuses', () => {
+    const args = [
+      '--provider',
+      'aws',
+      '--region',
+      'us-east-2',
+      '--allow-ssh-from',
+      '203.0.113.42/32',
+      '--account-inventory',
+    ];
+    expect(parseLiveDeploymentArguments(args)).toMatchObject({
+      accountInventory: true,
+    });
+    expect(() =>
+      parseLiveDeploymentArguments([...args, '--soak-hours', '48']),
+    ).toThrow('requires an acceptance run');
+  });
+});
+
 describe('live acceptance argument boundary', () => {
   test.each([
     ['hetzner', '--location', 'fsn1'],

@@ -361,7 +361,10 @@ function fixture(settings = {}) {
         result = {
           ...activeReceipt('A', 'wharfie.deployment.recover', 'rollback'),
           requestId,
+          ...settings.recoveryChanges,
         };
+        if (settings.recoveryJournalRequestId)
+          journal.release.rollbackRequestId = settings.recoveryJournalRequestId;
       } else if (name === 'rollback-replay') {
         expect(release).toBe('B');
         expect(args[2]).toBe('rollback');
@@ -370,13 +373,16 @@ function fixture(settings = {}) {
           requestId: journal.release.rollbackRequestId,
           priorArtifactId: state.nextRelease.guestArtifactId,
           replayed: true,
+          ...settings.rollbackReplayChanges,
         };
+        if (settings.rollbackReplayCommits) journal.generation++;
       } else if (name === 'restore-a-replay') {
         replayed = true;
         if (settings.toggleReplay) advance('B', null, 'A');
         result = {
           ...activeReceipt('A', 'wharfie.deployment.recover', 'repair'),
           requestId: journal.release.rollbackRequestId,
+          ...settings.repairChanges,
         };
       } else throw new Error(`Unexpected command ${name}`);
       return { stdout: JSON.stringify(result) };
@@ -427,7 +433,7 @@ function fixture(settings = {}) {
       expect(request.rollback).toBe(true);
       expect(request.executable).toBe('/private/acceptance/app-next');
       advance('B', 'A', 'A');
-      journal.release.transition.kind = 'rollback';
+      journal.release.transition.kind = settings.transitionKind ?? 'rollback';
       journal.release.rollbackRequestId = 'guest-transition-b-to-a';
       if (settings.wrongTarget)
         journal.release.transition.target.desired = desired('B');
@@ -622,6 +628,19 @@ describe('live release acceptance without provider calls', () => {
       expect(setup.phases).not.toContain('restore-a-recovery');
     },
   );
+
+  test.each([
+    { transitionKind: 'update' },
+    { recoveryChanges: { requestId: 'another-request' } },
+    { recoveryJournalRequestId: 'another-request' },
+    { rollbackReplayChanges: { requestId: 'another-request' } },
+    { rollbackReplayChanges: { replayed: false } },
+    { rollbackReplayChanges: { priorArtifactId: 'another-artifact' } },
+    { rollbackReplayCommits: true },
+    { repairChanges: { requestId: 'another-request' } },
+  ])('requires one rollback request through recovery and replay: %j', async (change) => {
+    await expect(fixture(change).run()).rejects.toThrow();
+  });
 
   test('polls a transient target status with the interruption observer signal', async () => {
     const setup = fixture({ targetProbeTransient: true });
