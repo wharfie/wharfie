@@ -212,16 +212,27 @@ the build nor the target receives the GitHub download credential. Finalization
 waits for both registry jobs and this recipient proof.
 
 After those checks pass, a maintainer with an interactive, short-lived
-npm session promotes only that immutable version:
+npm session promotes only the frozen manifest's exact `version` (without
+`v`). Set `VERSION` to that reviewed value. For a **paired** release,
+promote the companion first and verify it before moving core:
 
 ```bash
-npm dist-tag add @wharfie/wharfie@0.0.19 preview \
+npm dist-tag add "@wharfie/aws@${VERSION:?}" preview \
+  --registry=https://registry.npmjs.org
+```
+
+For every release, promote core:
+
+```bash
+npm dist-tag add "@wharfie/wharfie@${VERSION:?}" preview \
   --registry=https://registry.npmjs.org
 ```
 
 No npm credential or long-lived write token belongs in the workflow. Configure
 the `npm-preview-promotion` GitHub environment with required reviewers, and
-approve its finalizer only after that exact command succeeds. The finalizer has
+approve its finalizer only after verifying `preview` on every package marked
+`npm-preview`. If promotion was interrupted, recheck both tags and complete
+only the missing promotion for the same candidate. The finalizer has
 GitHub contents authority but no npm trusted-publishing identity. It revalidates
 the local artifact set, exact npm bytes and provenance metadata, `preview`
 dist-tag, current source authority, and complete matching draft before its sole
@@ -286,8 +297,8 @@ run and attempt. The full recipient proof and both registry consumers use that
 same artifact; the recipient job has read access and no download token. A
 download receipt and independent recipient cleanup report accompany the proof.
 
-After all three checks pass, promote the exact npm version to `preview` using
-the interactive command above, then approve `npm-preview-promotion`. Recovery
+After all three checks pass, follow the same interactive promotion steps above
+for every `npm-preview` package, then approve `npm-preview-promotion`. Recovery
 can only finalize an existing candidate. It cannot publish npm bytes, create a
 release, upload assets, or move a dist-tag. Its finalizer repeats the original
 byte, provenance, tag, source ancestry, and promotion checks before exposing the
