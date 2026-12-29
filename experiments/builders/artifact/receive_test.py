@@ -81,6 +81,8 @@ class Transfer(unittest.TestCase):
         run = ('wharfie', 'run', '--name', 'first')
         summary = json.loads(call(*run, '--', 'one', 'two'))
         self.assertEqual(summary['output'], 2)
+        # The activity is pure, so only unchanged run history distinguishes replay from a second run.
+        self.assertEqual(json.loads(call(*run, '--', 'one', 'two')), summary)
         self.assertEqual(call(*run, '--result-only', '--', 'one', 'two'), '2')
         # The fixture has ASCII keys only; match resident/src/native/ids.rs.
         revision = dict(schemaVersion=1, kind='nativeExecutableRevision',
@@ -88,8 +90,10 @@ class Transfer(unittest.TestCase):
                         executable=dict(algorithm='sha256', value=b64(bytes.fromhex(self.receipt['sha256']))))
         encoded = json.dumps(revision, separators=(',', ':'), sort_keys=True).encode()
         digest = hashlib.sha256(b'wharfie:native-executable-revision:v1\0' + encoded)
+        expected = 'wrv1_' + b64(digest.digest())
+        self.assertEqual(summary['revisionId'], expected)
         status = json.loads(call('wharfie', 'trigger-status'))
-        self.assertEqual(status['inspectingRevisionId'], 'wrv1_' + b64(digest.digest()))
+        self.assertEqual(status['inspectingRevisionId'], expected)
 
 
 if __name__ == '__main__':
