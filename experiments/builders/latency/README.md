@@ -83,6 +83,8 @@ request          exact text of the client's job-NAME/request file
 digest           plan digest returned with the result
 exit_code        101 for the broken edit, 0 for the fix
 diagnostic       {"code","path","line"} of the mapped error, or null
+fresh            Cargo's value for the fix's count-words artifact, which must be
+                 false (it was rebuilt); null for the broken edit
 transfer_bytes   bytes sent and received
 compute_micros   compute charge for this check, millionths of a dollar
 ```
@@ -102,9 +104,9 @@ the tool refuses its policy and profile as trial evidence.
 
 It refuses incomplete or repeated edits, another laptop, baseline, toolchain,
 profile or placement, requests whose hashes do not match the edit, results for
-another request, and outcomes that differ from a clean check. It cannot detect
-a falsified file that says `measured`. Whoever accepts a decision must check
-the raw receipts and billing records.
+another request, fixes that were not rebuilt, and outcomes that differ from a
+clean check. It cannot detect a falsified file that says `measured`. Whoever
+accepts a decision must check the raw receipts and billing records.
 
 `parity_test.py` runs real local Cargo. It shows that keeping client
 modification times makes a warm target directory pass a same-size error. It

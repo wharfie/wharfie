@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 OLD = 1_577_836_800  # 2020-01-01, older than any build output.
@@ -46,7 +47,8 @@ def sync(root, files, preserve_mtime=False):
 
 
 def check(root):
-    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'RUSTUP_HOME', 'CARGO_HOME') if k in os.environ}
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN', 'CARGO_HOME')
+           if k in os.environ}
     result = subprocess.run(['cargo', 'check', '--frozen', '--message-format=json'], cwd=root,
                             env=dict(env, CARGO_TARGET_DIR=str(root / 'target')), capture_output=True, text=True)
     found = []
@@ -71,6 +73,13 @@ class ParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             sync(Path(temp), files)
             return check(Path(temp))
+
+    def test_checks_keep_the_selected_toolchain(self):
+        done = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+        with patch.dict(os.environ, RUSTUP_TOOLCHAIN='1.100.1'), \
+                patch.object(subprocess, 'run', return_value=done) as run:
+            self.assertEqual(check(self.root), (0, []))
+        self.assertEqual(run.call_args.kwargs['env']['RUSTUP_TOOLCHAIN'], '1.100.1')
 
     def test_client_mtimes_hide_a_same_size_error_from_a_warm_worker(self):
         self.assertEqual(len(BROKEN['src/main.rs']), len(BASE['src/main.rs']))

@@ -58,6 +58,7 @@ class DecisionTests(unittest.TestCase):
                     cpu_s=cpu, max_rss_bytes=9_000_000, submission=f't{self.count}-{worker}-{edit}',
                     request=request, digest=hashlib.sha256(request.encode()).hexdigest(),
                     exit_code=101 if broken else 0, diagnostic=self.diagnostic if broken else None,
+                    fresh=None if broken else False,
                     transfer_bytes=21460, compute_micros=micros))
         rows.append(dict(waste_micros=dict(idle=idle, cancelled=0, failed_launches=0),
                          other_micros=dict(storage=7, network=8, logs=9)))
@@ -194,6 +195,9 @@ class DecisionTests(unittest.TestCase):
                 (broken, dict(exit_code=0, diagnostic=None), 'differs from a clean check'),
                 (broken, dict(diagnostic=dict(self.diagnostic, path='/work/src/main.rs')), 'differs'),
                 (fixed, dict(exit_code=101), 'differs from a clean check'),
+                (fixed, dict(fresh=True), 'must rebuild count-words'),
+                (fixed, dict(fresh=None), 'must rebuild count-words'),
+                (broken, dict(fresh=False), 'must rebuild count-words'),
                 (broken, dict(request=self.request('serverless', False)), 'not this edit'),
                 (broken, dict(digest='0' * 64), 'another request'),
                 (broken, dict(request='{}'), 'invalid request')):

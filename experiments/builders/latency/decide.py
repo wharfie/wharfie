@@ -163,6 +163,9 @@ def load_trial(path, baseline):
         need(type(r.get('exit_code')) is int and r['exit_code'] == (101 if r['broken'] else 0)
              and r.get('diagnostic', '') == (diagnostic if r['broken'] else None),
              f'{where}: outcome differs from a clean check')
+        # A seed holding the fixed outputs passes the fix without compiling it.
+        need('fresh' in r and r['fresh'] is (None if r['broken'] else False),
+             f'{where}: the fix must rebuild count-words')
         need(isinstance(r.get('submission'), str) and r['submission'], f'{where}: missing submission')
         number(r.get('transfer_bytes'), f'{where}: missing transfer_bytes', integer=True)
         number(r.get('compute_micros'), f'{where}: missing compute_micros', integer=True)
