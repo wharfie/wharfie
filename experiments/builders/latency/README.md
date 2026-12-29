@@ -5,9 +5,9 @@ recorded cold and read-only seeded trials. It decides whether #364's warm
 lease deserves an experiment. It starts no worker and approves no spend.
 
 **Current answer: absent data.** There are no remote trials. The
-[#371 client](../client/README.md) only records requests, and #363's execution
-client and an approved worker image do not exist yet. Do not build a warm
-lease on this evidence.
+[#371 client](../client/README.md) only records requests. The disposable
+worker in #406 does not measure either remote placement. An approved image
+and measured trials are still required before considering a warm lease.
 
 From the repository root with Python 3.9+:
 

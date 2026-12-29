@@ -138,6 +138,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual((status, out), (2, ''))
         self.assertIn('No decision', err)
         for change, message in ((lambda plan: plan.update(policy=json.loads(RECORDED)['policy']), 'never executed'),
+                                (lambda plan: plan.update(policy=None), 'never executed'),
+                                (lambda plan: plan['profile'].update(target='arm64'), 'wrong destination or target'),
+                                (lambda plan: plan.update(placement='host-forge'), 'wrong destination or target'),
                                 (lambda plan: plan.update(placement='laptop'), 'unknown placement'),
                                 (lambda plan: plan['profile'].update(image='a' * 64), 'example profile'),
                                 (lambda plan: plan['profile'].update(destination='111111111111/us-east-1'),
@@ -159,7 +162,10 @@ class DecisionTests(unittest.TestCase):
                 (1, 'transfer_bytes', None, 'transfer_bytes'), (1, 'compute_micros', 0.5, 'compute_micros'),
                 (0, 'glibc', '2.35', 'toolchain'), (0, 'mode', 'warm', 'before a warm lease'),
                 (0, 'seed', '5e' * 32, 'seed'), (0, 'system', 'other', 'different baseline'),
-                (0, 'baseline', '0' * 64, 'different baseline')):
+                (0, 'baseline', '0' * 64, 'different baseline'),
+                (0, 'schemaVersion', True, 'not a latency trial'),
+                (1, 'edit', 2**40 + 1, 'missing, repeated'),
+                (3, 'exit_code', False, 'differs from a clean check')):
             rows = self.trial()
             rows[index][key] = value
             with self.subTest(key=key, value=value):
@@ -173,6 +179,10 @@ class DecisionTests(unittest.TestCase):
         del rows[-1]['waste_micros']['idle']
         self.refuse('idle, cancelled, failed_launches', rows)
         self.refuse('no compute charge', self.trial(micros=0))
+        rows = self.trial()
+        for row in rows[1:-1]:
+            del row['jobs']
+        self.refuse('mixed setup', rows)
         path = self.write(self.trial())
         path.write_text(path.read_text().replace('"elapsed_s": 7.0', '"elapsed_s": NaN'))
         with self.assertRaisesRegex(ValueError, 'NaN'):

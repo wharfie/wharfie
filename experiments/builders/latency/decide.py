@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -23,6 +24,7 @@ MIN_WARM_PAIRS = 5
 WORKERS = ('worktree-0', 'worktree-1')
 WASTE = ('idle', 'cancelled', 'failed_launches')
 OTHER = ('storage', 'network', 'logs')
+TARGET = 'x86_64-unknown-linux-gnu'
 
 
 def need(ok, message):
@@ -31,9 +33,14 @@ def need(ok, message):
 
 
 def number(value, message, integer=False):
-    need(type(value) in ((int,) if integer else (int, float)) and math.isfinite(value)
-         and value >= 0, message)
+    need(type(value) in ((int,) if integer else (int, float)) and 0 <= value < 2**63, message)
     return value
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    need(len(obj) == len(pairs), 'duplicate JSON field')
+    return obj
 
 
 def read(path):
@@ -41,7 +48,8 @@ def read(path):
         raise ValueError(f'{path}: {name} is not a measurement')
     data = Path(path).read_bytes()
     try:
-        rows = [json.loads(line, parse_constant=constant) for line in data.splitlines()]
+        rows = [json.loads(line, parse_constant=constant, object_pairs_hook=unique)
+                for line in data.splitlines()]
     except json.JSONDecodeError as error:
         raise ValueError(f'{path}: invalid JSON: {error}') from error
     need(rows and all(isinstance(row, dict) for row in rows), f'{path}: expected JSON objects')
@@ -53,13 +61,17 @@ def check_edits(rows, name):
     last = max((r.get('edit') for r in rows if type(r.get('edit')) is int), default=-1)
     need(last % 2 == 1 and last >= 2 * MIN_WARM_PAIRS + 1,
          f'{name}: need {MIN_WARM_PAIRS} complete warm pairs')
-    expected = sorted((worker, edit) for worker in WORKERS for edit in range(last + 1))
+    # A corrupt edit number must not determine the size of an allocation.
+    need(len(rows) == len(WORKERS) * (last + 1), f'{name}: missing, repeated or extra edits')
+    expected = [(worker, edit) for worker in WORKERS for edit in range(last + 1)]
     need(all(type(r.get('edit')) is int and isinstance(r.get('worker'), str) for r in rows)
          and sorted((r['worker'], r['edit']) for r in rows) == expected,
          f'{name}: missing, repeated or extra edits')
     for r in rows:
         where = f"{name}: {r['worker']} edit {r['edit']}"
-        need(r.get('worktrees') == 2 and r.get('jobs') == rows[0].get('jobs'), f'{where}: mixed setup')
+        need(r.get('worktrees') == 2 and 'jobs' in r
+             and (r['jobs'] is None or (type(r['jobs']) is int and r['jobs'] > 0))
+             and r['jobs'] == rows[0]['jobs'], f'{where}: mixed setup')
         need(r.get('phase') == ('cold' if r['edit'] == 0 else 'edit')
              and r.get('broken') is (r['edit'] % 2 == 0), f'{where}: wrong phase or edit')
         elapsed = number(r.get('elapsed_s'), f'{where}: missing elapsed_s')
@@ -81,6 +93,9 @@ def mean_cpu(rows):
 def load_baseline(path):
     rows, digest = read(path)
     need(rows[0].get('recipe') == bench.RECIPE and 'preflight' in rows[0], f'{path}: not a benchmark run')
+    need(isinstance(rows[0].get('system'), str) and rows[0]['system']
+         and 'release: 1.100.1' in str(rows[0].get('rust')).splitlines(),
+         f'{path}: missing system or wrong baseline toolchain')
     limited = [r for r in rows[1:] if r.get('worktrees') == 2 and r.get('jobs') == 2 and 'edit' in r]
     warm = check_edits(limited, path)
     return dict(sha256=digest, system=rows[0].get('system'), cpu_s=mean_cpu(warm), warm=bench.summary(warm))
@@ -104,16 +119,18 @@ def fixture():
 def load_trial(path, baseline):
     rows, digest = read(path)
     header, *edits, total = rows if len(rows) > 2 else [{}, {}]
-    need(header.get('kind') == 'wharfie.builder.latency-trial' and header.get('schemaVersion') == 1,
+    need(header.get('kind') == 'wharfie.builder.latency-trial'
+         and type(header.get('schemaVersion')) is int and header['schemaVersion'] == 1,
          f'{path}: not a latency trial')
     need(header.get('evidence') == 'measured', f'{path}: not measured, cannot support a decision')
     mode, seed = header.get('mode'), header.get('seed')
     need(mode in ('cold', 'seeded'), f'{path}: compare cold and seeded checks before a warm lease')
-    need(seed is None if mode == 'cold' else hex_digest(seed), f'{path}: seed does not match mode')
+    need('seed' in header and (seed is None if mode == 'cold' else hex_digest(seed)),
+         f'{path}: seed does not match mode')
     need(header.get('baseline') == baseline['sha256'] and header.get('system') == baseline['system'],
          f'{path}: different baseline or laptop')
     rust = str(header.get('rust')).splitlines()
-    need('release: 1.100.1' in rust and 'host: x86_64-unknown-linux-gnu' in rust
+    need('release: 1.100.1' in rust and f'host: {TARGET}' in rust
          and header.get('gcc') == '13.3.0' and header.get('glibc') == '2.39', f'{path}: wrong worker toolchain')
     warm = check_edits(edits, path)
 
@@ -122,22 +139,28 @@ def load_trial(path, baseline):
     for r in edits:
         where = f"{path}: {r['worker']} edit {r['edit']}"
         try:
-            plan = json.loads(r['request'])
+            plan = json.loads(r['request'], object_pairs_hook=unique)
             files = {name: entry['sha256'] for name, entry in plan['manifest']['files'].items()}
             plan = {key: plan[key] for key in ('recipe', 'policy', 'placement', 'profile')}
             image, destination = plan['profile']['image'], plan['profile']['destination']
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             raise ValueError(f'{where}: missing or invalid request') from error
         need(plan['recipe'] == 'count-words/resident-check-v1', f'{where}: wrong recipe')
-        need(plan['placement'] == 'serverless' or str(plan['placement']).startswith('host-'),
-             f'{where}: unknown placement')
-        need(not str(plan['policy']).startswith('local-recording-only'), f'{where}: recorded but never executed')
+        serverless = plan['placement'] == 'serverless'
+        need(isinstance(plan['placement'], str) and (serverless or re.fullmatch(
+             'host-[a-z0-9][a-z0-9-]{0,79}', plan['placement'])), f'{where}: unknown placement')
+        need(isinstance(plan['policy'], str) and plan['policy'].strip()
+             and not plan['policy'].startswith('local-recording-only'), f'{where}: recorded but never executed')
         need(hex_digest(image) and len(set(image)) > 1 and not str(destination).startswith('111111111111/'),
              f'{where}: example profile')
+        pattern = (r'[0-9]{12}/[a-z]{2}-(?:[a-z]+-)+[0-9]+' if serverless
+                   else r'SHA256:(?:[0-9a-fA-F]{64}|[a-zA-Z0-9+/]{43})')
+        need(isinstance(destination, str) and re.fullmatch(pattern, destination)
+             and plan['profile'].get('target') == TARGET, f'{where}: wrong destination or target')
         need(files == expected[r['broken']], f'{where}: request is not this edit')
         need(r.get('digest') == hashlib.sha256(r['request'].encode()).hexdigest(),
              f'{where}: result for another request')
-        need(r.get('exit_code') == (101 if r['broken'] else 0)
+        need(type(r.get('exit_code')) is int and r['exit_code'] == (101 if r['broken'] else 0)
              and r.get('diagnostic', '') == (diagnostic if r['broken'] else None),
              f'{where}: outcome differs from a clean check')
         need(isinstance(r.get('submission'), str) and r['submission'], f'{where}: missing submission')
