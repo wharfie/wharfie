@@ -1968,8 +1968,17 @@ describe('preview publication reconciliation', () => {
             ((args[0] === 'view' && args[1].startsWith('@wharfie/aws')) ||
               (args[0] === 'publish' && args[1].endsWith(aws.fileName)))
           ) {
+            // There is no latest selector for the first quarantined version.
+            if (
+              args[0] === 'view' &&
+              args[1] === aws.package &&
+              companion.state.npmVersion
+            ) {
+              throw makeNpmNotFoundFailure();
+            }
             if (args[0] === 'publish') {
               publishedDigests.push(hash(readFileSync(args[1]), 'sha256'));
+              if (corePublished) delete core.state.tags['preview-candidate'];
             }
             return await companion.runCommand(command, args, options);
           }
@@ -1993,8 +2002,19 @@ describe('preview publication reconciliation', () => {
         expect(mutationCalls(core.state)).toHaveLength(0);
         expect(mutationCalls(companion.state)).toHaveLength(0);
         process.env.WHARFIE_AWS_NPM_TAG = candidate.manifest.tag;
+        companion.state.tags['preview-candidate'] = VERSION;
+        await expect(publish()).rejects.toThrow(/quarantine selects/u);
+        expect(mutationCalls(core.state)).toHaveLength(0);
+        expect(mutationCalls(companion.state)).toHaveLength(0);
+        delete companion.state.tags['preview-candidate'];
         companion.state.failPublishAfterMutation = true;
-        await publish();
+        if (corePublished) {
+          await expect(publish()).rejects.toThrow(/only from .*quarantine/u);
+          expect(core.state.release.draft).toBe(true);
+          core.state.tags['preview-candidate'] = VERSION;
+        } else {
+          await publish();
+        }
         await publish();
         const calls = mutationCalls(companion.state);
         expect(calls).toHaveLength(1);
@@ -2007,8 +2027,12 @@ describe('preview publication reconciliation', () => {
           mutationCalls(core.state).filter(({ args }) => args[0] === 'publish'),
         ).toHaveLength(corePublished ? 0 : 1);
         expect(core.state.release.draft).toBe(true);
+        delete process.env.WHARFIE_AWS_NPM_TAG;
         core.state.tags.preview = VERSION;
         await expect(finalize()).rejects.toThrow(/manually promoted/u);
+        await expect(
+          invokePublication('recovery', artifactDir, dependencies),
+        ).rejects.toThrow(/manually promoted/u);
         expect(core.state.release.draft).toBe(true);
         companion.state.tags.preview = VERSION;
         await expect(finalize()).resolves.toMatchObject({ finalized: true });

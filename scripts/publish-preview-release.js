@@ -1698,16 +1698,16 @@ async function readNpmVersion(candidate, command) {
 }
 
 /**
- * @param {PreviewReleaseCandidate} candidate - Local release candidate.
+ * @param {string} spec - Package selector for registry metadata.
  * @param {CommandRunner} command - Command boundary.
  * @param {'preview' | 'preview-candidate'} distTag - Exact dist-tag.
  * @returns {Promise<string | null>} Current dist-tag version, when present.
  */
-async function readNpmDistTag(candidate, command, distTag) {
+async function readNpmDistTag(spec, command, distTag) {
   try {
     const result = await command('npm', [
       'view',
-      candidate.manifest.package,
+      spec,
       `dist-tags.${distTag}`,
       '--json',
       `--registry=${NPM_REGISTRY}`,
@@ -1732,15 +1732,15 @@ async function readNpmDistTag(candidate, command, distTag) {
 }
 
 /**
- * @param {PreviewReleaseCandidate} candidate - Local release candidate.
+ * @param {string} spec - Package selector for registry metadata.
  * @param {CommandRunner} command - Command boundary.
  * @returns {Promise<string[]>} Canonical published version set.
  */
-async function readNpmVersions(candidate, command) {
+async function readNpmVersions(spec, command) {
   try {
     const result = await command('npm', [
       'view',
-      candidate.manifest.package,
+      spec,
       'versions',
       '--json',
       `--registry=${NPM_REGISTRY}`,
@@ -1839,14 +1839,24 @@ function assertNpmVersion(version, candidate) {
  * @returns {Promise<{version: Record<string, any> | null, previewTag: string | null, quarantineTag: string | null, versions: string[]}>} Registry snapshot.
  */
 async function assertNpmPublicationPreflight(candidate, command, mode) {
-  const [version, previewTag, quarantineTag, versions] = await Promise.all([
-    readNpmVersion(candidate, command),
-    readNpmDistTag(candidate, command, PREVIEW_DIST_TAG),
-    readNpmDistTag(candidate, command, QUARANTINE_DIST_TAG),
-    readNpmVersions(candidate, command),
+  const version = await readNpmVersion(candidate, command);
+  // A first publication under preview-candidate need not have a latest tag.
+  // Once visible, select that exact version for package-wide field reads.
+  const spec = version
+    ? `${candidate.manifest.package}@${candidate.manifest.version}`
+    : candidate.manifest.package;
+  const [previewTag, quarantineTag, versions] = await Promise.all([
+    readNpmDistTag(spec, command, PREVIEW_DIST_TAG),
+    readNpmDistTag(spec, command, QUARANTINE_DIST_TAG),
+    readNpmVersions(spec, command),
   ]);
   if (!version && mode === 'finalize') {
     return { version, previewTag, quarantineTag, versions };
+  }
+  if (!version && quarantineTag === candidate.manifest.version) {
+    throw new TypeError(
+      `npm ${candidate.manifest.package} quarantine selects the missing candidate version.`,
+    );
   }
   const candidateVersion = parseCanonicalSemver(
     candidate.manifest.version,
@@ -2571,6 +2581,16 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
             visibilityClock,
             path.join(path.dirname(npmTarballPath), aws.fileName),
           );
+          // The companion visibility wait can outlast the core observation
+          // by 15 minutes. Require core to still be recoverable as this pair.
+          const core = await assertNpmPublicationPreflight(
+            candidate,
+            command,
+            'phase-one',
+          );
+          if (!core.version) {
+            throw new TypeError('Core disappeared during paired publication.');
+          }
         }
         await assertCanonicalSourceAuthority(candidate, command);
         const observed = await readGithubRelease(candidate, command);
