@@ -80,6 +80,74 @@ Ctrl-C or `SIGTERM` forces the worker to exit. If a forced exit or `SIGKILL`
 leaves the queue `RUNNING` or `DRAINING`, confirm the worker is gone and run
 `worker --takeover EPOCH` with the epoch from `worker-status`.
 
+## Inspect local MCP usage
+
+With the Rust resident's `mcp` feature, set `WHARFIE_USAGE=1` in the
+environment of **each server** you want to measure. Recording is off by
+default. Use the same account and private `WHARFIE_DATA_ROOT` (or app
+default) across servers and revisions. For example:
+
+```sh
+# In the MCP launcher
+WHARFIE_USAGE=1 WHARFIE_USAGE_DAYS=14 "$app" wharfie mcp
+
+# Separately, in an operator terminal
+"$app" wharfie usage --since 7d --json
+```
+
+`usage` reads a snapshot without enabling recording, creating files or
+opening a workflow ledger. It prints JSON even without `--json`. The
+default is `7d`; request 1–365 days or 1–8760 hours (`--since 6h`). Windows
+count UTC hour buckets including the current partial hour. `since_ms` is
+the first requested bucket, in Unix milliseconds.
+
+- `total` counts recorded calls. Each row groups a declared tool, revision,
+  handler, completion hour (`hour_ms`), outcome and optional application
+  signal. Compare the same tool and outcome across revisions. Sum counts
+  and histogram buckets across hours; don't average percentiles.
+- Each decoded `tools/call` request counts separately, including pipelined
+  requests and client retries. Discovery, notifications and malformed frames
+  don't count. Unknown names share one empty tool label. `workflow_admission`
+  measures only the start request. Execution, retries by the worker and replay
+  don't add calls. Cancellation or a lost reply doesn't undo an admission.
+- `validation` includes unknown names, invalid parameters and schema
+  failures, even when returned as `isError`. `tool_error` counts other
+  `isError` results. `overload` means the active slots and queue were full.
+  An outstanding call ends at cancellation (`cancelled`), connection loss
+  (`disconnected`), server crash handling (`server_error`) or reply enqueue.
+  `success` means the server prepared a successful reply, not that the
+  client received it or found it useful.
+- `queue_ms` runs from the dispatch loop to slot assignment or early
+  termination. `service_ms` runs from assignment through validation and
+  handling to reply enqueue or interruption. Stdio doesn't measure
+  `client_ms` or infer a `signal`. [Custom transports](rust-applications.md#measure-calls-locally)
+  can provide these explicitly. `p50` and `p95` are nearest-rank bucket
+  upper bounds in milliseconds (`">120000"` for overflow, `null` if
+  unmeasured). `buckets` correspond to `duration_bounds_ms` plus overflow.
+  `input_bytes` and `output_bytes` use `size_bounds_bytes` plus overflow;
+  stdio measures JSON frame sizes without line endings. Bounds are inclusive,
+  buckets non-cumulative. Absent measurements don't increment any bucket.
+
+Only aggregates go to `usage/app-APP_ID.sqlite3` under the root, in an
+owner-only directory and file. There is no network export. No tool arguments,
+results, error text, request IDs, paths, credentials, caller metadata or user
+identifiers go into this store. Workflow data and any logging by your own
+application have their own retention rules.
+
+Set `WHARFIE_USAGE_DAYS` consistently on all writers (1–365, default 30).
+Reports exclude expired hours using the last written policy; writes delete
+expired aggregates. Stop writers before `"$app" wharfie usage purge` to
+clear all usage for this app, including prior builds and loss counters.
+SQLite can retain allocated space. Purge doesn't disable future recording.
+
+`coverage_start_ms` is the earliest retained call bucket, or `null`.
+Recording is best effort: a background writer drains a 1,024-entry queue,
+with at most 32,768 groups and a 16,384-page database per app plus a temporary
+rollback journal. When full, new groups can be dropped. `dropped` and `gaps`
+report known losses by the hour they could be persisted. A live report can
+lag. A hard stop or a store that never becomes writable can leave unreported
+losses; check server stderr. An empty hour doesn't prove inactivity.
+
 ## Follow a workflow started by MCP
 
 For [workflow tools](rust-applications.md#serve-local-mcp-tools), use the

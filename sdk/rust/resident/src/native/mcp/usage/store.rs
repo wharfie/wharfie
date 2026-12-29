@@ -171,14 +171,8 @@ fn save(
     tx.execute_batch(SCHEMA)?;
     tx.execute("INSERT OR REPLACE INTO policy VALUES(1, ?)", [days])?;
     let cutoff = first(now, days * 24);
-    tx.execute(
-        "DELETE FROM calls WHERE hour < ? OR hour > ?",
-        [cutoff, now],
-    )?;
-    tx.execute(
-        "DELETE FROM losses WHERE hour < ? OR hour > ?",
-        [cutoff, now],
-    )?;
+    tx.execute("DELETE FROM calls WHERE hour < ?", [cutoff])?;
+    tx.execute("DELETE FROM losses WHERE hour < ?", [cutoff])?;
     let mut remaining = None;
     for entry in batch {
         if !(cutoff..=now).contains(&entry.hour) {
@@ -338,9 +332,14 @@ pub(super) fn operate(root: &Path, app: &str, hours: Option<u64>, now: u64) -> R
             }
         }
     }
-    Ok(json!({
+    let mut report = json!({
         "total":total, "since_ms":since*HOUR, "coverage_start_ms":start.map(|h| h*HOUR),
         "retention_days":retention, "dropped":dropped, "gaps":gaps,
-        "duration_bounds_ms":MS, "size_bounds_bytes":BYTES, "rows":rows
-    }))
+        "duration_bounds_ms":MS, "size_bounds_bytes":BYTES
+    });
+    report["rows"] = Value::Array(rows);
+    Ok(report)
 }
+
+#[cfg(test)]
+mod tests;

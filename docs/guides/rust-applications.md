@@ -863,6 +863,37 @@ negotiates `2024-10-07`, `2024-11-05`, `2025-06-18` and `2025-11-25`. For other
 versions, including `2025-03-26` (which requires batch support), it offers
 `2025-11-25`.
 
+### Measure calls locally
+
+Set `WHARFIE_USAGE=1` in the server environment to collect
+[local usage aggregates](rust-operations.md#inspect-local-mcp-usage).
+The resident instruments `wharfie mcp` itself. Immediate calls still don't
+need a workflow ledger. Without opt-in, there is no usage store.
+
+For your own HTTP server, stdio loop or CLI inside `Resident`, open one
+`wharfie_resident::usage::Recorder` in the ordinary CLI with a constant
+list of 1–64 public tool names. Share it across handlers. Call `record`
+once per logical call, including rejections and cancellations. In a batch,
+measure each operation inside the loop. Drop the recorder on shutdown to
+drain its queue. Don't also instrument the built-in stdio dispatch.
+
+The [custom CLI example](../../sdk/rust/resident/examples/usage-cli.rs)
+serves three lookups in one invocation. From `sdk/rust`, with a private
+`WHARFIE_DATA_ROOT` set:
+
+```sh
+cargo build --locked -p wharfie-resident --features mcp --example usage-cli
+app=target/debug/examples/usage-cli
+WHARFIE_USAGE=1 "$app" hello unknown hello
+"$app" wharfie usage --since 1h --json
+```
+
+In a fresh root, `total` is 3. The handler supplies `Signal::Empty` once and
+`Signal::Nonempty` twice. `NextPage`, `Helpful` and `Unhelpful` are also
+available. Only supply a signal when you know it; a successful response
+doesn't establish usefulness. Leave unmeasured fields of `Sample::new`
+unset, especially `client` unless you actually measured client latency.
+
 ### Name and describe tools
 
 A tool name is 1–128 ASCII letters, digits, underscores, dots or hyphens, such

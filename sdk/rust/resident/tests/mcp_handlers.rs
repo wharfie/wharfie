@@ -17,8 +17,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wharfie_app::{ActivityError, App, Context, McpContext};
-use wharfie_resident::{Job, Jobs, Resident, RunningProgram, Tool};
+use wharfie_app::{ActivityError, App, Context, McpContext, McpError};
+use wharfie_resident::{
+    Job, Jobs, Resident, RunningProgram, Tool,
+    usage::{Outcome, Recorder, Sample, Signal},
+};
 
 const RECONNECT: &str =
     "This server's program was replaced. Reconnect to this MCP server, then try again.";
@@ -33,6 +36,14 @@ fn main() -> ExitCode {
                 assert!(env::var_os("WHARFIE_NATIVE_MODE").is_none());
                 let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
                 println!("{}", json!(args));
+            } else if args.first().is_some_and(|arg| arg == "--custom") {
+                let recorder = Recorder::open(&["search"]);
+                for arg in &args[1..] {
+                    let mut sample = Sample::new(Outcome::Success);
+                    sample.signal = Some(Signal::Empty);
+                    sample.client = Some(Duration::from_millis(42));
+                    recorder.record(arg.to_str().unwrap(), sample);
+                }
             } else {
                 drive();
             }
@@ -47,6 +58,19 @@ fn main() -> ExitCode {
             }))
         })
         .mcp_tool("watch", watch)
+        .mcp_tool_with_public_errors("search", |input: Value, ctx| {
+            while input["wait"] == true {
+                ctx.checkpoint()?;
+                thread::sleep(Duration::from_millis(5));
+            }
+            if input["fail"] == true {
+                return Err(McpError::public("usage-error-canary"));
+            }
+            if input["hit"] == true {
+                return Ok(json!(["usage-output-canary"]));
+            }
+            Ok(json!([]))
+        })
         .mcp_tool("launch", launch);
     // Any difference in the manifest makes another revision.
     let about = env::var("HANDLERS_ABOUT").unwrap_or_else(|_| "Try it.".into());
@@ -62,7 +86,12 @@ fn main() -> ExitCode {
             "read":{"uncertainty":"read-only"},
             "claim":{"uncertainty":"read-only", "durable":false}
         },
+        "workflows":{"later":{"steps":[{"id":"delay", "kind":"timer", "delayMs":1000}]}},
         "mcp":{"tools":{
+            "later":tool(json!({"workflow":"later"})),
+            "search":tool(json!({"inProcess":true, "inputSchema":{
+                "type":"object", "properties":{"hit":{"type":"boolean"}}
+            }})),
             "claim":tool(json!({"activity":"claim"})),
             "peek":tool(json!({"inProcess":true, "callerMetadata":["com.example/jobs"]})),
             "watch":tool(json!({
@@ -71,6 +100,10 @@ fn main() -> ExitCode {
             "launch":tool(json!({"inProcess":true}))
         }}
     });
+    if env::var_os("HANDLERS_SMALL_QUEUE").is_some() {
+        manifest["mcp"]["concurrency"] = json!(1);
+        manifest["mcp"]["queue"] = json!(1);
+    }
     if let Ok(pin) = env::var("HANDLERS_VENDOR_SHA") {
         let source = json!({"url":"https://downloads.invalid/vendor", "sha256":pin});
         manifest["tools"] = json!({"vendor":{"version":"1", "sources":{
@@ -152,6 +185,8 @@ impl Server {
         command
             .args(["wharfie", "mcp"])
             .env_remove("WHARFIE_DATA_ROOT")
+            .env_remove("WHARFIE_USAGE")
+            .env_remove("WHARFIE_USAGE_DAYS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         configure(&mut command);
@@ -266,6 +301,8 @@ fn drive() {
     for (name, test) in [
         ("rootless tools need no store", rootless as fn(&Path)),
         ("usage counts calls without creating runs", usage),
+        ("usage observes terminal events once", lifecycle),
+        ("usage is optional and shared across transports", transports),
         ("only a declared tool admits jobs", authority),
         (
             "jobs and supervised tools share the app's default store",
@@ -317,8 +354,197 @@ fn usage(directory: &Path) {
     server.finish();
     let report = operate(&program, &root, &["usage", "--since", "7d", "--json"]);
     assert_eq!(report["total"], 3, "{report}");
+    assert_eq!(count(&report, "in_process", "success"), 2);
+    assert_eq!(count(&report, "supervised", "success"), 1);
     assert!(!report.to_string().contains("usage-input-canary"));
     assert!(!root.join("wharfie/app-handlers.sqlite3").exists());
+    check_files(&root);
+}
+
+fn count(report: &Value, handler: &str, outcome: &str) -> u64 {
+    report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["handler"] == handler && row["outcome"] == outcome)
+        .map(|row| row["count"].as_u64().unwrap())
+        .sum()
+}
+
+fn check_files(directory: &Path) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        if path.is_dir() {
+            check_files(&path);
+        } else {
+            let bytes = fs::read(path).unwrap();
+            assert!(!bytes.windows(6).any(|b| b == b"canary"));
+        }
+    }
+}
+
+fn lifecycle(directory: &Path) {
+    let program = install(directory);
+    let root = directory.join("data");
+    let start = || {
+        Server::start(&program, |command| {
+            command
+                .env("WHARFIE_DATA_ROOT", &root)
+                .env("WHARFIE_USAGE", "1")
+                .env("HANDLERS_SMALL_QUEUE", "1");
+        })
+    };
+    let mut server = start();
+    // One pipelined batch, one active slot and one queued. The third call
+    // must be refused while both earlier requests are still outstanding.
+    let active = server.start_call("search", json!({"wait":true}), json!({}));
+    let queued = server.start_call("search", json!({}), json!({}));
+    let refused = server.start_call("search", json!({}), json!({}));
+    let reply = server
+        .replies
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(reply["id"], refused);
+    assert_eq!(reply["error"]["code"], -32000);
+    server.cancel(queued);
+    server.cancel(active);
+    server.cancel(active);
+    // An explicit retry is another logical call. Empty isn't a failure.
+    assert_eq!(server.call("search", json!({})), Ok(json!([])));
+    assert!(server.call("search", json!({"hit":42})).is_err());
+    assert_eq!(
+        server.call("search", json!({"fail":true})),
+        Err("usage-error-canary".into())
+    );
+    assert_eq!(
+        server.call("search", json!({"hit":true})),
+        Ok(json!(["usage-output-canary"]))
+    );
+    for name in ["usage-tool-canary", "other-canary"] {
+        server.start_call(
+            name,
+            json!({}),
+            json!({"com.example/jobs":"usage-meta-canary"}),
+        );
+        assert!(server.reply().is_null());
+    }
+    server.start_call(
+        "peek",
+        json!({}),
+        json!({"com.example/jobs":"usage-meta-canary"}),
+    );
+    assert_eq!(server.reply()["structuredContent"]["client"], true);
+    server.start_call("search", json!({"wait":true}), json!({}));
+    server.start_call("search", json!({}), json!({}));
+    server.finish();
+
+    let report = operate(&program, &root, &["usage"]);
+    assert_eq!(report["total"], 12, "{report}");
+    for (outcome, n) in [
+        ("success", 3),
+        ("tool_error", 1),
+        ("validation", 1),
+        ("cancelled", 2),
+        ("disconnected", 2),
+        ("overload", 1),
+    ] {
+        assert_eq!(count(&report, "in_process", outcome), n, "{outcome}");
+    }
+    assert_eq!(count(&report, "unknown", "validation"), 2);
+    assert!(!report.to_string().contains("canary"));
+    assert!(report["coverage_start_ms"].is_number());
+    for row in report["rows"].as_array().unwrap() {
+        assert!(row["queue_ms"]["p50"].is_number());
+        assert!(row["client_ms"]["p95"].is_null());
+        assert!(row["signal"].is_null());
+        if row["outcome"] == "success" {
+            assert!(row["service_ms"]["p95"].is_number());
+        }
+    }
+    check_files(&root);
+    // Workflow input is durable by design. Only its admission is counted.
+    let mut server = start();
+    let receipt = server.call("later", json!({})).unwrap();
+    server.finish();
+    assert_eq!(receipt["workflowId"], "later");
+    let report = operate(&program, &root, &["usage"]);
+    assert_eq!(report["total"], 13);
+    assert_eq!(count(&report, "workflow_admission", "success"), 1);
+}
+
+fn transports(directory: &Path) {
+    let program = install(directory);
+    let root = directory.join("data");
+    let report = || operate(&program, &root, &["usage", "--since", "7d", "--json"]);
+    let mut disabled = Server::with_root(&program, &root);
+    disabled.call("peek", json!({})).unwrap();
+    disabled.finish();
+    assert_eq!(report()["total"], 0);
+    assert!(!root.exists());
+    fs::write(&root, "not a directory").unwrap();
+    let start = |about: &str| {
+        Server::start(&program, |command| {
+            command
+                .env("WHARFIE_DATA_ROOT", &root)
+                .env("WHARFIE_USAGE", "1")
+                .env("WHARFIE_USAGE_DAYS", "2")
+                .env("HANDLERS_ABOUT", about);
+        })
+    };
+    let mut blocked = start("Try it.");
+    blocked.call("peek", json!({})).unwrap();
+    blocked.finish();
+    assert_eq!(fs::read(&root).unwrap(), b"not a directory");
+    fs::remove_file(&root).unwrap();
+
+    let servers = [start("Try it."), start("Try it."), start("Rebuilt.")];
+    thread::scope(|scope| {
+        for mut server in servers {
+            scope.spawn(move || {
+                for _ in 0..15 {
+                    server.call("peek", json!({})).unwrap();
+                }
+                server.finish();
+            });
+        }
+    });
+    let custom = Command::new(&program)
+        .args(["--custom", "search", "search", "undeclared-canary"])
+        .env("WHARFIE_DATA_ROOT", &root)
+        .env("WHARFIE_USAGE", "1")
+        .env("WHARFIE_USAGE_DAYS", "2")
+        .output()
+        .unwrap();
+    assert!(custom.status.success() && custom.stdout.is_empty());
+    let result = report();
+    assert_eq!(result["total"], 48, "{result}");
+    assert_eq!(result["retention_days"], 2);
+    assert_eq!(result["dropped"], 0);
+    assert_eq!(count(&result, "custom", "success"), 2);
+    assert_eq!(count(&result, "unknown", "validation"), 1);
+    let rows = result["rows"].as_array().unwrap();
+    let revisions: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(|r| r["revision"].as_str().unwrap())
+        .collect();
+    assert_eq!(revisions.len(), 2);
+    let search = rows.iter().find(|row| row["handler"] == "custom").unwrap();
+    assert_eq!(search["signal"], "empty");
+    assert_eq!(search["client_ms"]["p95"], 50);
+    assert!(search["service_ms"]["p50"].is_null());
+    check_files(&root);
+    let db = root.join("usage/app-handlers.sqlite3");
+    let before = fs::read(&db).unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(report(), result);
+    assert_eq!(fs::read(&db).unwrap(), before);
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        operate(&program, &root, &["usage", "purge"])["purged"],
+        true
+    );
+    assert_eq!(report()["total"], 0);
 }
 
 fn shared_root(directory: &Path) {
