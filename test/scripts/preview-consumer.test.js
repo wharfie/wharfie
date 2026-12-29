@@ -240,6 +240,34 @@ describe('preview consumer contract', () => {
     ).toThrow(/outside the canonical npm registry/u);
   });
 
+  it('rejects a mismatched companion even when the core lock is correct', () => {
+    const { version } = PACKAGE_METADATA;
+    const aws = '@wharfie/aws';
+    const integrity = `sha512-${Buffer.alloc(64, 7).toString('base64')}`;
+    const companion = {
+      version,
+      integrity,
+      resolved: `https://registry.npmjs.org/${aws}/-/aws-${version}.tgz`,
+    };
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        '': { devDependencies: { [PACKAGE_NAME]: version, [aws]: version } },
+        [`node_modules/${PACKAGE_NAME}`]: {
+          version,
+          integrity: INTEGRITY,
+          resolved: `https://registry.npmjs.org/${PACKAGE_NAME}/-/wharfie-${version}.tgz`,
+        },
+        [`node_modules/${aws}`]: companion,
+      },
+    };
+    const verify = () => assertRegistryLock(lock, version, integrity, aws);
+    expect(verify).not.toThrow();
+    companion.integrity = INTEGRITY;
+    expect(() => assertRegistryLock(lock, version, INTEGRITY)).not.toThrow();
+    expect(verify).toThrow(/generated consumer lock/u);
+  });
+
   it('requires the authoritative repository and a full lowercase source commit', () => {
     const wrongRepository = makeRegistryManifest({
       source: {
