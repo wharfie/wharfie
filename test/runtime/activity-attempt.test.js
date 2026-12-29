@@ -462,6 +462,37 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     ]);
   });
 
+  it('emits the same application-state input snapshot that passed text validation', async () => {
+    let reads = 0;
+    const input = new Proxy(
+      { key: 'name', value: 'valid' },
+      {
+        getOwnPropertyDescriptor(target, key) {
+          const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+          if (key === 'value') reads += 1;
+          if (key === 'value' && reads > 1) {
+            return { ...descriptor, value: '\ud800' };
+          }
+          return descriptor;
+        },
+      },
+    );
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handleEffect: (request) =>
+        effectResultFrame(request.effectId, request.input),
+      handler: async (_input, runtime) =>
+        await runtime.effects.request(
+          effectRequest({
+            capability: 'application-state',
+            operation: 'put-if-absent',
+            input,
+          }),
+        ),
+    });
+    expect(evidence.terminal.result).toEqual({ key: 'name', value: 'valid' });
+  });
+
   it('reports an unavailable handler before inspecting the logical effect request', async () => {
     let caught;
     const request = effectRequest({ unsupported: true });

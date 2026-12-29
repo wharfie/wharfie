@@ -129,6 +129,7 @@ export class ExecutionLedgerConflictError extends Error {
     );
     this.name = 'ExecutionLedgerConflictError';
     this.runId = runId;
+    this.reason = reason;
   }
 }
 

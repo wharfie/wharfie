@@ -333,7 +333,7 @@ const MALFORMED_INPUTS = Object.freeze([
  * Run authored activity code through the durable runner, the real catalog
  * handler and a separate control ledger.
  * @param {(input: any, runtime: Readonly<Record<string, any>>) => any} handler - Activity code.
- * @param {(ledger: Record<string, any>, controls: {attemptSignal: () => AbortSignal}) => Record<string, any>} [wrapLedger] - Ledger seen by the effect handler.
+ * @param {(ledger: Record<string, any>, controls: {attemptSignal: () => AbortSignal}) => Record<string, any>} [wrapLedger] - Ledger seen by the runner and effect handler.
  * @param {AbortSignal} [signal] - Foreground interruption.
  * @returns {Promise<{outcome: Record<string, any>, view: Record<string, any> | null, stored: (Record<string, any> | null | undefined)[]}>} - Durable result and the four business rows.
  */
@@ -357,16 +357,17 @@ async function runAuthoredActivity(
       effectEvidenceVerifiers: [...appHarness.catalog.effectEvidenceVerifiers],
     });
     let attemptSignal = new AbortController().signal;
+    const wrapped = /** @type {any} */ (
+      wrapLedger(ledger, { attemptSignal: () => attemptSignal })
+    );
     const handleEffect = createBuiltinManagedEffectHandler({
-      ledger: /** @type {any} */ (
-        wrapLedger(ledger, { attemptSignal: () => attemptSignal })
-      ),
+      ledger: wrapped,
       runId: RUN_ID,
       invocationId: MANUAL_LEDGER_INVOCATION_ID,
       catalog: appHarness.catalog,
     });
     const outcome = await runManualLedgerActivity({
-      ledger,
+      ledger: wrapped,
       runId: RUN_ID,
       appId: APP_ID,
       revisionId: REVISION_ID,
@@ -416,6 +417,18 @@ function writeNumberedKey(runtime, index) {
     requestedReplayProperties: [
       ...APPLICATION_STATE_SUBSTANTIATED_REPLAY_PROPERTIES,
     ],
+  });
+}
+
+/**
+ * @param {AbortController} foreground - Runner interruption source.
+ * @param {AbortSignal} signal - Attempt signal gated by durable cancellation.
+ * @returns {Promise<void>} - Cancellation reached the physical attempt.
+ */
+function interruptAttempt(foreground, signal) {
+  return new Promise((resolve) => {
+    signal.addEventListener('abort', () => resolve(), { once: true });
+    foreground.abort(new Error('interrupt activity'));
   });
 }
 
@@ -2461,6 +2474,25 @@ describe('application-state production storage', () => {
           value,
         });
       }
+
+      // Simulate a legacy UTF-8 replacement without relying on a particular
+      // LMDB encoder's handling of the original malformed string.
+      const original = await readBusiness(db);
+      if (!original) throw new Error('Expected an inserted business row.');
+      const damaged = { ...original, value: '\ufffd' };
+      await db.put({
+        tableName: APPLICATION_STATE_TABLE_NAME,
+        keyName: APPLICATION_STATE_KEY_NAME,
+        sortKeyName: APPLICATION_STATE_SORT_KEY_NAME,
+        record: damaged,
+      });
+      await expect(
+        executeCatalogEffect(catalog, { effectId: 'after-damage' }),
+      ).rejects.toBeInstanceOf(ApplicationStateCorruptionError);
+      expect(await readBusiness(db)).toEqual(damaged);
+      expect(
+        await catalog.readReceipt(destinationEffectId('after-damage')),
+      ).toBeNull();
     } finally {
       await db.close();
       rmSync(root, { recursive: true, force: true });
@@ -2575,6 +2607,69 @@ describe('application-state managed-effect composition', () => {
     expect(stored.map((row) => row?.value)).toEqual([0, 1, 2, 3]);
   });
 
+  test('retains accepted requests queued behind a log when cancellation wins', async () => {
+    const foreground = new AbortController();
+    const { outcome, view, stored } = await runAuthoredActivity(
+      async (_input, runtime) => {
+        runtime.logger.info('before writes');
+        await Promise.all(
+          [0, 1].map((index) => writeNumberedKey(runtime, index)),
+        );
+      },
+      (ledger, { attemptSignal }) => ({
+        ...ledger,
+        async appendActivityAttemptLog(/** @type {any} */ options) {
+          const result = await ledger.appendActivityAttemptLog(options);
+          await interruptAttempt(foreground, attemptSignal());
+          return result;
+        },
+      }),
+      foreground.signal,
+    );
+    expect(outcome.run.status).toBe(RunStatus.CANCELLED);
+    expect(view?.effects).toHaveLength(2);
+    for (const effect of view?.effects ?? []) {
+      expect(effect.status).toBe(EffectStatus.CANCELLED);
+      expect(effect.startedBy).toBeUndefined();
+      expect(effect.lastSequence).toBe(outcome.run.lastSequence);
+    }
+    expect(stored.every((row) => !row)).toBe(true);
+  });
+
+  test('rebases cancellation when an accepted request wins the first CAS', async () => {
+    const foreground = new AbortController();
+    let cancellations = 0;
+    const { outcome, view, stored } = await runAuthoredActivity(
+      async (_input, runtime) => await writeNumberedKey(runtime, 0),
+      (ledger, { attemptSignal }) => {
+        /** @type {Record<string, any> | undefined} */
+        let request;
+        /** @type {Record<string, any> | undefined} */
+        let recorded;
+        return {
+          ...ledger,
+          async recordManagedEffectRequest(/** @type {any} */ options) {
+            request = options;
+            await interruptAttempt(foreground, attemptSignal());
+            return recorded;
+          },
+          async requestManualRunCancellation(/** @type {any} */ options) {
+            cancellations += 1;
+            if (cancellations === 1) {
+              recorded = await ledger.recordManagedEffectRequest(request);
+            }
+            return await ledger.requestManualRunCancellation(options);
+          },
+        };
+      },
+      foreground.signal,
+    );
+    expect(cancellations).toBe(2);
+    expect(outcome.run.status).toBe(RunStatus.CANCELLED);
+    expect(view?.effects).toMatchObject([{ status: EffectStatus.CANCELLED }]);
+    expect(stored[0]).toBeFalsy();
+  });
+
   test.each([
     'recordManagedEffectRequest',
     'markManagedEffectStarted',
@@ -2597,15 +2692,7 @@ describe('application-state managed-effect composition', () => {
             if (calls === 2) {
               // The runner signals the attempt only after it has saved the
               // cancellation, so this second write now has a stale version.
-              const signal = attemptSignal();
-              /** @type {Promise<void>} */
-              const saved = new Promise((resolve) => {
-                signal.addEventListener('abort', () => resolve(), {
-                  once: true,
-                });
-              });
-              foreground.abort(new Error('stop between writes'));
-              await saved;
+              await interruptAttempt(foreground, attemptSignal());
             }
             return await ledger[method](options);
           },
@@ -2613,7 +2700,8 @@ describe('application-state managed-effect composition', () => {
         foreground.signal,
       );
 
-      expect(calls).toBe(3);
+      const begun = method === 'commitManagedEffectOutcome';
+      expect(calls).toBe(method === 'markManagedEffectStarted' ? 2 : 3);
       expect(outcome.run.status).toBe(RunStatus.CANCELLED);
       expect(outcome.invocation.status).toBe(InvocationStatus.CANCELLED);
       expect(
@@ -2623,16 +2711,71 @@ describe('application-state managed-effect composition', () => {
         ]),
       ).toEqual([
         ['write-0', EffectStatus.COMPLETED],
-        ['write-1', EffectStatus.COMPLETED],
+        ['write-1', begun ? EffectStatus.COMPLETED : EffectStatus.CANCELLED],
       ]);
       expect(stored.map((row) => row?.value)).toEqual([
         0,
-        1,
+        begun ? 1 : undefined,
         undefined,
         undefined,
       ]);
     },
   );
+
+  test('settles a write that won STARTED before the cancellation signal', async () => {
+    const foreground = new AbortController();
+    let starts = 0;
+    const { outcome, view, stored } = await runAuthoredActivity(
+      async (_input, runtime) => {
+        await writeNumberedKey(runtime, 0);
+        await writeNumberedKey(runtime, 1);
+      },
+      (ledger, { attemptSignal }) => ({
+        ...ledger,
+        async markManagedEffectStarted(/** @type {any} */ options) {
+          starts += 1;
+          const started = await ledger.markManagedEffectStarted(options);
+          await interruptAttempt(foreground, attemptSignal());
+          return started;
+        },
+      }),
+      foreground.signal,
+    );
+    expect(starts).toBe(1);
+    expect(outcome.run.status).toBe(RunStatus.CANCELLED);
+    expect(view?.effects).toMatchObject([
+      { effectId: 'write-0', status: EffectStatus.COMPLETED },
+    ]);
+    expect(stored.map((row) => row?.value)).toEqual([
+      0,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  test('keeps a complete terminal when cancellation races the refreshed version', async () => {
+    const foreground = new AbortController();
+    let commits = 0;
+    const { outcome, stored } = await runAuthoredActivity(
+      async (_input, runtime) => await writeNumberedKey(runtime, 0),
+      (ledger, { attemptSignal }) => ({
+        ...ledger,
+        async commitVerifiedAttemptTerminal(/** @type {any} */ options) {
+          commits += 1;
+          if (commits === 2) {
+            await interruptAttempt(foreground, attemptSignal());
+          }
+          return await ledger.commitVerifiedAttemptTerminal(options);
+        },
+      }),
+      foreground.signal,
+    );
+    expect(commits).toBe(3);
+    expect(outcome.run.cancellationRequest).toBeDefined();
+    expect(outcome.run.status).toBe(RunStatus.COMPLETED);
+    expect(stored[0]?.value).toBe(0);
+  });
 
   test('commits, verifies, and redelivers one application mutation through the ledger', async () => {
     const appHarness = await createCatalogHarness();
@@ -2688,6 +2831,26 @@ describe('application-state managed-effect composition', () => {
       });
       const request = effectRequest(started.attempt.attemptId);
       const signal = new AbortController().signal;
+      for (const { input } of MALFORMED_INPUTS) {
+        await expect(
+          ledger.recordManagedEffectRequest({
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            attemptId: started.attempt.attemptId,
+            fencingToken: FENCING_TOKEN,
+            generation: 1,
+            expectedVersion: started.run.version,
+            transitionId: 'invalid-text',
+            request: { ...request, input },
+            adapter: APPLICATION_STATE_ADAPTER_DESCRIPTOR,
+            destination: appHarness.catalog.destination,
+            verifier: APPLICATION_STATE_VERIFIER_DESCRIPTOR,
+            substantiatedReplayProperties:
+              APPLICATION_STATE_SUBSTANTIATED_REPLAY_PROPERTIES,
+          }),
+        ).rejects.toThrow(/unpaired UTF-16 surrogate/);
+      }
+      expect((await ledger.rebuildRun(RUN_ID))?.effects).toEqual([]);
       const frame = await handler(request, { signal });
       expect(frame).toMatchObject({
         type: 'effect-result',

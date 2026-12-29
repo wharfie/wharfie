@@ -16,8 +16,10 @@ import { buffer as streamToBuffer } from 'node:stream/consumers';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import {
+  ActivityEffectCancelledBeforeStartError,
   DEFAULT_ACTIVITY_CANCELLATION_GRACE_MS,
   DEFAULT_ACTIVITY_HOST_OPERATION_TIMEOUT_MS,
+  RETAINS_CANCELLED_EFFECT_REQUESTS,
   serializeActivityAttemptError,
 } from '../../runtime/activity-attempt.js';
 import {
@@ -711,6 +713,16 @@ function armActivityAttemptDeadlineWatchdog(state, id, attempt) {
  */
 function armActivityAttemptForcedTermination(state, id, attempt, message) {
   if (attempt.terminal || attempt.cancellationTimer) return;
+  // The wrapper awaits its host-owned ledger operation before it can answer.
+  // Charge the worker its grace once that operation has actually settled.
+  if (
+    attempt.cancelRequested &&
+    attempt.effectOperations.size > 0 &&
+    attempt.handleEffect &&
+    Object.hasOwn(attempt.handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS)
+  ) {
+    return;
+  }
   attempt.cancellationTimer = setTimeout(() => {
     attempt.cancellationTimer = null;
     if (state.activityAttempts.get(id) !== attempt || attempt.terminal) return;
@@ -912,10 +924,14 @@ function acknowledgeActivityAttemptComponent(state, id, attempt, frame) {
     ok: true,
   });
   if (frame.type !== 'effect-request') return;
+  const retainCancelled =
+    attempt.cancelRequested &&
+    attempt.handleEffect &&
+    Object.hasOwn(attempt.handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS);
   if (
     attempt.effectHandlerFailed ||
-    attempt.cancelRequested ||
-    attempt.effectController.signal.aborted
+    (!retainCancelled &&
+      (attempt.cancelRequested || attempt.effectController.signal.aborted))
   ) {
     attempt.effectRequests.delete(frame.effectId);
     sendAuthenticatedActivityAttemptControl(attempt, {
@@ -1092,6 +1108,13 @@ function settleActivityAttemptEffectOperations(state, id, attempt) {
   }
   if (attempt.closeRequested) {
     closeVerifiedActivityAttempt(state, id, attempt);
+  } else if (attempt.cancelRequested && !attempt.terminal) {
+    armActivityAttemptForcedTermination(
+      state,
+      id,
+      attempt,
+      'The activity attempt did not produce a verified terminal frame after cancellation.',
+    );
   }
 }
 
@@ -1141,15 +1164,23 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
         frame,
       });
     })
-    .catch(() => {
+    .catch((error) => {
       if (state.activityAttempts.get(id) !== attempt) return;
-      attempt.effectHandlerFailed = true;
+      // The verified ledger read can beat the cancellation writer's reply.
+      // Deliver that same durable reason before releasing the pending request.
+      const cancelled = error instanceof ActivityEffectCancelledBeforeStartError;
+      if (cancelled) {
+        requestActivityAttemptCancellation(state, id, error.reason);
+      } else {
+        attempt.effectHandlerFailed = true;
+      }
       attempt.effectRequests.delete(effectId);
       try {
         sendAuthenticatedActivityAttemptControl(attempt, {
           kind: 'activity-attempt-effect-rejected',
           id,
           effectId,
+          ...(cancelled ? { cancelledBeforeStart: true } : {}),
           error: 'The host managed-effect handler failed.',
         });
       } catch (cause) {

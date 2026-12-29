@@ -1313,23 +1313,23 @@ describe('manual ledger activity runner', () => {
     });
   });
 
-  it('delivers a cancellation that loses more version races than parallel effects can cause', async () => {
+  it('retries a moving paged read before saving cancellation', async () => {
     await withLedger(async (ledger) => {
       const controller = new AbortController();
-      let requests = 0;
+      let moving = false;
+      let conflicts = 0;
       const contendedLedger = {
         ...ledger,
-        async requestManualRunCancellation(
-          /** @type {Parameters<typeof ledger.requestManualRunCancellation>[0]} */ options,
-        ) {
-          requests += 1;
-          if (requests <= 48) {
+        async rebuildRun(/** @type {string} */ runId) {
+          if (moving) {
+            moving = false;
+            conflicts += 1;
             throw new ExecutionLedgerConflictError(
-              options.runId,
-              'stale run version',
+              runId,
+              'run changed during read',
             );
           }
-          return await ledger.requestManualRunCancellation(options);
+          return await ledger.rebuildRun(runId);
         },
       };
       const outcome = await runManualLedgerActivity(
@@ -1339,14 +1339,39 @@ describe('manual ledger activity runner', () => {
             /** @type {Readonly<Record<string, any>>} */ start,
             /** @type {{signal: AbortSignal}} */ { signal },
           ) => {
+            moving = true;
             controller.abort(foregroundCancellationReason());
             await waitForAbort(signal);
             return cancelledEvidence(start, signal.reason);
           },
         }),
       );
-      expect(requests).toBe(49);
+      expect(conflicts).toBe(1);
       expect(outcome.run.status).toBe(RunStatus.CANCELLED);
+    });
+  });
+
+  it('does not resubmit cancellation without a newer version', async () => {
+    await withLedger(async (ledger) => {
+      const controller = new AbortController();
+      controller.abort(foregroundCancellationReason());
+      const requestManualRunCancellation = jest.fn(
+        async (/** @type {Record<string, any>} */ options) => {
+          throw new ExecutionLedgerConflictError(
+            options.runId,
+            'stale run version',
+          );
+        },
+      );
+      await expect(
+        runManualLedgerActivity(
+          runOptions(
+            { ...ledger, requestManualRunCancellation },
+            { signal: controller.signal },
+          ),
+        ),
+      ).rejects.toBeInstanceOf(ExecutionLedgerConflictError);
+      expect(requestManualRunCancellation).toHaveBeenCalledTimes(1);
     });
   });
 

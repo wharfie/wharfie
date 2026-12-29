@@ -9,6 +9,7 @@ import {
 import { validateApplicationStateCoordinatorAuthorityRecord } from '../../lib/db/tables/application-state-authority.js';
 import { assertCoordinatorAuthorityToken } from '../../lib/db/tables/coordinator-authority.js';
 import { assertLedgerOpaqueId } from '../../lib/ledger/record-key.js';
+import { RETAINS_CANCELLED_EFFECT_REQUESTS } from '../activity-attempt.js';
 import { assertDomainSeparatedSha256Id } from '../content-id.js';
 import { executeManagedEffect } from '../managed-effect.js';
 import { assertLogicalId } from '../logical-id.js';
@@ -755,7 +756,8 @@ export function createBuiltinManagedEffectHandler(options) {
       ),
     });
   }
-  return async (request, controls) => {
+  /** @type {ReturnType<typeof createBuiltinManagedEffectHandler>} */
+  const handleEffect = async (request, controls) => {
     assertExactObject(
       controls,
       ['signal'],
@@ -769,10 +771,14 @@ export function createBuiltinManagedEffectHandler(options) {
       invocationId,
       request,
       adapter: catalog.resolve(request),
+      acceptedRequest: true,
       ...(actor ? { actor } : {}),
       ...(controls?.signal ? { signal: controls.signal } : {}),
     });
   };
+  return Object.defineProperty(handleEffect, RETAINS_CANCELLED_EFFECT_REQUESTS, {
+    value: true,
+  });
 }
 
 export default createBuiltinManagedEffectCatalog;

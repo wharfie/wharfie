@@ -3,13 +3,24 @@ import {
   ACTIVITY_PROTOCOL_VERSION,
   validateActivityProtocolComponentFrame,
 } from './activity-protocol.js';
+import { ActivityEffectCancelledBeforeStartError } from './activity-attempt.js';
 import { createCanonicalJsonSha256Id } from './content-id.js';
-import { cloneJsonObject, cloneJsonValue } from './json-value.js';
+import {
+  isRetryableVersionConflict,
+  readSettledView,
+} from './effect-contention.js';
+import {
+  cloneBoundedJsonObject,
+  cloneJsonObject,
+  cloneJsonValue,
+} from './json-value.js';
 import {
   AttemptStatus,
+  EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
   EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   EffectStatus,
   ExecutionLedgerConflictError,
+  ExecutionLedgerTransitionConflictError,
   InvocationStatus,
   RunStatus,
 } from '../lib/db/tables/execution-ledger.js';
@@ -19,12 +30,6 @@ const DEFAULT_ACTOR = Object.freeze({
   kind: 'runtime',
   id: 'managed-effect',
 });
-
-// Every conflict means another transition of the same run committed. A full set
-// of parallel effects appends three each and a saved cancellation adds one, so
-// this outlasts one such set and still ends if the run never stops moving.
-const VERSION_CONFLICT_LIMIT =
-  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS * 4;
 
 const UNCERTAINTY_REASON = Object.freeze({
   kind: 'managed-effect-outcome-unknown',
@@ -369,20 +374,21 @@ function hasSameAttemptFence(candidate, fence) {
 }
 
 /**
- * Whether the exact attempt may still append effect transitions. A saved
- * cancellation does not end a STARTED attempt. The host accepted this request
- * before the interruption reached it, so the request is already transcript
- * evidence: only a durable outcome lets the attempt settle as cancelled.
- * @param {{run: Record<string, any>, invocation: Record<string, any>, attempt: Record<string, any>}} state - Verified current state.
+ * Cancellation leaves the attempt live for request evidence and settlement,
+ * but is checked separately before granting any new dispatch.
+ * @param {Record<string, any>} state - Verified run, invocation and attempt.
  * @param {Readonly<AttemptFence>} fence - Authority this call first observed.
  * @returns {boolean} - Whether the attempt is current, running, and unchanged.
  */
 function isLiveAttempt({ run, invocation, attempt }, fence) {
-  const cancellation = run.cancellationRequest ?? null;
+  const cancellation = run?.cancellationRequest ?? null;
   return (
-    run.status === RunStatus.RUNNING &&
-    invocation.status === InvocationStatus.RUNNING &&
-    attempt.status === AttemptStatus.STARTED &&
+    run?.status === RunStatus.RUNNING &&
+    invocation?.status === InvocationStatus.RUNNING &&
+    attempt?.status === AttemptStatus.STARTED &&
+    invocation.runId === run.runId &&
+    attempt.runId === run.runId &&
+    invocation.invocationId === attempt.invocationId &&
     invocation.generation === attempt.generation &&
     hasSameAttemptFence(attempt, fence) &&
     hasSameCanonicalJson(
@@ -394,72 +400,18 @@ function isLiveAttempt({ run, invocation, attempt }, fence) {
 }
 
 /**
- * A stale-version conflict proves that the rejected transition did not commit.
- * The ledger also reports lost fences, limits, and invalid phases as
- * conflicts, so retry only once a verified read shows a newer run version.
- * @param {unknown} error - Rejected transition.
- * @param {number} conflicts - Conflicts already seen in this phase.
- * @param {number} submittedVersion - Run version the transition expected.
- * @param {number | undefined} currentVersion - Verified current run version.
- * @returns {boolean} - Whether to submit again against the newer version.
- */
-function isRetryableVersionConflict(
-  error,
-  conflicts,
-  submittedVersion,
-  currentVersion,
-) {
-  return (
-    error instanceof ExecutionLedgerConflictError &&
-    conflicts < VERSION_CONFLICT_LIMIT &&
-    currentVersion !== undefined &&
-    currentVersion > submittedVersion
-  );
-}
-
-/**
- * Repeat a read that raced other appends. A paged provider reports a run that
- * kept changing as a conflict, and reading again has no side effects.
- * @template T
- * @param {() => Promise<T>} read - Verified ledger read.
- * @returns {Promise<T>} - One coherent view.
- */
-async function readSettledView(read) {
-  for (let conflicts = 1; ; conflicts += 1) {
-    try {
-      return await read();
-    } catch (error) {
-      if (
-        !(error instanceof ExecutionLedgerConflictError) ||
-        conflicts >= VERSION_CONFLICT_LIMIT
-      ) {
-        throw error;
-      }
-    }
-  }
-}
-
-/**
  * Convert a post-start local failure into the only conservative durable state.
  * If the uncertainty write loses its response, a second verified read accepts
  * the retained blocked state rather than inventing another adapter delivery.
  * If the outcome write actually committed before losing its response, the
  * rehashed and reverified terminal frame is authoritative and is redelivered.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, fence: Readonly<AttemptFence>, effectId: string, transitionId: string, actor: Record<string, any>, cause: unknown}} options - Ambiguous begun delivery.
+ * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, fence: Readonly<AttemptFence>, effectId: string, startedVersion: number, readDelivery: () => Promise<Record<string, any> | null>, transitionId: string, actor: Record<string, any>, cause: unknown}} options - Ambiguous begun delivery.
  * @returns {Promise<Readonly<Record<string, any>>>} - Authoritative terminal redelivery, or throws after blocking.
  */
 async function blockUncertainManagedEffect(options) {
-  const readCurrent = () =>
-    readSettledView(() =>
-      options.ledger.readManagedEffectDelivery(
-        options.runId,
-        options.invocationId,
-        options.effectId,
-      ),
-    );
   let current;
   try {
-    current = await readCurrent();
+    current = await options.readDelivery();
   } catch (readError) {
     throw new AggregateError(
       [options.cause, readError],
@@ -491,7 +443,11 @@ async function blockUncertainManagedEffect(options) {
       );
     }
     const { run, effect } = current;
-    if (!isLiveAttempt(current, options.fence)) {
+    if (
+      effect.version !== options.startedVersion ||
+      !hasSameAttemptFence(effect.startedBy, options.fence) ||
+      !isLiveAttempt(current, options.fence)
+    ) {
       throw new AggregateError(
         [options.cause],
         `Managed effect aggregate changed before uncertainty could be recorded: ${options.effectId}`,
@@ -514,7 +470,7 @@ async function blockUncertainManagedEffect(options) {
     } catch (markError) {
       let after;
       try {
-        after = await readCurrent();
+        after = await options.readDelivery();
       } catch (readError) {
         throw new AggregateError(
           [options.cause, markError, readError],
@@ -536,6 +492,7 @@ async function blockUncertainManagedEffect(options) {
       if (
         !isRetryableVersionConflict(
           markError,
+          options.runId,
           conflicts,
           run.version,
           after?.run.version,
@@ -1048,7 +1005,7 @@ export async function recoverStoppedManagedEffects(options) {
  * This remains an internal runtime primitive. Public source and SEA workers
  * reach it only through the finite host catalog and their complete framed
  * attempt transcript lifecycle.
- * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, request: Record<string, any>, adapter: {descriptor: {id: string, version: number}, destination: {kind: string, version: number, bindingId: string, configuration: Record<string, any>}, verifier: {kind: string, version: number}, substantiatedReplayProperties: string[], execute: (input: {destinationEffectId: string, destination: Readonly<Record<string, any>>, identity: Readonly<Record<string, any>>, request: Readonly<Record<string, any>>, signal?: AbortSignal}) => Promise<unknown>|unknown}, actor?: {kind: string, id: string}, signal?: AbortSignal}} options - Managed delivery inputs.
+ * @param {{ledger: import('../lib/db/tables/execution-ledger.js').ExecutionLedgerStore, runId: string, invocationId: string, request: Record<string, any>, adapter: {descriptor: {id: string, version: number}, destination: {kind: string, version: number, bindingId: string, configuration: Record<string, any>}, verifier: {kind: string, version: number}, substantiatedReplayProperties: string[], execute: (input: {destinationEffectId: string, destination: Readonly<Record<string, any>>, identity: Readonly<Record<string, any>>, request: Readonly<Record<string, any>>, signal?: AbortSignal}) => Promise<unknown>|unknown}, actor?: {kind: string, id: string}, signal?: AbortSignal, acceptedRequest?: boolean}} options - Managed delivery inputs.
  * @returns {Promise<Readonly<Record<string, any>>>} - Durable verifier-backed effect-result host frame.
  */
 export async function executeManagedEffect(options) {
@@ -1087,6 +1044,7 @@ export async function executeManagedEffect(options) {
   const adapter = normalizeManagedEffectAdapter(options.adapter);
   const signal = options.signal;
   assertOptionalAbortSignal(signal);
+  const acceptedRequest = options.acceptedRequest === true;
   const actor = normalizeManagedEffectActor(options.actor);
   const identity = Object.freeze({
     runId,
@@ -1098,12 +1056,23 @@ export async function executeManagedEffect(options) {
     /** @type {'request'|'start'|'outcome'|'uncertain'} */ phase,
   ) => createManagedEffectTransitionId(phase, identity);
 
+  /** @type {Readonly<AttemptFence> | undefined} */
+  let fence;
   const readDelivery = async () => {
-    const delivery = await readSettledView(() =>
+    const delivery = await readSettledView(runId, () =>
       ledger.readManagedEffectDelivery(runId, invocationId, effectId),
     );
     if (delivery) {
       assertMatchingRetainedDelivery(delivery, identity, request, adapter);
+      fence ??= createAttemptFence(delivery.attempt);
+      if (
+        !hasSameAttemptFence(delivery.attempt, fence) ||
+        !hasSameAttemptFence(delivery.effect.requestedBy, fence) ||
+        (delivery.effect.startedBy &&
+          !hasSameAttemptFence(delivery.effect.startedBy, fence))
+      ) {
+        throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+      }
     }
     return delivery;
   };
@@ -1125,20 +1094,24 @@ export async function executeManagedEffect(options) {
   };
 
   let delivery = await readDelivery();
-  /** @type {Readonly<AttemptFence> | undefined} */
-  let fence;
 
+  const readRun = () =>
+    readSettledView(runId, () => ledger.rebuildRun(runId));
   /** @type {{error: unknown, version: number} | undefined} */
   let requestConflict;
   for (let conflicts = 0; !delivery; ) {
-    const view = await readSettledView(() => ledger.rebuildRun(runId));
-    if (!view) {
+    let view = await readRun();
+    if (signal?.aborted && !view?.run.cancellationRequest) {
+      view = await readRun();
+    }
+    if (!view || view.run.runId !== runId) {
       throw new Error(`Execution ledger run was not found: ${runId}`);
     }
     if (
       requestConflict &&
       !isRetryableVersionConflict(
         requestConflict.error,
+        runId,
         conflicts,
         requestConflict.version,
         view.run.version,
@@ -1153,7 +1126,13 @@ export async function executeManagedEffect(options) {
       effectId,
     );
     fence ??= createAttemptFence(attempt);
-    if (!isLiveAttempt({ run: view.run, invocation, attempt }, fence)) {
+    // Only an already accepted frame (or a record that lost its CAS) needs
+    // request evidence after cancellation. It still cannot acquire STARTED.
+    if (
+      !isLiveAttempt({ run: view.run, invocation, attempt }, fence) ||
+      (signal?.aborted && !view.run.cancellationRequest) ||
+      (!acceptedRequest && !requestConflict && view.run.cancellationRequest)
+    ) {
       throw new ManagedEffectDispatchNotAuthorizedError(effectId);
     }
     try {
@@ -1179,7 +1158,25 @@ export async function executeManagedEffect(options) {
           `Could not verify managed effect request persistence: ${effectId}`,
         );
       }
-      if (delivery) break;
+      if (delivery) {
+        // A matching terminal is authoritative, but an explicit admission
+        // rejection is not a lost response authorizing a pending dispatch.
+        if (
+          delivery.effect.status === EffectStatus.PENDING &&
+          (requestError instanceof ExecutionLedgerTransitionConflictError ||
+            (requestError instanceof ExecutionLedgerConflictError &&
+              !isRetryableVersionConflict(
+                requestError,
+                runId,
+                conflicts + 1,
+                view.run.version,
+                delivery.run.version,
+              )))
+        ) {
+          throw requestError;
+        }
+        break;
+      }
       if (!(requestError instanceof ExecutionLedgerConflictError)) {
         throw requestError;
       }
@@ -1195,11 +1192,26 @@ export async function executeManagedEffect(options) {
 
   /** @type {Record<string, any> | undefined} */
   let started;
-  for (let conflicts = 0; !started; ) {
+  for (let conflicts = 0; ; ) {
     const retained = settledResult(delivery);
     if (retained) return retained;
-    fence ??= createAttemptFence(delivery.attempt);
-    if (!isLiveAttempt(delivery, fence)) {
+    if (signal?.aborted && !delivery.run.cancellationRequest) {
+      // The cancellation may have committed while the pending read folded.
+      const current = await readDelivery();
+      if (!current) throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+      const result = settledResult(current);
+      if (result) return result;
+      delivery = current;
+    }
+    if (!fence || !isLiveAttempt(delivery, fence)) {
+      throw new ManagedEffectDispatchNotAuthorizedError(effectId);
+    }
+    if (delivery.run.cancellationRequest) {
+      throw new ActivityEffectCancelledBeforeStartError(
+        delivery.run.cancellationRequest.reason,
+      );
+    }
+    if (signal?.aborted) {
       throw new ManagedEffectDispatchNotAuthorizedError(effectId);
     }
     try {
@@ -1213,6 +1225,7 @@ export async function executeManagedEffect(options) {
         transitionId: transition('start'),
         actor,
       });
+      break;
     } catch (startError) {
       let afterStart;
       try {
@@ -1230,8 +1243,10 @@ export async function executeManagedEffect(options) {
       if (settled) return settled;
       conflicts += 1;
       if (
+        afterStart.effect.version !== delivery.effect.version ||
         !isRetryableVersionConflict(
           startError,
+          runId,
           conflicts,
           delivery.run.version,
           afterStart.run.version,
@@ -1243,11 +1258,16 @@ export async function executeManagedEffect(options) {
     }
   }
   if (
-    !fence ||
-    !started.applied ||
+    started?.applied !== true ||
     !started.effect ||
     started.effect.status !== EffectStatus.STARTED ||
-    started.attempt?.status !== AttemptStatus.STARTED
+    started.effect.version !== delivery.effect.version + 1 ||
+    started.effect.effectId !== effectId ||
+    started.effect.destinationEffectId !== delivery.effect.destinationEffectId ||
+    started.run?.runId !== runId ||
+    started.invocation?.invocationId !== invocationId ||
+    !hasSameAttemptFence(started.effect.startedBy, fence) ||
+    !isLiveAttempt(started, fence)
   ) {
     const afterStart = await readDelivery();
     const settled = afterStart ? settledResult(afterStart) : null;
@@ -1268,22 +1288,29 @@ export async function executeManagedEffect(options) {
       invocationId,
       fence: startedFence,
       effectId,
+      startedVersion: startedEffect.version,
+      readDelivery,
       transitionId: transition('uncertain'),
       actor,
       cause,
     });
 
-  // The registered verifier, not this type, decides what the outcome proves.
-  /** @type {any} */
   let outcome;
   try {
-    outcome = await adapter.execute({
+    const result = await adapter.execute({
       destinationEffectId: startedEffect.destinationEffectId,
       destination: adapter.destination,
       identity,
       request,
       ...(signal ? { signal } : {}),
     });
+    outcome = deepFreezeJson(
+      cloneBoundedJsonObject(
+        result,
+        EXECUTION_LEDGER_MAX_REFERENCED_PAYLOAD_BYTES,
+        'managed effect outcome',
+      ),
+    );
   } catch (error) {
     return await blockUncertain(error);
   }
@@ -1291,7 +1318,6 @@ export async function executeManagedEffect(options) {
   // The adapter has run. From here on only its durable outcome is retried.
   let expectedVersion = started.run.version;
   let outcomeConflicts = 0;
-  let replayed = false;
   /** @type {unknown[]} */
   const failures = [];
   for (;;) {
@@ -1332,6 +1358,7 @@ export async function executeManagedEffect(options) {
         isLiveAttempt(current, startedFence) &&
         isRetryableVersionConflict(
           commitError,
+          runId,
           outcomeConflicts,
           expectedVersion,
           current.run.version,
@@ -1340,10 +1367,9 @@ export async function executeManagedEffect(options) {
         expectedVersion = current.run.version;
         continue;
       }
-      // Any other failure may be a lost response. Replay the identical
-      // transition once so its receipt, not a guess, decides the outcome.
-      if (replayed) break;
-      replayed = true;
+      // The verified read above already handles a lost response. Never turn
+      // a different rejection into a fresh opportunity to commit.
+      break;
     }
   }
   return await blockUncertain(new AggregateError(failures));
