@@ -124,9 +124,10 @@ function decodeSha512Integrity(value, label) {
 /**
  * @param {unknown} value - Candidate canonical registry URL.
  * @param {string} label - Diagnostic label.
+ * @param {string} [expectedPath] - Decoded registry resource path.
  * @returns {void}
  */
-function assertCanonicalRegistry(value, label) {
+function assertCanonicalRegistry(value, label, expectedPath = '/') {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a canonical registry URL.`);
   }
@@ -143,7 +144,11 @@ function assertCanonicalRegistry(value, label) {
     CANONICAL_NPM_REGISTRY,
     `${label} must use the canonical npm registry`,
   );
-  assert.equal(registry.pathname, '/', `${label} must name the registry root`);
+  assert.equal(
+    decodeURIComponent(registry.pathname),
+    expectedPath,
+    `${label} must identify ${expectedPath}`,
+  );
   assert.equal(registry.username, '', `${label} must not contain credentials`);
   assert.equal(registry.password, '', `${label} must not contain credentials`);
   assert.equal(registry.search, '', `${label} must not contain a query`);
@@ -383,6 +388,11 @@ export function assertRegistryAuditProvenance(rawAudit, manifest, artifact) {
     entry.attestations,
     'npm verified package attestation metadata',
   );
+  assertCanonicalRegistry(
+    attestations.url,
+    'npm verified package attestation URL',
+    `/-/npm/v1/attestations/${name}@${manifest.version}`,
+  );
   const provenanceMetadata = requireObject(
     attestations.provenance,
     'npm verified package provenance metadata',
@@ -543,6 +553,8 @@ export function assertRegistryLock(
   assert.equal(lock.packages?.['']?.devDependencies?.[name], version);
   const installed = lock.packages?.[`node_modules/${name}`];
   assert.equal(installed?.version, version);
+  if (installed.name !== undefined) assert.equal(installed.name, name);
+  assert.ok(!installed.link, `Expected a registry install of ${name}`);
   assert.equal(typeof installed.resolved, 'string');
   assert.equal(
     installed?.integrity,
@@ -569,6 +581,13 @@ export function assertRegistryLock(
     assert.equal(resolved.password, '');
     assert.equal(resolved.search, '');
     assert.equal(resolved.hash, '');
+    if (packagePath === `node_modules/${name}`) {
+      assert.equal(
+        decodeURIComponent(resolved.pathname),
+        `/${name}/-/${name.split('/')[1]}-${version}.tgz`,
+        `Consumer lock must resolve the exact ${name}@${version} tarball.`,
+      );
+    }
   }
 }
 

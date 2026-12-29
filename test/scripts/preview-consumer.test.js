@@ -244,6 +244,11 @@ describe('preview consumer contract', () => {
     const { version } = PACKAGE_METADATA;
     const aws = '@wharfie/aws';
     const integrity = `sha512-${Buffer.alloc(64, 7).toString('base64')}`;
+    const core = {
+      version,
+      integrity: INTEGRITY,
+      resolved: `https://registry.npmjs.org/${PACKAGE_NAME}/-/wharfie-${version}.tgz`,
+    };
     const companion = {
       version,
       integrity,
@@ -253,16 +258,23 @@ describe('preview consumer contract', () => {
       lockfileVersion: 3,
       packages: {
         '': { devDependencies: { [PACKAGE_NAME]: version, [aws]: version } },
-        [`node_modules/${PACKAGE_NAME}`]: {
-          version,
-          integrity: INTEGRITY,
-          resolved: `https://registry.npmjs.org/${PACKAGE_NAME}/-/wharfie-${version}.tgz`,
-        },
+        [`node_modules/${PACKAGE_NAME}`]: core,
         [`node_modules/${aws}`]: companion,
       },
     };
     const verify = () => assertRegistryLock(lock, version, integrity, aws);
     expect(verify).not.toThrow();
+    for (const mismatch of [
+      { name: PACKAGE_NAME },
+      { link: true },
+      { resolved: core.resolved },
+    ]) {
+      const changed = structuredClone(lock);
+      Object.assign(changed.packages['node_modules/@wharfie/aws'], mismatch);
+      expect(() =>
+        assertRegistryLock(changed, version, integrity, aws),
+      ).toThrow();
+    }
     companion.integrity = INTEGRITY;
     expect(() => assertRegistryLock(lock, version, INTEGRITY)).not.toThrow();
     expect(verify).toThrow(/generated consumer lock/u);
@@ -316,19 +328,29 @@ describe('preview consumer contract', () => {
       ...manifest.artifacts[0],
       package: '@wharfie/aws',
       kind: 'npm-companion-package',
+      integrity: `sha512-${Buffer.alloc(64, 7).toString('base64')}`,
     };
     manifest.artifacts.push(aws);
     const audit = makeSignatureAudit({
       manifest,
       mutateStatement(statement) {
         statement.subject[0].name = `pkg:npm/%40wharfie/aws@${manifest.version}`;
+        statement.subject[0].digest.sha512 = '07'.repeat(64);
       },
     });
     const entry = audit.verified[0];
     entry.name = aws.package;
     entry.location = `node_modules/${aws.package}`;
+    expect(() => assertRegistryAuditProvenance(audit, manifest, aws)).toThrow(
+      /attestation URL/u,
+    );
+    entry.attestations.url = `https://registry.npmjs.org/-/npm/v1/attestations/%40wharfie%2Faws@${manifest.version}`;
+    audit.verified.push(makeSignatureAudit({ manifest }).verified[0]);
     expect(() =>
       assertRegistryAuditProvenance(audit, manifest, aws),
+    ).not.toThrow();
+    expect(() =>
+      assertRegistryAuditProvenance(audit, manifest, manifest.artifacts[0]),
     ).not.toThrow();
     manifest.source.commit = 'b'.repeat(40);
     expect(() => assertRegistryAuditProvenance(audit, manifest, aws)).toThrow(
