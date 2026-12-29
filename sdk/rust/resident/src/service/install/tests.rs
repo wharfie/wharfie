@@ -80,6 +80,7 @@ impl Host for Revision {
                 workflow: "work".into(),
                 coalesce: true,
                 run_at_login: false,
+                wait_for_full_wake: false,
                 calendar: Calendar::new("0 * * * *", None)?,
                 input: Value::Null,
             });

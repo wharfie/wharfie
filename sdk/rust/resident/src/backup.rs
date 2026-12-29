@@ -1175,6 +1175,7 @@ mod tests {
             input: Value::Null,
             coalesce: true,
             run_at_login: false,
+            wait_for_full_wake: false,
             calendar: crate::calendar::Calendar::new("0 * * * *", None)?,
         };
         ledger.bind_schedules(epoch, &[schedule], 1_777_638_600_000)?;

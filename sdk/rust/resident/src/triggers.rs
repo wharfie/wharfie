@@ -42,6 +42,8 @@ pub struct Schedule {
     pub coalesce: bool,
     /// Also start once for each macOS GUI login, unless a due minute does.
     pub run_at_login: bool,
+    /// Admit and dispatch only with evidence of a full macOS wake.
+    pub wait_for_full_wake: bool,
     pub calendar: Calendar,
 }
 

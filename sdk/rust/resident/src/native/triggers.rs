@@ -33,6 +33,8 @@ pub struct DeclaredSchedule {
     time_zone: Option<String>,
     #[serde(default, deserialize_with = "present")]
     run_at_login: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    wait_for_full_wake: Option<bool>,
     workflow: String,
     input: Value,
     missed: String,
@@ -66,6 +68,11 @@ impl DeclaredSchedule {
             "runAtLogin must be true, and needs overlap coalesce"
         );
         ensure!(self.missed == "latest", "missed must be latest");
+        ensure!(
+            self.wait_for_full_wake
+                .is_none_or(|enabled| enabled && self.overlap == Overlap::Coalesce),
+            "waitForFullWake must be true, and needs overlap coalesce"
+        );
         ensure!(
             encode(&self.input).is_some_and(|bytes| bytes.len() <= MAX_SCHEDULE_INPUT),
             "the input exceeds {MAX_SCHEDULE_INPUT} bytes"
@@ -168,6 +175,7 @@ pub fn bind_schedules(
             input: schedule.input.clone(),
             coalesce: schedule.overlap == Overlap::Coalesce,
             run_at_login: schedule.run_at_login.is_some(),
+            wait_for_full_wake: schedule.wait_for_full_wake.is_some(),
             calendar: schedule.calendar()?,
         })
     });
@@ -202,7 +210,19 @@ mod tests {
         definition["waitForFullWake"] = json!(true);
         parse(&definition)?;
         assert_ne!(ids::schedule_policy(&definition), default_policy);
-        for invalid in [Value::Null, json!("true"), json!(1)] {
+        // Same vectors as the JavaScript schedule codec, including omission.
+        assert_eq!(
+            default_policy,
+            "wap1__nAr6CE6rUeZzM3D8efB-IbKGAZFW8dmMt_NvawbVA4"
+        );
+        assert_eq!(
+            ids::schedule_policy(&definition),
+            "wap1_7cqwveKbvqOCzJ1YI2pnJVtEYWznDd6w5WmGYUzIWsk"
+        );
+        definition["overlap"] = json!("allow");
+        assert!(parse(&definition).is_err());
+        definition["overlap"] = json!("coalesce");
+        for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
             definition["waitForFullWake"] = invalid;
             assert!(parse(&definition).is_err());
         }

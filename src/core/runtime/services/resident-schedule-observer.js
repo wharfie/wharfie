@@ -271,6 +271,9 @@ function normalizeScheduleBindings(value) {
       binding.scheduleDefinition,
       `${label}.scheduleDefinition`,
     );
+    if (scheduleDefinition.waitForFullWake) {
+      throw new TypeError('waitForFullWake requires the Rust resident.');
+    }
     const workflowPlanPayload = normalizeWorkflowPlanPayload(
       binding.workflowPlanPayload,
       `${label}.workflowPlanPayload`,
