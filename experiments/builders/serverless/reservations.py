@@ -17,7 +17,7 @@ def unique(pairs):
 class Reservations:
     """One private controller database for an operator's fixed project and budget."""
 
-    def __init__(self, path, destination, slots, allowance, quantum, minimum, rate):
+    def __init__(self, path, destination, slots, allowance, quantum, minimum, rate, *, scope=None):
         if not re.fullmatch(r'[0-9]{12}/[a-z]{2}-[a-z-]+-[0-9]+', destination):
             raise ValueError('expected account/region')
         if not all(type(n) is int and 0 < n < 2**63 for n in
@@ -30,7 +30,8 @@ class Reservations:
         self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
             submission TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL,
             micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
-        config = json.dumps([destination, slots, allowance, quantum, minimum, rate])
+        limits = [destination, slots, allowance, quantum, minimum, rate]
+        config = json.dumps(limits if scope is None else limits + [scope], sort_keys=True)
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO policy VALUES(1,?)', (config,))
             if self.db.execute('SELECT config FROM policy').fetchone()[0] != config:
@@ -41,6 +42,10 @@ class Reservations:
     def inspect(self, submission):
         row = self.db.execute('SELECT * FROM jobs WHERE submission=?', (submission,)).fetchone()
         return dict(row) if row else None
+
+    def charge(self, seconds):
+        units = (max(seconds, self.minimum) + self.quantum - 1) // self.quantum
+        return units * self.quantum * self.rate
 
     def submit(self, submission, request, start):
         """Commit a single launch right before the call. Never repeat even on timeout."""
@@ -58,8 +63,7 @@ class Reservations:
                 or profile['micros_per_second'] != self.rate
                 or type(seconds) is not int or not 1 <= seconds <= 900):
             raise ValueError('incompatible placement or budget')
-        units = (max(seconds, self.minimum) + self.quantum - 1) // self.quantum
-        charge = units * self.quantum * self.rate
+        charge = self.charge(seconds)
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             prior = self.inspect(submission)
