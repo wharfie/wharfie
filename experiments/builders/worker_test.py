@@ -138,7 +138,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.reserve()['releases'], 1)
 
     def test_bad_image_target_and_lock_are_separate_preflight_failures(self):
-        for status, reason in [(78, 'unsupported-toolchain'), (66, 'unavailable-input')]:
+        for status, reason in [(78, 'unsupported-toolchain'), (66, 'unavailable-input'),
+                               (124, 'timeout'), (125, 'worker-error')]:
             with patch('worker.subprocess.run', return_value=Mock(returncode=status)), \
                     self.assertRaisesRegex(ValueError, reason):
                 qualify(PROFILE['image'])
@@ -337,6 +338,36 @@ class WorkerTests(unittest.TestCase):
         proof = Evidence(self.reserve(), self.plan['manifest'], print)
         proof.observe(b'{"reason":"build-finished","success":true}')
         self.assertEqual(proof.result(0), 'worker-error')
+
+    def test_only_current_target_output_can_certify_success(self):
+        target = dict(kind=['bin'], crate_types=['bin'], name='count-words',
+                      src_path='/source/src/main.rs')
+        output = f'/work/target/{TARGET}/debug/'
+        event = dict(reason='compiler-artifact', target=target, features=['resident'],
+                     fresh=False, filenames=[output + 'deps/libcount_words-123.rmeta'])
+        for change in [dict(fresh=True), dict(features=[]),
+                       dict(filenames=[output + '../release/other.rmeta'])]:
+            proof = Evidence(self.reserve(), self.plan['manifest'], print)
+            with self.assertRaisesRegex(ValueError, 'wrong output'):
+                proof.observe(json.dumps(event | change))
+        proof = Evidence(self.reserve(), self.plan['manifest'], print)
+        proof.observe(json.dumps(event))
+        proof.observe(b'{"reason":"build-finished","success":true}')
+        self.assertEqual(proof.result(0), 'success')
+        self.assertEqual(proof.result(101), 'worker-error')
+
+    def test_target_failure_without_primary_source_evidence_is_not_a_compile_error(self):
+        target = dict(kind=['bin'], name='count-words', src_path='/source/src/main.rs')
+        for spans in [[], [dict(file_name='/work/tmp/out', is_primary=True)],
+                      [dict(file_name='src/main.rs', is_primary=False)]]:
+            emitted = []
+            proof = Evidence(self.reserve(), self.plan['manifest'], emitted.append)
+            proof.observe(json.dumps(dict(
+                reason='compiler-message', target=target,
+                message=dict(level='error', message='failed to write metadata', spans=spans))))
+            proof.observe(b'{"reason":"build-finished","success":false}')
+            self.assertEqual(proof.result(101), 'worker-error')
+            self.assertEqual(emitted, [])
 
     def test_incomplete_or_overlong_output_cannot_certify_a_check(self):
         process = Mock()

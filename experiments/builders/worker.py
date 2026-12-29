@@ -22,6 +22,7 @@ CHECK = 'count-words/resident-check-v1'
 MIB = 1024 * 1024
 OUTCOMES = {'success', 'compile-error', 'unavailable-input', 'stale-lock',
             'unsupported-toolchain', 'output-limit', 'timeout', 'worker-error'}
+EXIT_FAILURES = {124: 'timeout', 78: 'unsupported-toolchain', 66: 'unavailable-input'}
 
 
 def sha(data):
@@ -218,10 +219,11 @@ class Evidence:
         self.emit = emit
         self.finished = None
         self.artifact = False
-        self.errors = 0
+        self.failed = False
+        self.mapped = 0
 
     def observe(self, line):
-        event = json.loads(line)
+        event = json.loads(line, object_pairs_hook=unique)
         require(self.finished is None, 'output after finish')
         unit = event.get('target', {})
         binary = (unit.get('kind') == ['bin'] and unit.get('name') == 'count-words'
@@ -232,19 +234,24 @@ class Evidence:
         elif binary and event['reason'] == 'compiler-artifact':
             require(not self.artifact and unit.get('crate_types') == ['bin']
                     and event['features'] == ['resident'] and event['fresh'] is False
-                    and any(f.startswith(f'/work/target/{TARGET}/debug/')
+                    and any(f.startswith(f'/work/target/{TARGET}/debug/') and '..' not in Path(f).parts
                             for f in event['filenames']), 'wrong output')
             self.artifact = True
-        elif (event['reason'] == 'compiler-message'
-              and unit.get('src_path', '').removeprefix('/source/') in self.paths):
-            # Cargo also checks a recorded src/lib.rs as a dependency of the binary.
+        elif event['reason'] == 'compiler-message':
             message = event['message']
             if message['level'] != 'error':
                 return
-            self.errors += 1
+            self.failed = True
+            # A failure writing metadata, for example, can name the selected
+            # target without pointing to any error in the recorded source.
+            library = (unit.get('kind') == ['lib'] and unit.get('name') == 'count_words'
+                       and unit.get('src_path') == '/source/src/lib.rs' and 'src/lib.rs' in self.paths)
+            if not (binary or library) or self.mapped >= 24:
+                return
             for span in message['spans']:
                 name = span['file_name'].removeprefix('/source/')
-                if span['is_primary'] and name in self.paths and self.errors <= 24:
+                if span['is_primary'] is True and name in self.paths:
+                    self.mapped += 1
                     self.emit({k: self.record[k] for k in ('submission', 'digest', 'attempt')} |
                               {'sourceDigest': self.source_digest, 'path': name,
                                'line': span['line_start'], 'column': span['column_start'],
@@ -253,12 +260,11 @@ class Evidence:
                     break
 
     def result(self, status):
-        if status == 0 and self.finished is True and self.artifact and not self.errors:
+        if status == 0 and self.finished is True and self.artifact and not self.failed:
             return 'success'
-        if status == 101 and self.finished is False and self.errors and not self.artifact:
+        if status == 101 and self.finished is False and self.mapped and not self.artifact:
             return 'compile-error'
-        return {124: 'timeout', 78: 'unsupported-toolchain', 66: 'unavailable-input'}.get(
-            status, 'worker-error')
+        return EXIT_FAILURES.get(status, 'worker-error')
 
 
 # No caller-supplied shell code. The image contains only the native toolchain
@@ -282,8 +288,7 @@ def qualify(image):
                              '--user=65534:65534', '--workdir=/', '--entrypoint=/usr/bin/timeout',
                              'sha256:' + image, '-k', '2s', '15s', '/bin/sh', '-c', check],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
-    require(result.returncode != 66, 'unavailable-input')
-    require(result.returncode == 0, 'unsupported-toolchain')
+    require(result.returncode == 0, EXIT_FAILURES.get(result.returncode, 'worker-error'))
     return image
 
 
