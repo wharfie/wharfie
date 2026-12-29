@@ -74,6 +74,8 @@ pub(crate) struct Service<'a> {
     next: Option<Delivery>,
     /// Every schedule has decided every minute up to this one.
     decided: Option<u64>,
+    /// Write diagnostics only on changes, never on each poll.
+    last_wake: Option<Wake>,
     bound: bool,
     look: Instant,
     paused: bool,
@@ -128,6 +130,7 @@ impl<'a> Service<'a> {
             listener: None,
             next: None,
             decided: None,
+            last_wake: None,
             bound: false,
             look: Instant::now(),
             paused: false,
@@ -283,17 +286,27 @@ impl<'a> Service<'a> {
             }
         }
         let through = minute(now);
+        let wake = self
+            .schedules
+            .iter()
+            .any(|s| s.wait_for_full_wake)
+            .then(db.3.wake);
+        if wake != self.last_wake {
+            if let Some(state @ (Wake::Maintenance | Wake::Unknown)) = wake {
+                db.record_closed_gate(epoch, now, state)?;
+            }
+            self.last_wake = wake;
+        }
         let decided = self.decided.is_some_and(|minute| minute >= through);
         if self.schedules.is_empty() || (decided && self.waiting.is_empty()) {
             return Ok(());
         }
         let mut decided = true;
         let mut observations = Vec::new();
-        let mut wake = None;
         // Search outside of the write transaction. Only the owner of the store
         // moves a cursor, and `observe` checks that it is still where it was.
         for schedule in &self.schedules {
-            if schedule.wait_for_full_wake && *wake.get_or_insert_with(db.3.wake) != Wake::Full {
+            if schedule.wait_for_full_wake && wake != Some(Wake::Full) {
                 // Neither consume a login nor advance the horizon. The normal
                 // one-second look will reconsider even within this minute.
                 decided = false;

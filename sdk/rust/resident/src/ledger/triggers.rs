@@ -381,7 +381,7 @@ impl Ledger {
             }
             handoff::bind(&tx, revision, schedules)?;
         } else {
-            wake::bind(&tx, schedules)?;
+            wake::bind(&tx, revision, schedules)?;
         }
         tx.commit()?;
         Ok(Bind::Bound)

@@ -241,7 +241,7 @@ impl Ledger {
         &mut self,
         epoch: i64,
         capacity: bool,
-        clock: impl FnOnce() -> Result<u64>,
+        clock: impl Fn() -> Result<u64>,
     ) -> Result<Work> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let mode: String = tx
@@ -285,6 +285,9 @@ impl Ledger {
                     session.run.request.revision_id == self.1.revision_id,
                     "nonterminal run belongs to a different application revision"
                 );
+                // The timer check can predate a wake or a long replay.
+                // Charge only from the claim, after the power check.
+                let now = clock()?;
                 append(&tx, &mut session.run, started(&tx)?, now)?;
                 let frame = session.run.start_frame()?;
                 publish(&tx, &mut session.run, now)?;

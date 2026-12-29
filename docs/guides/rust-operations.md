@@ -189,9 +189,12 @@ and normal recovery rules. The worker neither holds the Mac awake nor
 repeats a write because it observed sleep.
 
 For opted-in schedules `wharfie trigger-status` shows `waitForFullWake`
-and `wakeGate`. Its `state` is a **live sample on the inspecting host**,
-not a history or a claim that work is due. `blockedReason` is
+and `wakeGate`. Its `state` is a **live sample on the inspecting host**.
+`blockedReason` is
 `maintenance-wake`, `wake-state-unavailable`, or `null` for `full`.
+`lastClosed` retains the most recent transition the worker observed to a
+closed gate for this definition (`reason`, `epoch`, `atUnixMs`), or `null`.
+It can explain a delay after you open the lid. It doesn't imply a slot was due.
 Use `horizon` and `latest` to see progress. The worker checks again on its
 regular turns; it doesn't request a wake.
 

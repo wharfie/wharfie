@@ -4,8 +4,14 @@ use crate::power::{Sleep, Wake};
 const LIMIT: u64 = 5 * MINUTE;
 
 fn calendar(login: bool, ordinary: bool) -> Result<Application> {
+    calendar_with_policy(login, ordinary, true)
+}
+
+fn calendar_with_policy(login: bool, ordinary: bool, wait: bool) -> Result<Application> {
     let mut gated = schedule("* * * * *", "write", "coalesce");
-    gated["waitForFullWake"] = json!(true);
+    if wait {
+        gated["waitForFullWake"] = json!(true);
+    }
     if login {
         gated["runAtLogin"] = json!(true);
     }
@@ -73,6 +79,7 @@ fn maintenance_then_sleep_then_full_wake_consumes_one_login_and_latest_minute() 
     let marker = root.path().join("marker");
     let app = calendar(true, false)?;
     let mut worker = start(root.path(), &app, START, || Wake::Maintenance)?;
+    let changes = worker.db.0.total_changes();
     for now in [START + MINUTE, START + MINUTE + 45_000] {
         worker.at(now)?;
         assert!(!worker.db.has_ready_work(worker.epoch)?);
@@ -81,6 +88,7 @@ fn maintenance_then_sleep_then_full_wake_consumes_one_login_and_latest_minute() 
     let status = &worker.db.trigger_status()?["schedules"][0];
     assert_eq!(status["horizon"], START);
     assert_eq!(status["wakeGate"]["blockedReason"], "maintenance-wake");
+    assert_eq!(worker.db.0.total_changes(), changes);
     assert_eq!(runs(&worker.db)?, 0);
     assert!(logins(&worker.db)?.is_empty());
     drop(worker);
@@ -97,6 +105,15 @@ fn maintenance_then_sleep_then_full_wake_consumes_one_login_and_latest_minute() 
     assert!(!marker.exists());
     worker.db.3.wake = || Wake::Full;
     worker.at(now)?;
+    let gate = &worker.db.trigger_status()?["schedules"][0]["wakeGate"];
+    assert_eq!(gate["state"], "full");
+    assert!(gate["blockedReason"].is_null());
+    assert_eq!(
+        gate["lastClosed"],
+        json!({
+            "epoch": worker.epoch, "atUnixMs": now, "reason": "wake-state-unavailable"
+        })
+    );
     assert_eq!(worker.started("gated")?, [(now, 8)]);
     assert_eq!(logins(&worker.db)?, [catch_up(now)]);
     assert!(worker.db.has_ready_work(worker.epoch)?);
@@ -111,8 +128,47 @@ fn maintenance_then_sleep_then_full_wake_consumes_one_login_and_latest_minute() 
     )?;
     drop(worker);
     let mut worker = start(root.path(), &app, now + 2, || Wake::Full)?;
+    assert_eq!(
+        worker.db.trigger_status()?["schedules"][0]["wakeGate"],
+        *gate
+    );
     assert_eq!(runs(&worker.db)?, 1);
     assert!(dispatch(&mut worker, &marker, now + 2)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn changing_wake_policy_requires_reset_and_status_follows_the_selected_revision() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = calendar(false, false)?;
+    let worker = start(root.path(), &app, START, || Wake::Maintenance)?;
+    let mut db = worker.stop()?;
+    db.pause_admission(0)?;
+    let next = Identity {
+        app_id: "effects".into(),
+        revision_id: "next".into(),
+    };
+    let mut candidate = Ledger::open_with_identity(root.path(), false, next, false)?;
+    let schedules = app.0.triggers("next")?.schedules;
+    let report = candidate.trigger_status()?;
+    assert_eq!(
+        report["schedules"][0]["wakeGate"]["lastClosed"]["reason"],
+        "maintenance-wake"
+    );
+    assert!(handoff::review(&candidate.0, "effects", "revision", &schedules)?.is_empty());
+    let ordinary = calendar_with_policy(false, false, false)?;
+    let changed = ordinary.0.triggers("next")?.schedules;
+    assert!(
+        candidate
+            .handoff_revision("revision", 1, &changed, &[])
+            .is_err()
+    );
+    candidate.handoff_revision("revision", 1, &changed, &["gated".into()])?;
+    assert!(
+        candidate.trigger_status()?["schedules"][0]
+            .get("wakeGate")
+            .is_none()
+    );
     Ok(())
 }
 
