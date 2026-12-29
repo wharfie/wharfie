@@ -255,6 +255,31 @@ class DiagnosticIsolationTests(unittest.TestCase):
             operator.teardown()
         operator.delete_controller.assert_called_once_with(allowed_guest_ids=None)
 
+    def test_guest_maintenance_reaches_the_collected_review_directory(self):
+        label = 'rehearsal-aws'
+        run_dir = supervisor.safe_relative_run(label)
+        run_dir.mkdir(parents=True)
+        files = absence_files('aws')
+        for name, value in files.items():
+            supervisor.atomic_json(run_dir / name, value)
+        supervisor.atomic_json(run_dir / 'soak-progress.json', {'complete': True})
+        # The runner writes indented JSON; the exact bytes must survive.
+        receipt = (json.dumps({'kind': 'wharfie.live-deployment.guest-maintenance',
+                               'runId': 'fixture-run', 'status': 'unavailable',
+                               'reason': 'command-failed'}, indent=2) + '\n').encode()
+        (run_dir / 'guest-maintenance.json').write_bytes(receipt)
+        self.assertEqual(self.campaign.run_one(label)['status'], 'passed')
+        operator = self.refused_soak()
+        operator.ownership = {'guestDeploymentIds': [files['run.json']['deploymentInstanceId']],
+                              'pendingGuestDeploymentIds': []}
+        with contextlib.redirect_stdout(io.StringIO()):
+            operator.collect()
+        collected = self.root / 'collected' / label / 'guest-maintenance.json'
+        self.assertEqual(collected.read_bytes(), receipt)
+        self.assertIn((label, 'guest-maintenance.json', hashlib.sha256(receipt).hexdigest()),
+                      [(entry['label'], entry['name'], entry['sha256'])
+                       for entry in ops.read_json(self.root / 'collection.json')['files']])
+
     def test_any_local_approval_entry_contradicts_a_prelaunch_refusal(self):
         operator = self.refused_soak()
         with contextlib.redirect_stdout(io.StringIO()):
