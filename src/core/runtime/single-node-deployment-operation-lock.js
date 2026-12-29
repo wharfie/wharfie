@@ -7,15 +7,40 @@ const LOCK_HOST = '127.0.0.1';
 const PORT_COUNT = 16_384;
 const LOCK_DOMAIN = 'wharfie:single-node-deployment-operation-lock';
 
+/**
+ * Read-only command that lists the local holder of a lock endpoint. Match the
+ * port without an address or listening-state filter: a wildcard listener or an
+ * outgoing connection can also hold it.
+ * @param {number|string} address - TCP port or Linux abstract address.
+ * @returns {string} - Command for the current platform.
+ */
+function holderCommand(address) {
+  if (typeof address === 'string') {
+    return `sudo ss -xap | grep -F '@${address.slice(1)}'`;
+  }
+  if (process.platform === 'linux') {
+    return `sudo ss -tanp 'sport = :${address}'`;
+  }
+  if (process.platform === 'win32') {
+    return `netstat -ano | findstr ":${address}"`;
+  }
+  return `sudo lsof -nP -iTCP:${address}`;
+}
+
 /** EADDRINUSE establishes contention, not the identity of the owner. */
 export class SingleNodeDeploymentOperationBusyError extends Error {
-  /** @param {number|string} [address] - TCP port or Linux abstract address. */
-  constructor(address) {
-    const endpoint = address === undefined ? '' : ` ${LOCK_HOST}:${address}`;
-    super(
+  /**
+   * @param {number|string} address - TCP port or Linux abstract address.
+   * @param {'v1'|'v2'} version - Lock generation that could not be bound.
+   */
+  constructor(address, version) {
+    const generation = version === 'v1' ? 'legacy (v1)' : 'current (v2)';
+    const endpoint =
       typeof address === 'string'
-        ? `The deployment lock socket @${address.slice(1)} is in use. Check which process is using this Linux abstract socket and retry when it is free.`
-        : `The deployment lock port${endpoint} is in use. Check which process is using this TCP port and retry when it is free.`,
+        ? `socket @${address.slice(1)}`
+        : `port ${LOCK_HOST}:${address}`;
+    super(
+      `The ${generation} deployment lock ${endpoint} is in use. Wharfie cannot tell which process holds it. To find out, run: ${holderCommand(address)}\nRetry when the address is free.`,
     );
     this.name = 'SingleNodeDeploymentOperationBusyError';
     this.code = 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY';
@@ -105,17 +130,11 @@ export async function acquireSingleNodeDeploymentOperationLock(
     );
   }
   const createServer = dependencies.createServer ?? net.createServer;
-  const current = await bindLock(
-    lockEndpoint(deploymentInstanceId, 'v2'),
-    createServer,
-  );
+  const current = await bindLock(deploymentInstanceId, 'v2', createServer);
   /** @type {net.Server} */
   let legacy;
   try {
-    legacy = await bindLock(
-      lockEndpoint(deploymentInstanceId, 'v1'),
-      createServer,
-    );
+    legacy = await bindLock(deploymentInstanceId, 'v1', createServer);
   } catch (error) {
     await closeServer(current).catch(() => undefined);
     throw error;
@@ -138,11 +157,13 @@ export async function acquireSingleNodeDeploymentOperationLock(
 }
 
 /**
- * @param {ReturnType<typeof lockEndpoint>} endpoint - Fixed lock address.
+ * @param {string} deploymentInstanceId - Canonical instance identity.
+ * @param {'v1'|'v2'} version - Lock generation to bind.
  * @param {typeof net.createServer} createServer - Server factory.
  * @returns {Promise<net.Server>} - Owned, listening server.
  */
-async function bindLock(endpoint, createServer) {
+async function bindLock(deploymentInstanceId, version, createServer) {
+  const endpoint = lockEndpoint(deploymentInstanceId, version);
   const server = createServer((socket) => socket.destroy());
   if (
     !server ||
@@ -191,6 +212,7 @@ async function bindLock(endpoint, createServer) {
     ) {
       throw new SingleNodeDeploymentOperationBusyError(
         'path' in endpoint ? endpoint.path : endpoint.port,
+        version,
       );
     }
     throw error;

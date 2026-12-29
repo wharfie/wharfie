@@ -181,7 +181,9 @@ describe('single-node deployment operation lock', () => {
         ).rejects.toMatchObject({
           name: 'SingleNodeDeploymentOperationBusyError',
           code: 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY',
-          message: `The deployment lock port 127.0.0.1:${port} is in use. Check which process is using this TCP port and retry when it is free.`,
+          message: expect.stringContaining(
+            `The legacy (v1) deployment lock port 127.0.0.1:${port} is in use.`,
+          ),
         });
         expect(connected).not.toHaveBeenCalled();
         // A failed bridge acquisition must have released v2. Its successor
@@ -190,6 +192,58 @@ describe('single-node deployment operation lock', () => {
       } finally {
         if (successor.listening) await successor[Symbol.asyncDispose]();
         await server[Symbol.asyncDispose]();
+      }
+    },
+  );
+
+  it.each([
+    [
+      'linux',
+      'socket @wharfie-lock-E2NOv2Ar-1ZPpTpbRYj-hA5eeAI1YF0h-SOC6g-Avr8',
+      "sudo ss -xap | grep -F '@wharfie-lock-E2NOv2Ar-1ZPpTpbRYj-hA5eeAI1YF0h-SOC6g-Avr8'",
+      "sudo ss -tanp 'sport = :49629'",
+    ],
+    [
+      'darwin',
+      'port 127.0.0.1:21347',
+      'sudo lsof -nP -iTCP:21347',
+      'sudo lsof -nP -iTCP:49629',
+    ],
+    [
+      'win32',
+      'port 127.0.0.1:21347',
+      'netstat -ano | findstr ":21347"',
+      'netstat -ano | findstr ":49629"',
+    ],
+  ])(
+    'names the busy lock generation and a local holder lookup on %s',
+    async (platform, current, currentCommand, legacyCommand) => {
+      const id = 'wsnd1_gZbNBhSYokWF5Lltr21MMgfjMMVF9DcxB3_Kk7ismc8';
+      const original = process.platform;
+      Object.defineProperty(process, 'platform', { value: platform });
+      try {
+        for (const [endpoint, lock, command] of /** @type {const} */ ([
+          [
+            currentEndpoint(id),
+            `current (v2) deployment lock ${current}`,
+            currentCommand,
+          ],
+          [
+            legacyEndpoint(id),
+            'legacy (v1) deployment lock port 127.0.0.1:49629',
+            legacyCommand,
+          ],
+        ])) {
+          const createServer = makeServerFactory();
+          await listen(createServer(), endpoint);
+          await expect(
+            acquireSingleNodeDeploymentOperationLock(id, { createServer }),
+          ).rejects.toMatchObject({
+            message: `The ${lock} is in use. Wharfie cannot tell which process holds it. To find out, run: ${command}\nRetry when the address is free.`,
+          });
+        }
+      } finally {
+        Object.defineProperty(process, 'platform', { value: original });
       }
     },
   );
@@ -218,8 +272,8 @@ describe('single-node deployment operation lock', () => {
           code: 'WHARFIE_SINGLE_NODE_DEPLOYMENT_OPERATION_BUSY',
           message: expect.stringContaining(
             endpoint.path
-              ? `@${endpoint.path.slice(1)}`
-              : `127.0.0.1:${endpoint.port}`,
+              ? `The current (v2) deployment lock socket @${endpoint.path.slice(1)} is in use.`
+              : `The current (v2) deployment lock port 127.0.0.1:${endpoint.port} is in use.`,
           ),
         });
         expect(connected).not.toHaveBeenCalled();
