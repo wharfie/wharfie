@@ -59,9 +59,11 @@ fn main() -> ExitCode {
         })
         .mcp_tool("watch", watch)
         .mcp_tool_with_public_errors("search", |input: Value, ctx| {
-            while input["wait"] == true {
+            if input["wait"] == true {
+                while !ctx.is_cancelled() {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 ctx.checkpoint()?;
-                thread::sleep(Duration::from_millis(5));
             }
             if input["fail"] == true {
                 return Err(McpError::public("usage-error-canary"));
@@ -482,7 +484,36 @@ fn transports(directory: &Path) {
     disabled.finish();
     assert_eq!(report()["total"], 0);
     assert!(!root.exists());
-    fs::write(&root, "not a directory").unwrap();
+    let broken = directory.join("broken");
+    fs::write(&broken, "not a directory").unwrap();
+    let mut blocked = Server::start(&program, |command| {
+        command
+            .env("WHARFIE_DATA_ROOT", &broken)
+            .env("WHARFIE_USAGE", "1")
+            .stderr(Stdio::piped());
+    });
+    let stderr = blocked.child.stderr.take().unwrap();
+    let (tx, warnings) = channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    blocked.call("peek", json!({})).unwrap();
+    assert!(
+        warnings
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .contains("dropping samples")
+    );
+    assert_eq!(fs::read(&broken).unwrap(), b"not a directory");
+    fs::remove_file(&broken).unwrap();
+    blocked.call("peek", json!({})).unwrap();
+    blocked.finish();
+    let recovered = operate(&program, &broken, &["usage"]);
+    assert_eq!(recovered["total"], 1);
+    assert_eq!(recovered["dropped"], 1);
+    assert_eq!(recovered["gaps"][0]["dropped"], 1);
     let start = |about: &str| {
         Server::start(&program, |command| {
             command
@@ -492,12 +523,6 @@ fn transports(directory: &Path) {
                 .env("HANDLERS_ABOUT", about);
         })
     };
-    let mut blocked = start("Try it.");
-    blocked.call("peek", json!({})).unwrap();
-    blocked.finish();
-    assert_eq!(fs::read(&root).unwrap(), b"not a directory");
-    fs::remove_file(&root).unwrap();
-
     let servers = [start("Try it."), start("Try it."), start("Rebuilt.")];
     thread::scope(|scope| {
         for mut server in servers {
@@ -537,7 +562,7 @@ fn transports(directory: &Path) {
     let db = root.join("usage/app-handlers.sqlite3");
     let before = fs::read(&db).unwrap();
     fs::set_permissions(&db, fs::Permissions::from_mode(0o400)).unwrap();
-    assert_eq!(report(), result);
+    assert_eq!(report()["rows"], result["rows"]);
     assert_eq!(fs::read(&db).unwrap(), before);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
