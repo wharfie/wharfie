@@ -34,7 +34,7 @@ class Host:
         require(self.plan['profile'] == self.profile, 'profile changed')
 
     def verify(self, pin, cap, op):
-        preflight(self.placement[5:], self.plan, pin, cap, control=op in ('inspect', 'cancel'))
+        preflight(self.placement[5:], self.plan, pin, cap, control=op != 'submit')
         policy = dict(placement=self.placement, profile=self.profile,
                       slots=self.config['slots'], builds=self.config['builds'], seed=self.config.get('seed'))
         expected = capabilities(policy, cap['state'])

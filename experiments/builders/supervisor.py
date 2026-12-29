@@ -36,17 +36,19 @@ class Supervisor:
             require(path.is_file() and path.stat().st_size > 0, 'missing service ledger')
         self.ledger = Ledger(path, config['slots'])
         self.db = self.ledger.db
+        # Per connection: every process that discards source or output must erase it.
+        self.db.execute('PRAGMA secure_delete=ON')
         if not initialize:
             stored = self.db.execute('SELECT config FROM service').fetchone()
             require(stored and stored[0] == encode(config), 'wrong service policy')
             return
         self.db.executescript('''
-            PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS service (
-              id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL);
+              id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL,
+              engine TEXT);
             CREATE TABLE IF NOT EXISTS payloads (
               attempt TEXT PRIMARY KEY, packet BLOB, container TEXT, artifact BLOB,
-              receipt BLOB, expires INTEGER);
+              receipt BLOB, expires INTEGER, engine TEXT);
             CREATE TABLE IF NOT EXISTS diagnostics (attempt TEXT, event BLOB);
             CREATE TRIGGER IF NOT EXISTS discard AFTER UPDATE OF releases ON jobs
               WHEN NEW.releases=1 BEGIN
@@ -54,7 +56,7 @@ class Supervisor:
             END;
         ''')
         with self.ledger.write():
-            self.db.execute('INSERT INTO service VALUES(1,?,0)', (encode(config),))
+            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(config),))
 
     def status(self):
         state, last = self.db.execute('SELECT state,heartbeat FROM policy,service').fetchone()
@@ -107,7 +109,8 @@ class Supervisor:
         job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
 
         def created(container):
-            self.db.execute('UPDATE payloads SET container=? WHERE attempt=?', (container, attempt))
+            self.db.execute('''UPDATE payloads SET container=?,engine=(SELECT engine FROM service)
+                               WHERE attempt=?''', (container, attempt))
 
         def emit(event):
             self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
@@ -125,16 +128,29 @@ class Supervisor:
                    packet=packet, workspace=self.root, created=created,
                    publish=publish if plan['recipe'] == BUILD else None)
 
-    def recover(self):
+    def remove(self, container, same_engine):
+        try:
+            removed = subprocess.check_output(['docker', 'rm', '-f', container],
+                                              text=True, timeout=30).strip()
+        except subprocess.CalledProcessError:
+            removed = ''
+        if removed != container:
+            # A crash can lose the reply to a removal that worked. IDs are never
+            # reused, so absence of this exact ID on its own engine proves the stop.
+            require(same_engine and subprocess.check_output(
+                ['docker', 'ps', '-aq', '--no-trunc', '--filter', 'id=' + container],
+                text=True, timeout=30).strip() == '', 'unconfirmed removal')
+
+    def recover(self, engine=None):
         # Exclusive daemon lock acquired; no old supervisor may still start a container.
-        for key, attempt, container in self.db.execute('''SELECT submission,attempt,container
+        for key, attempt, container, origin in self.db.execute('''
+                SELECT submission,attempt,container,engine
                 FROM jobs JOIN payloads USING(attempt) WHERE state IN ('claimed','stopping')''').fetchall():
             if not container:
                 continue  # lost create reply: never infer a stop from a name lookup
             try:
-                removed = subprocess.check_output(['docker', 'rm', '-f', container],
-                                                  text=True, timeout=30).strip()
-                require(removed == container, 'unconfirmed removal')
+                require(origin == engine, 'wrong Docker engine')
+                self.remove(container, bool(engine) and engine == origin)
                 for path in self.root.glob('source-' + attempt + '-*'):
                     shutil.rmtree(path)
                 self.ledger.settle(key, attempt, 'worker-error', stopped=True)
@@ -158,8 +174,11 @@ class Supervisor:
                 and os.getuid() != 0, 'need unprivileged Linux x64')
         lock = (self.root / 'daemon.lock').open('a')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.recover()
+        engine = subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
+                                         text=True, timeout=30).strip()
+        self.recover(engine)
         qualify(self.profile['image'], self.config.get('seed'))
+        self.db.execute('UPDATE service SET engine=?', (engine,))
         active = {}
 
         def launch(attempt):

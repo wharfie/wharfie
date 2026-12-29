@@ -158,6 +158,66 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(svc.ledger.inspect('Job')['state'], 'cancelled')
         self.assertEqual(svc.ledger.inspect('Job')['releases'], 1)
 
+    def test_lost_removal_reply_is_resolved_only_on_the_original_engine(self):
+        host = self.record()
+
+        class Stop(Exception):
+            pass
+
+        def serve(engine, listed='', status=0):
+            def docker(command, **_):
+                if command[1] == 'info':
+                    return engine + '\n'
+                if command[1] == 'rm':
+                    if status:
+                        raise subprocess.CalledProcessError(status, command)
+                    return ''  # current CLI: a missing ID is not an error for rm -f
+                self.assertEqual(command, ['docker', 'ps', '-aq', '--no-trunc', '--filter',
+                                           'id=' + 'd' * 64])
+                return listed
+
+            svc = Supervisor(self.server)
+            try:
+                with patch('supervisor.platform.system', return_value='Linux'), \
+                        patch('supervisor.platform.machine', return_value='x86_64'), \
+                        patch('supervisor.qualify'), patch('supervisor.time.sleep', side_effect=Stop), \
+                        patch('supervisor.subprocess.check_output', side_effect=docker), \
+                        self.assertRaises(Stop):
+                    svc.serve()
+                row = svc.ledger.inspect('Job')
+                return row and (row['state'], row['outcome'], row['releases'])
+            finally:
+                svc.db.close()
+
+        self.assertIsNone(serve('original'))
+        row = self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
+        with patch('worker.subprocess.check_output', return_value='d' * 64), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'), \
+                patch('worker.Ledger.settle', side_effect=OSError('crash after removal')), \
+                self.assertRaisesRegex(OSError, 'crash after removal'):
+            self.service.execute(row['attempt'])
+        held = ('claimed', None, 0)
+        self.assertEqual(serve('other'), held)
+        self.assertEqual(serve('other'), held)  # a later engine must not adopt the old attempt
+        self.assertEqual(serve(''), held)
+        self.assertEqual(serve('original', listed='d' * 64), held)
+        self.assertEqual(serve('original', status=1), ('complete', 'worker-error', 1))
+
+    def test_discarded_source_is_erased_by_every_process(self):
+        # Large, incompressible text spans overflow pages, unlike the small fixture.
+        text = '// ' + ''.join(sha(str(i).encode()) for i in range(4096)) + '\n'
+        with (self.app / 'src/main.rs').open('a') as stream:
+            stream.write(text)
+        host = self.record()
+        data = pack(host.job, host.receipt, host.profile, host.placement)
+        self.service.admit(data)
+        database = self.server / 'jobs.sqlite'
+        samples = [data[i:i + 64] for i in range(len(data) // 4, len(data) // 2, 8192)]
+        self.assertTrue(any(s in database.read_bytes() for s in samples))
+        with patch('remote.subprocess.Popen', side_effect=self.channel):
+            self.assertEqual(host.request('cancel')['state'], 'cancelled')
+        self.assertFalse(any(s in database.read_bytes() for s in samples))
+
     def link(self, cancel=False):
         host = self.record(recipe='build')
         row = self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
@@ -199,6 +259,25 @@ class Dispatch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no live executable'):
                 host.download(self.root / 'expired')
             self.assertEqual(host.request('inspect')['outcome'], 'success')
+
+    def test_finished_link_survives_drain_and_restart_but_not_revocation(self):
+        host, binary = self.link()
+        with patch('remote.subprocess.Popen', side_effect=self.channel):
+            self.service.db.execute('UPDATE service SET heartbeat=0')
+            self.assertEqual(self.service.status()['state'], 'offline')
+            host.download(self.root / 'offline')
+            self.service.ledger.retire()
+            host.download(self.root / 'draining')
+            self.assertEqual((self.root / 'draining').read_bytes(), binary)
+            with self.assertRaisesRegex(ValueError, 'ineligible'):
+                host.request('submit')
+            self.service.ledger.retire(revoke=True)
+            with self.assertRaisesRegex(ValueError, 'no live executable'):
+                host.download(self.root / 'revoked')
+            with self.assertRaises(ValueError), host.exchange(
+                    'download', self.service.ledger.inspect('Job')['attempt']) as (stream, _):
+                self.assertEqual(stream.read(1), b'')
+        self.assertFalse((self.root / 'revoked').exists())
 
     def test_cancel_after_link_beats_publication(self):
         host, _ = self.link(cancel=True)
