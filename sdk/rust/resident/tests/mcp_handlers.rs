@@ -265,6 +265,7 @@ fn job_count(program: &Path, root: &Path) -> usize {
 fn drive() {
     for (name, test) in [
         ("rootless tools need no store", rootless as fn(&Path)),
+        ("usage counts calls without creating runs", usage),
         ("only a declared tool admits jobs", authority),
         (
             "jobs and supervised tools share the app's default store",
@@ -298,6 +299,24 @@ fn rootless(directory: &Path) {
     server.finish();
     // Nothing was created beside the program either.
     assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+}
+
+fn usage(directory: &Path) {
+    let program = install(directory);
+    let root = directory.join("data");
+    let mut server = Server::start(&program, |command| {
+        command
+            .env("WHARFIE_DATA_ROOT", &root)
+            .env("WHARFIE_USAGE", "1");
+    });
+    for name in ["peek", "claim", "peek"] {
+        server.call(name, json!({"secret":"usage-input-canary"})).unwrap();
+    }
+    server.finish();
+    let report = operate(&program, &root, &["usage", "--since", "7d", "--json"]);
+    assert_eq!(report["total"], 3, "{report}");
+    assert!(!report.to_string().contains("usage-input-canary"));
+    assert!(!root.join("wharfie/app-handlers.sqlite3").exists());
 }
 
 fn shared_root(directory: &Path) {
