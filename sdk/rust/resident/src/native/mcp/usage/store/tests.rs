@@ -51,21 +51,26 @@ fn histograms_use_inclusive_upper_bounds_and_nearest_rank() -> Result<()> {
 fn idle_expiry_needs_no_writer_and_the_next_write_reclaims_old_groups() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let write = |hour, lost| {
+    {
         let mut db = open(root, "a", true, true)?.unwrap();
-        save(&mut db, "revision", 1, hour, &[entry(hour, 1)], lost)
-    };
-    write(100, 9)?;
+        save(&mut db, "revision", 1, 100, &[entry(100, 1)], 9)?;
+    }
     let report = operate(root, "a", Some(48), 123)?;
     assert_eq!(report["total"], 1);
     assert_eq!(report["coverage_start_ms"], 100 * HOUR);
     assert_eq!(report["dropped"], 9);
     assert_eq!(report["gaps"], json!([{"hour_ms":100*HOUR, "dropped":9}]));
+    assert_eq!(
+        report["unobserved_ms"],
+        json!([[76 * HOUR, 100 * HOUR], [101 * HOUR, 124 * HOUR]])
+    );
     let expired = operate(root, "a", Some(48), 124)?;
     assert_eq!(expired["total"], 0);
     assert_eq!(expired["dropped"], 0);
     assert!(expired["coverage_start_ms"].is_null());
-    write(124, 0)?;
+    // Starting again with a longer retention cannot bring back expired data.
+    let mut writer = open(root, "a", true, true)?.unwrap();
+    save(&mut writer, "revision", 30, 124, &[entry(124, 1)], 0)?;
     let db = open(root, "a", false, false)?.unwrap();
     let n: u64 = db.query_row("SELECT count(*) FROM calls", [], |r| r.get(0))?;
     assert_eq!(n, 1);

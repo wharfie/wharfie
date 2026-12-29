@@ -141,6 +141,9 @@ clear all usage for this app, including prior builds and loss counters.
 SQLite can retain allocated space. Purge doesn't disable future recording.
 
 `coverage_start_ms` is the earliest retained call bucket, or `null`.
+`unobserved_ms` lists ranges of requested hours with no recorded calls as
+`[start, end)` pairs, including hours outside retention. These can be idle
+hours, disabled recording or missing data.
 Recording is best effort: a background writer drains a 1,024-entry queue,
 with at most 32,768 groups and a 16,384-page database per app plus a temporary
 rollback journal. When full, new groups can be dropped. `dropped` and `gaps`

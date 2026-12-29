@@ -1,6 +1,6 @@
 //! Independent rollback-journal database. One short write transaction per
 //! batch, including expiry, loss accounting and histogram read/modify/write.
-use super::{Entry, HOUR, Labels, Sample};
+use super::{Entry, HOUR, Labels, MAX_DAYS, Sample};
 use crate::{Identity, now_ms, warning};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -159,6 +159,17 @@ fn first(now: u64, hours: u64) -> u64 {
     now.saturating_sub(hours - 1)
 }
 
+fn policy(db: &Connection) -> Result<Option<u64>> {
+    let days = db
+        .query_row("SELECT days FROM policy WHERE id=1", [], |r| r.get(0))
+        .optional()?;
+    ensure!(
+        days.is_none_or(|n| (1..=MAX_DAYS).contains(&n)),
+        "invalid usage retention"
+    );
+    Ok(days)
+}
+
 fn save(
     db: &mut Connection,
     revision: &str,
@@ -169,8 +180,9 @@ fn save(
 ) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
+    // A longer policy must not resurrect hours that expired while idle.
+    let cutoff = first(now, days.min(policy(&tx)?.unwrap_or(days)) * 24);
     tx.execute("INSERT OR REPLACE INTO policy VALUES(1, ?)", [days])?;
-    let cutoff = first(now, days * 24);
     tx.execute("DELETE FROM calls WHERE hour < ?", [cutoff])?;
     tx.execute("DELETE FROM losses WHERE hour < ?", [cutoff])?;
     let mut remaining = None;
@@ -278,6 +290,8 @@ pub(super) fn operate(root: &Path, app: &str, hours: Option<u64>, now: u64) -> R
     let since = first(now, hours);
     let mut rows = Vec::new();
     let mut gaps = Vec::new();
+    let mut unobserved = Vec::new();
+    let mut next = since;
     let mut total = 0u64;
     let mut dropped = 0u64;
     let mut start = None;
@@ -290,11 +304,7 @@ pub(super) fn operate(root: &Path, app: &str, hours: Option<u64>, now: u64) -> R
             |r| r.get(0),
         )?;
         if initialized {
-            retention = tx
-                .query_row("SELECT days FROM policy WHERE id=1", [], |r| {
-                    r.get::<_, u64>(0)
-                })
-                .optional()?;
+            retention = policy(&tx)?;
         }
         if let Some(days) = retention {
             let cutoff = first(now, days * 24);
@@ -308,6 +318,10 @@ pub(super) fn operate(root: &Path, app: &str, hours: Option<u64>, now: u64) -> R
             let mut results = statement.query([window, now])?;
             while let Some(row) = results.next()? {
                 let hour: u64 = row.get(0)?;
+                if hour > next {
+                    unobserved.push([next * HOUR, hour * HOUR]);
+                }
+                next = hour + 1;
                 let labels: Labels = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
                 let counts: Counts = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
                 let [queue, service, client, input, output] = counts.histograms;
@@ -332,9 +346,13 @@ pub(super) fn operate(root: &Path, app: &str, hours: Option<u64>, now: u64) -> R
             }
         }
     }
+    if next <= now {
+        unobserved.push([next * HOUR, (now + 1) * HOUR]);
+    }
     let mut report = json!({
         "total":total, "since_ms":since*HOUR, "coverage_start_ms":start.map(|h| h*HOUR),
         "retention_days":retention, "dropped":dropped, "gaps":gaps,
+        "unobserved_ms":unobserved,
         "duration_bounds_ms":MS, "size_bounds_bytes":BYTES
     });
     report["rows"] = Value::Array(rows);
