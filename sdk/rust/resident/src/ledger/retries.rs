@@ -736,6 +736,47 @@ mod tests {
     }
 
     #[test]
+    fn wake_gate_covers_interrupted_retries_and_successors() -> Result<()> {
+        use crate::power::Wake;
+        let app = App::new()?;
+        let root = tempfile::tempdir()?;
+        let mut db = Ledger::open(root.path(), true)?;
+        let epoch = db.acquire_worker(None)?;
+        let mut service = Service::open(&app, false)?;
+        service.schedules[0].wait_for_full_wake = true;
+        db.3.wake = || Wake::Full;
+        service.bind(&mut db, epoch, START)?;
+        service.observe(&mut db, epoch, START + HOUR)?;
+        let (mut attempt, _) = db.first(epoch)?;
+        db.abandon(&mut attempt, START + HOUR)?;
+        let now = START + HOUR + 100;
+        assert!(matches!(
+            db.repeat(&app, root.path(), epoch, now, false)?,
+            Repeat::Ready
+        ));
+        db.3.wake = || Wake::Maintenance;
+        assert!(db.again(&app, epoch, now)?.is_none());
+        assert!(matches!(
+            db.repeat(&app, root.path(), epoch, now, false)?,
+            Repeat::Nothing
+        ));
+        assert_eq!(db.summary(attempt.run.name())?["status"], "UNCERTAIN");
+        db.3.wake = || Wake::Full;
+        let (mut retry, _) = db.again(&app, epoch, now)?.context("missing retry")?;
+        db.3.wake = || Wake::Unknown;
+        db.commit(&mut retry, completed(json!("written")), now)?;
+        assert!(!db.has_ready_work(epoch)?);
+        assert!(matches!(
+            db.next_work(epoch, true)?,
+            Work::Idle { next_due: None }
+        ));
+        db.3.wake = || Wake::Full;
+        let (_, frame) = db.first(epoch)?;
+        assert_eq!(frame["input"], "written");
+        Ok(())
+    }
+
+    #[test]
     fn a_coalesced_schedule_moves_on_after_a_retry_but_waits_once_exhausted() -> Result<()> {
         let app = App::new()?;
         let root = tempfile::tempdir()?;

@@ -692,6 +692,8 @@ impl Ledger {
 
 #[cfg(test)]
 mod tests {
+    mod wake;
+
     use super::*;
     use crate::{
         Identity, Runner, Start, Triggers,
