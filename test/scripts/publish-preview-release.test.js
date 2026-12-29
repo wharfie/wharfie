@@ -2042,6 +2042,105 @@ describe('preview publication reconciliation', () => {
     },
   );
 
+  it.each(['empty', 'e404'])(
+    'enforces companion monotonicity and allows newer paired releases without a latest dist-tag (%s)',
+    async (bareBehavior) => {
+      const artifactDir = writeCandidate({
+        mutateManifest(manifest) {
+          const companion = manifest.artifacts.find(
+            (entry) => entry.package === '@wharfie/aws',
+          );
+          companion.publication = 'npm-preview';
+        },
+      });
+      roots.push(artifactDir);
+      const candidate = await loadPreviewReleaseCandidate(artifactDir, {
+        expectedCommit: COMMIT,
+      });
+      const aws = candidate.manifest.artifacts.find(
+        (entry) => entry.package === '@wharfie/aws',
+      );
+      const core = createFakeCommands(candidate);
+      const companion = createFakeCommands(
+        {
+          ...candidate,
+          manifest: { ...candidate.manifest, package: aws.package },
+          npmArtifact: aws,
+        },
+        { versions: ['999.0.0'], tags: { preview: '999.0.0' } },
+      );
+      const dependencies = {
+        ...publicationDependencies(core),
+        async runCommand(command, args, options) {
+          if (
+            command === 'npm' &&
+            ((args[0] === 'view' && args[1].startsWith('@wharfie/aws')) ||
+              (args[0] === 'publish' && args[1].endsWith(aws.fileName)))
+          ) {
+            if (args[0] === 'view') {
+              const spec = args[1];
+              if (spec === aws.package) {
+                if (bareBehavior === 'e404') throw makeNpmNotFoundFailure();
+                return { stdout: '', stderr: '' };
+              }
+              const selector = spec.slice(aws.package.length + 1);
+              const resolved = companion.state.tags[selector] ?? selector;
+              if (!companion.state.versions.includes(resolved)) {
+                throw makeNpmNotFoundFailure();
+              }
+            }
+            return await companion.runCommand(command, args, options);
+          }
+          return await core.runCommand(command, args, options);
+        },
+      };
+      const publish = () =>
+        publishPreviewRelease(
+          { artifactDir, deferFinalize: true },
+          dependencies,
+        );
+      const env = jest.replaceProperty(process, 'env', {
+        ...process.env,
+        WHARFIE_AWS_NPM_TAG: candidate.manifest.tag,
+      });
+      try {
+        await expect(publish()).rejects.toThrow(
+          /strictly newer than current preview dist-tag/u,
+        );
+        expect(mutationCalls(core.state)).toHaveLength(0);
+        expect(mutationCalls(companion.state)).toHaveLength(0);
+
+        companion.state.tags = { 'preview-candidate': '999.0.0' };
+        await expect(publish()).rejects.toThrow(
+          /strictly newer than maximum published version/u,
+        );
+        expect(mutationCalls(core.state)).toHaveLength(0);
+        expect(mutationCalls(companion.state)).toHaveLength(0);
+
+        if (bareBehavior === 'empty') {
+          companion.state.tags = {};
+          await expect(publish()).rejects.toThrow(/valid JSON/u);
+          expect(mutationCalls(core.state)).toHaveLength(0);
+          expect(mutationCalls(companion.state)).toHaveLength(0);
+        }
+
+        companion.state.versions = ['0.0.18'];
+        companion.state.tags = {
+          preview: '0.0.18',
+          'preview-candidate': '0.0.18',
+        };
+        await expect(publish()).resolves.toMatchObject({
+          published: true,
+          finalized: false,
+        });
+        expect(companion.state.versions).toEqual(['0.0.18', VERSION]);
+        expect(mutationCalls(companion.state)).toHaveLength(1);
+      } finally {
+        env.restore();
+      }
+    },
+  );
+
   it('publishes phase one only to preview-candidate and guards every mutation from canonical Git state', async () => {
     const { artifactDir, candidate } = await fixture();
     const fake = createFakeCommands(candidate);

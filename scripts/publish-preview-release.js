@@ -1734,7 +1734,7 @@ async function readNpmDistTag(spec, command, distTag) {
 /**
  * @param {string} spec - Package selector for registry metadata.
  * @param {CommandRunner} command - Command boundary.
- * @returns {Promise<string[]>} Canonical published version set.
+ * @returns {Promise<string[] | null>} Canonical published version set, or null when the selector matched no version.
  */
 async function readNpmVersions(spec, command) {
   try {
@@ -1745,6 +1745,7 @@ async function readNpmVersions(spec, command) {
       '--json',
       `--registry=${NPM_REGISTRY}`,
     ]);
+    if (result.stdout.trim() === '') return null;
     const response = parseJson(result.stdout, 'npm versions inspection');
     if (response === null) return [];
     // npm view unwraps a one-element array, even with --json. A newly
@@ -1839,23 +1840,63 @@ function assertNpmVersion(version, candidate) {
  * @returns {Promise<{version: Record<string, any> | null, previewTag: string | null, quarantineTag: string | null, versions: string[]}>} Registry snapshot.
  */
 async function assertNpmPublicationPreflight(candidate, command, mode) {
+  const pkg = candidate.manifest.package;
   const version = await readNpmVersion(candidate, command);
-  // A first publication under preview-candidate need not have a latest tag.
-  // Once visible, select that exact version for package-wide field reads.
-  const spec = version
-    ? `${candidate.manifest.package}@${candidate.manifest.version}`
-    : candidate.manifest.package;
-  const [previewTag, quarantineTag, versions] = await Promise.all([
-    readNpmDistTag(spec, command, PREVIEW_DIST_TAG),
-    readNpmDistTag(spec, command, QUARANTINE_DIST_TAG),
-    readNpmVersions(spec, command),
-  ]);
+  const readSnapshot = (/** @type {string} */ spec) =>
+    Promise.all([
+      readNpmDistTag(spec, command, PREVIEW_DIST_TAG),
+      readNpmDistTag(spec, command, QUARANTINE_DIST_TAG),
+      readNpmVersions(spec, command),
+    ]);
+  // A package published only under preview dist-tags need not have a latest
+  // tag. Once visible, select that exact version; otherwise fall back to an
+  // existing preview or quarantine dist-tag before treating it as absent.
+  let [previewTag, quarantineTag, versions] = await readSnapshot(
+    version ? `${pkg}@${candidate.manifest.version}` : pkg,
+  );
   if (!version && mode === 'finalize') {
-    return { version, previewTag, quarantineTag, versions };
+    return { version, previewTag, quarantineTag, versions: versions ?? [] };
+  }
+  if (
+    !version &&
+    previewTag === null &&
+    quarantineTag === null &&
+    (versions === null || versions.length === 0)
+  ) {
+    const [fallbackPreview, fallbackQuarantine] = await Promise.all([
+      readNpmDistTag(`${pkg}@${PREVIEW_DIST_TAG}`, command, PREVIEW_DIST_TAG),
+      readNpmDistTag(
+        `${pkg}@${QUARANTINE_DIST_TAG}`,
+        command,
+        QUARANTINE_DIST_TAG,
+      ),
+    ]);
+    const anchor = fallbackPreview ?? fallbackQuarantine;
+    if (anchor !== null) {
+      [previewTag, quarantineTag, versions] = await readSnapshot(
+        `${pkg}@${anchor}`,
+      );
+      if (
+        quarantineTag === candidate.manifest.version ||
+        fallbackQuarantine === candidate.manifest.version
+      ) {
+        throw new TypeError(
+          `npm ${pkg} quarantine selects the missing candidate version.`,
+        );
+      }
+      if (!versions || versions.length === 0) {
+        throw new TypeError(
+          `npm ${pkg} registry version metadata is inconsistent with dist-tag ${anchor}.`,
+        );
+      }
+    }
+  }
+  if (versions === null) {
+    throw new TypeError('npm versions inspection did not return valid JSON.');
   }
   if (!version && quarantineTag === candidate.manifest.version) {
     throw new TypeError(
-      `npm ${candidate.manifest.package} quarantine selects the missing candidate version.`,
+      `npm ${pkg} quarantine selects the missing candidate version.`,
     );
   }
   const candidateVersion = parseCanonicalSemver(
