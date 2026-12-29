@@ -4,7 +4,9 @@ on:
     branches: [master]
     paths:
       - 'experiments/builders/latency/**'
+      - 'experiments/builders/benchmark.py'
       - 'experiments/builders/macos-arm64.jsonl'
+      - 'test/fixtures/apps/builder-count-words/**'
       - '.github/workflows/builder-latency.yml'
 
 permissions:
