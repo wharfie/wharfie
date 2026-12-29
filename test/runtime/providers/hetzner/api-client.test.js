@@ -489,9 +489,13 @@ describe('Hetzner API client', () => {
     ]);
   });
 
-  it.each([1, 2])(
-    'rejects a gap in unfiltered server inventory with null totals and initial page size %i',
-    async (firstSize) => {
+  it.each([
+    [1, 2],
+    [2, 2],
+    [2, 1],
+  ])(
+    'rejects a gap in unfiltered server inventory with null totals (%i -> %i)',
+    async (firstSize, secondSize) => {
       const client = clientWith(
         fetchMock(async (url) => {
           const page = Number(new URL(url).searchParams.get('page'));
@@ -500,7 +504,7 @@ describe('Hetzner API client', () => {
               { servers: [server({ id: page === 1 ? 6 : 9 })] },
               {
                 page,
-                per_page: page === 1 ? firstSize : 2,
+                per_page: page === 1 ? firstSize : secondSize,
                 previous_page: page === 1 ? null : 1,
                 next_page: page === 1 ? 2 : null,
                 last_page: null,

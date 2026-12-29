@@ -620,6 +620,7 @@ function createClient(rawOptions) {
     const seenPages = new Set();
     const seenIds = new Set();
     let nextPage = 1;
+    let expectedPerPage;
     let expectedLastPage;
     let expectedTotalEntries;
 
@@ -641,8 +642,12 @@ function createClient(rawOptions) {
         pagination.page !== nextPage ||
         // With nullable totals a short page or changed page size can skip
         // resources without producing a duplicate ID or a final count error.
+        (expectedPerPage !== undefined &&
+          pagination.perPage !== expectedPerPage) ||
         items.length !== (pagination.page - 1) * pagination.perPage ||
         pageItems.length > pagination.perPage ||
+        (pagination.nextPage !== null &&
+          pageItems.length !== pagination.perPage) ||
         (expectedLastPage !== undefined &&
           pagination.lastPage !== expectedLastPage) ||
         (expectedTotalEntries !== undefined &&
@@ -656,6 +661,7 @@ function createClient(rawOptions) {
           'Hetzner API pagination was inconsistent.',
         );
       }
+      expectedPerPage = pagination.perPage;
       expectedLastPage = pagination.lastPage;
       expectedTotalEntries = pagination.totalEntries;
       for (const item of pageItems) {
