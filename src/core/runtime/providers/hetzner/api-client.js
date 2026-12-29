@@ -639,6 +639,10 @@ function createClient(rawOptions) {
       if (
         !Array.isArray(pageItems) ||
         pagination.page !== nextPage ||
+        // With nullable totals a short page or changed page size can skip
+        // resources without producing a duplicate ID or a final count error.
+        items.length !== (pagination.page - 1) * pagination.perPage ||
+        pageItems.length > pagination.perPage ||
         (expectedLastPage !== undefined &&
           pagination.lastPage !== expectedLastPage) ||
         (expectedTotalEntries !== undefined &&
