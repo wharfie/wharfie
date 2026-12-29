@@ -1,6 +1,7 @@
 import { cloneJsonObject } from './json-value.js';
 import { assertLogicalId } from './logical-id.js';
 import {
+  ACTIVITY_PROTOCOL_MAX_OPAQUE_ID_BYTES,
   ACTIVITY_PROTOCOL_NAME,
   ACTIVITY_PROTOCOL_VERSION,
   ActivityProtocolTranscriptValidator,
@@ -101,6 +102,19 @@ export class ActivityEffectUnavailableError extends Error {
 }
 
 /**
+ * Thrown by a host effect handler that cancelled this attempt instead of
+ * starting the requested effect. Only use it with proof that the destination
+ * was not and will not be touched: any other handler failure leaves the effect
+ * unknown and stays a protocol failure, even after a cancellation.
+ */
+export class ActivityEffectRefusedError extends Error {
+  constructor() {
+    super('The activity was cancelled before this effect started.');
+    this.name = 'ActivityEffectRefusedError';
+  }
+}
+
+/**
  * The component or host adapter violated Activity Protocol v1.
  */
 export class ActivityAttemptProtocolError extends Error {
@@ -171,7 +185,7 @@ function readProperty(value, key) {
  * @param {unknown} value - Candidate string-like value.
  * @param {string} fallback - Safe fallback.
  * @param {number} maxLength - Maximum retained UTF-16 code units.
- * @returns {string} - Bounded safe string.
+ * @returns {string} - Bounded safe string that never ends in half a character.
  */
 function toSafeString(value, fallback, maxLength) {
   if (value === undefined || value === null) return fallback;
@@ -182,7 +196,26 @@ function toSafeString(value, fallback, maxLength) {
     output = fallback;
   }
   if (!output) output = fallback;
-  return output.length > maxLength ? output.slice(0, maxLength) : output;
+  if (output.length <= maxLength) return output;
+  // JSON would carry half a surrogate pair as an escape that other languages,
+  // including Rust, reject together with the whole frame.
+  const splitsPair = Number(output.codePointAt(maxLength - 1)) > 0xffff;
+  return output.slice(0, splitsPair ? maxLength - 1 : maxLength);
+}
+
+/**
+ * The protocol limits an error name in UTF-8 bytes, not in code units.
+ * @param {unknown} value - Candidate error name.
+ * @returns {string} - Nonempty name that fits an Activity Protocol frame.
+ */
+function normalizeErrorName(value) {
+  const name = toSafeString(value, 'Error', MAX_ACTIVITY_ERROR_NAME_LENGTH);
+  // encodeInto stops before a character that does not fit completely.
+  const { read } = UTF8_ENCODER.encodeInto(
+    name,
+    new Uint8Array(ACTIVITY_PROTOCOL_MAX_OPAQUE_ID_BYTES),
+  );
+  return name.slice(0, read);
 }
 
 /**
@@ -238,7 +271,7 @@ export function serializeActivityAttemptError(
 
   return {
     code: normalizeErrorCode(candidateCode, fallbackCode),
-    name: toSafeString(candidateName, 'Error', MAX_ACTIVITY_ERROR_NAME_LENGTH),
+    name: normalizeErrorName(candidateName),
     message: toSafeString(
       candidateMessage === undefined ? error : candidateMessage,
       'Activity attempt failed.',
@@ -902,6 +935,11 @@ export async function runNodeActivityAttempt(options) {
           signal: controller.signal,
         });
       } catch (cause) {
+        if (
+          cause instanceof ActivityEffectRefusedError &&
+          abortState?.type === 'cancelled'
+        )
+          throw controller.signal.reason;
         const error = asProtocolError(
           cause,
           'effect-handler-failed',
@@ -1200,6 +1238,7 @@ export default {
   ActivityAttemptDeliveryError,
   ActivityAttemptProtocolError,
   ActivityEffectError,
+  ActivityEffectRefusedError,
   ActivityEffectUnavailableError,
   ACTIVITY_ATTEMPT_PROTOCOL_SYMBOL_PREFIX,
   DEFAULT_ACTIVITY_CANCELLATION_GRACE_MS,

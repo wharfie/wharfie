@@ -12,9 +12,10 @@ use std::{collections::BTreeSet, fmt};
 
 /// Returned when `record_effect` refuses a new managed write because a durable
 /// cancellation was already recorded for the run. No `EffectStarted` event was
-/// appended and the destination was not touched.
+/// appended and the destination was not touched. A host can tell this apart from
+/// any other error of its `Effects`, after which the write may have happened.
 #[derive(Debug)]
-pub(crate) struct EffectCancelled;
+pub struct EffectCancelled;
 
 impl fmt::Display for EffectCancelled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

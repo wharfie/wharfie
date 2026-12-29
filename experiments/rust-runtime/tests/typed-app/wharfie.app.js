@@ -18,6 +18,15 @@ export default {
     save: {
       entrypoint: { kind: 'node', path: './handlers.ts', export: 'save' },
     },
+    'held-save': {
+      entrypoint: { kind: 'node', path: './handlers.ts', export: 'heldSave' },
+    },
+    'styled-save': {
+      entrypoint: { kind: 'node', path: './handlers.ts', export: 'styledSave' },
+    },
+    'fail-loudly': {
+      entrypoint: { kind: 'node', path: './handlers.ts', export: 'failLoudly' },
+    },
   },
   workflows: {
     fixed: {
@@ -47,6 +56,16 @@ export default {
           id: 'gate',
           kind: 'activity',
           activity: 'hold',
+          input: { kind: 'workflow-input' },
+        },
+      ],
+    },
+    failing: {
+      steps: [
+        {
+          id: 'fail',
+          kind: 'activity',
+          activity: 'fail-loudly',
           input: { kind: 'workflow-input' },
         },
       ],

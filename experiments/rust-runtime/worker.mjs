@@ -14,10 +14,14 @@ import {
   writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { runDeveloperCli } from '../../src/core/resources/builds/packaged-app-entry.js';
-import { runNodeActivityAttempt } from '../../src/core/runtime/activity-attempt.js';
+import {
+  ActivityEffectRefusedError,
+  runNodeActivityAttempt,
+} from '../../src/core/runtime/activity-attempt.js';
 import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/activity-protocol.js';
 import { normalizeApplicationStatePutIfAbsentRequest } from '../../src/core/runtime/effects/application-state.js';
 import {
@@ -134,12 +138,35 @@ async function prepare({ name, args, workflowId, activityId, input }) {
   };
 }
 
+// The resident gives up on a silent worker after the same time.
+const CHANNEL_WAIT_MS = 30_000;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Opening process.stdin or process.stdout makes the channel nonblocking for
+ * both directions, and authored code does that just by reading `isTTY`. Then
+ * an empty or full channel is no failure, so sleep briefly and try again.
+ * @param {() => number} operation - One synchronous read or write.
+ * @returns {number} - Bytes transferred.
+ */
+function transfer(operation) {
+  const deadline = performance.now() + CHANNEL_WAIT_MS;
+  for (let delay = 1; ; delay = Math.min(delay * 2, 16)) {
+    try {
+      return operation();
+    } catch (error) {
+      if (error.code !== 'EAGAIN' || performance.now() >= deadline) throw error;
+    }
+    Atomics.wait(pause, 0, 0, delay);
+  }
+}
+
 /** @returns {any} - One length-prefixed JSON host frame. */
 function receive() {
   const read = (size) => {
     const bytes = Buffer.alloc(size);
     for (let offset = 0; offset < size; ) {
-      const count = readSync(0, bytes, offset, size - offset);
+      const count = transfer(() => readSync(0, bytes, offset, size - offset));
       if (!count) throw new Error('Host disconnected');
       offset += count;
     }
@@ -159,7 +186,9 @@ function send(frame) {
   prefix.writeUInt32BE(bytes.length);
   for (const buffer of [prefix, bytes]) {
     for (let offset = 0; offset < buffer.length; ) {
-      offset += writeSync(1, buffer, offset, buffer.length - offset);
+      offset += transfer(() =>
+        writeSync(1, buffer, offset, buffer.length - offset),
+      );
     }
   }
 }
@@ -182,14 +211,26 @@ function dispatchable(frame, prior) {
 }
 
 /**
- * Only a pre-dispatch rejection can explain a final unanswered request.
- * In particular a lost reply to an eligible write is not a rejection.
+ * The resident answers a request with a cancellation, but like the transcript
+ * of a Rust activity the frames that it checks don't include one.
  * @param {any[]} frames - Accepted component and host frames.
+ * @returns {any[]} - The same frames without a cancellation.
+ */
+function withoutCancel(frames) {
+  return frames.filter((frame) => frame.type !== 'cancel');
+}
+
+/**
+ * Only a rejection before dispatch or a cancellation, which the resident
+ * sends instead of starting a write, can explain a final unanswered request.
+ * In particular a lost reply to an eligible write is neither.
+ * @param {any[]} frames - Accepted frames without a cancellation.
  */
 function checkLastRequest(frames) {
   const last = frames.at(-2);
   if (
     last?.type === 'effect-request' &&
+    frames.at(-1).type !== 'cancelled' &&
     dispatchable(last, frames.filter((f) => f.type === 'effect-result').length)
   )
     throw new Error('Missing managed effect result');
@@ -203,13 +244,15 @@ function verify(evidence) {
   const transcript = new ActivityProtocolTranscriptValidator();
   const start = transcript.acceptHostFrame(frames[0]);
   for (const frame of frames.slice(1)) {
-    if (frame.type === 'effect-result') transcript.acceptHostFrame(frame);
+    if (frame.type === 'effect-result' || frame.type === 'cancel')
+      transcript.acceptHostFrame(frame);
     else transcript.acceptComponentFrame(frame);
   }
-  checkLastRequest(frames);
+  checkLastRequest(withoutCancel(frames));
   const terminal = frames.at(-1);
+  const types = ['completed', 'failed', 'cancelled', 'protocol-failed'];
   if (
-    !['completed', 'failed', 'protocol-failed'].includes(terminal.type) ||
+    !types.includes(terminal.type) ||
     !isDeepStrictEqual(evidence, {
       status: terminal.type,
       start,
@@ -276,7 +319,7 @@ async function run() {
          process.kill(pid, 'SIGKILL');
        }`,
       // Auto-piping worker output makes the shared stdin/stdout socket
-      // nonblocking, breaking synchronous managed-effect replies.
+      // nonblocking, so that every managed-effect reply would be polled.
       { eval: true, workerData: parent, stdout: true, stderr: true },
     );
     await once(watcher, 'message');
@@ -309,8 +352,10 @@ async function run() {
   const logs = [];
   let lastRequest = 0;
   let dispatched = 0;
+  const cancellation = new AbortController();
   const evidence = await runNodeActivityAttempt({
     startFrame: request,
+    signal: cancellation.signal,
     handler: await binding(activities[request.activityId].entrypoint),
     onComponentFrame: manual
       ? (frame) => {
@@ -335,11 +380,15 @@ async function run() {
           });
           lastRequest = frame.sequence;
           dispatched++;
-          return receive();
+          const reply = receive();
+          if (reply.type !== 'cancel') return reply;
+          // The ledger refused this write before recording or starting it.
+          cancellation.abort(reply.reason);
+          throw new ActivityEffectRefusedError();
         }
       : undefined,
   });
-  const frames = evidence.frames.slice(1);
+  const frames = withoutCancel(evidence.frames.slice(1));
   if (
     frames.length >= 512 ||
     Buffer.byteLength(JSON.stringify(frames)) > 1024 * 1024

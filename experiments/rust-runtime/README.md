@@ -146,8 +146,12 @@ done. The same happens if one of its processes can't be shown to have ended
 within 60 seconds. A process that starts its own session escapes all of this.
 
 A direct activity can be cancelled but has no `timeoutMs`. For JavaScript
-applications `cancel` works too, but doesn't reach an activity that is already
-running: that one finishes or meets its 30-second limit, and then the run stops.
+applications `cancel` works too, but only reaches an activity that is already
+running when it requests its next managed write. The resident refuses that write
+before recording or starting it, the request throws, and the run is `CANCELLED`.
+If the handler logs anything after that or doesn't return within 250 ms, or if
+its report is lost, the run stays `UNCERTAIN`. An activity that requests no
+further write finishes or meets its 30-second limit, and then the run stops.
 
 ### Settle an activity that outlived its resident
 
@@ -481,7 +485,8 @@ Repurposing the ID within that run is a conflict.
   validators. Rust sends a `start`, checks component sequences and effect
   exchanges, and accepts one terminal. Results can be any bounded JSON value.
   Direct attempts use a length-prefixed Unix socket pair for in-flight requests
-  and replies. The protocol reserves stdout. The start and subsequent transcript
+  and replies. The protocol reserves stdout, but handlers may inspect it, for
+  example to look for a terminal. The start and subsequent transcript
   are each limited to 1 MiB, with at most 512 frames including the start,
   a 5 MiB evidence file limit and a 30-second child deadline.
 - [The scheduler](../../sdk/rust/resident/src/scheduler.rs) runs one coordinator with 1–32 activity slots (default 2).
@@ -612,7 +617,9 @@ worker claim on an unsafe cache. Another breaks the cache under a live worker
 and checks that queued work waits for the repair. The TypeScript tests cover
 CLI arguments, unsafe inputs, nested handler values, archive failures, full
 slots, draining, live takeover, SQLite rollback journals, concurrent puts,
-rejected effects, duplicate effect IDs and lost terminal reports.
+writes requested after a cancellation, handlers that open standard streams,
+error messages cut to their limit, rejected effects, duplicate effect IDs and
+lost terminal reports.
 SQLite locks hold the worker on either side of a real destination commit
 for `SIGKILL`. Tests also remove or damage destination proof, interrupt
 finalization and substitute another store's transcript. The `workflow-crash`

@@ -17,7 +17,7 @@ use std::{
 use wait_timeout::ChildExt;
 use wharfie_resident::{
     Effects, Host, Identity, Launch, Start,
-    ledger::{Delivery, Event, Request},
+    ledger::{Delivery, EffectCancelled, Event, Request},
     transcript::{MAX_FRAME, outcome},
 };
 
@@ -54,7 +54,7 @@ impl Host for Node {
             meta.is_file() && meta.len() <= MAX_EVIDENCE,
             "expected a bounded evidence file"
         );
-        let evidence: Value = serde_json::from_reader(file.take(MAX_EVIDENCE + 1))?;
+        let mut evidence: Value = serde_json::from_reader(file.take(MAX_EVIDENCE + 1))?;
         // The same limit as for the reply of a live attempt.
         let frames = evidence["frames"].as_array().and_then(|f| f.get(1..));
         let frames = frames.context("missing transcript")?;
@@ -66,6 +66,10 @@ impl Host for Node {
             exchange::<bool>("verify", &[], &evidence)?,
             "invalid evidence"
         );
+        // The ledger keeps its own cancellation outside the transcript.
+        if let Some(frames) = evidence["frames"].as_array_mut() {
+            frames.retain(|frame| frame["type"] != "cancel");
+        }
         Ok(evidence)
     }
 }
@@ -224,6 +228,7 @@ impl Runner {
                 send(&mut host, frame)?;
                 let mut exchanges = vec![];
                 let mut prefix_bytes = 0;
+                let mut cancelled = false;
                 loop {
                     let mut header = [0; 4];
                     host.read_exact(&mut header)?;
@@ -235,13 +240,30 @@ impl Runner {
                         let frames = serde_json::from_slice(&bytes)?;
                         let mut extra = [0];
                         ensure!(host.read(&mut extra)? == 0, "data after transcript");
-                        return outcome(frame, frames, &exchanges);
+                        let event = outcome(frame, frames, &exchanges)?;
+                        ensure!(
+                            matches!(event, Event::Cancelled { .. }) == cancelled,
+                            "terminal does not match the cancellation"
+                        );
+                        return Ok(event);
                     }
+                    ensure!(!cancelled, "effect request after cancellation");
                     let delivery: Delivery = serde_json::from_slice(&bytes)?;
                     prefix_bytes += serde_json::to_vec(&delivery.logs)?.len() as u64
                         + serde_json::to_vec(&delivery.request)?.len() as u64;
                     ensure!(prefix_bytes < MAX_FRAME, "oversized activity transcript");
-                    let response = handle(delivery.clone())?;
+                    let response = match handle(delivery.clone()) {
+                        Ok(response) => response,
+                        Err(error) if error.is::<EffectCancelled>() => {
+                            // Nothing was recorded or written for this request.
+                            // Only the worker's own terminal can confirm that
+                            // the attempt ended there.
+                            cancelled = true;
+                            send(&mut host, &cancellation(frame))?;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     prefix_bytes += serde_json::to_vec(&response)?.len() as u64;
                     send(&mut host, &response)?;
                     exchanges.push((delivery, response));
@@ -258,6 +280,21 @@ impl Runner {
             result
         })
     }
+}
+
+fn cancellation(start: &Value) -> Value {
+    json!({
+        "protocol": "wharfie.activity",
+        "protocolVersion": 1,
+        "type": "cancel",
+        "attemptId": start["attemptId"],
+        "reason": {
+            "code": "cancel-requested",
+            "name": "ActivityCancellationError",
+            "message": "Activity cancelled.",
+            "details": {},
+        },
+    })
 }
 
 fn send(channel: &mut UnixStream, value: &Value) -> Result<()> {
