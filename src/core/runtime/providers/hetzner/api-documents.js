@@ -477,10 +477,8 @@ function decodeList(value, key, decode) {
  * @returns {T} - Decoded resource.
  */
 function decodeSingle(value, key, decode) {
-  if (!isObject(value) || !Object.hasOwn(value, key)) {
-    throw new TypeError(INVALID_DOCUMENT);
-  }
-  return decode(value[key]);
+  if (!isObject(value)) throw new TypeError(INVALID_DOCUMENT);
+  return field(value, key, decode);
 }
 
 /**

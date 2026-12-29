@@ -3,6 +3,7 @@ import {
   decodeHetznerAction,
   decodeHetznerFirewall,
   decodeHetznerImage,
+  decodeHetznerImageResponse,
   decodeHetznerImagesResponse,
   decodeHetznerLocation,
   decodeHetznerPagination,
@@ -10,6 +11,7 @@ import {
   decodeHetznerPrimaryIpCreationResponse,
   decodeHetznerServer,
   decodeHetznerServerCreationResponse,
+  decodeHetznerServerResponse,
   decodeHetznerServerType,
 } from '../../../../src/core/runtime/providers/hetzner/api-documents.js';
 
@@ -669,6 +671,18 @@ describe('Hetzner API response documents', () => {
               total_entries: -1,
             },
           },
+        }),
+    ],
+    [
+      'image.os_flavor',
+      () => decodeHetznerImageResponse({ image: image({ os_flavor: 7 }) }),
+    ],
+    ['image', () => decodeHetznerImageResponse({})],
+    [
+      'server.location.network_zone',
+      () =>
+        decodeHetznerServerResponse({
+          server: server({ location: location({ network_zone: null }) }),
         }),
     ],
     ['meta.pagination', () => decodeHetznerPagination({ images: [] })],
