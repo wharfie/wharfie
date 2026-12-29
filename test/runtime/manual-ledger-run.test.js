@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import createVanillaDB from '../../src/core/lib/db/adapters/vanilla.js';
 import {
   AttemptStatus,
+  ExecutionLedgerConflictError,
   InvocationStatus,
   RunStatus,
   createExecutionLedger,
@@ -1309,6 +1310,43 @@ describe('manual ledger activity runner', () => {
           ),
         ).toBe(false);
       }
+    });
+  });
+
+  it('delivers a cancellation that loses more version races than parallel effects can cause', async () => {
+    await withLedger(async (ledger) => {
+      const controller = new AbortController();
+      let requests = 0;
+      const contendedLedger = {
+        ...ledger,
+        async requestManualRunCancellation(
+          /** @type {Parameters<typeof ledger.requestManualRunCancellation>[0]} */ options,
+        ) {
+          requests += 1;
+          if (requests <= 48) {
+            throw new ExecutionLedgerConflictError(
+              options.runId,
+              'stale run version',
+            );
+          }
+          return await ledger.requestManualRunCancellation(options);
+        },
+      };
+      const outcome = await runManualLedgerActivity(
+        runOptions(contendedLedger, {
+          signal: controller.signal,
+          executeAttempt: async (
+            /** @type {Readonly<Record<string, any>>} */ start,
+            /** @type {{signal: AbortSignal}} */ { signal },
+          ) => {
+            controller.abort(foregroundCancellationReason());
+            await waitForAbort(signal);
+            return cancelledEvidence(start, signal.reason);
+          },
+        }),
+      );
+      expect(requests).toBe(49);
+      expect(outcome.run.status).toBe(RunStatus.CANCELLED);
     });
   });
 

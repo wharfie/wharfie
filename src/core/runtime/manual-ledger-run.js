@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import {
   AttemptStatus,
+  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   ExecutionLedgerConflictError,
   ExecutionLedgerTransitionConflictError,
   InvocationStatus,
@@ -19,6 +20,11 @@ import { transportDiagnosticFields } from './activity-transport-diagnostic.js';
 import { createDurableActivityLogSink } from './activity-log-sink.js';
 
 export const MANUAL_LEDGER_INVOCATION_ID = 'manual';
+
+// Parallel managed effects each append three transitions to the same run.
+// Giving up sooner would drop an interruption that they merely outran.
+const CANCELLATION_CONFLICT_LIMIT =
+  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS * 4;
 
 /**
  * @typedef {{accepted: true, reused: boolean, runId: string, appId: string, revisionId: string, invocationId: string, activityId: string, runStatus: string, invocationStatus: string}} ManualLedgerSubmissionResult
@@ -702,7 +708,7 @@ async function requestActiveOwnerCancellation(options) {
 
   /** @type {unknown} */
   let lastConflict;
-  for (let retry = 0; retry < 4; retry += 1) {
+  for (let retry = 0; retry < CANCELLATION_CONFLICT_LIMIT; retry += 1) {
     const current = await readCurrent(
       options.ledger,
       options.runId,

@@ -248,6 +248,10 @@ const RUN_DIRECTORY_DEFAULT_PAGE_SIZE = 50;
 const RUN_DIRECTORY_MAX_PAGE_SIZE = 100;
 const RUN_DIRECTORY_MAX_ROW_RETRIES = 10;
 const RUN_READ_MAX_ATTEMPTS = 3;
+// A caller that misses its own commit can lose dispatch authority for good.
+// Outlast every transition that parallel managed effects can append meanwhile.
+const COMMITTED_RUN_READ_MAX_ATTEMPTS =
+  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS * 4;
 const READY_WORK_DEFAULT_PAGE_SIZE = 50;
 const READY_WORK_MAX_PAGE_SIZE = 100;
 const READY_WORK_CURSOR_SCHEMA_VERSION = 1;
@@ -16737,7 +16741,11 @@ export function createExecutionLedger({
       throw new ExecutionLedgerConflictError(input.runId);
     }
 
-    const next = await readVerifiedRun(input.runId);
+    const next = await readVerifiedRun(
+      input.runId,
+      undefined,
+      COMMITTED_RUN_READ_MAX_ATTEMPTS,
+    );
     if (!next) {
       throw new ExecutionLedgerProjectionError(
         input.runId,
