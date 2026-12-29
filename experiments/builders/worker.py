@@ -49,17 +49,25 @@ def regular(path, limit):
         return data
 
 
-def snapshot(job, receipt, profile, placement):
-    """The private local spool is trusted; the serialized plan and blobs are not."""
-    require(not os.path.lexists(job / 'cancelled'), 'withdrawn recording')
-    data = regular(job / 'request', 4 * MIB)
-    plan = json.loads(data, object_pairs_hook=unique)
+def check_receipt(job, receipt, placement, data, *, withdrawn=False):
+    # The native request digest does not include the submission name. Its
+    # escaped spool directory identifies which cancellation marker to watch.
     key = receipt['submission']
+    state = receipt['state']
     require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9-]{0,79}', key)
+            and job.name == 'job-' + re.sub('[A-Z]', lambda m: '_' + m[0].lower(), key)
             and type(receipt.get('schemaVersion')) is int
+            and (state == 'recorded' or (withdrawn and state == 'cancelled'))
             and receipt == dict(kind='wharfie.builder.job', schemaVersion=1,
                                 submission=key, placement=placement,
-                                digest=sha(data), state='recorded'), 'wrong receipt')
+                                digest=sha(data), state=state), 'wrong receipt')
+
+
+def snapshot(job, receipt, profile, placement):
+    """The private local spool is trusted; the serialized plan and blobs are not."""
+    data = regular(job / 'request', 4 * MIB)
+    check_receipt(job, receipt, placement, data)
+    plan = json.loads(data, object_pairs_hook=unique)
     require(profile['target'] == TARGET and plan['profile']['target'] == TARGET,
             'unsupported target')
     require(set(plan) == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
@@ -70,7 +78,7 @@ def snapshot(job, receipt, profile, placement):
             and type(plan['expires']) is int, 'wrong recipe or placement')
     require(set(profile) == {'destination', 'image', 'target', 'max_bytes',
                              'max_seconds', 'micros_per_second'}
-            and all(type(plan['profile'][k]) is int for k in
+            and all(type(plan['profile'][k]) is int and type(profile[k]) is int for k in
                     ('max_seconds', 'max_bytes', 'micros_per_second'))
             and 0 <= profile['micros_per_second'] and 0 < profile['max_seconds'] <= 900
             and 0 < profile['max_bytes'] <= 16 * MIB, 'invalid limit')
@@ -308,10 +316,11 @@ def withdraw(ledger, job, receipt, placement):
     """Carry the native client's durable cancellation into an existing admission."""
     if not os.path.lexists(job / 'cancelled'):
         return None
+    check_receipt(job, receipt, placement, regular(job / 'request', 4 * MIB), withdrawn=True)
     row = ledger.inspect(receipt['submission'])
-    if (not row or row['placement'] != placement
-            or not row['digest'] == receipt['digest'] == sha(regular(job / 'request', 4 * MIB))):
-        return None
+    require(row is not None, 'withdrawn recording')
+    require(row['placement'] == placement and row['digest'] == receipt['digest'],
+            'conflicting submission')
     return ledger.cancel(row['submission'], row['attempt'])
 
 
@@ -320,7 +329,8 @@ def submit(ledger, job, receipt, profile, placement):
     if withdrawn:
         return withdrawn
     plan, _ = snapshot(job, receipt, profile, placement)
-    return ledger.reserve(receipt, plan['expires'])
+    row = ledger.reserve(receipt, plan['expires'])
+    return withdraw(ledger, job, receipt, placement) or row
 
 
 def reconcile(ledger, key, digest, attempt=None):
@@ -335,11 +345,19 @@ def reconcile(ledger, key, digest, attempt=None):
 
 def run(ledger, job, receipt, profile, placement, attempt, emit):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
-    record = submit(ledger, job, receipt, profile, placement)
-    key = record['submission']
-    if attempt != record['attempt'] or record['state'] != 'queued':
+    require(attempt is not None, 'missing attempt')
+    record = reconcile(ledger, receipt['submission'], receipt['digest'], attempt)
+    if record['state'] == 'unknown':
         return record
+    key = record['submission']
+    withdrawn = withdraw(ledger, job, receipt, placement)
+    if withdrawn:
+        return withdrawn
     plan, source = snapshot(job, receipt, profile, placement)
+    require(record['placement'] == placement and record['deadline'] == plan['expires'],
+            'conflicting admission')
+    if record['state'] != 'queued':
+        return record
     # Refuse before claiming: this is a proven non-start, not a stranded launch.
     require(os.getuid() != 0, 'use an unprivileged supervisor')
     if not ledger.claim(key, attempt):

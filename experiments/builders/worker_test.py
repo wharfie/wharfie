@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import threading
 import time
@@ -48,6 +49,41 @@ class WorkerTests(unittest.TestCase):
 
     def reserve(self):
         return submit(self.ledger, self.job, self.receipt, PROFILE, 'host-forge')
+
+    def test_identical_plans_cannot_exchange_recordings_or_withdrawals(self):
+        other = self.root / 'job-_first'
+        shutil.copytree(self.job, other)
+        with self.assertRaisesRegex(ValueError, 'wrong receipt'):
+            submit(self.ledger, self.job, dict(self.receipt, submission='First'),
+                   PROFILE, 'host-forge')
+        self.assertIsNone(self.ledger.inspect('First'))
+        row = self.reserve()
+        (other / 'cancelled').touch()
+        with self.assertRaisesRegex(ValueError, 'wrong receipt'):
+            submit(self.ledger, other, self.receipt, PROFILE, 'host-forge')
+        self.assertEqual(self.ledger.inspect('first'), row)
+        (other / 'cancelled').unlink()
+        self.ledger.cancel('first', row['attempt'])
+        accepted = submit(self.ledger, other, dict(self.receipt, submission='First'),
+                          PROFILE, 'host-forge')
+        self.assertEqual(accepted['submission'], 'First')
+
+    def test_run_cannot_admit_an_unknown_or_substitute_a_stale_attempt(self):
+        self.assertEqual(self.launch('lost')['state'], 'unknown')
+        self.assertIsNone(self.ledger.inspect('first'))
+        row = self.reserve()
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            self.launch('lost')
+        self.assertEqual(self.ledger.inspect('first'), row)
+
+    def test_profile_limits_must_match_in_type_as_well_as_value(self):
+        self.plan['profile'] = dict(PROFILE, max_seconds=1)
+        self.record()
+        for limit in (True, 1.0):
+            with self.assertRaisesRegex(ValueError, 'invalid limit'):
+                submit(self.ledger, self.job, self.receipt, dict(PROFILE, max_seconds=limit),
+                       'host-forge')
+        self.assertIsNone(self.ledger.inspect('first'))
 
     def test_refusal_is_before_reservation(self):
         self.plan['recipe'] = 'build'
