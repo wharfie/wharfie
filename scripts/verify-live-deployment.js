@@ -1218,12 +1218,13 @@ async function runAcceptance(options, dependencies) {
         assert.ok(journal !== null && journal.phase === 'active');
         state.incarnationId = journal.incarnationId;
         writeJson(runDir, 'run.json', state);
-        if (state.account && state.provider === 'aws')
+        if (state.account && state.provider === 'aws') {
+          const { providerSpec } = journal.providerIntent.intent.plan;
           assert.equal(
-            journal.providerIntent.intent.plan.providerSpec.providerScope
-              .providerScopeId,
+            providerSpec.providerScope.providerScopeId,
             createAwsProviderScope(preview.providerSpec.scope).providerScopeId,
           );
+        }
         writeJson(runDir, 'apply.json', value);
         return { receipt: value, journalId: journal.journalId, journal };
       });
@@ -1530,12 +1531,13 @@ async function runAcceptance(options, dependencies) {
         );
         // A fresh credential chain can resolve differently for each child.
         // Matching endpoints alone do not identify the account that ran apply.
-        if (state.provider === 'aws')
+        if (state.provider === 'aws') {
+          const { providerSpec } = journal.providerIntent.intent.plan;
           assert.equal(
             before.providerScopeId,
-            journal.providerIntent.intent.plan.providerSpec.providerScope
-              .providerScopeId,
+            providerSpec.providerScope.providerScopeId,
           );
+        }
         const deadline = ports.now() + 120_000;
         for (;;) {
           const account = compareLiveDeploymentAccountInventory(
