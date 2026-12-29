@@ -612,6 +612,26 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
     expect(evidence.transcript.cancelRequested).toBe(false);
   });
 
+  it('keeps a multibyte handler name within the wire limit without losing the failure', async () => {
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handler: () => {
+        throw Object.assign(new Error('index rebuild failed'), {
+          name: '名'.repeat(200),
+          code: 'rebuild-failed',
+          details: { partition: 7 },
+        });
+      },
+    });
+    expect(evidence.status).toBe('failed');
+    expect(evidence.terminal.error).toMatchObject({
+      name: '名'.repeat(170),
+      code: 'rebuild-failed',
+      message: 'index rebuild failed',
+      details: { partition: 7 },
+    });
+  });
+
   it('converts an ordinary handler exception into a stack-free structured failure', async () => {
     const error = /** @type {Error & {code: string, details: any}} */ (
       new Error('index rebuild failed')
