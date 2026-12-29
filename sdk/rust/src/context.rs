@@ -69,7 +69,12 @@ pub struct ActivityError {
     pub message: String,
     /// Optional structured data, empty by default. The host drops more than
     /// 64 KiB.
-    pub details: Map<String, Value>,
+    ///
+    /// Use it as a map: `error.details.insert("limit".into(), 3.into())`. The
+    /// box keeps `Result<_, ActivityError>` small whichever `serde_json`
+    /// features an application enables. To replace the whole map, assign
+    /// `map.into()`. To take it out, use `*error.details`.
+    pub details: Box<Map<String, Value>>,
 }
 
 impl ActivityError {
@@ -79,7 +84,7 @@ impl ActivityError {
             code: code.into(),
             name: "ActivityError".into(),
             message: message.into(),
-            details: Map::new(),
+            details: Box::default(),
         }
     }
 }
@@ -94,16 +99,50 @@ impl std::error::Error for ActivityError {}
 
 /// Who is running. The host supplies these values; caller metadata can't
 /// replace them.
+///
+/// # Name your work in another system
+///
+/// `invocation_id` is unique only within its run. **Every direct invocation is
+/// called `manual`**, so two runs of one activity share that ID. Never use it
+/// alone as an idempotency key. Combine it with `run_id`:
+///
+/// ```
+/// use wharfie_app::Invocation;
+///
+/// /// The same for each attempt at one invocation, and for nothing else.
+/// fn external_key(environment: &str, id: &Invocation) -> String {
+///     let scope = ["my-app", environment];
+///     serde_json::json!([scope, id.revision_id, id.run_id, id.invocation_id]).to_string()
+/// }
+/// ```
+///
+/// - A JSON array keeps the parts apart. IDs are opaque text of up to 512
+///   bytes, so joining them with a separator can make two keys equal. Hash the
+///   result if the other system limits its length or characters.
+/// - Leave out `attempt_id` and `fencing_token`, which another attempt changes.
+/// - A run ID comes from the application ID and the run's name. The same name
+///   in another data root gives the same run ID. If installations of one
+///   program share a destination, only a value that you configure, such as
+///   `environment` here, can tell them apart.
+/// - A run keeps its revision, so `revision_id` is stable across attempts. It
+///   separates the runs of different builds in different data roots.
+///
+/// This key names one request to run something. A new run name, each occurrence
+/// and retry of a runtime job, and each immediate MCP call is another run with
+/// another key. To act once per order, use the order's own ID instead.
 #[non_exhaustive]
 pub struct Invocation {
     /// The exact application revision.
     pub revision_id: String,
     /// The activity ID passed to [`App::activity`](crate::App::activity).
     pub activity_id: String,
-    /// The run that owns this invocation.
+    /// The run that owns this invocation. A durable run's ID comes from the
+    /// application ID and the run's name, not from the revision or data root.
     pub run_id: String,
-    /// This step of the run. It stays the same if the host starts another
-    /// attempt, so use it to recognize your own earlier work.
+    /// This invocation **within its run**: `manual` for every direct
+    /// invocation, or an ID for one workflow step. It stays the same if the
+    /// host starts another attempt. Use it only together with
+    /// [`run_id`](Self::run_id), as [shown above](Self#name-your-work-in-another-system).
     pub invocation_id: String,
     /// This execution only.
     pub attempt_id: String,
@@ -206,7 +245,7 @@ impl Effects<'_> {
                 code: "effect-handler-unavailable".into(),
                 name: "ActivityEffectUnavailableError".into(),
                 message: "Managed effects are not available in this attempt.".into(),
-                details: Map::new(),
+                details: Box::default(),
             });
         }
         if !protocol::opaque(effect_id) {
@@ -464,6 +503,58 @@ impl Context {
         component(&self.invocation.attempt_id, self.sequence.get(), body)
     }
 
+    fn encode_outcome(&self, outcome: Outcome) -> Option<Vec<u8>> {
+        self.encode(outcome.body()?)
+    }
+
+    /// Whether the SDK can send `result` as this attempt's `completed` outcome.
+    /// Returning a result that doesn't fit ends the attempt as
+    /// `protocol-failed`, so ask first if you can return less instead.
+    ///
+    /// This encodes the same frame as returning `Ok(result)` now would: exact
+    /// JSON of at most 1 MiB, including the protocol's own fields, escapes and
+    /// multibyte text. It sends nothing and uses up no log or other limit.
+    ///
+    /// ```
+    /// use serde::Serialize;
+    /// use wharfie_app::{ActivityError, Context};
+    ///
+    /// #[derive(Serialize)]
+    /// struct Page {
+    ///     rows: Vec<String>,
+    ///     truncated: bool,
+    /// }
+    ///
+    /// fn list(rows: Vec<String>, ctx: &Context) -> Result<Page, ActivityError> {
+    ///     let mut page = Page { rows, truncated: false };
+    ///     while !ctx.result_fits(&page) {
+    ///         ctx.checkpoint()?;
+    ///         if page.rows.is_empty() {
+    ///             return Err(ActivityError::new("result-too-large", "No row fits."));
+    ///         }
+    ///         page.rows.truncate(page.rows.len() / 2);
+    ///         page.truncated = true;
+    ///     }
+    ///     Ok(page)
+    /// }
+    /// # wharfie_app::App::new().activity("list", list);
+    /// ```
+    ///
+    /// - `false` doesn't always mean too large. A value that isn't exact JSON,
+    ///   for example with a NaN, never fits, so end a loop that shrinks it.
+    /// - Ask about the value that you return, after your last log and managed
+    ///   write. Each of those can lengthen the frame's sequence number.
+    /// - An interruption still decides the outcome. This doesn't check for one.
+    /// - A host can be stricter. The Node-free resident refuses a result with
+    ///   more than 64 levels of nesting, which leaves the attempt uncertain. A
+    ///   workflow step that takes this result as its input also needs room for
+    ///   a larger frame around it.
+    pub fn result_fits<T: Serialize + ?Sized>(&self, result: &T) -> bool {
+        Outcome::completed(result)
+            .and_then(|outcome| self.encode_outcome(outcome))
+            .is_some()
+    }
+
     /// Record an ordered log entry. `fields` must serialize to a JSON object;
     /// pass `()` for none.
     ///
@@ -510,18 +601,143 @@ impl Context {
         if self.broken_output.get() || self.uncertain_effect.get() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let encode = |outcome: Outcome| self.encode(outcome.body()?);
-        let candidate = encode(outcome);
+        let candidate = self.encode_outcome(outcome);
         // Encoding a large result takes time, so look only afterwards.
         let bytes = match self.interruption() {
-            Some(Interruption::Cancelled) => encode(Outcome::Cancelled),
+            Some(Interruption::Cancelled) => self.encode_outcome(Outcome::Cancelled),
             Some(Interruption::ProtocolFailed) => None,
             _ if self.controls.borrow().partial() => None,
-            Some(Interruption::DeadlineExceeded) => encode(Outcome::DeadlineExceeded),
+            Some(Interruption::DeadlineExceeded) => self.encode_outcome(Outcome::DeadlineExceeded),
             None => candidate,
         }
-        .or_else(|| encode(Outcome::ProtocolFailed))
+        .or_else(|| self.encode_outcome(Outcome::ProtocolFailed))
         .ok_or(io::ErrorKind::InvalidData)?;
         wire::send(&self.output, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::thread;
+
+    use super::*;
+
+    /// Run a handler in an attempt without a host, and return its raw frames.
+    fn attempt(handler: impl FnOnce(&Context) -> Outcome) -> Vec<Vec<u8>> {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sent = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let invocation = Invocation {
+            revision_id: "revision".into(),
+            activity_id: "activity".into(),
+            run_id: "run".into(),
+            invocation_id: "manual".into(),
+            // The envelope can need escapes too.
+            attempt_id: "\"é\n".into(),
+            fencing_token: "fence".into(),
+            deadline_unix_ms: None,
+        };
+        let output = File::from(OwnedFd::from(writer));
+        let controls = wire::Controls::silent();
+        let ctx = Context::new(invocation, Map::new(), controls, output, false);
+        let outcome = handler(&ctx);
+        ctx.finish(outcome).unwrap();
+
+        let bytes = sent.join().unwrap().unwrap();
+        let mut rest = bytes.as_slice();
+        let mut frames = Vec::new();
+        while let Some((length, tail)) = rest.split_first_chunk() {
+            let (frame, tail) = tail.split_at(u32::from_be_bytes(*length) as usize);
+            frames.push(frame.to_vec());
+            rest = tail;
+        }
+        frames
+    }
+
+    #[test]
+    fn result_fits_agrees_with_the_frame_that_is_sent() {
+        let unit = "x\"\\\n\u{1}\u{7f}\u{2028}é😀";
+        let encoded = serde_json::to_string(unit).unwrap().len() - 2;
+        let empty = attempt(|_| Outcome::completed("").unwrap());
+        let room = json::MAX_BYTES - empty[0].len();
+        let largest = unit.repeat(room / encoded) + &"x".repeat(room % encoded);
+        for (result, fits) in [(largest.clone(), true), (largest + "x", false)] {
+            let frames = attempt(|ctx| {
+                assert_eq!(ctx.result_fits(&result), fits);
+                assert_eq!(ctx.result_fits(result.as_str()), fits, "asking changed it");
+                Outcome::completed(&result).unwrap()
+            });
+            assert_eq!(frames.len(), 1, "asking sent a frame");
+            let terminal = json::decode(&frames[0]).unwrap();
+            assert_eq!(terminal["sequence"], 1);
+            if fits {
+                assert_eq!(frames[0].len(), json::MAX_BYTES);
+                assert_eq!(terminal["result"], result);
+            } else {
+                assert_eq!(terminal["type"], "protocol-failed");
+            }
+        }
+    }
+
+    #[test]
+    fn result_fits_refuses_what_is_not_exact_json() {
+        #[derive(Serialize)]
+        struct Flattened {
+            id: u8,
+            #[serde(flatten)]
+            rest: BTreeMap<&'static str, u8>,
+        }
+        let nested = |depth| (0..depth).fold(json!(true), |value, _| json!([value]));
+        let rest = BTreeMap::from([("id", 2)]);
+        let frames = attempt(|ctx| {
+            assert!(!ctx.result_fits(&[Some(f32::NAN)]));
+            assert!(!ctx.result_fits(&-0.0));
+            assert!(!ctx.result_fits(&(1_u64 << 53)));
+            assert!(!ctx.result_fits(&Flattened { id: 1, rest }));
+            assert!(!ctx.result_fits(&nested(128)));
+            // Short enough as serde_json writes it, but not as JavaScript does.
+            assert!(!ctx.result_fits(&vec![1e-6; 200_000]));
+            assert!(ctx.result_fits(&nested(127)));
+            assert!(ctx.result_fits(&()));
+            Outcome::completed(()).unwrap()
+        });
+        assert_eq!(frames.len(), 1);
+        assert_eq!(json::decode(&frames[0]).unwrap()["type"], "completed");
+    }
+
+    #[test]
+    fn an_error_is_small_enough_to_return() {
+        // A map takes 24 bytes, or 72 once any dependency enables serde_json's
+        // `preserve_order`. Clippy's `result_large_err` starts at 128 in all.
+        let size = size_of::<ActivityError>();
+        assert_eq!(size, 3 * size_of::<String>() + size_of::<usize>());
+        assert!(size < 128, "{size}");
+    }
+
+    #[test]
+    fn boxed_details_are_still_a_map_on_the_wire() {
+        let mut error = ActivityError::new("quota-exceeded", "Too many.");
+        let expected = |details| {
+            json!({
+                "code": "quota-exceeded",
+                "name": "ActivityError",
+                "message": "Too many.",
+                "details": details,
+            })
+        };
+        assert_eq!(json::to_value(&error), Some(expected(json!({}))));
+        error.details.insert("limit".into(), 3.into());
+        assert_eq!(error.details["limit"], 3);
+        assert_eq!(json::to_value(&error), Some(expected(json!({"limit": 3}))));
+
+        let map: Map<String, Value> = *error.clone().details;
+        let mut copy = ActivityError::new("quota-exceeded", "Too many.");
+        copy.details = map.into();
+        assert_eq!(copy, error);
     }
 }

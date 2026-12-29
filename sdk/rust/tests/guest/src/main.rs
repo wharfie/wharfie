@@ -64,6 +64,13 @@ fn context(_: Value, ctx: &Context) -> Reply {
     }))
 }
 
+/// The recipe in the documentation of `Invocation`.
+fn external_key(environment: String, ctx: &Context) -> Reply<String> {
+    let id = ctx.invocation();
+    let scope = ["guest", &environment];
+    Ok(json!([scope, id.revision_id, id.run_id, id.invocation_id]).to_string())
+}
+
 fn denied(_: Value, ctx: &Context) -> Result<(), Denied> {
     ctx.checkpoint()?;
     Err(Denied::Quota { limit: 3 })
@@ -172,6 +179,24 @@ fn oblivious(release: Option<PathBuf>, ctx: &Context) -> Reply<&'static str> {
 fn panics(_: Value, ctx: &Context) -> Reply<()> {
     ctx.log(LogLevel::Info, "before", ())?;
     panic!("secret panic");
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preflight {
+    logs: usize,
+    result: (String, usize, usize),
+}
+
+/// Ask whether a result fits, and then return it whatever the answer is.
+fn preflight(input: Preflight, ctx: &Context) -> Reply<String> {
+    let (unit, count, padding) = input.result;
+    let result = unit.repeat(count) + &"x".repeat(padding);
+    for _ in 0..input.logs {
+        ctx.log(LogLevel::Info, "before", ())?;
+    }
+    eprintln!("fits: {}", ctx.result_fits(&result));
+    Ok(result)
 }
 
 /// Bind an activity to one result, whatever its input.
@@ -344,6 +369,8 @@ fn main() -> ExitCode {
         .activity("echo", |input: Value, _| Ok::<_, ActivityError>(input))
         .activity("typed", |input: Typed, _| Ok::<_, ActivityError>(input))
         .activity("context", context)
+        .activity("external-key", external_key)
+        .activity("preflight", preflight)
         .activity("denied", denied)
         .activity("logs", logs)
         .activity("bad-logs", bad_logs)

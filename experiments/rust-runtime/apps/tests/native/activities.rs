@@ -278,6 +278,59 @@ fn a_large_output_fails_the_next_step_instead_of_blocking_it() -> Result<()> {
 }
 
 #[test]
+fn a_result_that_just_fits_completes_and_one_more_byte_does_not() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    assert!(app.probe("largest")?.0);
+    let output = app.output("largest")?;
+    let length = output.as_str().context("largest")?.len();
+    // The rest of the frame holds the protocol's own fields.
+    assert!((1024 * 1024 - 256..1024 * 1024).contains(&length));
+    // Asking was not logged.
+    assert_eq!(app.inspect("largest")?["logCount"], 1);
+
+    let (completed, run) = app.probe("too-large")?;
+    assert!(!completed);
+    assert_eq!(
+        (&run["status"], &run["logCount"]),
+        (&json!("FAILED"), &json!(1))
+    );
+    let (stdout, _) = app.refused(&["output", "--name", "too-large"])?;
+    let output: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(output["error"]["code"], "protocol-failed");
+    Ok(())
+}
+
+#[test]
+fn an_external_key_separates_direct_runs_and_steps_but_not_replays() -> Result<()> {
+    let app = Sandbox::new(TYPED)?;
+    let keys = |app: &Sandbox, name: &str, target: [&str; 2]| -> Result<Vec<String>> {
+        let run = ["run", "--name", name, target[0], target[1], "--input", "[]"];
+        let output = app.call(&run)?["output"].clone();
+        Ok(serde_json::from_value(output)?)
+    };
+    let direct = ["--activity", "identify"];
+    let first = keys(&app, "first", direct)?;
+    let second = keys(&app, "second", direct)?;
+    let steps = keys(&app, "steps", ["--workflow", "identities"])?;
+    assert_eq!((first.len(), second.len(), steps.len()), (1, 1, 2));
+
+    // Alone, the invocation ID of a direct run says nothing about the run.
+    let parts = |key: &str| serde_json::from_str::<[String; 4]>(key);
+    let (one, two) = (parts(&first[0])?, parts(&second[0])?);
+    assert_eq!((&one[3], &two[3]), (&"manual".into(), &"manual".into()));
+    assert_ne!(one[2], two[2]);
+    let (one, two) = (parts(&steps[0])?, parts(&steps[1])?);
+    assert_eq!(one[2], two[2]);
+    assert_ne!(one[3], two[3]);
+
+    assert_eq!(keys(&app, "first", direct)?, first);
+    // Another data root has the same IDs for the same name. Only the scope
+    // that the application adds can tell two installations apart.
+    assert_eq!(keys(&Sandbox::new(TYPED)?, "first", direct)?, first);
+    Ok(())
+}
+
+#[test]
 fn unusual_literals_reach_the_handler_unchanged() -> Result<()> {
     let app = Sandbox::new(TYPED)?;
     app.start("literal", "unusual-keys", Value::Null)?;

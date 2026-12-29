@@ -68,6 +68,16 @@ impl Controls {
         Ok((controls, bytes))
     }
 
+    /// A host that sends nothing more.
+    #[cfg(test)]
+    pub(crate) fn silent() -> Self {
+        Self {
+            input: File::open("/dev/null").unwrap(),
+            pending: Vec::new(),
+            cancelled: false,
+        }
+    }
+
     /// Whether the host has begun a frame that has not fully arrived.
     pub(crate) fn partial(&self) -> bool {
         !self.pending.is_empty()
