@@ -1,5 +1,6 @@
 """Provider-free lifecycle, placement and lost-reply conformance cases."""
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from host.placement import preflight
+from host.placement import preflight, probe
 from serverless.reservations import Reservations
 from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, consume, qualify, reconcile, run, sha, submit
 
@@ -323,6 +324,18 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(result['outcome'])
         self.assertNotEqual(self.ledger.reserve(second, self.expires)['attempt'], attempt)
 
+    def test_drain_cancels_the_queue_and_cannot_undo_revocation(self):
+        attempt = self.reserve()['attempt']
+        self.ledger.retire()
+        self.assertFalse(self.ledger.claim('first', attempt))
+        row = self.reserve()
+        self.assertEqual((row['state'], row['releases']), ('cancelled', 1))
+        self.ledger.retire(revoke=True)
+        self.ledger.retire()
+        state = self.ledger.db.execute('SELECT state FROM policy').fetchone()[0]
+        self.assertEqual(state, 'revoked')
+        self.assertEqual(self.reserve(), row)
+
     def test_drain_then_revoke(self):
         attempt = self.reserve()['attempt']
         self.assertTrue(self.ledger.claim('first', attempt))
@@ -415,6 +428,24 @@ class WorkerTests(unittest.TestCase):
                 preflight('forge', self.plan, pin, cap | wrong)
         with self.assertRaises(ValueError):
             preflight('forge', self.plan, bytes(32), cap)
+
+        # Exercise the source-free probe with a dummy public key and an offline port.
+        blob = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(32)
+        key = 'ssh-ed25519 ' + base64.b64encode(blob).decode()
+        args = ('builder.invalid', 'worker', self.root / 'identity', key)
+        port = Mock(return_value=Mock(stdout=json.dumps(cap).encode()))
+        observed, answer = probe(*args, call=port)
+        command = port.call_args.args[0]
+        for option in ('IdentityAgent=none', 'ClearAllForwardings=yes', 'ForwardAgent=no',
+                       'StrictHostKeyChecking=yes'):
+            self.assertIn(option, command)
+        self.assertEqual(command[-1], 'wharfie-builder-host capabilities --json')
+        fingerprint = base64.b64encode(bytes.fromhex(sha(blob))).decode().rstrip('=')
+        plan = dict(self.plan, profile=dict(PROFILE, destination='SHA256:' + fingerprint))
+        self.assertFalse(preflight('forge', plan, observed, answer)['sourceTransferred'])
+        port.return_value.stdout = b' ' * 4097
+        with self.assertRaisesRegex(ValueError, 'oversized'):
+            probe(*args, call=port)
 
     def test_only_a_proven_non_dispatch_can_release_the_budget_at_expiry(self):
         region = '111111111111/us-east-1'
