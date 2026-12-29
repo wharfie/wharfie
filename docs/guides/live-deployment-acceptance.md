@@ -57,6 +57,33 @@ or exactly one current Ubuntu 24.04 image cannot be selected:
 HCLOUD_TOKEN="$HETZNER_TOKEN" npm run verify:hetzner:contract -- --location fsn1
 ```
 
+## Compare the account before and after a run
+
+For the clean-account proof, add `--account-inventory` to each non-soak
+command below. Use a dedicated, quiet AWS account and region or Hetzner
+project. Keep the same credentials until cleanup finishes. In addition to
+the normal ownership checks, the controller needs to **list without
+ownership filters**:
+
+- AWS: instances (except terminated records), volumes and security groups in
+  the selected region;
+- Hetzner: servers, primary IPs and firewalls in the project.
+
+The controller saves `account-before.json` before authorizing apply. It
+records IDs and fingerprints of the provider descriptions, not the raw
+descriptions. Incomplete or oversized listings fail the proof. After destroy,
+it checks the journal's `purge` policy, verifies owned resources are absent
+and compares the listing with the pinned baseline. Inspect `account-after.json`
+for added, removed or changed resources. A passing comparison requires
+`status: unchanged` and `differenceCount: 0`. Even unrelated activity can
+invalidate this comparison. It never authorizes deletion of anything else.
+
+Keep the private run directory and the original baseline for `--cleanup` if
+verification is interrupted. This compares the listed resource types at the
+two endpoints, not transient changes or other services. For the rollback
+proof, retain the evidence from steps 12–14 below. The controller selects
+the single recorded prior release; it does not select arbitrary older IDs.
+
 ## Run one provider
 
 From the checkout, substitute your controller's public IPv4 `/32`:
