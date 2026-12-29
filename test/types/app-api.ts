@@ -26,7 +26,7 @@ const shorthandApp = defineApp({
   durable: 'greet-later',
   activityModule: './src/activities.ts',
   activities: {
-    prepare: {},
+    prepare: { uncertainty: 'read-only' },
     'say-hello': { export: 'sayHello' },
     finish: { path: './src/finish.ts' },
   },
@@ -55,6 +55,8 @@ const shorthandApp = defineApp({
   },
 });
 const mcpActivity: 'say-hello' = shorthandApp.mcp.tools.hello.activity;
+const uncertainty: 'read-only' = shorthandApp.activities.prepare.uncertainty;
+void uncertainty;
 const mcpWorkflow: 'greet-later' = shorthandApp.mcp.tools.later.workflow;
 void mcpActivity;
 void mcpWorkflow;
