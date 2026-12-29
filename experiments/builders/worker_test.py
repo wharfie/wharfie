@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from host.placement import preflight
 from serverless.reservations import Reservations
-from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, run, sha, submit
+from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, reconcile, run, sha, submit
 
 
 PROFILE = dict(destination='SHA256:' + 'b' * 64, image='a' * 64, target=TARGET,
@@ -105,6 +105,21 @@ class WorkerTests(unittest.TestCase):
             self.assertFalse(self.ledger.claim('second', next_job['attempt']))
         self.assertEqual(self.ledger.inspect('second')['state'], 'expired')
 
+    def test_lost_reply_and_delayed_visibility_never_authorize_another_start(self):
+        lookup = lambda: reconcile(self.ledger, 'first', self.receipt['digest'])
+        self.assertEqual(lookup()['state'], 'unknown')
+        row = self.reserve()
+        attempt = row['attempt']
+        self.assertTrue(self.ledger.claim('first', attempt))
+        with patch.object(self.ledger, 'inspect', return_value=None):
+            self.assertEqual(lookup()['state'], 'unknown')
+        self.assertEqual(lookup()['attempt'], attempt)
+        self.assertFalse(self.ledger.claim('first', attempt))
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            reconcile(self.ledger, 'first', row['digest'], 'stale')
+        self.ledger.settle('first', attempt, 'success', stopped=True)
+        self.assertEqual(lookup()['outcome'], 'success')
+
     def launch(self, attempt):
         with patch('worker.os.getuid', return_value=1000):
             return run(self.ledger, self.job, self.receipt, PROFILE, 'host-forge', attempt, print)
@@ -152,6 +167,21 @@ class WorkerTests(unittest.TestCase):
             result = self.launch(attempt)
         self.assertEqual((result['state'], result['outcome'], result['releases']),
                          ('cancelled', None, 1))
+
+    def test_withdrawal_during_container_creation_prevents_start(self):
+        attempt = self.reserve()['attempt']
+
+        def create_or_remove(command, **_):
+            if command[1] == 'create':
+                (self.job / 'cancelled').touch()
+            return 'c' * 64
+
+        with patch('worker.subprocess.check_output', side_effect=create_or_remove) as docker, \
+                patch('worker.subprocess.Popen') as launch:
+            result = self.launch(attempt)
+        launch.assert_not_called()
+        self.assertEqual([args[0][1] for args, _ in docker.call_args_list], ['create', 'rm'])
+        self.assertEqual(result['state'], 'cancelled')
 
     def test_failed_removal_keeps_the_slot(self):
         attempt = self.reserve()['attempt']

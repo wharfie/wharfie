@@ -297,6 +297,16 @@ def submit(ledger, job, receipt, profile, placement):
     return ledger.reserve(receipt, plan['expires'])
 
 
+def reconcile(ledger, key, digest, attempt=None):
+    """Read after a lost response. Absence, even after expiry, does not authorize launch."""
+    row = ledger.inspect(key)
+    if row is None:
+        return {'state': 'unknown', 'submission': key, 'digest': digest}
+    require(row['digest'] == digest and (attempt is None or row['attempt'] == attempt),
+            'conflicting submission or stale attempt')
+    return row
+
+
 def run(ledger, job, receipt, profile, placement, attempt, emit):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
     record = submit(ledger, job, receipt, profile, placement)
@@ -340,20 +350,21 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
         require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
         outcome = 'worker-error'
         try:
-            with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
-                try:
-                    outcome = consume(proc, Evidence(record, source, emit), stopping, seconds)
-                    # A withdrawal during the final output still wins over success.
-                    stopping()
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
+            if not stopping():
+                with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
+                    try:
+                        outcome = consume(proc, Evidence(record, source, emit), stopping, seconds)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
         finally:
             # Disconnect or a timeout is not proof of physical stop. A failed
             # remove leaves the claim held for explicit operator reconciliation.
             removed = subprocess.check_output(['docker', 'rm', '-f', container],
                                               timeout=30, text=True).strip()
             require(removed == container, 'unknown physical stop')
+            # Include withdrawals during container creation, final output or cleanup.
+            stopping()
             result = ledger.settle(key, attempt, outcome, stopped=True)
     return result

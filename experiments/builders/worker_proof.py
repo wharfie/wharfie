@@ -9,7 +9,50 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from worker import FIXTURE, Ledger, MIB, TARGET, require, run, submit
+from worker import FIXTURE, Ledger, MIB, TARGET, consume, reconcile, require, run, submit
+
+
+def cancel_proof(root, client, app, state, profile, ledger):
+    """Hold a real descendant through cancellation; observe admission before and after removal."""
+    key = 'stop'
+    command = [client, 'check', '--host', 'fixture', '--submission', key, '--json']
+    receipt = json.loads(subprocess.check_output(command, cwd=app, env={'HOME': str(root)}))
+    inputs = (state / 'job-stop', receipt, profile, 'host-fixture')
+    record = submit(ledger, *inputs)
+    container = 'wf-' + record['attempt']
+    other = dict(receipt, submission='other')
+
+    def watch(process, evidence, stopping, seconds):
+        # This line is emitted only after the child is running inside the sandbox.
+        require(process.stdout.readline(32) == b'ready\n', 'missing running child')
+        subprocess.check_call([client, 'cancel', '--submission', key], cwd=app,
+                              env={'HOME': str(root)}, stdout=subprocess.DEVNULL)
+        require(stopping(), 'missed cancellation')
+        top = subprocess.check_output(['docker', 'top', container, '-eo', 'comm'], text=True)
+        require('sleep' in top.splitlines(), 'descendant did not survive until cancellation')
+        try:
+            ledger.reserve(other, record['deadline'])
+        except ValueError as error:
+            require(str(error) == 'placement unavailable', 'unexpected refusal')
+        else:
+            raise AssertionError('slot released with a live descendant')
+        return consume(process, evidence, stopping, seconds)
+
+    # A harmless sentinel, with exactly the same engine options and stop path as Cargo.
+    sentinel = '''set -eu
+test ! -e /var/run/docker.sock
+test ! -e /source/../jobs.sqlite
+test -z "${AWS_ACCESS_KEY_ID:-}${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}"
+test ! -w /source/src/main.rs
+sleep 60 &
+echo ready
+wait
+'''
+    with patch('worker.PREPARE', sentinel), patch('worker.consume', side_effect=watch):
+        stopped = run(ledger, *inputs, record['attempt'], print)
+    require(stopped['state'] == 'cancelled' and stopped['releases'] == 1, 'missing stop proof')
+    require(ledger.reserve(other, record['deadline'])['state'] == 'queued', 'slot not returned')
+    ledger.cancel('other', ledger.inspect('other')['attempt'])
 
 
 def prove(root, client, image):
@@ -38,7 +81,7 @@ def prove(root, client, image):
         submit(ledger, *submission)
         ledger.db.close()
         ledger = Ledger(root / 'jobs.sqlite', 1)
-        row = submit(ledger, *submission)
+        row = reconcile(ledger, key, receipt['digest'])
         diagnostics = []
         with patch('worker.subprocess.Popen', wraps=subprocess.Popen) as launch:
             args = (*submission, row['attempt'], diagnostics.append)
@@ -53,6 +96,7 @@ def prove(root, client, image):
                         and item['code'] == 'E0599' and item['digest'] == receipt['digest']
                         for item in diagnostics), 'diagnostic did not map to the broken edit')
         print(json.dumps(result))
+    cancel_proof(root, client, app, state, profile, ledger)
     ledger.db.close()
 
 

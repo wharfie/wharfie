@@ -28,8 +28,10 @@ to transfer a recording.
    exact non-fresh Cargo target and removes the container by full ID before
    releasing the slot.
 
-Only `complete` with `outcome: success` means the check passed. Inspect by
-submission after a lost reply. A missing result or stranded claim is unknown:
+Only `complete` with `outcome: success` means the check passed. Use
+`reconcile(ledger, submission, digest, attempt)` after a lost reply; omit
+the attempt if acceptance never reached the caller. A missing result or
+stranded claim is unknown:
 do not launch again or credit capacity. Retain the database and inspect the
 exact `wf-<attempt>` on the original engine. Removal failure, supervisor loss
 or lost dispatch evidence needs operator reconciliation. An empty name lookup
@@ -54,5 +56,6 @@ alone proves nothing. The prototype has no automatic orphan collector.
 
 Run `python3 -B experiments/builders/worker_test.py` on a CI runner for the
 provider-free fault cases. The Docker proof additionally checks real Cargo
-diagnostics, rejoining and terminal replay. It does not establish placement
+diagnostics, rejoining, terminal replay and cancellation with a running
+descendant. It does not establish placement
 parity, remote performance, lease eligibility or executable identity.
