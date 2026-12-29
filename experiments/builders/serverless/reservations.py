@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 
 
 class Reservations:
@@ -59,6 +60,9 @@ class Reservations:
                 if prior['digest'] != digest:
                     raise ValueError('conflicting submission')
                 return prior
+            # Expiry prohibits a new launch, not reading an earlier one.
+            if type(plan['expires']) is not int or time.time() >= plan['expires']:
+                raise ValueError('expired')
             used, spent = self.db.execute(
                 """SELECT count(CASE WHEN status!='stopped' THEN 1 END),
                           coalesce(sum(micros),0) FROM jobs""").fetchone()

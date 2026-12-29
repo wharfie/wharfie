@@ -105,6 +105,70 @@ class WorkerTests(unittest.TestCase):
             self.assertFalse(self.ledger.claim('second', next_job['attempt']))
         self.assertEqual(self.ledger.inspect('second')['state'], 'expired')
 
+    def launch(self, attempt):
+        with patch('worker.os.getuid', return_value=1000):
+            return run(self.ledger, self.job, self.receipt, PROFILE, 'host-forge', attempt, print)
+
+    def test_expired_queued_job_does_not_hold_the_slot(self):
+        attempt = self.reserve()['attempt']
+        second = dict(self.receipt, submission='second')
+        with patch('worker.time.time', return_value=self.expires):
+            self.assertEqual(self.ledger.reserve(second, self.expires + 600)['state'], 'queued')
+            self.assertFalse(self.ledger.claim('first', attempt))
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['releases']), ('expired', 1))
+
+    def test_native_withdrawal_releases_a_queued_job(self):
+        attempt = self.reserve()['attempt']
+        (self.job / 'cancelled').touch()
+        with patch('worker.subprocess.check_output') as docker:
+            result = self.launch(attempt)
+            docker.assert_not_called()
+        self.assertEqual((result['state'], result['releases']), ('cancelled', 1))
+
+    def test_native_withdrawal_racing_the_claim_never_launches(self):
+        attempt = self.reserve()['attempt']
+        claim = self.ledger.claim
+
+        def withdraw_then_claim(*args):
+            (self.job / 'cancelled').touch()
+            return claim(*args)
+
+        with patch.object(self.ledger, 'claim', side_effect=withdraw_then_claim), \
+                patch('worker.subprocess.check_output') as docker:
+            result = self.launch(attempt)
+            docker.assert_not_called()
+        self.assertEqual((result['state'], result['releases']), ('cancelled', 1))
+
+    def test_native_withdrawal_wins_over_a_later_success(self):
+        attempt = self.reserve()['attempt']
+
+        def finish(*_):
+            (self.job / 'cancelled').touch()
+            return 'success'
+
+        with patch('worker.subprocess.check_output', return_value='c' * 64 + '\n'), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', side_effect=finish):
+            result = self.launch(attempt)
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('cancelled', None, 1))
+
+    def test_failed_removal_keeps_the_slot(self):
+        attempt = self.reserve()['attempt']
+        with patch('worker.subprocess.check_output', side_effect=['c' * 64 + '\n', TimeoutError()]), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'), \
+                self.assertRaises(TimeoutError):
+            self.launch(attempt)
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['releases']), ('claimed', 0))
+
+    def test_root_refusal_is_before_claim(self):
+        attempt = self.reserve()['attempt']
+        with patch('worker.os.getuid', return_value=0), \
+                self.assertRaisesRegex(ValueError, 'unprivileged'):
+            run(self.ledger, self.job, self.receipt, PROFILE, 'host-forge', attempt, print)
+        self.assertEqual(self.ledger.inspect('first')['state'], 'queued')
+
     def test_stop_requested_keeps_slot_until_all_descendants_gone(self):
         attempt = self.reserve()['attempt']
         self.assertTrue(self.ledger.claim('first', attempt))
@@ -156,12 +220,19 @@ class WorkerTests(unittest.TestCase):
         args = (self.root / 'budget', region, 1, 180, 60, 60, 1)
         original = Reservations(*args)
         start = Mock(side_effect=TimeoutError())
+        with patch('serverless.reservations.time.time', return_value=self.expires), \
+                self.assertRaisesRegex(ValueError, 'expired'):
+            original.submit('first', request, start)
+        start.assert_not_called()
+        self.assertIsNone(original.inspect('first'))
         with self.assertRaises(TimeoutError):
             original.submit('first', request, start)
         original.db.close()
         recovered = Reservations(*args)
         self.addCleanup(recovered.db.close)
-        row = recovered.submit('first', request, start)
+        # A lost reply can still be joined after the plan expires.
+        with patch('serverless.reservations.time.time', return_value=self.expires):
+            row = recovered.submit('first', request, start)
         self.assertEqual((row['status'], row['micros']), ('unknown', 120))
         with self.assertRaises(ValueError):
             recovered.submit('second', request, start)

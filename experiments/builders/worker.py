@@ -134,6 +134,9 @@ class Ledger:
     def reserve(self, receipt, expires):
         key = receipt['submission']
         with self.write():
+            # An unclaimed expired job can never start, so it must not hold a slot.
+            self.db.execute("""UPDATE jobs SET state='expired', releases=1
+                WHERE state='queued' AND deadline<=?""", (time.time(),))
             old = self.inspect(key)
             if old:
                 require(old['digest'] == receipt['digest'] and
@@ -275,7 +278,21 @@ def consume(process, evidence, stopping, seconds):
     return 'timeout'
 
 
+def withdraw(ledger, job, receipt, placement):
+    """Carry the native client's durable cancellation into an existing admission."""
+    if not os.path.lexists(job / 'cancelled'):
+        return None
+    row = ledger.inspect(receipt['submission'])
+    if (not row or row['placement'] != placement
+            or not row['digest'] == receipt['digest'] == sha(regular(job / 'request', 4 * MIB))):
+        return None
+    return ledger.cancel(row['submission'], row['attempt'])
+
+
 def submit(ledger, job, receipt, profile, placement):
+    withdrawn = withdraw(ledger, job, receipt, placement)
+    if withdrawn:
+        return withdrawn
     plan, _ = snapshot(job, receipt, profile, placement)
     return ledger.reserve(receipt, plan['expires'])
 
@@ -287,8 +304,18 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
     if attempt != record['attempt'] or record['state'] != 'queued':
         return record
     _, source = snapshot(job, receipt, profile, placement)
+    # Refuse before claiming: this is a proven non-start, not a stranded launch.
+    require(os.getuid() != 0, 'use an unprivileged supervisor')
     if not ledger.claim(key, attempt):
         return ledger.inspect(key)
+
+    def stopping():
+        withdraw(ledger, job, receipt, placement)
+        return ledger.inspect(key)['state'] == 'stopping'
+
+    if stopping():
+        # No container exists yet, so there is nothing left to stop.
+        return ledger.settle(key, attempt, 'worker-error', stopped=True)
     seconds = profile['max_seconds']
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -298,7 +325,6 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
             dest.write_bytes(blob)
             dest.chmod(0o444)
         # The disposable source copy is mounted read-only for this uid only.
-        require(os.getuid() != 0, 'use an unprivileged supervisor')
         command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt,
                    '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                    '--log-driver=none', '--pids-limit=128', '--cpus=2', '--memory=5g',
@@ -317,8 +343,9 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
             with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
                 try:
-                    outcome = consume(proc, Evidence(record, source, emit),
-                                      lambda: ledger.inspect(key)['state'] == 'stopping', seconds)
+                    outcome = consume(proc, Evidence(record, source, emit), stopping, seconds)
+                    # A withdrawal during the final output still wins over success.
+                    stopping()
                 finally:
                     if proc.poll() is None:
                         proc.kill()
