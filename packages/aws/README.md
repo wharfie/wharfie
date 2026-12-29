@@ -21,4 +21,4 @@ before use. Only the outer operator produced by `app package
 Ordinary application SEAs and the nested Linux payload remain AWS-provider-free.
 The generated entry, bundle, SEA blob, and executable evidence bind the graph
 actually bundled for that artifact. This package is not a generic provider or
-plugin API, and the preview workflow does not publish it to npm.
+plugin API.
