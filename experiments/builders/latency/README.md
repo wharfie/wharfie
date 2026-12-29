@@ -75,7 +75,8 @@ rust, gcc, glibc worker's `rustc -vV`, "13.3.0", "2.39"
 
 Then one line per check: all `benchmark.py` edit fields (`worktrees`, `jobs`,
 `worker`, `phase`, `edit`, `broken`, `diagnostic_s`, `elapsed_s`, `cpu_s`,
-`max_rss_bytes`), plus:
+`max_rss_bytes`). Use Cargo defaults (`jobs: null`) or two jobs per worktree
+(`jobs: 2`), the same for both modes. Also include:
 
 ```text
 submission       unique submission ID
@@ -102,11 +103,14 @@ the tool refuses its policy and profile as trial evidence.
 
 ## What the tool can and cannot catch
 
-It refuses incomplete or repeated edits, another laptop, baseline, toolchain,
-profile or placement, requests whose hashes do not match the edit, results for
-another request, fixes that were not rebuilt, and outcomes that differ from a
-clean check. It cannot detect a falsified file that says `measured`. Whoever
-accepts a decision must check the raw receipts and billing records.
+It refuses incomplete or repeated edits, a different baseline digest or system
+string, mismatched worker versions listed above, mixed profiles or placements,
+requests whose hashes do not match the edit, results for another request,
+fixes that were not rebuilt, and outcomes that differ from a clean check.
+The system string does not identify a physical laptop, and `rustc -vV` does
+not verify the Cargo version. Check both against the run records, along with
+the raw receipts and billing records. The tool cannot detect a falsified file
+that says `measured`.
 
 `parity_test.py` runs real local Cargo. It shows that keeping client
 modification times makes a warm target directory pass a same-size error. It

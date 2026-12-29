@@ -122,6 +122,20 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual((result['decision'], result['meets_all_targets']), ('defer', []))
         self.assertEqual(result['trials']['cold']['missed'], ['laptop_cpu'])
 
+    def test_exact_eighty_percent_cpu_reduction_passes(self):
+        rows = [json.loads(line) for line in BASELINE.read_text().splitlines()]
+        for row in rows:
+            if row.get('worktrees') == row.get('jobs') == 2 and row.get('edit', -1) >= 2:
+                row['cpu_s'] = 0.7
+        rows[-1]['warm']['cpu_s'] = dict(p50=0.7, p90=0.7)
+        baseline = self.write(rows)
+        cold, seeded = self.trial(cpu=0.14), self.trial(mode='seeded', cpu=0.140001)
+        for trial in (cold, seeded):
+            trial[0]['baseline'] = hashlib.sha256(baseline.read_bytes()).hexdigest()
+        result = self.decide(cold, seeded, baseline=baseline)['serverless']
+        self.assertEqual(result['meets_all_targets'], ['cold'])
+        self.assertEqual(result['trials']['cold']['laptop_cpu_reduction'], 0.8)
+
     def test_first_pair_is_excluded_from_latency_but_not_from_spend(self):
         rows = self.trial(micros=0, idle=24 * 50_000)
         for row in rows[1:5]:
@@ -143,6 +157,10 @@ class DecisionTests(unittest.TestCase):
                                 (lambda plan: plan['profile'].update(target='arm64'), 'wrong destination or target'),
                                 (lambda plan: plan.update(placement='host-forge'), 'wrong destination or target'),
                                 (lambda plan: plan.update(placement='laptop'), 'unknown placement'),
+                                (lambda plan: plan['profile'].pop('micros_per_second'), 'invalid profile'),
+                                (lambda plan: plan['profile'].update(max_bytes=1), 'invalid profile'),
+                                (lambda plan: plan['profile'].update(max_seconds=0), 'invalid profile'),
+                                (lambda plan: plan['manifest'].update(bytes=1), 'not this edit'),
                                 (lambda plan: plan['profile'].update(image='a' * 64), 'example profile'),
                                 (lambda plan: plan['profile'].update(destination='111111111111/us-east-1'),
                                  'example profile')):
@@ -220,10 +238,19 @@ class DecisionTests(unittest.TestCase):
         second[1]['submission'] = first[1]['submission']
         self.refuse('reused submission', first, second)
 
+    def test_matching_job_limits_still_have_to_be_benchmark_setups(self):
+        trials = [self.trial(mode=m) for m in ('cold', 'seeded')]
+        for rows in trials:
+            for row in rows[1:-1]:
+                row['jobs'] = 1
+        self.refuse('mixed setup', *trials)
+
     def test_baseline_must_be_the_complete_limited_local_run(self):
         rows = [json.loads(line) for line in BASELINE.read_text().splitlines()]
         single = [r for r in rows if r.get('worktrees') != 2]
-        for bad in (single, rows[:-3], [dict(rows[0], recipe=['build'])] + rows[1:]):
+        wrong_summary = rows[:-1] + [dict(rows[-1], warm=dict(rows[-1]['warm'], cpu_s=None))]
+        for bad in (single, rows[:-3], rows[:-1], wrong_summary, [dict(rows[0], recipe=['build'])] + rows[1:],
+                    [dict(rows[0], target=decide.TARGET)] + rows[1:], [dict(rows[0], preflight=None)] + rows[1:]):
             with self.assertRaises(ValueError):
                 self.decide(baseline=self.write(bad))
 

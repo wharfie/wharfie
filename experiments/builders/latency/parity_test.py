@@ -46,19 +46,26 @@ def sync(root, files, preserve_mtime=False):
             os.utime(path, (OLD, OLD))
 
 
-def check(root):
+def check(root, *, expect_fresh=False):
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN', 'CARGO_HOME')
            if k in os.environ}
     result = subprocess.run(['cargo', 'check', '--frozen', '--message-format=json'], cwd=root,
                             env=dict(env, CARGO_TARGET_DIR=str(root / 'target')), capture_output=True, text=True)
     found = []
+    artifacts = []
     for event in map(json.loads, result.stdout.splitlines()):
+        if event['reason'] == 'compiler-artifact':
+            target = event['target']
+            if target['name'] == 'parity' and target['kind'] == ['bin']:
+                artifacts.append(event.get('fresh'))
         if event['reason'] == 'compiler-message' and event['message']['level'] == 'error':
             message = event['message']
             spans = [(s['file_name'], s['line_start']) for s in message['spans'] if s['is_primary']]
             found.append(((message.get('code') or {}).get('code'), spans))
     if result.returncode not in (0, 101) or (result.returncode == 101) != bool(found):
         raise RuntimeError(result.stderr[-2000:])
+    if result.returncode == 0 and (len(artifacts) != 1 or artifacts[0] is not expect_fresh):
+        raise RuntimeError(f'Expected one parity binary with fresh={expect_fresh}, got {artifacts}')
     return result.returncode, found
 
 
@@ -75,7 +82,8 @@ class ParityTests(unittest.TestCase):
             return check(Path(temp))
 
     def test_checks_keep_the_selected_toolchain(self):
-        done = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+        artifact = dict(reason='compiler-artifact', target=dict(name='parity', kind=['bin']), fresh=False)
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps(artifact), stderr='')
         with patch.dict(os.environ, RUSTUP_TOOLCHAIN='1.100.1'), \
                 patch.object(subprocess, 'run', return_value=done) as run:
             self.assertEqual(check(self.root), (0, []))
@@ -87,7 +95,7 @@ class ParityTests(unittest.TestCase):
         sync(warm, BASE)
         self.assertEqual(check(warm), (0, []))
         sync(warm, BROKEN, preserve_mtime=True)
-        self.assertEqual(check(warm)[0], 0)  # The stale pass a warm lease must prevent.
+        self.assertEqual(check(warm, expect_fresh=True)[0], 0)  # The stale pass a warm lease must prevent.
         self.assertEqual(self.clean(BROKEN), (101, [('E0599', [('src/main.rs', 4)])]))
 
     def test_receiver_mtimes_and_exact_file_set_match_clean_checks(self):
@@ -106,7 +114,7 @@ class ParityTests(unittest.TestCase):
                 result = check(warm)
                 self.assertEqual(result, self.clean(files))
                 self.assertEqual(result[0], status)
-        self.assertEqual(check(other), (0, []))
+        self.assertEqual(check(other, expect_fresh=True), (0, []))
 
 
 if __name__ == '__main__':

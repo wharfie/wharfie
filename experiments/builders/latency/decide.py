@@ -4,9 +4,9 @@ Reads local files only. It never runs a trial, estimates a missing number or
 approves spend. See README.md for the trial format."""
 
 import argparse
+from fractions import Fraction
 import hashlib
 import json
-import math
 from pathlib import Path
 import re
 import sys
@@ -70,7 +70,7 @@ def check_edits(rows, name):
     for r in rows:
         where = f"{name}: {r['worker']} edit {r['edit']}"
         need(r.get('worktrees') == 2 and 'jobs' in r
-             and (r['jobs'] is None or (type(r['jobs']) is int and r['jobs'] > 0))
+             and (r['jobs'] is None or (type(r['jobs']) is int and r['jobs'] == 2))
              and r['jobs'] == rows[0]['jobs'], f'{where}: mixed setup')
         need(r.get('phase') == ('cold' if r['edit'] == 0 else 'edit')
              and r.get('broken') is (r['edit'] % 2 == 0), f'{where}: wrong phase or edit')
@@ -87,18 +87,30 @@ def check_edits(rows, name):
 
 
 def mean_cpu(rows):
-    return math.fsum(r['cpu_s'] for r in rows) / len(rows)
+    # Compare the recorded decimal means before rounding for the JSON report.
+    return sum(Fraction(str(r['cpu_s'])) for r in rows) / len(rows)
 
 
 def load_baseline(path):
     rows, digest = read(path)
-    need(rows[0].get('recipe') == bench.RECIPE and 'preflight' in rows[0], f'{path}: not a benchmark run')
-    need(isinstance(rows[0].get('system'), str) and rows[0]['system']
-         and 'release: 1.100.1' in str(rows[0].get('rust')).splitlines(),
+    header = rows[0]
+    preflight = header.get('preflight')
+    need(header.get('recipe') == bench.RECIPE and isinstance(preflight, dict)
+         and preflight.get('phase') == 'clean' and preflight.get('broken') is False,
+         f'{path}: not a benchmark run')
+    rust = str(header.get('rust')).splitlines()
+    need(isinstance(header.get('system'), str) and header['system']
+         and 'release: 1.100.1' in rust and f"host: {header.get('target')}" in rust,
          f'{path}: missing system or wrong baseline toolchain')
-    limited = [r for r in rows[1:] if r.get('worktrees') == 2 and r.get('jobs') == 2 and 'edit' in r]
-    warm = check_edits(limited, path)
-    return dict(sha256=digest, system=rows[0].get('system'), cpu_s=mean_cpu(warm), warm=bench.summary(warm))
+    # A longer run interrupted after a complete pair can look like a shorter run.
+    # benchmark.py ends the limited scenario (and the file) with its summary.
+    limited = [r for r in rows[1:] if r.get('worktrees') == 2 and r.get('jobs') == 2]
+    need(limited and limited[-1] is rows[-1] and 'warm' in limited[-1],
+         f'{path}: missing final limited-local summary')
+    warm = check_edits(limited[:-1], path)
+    measured = bench.summary(warm)
+    need(limited[-1]['warm'] == measured, f'{path}: limited-local summary differs from samples')
+    return dict(sha256=digest, system=header['system'], cpu_s=mean_cpu(warm), warm=measured)
 
 
 def fixture():
@@ -135,14 +147,18 @@ def load_trial(path, baseline):
     warm = check_edits(edits, path)
 
     expected, diagnostic = fixture()
+    sizes = {name: (bench.FIXTURE / name).stat().st_size for name in expected[False]}
+    source_bytes = sum(sizes.values())  # len -> lun does not change the length.
     plans = []
     for r in edits:
         where = f"{path}: {r['worker']} edit {r['edit']}"
         try:
             plan = json.loads(r['request'], object_pairs_hook=unique)
-            files = {name: entry['sha256'] for name, entry in plan['manifest']['files'].items()}
+            manifest = plan['manifest']
+            files = {name: entry['sha256'] for name, entry in manifest['files'].items()}
             plan = {key: plan[key] for key in ('recipe', 'policy', 'placement', 'profile')}
-            image, destination = plan['profile']['image'], plan['profile']['destination']
+            profile = plan['profile']
+            image, destination = profile['image'], profile['destination']
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             raise ValueError(f'{where}: missing or invalid request') from error
         need(plan['recipe'] == 'count-words/resident-check-v1', f'{where}: wrong recipe')
@@ -156,8 +172,14 @@ def load_trial(path, baseline):
         pattern = (r'[0-9]{12}/[a-z]{2}-(?:[a-z]+-)+[0-9]+' if serverless
                    else r'SHA256:(?:[0-9a-fA-F]{64}|[a-zA-Z0-9+/]{43})')
         need(isinstance(destination, str) and re.fullmatch(pattern, destination)
-             and plan['profile'].get('target') == TARGET, f'{where}: wrong destination or target')
-        need(files == expected[r['broken']], f'{where}: request is not this edit')
+             and profile.get('target') == TARGET, f'{where}: wrong destination or target')
+        # Compare complete client profiles, including the limits and rate.
+        need(all(type(profile.get(k)) is int for k in ('max_seconds', 'max_bytes', 'micros_per_second'))
+             and 0 < profile['max_seconds'] < 2**32 and 0 <= profile['micros_per_second'] < 2**32
+             and source_bytes <= profile['max_bytes'] <= 16 * 1024 * 1024, f'{where}: invalid profile limits or rate')
+        need(files == expected[r['broken']] and manifest.get('bytes') == source_bytes
+             and all(manifest['files'][name].get('size') == size for name, size in sizes.items()),
+             f'{where}: request is not this edit')
         need(r.get('digest') == hashlib.sha256(r['request'].encode()).hexdigest(),
              f'{where}: result for another request')
         need(type(r.get('exit_code')) is int and r['exit_code'] == (101 if r['broken'] else 0)
@@ -190,7 +212,7 @@ def load_trial(path, baseline):
         ('laptop_cpu', cpu * LAPTOP_CPU_FACTOR > baseline['cpu_s'])) if bad]
     return dict(mode=mode, plan=plans[0], jobs=edits[0]['jobs'], submissions=[r['submission'] for r in edits],
                 report=dict(sha256=digest, missed=missed, warm=measured,
-                            laptop_cpu_reduction=1 - cpu / baseline['cpu_s'],
+                            laptop_cpu_reduction=float(1 - cpu / baseline['cpu_s']),
                             usd_per_useful_edit=compute / len(edits) / 1e6, useful_edits=len(edits),
                             transfer_bytes=sum(r['transfer_bytes'] for r in edits), **charges))
 
@@ -227,7 +249,7 @@ def decide(baseline_path, trial_paths):
             decision='absent-data' if missing else 'defer' if enough else 'need-experiment',
             missing=missing, meets_all_targets=[mode for mode, r in reports.items() if not r['missed']],
             trials=reports)
-    return dict(baseline=baseline, placements=result)
+    return dict(baseline=dict(baseline, cpu_s=float(baseline['cpu_s'])), placements=result)
 
 
 def main():
