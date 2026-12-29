@@ -1,0 +1,129 @@
+"""Send an explicitly authorized recording to its pinned, single-principal builder."""
+
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+
+from artifact.receive import receive
+from dispatch import (BUILD, MAX_REPLY, capabilities, decode, encode, identity, pack,
+                      recording, regular, require)
+from host.placement import connection, preflight
+
+
+def message(stream, limit):
+    data = stream.readline(limit + 1)
+    require(len(data) <= limit and data.endswith(b'\n'), 'missing or oversized reply; inspect by ID')
+    return decode(data)
+
+
+class Host:
+    def __init__(self, root, key):
+        self.job, self.receipt, self.plan = recording(root, key)
+        self.key = key
+        self.digest = self.receipt['digest']
+        self.placement = self.plan['placement']
+        require(re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement),
+                'serverless execution requires a qualified provider; no fallback')
+        self.config = decode(regular(root / (self.placement + '.ssh.json'), 8192))
+        self.profile = decode(regular(root / (self.placement + '.json'), 8192))
+        require(self.plan['profile'] == self.profile, 'profile changed')
+
+    def verify(self, pin, cap, op):
+        preflight(self.placement[5:], self.plan, pin, cap, control=op in ('inspect', 'cancel'))
+        policy = dict(placement=self.placement, profile=self.profile,
+                      slots=self.config['slots'], builds=self.config['builds'])
+        expected = capabilities(policy, cap['state'])
+        require(type(policy['builds']) is bool and type(policy['slots']) is int
+                and cap == expected and all(type(x) is type(cap['profile'][n])
+                                            for n, x in self.profile.items()), 'host policy changed')
+
+    @contextmanager
+    def exchange(self, op, attempt=None):
+        cfg = self.config
+        with connection(cfg['host'], cfg['user'], Path(cfg['identity']), cfg['public_key'],
+                        cfg.get('port', 22)) as (pin, argv):
+            with subprocess.Popen(argv + ['wharfie-builder-host exchange'], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE) as ssh:
+                timer = threading.Timer(120, ssh.kill)
+                timer.start()
+                try:
+                    # The greeting and the transfer use the same authenticated channel.
+                    self.verify(pin, message(ssh.stdout, 8192), op)
+                    if op == 'submit':
+                        data = pack(self.job, self.receipt, self.profile, self.placement)
+                    else:
+                        data = encode(dict(op=op, submission=self.key, digest=self.digest,
+                                           attempt=attempt))
+                    ssh.stdin.write(data + b'\n')
+                    ssh.stdin.close()
+                    yield ssh.stdout, ssh
+                    require(ssh.stdout.read(1) == b'' and ssh.wait() == 0,
+                            'uncertain SSH result; inspect by ID')
+                finally:
+                    timer.cancel()
+                    if ssh.poll() is None:
+                        ssh.kill()
+
+    def request(self, op):
+        if op == 'cancel':
+            # Local fence survives a lost response. Repeat cancel until acknowledged.
+            (self.job / 'cancelled').touch(mode=0o600, exist_ok=True)
+        with self.exchange(op) as (stream, _):
+            row = message(stream, MAX_REPLY)
+        require(row['submission'] == self.key and row['digest'] == self.digest,
+                'unexpected submission or digest')
+        if row['state'] != 'unknown':
+            require(row['placement'] == self.placement and re.fullmatch('[0-9a-f]{32}', row['attempt']),
+                    'unexpected placement or attempt')
+            source = identity(self.plan, self.key, row['attempt'])['source']
+            for event in row.get('diagnostics', []):
+                require(all(event[k] == row[k] for k in ('attempt', 'submission', 'digest'))
+                        and event['sourceDigest'] == source
+                        and event['path'] in self.plan['manifest']['files'], 'stale diagnostic')
+        return row
+
+    def download(self, destination):
+        require(self.plan['recipe'] == BUILD, 'check has no executable')
+        row = self.request('inspect')
+        require(row.get('artifact') and row['state'] == 'complete' and row['outcome'] == 'success',
+                'no live executable')
+        attempt = row['attempt']
+        expected = identity(self.plan, self.key, attempt)
+        with self.exchange('download', attempt) as (stream, ssh):
+            def current():
+                return self.request('inspect').get('artifact')
+
+            class CheckedStream:
+                def read(self, size):
+                    chunk = stream.read(size)
+                    if not chunk:
+                        require(ssh.wait() == 0, 'interrupted download')
+                    return chunk
+
+            receive(CheckedStream(), row['artifact'], expected, current, destination)
+        return row['artifact']
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('op', choices=('submit', 'inspect', 'cancel', 'download'))
+    parser.add_argument('submission')
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    require((args.op == 'download') == bool(args.output), 'only download requires --output')
+    host = Host(Path.home() / '.wharfie-builder', args.submission)
+    result = host.download(args.output) if args.output else host.request(args.op)
+    print(encode(result).decode())
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc)[:480])

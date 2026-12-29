@@ -117,6 +117,50 @@ checksum="8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 }
 
 #[test]
+fn dispatch_binds_the_recipe_and_keeps_excluded_names_local() {
+    let f = Fixture::new();
+    write(&f.app, ".env", "local-only");
+    f.refuse(&["plan", "build", "--host", "forge"]);
+    let build = f.ok(&["plan", "build", "--host", "forge", "--for-dispatch"]);
+    assert!(build["localExclusions"].to_string().contains(".env"));
+    assert!(!build["plan"].to_string().contains(".env"));
+    let id = build["digest"].as_str().unwrap();
+    f.refuse(&[
+        "check",
+        "--for-dispatch",
+        "--host",
+        "forge",
+        "--plan",
+        id,
+        "--submission",
+        "link",
+    ]);
+    let receipt = f.ok(&[
+        "build",
+        "--for-dispatch",
+        "--host",
+        "forge",
+        "--plan",
+        id,
+        "--submission",
+        "link",
+    ]);
+    assert_eq!(receipt["digest"], id);
+    f.refuse(&["cancel", "--submission", "link"]);
+    write(&f.app, ".env.new", "also-private");
+    f.refuse(&[
+        "build",
+        "--for-dispatch",
+        "--host",
+        "forge",
+        "--plan",
+        id,
+        "--submission",
+        "next",
+    ]);
+}
+
+#[test]
 fn requires_the_standalone_resident_recipe() {
     let f = Fixture::new();
     let cargo = fs::read_to_string(f.app.join("Cargo.toml")).unwrap();

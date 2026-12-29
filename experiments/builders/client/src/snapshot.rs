@@ -18,6 +18,14 @@ pub struct Manifest {
     bytes: usize,
 }
 
+impl Manifest {
+    // Bind changes to the exclusion list without disclosing private filenames.
+    pub fn redact_exclusions(&mut self) -> BTreeSet<String> {
+        let hash = digest(&serde_json::to_vec(&self.excluded).unwrap());
+        std::mem::replace(&mut self.excluded, BTreeSet::from([hash]))
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Entry {
     sha256: String,

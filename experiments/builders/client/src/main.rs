@@ -132,18 +132,19 @@ fn run() -> Result<serde_json::Value> {
     let op = args
         .next()
         .context("expected plan, check, inspect or cancel")?;
-    if op == "plan" {
-        ensure!(
-            args.next().as_deref() == Some("check"),
-            "plan requires check"
-        );
-    }
+    let recipe = if op == "plan" {
+        args.next().context("expected recipe")?
+    } else {
+        op.clone()
+    };
+    let mut dispatch = false;
     let mut placement = None;
     let mut key = None;
     let mut approved = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => (),
+            "--for-dispatch" if !dispatch => dispatch = true,
             "--remote" if placement.is_none() => placement = Some("serverless".to_string()),
             "--host" if placement.is_none() => {
                 let host = args.next().context("missing host")?;
@@ -187,20 +188,26 @@ fn run() -> Result<serde_json::Value> {
     let job = state.join(job);
     if matches!(op.as_str(), "inspect" | "cancel") {
         ensure!(
-            key.is_some() && placement.is_none() && approved.is_none(),
+            key.is_some() && placement.is_none() && approved.is_none() && !dispatch,
             "only --submission accepted"
         );
         trusted_dir(&job, 0o077)?;
         let plan: Plan = serde_json::from_slice(&read(&job.join("request"))?)?;
         let marker = job.join("cancelled");
         if op == "cancel" {
+            ensure!(
+                plan.policy == "local-recording-only/locked-source-v1",
+                "use remote.py cancel for a dispatch recording"
+            );
             save(&marker, b"")?;
         }
         return receipt(&job, key, &plan);
     }
     ensure!(
-        (op == "check" && key.is_some()) || (op == "plan" && key.is_none() && approved.is_none()),
-        "expected plan check or check --submission ID"
+        (recipe == "check" || (recipe == "build" && dispatch))
+            && ((op != "plan" && key.is_some())
+                || (op == "plan" && key.is_none() && approved.is_none())),
+        "expected plan check/build or a submission ID; build requires --for-dispatch"
     );
     let placement = placement.context("choose --remote or --host NAME")?;
     let root = env::current_dir()?;
@@ -217,7 +224,8 @@ fn run() -> Result<serde_json::Value> {
             && profile.image.bytes().all(|c| c.is_ascii_hexdigit())
             && profile.max_bytes > 0
             && profile.max_bytes <= 16 * 1024 * 1024
-            && profile.max_seconds > 0,
+            && profile.max_seconds > 0
+            && (!dispatch || profile.max_seconds <= 900),
         "invalid profile or target"
     );
     let expires = if let Some(id) = &approved {
@@ -240,10 +248,16 @@ fn run() -> Result<serde_json::Value> {
             "runtime data overlaps project"
         );
     }
-    let snapshot = snapshot::capture(&root, profile.max_bytes)?;
+    let mut snapshot = snapshot::capture(&root, profile.max_bytes)?;
+    let exclusions = dispatch.then(|| snapshot.manifest.redact_exclusions());
     let plan = Plan {
-        recipe: "count-words/resident-check-v1".to_owned(),
-        policy: "local-recording-only/locked-source-v1".to_owned(),
+        recipe: format!("count-words/resident-{recipe}-v1"),
+        policy: if dispatch {
+            "operator-dispatch/locked-source-v1"
+        } else {
+            "local-recording-only/locked-source-v1"
+        }
+        .to_owned(),
         placement,
         profile,
         manifest: snapshot.manifest,
@@ -257,10 +271,11 @@ fn run() -> Result<serde_json::Value> {
     // Recheck after staging: a large submission can take time to flush.
     // Only bytes from the first capture can ever enter the job.
     let verify = || -> Result<()> {
-        ensure!(
-            plan.manifest == snapshot::capture(&root, plan.profile.max_bytes)?.manifest,
-            "source changed while capturing"
-        );
+        let mut current = snapshot::capture(&root, plan.profile.max_bytes)?.manifest;
+        if dispatch {
+            current.redact_exclusions();
+        }
+        ensure!(plan.manifest == current, "source changed while capturing");
         ensure!(
             serde_json::from_slice::<Profile>(&read(&profile_path)?)? == plan.profile,
             "profile changed"
@@ -273,7 +288,7 @@ fn run() -> Result<serde_json::Value> {
         ensure!(expires > now()?, "expired plan");
         save(&path, &data)?;
         return Ok(
-            json!({"kind":"wharfie.builder.plan","schemaVersion":1,"digest":id,
+            json!({"kind":"wharfie.builder.plan","schemaVersion":1,"digest":id,"localExclusions":exclusions,
             "computeMicros":u64::from(plan.profile.max_seconds)*u64::from(plan.profile.micros_per_second),"plan":plan}),
         );
     }
