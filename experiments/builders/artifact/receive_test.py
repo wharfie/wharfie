@@ -50,12 +50,24 @@ class Transfer(unittest.TestCase):
                 receive(io.BytesIO(self.data), self.receipt, self.expected, current, self.dest, clock)
         self.assertEqual(list(self.dest.parent.iterdir()), [])
 
+    def test_requires_a_private_destination_before_reading_the_stream(self):
+        shared = self.dest.parent / 'shared'
+        shared.mkdir()
+        shared.chmod(0o750)
+        stream = io.BytesIO(self.data)
+        with self.assertRaisesRegex(ValueError, 'private'):
+            receive(stream, self.receipt, self.expected, lambda: self.receipt, shared / 'moved')
+        self.assertEqual(stream.tell(), 0)
+        self.assertEqual(list(shared.iterdir()), [])
+
     def test_rejects_wrong_bytes_format_and_loader(self):
         self.assertIn(LOADER, self.data)
         for blob in [self.data[:-1], self.data + b'!', bytes(64) + self.data[64:]]:
             with self.assertRaises(ValueError):
                 receive(io.BytesIO(blob), self.receipt, self.expected, lambda: self.receipt, self.dest)
-        for blob in [self.data.replace(LOADER, b'x' * len(LOADER), 1),
+        # Even a matching receipt cannot make an out-of-segment ELF64 entry executable.
+        bad_entry = self.data[:24] + b'\xff' * 8 + self.data[32:]
+        for blob in [bad_entry, self.data.replace(LOADER, b'x' * len(LOADER), 1),
                      self.data[:18] + b'\xb7\x00' + self.data[20:], bytes(len(self.data))]:
             other = dict(self.receipt, sha256=sha(blob))
             with self.assertRaises(ValueError):
