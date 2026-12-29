@@ -207,6 +207,13 @@ assets again and exercises the standalone binary with an empty `PATH`. That
 check can report a public-distribution failure, but it does not undo publication
 or move an npm dist-tag.
 
+After the public download check passes, update the installation examples
+and the `publishedVersion` in `test/cli/docs-command-surface.test.js`.
+Use that same release tag for both Cargo dependencies and the MCP example
+in the [Rust guide](rust-applications.md). Build the example from outside
+the Wharfie checkout and check that `Cargo.lock` pins both crates to the
+released commit.
+
 A rerun resumes a matching draft, accepts a matching npm publication when an
 earlier command response was lost, and treats an already finalized exact
 release as success. It never overwrites release assets, republishes an existing

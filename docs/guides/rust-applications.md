@@ -691,10 +691,11 @@ For a persistent service, updates and recovery during an activity, see
 ## Serve local MCP tools
 
 Add `features = ["mcp"]` to your existing `wharfie-resident` dependency
-in `Cargo.toml`. For example, with a local checkout:
+in `Cargo.toml`. Keep both crates on the same tag or local checkout.
+For the tagged example above, the resident line becomes:
 
 ```toml
-wharfie-resident = { path = "/path/to/wharfie/sdk/rust/resident", features = ["mcp"] }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19", features = ["mcp"] }
 ```
 
 Add an `mcp.tools` object to your embedded manifest. Each tool selects one
