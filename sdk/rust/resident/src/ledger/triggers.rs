@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, pa
 use serde_json::{Value, json};
 
 pub(crate) mod handoff;
+pub(crate) mod health;
 
 // Tables that a v4 store gets when the first worker with triggers starts, or
 // when it is handed to another revision. The binding lists each schedule of
@@ -608,11 +609,16 @@ impl Ledger {
         Ok(Delivered::Started(run_id))
     }
 
-    /// The progress of each schedule and the latest run of each trigger.
+    /// The progress and health of each schedule and the latest run of each
+    /// trigger.
     pub fn trigger_status(&mut self) -> Result<Value> {
+        Ok(self.read_triggers()?.0)
+    }
+
+    fn read_triggers(&mut self) -> Result<(Value, Vec<(String, health::Health)>)> {
         let tx = self.0.transaction()?;
         if !has_tables(&tx)? {
-            return Ok(json!({"schedules": [], "webhooks": []}));
+            return Ok((json!({"schedules": [], "webhooks": []}), vec![]));
         }
         let authority = admission::read_authority(&tx)?;
         handoff::progress(&tx, &self.1.app_id, &authority.revision)?;
@@ -662,9 +668,16 @@ impl Ledger {
             }))
         })?;
         let mut schedules = schedules.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut all_health = Vec::new();
         for schedule in &mut schedules {
             let id = schedule["scheduleId"].as_str().unwrap_or_default();
-            let Some(login) = last_login(&tx, id)? else {
+            let boundary = schedule["activationBoundary"].as_u64();
+            let health = health::read(&tx, &self.1.app_id, id, boundary.context("boundary")?)?;
+            let shown = serde_json::to_value(&health)?;
+            all_health.push((id.to_owned(), health));
+            let login = last_login(&tx, id)?;
+            schedule["health"] = shown;
+            let Some(login) = login else {
                 continue;
             };
             let latest = &mut schedule["latest"];
@@ -679,10 +692,11 @@ impl Ledger {
                 latest["loginMode"] = json!(login.mode);
             }
         }
-        Ok(json!({
+        let status = json!({
             "schedules": schedules,
             "webhooks": webhooks.collect::<rusqlite::Result<Vec<_>>>()?,
-        }))
+        });
+        Ok((status, all_health))
     }
 }
 
