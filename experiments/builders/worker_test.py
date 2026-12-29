@@ -102,6 +102,14 @@ class WorkerTests(unittest.TestCase):
             self.reserve()
         self.assertIsNone(self.ledger.inspect('first'))
 
+    def test_unstageable_name_does_not_strand_a_claim(self):
+        self.files['src/' + 'z' * 253 + '.rs'] = self.files['src/main.rs']
+        self.plan['manifest']['bytes'] += self.files['src/main.rs']['size']
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'unsupported source path'):
+            self.reserve()
+        self.assertIsNone(self.ledger.inspect('first'))
+
     def test_race_and_lost_responses_across_clients(self):
         gate = threading.Barrier(2)
 
@@ -237,6 +245,52 @@ class WorkerTests(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual([args[0][1] for args, _ in docker.call_args_list], ['create', 'rm'])
         self.assertEqual(result['state'], 'cancelled')
+
+    def test_expiry_during_creation_requires_removal_without_start(self):
+        attempt = self.reserve()['attempt']
+
+        def create_or_remove(command, **_):
+            if command[1] == 'create':
+                clock.return_value = self.expires
+            self.assertEqual(self.ledger.inspect('first')['releases'], 0)
+            return 'c' * 64
+
+        with patch('worker.time.time', return_value=self.expires - 1) as clock, \
+                patch('worker.subprocess.check_output', side_effect=create_or_remove) as docker, \
+                patch('worker.subprocess.Popen') as launch:
+            result = self.launch(attempt)
+        launch.assert_not_called()
+        self.assertEqual([args[0][1] for args, _ in docker.call_args_list], ['create', 'rm'])
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('expired', None, 1))
+
+    def test_withdrawal_before_settlement_beats_success(self):
+        attempt = self.reserve()['attempt']
+        settle = self.ledger.settle
+
+        def withdraw_then_settle(*args, **kwargs):
+            (self.job / 'cancelled').touch()
+            return settle(*args, **kwargs)
+
+        with patch('worker.subprocess.check_output', return_value='c' * 64), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'), \
+                patch.object(self.ledger, 'settle', side_effect=withdraw_then_settle):
+            result = self.launch(attempt)
+        self.assertEqual((result['state'], result['outcome'], result['releases']),
+                         ('cancelled', None, 1))
+
+    def test_failed_source_cleanup_keeps_the_slot(self):
+        attempt = self.reserve()['attempt']
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('worker.tempfile.TemporaryDirectory') as staging, \
+                patch('worker.subprocess.check_output', return_value='c' * 64), \
+                patch('worker.subprocess.Popen'), patch('worker.consume', return_value='success'):
+            staging.return_value.__enter__.return_value = directory
+            staging.return_value.__exit__.side_effect = OSError('cleanup failed')
+            with self.assertRaisesRegex(OSError, 'cleanup failed'):
+                self.launch(attempt)
+        row = self.ledger.inspect('first')
+        self.assertEqual((row['state'], row['outcome'], row['releases']), ('claimed', None, 0))
 
     def test_failed_removal_keeps_the_slot(self):
         attempt = self.reserve()['attempt']

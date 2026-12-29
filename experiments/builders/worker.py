@@ -94,7 +94,8 @@ def snapshot(job, receipt, profile, placement):
     total = 0
     for name, entry in files.items():
         require(name in ('Cargo.toml', 'Cargo.lock', 'src/app.json') or
-                re.fullmatch(r'src/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.rs', name),
+                (len(name.rpartition('/')[0]) < 512 and name.count('/') < 32 and
+                 re.fullmatch(r'src/(?:[a-zA-Z0-9_-]{1,255}/)*[a-zA-Z0-9_-]{1,252}\.rs', name)),
                 'unsupported source path')
         require(set(entry) == {'sha256', 'size', 'mode'}
                 and re.fullmatch('[a-f0-9]{64}', entry['sha256'])
@@ -189,14 +190,20 @@ class Ledger:
             if revoke:
                 self.db.execute("UPDATE jobs SET state='stopping' WHERE state='claimed'")
 
-    def settle(self, key, attempt, outcome, *, stopped):
+    def settle(self, key, attempt, outcome, *, stopped, withdrawal=None, expired=False):
         require(stopped is True and outcome in OUTCOMES, 'stop or result unverified')
         with self.write():
-            self.db.execute("""UPDATE jobs SET
-                state=CASE state WHEN 'stopping' THEN 'cancelled' ELSE 'complete' END,
-                outcome=CASE state WHEN 'claimed' THEN ? ELSE NULL END, releases=1
-                WHERE submission=? AND attempt=? AND state IN ('claimed','stopping')""",
-                            (outcome, key, attempt))
+            row = self.inspect(key)
+            if not row or row['attempt'] != attempt or row['state'] not in ('claimed', 'stopping'):
+                return row
+            # Sample native cancellation after waiting for the write lock.
+            state = 'complete'
+            if row['state'] == 'stopping' or (withdrawal and os.path.lexists(withdrawal)):
+                state, outcome = 'cancelled', None
+            elif expired:
+                state, outcome = 'expired', None
+            self.db.execute("UPDATE jobs SET state=?, outcome=?, releases=1 WHERE attempt=?",
+                            (state, outcome, attempt))
             return self.inspect(key)
 
 
@@ -393,8 +400,13 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
         container = subprocess.check_output(command, text=True, timeout=30).strip()
         require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
         outcome = 'worker-error'
+        failure = None
+        expired = False
         try:
-            if not stopping():
+            # Creation can outlast the approval. Do not expire a running check.
+            cancelled = stopping()
+            expired = time.time() >= record['deadline']
+            if not expired and not cancelled:
                 with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
                     try:
@@ -403,13 +415,18 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+        except Exception as error:
+            failure = error
+            outcome = 'worker-error'
         finally:
             # Disconnect or a timeout is not proof of physical stop. A failed
             # remove leaves the claim held for explicit operator reconciliation.
             removed = subprocess.check_output(['docker', 'rm', '-f', container],
                                               timeout=30, text=True).strip()
             require(removed == container, 'unknown physical stop')
-            # Include withdrawals during container creation, final output or cleanup.
-            stopping()
-            result = ledger.settle(key, attempt, outcome, stopped=True)
+    # Both exact container removal and disposal of the staged source must succeed.
+    result = ledger.settle(key, attempt, outcome, stopped=True,
+                           withdrawal=job / 'cancelled', expired=expired)
+    if failure is not None:
+        raise failure
     return result
