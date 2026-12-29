@@ -1745,8 +1745,11 @@ async function readNpmVersions(candidate, command) {
       '--json',
       `--registry=${NPM_REGISTRY}`,
     ]);
-    const value = parseJson(result.stdout, 'npm versions inspection');
-    if (value === null) return [];
+    const response = parseJson(result.stdout, 'npm versions inspection');
+    if (response === null) return [];
+    // npm view unwraps a one-element array, even with --json. A newly
+    // registered package therefore reports its only version as a string.
+    const value = typeof response === 'string' ? [response] : response;
     if (!Array.isArray(value)) {
       throw new TypeError('npm versions inspection must return an array.');
     }

@@ -282,7 +282,6 @@ describe('preview consumer contract', () => {
     ).toBe(COMMIT);
   });
 
-  /** @type {Array<[string, (statement: Record<string, any>) => void]>} */
   it('requires a distinct verified AWS subject for the same commit', () => {
     const manifest = makeRegistryManifest();
     const aws = {
@@ -312,6 +311,7 @@ describe('preview consumer contract', () => {
     ).toThrow(/one verified/u);
   });
 
+  /** @type {Array<[string, (statement: Record<string, any>) => void]>} */
   const provenanceMismatches = [
     [
       'package name',

@@ -268,6 +268,8 @@ describe('preview release contract', () => {
     ]);
     expect(publishJob).toContain('fetch-depth: 0');
     expect(publishJob).toContain('--defer-finalize');
+    // Two sequential npm visibility waits plus the draft wait and consumer audit.
+    expect(publishJob).toContain('timeout-minutes: 60');
     expect(publishJob.indexOf('verify publication guard')).toBeLessThan(
       publishJob.indexOf('install pinned npm'),
     );
