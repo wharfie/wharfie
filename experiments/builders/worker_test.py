@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from host.placement import preflight
 from serverless.reservations import Reservations
-from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, reconcile, run, sha, submit
+from worker import CHECK, Evidence, FIXTURE, Ledger, MIB, TARGET, qualify, reconcile, run, sha, submit
 
 
 PROFILE = dict(destination='SHA256:' + 'b' * 64, image='a' * 64, target=TARGET,
@@ -92,6 +92,25 @@ class WorkerTests(unittest.TestCase):
         self.ledger.settle('first', a[0], 'worker-error', stopped=True)
         self.assertEqual(self.reserve()['outcome'], 'success')
         self.assertEqual(self.reserve()['releases'], 1)
+
+    def test_bad_image_target_and_lock_are_separate_preflight_failures(self):
+        for status, reason in [(78, 'unsupported-toolchain'), (66, 'unavailable-input')]:
+            with patch('worker.subprocess.run', return_value=Mock(returncode=status)), \
+                    self.assertRaisesRegex(ValueError, reason):
+                qualify(PROFILE['image'])
+        self.plan['profile'] = dict(PROFILE, target='aarch64-unknown-linux-gnu')
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'unsupported target'):
+            self.reserve()
+        self.plan['profile'] = PROFILE
+        data = b'# stale'
+        (self.job / 'blobs' / sha(data)).write_bytes(data)
+        self.files['Cargo.lock'] = dict(sha256=sha(data), mode=420, size=len(data))
+        self.plan['manifest']['bytes'] = sum(entry['size'] for entry in self.files.values())
+        self.record()
+        with self.assertRaisesRegex(ValueError, 'stale-lock'):
+            self.reserve()
+        self.assertIsNone(self.ledger.inspect('first'))
 
     def test_cancel_and_expire_before_start(self):
         attempt = self.reserve()['attempt']
@@ -225,7 +244,7 @@ class WorkerTests(unittest.TestCase):
             self.ledger.reserve(dict(self.receipt, submission='next'), self.expires)
 
     def test_finish_alone_cannot_certify_the_selected_binary(self):
-        proof = Evidence(self.reserve(), self.files, print)
+        proof = Evidence(self.reserve(), self.plan['manifest'], print)
         proof.observe(b'{"reason":"build-finished","success":true}')
         self.assertEqual(proof.result(0), 'worker-error')
 
@@ -275,6 +294,32 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             recovered.submit('second', request, start)
         start.assert_called_once_with(row['dispatch'], row['digest'])
+
+    def test_racing_dispatches_cannot_double_spend_a_slot_or_allowance(self):
+        region = '111111111111/us-east-1'
+        plan = dict(self.plan, placement='serverless',
+                    profile=dict(PROFILE, destination=region, max_seconds=61))
+        request = json.dumps(plan).encode()
+        for slots, budget in [(1, 240), (2, 180)]:
+            args = (self.root / f'budget-{slots}', region, slots, budget, 60, 60, 1)
+            Reservations(*args).db.close()
+            gate = threading.Barrier(2)
+            start = Mock(return_value='only-build')
+
+            def send(key):
+                db = Reservations(*args)
+                try:
+                    gate.wait(timeout=5)
+                    return db.submit(key, request, start)['status']
+                except ValueError as error:
+                    return str(error)
+                finally:
+                    db.db.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(send, ['one', 'two']))
+            self.assertCountEqual(results, ['accepted', 'slot or compute allowance exhausted'])
+            start.assert_called_once()
 
 
 if __name__ == '__main__':

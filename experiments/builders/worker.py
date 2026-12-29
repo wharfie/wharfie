@@ -60,17 +60,19 @@ def snapshot(job, receipt, profile, placement):
             and receipt == dict(kind='wharfie.builder.job', schemaVersion=1,
                                 submission=key, placement=placement,
                                 digest=sha(data), state='recorded'), 'wrong receipt')
+    require(profile['target'] == TARGET and plan['profile']['target'] == TARGET,
+            'unsupported target')
     require(set(plan) == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
             and plan['policy'] == 'local-recording-only/locked-source-v1'
             and plan['recipe'] == CHECK and plan['placement'] == placement
-            and plan['profile'] == profile and profile['target'] == TARGET
+            and plan['profile'] == profile
             and re.fullmatch('[a-f0-9]{64}', profile['image'])
             and type(plan['expires']) is int, 'wrong recipe or placement')
     require(set(profile) == {'destination', 'image', 'target', 'max_bytes',
                              'max_seconds', 'micros_per_second'}
             and all(type(plan['profile'][k]) is int for k in
                     ('max_seconds', 'max_bytes', 'micros_per_second'))
-            and 0 < profile['max_seconds'] <= 900
+            and 0 <= profile['micros_per_second'] and 0 < profile['max_seconds'] <= 900
             and 0 < profile['max_bytes'] <= 16 * MIB, 'invalid limit')
     manifest = plan['manifest']
     files = manifest['files']
@@ -193,9 +195,11 @@ class Ledger:
 class Evidence:
     """Accept only the selected, newly checked binary. Never return arbitrary worker output."""
 
-    def __init__(self, record, paths, emit):
+    def __init__(self, record, manifest, emit):
         self.record = record
-        self.paths = paths
+        self.paths = manifest['files']
+        self.source_digest = sha(json.dumps(manifest, separators=(',', ':'),
+                                            ensure_ascii=False).encode())
         self.emit = emit
         self.finished = None
         self.artifact = False
@@ -225,7 +229,8 @@ class Evidence:
                 name = span['file_name'].removeprefix('/source/')
                 if span['is_primary'] and name in self.paths and self.errors <= 24:
                     self.emit({k: self.record[k] for k in ('submission', 'digest', 'attempt')} |
-                              {'path': name, 'line': span['line_start'], 'column': span['column_start'],
+                              {'sourceDigest': self.source_digest, 'path': name,
+                               'line': span['line_start'], 'column': span['column_start'],
                                'code': (message.get('code') or {}).get('code'),
                                'message': message['message'][:480]})
                     break
@@ -241,12 +246,31 @@ class Evidence:
 
 # No caller-supplied shell code. The image contains only the native toolchain
 # and the public dependency seed, copied to private writable storage per job.
-PREPARE = '''set -eu
+TOOLCHAIN = '''set -eu
 test "$(gcc -dumpfullversion)" = 13.3.0 || exit 78
 test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39" || exit 78
 test "$(rustc --version | cut -d' ' -f2)" = 1.100.1 || exit 78
 test "$(cargo --version | cut -d' ' -f2)" = 1.100.1 || exit 78
 rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu' || exit 78
+'''
+
+
+def qualify(image):
+    """Check the operator-selected local image before admitting any requests."""
+    require(re.fullmatch('[0-9a-f]{64}', image), 'expected local image digest')
+    check = TOOLCHAIN + 'test -r /seed/git && test -r /seed/registry || exit 66'
+    result = subprocess.run(['docker', 'run', '--rm', '--pull=never', '--network=none',
+                             '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                             '--pids-limit=64', '--cpus=1', '--memory=512m', '--log-driver=none',
+                             '--user=65534:65534', '--workdir=/', '--entrypoint=/usr/bin/timeout',
+                             'sha256:' + image, '-k', '2s', '15s', '/bin/sh', '-c', check],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
+    require(result.returncode != 66, 'unavailable-input')
+    require(result.returncode == 0, 'unsupported-toolchain')
+    return image
+
+
+PREPARE = TOOLCHAIN + '''
 mkdir /work/home /work/tmp /work/cargo
 cp -R /seed/. /work/cargo/ || exit 66
 cargo metadata --frozen --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null || exit 66
@@ -313,7 +337,7 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
     key = record['submission']
     if attempt != record['attempt'] or record['state'] != 'queued':
         return record
-    _, source = snapshot(job, receipt, profile, placement)
+    plan, source = snapshot(job, receipt, profile, placement)
     # Refuse before claiming: this is a proven non-start, not a stranded launch.
     require(os.getuid() != 0, 'use an unprivileged supervisor')
     if not ledger.claim(key, attempt):
@@ -354,7 +378,8 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
                 with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
                     try:
-                        outcome = consume(proc, Evidence(record, source, emit), stopping, seconds)
+                        evidence = Evidence(record, plan['manifest'], emit)
+                        outcome = consume(proc, evidence, stopping, seconds)
                     finally:
                         if proc.poll() is None:
                             proc.kill()

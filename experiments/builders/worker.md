@@ -8,9 +8,11 @@ to transfer a recording.
 
 1. Build a disposable image from a native toolchain and the fixed public
    fixture. Only the seed stage can fetch. Use the resulting local image ID,
-   never a floating tag, in the worker profile. The worker checks actual
-   versions before running project code. This image is not a deployment
-   recommendation.
+   never a floating tag, in the worker profile. The supervisor calls
+   `qualify` without a source mount before admitting any requests. It checks
+   the actual versions and seed directories. The job checks those versions
+   again and resolves the locked inputs offline before starting Cargo check.
+   This image is not a deployment recommendation.
 2. Record the broken and fixed edits separately. The worker accepts a
    matching receipt, profile and digest, validates every blob, and requires
    byte-identical Cargo inputs to the seeded fixture. The private spool and
@@ -26,7 +28,9 @@ to transfer a recording.
    is mounted. A watchdog inside the container bounds command lifetime.
    The parent limits the output stream, emits mapped diagnostics, checks the
    exact non-fresh Cargo target and removes the container by full ID before
-   releasing the slot.
+   releasing the slot. Each diagnostic includes the request `digest`, attempt,
+   submission and `sourceDigest` (SHA-256 of just the ordered, compact UTF-8
+   manifest, including modes, exclusions and byte counts).
 
 Only `complete` with `outcome: success` means the check passed. Use
 `reconcile(ledger, submission, digest, attempt)` after a lost reply; omit
@@ -55,7 +59,10 @@ alone proves nothing. The prototype has no automatic orphan collector.
   after token expiry, service-role separation and verified cleanup.
 
 Run `python3 -B experiments/builders/worker_test.py` on a CI runner for the
-provider-free fault cases. The Docker proof additionally checks real Cargo
-diagnostics, rejoining, terminal replay and cancellation with a running
-descendant. It does not establish placement
-parity, remote performance, lease eligibility or executable identity.
+provider-free fault cases. The Docker proof drops requests and replies on
+both sides of admission and loses the completion reply. It counts frozen
+check invocations separately from container starts: zero for a pre-claim
+withdrawal and one each for the broken edit and its fix, including replay.
+A separate sentinel checks cancellation while a child is running. These
+results do not establish placement parity, remote performance, lease
+eligibility or executable identity.
