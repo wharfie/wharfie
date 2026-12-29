@@ -184,9 +184,16 @@ def prove(root, client, image):
             require(settled(cancelled)['state'] == 'cancelled', 'cancel lost')
             interrupted = record('restart')
             name = running(interrupted.request('submit'))
+            removed = record('removed')
+            removed_name = running(removed.request('submit'))
+        # Simulate a lost removal response after the daemon died. The other
+        # job still has a live process tree for the new supervisor to remove.
+        subprocess.check_call(['docker', 'rm', '-f', removed_name])
+        require(removed.request('inspect')['releases'] == 0, 'unobserved removal released slot')
         require(interrupted.request('inspect')['releases'] == 0, 'early release after daemon loss')
         with daemon(service, ledger):
             require(settled(interrupted)['outcome'] == 'worker-error', 'restart lost claim')
+            require(settled(removed)['outcome'] == 'worker-error', 'removal not reconciled')
             require(name not in subprocess.check_output(['docker', 'ps', '-a', '--format', '{{.Names}}'],
                                                         text=True).splitlines(), 'container leaked')
             linked = record('link', recipe='build')

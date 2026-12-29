@@ -368,6 +368,13 @@ class WorkerTests(unittest.TestCase):
         proof.observe(b'{"reason":"build-finished","success":true}')
         self.assertEqual(proof.result(0), 'success')
         self.assertEqual(proof.result(101), 'worker-error')
+        for fresh in (False, True):
+            proof = Evidence(self.reserve(), self.plan['manifest'], print, seeded=True)
+            proof.observe(json.dumps(dict(reason='compiler-artifact', fresh=fresh,
+                                          target=dict(kind=['lib'], name='wharfie_app'))))
+            proof.observe(json.dumps(event))
+            proof.observe(b'{"reason":"build-finished","success":true}')
+            self.assertEqual(proof.result(0), 'success' if fresh else 'worker-error')
 
     def test_target_failure_without_primary_source_evidence_is_not_a_compile_error(self):
         target = dict(kind=['bin'], name='count-words', src_path='/source/src/main.rs')

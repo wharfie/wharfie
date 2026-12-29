@@ -7,6 +7,10 @@ no compiler ran, no source left the computer and there is no remote job to
 stop. `cancelled` marks that recording withdrawn. Execution and recovery
 belong to [#363](https://github.com/wharfie/wharfie/issues/363).
 
+For an explicitly transferable recording use [the dispatch procedure](../remote.md)
+instead. `--for-dispatch` changes the policy and digest; ordinary recordings
+are never transferable. Use `remote.py` for remote state and cancellation.
+
 From this directory on Apple silicon macOS or Linux, build once with Rust
 1.100.1:
 

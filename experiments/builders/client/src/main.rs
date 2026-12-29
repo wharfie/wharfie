@@ -229,8 +229,8 @@ fn run() -> Result<serde_json::Value> {
     );
     let placement = placement.context("choose --remote or --host NAME")?;
     ensure!(
-        seed.is_none() || (dispatch && recipe == "check" && placement.starts_with("host-")),
-        "dependency seed requires a named host check for dispatch"
+        seed.is_none() || (dispatch && recipe == "check"),
+        "dependency seed requires a check for dispatch"
     );
     let root = env::current_dir()?;
     ensure!(

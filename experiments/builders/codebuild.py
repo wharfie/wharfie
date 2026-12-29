@@ -25,8 +25,10 @@ class CodeBuild:
         self.account, self.region = profile['destination'].split('/')
         self.project = config['project']
         self.seconds = profile['max_seconds']
-        require(set(config) == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
+        require(set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
                                 'quantum', 'minimum'}
+                and ('seed' not in config or re.fullmatch('[0-9a-f]{64}', config['seed']))
+                and ('seed' not in self.plan or self.plan['seed'] == config.get('seed'))
                 and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{1,149}', self.project)
                 and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', config['bucket'])
                 and re.fullmatch('[0-9a-f]{64}', config['supervisor'])
@@ -45,6 +47,7 @@ class CodeBuild:
         return dict(kind='wharfie.builder.codebuild-plan.v1', live=False,
                     destination=self.profile['destination'], project=self.project,
                     supervisor=self.image, worker=self.profile['image'],
+                    seed=self.plan.get('seed'),
                     compute='on-demand LINUX_CONTAINER, BUILD_GENERAL1_MEDIUM',
                     quotaRequired=self.config['slots'], queueMinutes=5, buildSeconds=self.seconds,
                     quantumSeconds=self.ledger.quantum, minimumSeconds=self.ledger.minimum,
@@ -60,6 +63,8 @@ class CodeBuild:
     def parameters(self, dispatch, digest):
         values = dict(WF_DISPATCH=dispatch, WF_REQUEST=digest, WF_BUCKET=self.config['bucket'],
                       WF_WORKER=self.profile['image'])
+        if 'seed' in self.plan:
+            values['WF_SEED'] = self.plan['seed']
         return dict(projectName=self.project, idempotencyToken=dispatch,
                     queuedTimeoutInMinutesOverride=5, timeoutInMinutesOverride=self.seconds // 60,
                     autoRetryLimitOverride=0, debugSessionEnabled=False, imageOverride=self.image,
@@ -105,6 +110,10 @@ class CodeBuild:
         require(row and row['digest'] == self.receipt['digest'], 'unknown reservation')
         if row['status'] in ('expired', 'stopped'):
             return row
+        if cancel:
+            # Fence a still-staging submit even if the provider has no visible
+            # launch yet. A later inventory pass must honor this intent too.
+            (self.job / 'cancelled').touch(mode=0o600, exist_ok=True)
         found = []
         tokens = set()
         args = dict(projectName=self.project)
@@ -132,7 +141,7 @@ class CodeBuild:
         current = self.ledger.reconcile(self.key, row['dispatch'], row['digest'], build['id'])
         if build['buildComplete'] is not True or build['buildStatus'] not in (
                 'SUCCEEDED', 'FAILED', 'FAULT', 'STOPPED', 'TIMED_OUT'):
-            if cancel:
+            if os.path.lexists(self.job / 'cancelled'):
                 port.stop_build(id=build['id'])
             return current
         # Provider status is necessary but not sufficient. The independent

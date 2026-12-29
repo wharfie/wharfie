@@ -77,7 +77,7 @@ def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
     require(profile['target'] == TARGET and plan['profile']['target'] == TARGET,
             'unsupported target')
     if 'seed' in plan:
-        require(policy == DISPATCH and plan['recipe'] == CHECK and placement.startswith('host-')
+        require(policy == DISPATCH and plan['recipe'] == CHECK
                 and re.fullmatch('[0-9a-f]{64}', plan['seed']), 'invalid check seed')
     require(set(plan) - {'seed'} == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
             and plan['policy'] == policy
@@ -237,7 +237,7 @@ class Ledger:
 class Evidence:
     """Accept only the selected, newly checked binary. Never return arbitrary worker output."""
 
-    def __init__(self, record, manifest, emit, linked=False):
+    def __init__(self, record, manifest, emit, linked=False, seeded=False):
         self.record = record
         self.paths = manifest['files']
         self.source_digest = sha(json.dumps(manifest, separators=(',', ':'),
@@ -249,6 +249,8 @@ class Evidence:
         self.mapped = 0
         self.linked = linked
         self.binary = None
+        self.seeded = seeded
+        self.reused_dependency = False
 
     def observe(self, line):
         if self.linked and self.finished is True and self.artifact:
@@ -276,6 +278,10 @@ class Evidence:
                     and any(f.startswith(directory) and '..' not in Path(f).parts
                             for f in event['filenames']), 'wrong output')
             self.artifact = True
+        elif (self.seeded and event['reason'] == 'compiler-artifact'
+              and unit.get('kind') == ['lib'] and unit.get('name') == 'wharfie_app'
+              and event.get('fresh') is True):
+            self.reused_dependency = True
         elif event['reason'] == 'compiler-message':
             message = event['message']
             if message['level'] != 'error':
@@ -299,6 +305,8 @@ class Evidence:
                     break
 
     def result(self, status):
+        if self.seeded and status in (0, 101) and not self.reused_dependency:
+            return 'worker-error'
         if status == 0 and self.finished is True and self.artifact and not self.failed:
             if self.linked:
                 require(self.binary is not None, 'no executable')
@@ -478,7 +486,7 @@ exec "$@"''')
         outcome = 'worker-error'
         failure = None
         expired = False
-        evidence = Evidence(record, plan['manifest'], emit, linked)
+        evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan)
         try:
             if created:
                 created(container)

@@ -172,8 +172,12 @@ class Supervisor:
     def serve(self):
         require(platform.system() == 'Linux' and platform.machine() == 'x86_64'
                 and os.getuid() != 0, 'need unprivileged Linux x64')
-        lock = (self.root / 'daemon.lock').open('a')
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (self.root / 'daemon.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.serve_locked()
+
+    def serve_locked(self):
+        self.db.execute('UPDATE service SET heartbeat=0')
         engine = subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
                                          text=True, timeout=30).strip()
         self.recover(engine)

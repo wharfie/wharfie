@@ -4,10 +4,10 @@
 recorded cold and read-only seeded trials. It decides whether #364's warm
 lease deserves an experiment. It starts no worker and approves no spend.
 
-**Current answer: absent data.** There are no remote trials. The
-[#371 client](../client/README.md) only records requests. The disposable
-worker in #406 does not measure either remote placement. An approved image
-and measured trials are still required before considering a warm lease.
+**Current answer: absent data.** The [SSH proof](../ssh_proof.py) checks cold
+and seeded behavior on one runner. Its loopback timings cannot stand in for
+a two-worktree laptop trial. An approved image, actual costs and measured
+trials are still required before considering a warm lease.
 
 From the repository root with Python 3.9+:
 
@@ -54,7 +54,10 @@ the laptop to be judged:
 1. Run `benchmark.py --pairs 5` and keep its output unchanged as the baseline.
 2. For each placement, run a cold trial (no build outputs) and a seeded trial
    (the same read-only seed for every check, no writable state kept between
-   checks). Make the benchmark's edits in two worktrees, starting each edit together.
+   checks). For a [named host](../remote.md), omit `--seed` for cold and use
+   `--seed SHA256` for seeded. The recorded request must bind the same
+   digest as the trial header. Make the benchmark's edits in two worktrees,
+   starting each edit together.
 3. Time from just before the client captures the edit until the laptop has the
    mapped diagnostic and the final result. Use a monotonic clock on the laptop,
    and `wait4` for client CPU and RSS.

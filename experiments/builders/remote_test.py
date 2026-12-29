@@ -95,6 +95,16 @@ class Dispatch(unittest.TestCase):
             packer.assert_not_called()
             self.assertEqual(host.request('inspect')['state'], 'unknown')
 
+    def test_unregistered_seed_is_refused_on_both_ends(self):
+        host = self.record(placement=('--host', 'forge', '--seed', 'c' * 64))
+        with patch('remote.subprocess.Popen', side_effect=self.channel), patch('remote.pack') as packer:
+            with self.assertRaisesRegex(ValueError, 'seed changed'):
+                host.request('submit')
+            packer.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'wrong dependency seed'):
+            self.service.admit(pack(host.job, host.receipt, host.profile, host.placement))
+        self.assertEqual(self.service.tick(), [])
+
     def test_lost_reply_and_cancel_before_delayed_admission(self):
         first, second = self.record(), self.record('second')
         data = pack(first.job, first.receipt, first.profile, first.placement)

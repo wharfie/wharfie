@@ -65,6 +65,16 @@ class Protocol(unittest.TestCase):
         self.assertFalse((self.state / 'codebuild.sqlite').exists())
         self.assertEqual(self.port.mock_calls, [])
 
+    def test_seeded_serverless_preview_requires_the_registered_digest(self):
+        seed = 'd' * 64
+        subprocess.check_call([CLIENT, 'check', '--remote', '--for-dispatch', '--seed', seed,
+                               '--submission', 'seeded'], cwd=self.state.parent / 'app',
+                              env={'HOME': str(self.state.parent), 'PATH': ''}, stdout=subprocess.DEVNULL)
+        with self.assertRaises(ValueError):
+            self.controller('seeded', preview_only=True)
+        (self.state / 'codebuild.json').write_bytes(encode(dict(self.config, seed=seed)))
+        self.assertEqual(self.controller('seeded', preview_only=True).preview()['seed'], seed)
+
     def test_lost_start_beyond_token_lifetime_and_independent_stop(self):
         first = self.controller()
 
