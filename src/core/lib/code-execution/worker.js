@@ -128,17 +128,32 @@ const ACTIVITY_SCRATCH_REMOVAL_TIMEOUT_MS = 5_000;
 const workers = new Map();
 
 /**
+ * Write the exact text runner.worker.js authenticates. Sorted text cannot go
+ * through a rebuilt object: JavaScript always enumerates integer-like keys
+ * first and in numeric order, whatever order they were inserted in.
  * @param {any} value - JSON control value.
- * @returns {any} - Canonically ordered JSON value.
+ * @returns {string} - Canonical JSON text.
  */
-function canonicalizeHostControl(value) {
-  if (Array.isArray(value)) return value.map(canonicalizeHostControl);
-  if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .map((key) => [key, canonicalizeHostControl(value[key])]),
-  );
+function stringifyCanonicalHostControl(value) {
+  if (Array.isArray(value)) {
+    let output = '[';
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) output += ',';
+      output += stringifyCanonicalHostControl(value[index]);
+    }
+    return `${output}]`;
+  }
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    let output = '{';
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index];
+      if (index > 0) output += ',';
+      output += `${JSON.stringify(key)}:${stringifyCanonicalHostControl(value[key])}`;
+    }
+    return `${output}}`;
+  }
+  return JSON.stringify(value);
 }
 
 /**
@@ -157,7 +172,7 @@ function sendAuthenticatedActivityAttemptControl(attempt, message) {
   };
   const transportAuth = createHmac('sha256', attempt.transportAuth)
     .update('wharfie-activity-host-control-v1\0')
-    .update(JSON.stringify(canonicalizeHostControl(unsigned)))
+    .update(stringifyCanonicalHostControl(unsigned))
     .digest('base64url');
   attempt.port.postMessage({ ...unsigned, transportAuth });
   attempt.nextHostControlSequence += 1;

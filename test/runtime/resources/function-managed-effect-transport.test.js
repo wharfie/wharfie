@@ -184,6 +184,66 @@ describe('Function managed-effect worker transport', () => {
     });
   });
 
+  it('delivers effect results and cancellation details with integer-like keys', async () => {
+    const activityId = `managed-effect-integer-keys-${Date.now()}-${Math.floor(
+      Math.random() * 1e9,
+    )}`;
+    const bundle = await buildPreparedActivity(
+      activityId,
+      [
+        'export async function execute(_input, runtime) {',
+        '  const value = await runtime.effects.request({',
+        "    effectId: 'integer-keys',",
+        "    capability: 'test-store',",
+        "    operation: 'get',",
+        '    input: { key: 1 },',
+        "    requestedReplayProperties: ['idempotent'],",
+        '  });',
+        "  runtime.logger.info('received', { value });",
+        '  await new Promise((resolve) =>',
+        "    runtime.signal.addEventListener('abort', resolve, { once: true }),",
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+    const controller = new AbortController();
+    const result = {
+      2: 'two',
+      10: [{ 2: 'nested two', 10: 'nested ten' }, { 1: 'one', $ref: 'ref' }],
+      $ref: { '01': 'text', 1: { 9: 9, 80: 80, 700: 700 } },
+    };
+    /** @type {any} */
+    let received;
+    const evidence = await WharfieFunction.runPreparedActivityAttempt(
+      activityId,
+      bundle,
+      startFrame(activityId, { deadlineUnixMs: Date.now() + 10_000 }),
+      {
+        signal: controller.signal,
+        cancellationGraceMs: 3000,
+        onComponentFrame: (frame) => {
+          if (frame.type !== 'log') return;
+          received = frame.fields;
+          controller.abort(
+            Object.assign(new Error('stop after delivery'), {
+              code: 'integer-key-cancel',
+              details: { 2: 'two', 10: 'ten', $ref: 'ref' },
+            }),
+          );
+        },
+        handleEffect: (request) =>
+          successfulEffectResult(request, result, { 2: 'a', 10: 'b' }),
+      },
+    );
+
+    expect(received).toEqual({ value: result });
+    expect(evidence.status).toBe('cancelled');
+    expect(evidence.terminal.error).toMatchObject({
+      code: 'integer-key-cancel',
+      details: { 2: 'two', 10: 'ten', $ref: 'ref' },
+    });
+  });
+
   it('does not start a host effect before its component sink acknowledges the request', async () => {
     const activityId = `managed-effect-sink-${Date.now()}-${Math.floor(
       Math.random() * 1e9,
