@@ -31,6 +31,12 @@ requires room for all three writes before starting a switch.
 | Repair of an already active release, settled rollback replay, status, exec or normal soak tick | 0 | No new deployment transition; guest workflow history and controller sample receipts are separate |
 | Interrupted purge and resumed destruction, Hetzner fixture | 8 total | Start destruction, three prepare/complete pairs, destroyed |
 
+The switch rows assume the original intent stays valid. If the guest retired
+or reopened a pending `--drain` request, continuing to the target
+[renews the intent](../../src/core/runtime/single-node-deployment-journal.js).
+Each renewal adds one record and must pass the same three-write admission
+check. Count renewals separately; the proof does not exercise them.
+
 These are counts from the [capacity proof](../../scripts/verify-deployment-journal-capacity.js)
 and the paths above, not a provider-independent upper bound on apply or
 cleanup. Other observations and retries can advance the journal. In the proof
