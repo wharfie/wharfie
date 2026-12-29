@@ -46,13 +46,24 @@ function resourceGrowth(checkpoint) {
  */
 function candidate(run) {
   const source = run.packageSource;
-  const core = source?.packages?.find(
+  if (
+    !Array.isArray(source?.packages) ||
+    typeof source.sourceCommit !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(source.sourceCommit)
+  )
+    return null;
+  const matches = source.packages.filter(
     (/** @type {Record<string, any>} */ entry) =>
-      entry.name === '@wharfie/wharfie',
+      entry?.name === '@wharfie/wharfie',
   );
-  return core
-    ? { sourceCommit: source.sourceCommit, coreSha256: core.sha256 }
-    : null;
+  const digest = matches[0]?.sha256;
+  if (
+    matches.length !== 1 ||
+    typeof digest !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(digest)
+  )
+    return null;
+  return { sourceCommit: source.sourceCommit, coreSha256: digest };
 }
 
 /** @param {string} directory @param {Record<string, any>} run */
@@ -79,7 +90,11 @@ function maintenanceReview(directory, run) {
     status: 'collected',
     aptHistoryCoversWindow: value.files?.aptHistory?.coversWindow === true,
     dpkgLogCoversWindow: value.files?.dpkgLog?.coversWindow === true,
-    rebootRequired: value.files?.rebootRequired?.status ?? 'invalid',
+    rebootRequired: ['absent', 'read'].includes(
+      value.files?.rebootRequired?.status,
+    )
+      ? value.files.rebootRequired.status
+      : 'unknown',
   };
 }
 

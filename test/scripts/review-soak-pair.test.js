@@ -279,6 +279,9 @@ describe('two-provider soak review', () => {
     (/** @type {any} */ d) =>
       (d.run.packageSource.packages[0].sha256 = 'd'.repeat(64)),
     (/** @type {any} */ d) => delete d.run.packageSource,
+    (/** @type {any} */ d) =>
+      d.run.packageSource.packages.push(d.run.packageSource.packages[0]),
+    (/** @type {any} */ d) => delete d.run.packageSource.sourceCommit,
   ])('refuses runs without one shared candidate (%#)', (change) => {
     const result = review(48, (documents) => {
       change(documents);
