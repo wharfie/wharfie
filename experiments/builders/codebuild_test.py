@@ -132,6 +132,24 @@ class Protocol(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'policy differs'):
             self.controller()
 
+    def test_cancel_during_staging_fences_a_later_start(self):
+        """A cancel that finds no build yet must not let the staged upload launch one."""
+        first = self.controller()
+
+        def staging(*_):
+            self.port.list_builds_for_project.return_value = dict(ids=[])
+            with self.assertRaisesRegex(ValueError, 'missing or ambiguous'):
+                self.controller().recover(self.port, cancel=True)
+
+        self.port.put_once.side_effect = staging
+        try:
+            first.submit(self.port)
+        except ValueError as error:
+            self.assertIn('cancelled during staging', str(error))
+        self.port.put_once.assert_called_once()
+        self.port.start_build.assert_not_called()
+        self.assertEqual(first.ledger.inspect('first')['status'], 'unknown')
+
 
 if __name__ == '__main__':
     unittest.main()
