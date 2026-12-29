@@ -416,6 +416,26 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             preflight('forge', self.plan, bytes(32), cap)
 
+    def test_only_a_proven_non_dispatch_can_release_the_budget_at_expiry(self):
+        region = '111111111111/us-east-1'
+        plan = dict(self.plan, placement='serverless',
+                    profile=dict(PROFILE, destination=region, max_seconds=60))
+        request = json.dumps(plan).encode()
+        budget = Reservations(self.root / 'budget', region, 1, 60, 60, 60, 1)
+        self.addCleanup(budget.db.close)
+        start = Mock(return_value='next-build')
+        ambiguous = request.replace(b'"max_seconds": 60', b'"max_seconds": 900, "max_seconds": 60')
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            budget.submit('ambiguous', ambiguous, start)
+        with patch('serverless.reservations.time.time', side_effect=[self.expires - 1, self.expires]), \
+                self.assertRaisesRegex(ValueError, 'expired'):
+            budget.submit('first', request, start)
+        replay = budget.submit('first', request, start)
+        self.assertEqual((replay['status'], replay['micros']), ('expired', 0))
+        start.assert_not_called()
+        self.assertEqual(budget.submit('next', request, start)['status'], 'accepted')
+        start.assert_called_once()
+
     def test_unknown_cloud_launch_is_never_reissued_or_refunded(self):
         region = '111111111111/us-east-1'
         plan = dict(self.plan, placement='serverless',

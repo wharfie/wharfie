@@ -7,6 +7,13 @@ import sqlite3
 import time
 
 
+def unique(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('ambiguous request')
+    return fields
+
+
 class Reservations:
     """One private controller database for an operator's fixed project and budget."""
 
@@ -40,7 +47,7 @@ class Reservations:
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,79}', submission):
             raise ValueError('invalid submission')
         digest = hashlib.sha256(request).hexdigest()
-        plan = json.loads(request)
+        plan = json.loads(request, object_pairs_hook=unique)
         profile = plan['profile']
         seconds = profile['max_seconds']
         if (plan['placement'] != 'serverless' or profile['destination'] != self.destination
@@ -64,13 +71,20 @@ class Reservations:
             if type(plan['expires']) is not int or time.time() >= plan['expires']:
                 raise ValueError('expired')
             used, spent = self.db.execute(
-                """SELECT count(CASE WHEN status!='stopped' THEN 1 END),
+                """SELECT count(CASE WHEN status NOT IN ('stopped','expired') THEN 1 END),
                           coalesce(sum(micros),0) FROM jobs""").fetchone()
             if used >= self.slots or charge + spent > self.allowance:
                 raise ValueError('slot or compute allowance exhausted')
             dispatch = hashlib.sha256((submission + ':' + digest).encode()).hexdigest()
             self.db.execute("INSERT INTO jobs VALUES(?,?,'unknown',?,NULL,?)",
                             (submission, digest, charge, dispatch))
+        # The commit itself can wait for readers. Only this first caller can
+        # prove that the port has not been invoked; replay must retain unknowns.
+        if time.time() >= plan['expires']:
+            with self.db:
+                self.db.execute("""UPDATE jobs SET status='expired', micros=0
+                                   WHERE dispatch=? AND status='unknown'""", (dispatch,))
+            raise ValueError('expired')
         build = start(dispatch, digest)
         return self.reconcile(submission, dispatch, digest, build)
 
