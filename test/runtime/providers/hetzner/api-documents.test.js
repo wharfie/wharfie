@@ -659,6 +659,18 @@ describe('Hetzner API response documents', () => {
           },
         }),
     ],
+    [
+      'meta.pagination.total_entries',
+      () =>
+        decodeHetznerPagination({
+          meta: {
+            pagination: {
+              ...PRODUCTION_IMAGES_RESPONSE.meta.pagination,
+              total_entries: -1,
+            },
+          },
+        }),
+    ],
     ['meta.pagination', () => decodeHetznerPagination({ images: [] })],
   ])('locates the rejected field at %s', (path, decode) => {
     expect(decode).toThrow(expect.objectContaining({ path }));

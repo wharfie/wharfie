@@ -524,7 +524,7 @@ function paginationEvidence(pagination) {
     totalEntries !== null &&
     (!Number.isSafeInteger(totalEntries) || totalEntries < 0)
   ) {
-    throw new TypeError(INVALID_DOCUMENT);
+    throw new HetznerDocumentError('total_entries');
   }
   if (
     (page === 1 ? previousPage !== null : previousPage !== page - 1) ||
