@@ -1156,8 +1156,10 @@ async function runAcceptance(options, dependencies) {
           next.deployment.deploymentInstanceId,
           state.deploymentInstanceId,
         );
-        if (state.account && state.provider === 'aws')
-          assert.deepEqual(next.providerSpec.scope, preview.providerSpec.scope);
+        if (state.account && state.provider === 'aws') {
+          const { scope } = preview.providerSpec;
+          assert.deepEqual(next.providerSpec.scope, scope);
+        }
         assert.notEqual(next.deployment.revisionId, state.guestRevisionId);
         assert.notEqual(
           next.deployment.artifact.artifactId,
@@ -1184,11 +1186,10 @@ async function runAcceptance(options, dependencies) {
           // Never record an apply attempt that cancellation already ruled out:
           // without a journal, cleanup could not retire the run.
           options.signal?.throwIfAborted();
-          if (state.provider === 'aws')
-            assert.equal(
-              before.providerScopeId,
-              createAwsProviderScope(preview.providerSpec.scope).providerScopeId,
-            );
+          if (state.provider === 'aws') {
+            const scope = createAwsProviderScope(preview.providerSpec.scope);
+            assert.equal(before.providerScopeId, scope.providerScopeId);
+          }
           writeJson(runDir, 'account-before.json', before);
           state.account.baselineId = liveDeploymentAccountInventoryId(before);
           writeJson(runDir, 'run.json', state);
@@ -1220,10 +1221,9 @@ async function runAcceptance(options, dependencies) {
         writeJson(runDir, 'run.json', state);
         if (state.account && state.provider === 'aws') {
           const { providerSpec } = journal.providerIntent.intent.plan;
-          assert.equal(
-            providerSpec.providerScope.providerScopeId,
-            createAwsProviderScope(preview.providerSpec.scope).providerScopeId,
-          );
+          const scope = createAwsProviderScope(preview.providerSpec.scope);
+          const { providerScopeId } = providerSpec.providerScope;
+          assert.equal(providerScopeId, scope.providerScopeId);
         }
         writeJson(runDir, 'apply.json', value);
         return { receipt: value, journalId: journal.journalId, journal };
@@ -1533,10 +1533,8 @@ async function runAcceptance(options, dependencies) {
         // Matching endpoints alone do not identify the account that ran apply.
         if (state.provider === 'aws') {
           const { providerSpec } = journal.providerIntent.intent.plan;
-          assert.equal(
-            before.providerScopeId,
-            providerSpec.providerScope.providerScopeId,
-          );
+          const { providerScopeId } = providerSpec.providerScope;
+          assert.equal(before.providerScopeId, providerScopeId);
         }
         const deadline = ports.now() + 120_000;
         for (;;) {
@@ -1567,11 +1565,12 @@ async function runAcceptance(options, dependencies) {
         // ownership-only pass. Still allow journal-directed cleanup above.
         if (!state.account) {
           assert.equal(state.account, undefined);
-          for (const name of ['account-before.json', 'account-after.json'])
-            assert.equal(
-              lstatSync(path.join(runDir, name), { throwIfNoEntry: false }),
-              undefined,
-            );
+          const files = ['account-before.json', 'account-after.json'];
+          for (const name of files) {
+            const file = path.join(runDir, name);
+            const entry = lstatSync(file, { throwIfNoEntry: false });
+            assert.equal(entry, undefined);
+          }
         }
         assertTerminalCleanup(cleanup, state);
         const binding = retirementBinding(readJson(runDir, 'run.json'));
