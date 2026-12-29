@@ -175,7 +175,7 @@ describe('deployment OpenSSH transport', () => {
         '-o',
         'Tunnel=no',
         '-o',
-        `UserKnownHostsFile=${KNOWN_HOSTS_PATH}`,
+        `UserKnownHostsFile="${KNOWN_HOSTS_PATH}"`,
         '-o',
         'UpdateHostKeys=no',
         '-o',
