@@ -1,0 +1,57 @@
+name: Builder executable receipt
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'experiments/builders/artifact/**'
+      - 'test/fixtures/apps/builder-count-words/**'
+      - '.github/workflows/builder-artifact.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  local-receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Link the locked count-words fixture on hosted Linux
+        working-directory: test/fixtures/apps/builder-count-words
+        run: |
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39"
+          test "$(gcc -dumpfullversion)" = 13.3.0
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          cargo build --frozen --target x86_64-unknown-linux-gnu --package count-words \
+            --bin count-words --no-default-features --features resident --profile release
+      - name: Verify the received bytes and exercise replay
+        run: |
+          export BUILDER_BINARY="$GITHUB_WORKSPACE/test/fixtures/apps/builder-count-words/target/x86_64-unknown-linux-gnu/release/count-words"
+          export BUILDER_IMAGE="$(printf '%s' "$ImageOS:$ImageVersion" | sha256sum | cut -d ' ' -f1)"
+          python3 -B experiments/builders/artifact/receive_test.py
+      - name: Compare a clean second link and reject an invalid embedded manifest
+        working-directory: test/fixtures/apps/builder-count-words
+        run: |
+          target=x86_64-unknown-linux-gnu
+          recipe=(--frozen --target "$target" --package count-words --bin count-words --no-default-features --features resident --profile release)
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/second-link"
+          cargo build "${recipe[@]}"
+          second="$CARGO_TARGET_DIR/$target/release/count-words"
+          sha256sum "target/$target/release/count-words" "$second"
+          invalid="$(mktemp -d)"
+          cp Cargo.toml Cargo.lock "$invalid"
+          cp -R src "$invalid"
+          echo '{}' > "$invalid/src/app.json"
+          cargo check "${recipe[@]}" --manifest-path "$invalid/Cargo.toml"
+          cargo build "${recipe[@]}" --manifest-path "$invalid/Cargo.toml"
+          export WHARFIE_DATA_ROOT="$(mktemp -d)"
+          if "$second" wharfie run --name invalid -- one two 2>"$RUNNER_TEMP/refusal"; then
+            echo 'Unexpectedly accepted an invalid manifest'
+            exit 1
+          fi
+          grep -Ei 'manifest|missing field' "$RUNNER_TEMP/refusal"
