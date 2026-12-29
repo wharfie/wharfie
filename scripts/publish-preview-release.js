@@ -2501,7 +2501,7 @@ export async function publishPreviewRelease(options = {}, dependencies = {}) {
               );
             }
             throw new TypeError(
-              `Finalize-only requires existing npm ${item.manifest.package}@${item.manifest.version}.`,
+              `Finalize-only requires existing npm ${item.manifest.package}@${candidate.manifest.version}.`,
             );
           }
         }
