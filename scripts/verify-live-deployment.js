@@ -377,6 +377,11 @@ function assertTerminalCleanup(cleanup, state) {
     assert.equal(cleanup.account?.status, 'unchanged');
     assert.equal(cleanup.account.differenceCount, 0);
     assert.equal(cleanup.account.baselineId, state.account.baselineId);
+    assert.ok(Number.isSafeInteger(cleanup.account.beforeCount));
+    assert.ok(cleanup.account.beforeCount >= 0);
+    assert.equal(cleanup.account.afterCount, cleanup.account.beforeCount);
+    for (const field of ['added', 'removed', 'changed'])
+      assert.deepEqual(cleanup.account[field], []);
   }
   for (const collection of [cleanup.resources, cleanup.inventory]) {
     assert.deepEqual(
@@ -857,6 +862,7 @@ async function runAcceptance(options, dependencies) {
         'fresh-controller.json',
         'cleanup.json',
         'destroy.json',
+        'account-after.json',
         'gate-request.json',
         'soak.json',
       ]) {
@@ -1554,6 +1560,16 @@ async function runAcceptance(options, dependencies) {
     }
     if (retirement === null) {
       await phase('prepare-removal', async () => {
+        // A lost opt-in marker must not downgrade an inventoried run to an
+        // ownership-only pass. Still allow journal-directed cleanup above.
+        if (!state.account) {
+          assert.equal(state.account, undefined);
+          for (const name of ['account-before.json', 'account-after.json'])
+            assert.equal(
+              lstatSync(path.join(runDir, name), { throwIfNoEntry: false }),
+              undefined,
+            );
+        }
         assertTerminalCleanup(cleanup, state);
         const binding = retirementBinding(readJson(runDir, 'run.json'));
         assert.deepEqual(

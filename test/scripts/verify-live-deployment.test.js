@@ -671,6 +671,52 @@ describe('opt-in account inventory', () => {
     });
   });
 
+  test('cleanup cannot forget an inventory mismatch if the opt-in marker is lost', async () => {
+    const setup = inventoried([[foreign], [owned, foreign]]);
+    expect(await setup.run()).toMatchObject({
+      cleanup: { account: { status: 'changed' } },
+      workspaceRemoved: false,
+    });
+    const state = read(setup.runDir, 'run.json');
+    delete state.account;
+    writeFileSync(path.join(setup.runDir, 'run.json'), JSON.stringify(state));
+    const retry = await runLiveDeploymentAcceptance(
+      { cleanup: setup.runDir },
+      setup.ports,
+    );
+    expect(retry).toMatchObject({
+      status: 'failed',
+      workspaceRemoved: false,
+      cleanup: { failure: { phase: 'prepare-removal' } },
+    });
+    expect(existsSync(path.join(setup.runDir, 'retirement.json'))).toBe(false);
+  });
+
+  test('interrupted removal requires consistent account evidence and no further cloud reads', async () => {
+    const setup = inventoried([[foreign]], { interruptRemoval: 'partial' });
+    expect(await setup.run()).toMatchObject({
+      cleanup: { failure: { phase: 'remove-workspace' } },
+    });
+    setup.settings.interruptRemoval = undefined;
+    const file = path.join(setup.runDir, 'retirement.json');
+    const original = readFileSync(file, 'utf8');
+    const retry = () =>
+      runLiveDeploymentAcceptance({ cleanup: setup.runDir }, setup.ports);
+    for (const change of [{ afterCount: 2 }, { added: ['server/123'] }]) {
+      const receipt = JSON.parse(original);
+      Object.assign(receipt.cleanup.account, change);
+      writeFileSync(file, JSON.stringify(receipt));
+      await expect(retry()).rejects.toThrow();
+      expect(existsSync(setup.workspace)).toBe(true);
+    }
+    writeFileSync(file, original);
+    expect(await retry()).toMatchObject({
+      status: 'passed',
+      workspaceRemoved: true,
+    });
+    expect(setup.requests).toHaveLength(2);
+  });
+
   test('is an explicit flag that a soak refuses', () => {
     const args = [
       '--provider',
