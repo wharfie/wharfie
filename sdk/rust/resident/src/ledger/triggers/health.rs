@@ -190,17 +190,32 @@ pub(super) fn read(db: &Connection, app_id: &str, id: &str, boundary: u64) -> Re
     let mut state = "no-history";
     let mut recent = Recent::default();
     let mut last_terminal = None;
-    let mut last_success = None;
+    let mut last_success: Option<u64> = None;
     let mut consecutive_failures = 0;
     let mut since = None;
     // Search back to the newest success, but never past a gap.
     let (mut found, mut gap) = (false, false);
     let mut newer: Option<Slot> = None;
+    // A slow overlapping run can finish after twenty newer slots. Once
+    // the streak is known, only replay older runs that could move the
+    // success timestamp forward. The event key is (name, seq).
+    let mut latest = db.prepare(
+        "SELECT (SELECT observed_ms FROM events
+                 WHERE name=?1 ORDER BY seq DESC LIMIT 1)",
+    )?;
     for (index, slot) in slots.enumerate() {
-        if index >= RECENT && (found || gap) {
-            break;
-        }
         let slot = slot?;
+        if index >= RECENT && last_terminal.is_some() {
+            if gap {
+                break;
+            }
+            if let Some(success) = last_success {
+                let at: Option<u64> = latest.query_row([&slot.name], |row| row.get(0))?;
+                if at.is_none_or(|at| at <= success) {
+                    continue;
+                }
+            }
+        }
         let run = load_for_app(db, &slot.name, app_id)?.context("missing scheduled run")?;
         let (outcome, count) = match run.phase {
             Phase::Completed => ("succeeded", &mut recent.succeeded),
@@ -240,7 +255,6 @@ pub(super) fn read(db: &Connection, app_id: &str, id: &str, boundary: u64) -> Re
             found = matches!(run.phase, Phase::Completed);
             consecutive_failures += usize::from(matches!(run.phase, Phase::Failed { .. }));
         }
-        // With overlapping runs, an older slot can succeed later.
         if matches!(run.phase, Phase::Completed) {
             last_success = last_success.max(run.last_observed_ms());
         }

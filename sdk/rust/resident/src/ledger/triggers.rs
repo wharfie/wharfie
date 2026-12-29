@@ -15,7 +15,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, pa
 use serde_json::{Value, json};
 
 pub(crate) mod handoff;
+
 pub(crate) mod health;
+type ScheduleHealth = Vec<(String, health::Health)>;
 
 // Tables that a v4 store gets when the first worker with triggers starts, or
 // when it is handed to another revision. The binding lists each schedule of
@@ -615,7 +617,7 @@ impl Ledger {
         Ok(self.read_triggers()?.0)
     }
 
-    fn read_triggers(&mut self) -> Result<(Value, Vec<(String, health::Health)>)> {
+    fn read_triggers(&mut self) -> Result<(Value, ScheduleHealth)> {
         let tx = self.0.transaction()?;
         if !has_tables(&tx)? {
             return Ok((json!({"schedules": [], "webhooks": []}), vec![]));
@@ -667,8 +669,8 @@ impl Ledger {
                 },
             }))
         })?;
-        let mut schedules = schedules.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut all_health = Vec::new();
+        let mut schedules = schedules.collect::<rusqlite::Result<Vec<_>>>()?;
         for schedule in &mut schedules {
             let id = schedule["scheduleId"].as_str().unwrap_or_default();
             let boundary = schedule["activationBoundary"].as_u64();

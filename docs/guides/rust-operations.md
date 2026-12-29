@@ -264,8 +264,9 @@ Each entry of `schedules` has a `health` object, also without a threshold:
   own, such as `deadline-exceeded` or `invalid-input`, or `activity-failed`
   for any error code of your app. Codes, messages, results and logs of the app
   are never shown.
-- `lastSuccess` is when a run last completed. `consecutiveFailures` counts
-  failed runs since the newest successful slot, not activity attempts.
+- `lastSuccess` is the latest completion time of a successful run, even if
+  an earlier slot finished late. `consecutiveFailures` counts failed runs
+  since the newest successful slot, not activity attempts.
   Cancelled, open and unknown outcomes neither add to it nor reset it.
 - `running` counts all open runs. `recent` counts the outcomes of up to 20 of
   the newest runs, and in `skippedSlots` the missed or coalesced minutes that

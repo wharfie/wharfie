@@ -244,6 +244,27 @@ fn a_long_sequence_is_counted_beyond_the_recent_runs() -> Result<()> {
 }
 
 #[test]
+fn an_older_slot_can_be_the_most_recent_success() -> Result<()> {
+    let app = application(json!({"work": schedule("0 * * * *", "work", "allow")}))?;
+    let root = tempfile::tempdir()?;
+    let mut worker = Worker::start(root.path(), &app, START)?;
+    worker.at(ONE)?;
+    let mut slow = worker.claim()?;
+    for hours in 1..=20 {
+        worker.run(ONE + hours * HOUR, completed())?;
+    }
+    worker.run(ONE + 21 * HOUR, failed("private"))?;
+    let now = ONE + 22 * HOUR;
+    worker.db.commit(&mut slow, completed(), now)?;
+    let shown = health(&mut worker.db, "work")?;
+    assert_eq!(shown["lastSuccess"], now);
+    assert_eq!(shown["consecutiveFailures"], 1);
+    assert_eq!(shown["recent"]["succeeded"], 19);
+    assert_eq!(issues(&mut worker.db, &success_age(HOUR), now)?, []);
+    Ok(())
+}
+
+#[test]
 fn pruned_history_makes_a_success_unknown_instead_of_absent() -> Result<()> {
     let app = application(json!({"work": schedule("0 * * * *", "work", "allow")}))?;
     let root = tempfile::tempdir()?;
