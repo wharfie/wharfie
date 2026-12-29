@@ -56,7 +56,8 @@ def preflight(name, request, pin, capabilities):
             or not re.fullmatch('[a-f0-9]{64}', profile['image'])
             or profile['target'] != expected['target']
             or request['recipe'] != expected['recipe']
-            or any(capabilities.get(k) != value for k, value in expected.items())
+            or any(type(capabilities.get(k)) is not type(value) or capabilities[k] != value
+                   for k, value in expected.items())
             or type(capabilities.get('slots')) is not int or capabilities['slots'] < 1):
         raise ValueError('ineligible host or placement')
     return {'name': name, 'slots': capabilities['slots'], 'state': 'compatible',

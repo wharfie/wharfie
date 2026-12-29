@@ -1,0 +1,332 @@
+"""Single-operator local conformance worker. No remote transport or credentials."""
+
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+
+from benchmark import FIXTURE, RECIPE
+
+
+TARGET = 'x86_64-unknown-linux-gnu'
+CHECK = 'count-words/resident-check-v1'
+MIB = 1024 * 1024
+OUTCOMES = {'success', 'compile-error', 'unavailable-input', 'stale-lock',
+            'unsupported-toolchain', 'output-limit', 'timeout', 'worker-error'}
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), 'duplicate key')
+    return obj
+
+
+def regular(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, 'unsafe input')
+        data = stream.read(limit + 1)
+        require(len(data) <= limit, 'oversized input')
+        return data
+
+
+def snapshot(job, receipt, profile, placement):
+    """The private local spool is trusted; the serialized plan and blobs are not."""
+    require(not os.path.lexists(job / 'cancelled'), 'withdrawn recording')
+    data = regular(job / 'request', 4 * MIB)
+    plan = json.loads(data, object_pairs_hook=unique)
+    key = receipt['submission']
+    require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9-]{0,79}', key)
+            and type(receipt.get('schemaVersion')) is int
+            and receipt == dict(kind='wharfie.builder.job', schemaVersion=1,
+                                submission=key, placement=placement,
+                                digest=sha(data), state='recorded'), 'wrong receipt')
+    require(set(plan) == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
+            and plan['policy'] == 'local-recording-only/locked-source-v1'
+            and plan['recipe'] == CHECK and plan['placement'] == placement
+            and plan['profile'] == profile and profile['target'] == TARGET
+            and re.fullmatch('[a-f0-9]{64}', profile['image'])
+            and type(plan['expires']) is int, 'wrong recipe or placement')
+    require(set(profile) == {'destination', 'image', 'target', 'max_bytes',
+                             'max_seconds', 'micros_per_second'}
+            and all(type(plan['profile'][k]) is int for k in
+                    ('max_seconds', 'max_bytes', 'micros_per_second'))
+            and 0 < profile['max_seconds'] <= 900
+            and 0 < profile['max_bytes'] <= 16 * MIB, 'invalid limit')
+    manifest = plan['manifest']
+    files = manifest['files']
+    require(set(manifest) == {'bytes', 'files', 'excluded'}
+            and type(manifest['bytes']) is int and isinstance(files, dict)
+            and len(files) <= 2048 and list(files) == sorted(files)
+            and len({p.lower() for p in files}) == len(files)
+            and {'Cargo.toml', 'Cargo.lock', 'src/main.rs', 'src/app.json'} <= files.keys(),
+            'invalid manifest')
+    source = {}
+    total = 0
+    for name, entry in files.items():
+        require(name in ('Cargo.toml', 'Cargo.lock', 'src/app.json') or
+                re.fullmatch(r'src/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.rs', name),
+                'unsupported source path')
+        require(set(entry) == {'sha256', 'size', 'mode'}
+                and re.fullmatch('[a-f0-9]{64}', entry['sha256'])
+                and type(entry['size']) is int and type(entry['mode']) is int
+                and 0 <= entry['mode'] <= 0o777, 'invalid entry')
+        blob = regular(job / 'blobs' / entry['sha256'], min(4 * MIB, profile['max_bytes'] - total))
+        require(len(blob) == entry['size'] and sha(blob) == entry['sha256'], 'wrong blob')
+        total += len(blob)
+        source[name] = blob
+    require(total == manifest['bytes'], 'wrong source size')
+    for name in ('Cargo.toml', 'Cargo.lock'):
+        require(source[name] == (FIXTURE / name).read_bytes(),
+                'stale-lock' if name == 'Cargo.lock' else 'unsupported dependency graph')
+    target = {'architecture': 'x64', 'platform': 'linux', 'libc': 'glibc'}
+    app = json.loads(source['src/app.json'], object_pairs_hook=unique)
+    require(app.get('target', target) == target, 'unsupported target')
+    return plan, source
+
+
+class Ledger:
+    """One private database per principal; a transaction is the linearization point."""
+
+    def __init__(self, path, slots):
+        require(type(slots) is int and slots > 0, 'invalid slots')
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('''CREATE TABLE IF NOT EXISTS policy (
+            id INTEGER PRIMARY KEY CHECK(id=1), slots INTEGER NOT NULL, state TEXT NOT NULL)''')
+        self.db.execute("INSERT OR IGNORE INTO policy VALUES(1,?,'accepting')", (slots,))
+        require(self.db.execute('SELECT slots FROM policy').fetchone()[0] == slots,
+                'slot policy differs')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
+            submission TEXT PRIMARY KEY, digest TEXT NOT NULL, placement TEXT NOT NULL,
+            attempt TEXT UNIQUE NOT NULL, deadline INTEGER NOT NULL, state TEXT NOT NULL,
+            outcome TEXT, releases INTEGER NOT NULL DEFAULT 0 CHECK(releases IN (0,1)))''')
+
+    @contextmanager
+    def write(self):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            yield
+
+    def inspect(self, key):
+        row = self.db.execute('SELECT * FROM jobs WHERE submission=?', (key,)).fetchone()
+        return dict(row) if row else None
+
+    def reserve(self, receipt, expires):
+        key = receipt['submission']
+        with self.write():
+            old = self.inspect(key)
+            if old:
+                require(old['digest'] == receipt['digest'] and
+                        old['placement'] == receipt['placement'], 'conflicting submission')
+                return old
+            slots, state = self.db.execute('SELECT slots,state FROM policy').fetchone()
+            count = self.db.execute('SELECT count(*) FROM jobs WHERE releases=0').fetchone()[0]
+            require(state == 'accepting' and count < slots, 'placement unavailable')
+            require(time.time() < expires, 'expired')
+            self.db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,'queued',NULL,0)""",
+                            (key, receipt['digest'], receipt['placement'], uuid.uuid4().hex, expires))
+            return self.inspect(key)
+
+    def claim(self, key, attempt):
+        with self.write():
+            row = self.inspect(key)
+            if not row or row['attempt'] != attempt or row['state'] != 'queued':
+                return False
+            if time.time() >= row['deadline']:
+                self.db.execute("UPDATE jobs SET state='expired', releases=1 WHERE attempt=?",
+                                (attempt,))
+                return False
+            self.db.execute("UPDATE jobs SET state='claimed' WHERE attempt=?", (attempt,))
+            return True
+
+    def cancel(self, key, attempt):
+        with self.write():
+            self.db.execute("""UPDATE jobs SET
+                state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'stopping' END,
+                releases=CASE state WHEN 'queued' THEN 1 ELSE 0 END
+                WHERE submission=? AND attempt=? AND state IN ('queued','claimed')""",
+                            (key, attempt))
+            return self.inspect(key)
+
+    def retire(self, revoke=False):
+        with self.write():
+            self.db.execute("UPDATE policy SET state=? WHERE state!='revoked'",
+                            ('revoked' if revoke else 'draining',))
+            self.db.execute("UPDATE jobs SET state='cancelled',releases=1 WHERE state='queued'")
+            if revoke:
+                self.db.execute("UPDATE jobs SET state='stopping' WHERE state='claimed'")
+
+    def settle(self, key, attempt, outcome, *, stopped):
+        require(stopped is True and outcome in OUTCOMES, 'stop or result unverified')
+        with self.write():
+            self.db.execute("""UPDATE jobs SET
+                state=CASE state WHEN 'stopping' THEN 'cancelled' ELSE 'complete' END,
+                outcome=CASE state WHEN 'claimed' THEN ? ELSE NULL END, releases=1
+                WHERE submission=? AND attempt=? AND state IN ('claimed','stopping')""",
+                            (outcome, key, attempt))
+            return self.inspect(key)
+
+
+class Evidence:
+    """Accept only the selected, newly checked binary. Never return arbitrary worker output."""
+
+    def __init__(self, record, paths, emit):
+        self.record = record
+        self.paths = paths
+        self.emit = emit
+        self.finished = None
+        self.artifact = False
+        self.errors = 0
+
+    def observe(self, line):
+        event = json.loads(line)
+        require(self.finished is None, 'output after finish')
+        unit = event.get('target', {})
+        binary = (unit.get('kind') == ['bin'] and unit.get('name') == 'count-words'
+                  and unit.get('src_path') == '/source/src/main.rs')
+        if event['reason'] == 'build-finished':
+            require(type(event['success']) is bool, 'invalid finish')
+            self.finished = event['success']
+        elif binary and event['reason'] == 'compiler-artifact':
+            require(not self.artifact and unit.get('crate_types') == ['bin']
+                    and event['features'] == ['resident'] and event['fresh'] is False
+                    and any(f.startswith(f'/work/target/{TARGET}/debug/')
+                            for f in event['filenames']), 'wrong output')
+            self.artifact = True
+        elif binary and event['reason'] == 'compiler-message':
+            message = event['message']
+            if message['level'] != 'error':
+                return
+            self.errors += 1
+            for span in message['spans']:
+                name = span['file_name'].removeprefix('/source/')
+                if span['is_primary'] and name in self.paths and self.errors <= 24:
+                    self.emit({k: self.record[k] for k in ('submission', 'digest', 'attempt')} |
+                              {'path': name, 'line': span['line_start'], 'column': span['column_start'],
+                               'code': (message.get('code') or {}).get('code'),
+                               'message': message['message'][:480]})
+                    break
+
+    def result(self, status):
+        if status == 0 and self.finished is True and self.artifact and not self.errors:
+            return 'success'
+        if status == 101 and self.finished is False and self.errors and not self.artifact:
+            return 'compile-error'
+        return {124: 'timeout', 78: 'unsupported-toolchain', 66: 'unavailable-input'}.get(
+            status, 'worker-error')
+
+
+# No caller-supplied shell code. The image contains only the native toolchain
+# and the public dependency seed, copied to private writable storage per job.
+PREPARE = '''set -eu
+test "$(gcc -dumpfullversion)" = 13.3.0 || exit 78
+test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39" || exit 78
+test "$(rustc --version | cut -d' ' -f2)" = 1.100.1 || exit 78
+test "$(cargo --version | cut -d' ' -f2)" = 1.100.1 || exit 78
+rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu' || exit 78
+mkdir /work/home /work/tmp /work/cargo
+cp -R /seed/. /work/cargo/ || exit 66
+cargo metadata --frozen --format-version 1 --filter-platform x86_64-unknown-linux-gnu >/dev/null || exit 66
+exec "$@"
+'''
+
+
+def consume(process, evidence, stopping, seconds):
+    deadline = time.monotonic() + seconds + 10
+    remaining = 4 * MIB
+    pending = b''
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while time.monotonic() < deadline:
+            if stopping():
+                return 'worker-error'
+            if not selector.select(0.2):
+                continue
+            data = os.read(process.stdout.fileno(), 65536)
+            if not data:
+                require(not pending, 'truncated output')
+                return evidence.result(process.wait(timeout=5))
+            remaining -= len(data)
+            if remaining < 0:
+                return 'output-limit'
+            *lines, pending = (pending + data).split(b'\n')
+            for line in lines:
+                evidence.observe(line)
+    return 'timeout'
+
+
+def submit(ledger, job, receipt, profile, placement):
+    plan, _ = snapshot(job, receipt, profile, placement)
+    return ledger.reserve(receipt, plan['expires'])
+
+
+def run(ledger, job, receipt, profile, placement, attempt, emit):
+    """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
+    record = submit(ledger, job, receipt, profile, placement)
+    key = record['submission']
+    if attempt != record['attempt'] or record['state'] != 'queued':
+        return record
+    _, source = snapshot(job, receipt, profile, placement)
+    if not ledger.claim(key, attempt):
+        return ledger.inspect(key)
+    seconds = profile['max_seconds']
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name, blob in source.items():
+            dest = root / name
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            dest.write_bytes(blob)
+            dest.chmod(0o444)
+        # The disposable source copy is mounted read-only for this uid only.
+        require(os.getuid() != 0, 'use an unprivileged supervisor')
+        command = ['docker', 'create', '--pull=never', '--name', 'wf-' + attempt,
+                   '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                   '--log-driver=none', '--pids-limit=128', '--cpus=2', '--memory=5g',
+                   '--memory-swap=5g', '--user', f'{os.getuid()}:{os.getgid()}',
+                   '--tmpfs', '/work:rw,exec,nosuid,nodev,size=3g,mode=1777',
+                   '--mount', f'type=bind,src={root},dst=/source,readonly',
+                   '--workdir=/source', '--env=HOME=/work/home', '--env=TMPDIR=/work/tmp',
+                   '--env=CARGO_HOME=/work/cargo', '--env=CARGO_TARGET_DIR=/work/target',
+                   '--entrypoint=/usr/bin/timeout', 'sha256:' + profile['image'],
+                   '-k', '3s', f'{seconds}s', '/bin/sh', '-c', PREPARE, 'prepare',
+                   'cargo', *RECIPE, '--target', TARGET, '--jobs', '2']
+        container = subprocess.check_output(command, text=True, timeout=30).strip()
+        require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
+        outcome = 'worker-error'
+        try:
+            with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
+                try:
+                    outcome = consume(proc, Evidence(record, source, emit),
+                                      lambda: ledger.inspect(key)['state'] == 'stopping', seconds)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            # Disconnect or a timeout is not proof of physical stop. A failed
+            # remove leaves the claim held for explicit operator reconciliation.
+            removed = subprocess.check_output(['docker', 'rm', '-f', container],
+                                              timeout=30, text=True).strip()
+            require(removed == container, 'unknown physical stop')
+            result = ledger.settle(key, attempt, outcome, stopped=True)
+    return result

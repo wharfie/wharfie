@@ -1,0 +1,11 @@
+# Disposable hosted conformance image. Never publish or provision it.
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake git ca-certificates perl pkg-config && rm -rf /var/lib/apt/lists/*
+COPY rust /opt/rust
+ENV PATH=/opt/rust/bin:/usr/bin:/bin
+COPY fixture /fixture
+WORKDIR /fixture
+# Only the fixed recipe and public lock are present during this network step.
+RUN CARGO_HOME=/seed cargo fetch --locked --target x86_64-unknown-linux-gnu && \
+    chmod -R a+rX /seed /opt/rust && rm -rf /fixture

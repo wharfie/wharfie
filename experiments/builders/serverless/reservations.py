@@ -21,7 +21,7 @@ class Reservations:
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), config TEXT NOT NULL)''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
             submission TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL,
-            micros INTEGER NOT NULL, build TEXT UNIQUE)''')
+            micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
         config = json.dumps([destination, slots, allowance, quantum, minimum, rate])
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO policy VALUES(1,?)', (config,))
@@ -43,8 +43,12 @@ class Reservations:
         profile = plan['profile']
         seconds = profile['max_seconds']
         if (plan['placement'] != 'serverless' or profile['destination'] != self.destination
+                or plan['recipe'] != 'count-words/resident-check-v1'
+                or profile['target'] != 'x86_64-unknown-linux-gnu'
+                or not re.fullmatch('[0-9a-f]{64}', profile['image'])
+                or type(profile['micros_per_second']) is not int
                 or profile['micros_per_second'] != self.rate
-                or type(seconds) is not int or seconds < 1):
+                or type(seconds) is not int or not 1 <= seconds <= 900):
             raise ValueError('incompatible placement or budget')
         units = (max(seconds, self.minimum) + self.quantum - 1) // self.quantum
         charge = units * self.quantum * self.rate
@@ -60,17 +64,25 @@ class Reservations:
                           coalesce(sum(micros),0) FROM jobs""").fetchone()
             if used >= self.slots or charge + spent > self.allowance:
                 raise ValueError('slot or compute allowance exhausted')
-            self.db.execute("INSERT INTO jobs VALUES(?,?,'unknown',?,NULL)",
-                            (submission, digest, charge))
-        dispatch = hashlib.sha256((submission + ':' + digest).encode()).hexdigest()
+            dispatch = hashlib.sha256((submission + ':' + digest).encode()).hexdigest()
+            self.db.execute("INSERT INTO jobs VALUES(?,?,'unknown',?,NULL,?)",
+                            (submission, digest, charge, dispatch))
         build = start(dispatch, digest)
+        return self.reconcile(submission, dispatch, digest, build)
+
+    def reconcile(self, submission, dispatch, digest, build):
+        """A trusted observation must bind all three identities, even after token expiry."""
         if not isinstance(build, str) or not build:
             raise ValueError('missing launch identity')
         with self.db:
             self.db.execute("""UPDATE jobs SET build=?,status='accepted'
-                               WHERE submission=? AND digest=? AND status='unknown'""",
-                            (build, submission, digest))
-        return self.inspect(submission)
+                               WHERE submission=? AND dispatch=? AND digest=? AND status='unknown'""",
+                            (build, submission, dispatch, digest))
+            record = self.inspect(submission)
+            if not record or (record['build'], record['dispatch'], record['digest']) != (
+                    build, dispatch, digest):
+                raise ValueError('mismatched observed launch')
+            return record
 
     def settle(self, submission, build, verified_stopped):
         """Retain the full compute allowance even for cancelled attempts."""
