@@ -1168,7 +1168,7 @@ export async function executeManagedEffect(options) {
               !isRetryableVersionConflict(
                 requestError,
                 runId,
-                conflicts + 1,
+                conflicts,
                 view.run.version,
                 delivery.run.version,
               )))
@@ -1241,6 +1241,22 @@ export async function executeManagedEffect(options) {
       // response was lost: only an applied response permits the one dispatch.
       const settled = settledResult(afterStart, startError);
       if (settled) return settled;
+      if (
+        afterStart.effect.version === delivery.effect.version &&
+        afterStart.run.cancellationRequest &&
+        isLiveAttempt(afterStart, fence) &&
+        isRetryableVersionConflict(
+          startError,
+          runId,
+          0,
+          delivery.run.version,
+          afterStart.run.version,
+        )
+      ) {
+        throw new ActivityEffectCancelledBeforeStartError(
+          afterStart.run.cancellationRequest.reason,
+        );
+      }
       conflicts += 1;
       if (
         afterStart.effect.version !== delivery.effect.version ||

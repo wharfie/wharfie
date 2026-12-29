@@ -1171,7 +1171,15 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
       const cancelled = error instanceof ActivityEffectCancelledBeforeStartError;
       if (cancelled) {
         requestActivityAttemptCancellation(state, id, error.reason);
-      } else {
+        if (
+          state.activityAttempts.get(id) !== attempt ||
+          attempt.deferredFailure
+        ) {
+          return;
+        }
+      }
+      const cancelledBeforeStart = cancelled && attempt.cancelRequested;
+      if (!cancelledBeforeStart) {
         attempt.effectHandlerFailed = true;
       }
       attempt.effectRequests.delete(effectId);
@@ -1180,7 +1188,7 @@ function beginActivityAttemptEffect(state, id, attempt, request) {
           kind: 'activity-attempt-effect-rejected',
           id,
           effectId,
-          ...(cancelled ? { cancelledBeforeStart: true } : {}),
+          ...(cancelledBeforeStart ? { cancelledBeforeStart: true } : {}),
           error: 'The host managed-effect handler failed.',
         });
       } catch (cause) {

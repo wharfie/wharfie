@@ -7,6 +7,7 @@ import {
 import {
   ActivityAttemptDeliveryError,
   ActivityAttemptProtocolError,
+  ActivityEffectCancelledBeforeStartError,
   ActivityEffectError,
   runNodeActivityAttempt,
   serializeActivityAttemptError,
@@ -491,6 +492,21 @@ describe('Node Activity Protocol v1 attempt adapter', () => {
         ),
     });
     expect(evidence.terminal.result).toEqual({ key: 'name', value: 'valid' });
+  });
+
+  it('fails closed on invalid pre-start cancellation reason', async () => {
+    const evidence = await runNodeActivityAttempt({
+      startFrame: startFrame(),
+      handleEffect: () => {
+        throw new ActivityEffectCancelledBeforeStartError(
+          /** @type {any} */ (null),
+        );
+      },
+      handler: async (_input, runtime) =>
+        await runtime.effects.request(effectRequest()),
+    });
+    expect(evidence.status).toBe('protocol-failed');
+    expect(evidence.terminal.error.code).toBe('effect-handler-failed');
   });
 
   it('reports an unavailable handler before inspecting the logical effect request', async () => {

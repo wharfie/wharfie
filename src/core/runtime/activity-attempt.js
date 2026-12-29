@@ -948,7 +948,7 @@ export async function runNodeActivityAttempt(options) {
       } catch (cause) {
         if (cause instanceof ActivityEffectCancelledBeforeStartError) {
           requestAbort('cancelled', cause.reason);
-          throw controller.signal.reason;
+          if (controller.signal.aborted) throw controller.signal.reason;
         }
         // The authenticated worker rejection follows the exact host cancel.
         if (

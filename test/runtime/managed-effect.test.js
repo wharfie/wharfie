@@ -15,6 +15,7 @@ import { ActivityProtocolTranscriptValidator } from '../../src/core/runtime/acti
 import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import {
   AttemptStatus,
+  EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS,
   EffectStatus,
   ExecutionLedgerConflictError,
   ExecutionLedgerProjectionError,
@@ -1035,6 +1036,76 @@ for (const dbAdapter of getAdapterMatrix()) {
         await expect(
           harness.ledger.getEffect(RUN_ID, INVOCATION_ID, EFFECT_ID),
         ).resolves.toMatchObject({ status: EffectStatus.PENDING });
+      } finally {
+        await harness.cleanup();
+      }
+    });
+
+    test('reports cancellation at the start conflict limit', async () => {
+      const harness = await createHarness(dbAdapter);
+      try {
+        const { request } = await retainManagedEffect(harness, {
+          status: 'PENDING',
+        });
+        const conflictLimit =
+          EXECUTION_LEDGER_MAX_UNRESOLVED_MANAGED_EFFECTS * 4;
+        const initial = await harness.ledger.rebuildRun(RUN_ID);
+        if (!initial) {
+          throw new Error('Expected a pending managed-effect run.');
+        }
+        let calls = 0;
+        let versionOffset = 0;
+        const contendedLedger = {
+          ...harness.ledger,
+          async readManagedEffectDelivery(
+            /** @type {string} */ runId,
+            /** @type {string} */ invocationId,
+            /** @type {string} */ effectId,
+          ) {
+            const delivery = await harness.ledger.readManagedEffectDelivery(
+              runId,
+              invocationId,
+              effectId,
+            );
+            if (!delivery) return null;
+            return {
+              ...delivery,
+              run: {
+                ...delivery.run,
+                version: delivery.run.version + versionOffset,
+              },
+            };
+          },
+          async markManagedEffectStarted(
+            /** @type {Record<string, any>} */ options,
+          ) {
+            calls += 1;
+            if (calls < conflictLimit) {
+              versionOffset += 1;
+              throw new ExecutionLedgerConflictError(
+                RUN_ID,
+                'stale run version',
+              );
+            }
+            await saveCancellation(harness);
+            return await harness.ledger.markManagedEffectStarted({
+              ...options,
+              expectedVersion: initial.run.version,
+            });
+          },
+        };
+        const execute = jest.fn();
+        await expect(
+          executeManagedEffect({
+            ledger: /** @type {any} */ (contendedLedger),
+            runId: RUN_ID,
+            invocationId: INVOCATION_ID,
+            request,
+            adapter: managedAdapter(execute),
+          }),
+        ).rejects.toBeInstanceOf(ActivityEffectCancelledBeforeStartError);
+        expect(calls).toBe(conflictLimit);
+        expect(execute).not.toHaveBeenCalled();
       } finally {
         await harness.cleanup();
       }

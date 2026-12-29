@@ -848,6 +848,34 @@ describe('Function managed-effect worker transport', () => {
     expect(evidence.terminal.error).toEqual(reason);
   });
 
+  it('fails closed on undeliverable pre-start cancellation', async () => {
+    const activityId = 'managed-effect-invalid-cancel-before-start';
+    const bundle = await buildPreparedActivity(
+      activityId,
+      `export async function execute(_input, runtime) {
+        await runtime.effects.request({
+          effectId: 'pending', capability: 'test-store', operation: 'put',
+          input: {}, requestedReplayProperties: ['idempotent'],
+        });
+      }`,
+    );
+    await expect(
+      WharfieFunction.runPreparedActivityAttempt(
+        activityId,
+        bundle,
+        startFrame(activityId, { deadlineUnixMs: Date.now() + 10_000 }),
+        {
+          cancellationGraceMs: 3000,
+          handleEffect: () => {
+            throw new ActivityEffectCancelledBeforeStartError(
+              /** @type {any} */ (null),
+            );
+          },
+        },
+      ),
+    ).rejects.toBeInstanceOf(ActivityAttemptEvidenceError);
+  });
+
   it('turns a rejected host handler into protocol-failed evidence', async () => {
     const activityId = `managed-effect-handler-rejection-${Date.now()}-${Math.floor(
       Math.random() * 1e9,

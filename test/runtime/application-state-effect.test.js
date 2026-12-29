@@ -2754,6 +2754,54 @@ describe('application-state managed-effect composition', () => {
     ]);
   });
 
+  test('settles a started parallel write and cancels a sibling', async () => {
+    const foreground = new AbortController();
+    let releaseSecond = () => {};
+    /** @type {Promise<void>} */
+    const firstStarted = new Promise((resolve) => {
+      releaseSecond = resolve;
+    });
+    const { outcome, view, stored } = await runAuthoredActivity(
+      async (_input, runtime) =>
+        await Promise.all([
+          writeNumberedKey(runtime, 0),
+          writeNumberedKey(runtime, 1),
+        ]),
+      (ledger, { attemptSignal }) => ({
+        ...ledger,
+        async markManagedEffectStarted(/** @type {any} */ options) {
+          if (options.effectId === 'write-0') {
+            const started = await ledger.markManagedEffectStarted(options);
+            await interruptAttempt(foreground, attemptSignal());
+            releaseSecond();
+            return started;
+          }
+          await firstStarted;
+          return await ledger.markManagedEffectStarted(options);
+        },
+      }),
+      foreground.signal,
+    );
+    expect(outcome.run.status).toBe(RunStatus.CANCELLED);
+    expect(outcome.invocation.status).toBe(InvocationStatus.CANCELLED);
+    expect(
+      view?.effects.map((/** @type {Record<string, any>} */ effect) => [
+        effect.effectId,
+        effect.status,
+      ]),
+    ).toEqual([
+      ['write-0', EffectStatus.COMPLETED],
+      ['write-1', EffectStatus.CANCELLED],
+    ]);
+    expect(view?.effects[1]?.startedBy).toBeUndefined();
+    expect(stored.map((row) => row?.value)).toEqual([
+      0,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
   test('keeps a complete terminal when cancellation races the refreshed version', async () => {
     const foreground = new AbortController();
     let commits = 0;
