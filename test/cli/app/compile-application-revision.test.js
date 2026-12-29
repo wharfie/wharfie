@@ -372,6 +372,12 @@ describe('compileApplicationRevision', () => {
       expected: /imports createRequire from 'node:module'/i,
     },
     {
+      name: 'createRequire via named Module import',
+      source:
+        "import { Module } from 'node:module';\nconst load = Module.createRequire(import.meta.url);\nexport function greet() { return load('./dep.cjs'); }\n",
+      expected: /createRequire/i,
+    },
+    {
       name: 'destructured createRequire',
       source:
         "const { createRequire: makeRequire } = require('node:module');\nconst nativeRequire = makeRequire(import.meta.url);\nexport function greet() { return nativeRequire('./dep.cjs'); }\n",
