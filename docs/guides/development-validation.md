@@ -326,6 +326,9 @@ may proceed beside it. Each observation closes before the next resume or
 service switch. After SIGKILL, compare the reopened state and public
 coordinator, history and output receipts before attempting a restart.
 `test/scripts/systemd-proof-store.test.js` exercises the holder changes.
+On failure, check `host.log` for the last activation write verified after
+SIGKILL. If the guest lacks a readable user journal, `service-journal.log`
+captures up to 200 entries from that boot for the guest UID and proof unit.
 
 The boot observer gives all read-only operations one shared 120-second
 monotonic deadline under its 150-second systemd start bound. Each command gets

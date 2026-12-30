@@ -190,6 +190,11 @@ switch (args[0]) {
   }
   case 'shell':
     if (args.includes('/usr/bin/test')) { process.exitCode = fixture.failure ? 0 : 1; break; }
+    if (args.includes('/usr/bin/id')) { process.stdout.write('501\\n'); break; }
+    if (args.includes('/usr/bin/journalctl') && args.includes('_UID=501')) {
+      process.stdout.write('offline resident failure\\n');
+      break;
+    }
     if (args.includes('prepare')) {
       process.stdout.write('offline prepare log\\n');
       if (fixture.failure === 'prepare') { process.stderr.write('offline prepare failure\\n'); process.exitCode = 6; }
@@ -542,6 +547,24 @@ describe('isolated systemd proof Lima driver (offline command stubs)', () => {
       expect(fs.existsSync(path.join(receipt, 'source.tar'))).toBe(true);
       expect(fs.existsSync(path.join(test.receipts, test.head))).toBe(false);
       expect(fs.readdirSync(test.temp)).toEqual([]);
+      if (failure === 'verify') {
+        const journal = test
+          .calls()
+          .find((call) => call.args.includes('_UID=501'));
+        expect(journal?.args.slice(3)).toEqual([
+          '/usr/bin/sudo',
+          '-n',
+          '/usr/bin/journalctl',
+          '--boot=0',
+          '_UID=501',
+          '_SYSTEMD_USER_UNIT=wharfie-systemd-service-proof.service',
+          '--lines=200',
+          '--no-pager',
+        ]);
+        expect(
+          fs.readFileSync(path.join(receipt, 'service-journal.log'), 'utf8'),
+        ).toBe('offline resident failure\n');
+      }
       const creates = test
         .calls()
         .filter(

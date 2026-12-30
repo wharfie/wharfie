@@ -256,6 +256,7 @@ write_cleanup_receipt() {
 cleanup() {
   local status=$?
   local failure_directory
+  local guest_uid
   trap - EXIT INT TERM
   set +e
   if [[ "${status}" -ne 0 && "${CREATED}" -eq 1 && -n "${RECEIPT_STAGING}" && ! -f "${RECEIPT_STAGING}/SHA256SUMS" ]]; then
@@ -292,11 +293,15 @@ cleanup() {
           /usr/bin/systemctl --user status \
           "${PROOF_UNIT_NAME}" \
           --no-pager --full > "${RECEIPT_STAGING}/systemd-status.log" || true
-        lima shell --tty=false "${INSTANCE}" \
-          /usr/bin/journalctl --user \
-          --boot=0 \
-          --unit="${PROOF_UNIT_NAME}" \
-          --no-pager > "${RECEIPT_STAGING}/service-journal.log" || true
+        # The guest can have a volatile system journal and no readable user
+        # journal. Scope the privileged read to this boot, guest and proof unit.
+        if guest_uid="$(lima shell --tty=false "${INSTANCE}" /usr/bin/id -u)" &&
+          [[ "${guest_uid}" =~ ^[1-9][0-9]*$ ]]; then
+          lima shell --tty=false "${INSTANCE}" \
+            /usr/bin/sudo -n /usr/bin/journalctl --boot=0 \
+            "_UID=${guest_uid}" "_SYSTEMD_USER_UNIT=${PROOF_UNIT_NAME}" \
+            --lines=200 --no-pager > "${RECEIPT_STAGING}/service-journal.log" || true
+        fi
       fi
       if [[ "${SCENARIO}" == "lifecycle" ]]; then
         lima shell --tty=false "${INSTANCE}" \

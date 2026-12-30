@@ -1876,6 +1876,9 @@ async function crashActivationCommandAtBoundary(options) {
     assert.deepEqual(exit, { code: null, signal: 'SIGKILL' });
     const afterKill = await readDurableActivation(options.storage);
     assert.deepEqual(afterKill, frozen);
+    announce(
+      `${options.mode}-${options.action}-write-${options.boundary.writeNumber}-${frozen.phase}-verified-after-sigkill`,
+    );
     return Object.freeze({
       mode: options.mode,
       action: options.action,
