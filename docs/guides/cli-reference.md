@@ -1327,11 +1327,14 @@ fencing token, and exact earlier uncertainty event. It appends one terminal
 resolution only when the evidence proves it; the abandoned physical attempt is
 never rewritten, and the transcript, result, reason, and fence are never echoed
 in the operator response. For a workflow, verified `completed` evidence
-atomically creates the exact next activity, timer, or signal wait or completes
-the run; verified `failed` or `protocol-failed` evidence terminalizes it
+normally creates the next activity, timer or signal wait, or completes the
+run. If the next request is too large, the run fails but retains the completed
+step's output. Verified `failed` or `protocol-failed` evidence ends the run
 without a successor.
-Exact reconciliation replay remains bound to the original uncertainty event
-even after its cursor has advanced. A `cancelled` result for either a manual or
+
+A rejected signal recorded while the run is blocked does not prevent
+reconciliation. Exact replay remains bound to the original uncertainty event
+even after the cursor has advanced. A `cancelled` result for either a manual or
 workflow attempt requires the matching earlier durable cancellation request
 on that exact attempt and the corresponding host cancellation frame and
 reason. A cancellation recorded only after a workflow attempt became uncertain
