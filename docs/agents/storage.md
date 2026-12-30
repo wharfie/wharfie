@@ -5,6 +5,8 @@ Start at `src/storage/db.js` for control and application-state opens.
 LMDB open can lose another process's writes. Preserve holder locking,
 read-only absence and independent application/control paths. Keep the
 holder-lock module's built-in imports and ownership rules narrow.
+`node scripts/check-layout.js` checks the lazy adapter boundary, including
+quarantine. Only the adapter may import `src/host/lmdb-module.js`.
 
 Run `test/storage/lmdb-open-choke-point.test.js` before changing an opener,
 then `test/storage/local-store-single-holder.test.js` and the affected

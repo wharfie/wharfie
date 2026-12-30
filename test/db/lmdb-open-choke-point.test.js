@@ -214,6 +214,9 @@ describe('LMDB open choke point', () => {
       'src/core/lib/config/db.js': 1,
       'src/core/lib/db/adapters/lmdb.js': 1,
     });
+    expect(countBySourceFile(/\blmdb\.open\s*\(/g)).toEqual({
+      'src/core/lib/db/adapters/lmdb.js': 1,
+    });
     // Only the published facade and a private, unpublished first ledger
     // can acquire a native root. A new caller needs a holder-lock review.
     expect(countBySourceFile(/\bacquireSharedLmdbEnvironment\(/g)).toEqual({
@@ -461,6 +464,8 @@ describe('LMDB open choke point', () => {
       countBySourceFile(/adapters\/lmdb\.js'|'adapters', 'lmdb\.js'/g, SCRIPTS),
     ).toEqual({
       'scripts/application-state-readiness-proof.js': 1,
+      // Static path constant for the dependency guard; no adapter load.
+      'scripts/layout/dependencies.js': 1,
       'scripts/verify-package-sea.js': 2,
       'scripts/verify-systemd-user-service-linux.js': 1,
     });
@@ -492,6 +497,7 @@ describe('LMDB open choke point', () => {
     for (const file of [
       'application-state-readiness-proof.js',
       'installed-store-open.js',
+      'layout/dependencies.js',
       'verify-package-sea.js',
       'verify-systemd-user-service-linux.js',
     ]) {

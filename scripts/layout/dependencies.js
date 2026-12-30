@@ -4,6 +4,8 @@ import ts from 'typescript';
 /** @typedef {(file: string, line: number, rule: string, target: string) => void} Report */
 /** @typedef {{from: string, to: string, kind: string, line: number}} Edge */
 
+const lmdbAdapter = 'src/storage/adapters/lmdb.js';
+
 // Direct permissions, not a search through the transitive closure. In
 // particular, neither of the two nested domains inherits from its parent.
 const permissions = new Map([
@@ -253,6 +255,7 @@ export function checkDependencies(files, report, note = () => {}) {
   for (const [from, text] of files) {
     if (!/\.[cm]?[jt]s$/u.test(from) && from !== 'bin/wharfie') continue;
     const product = from.startsWith('src/');
+    const storageClient = product || from.startsWith('quarantine/');
     const owner = domain(from);
     const source = ts.createSourceFile(
       from,
@@ -265,6 +268,22 @@ export function checkDependencies(files, report, note = () => {}) {
     );
     /** @type {(name:string, kind:string, line:number) => void} */
     const resolve = (name, kind, line) => {
+      // Only the source loader and the verified SEA closure load native LMDB.
+      // Ordinary storage clients must go through the resident-aware DB factory.
+      if (
+        storageClient &&
+        kind !== 'type' &&
+        /^lmdb(?:\/|$)/u.test(name) &&
+        !(
+          name === 'lmdb' &&
+          [
+            'src/host/lmdb-module.js',
+            'src/host/core-runtime-dependencies.js',
+          ].includes(from) &&
+          (kind === 'lazy-require' || kind === 'lazy-resolve')
+        )
+      )
+        report(from, line, 'lmdb-boundary', name);
       if (
         from === 'src/storage/lmdb-holder-lock.js' &&
         !['node:crypto', 'node:fs', 'node:path', 'node:url'].includes(name)
@@ -344,6 +363,14 @@ export function checkDependencies(files, report, note = () => {}) {
       if (!files.has(to) || (kind !== 'type' && /\.d\.[cm]?ts$/u.test(to))) {
         return report(from, line, 'untracked-or-wrong-case', `${name} → ${to}`);
       }
+      if (
+        storageClient &&
+        kind !== 'type' &&
+        ((to === 'src/host/lmdb-module.js' && from !== lmdbAdapter) ||
+          (to === lmdbAdapter &&
+            (from !== 'src/storage/db.js' || kind !== 'lazy-import')))
+      )
+        report(from, line, 'lmdb-boundary', `${kind} → ${to}`);
       if (!product) {
         if (
           /^(?:bin\/|packages\/aws\/|wharfie\.app\.js$)/u.test(from) &&

@@ -232,6 +232,32 @@ describe('direct product edges', () => {
     ).toEqual([expect.stringContaining('unclassified-load')]);
   });
 
+  it('rejects native LMDB opens that bypass the routed storage factory', () => {
+    const reviewed = {
+      'src/host/lmdb-module.js':
+        "export function getLmdbModule() { return sourceRequire('lmdb'); }",
+      'src/storage/adapters/lmdb.js':
+        "import { getLmdbModule } from '../../host/lmdb-module.js';",
+      'src/storage/db.js': "const load = () => import('./adapters/lmdb.js');",
+    };
+    expect(graph(reviewed)).toEqual([]);
+    for (const code of [
+      "import { open as start } from 'lmdb'; start(path);",
+      "const name = 'lmdb'; require(name).open(path);",
+      "import { getLmdbModule } from '../host/lmdb-module.js'; getLmdbModule().open(path);",
+      "async function open() { return (await import('./adapters/lmdb.js')).default(); }",
+    ]) {
+      expect(graph({ ...reviewed, 'src/storage/other.js': code })).toEqual([
+        expect.stringContaining('lmdb-boundary'),
+      ]);
+    }
+    expect(
+      graph({
+        'quarantine/old.js': "import { open } from 'lmdb'; open(path);",
+      }),
+    ).toEqual([expect.stringContaining('lmdb-boundary')]);
+  });
+
   it('restricts the optional companion to the tested lazy fixed-package loader', () => {
     const file = 'src/host/aws-provider-module.js';
     const proof = {
