@@ -1,6 +1,6 @@
 # Wharfie roadmap
 
-**Release state updated 2026-12-28 · Proposed delivery order**
+**Release state updated 2026-12-30 · Proposed delivery order**
 
 Package a JavaScript or TypeScript CLI, leave work running on a trusted Linux
 host, then reconnect with the same executable to see what happened and change
@@ -12,20 +12,26 @@ update on AWS and Hetzner.
 
 ## Release state
 
-- **Published preview: [v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19)**
-  (`f1c396428850b2c00190f431dba2e8acb0d7d942`). Use `@wharfie/wharfie@0.0.19`
-  on npm (`preview`, not `latest`); the AWS companion is a GitHub download only.
+- **Published preview: [v0.0.20](https://github.com/wharfie/wharfie/releases/tag/v0.0.20)**
+  (`84bd9bc39e03fbf713055a4a59081c3283abb229`), December 30, 2026. Use
+  `@wharfie/wharfie@0.0.20` on npm (`preview`, not `latest`); the AWS companion
+  is a GitHub download only.
   [Hosted checks only](docs/guides/recipient-preview.md#release-evidence):
   no live AWS or Hetzner checks, operational soak or in-place upgrade from
-  v0.0.17. Start with a fresh data root or new deployment.
-  The preview includes the [#183 fix](https://github.com/wharfie/wharfie/issues/183)
-  for operator reads during writes and [requires confirmation](docs/guides/cli-reference.md#confirm-cloud-data-loss)
+  v0.0.19. Start with a fresh data root or new deployment.
+- **On `master`, not in v0.0.20:** [local MCP usage](docs/guides/rust-operations.md#inspect-local-mcp-usage)
+  (#412) and [schedule failure checks](docs/guides/rust-operations.md#find-a-schedule-that-keeps-failing)
+  (#421) for the Rust resident.
+- **Previous preview: [v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19)**
+  (`f1c396428850b2c00190f431dba2e8acb0d7d942`). [Hosted checks only](docs/guides/recipient-preview.md#release-evidence).
+  It was the first published preview to include the [#183 fix](https://github.com/wharfie/wharfie/issues/183)
+  for operator reads during writes and to [require confirmation](docs/guides/cli-reference.md#confirm-cloud-data-loss)
   for the exact host incarnation before destroy ([#128](https://github.com/wharfie/wharfie/issues/128)).
 - **Tagged, unpublished: v0.0.18** (`8402c4cc`). On December 5, 2026,
   publication stopped at the
   [fresh consumer audit](docs/guides/development-validation.md#production-dependency-audit)
   because of tar 7 advisories. Preserve the tag and its artifacts.
-- **Previous preview: v0.0.17** (`ea93520d`). Its [48-hour soak](docs/guides/operational-soak.md#november-2026-campaign-result-v0017)
+- **Earlier preview: v0.0.17** (`ea93520d`). Its [48-hour soak](docs/guides/operational-soak.md#november-2026-campaign-result-v0017)
   passed 192/192 workflows on each provider. Its [operator workarounds](docs/guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes)
   still apply to old executables.
 
@@ -33,7 +39,7 @@ update on AWS and Hetzner.
 
 ## Merged in source
 
-Use the [v0.0.19 builder](docs/guides/installation.md) and package fresh
+Use the [v0.0.20 builder](docs/guides/installation.md) and package fresh
 executables to try these changes. Installing a newer builder doesn't change
 commands embedded in an existing app.
 
@@ -84,7 +90,7 @@ part of any preview release): the [Rust resident](#in-parallel-measure-the-rust-
 
 ## Now: verify the next preview
 
-These are goals for the **next candidate**, not results for v0.0.19.
+These are goals for the **next candidate**, not results for v0.0.20.
 
 1. **Check the consumer audit before handoff.** Reuse the
    [publisher's check](scripts/publish-preview-release.js) in

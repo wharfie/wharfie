@@ -2,7 +2,7 @@
 
 For a first run, start with the [hello-world quickstart](quickstart.md).
 This reference follows the **development checkout**. See the
-[v0.0.19 preview guide](recipient-preview.md) for matching downloads and limits.
+[v0.0.20 preview guide](recipient-preview.md) for matching downloads and limits.
 
 `wharfie app` works on a source project; `wharfie ops`
 operates durable work from source. In a packaged executable, ordinary arguments
@@ -1580,7 +1580,7 @@ different, or if the app was packaged without prepared inputs. See
 
 Build an application with `wharfie app package --self-deployable` to run
 these AWS and Hetzner deployment commands through its executable. This remains
-an experimental operator surface. v0.0.19 includes `update --drain` and
+an experimental operator surface. v0.0.20 includes `update --drain` and
 `deployment rollback` but had [hosted checks only](recipient-preview.md#release-evidence),
 with no live AWS or Hetzner checks. Use a new deployment.
 
@@ -1725,7 +1725,7 @@ data, workflow history and control state.** It does not back up data or
 retain a separate application volume. If you need the data, keep the node
 and the controller journal. The node can continue to incur charges.
 
-In v0.0.19, destroy treats every root as potentially nonempty, even
+Since v0.0.19, destroy treats every root as potentially nonempty, even
 after an interrupted apply. It refuses to start without confirmation. Get
 `journal.incarnationId` from `deployment status --json` or the local refusal
 message if the guest is unavailable. Check the deployment, then pass that

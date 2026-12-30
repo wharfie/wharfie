@@ -13,7 +13,7 @@ body:
     attributes:
       label: Version and source
       description: Copy the version and source commit from preview-release.json; include the AWS companion version if used.
-      placeholder: 'v0.0.19 / f1c396428850b2c00190f431dba2e8acb0d7d942 / AWS companion 0.0.19'
+      placeholder: 'v0.0.20 / 84bd9bc39e03fbf713055a4a59081c3283abb229 / AWS companion 0.0.20'
     validations:
       required: true
   - type: textarea

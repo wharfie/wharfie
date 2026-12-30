@@ -318,7 +318,7 @@ describe('docs command surface', () => {
     expect(installationDoc).toContain('node ./bin/wharfie --help');
     expect(installationDoc).toMatch(/standalone builder\s+binary/u);
     // The checkout can advance before the next preview is published.
-    const publishedVersion = '0.0.19';
+    const publishedVersion = '0.0.20';
     const firstInstall = installationDoc.match(/^npm install .+$/mu)?.[0];
     expect(firstInstall).toBe(
       `npm install --save-dev @wharfie/wharfie@${publishedVersion} --save-exact`,

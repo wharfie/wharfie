@@ -360,8 +360,8 @@ to start without it. Recovery resumes only a journaled purge decision; see
 
 Packaged `deployment inspect` and `deployment reconcile` are not exposed yet.
 The live packaged apply/activate/adopt/restart/destroy checks on AWS and
-Hetzner were for earlier builds. v0.0.19 had hosted checks only, with no
-live provider checks.
+Hetzner were for earlier builds. v0.0.19 and v0.0.20 had hosted checks only,
+with no live provider checks.
 
 ## Linux services
 

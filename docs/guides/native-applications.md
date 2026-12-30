@@ -10,7 +10,7 @@ input mapper and activity protocol. The package described here embeds Node.
 For an all-Rust executable, you can also [build and run without Node](rust-applications.md#run-it-without-node)
 using the supported Rust resident.
 
-Use the [v0.0.19 builder](installation.md) with Node 24.13.1. Build on the
+Use the [v0.0.20 builder](installation.md) with Node 24.13.1. Build on the
 platform you are targeting:
 
 | Host        | Program                                                  |

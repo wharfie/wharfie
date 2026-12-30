@@ -1,6 +1,6 @@
 # Report whether an application's work is current
 
-Workload health is available with the v0.0.19 Node runtime.
+Workload health needs the Node runtime from v0.0.19 or later.
 
 [`doctor`](operator-status.md#check-an-unattended-worker) tells you whether the
 worker process is healthy. A healthy worker can still have old or incomplete

@@ -9,9 +9,9 @@ through a durable timer, reconnect, and cleanup. Use an existing Linux server
 first, or follow its optional AWS and Hetzner routes.
 
 The published preview is
-[v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19), built from
-[`f1c396428850b2c00190f431dba2e8acb0d7d942`](https://github.com/wharfie/wharfie/commit/f1c396428850b2c00190f431dba2e8acb0d7d942).
-Install `@wharfie/wharfie@0.0.19` from npm (`preview`, not `latest`).
+[v0.0.20](https://github.com/wharfie/wharfie/releases/tag/v0.0.20), built from
+[`84bd9bc39e03fbf713055a4a59081c3283abb229`](https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229).
+Install `@wharfie/wharfie@0.0.20` from npm (`preview`, not `latest`).
 The matching AWS companion is a GitHub release download only.
 [v0.0.18](../ROADMAP.md#release-state) was tagged but never published.
 
@@ -46,14 +46,14 @@ application's data and, for cloud deployments, the controller's deployment
 journal and SSH authority. Destroying a cloud host removes its root-disk data.
 This preview does not provide automatic recovery from loss of that disk.
 
-**v0.0.19: hosted checks only.** No live AWS or Hetzner checks, operational
-soak or in-place upgrade from v0.0.17. Use a fresh data root or a new
+**v0.0.20: hosted checks only.** No live AWS or Hetzner checks, operational
+soak or in-place upgrade from v0.0.19. Use a fresh data root or a new
 deployment. The [48-hour soak](guides/recipient-preview.md#release-evidence)
 applies only to v0.0.17.
 
 ## Builder and packaged commands
 
-The v0.0.19 Node builder includes the [LMDB concurrency fix](https://github.com/wharfie/wharfie/issues/183)
+The v0.0.20 Node builder includes the [LMDB concurrency fix](https://github.com/wharfie/wharfie/issues/183)
 and the Node features below. Rebuild the application to get new packaged
 commands. `wharfie app` and `wharfie ops` run on the builder; `<app> wharfie …`
 runs the embedded operator.
@@ -77,10 +77,13 @@ runs the embedded operator.
 ## Rust applications
 
 [Use the Rust SDK](guides/rust-applications.md#write-the-program) from the
-`v0.0.19` Git tag or a local checkout. [Operate the Node-free executable](guides/rust-operations.md)
-or package a compiled program with the v0.0.19 Node builder.
+`v0.0.20` Git tag or a local checkout. [Operate the Node-free executable](guides/rust-operations.md)
+or package a compiled program with the v0.0.20 Node builder.
 
 ## In the development checkout
+
+**Not in v0.0.20:** for the Rust resident, [inspect local MCP usage](guides/rust-operations.md#inspect-local-mcp-usage)
+and [find a schedule that keeps failing](guides/rust-operations.md#find-a-schedule-that-keeps-failing).
 
 To [upgrade a macOS login worker](guides/macos-upgrade.md), use the
 [contributor toolchain](../contributing/contributing.md) and the checkout's

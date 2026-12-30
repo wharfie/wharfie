@@ -11,7 +11,7 @@ install the exact [preview](installation.md):
 
 ```sh
 cd /path/to/my-cli
-npm install --save-dev @wharfie/wharfie@0.0.19 --save-exact
+npm install --save-dev @wharfie/wharfie@0.0.20 --save-exact
 wharfie=./node_modules/.bin/wharfie
 ```
 

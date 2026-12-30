@@ -8,19 +8,19 @@ server keep that work running after you disconnect. The recipient needs
 neither Node nor your source tree.
 
 **Writing Rust?** [Build and run with Cargo alone](docs/guides/rust-applications.md)
-using the `v0.0.19` Git tag or a local checkout. You can also
+using the `v0.0.20` Git tag or a local checkout. You can also
 [package a compiled program](docs/guides/native-applications.md) with the Node builder.
 
-[Documentation](docs/README.md) · [v0.0.19 preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.19) · [CI](https://github.com/wharfie/wharfie/actions/workflows/ci.yml)
+[Documentation](docs/README.md) · [v0.0.20 preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.20) · [CI](https://github.com/wharfie/wharfie/actions/workflows/ci.yml)
 
 ## Try it
 
 On macOS or glibc Linux with Node 24.13.1, [bring an existing CLI](docs/guides/existing-cli.md)
-or try the starter below. Both use `@wharfie/wharfie@0.0.19` from npm's
+or try the starter below. Both use `@wharfie/wharfie@0.0.20` from npm's
 `preview` channel, separate from `latest`. From an empty directory:
 
 ```sh
-git clone --depth 1 --branch v0.0.19 https://github.com/wharfie/wharfie.git
+git clone --depth 1 --branch v0.0.20 https://github.com/wharfie/wharfie.git
 cp -R wharfie/examples/hello-world ./hello-world
 cd hello-world
 npm install
@@ -38,10 +38,10 @@ between checks, reconnect, and inspect the result of the same run.
 
 ## Preview limits
 
-Use sample data and a fresh data root or new deployment. **v0.0.19 had
+Use sample data and a fresh data root or new deployment. **v0.0.20 had
 [hosted checks only](docs/guides/recipient-preview.md#release-evidence)**:
 no live AWS or Hetzner checks, operational soak or in-place upgrade from
-v0.0.17. Each executable targets one platform and architecture. Persistent
+v0.0.19. Each executable targets one platform and architecture. Persistent
 services need a trusted Linux host with a systemd user manager. A crash can
 require explicit recovery. Destroying a cloud host deletes its root-disk data.
 
@@ -55,8 +55,8 @@ require explicit recovery. Destroying a cloud host deletes its root-disk data.
 
 ## Since v0.0.17
 
-v0.0.19 includes the [fix for operator reads during writes](https://github.com/wharfie/wharfie/issues/183).
-Rebuild your executable to pick it up. [v0.0.18](ROADMAP.md#release-state)
+v0.0.19 and later include the [fix for operator reads during writes](https://github.com/wharfie/wharfie/issues/183).
+Rebuild older executables to pick it up. [v0.0.18](ROADMAP.md#release-state)
 was tagged but never published.
 
 - [Bring an existing JS or TS CLI](docs/guides/existing-cli.md) with `wharfie app init` and optionally add a one-step workflow.

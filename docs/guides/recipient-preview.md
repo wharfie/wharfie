@@ -2,12 +2,12 @@
 
 Build a CLI, share its executable, and leave a durable workflow running on an
 existing Linux server after you disconnect. This guide uses the published
-**v0.0.19** preview and its included `steady-file` example: two file checks
+**v0.0.20** preview and its included `steady-file` example: two file checks
 separated by a one-minute durable timer.
 
-**Use a fresh data root or a new deployment.** v0.0.19 had
+**Use a fresh data root or a new deployment.** v0.0.20 had
 [hosted checks only](#release-evidence): no live AWS or Hetzner checks,
-operational soak or in-place upgrade from v0.0.17. For this walkthrough,
+operational soak or in-place upgrade from v0.0.19. For this walkthrough,
 use a fresh recipient account with no previous `steady-file-demo` service
 or data, and keep its default data root throughout.
 
@@ -32,15 +32,15 @@ supported recipient architecture; these commands select Linux x64 glibc.
 
 ## Obtain the published preview
 
-Use [v0.0.19](https://github.com/wharfie/wharfie/releases/tag/v0.0.19), whose
+Use [v0.0.20](https://github.com/wharfie/wharfie/releases/tag/v0.0.20), whose
 manifest source commit is
-[`f1c396428850b2c00190f431dba2e8acb0d7d942`](https://github.com/wharfie/wharfie/commit/f1c396428850b2c00190f431dba2e8acb0d7d942).
+[`84bd9bc39e03fbf713055a4a59081c3283abb229`](https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229).
 Download these four files into one new directory:
 
-- [Core package: wharfie-wharfie-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-wharfie-0.0.19.tgz)
-- [Matching AWS companion: wharfie-aws-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-aws-0.0.19.tgz)
-- [preview-release.json](https://github.com/wharfie/wharfie/releases/download/v0.0.19/preview-release.json)
-- [SHA256SUMS](https://github.com/wharfie/wharfie/releases/download/v0.0.19/SHA256SUMS)
+- [Core package: wharfie-wharfie-0.0.20.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.20/wharfie-wharfie-0.0.20.tgz)
+- [Matching AWS companion: wharfie-aws-0.0.20.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.20/wharfie-aws-0.0.20.tgz)
+- [preview-release.json](https://github.com/wharfie/wharfie/releases/download/v0.0.20/preview-release.json)
+- [SHA256SUMS](https://github.com/wharfie/wharfie/releases/download/v0.0.20/SHA256SUMS)
 
 In that download directory, verify the files:
 
@@ -51,10 +51,10 @@ sha256sum --ignore-missing --check SHA256SUMS
 On macOS, use `shasum -a 256 --ignore-missing --check SHA256SUMS`. Check that
 both tarballs and `preview-release.json` report `OK`; `--ignore-missing`
 permits the standalone Wharfie download files to be absent. Confirm the
-manifest says version `0.0.19`, tag `v0.0.19`, and the source commit above.
+manifest says version `0.0.20`, tag `v0.0.20`, and the source commit above.
 The [release guide](preview-release.md) explains provenance verification.
 
-The core is also on npm as `@wharfie/wharfie@0.0.19` (`preview`, not `latest`).
+The core is also on npm as `@wharfie/wharfie@0.0.20` (`preview`, not `latest`).
 This recipe uses the verified tarballs to keep one matching handoff.
 The AWS companion is a GitHub release download only and must match core
 exactly. It is required when building AWS support into the executable; placing
@@ -70,8 +70,8 @@ mkdir wharfie-preview-demo
 cd wharfie-preview-demo
 npm init -y
 npm install --save-dev \
-  /absolute/handoff/wharfie-wharfie-0.0.19.tgz \
-  /absolute/handoff/wharfie-aws-0.0.19.tgz
+  /absolute/handoff/wharfie-wharfie-0.0.20.tgz \
+  /absolute/handoff/wharfie-aws-0.0.20.tgz
 cp -R node_modules/@wharfie/wharfie/examples/steady-file ./app
 printf 'Wharfie preview recipient input.\n' > input.txt
 node ./app/local.js ./input.txt
@@ -189,7 +189,7 @@ supported automatic recovery path.
 LMDB store from another process could cause stale reads or a resident exit.
 See the [v0.0.17 workarounds](https://github.com/wharfie/wharfie/blob/26f5664eec01ebbbbd9adce5bb76b7e498b4f473/docs/guides/recipient-preview.md#known-issue-operator-commands-while-the-service-writes).
 
-v0.0.19 includes the fix for [#183](https://github.com/wharfie/wharfie/issues/183):
+v0.0.19 and later include the fix for [#183](https://github.com/wharfie/wharfie/issues/183):
 [PR #181](https://github.com/wharfie/wharfie/pull/181) routes operator reads
 through the running service and [PR #182](https://github.com/wharfie/wharfie/pull/182)
 keeps each local store open in one process at a time. Installing a new
@@ -248,7 +248,7 @@ durable workflow, the application arguments after `--` are
 for the `wharfie list`, `inspect`, and `output` commands above after reconnecting.
 `deployment exec` runs application/operator commands, not an arbitrary shell.
 
-**Destroy permanently removes the host and its root-disk data.** In v0.0.19,
+**Destroy permanently removes the host and its root-disk data.** In v0.0.20,
 check `journal.incarnationId` in `deployment status --json` and pass that value
 to `deployment destroy --confirm-data-loss` together with the original
 `--deployment-instance` and `--data-root`. The deployment instance ID alone
@@ -264,7 +264,7 @@ is the one-minute durable timer.
 
 | Record                                                                   | Your result                                           |
 | ------------------------------------------------------------------------ | ----------------------------------------------------- |
-| Wharfie version/source                                                   | `0.0.19` / `f1c396428850b2c00190f431dba2e8acb0d7d942` |
+| Wharfie version/source                                                   | `0.0.20` / `84bd9bc39e03fbf713055a4a59081c3283abb229` |
 | Builder OS/architecture, Node/npm; recipient OS/architecture             |                                                       |
 | Route: existing server, AWS, or Hetzner                                  |                                                       |
 | Setup/install time; package time; ordinary CLI time                      |                                                       |
@@ -283,7 +283,17 @@ acceptance evidence.
 
 ## Release evidence
 
-**v0.0.19 — hosted checks only.** See the [release workflow run](https://github.com/wharfie/wharfie/actions/runs/52350638009)
+**v0.0.20 (2026-12-30) — hosted checks only.** Built from
+`84bd9bc39e03fbf713055a4a59081c3283abb229`. Every job in the
+[release workflow run](https://github.com/wharfie/wharfie/actions/runs/52797952341)
+passed, including the anonymous public download check, as did
+[CI on `master`](https://github.com/wharfie/wharfie/actions/runs/52787422458).
+The full service check uses a disposable Linux account; the anonymous check
+only verifies downloads and runs the standalone CLI. Neither exercises live
+AWS or Hetzner. There was no operational soak or in-place upgrade from v0.0.19.
+
+**v0.0.19 — hosted checks only.** Built from
+`f1c396428850b2c00190f431dba2e8acb0d7d942`. See the [release workflow run](https://github.com/wharfie/wharfie/actions/runs/52350638009)
 for the registry, draft recipient and public download jobs. The full service
 check uses a disposable Linux account; the anonymous check only verifies
 downloads and runs the standalone CLI. Neither exercises live AWS or Hetzner.
@@ -315,8 +325,8 @@ checkout's `package.json` version.
 
 ```bash
 node scripts/verify-preview-recipient.js \
-  --tag v0.0.19 \
-  --expected-commit f1c396428850b2c00190f431dba2e8acb0d7d942 \
+  --tag v0.0.20 \
+  --expected-commit 84bd9bc39e03fbf713055a4a59081c3283abb229 \
   --download-only --report /absolute/new/public-recipient.json
 ```
 

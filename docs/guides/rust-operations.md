@@ -26,10 +26,14 @@ mean a different revision. The Node host uses a different store.
 
 ### Stores from earlier builds
 
-Builds up to 0.0.19 kept stores in `rust-demo/`. Newer builds look there first
-and keep using an existing store in place, including its locks and transcripts.
-A restored copy keeps the directory name that its source had. Don't rename the
-directory: executables up to 0.0.19 look nowhere else.
+Builds up to 0.0.19 kept stores in `rust-demo/`. Newer builds, including
+v0.0.20, look there first and keep using an existing store in place, including
+its locks and transcripts. A restored copy keeps the directory name that its
+source had. Don't rename the directory: executables up to 0.0.19 look nowhere
+else.
+
+The v0.0.20 release checks didn't include an in-place upgrade from v0.0.19.
+Use a fresh data root if you can.
 
 Check the v0.0.19 compatibility boundary **before** switching to a newer build
 and [back up](#back-up-and-restore-one-application) with the v0.0.19 executable
@@ -104,6 +108,8 @@ leaves the queue `RUNNING` or `DRAINING`, confirm the worker is gone and run
 `worker --takeover EPOCH` with the epoch from `worker-status`.
 
 ## Inspect local MCP usage
+
+**Not in v0.0.20.** To try this, [pin both crates to a newer commit](rust-applications.md#write-the-program).
 
 With the Rust resident's `mcp` feature, set `WHARFIE_USAGE=1` in the
 environment of **each server** you want to measure. Recording is off by
@@ -369,6 +375,8 @@ process holding this epoch's lock; it cannot tell whether work is making
 progress. These commands neither start workers nor create a missing ledger.
 
 ### Find a schedule that keeps failing
+
+**Not in v0.0.20.** To try this, [pin both crates to a newer commit](rust-applications.md#write-the-program).
 
 A healthy worker can keep starting a schedule whose runs all fail. `doctor`
 doesn't report that. Look at the outcomes of each schedule, or set thresholds
