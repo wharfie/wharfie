@@ -21,6 +21,14 @@ in `.nvmrc`/`package.json#devEngines` and npm pin in
 build and load the target-native dependencies is not authoritative for the
 Linux SEA result.
 
+`npm run lint` also runs `node scripts/check-layout.js` offline. Stage new
+files before checking: the checker uses Git for membership and reads the
+working tree for content. It checks direct imports and types, generated
+entry points, test selectors, guide links and crash breakpoints. Follow the
+reported file, line, domain and rule. During cutover the integrator also
+passes `--base <frozen SHA> --map docs/plans/agent-reorg-map.json` to compare
+the index with the frozen tree. Ordinary changes need no map updates.
+
 ## Inspect hosted Jest coverage
 
 Ordinary PRs and master pushes run `--shard=1/2` and `--shard=2/2` with

@@ -15,6 +15,9 @@ BASE = '8ff96b76ff917e7ffc2496e4b346b7ad3b1f986e'
 MANIFEST = Path('docs/plans/agent-reorg-map.json')
 ROOTS = ['application-state', 'contracts', 'deployment', 'execution', 'host',
          'ledger', 'operator', 'packaging', 'service', 'storage']
+FENCES = 'test/runtime/execution-ledger-transaction-fences.test.js'
+PROBES = {FENCES: FENCES.replace('runtime/', 'ledger/'),
+          'scripts/packaging/sea/breakpoints.js': 'scripts/packaging/sea/breakpoints.js'}
 
 
 def git(*args):
@@ -92,16 +95,46 @@ def manifest(evidence):
     suites = set(f.split('/wharfie-cutover-baseline/')[-1] for f in json.loads((evidence/'discovery.json').read_text()))
     assert len(suites) == 451 and suites <= index.keys()
     faults = {}
+    # Bind each frozen literal to the reviewed operation, including the two
+    # distinct scenarios that share the same application-state receipt anchor.
+    stops = json.loads(sp.check_output(['node', '--input-type=module', '-e', """
+        import {execFileSync} from 'node:child_process';
+        import ts from 'typescript';
+        import {SEA_BREAKPOINT_INVENTORY as records} from './scripts/packaging/sea/breakpoints.js';
+        const f = execFileSync('git', ['show', process.argv[1]+':scripts/verify-package-sea.js'], {encoding:'utf8'});
+        const ast = ts.createSourceFile('x.js', f, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        const stops = {};
+        function walk(node) {
+          if (ts.isObjectLiteralExpression(node) && node.properties.some(p=>p.name?.text==='sourceSuffix')) {
+            const data = Object.fromEntries(node.properties.map(p=>[p.name.text,p.initializer.text]));
+            const line = ast.getLineAndCharacterOfPosition(node.properties[0].getStart()).line+1;
+            const matched = records.filter(({breakpoint:x,id}) =>
+              x.sourceSuffix===data.sourceSuffix && x.anchor===data.anchor &&
+              (x.occurrence??1)===Number(data.occurrence??1) &&
+              (line!==265 || id.startsWith('managed-effect/')) &&
+              (line!==517 || id.startsWith('successor/')));
+            if (matched.length!==1) throw Error('Unmapped fault at '+line);
+            stops[line] = matched[0].id;
+          }
+          ts.forEachChild(node,walk);
+        }
+        walk(ast);
+        console.log(JSON.stringify(stops));
+    """, BASE]))
+    assert len(stops) == len(set(stops.values())) == 31
     for caller in ['scripts/verify-package-sea.js', 'scripts/verify-systemd-user-service-linux.js',
                    'test/runtime/resources/sea-build.test.js']:
         source = '\n'.join(git('show', BASE + ':' + caller))
         for match in re.finditer(r"sourceSuffix:\s*'([^']+)'", source):
             line = source[:match.start()].count('\n') + 1
-            faults.setdefault(match[1], []).append(f'{caller}:{line}')
-    faults['src/core/runtime/services/ledger-service-command.js'] = ['linux:failing-resident']
+            operation = (stops[str(line)] if caller == 'scripts/verify-package-sea.js' else
+                         'systemd/activation-write-committed' if caller.startswith('scripts/') else
+                         'sea-build-test/developer-cli-dispatch')
+            faults.setdefault(match[1], []).append(operation)
+    faults['src/core/runtime/services/ledger-service-command.js'] = ['systemd/failing-resident-injection']
     faults['src/core/runtime/application-state-readiness.js'] = [
-        'linux:retained-adopted-before-destination-advance',
-        'linux:destination-advanced-before-adopted-control-cas',
+        'systemd/retained-adopted-before-destination-advance',
+        'systemd/destination-advanced-before-adopted-control-cas',
     ]
     faults['src/core/lib/db/tables/local-application-activation.js'].extend(
         f'linux:{scenario}:{index}:{phase}'
@@ -116,13 +149,14 @@ def manifest(evidence):
                           disposition=disposition, writer='integrator', pack=packs.get(old),
                           typePrograms=programs.get(old, []), suites=[old] if old in suites else [],
                           faultIds=faults.get(old, [])))
-    additions = sorted((set(git('ls-files')) | {str(MANIFEST), 'scripts/cutover/relocate.py'}) - index.keys())
+    additions = sorted(PROBES.get(f, f) for f in set(git('ls-files')) - index.keys())
     MANIFEST.write_text(json.dumps(dict(base=BASE, files=files, additions=additions), indent=2) + '\n')
     sp.run(['node_modules/.bin/prettier', '--write', MANIFEST], check=True)
 
 
 def relocate(table):
     assert not git('status', '--porcelain')
+    before = {row.split('\t')[1]: row.split()[:2] for row in git('ls-files', '-s')}
     for old, dest in table.items():
         if dest == old:
             continue
@@ -137,10 +171,7 @@ def relocate(table):
             source.rename(target)
     sp.run(['git', 'add', '-A', '--', 'src', 'test', 'quarantine'], check=True)
     index = {r.split('\t')[1]: r.split()[:2] for r in git('ls-files', '-s')}
-    for entry in json.loads(MANIFEST.read_text())['files']:
-        if entry['old'].startswith(('src/', 'test/')):
-            for dest in entry['destinations']:
-                assert index[dest] == [entry['mode'], entry['blob']], dest
+    assert index == {table.get(f, f): value for f, value in before.items() if table.get(f, f)}
 
 
 def relative(src, dest):
@@ -289,10 +320,11 @@ if __name__ == '__main__':
     elif command == 'preview':
         files = git('ls-tree', '-r', '--name-only', BASE)
         expanded = moves(files)
-        rewrite({f:expanded.get(f, f) for f in files}, True)
+        rewrite({**{f:expanded.get(f, f) for f in files}, **PROBES}, True)
     else:
         entries = json.loads(MANIFEST.read_text())['files']
         table = {e['old']: next(iter(e['destinations']), None) for e in entries}
+        table.update(PROBES)
         if command == 'move':
             relocate(table)
         elif command == 'repair':

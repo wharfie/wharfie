@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   copyFileSync,
+  cpSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -378,6 +379,13 @@ describe('retained validation failure reports', () => {
       );
       // Run the actual entry point in an isolated checkout. Its helper imports
       // remain real; only child-process launch is injected before ESM imports.
+      cpSync(
+        path.join(sourceScripts, 'packaging'),
+        path.join(scripts, 'packaging'),
+        {
+          recursive: true,
+        },
+      );
       for (const file of readdirSync(sourceScripts).filter((file) =>
         file.endsWith('.js'),
       )) {

@@ -38,6 +38,7 @@ export function verifyFreeze(base, mapPath) {
   const after = inventory(['ls-files', '--stage', '-z']);
   const claimed = new Map();
   const retired = [];
+  /** @type {(file: string, owner: string, mode?: string) => void} */
   const claim = (file, owner, mode) => {
     const key = file.normalize('NFC').toLowerCase();
     assert(

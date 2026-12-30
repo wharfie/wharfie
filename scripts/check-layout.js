@@ -2,12 +2,15 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { checkBreakpoints } from './layout/breakpoints.js';
 import {
   checkDependencies,
   checkLaunchers,
   domain,
 } from './layout/dependencies.js';
 import { checkPaths } from './layout/paths.js';
+import { verifyFreeze } from './layout/freeze.js';
 
 /**
  * Use the index for membership and the working tree for contents. Neither
@@ -101,9 +104,26 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  if (process.argv.length !== 2)
-    throw new Error('Usage: node scripts/check-layout.js');
+  const { values } = parseArgs({
+    options: { base: { type: 'string' }, map: { type: 'string' } },
+  });
+  if (values.base !== undefined || values.map !== undefined) {
+    if (!values.base || !values.map)
+      throw new Error(
+        'Usage: node scripts/check-layout.js [--base SHA --map FILE]',
+      );
+    verifyFreeze(values.base, values.map);
+  }
   const { errors, notes } = checkLayout();
+  for (const {
+    file,
+    line,
+    domain,
+    rule,
+    target,
+    message,
+  } of checkBreakpoints())
+    errors.push(`${file}:${line} [${domain}] ${rule}: ${target}: ${message}`);
   for (const note of notes) console.log(`Known ${note}`);
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;

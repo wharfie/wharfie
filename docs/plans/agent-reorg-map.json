@@ -9763,7 +9763,7 @@
         "tsconfig.app-implementation.json"
       ],
       "suites": [],
-      "faultIds": ["scripts/verify-package-sea.js:325"]
+      "faultIds": ["managed-effect/host-effect-response-accepted"]
     },
     {
       "old": "src/core/lib/config/db.js",
@@ -9985,9 +9985,9 @@
       ],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:66",
-        "scripts/verify-package-sea.js:71",
-        "scripts/verify-package-sea.js:121"
+        "guard/application-state-write",
+        "guard/application-state-insert-transaction",
+        "guard/application-state-resolution-transaction"
       ]
     },
     {
@@ -10045,14 +10045,14 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:129",
-        "scripts/verify-package-sea.js:203",
-        "scripts/verify-package-sea.js:285",
-        "scripts/verify-package-sea.js:383",
-        "scripts/verify-package-sea.js:392",
-        "scripts/verify-package-sea.js:459",
-        "scripts/verify-package-sea.js:475",
-        "scripts/verify-package-sea.js:537"
+        "reconciliation/03-payload-before-ledger",
+        "managed-effect/request-payload-published",
+        "managed-effect/outcome-payload-published",
+        "mixed-settlement/recovered-outcome-published",
+        "mixed-settlement/compound-transaction-committed",
+        "successor/successor-target-request-published",
+        "successor/successor-authorization-committed",
+        "successor/successor-terminal-payloads-published"
       ]
     },
     {
@@ -10086,7 +10086,7 @@
       ],
       "suites": [],
       "faultIds": [
-        "scripts/verify-systemd-user-service-linux.js:76",
+        "systemd/activation-write-committed",
         "linux:forward:1:quiescing",
         "linux:forward:2:quiescent",
         "linux:forward:3:selected",
@@ -11193,8 +11193,8 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:117",
-        "test/runtime/resources/sea-build.test.js:373"
+        "guard/developer-cli-dispatch",
+        "sea-build-test/developer-cli-dispatch"
       ]
     },
     {
@@ -11438,8 +11438,8 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "linux:retained-adopted-before-destination-advance",
-        "linux:destination-advanced-before-adopted-control-cas"
+        "systemd/retained-adopted-before-destination-advance",
+        "systemd/destination-advanced-before-adopted-control-cas"
       ]
     },
     {
@@ -13247,7 +13247,7 @@
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
-      "faultIds": ["scripts/verify-package-sea.js:79"]
+      "faultIds": ["guard/manual-activity-dispatch"]
     },
     {
       "old": "src/core/runtime/durable-workflow-host.js",
@@ -13259,7 +13259,7 @@
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
-      "faultIds": ["scripts/verify-package-sea.js:88"]
+      "faultIds": ["workflow/start-committed"]
     },
     {
       "old": "src/core/runtime/dynamodb-coordinator-authority-topology-provider.js",
@@ -13326,9 +13326,9 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:62",
-        "scripts/verify-package-sea.js:265",
-        "scripts/verify-package-sea.js:517"
+        "guard/managed-effect-adapter",
+        "managed-effect/destination-transaction-committed",
+        "successor/successor-destination-committed"
       ]
     },
     {
@@ -13494,7 +13494,7 @@
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
-      "faultIds": ["scripts/verify-package-sea.js:497"]
+      "faultIds": ["successor/successor-atomic-start-committed"]
     },
     {
       "old": "src/core/runtime/managed-effect.js",
@@ -13507,9 +13507,9 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:225",
-        "scripts/verify-package-sea.js:245",
-        "scripts/verify-package-sea.js:305"
+        "managed-effect/request-transaction-committed",
+        "managed-effect/start-transaction-committed",
+        "managed-effect/outcome-ledger-committed"
       ]
     },
     {
@@ -13717,12 +13717,12 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:105",
-        "scripts/verify-package-sea.js:111",
-        "scripts/verify-package-sea.js:125",
-        "scripts/verify-package-sea.js:136",
-        "scripts/verify-package-sea.js:403",
-        "scripts/verify-package-sea.js:562"
+        "workflow/recovery-response-returned",
+        "workflow/reconciliation-response-returned",
+        "reconciliation/02-resolution-before-ledger",
+        "reconciliation/04-ledger-before-response",
+        "mixed-settlement/recovery-helper-returned",
+        "successor/successor-atomic-terminal-committed"
       ]
     },
     {
@@ -14432,7 +14432,7 @@
       "pack": "core",
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
-      "faultIds": ["linux:failing-resident"]
+      "faultIds": ["systemd/failing-resident-injection"]
     },
     {
       "old": "src/core/runtime/services/ledger-service.js",
@@ -14976,9 +14976,9 @@
       "typePrograms": ["tsconfig.json", "tsconfig.test.json"],
       "suites": [],
       "faultIds": [
-        "scripts/verify-package-sea.js:83",
-        "scripts/verify-package-sea.js:93",
-        "scripts/verify-package-sea.js:99"
+        "workflow/claim-committed",
+        "workflow/terminal-evidence-returned",
+        "workflow/terminal-committed"
       ]
     },
     {
@@ -22362,12 +22362,34 @@
     }
   ],
   "additions": [
+    "AGENTS.md",
+    "docs/agents/application-state.md",
+    "docs/agents/cli.md",
+    "docs/agents/contracts.md",
+    "docs/agents/deployment.md",
+    "docs/agents/execution.md",
+    "docs/agents/host.md",
+    "docs/agents/ledger.md",
+    "docs/agents/operator.md",
+    "docs/agents/packaging.md",
+    "docs/agents/quarantine.md",
+    "docs/agents/rust.md",
+    "docs/agents/service.md",
+    "docs/agents/storage.md",
     "docs/plans/agent-reorg-checks.md",
     "docs/plans/agent-reorg-evidence.md",
     "docs/plans/agent-reorg-map.json",
     "docs/plans/agent-reorg-map.md",
     "docs/plans/agent-reorg.md",
+    "scripts/check-layout.js",
     "scripts/cutover/relocate.py",
-    "scripts/layout/freeze.js"
+    "scripts/layout/breakpoints.js",
+    "scripts/layout/dependencies.js",
+    "scripts/layout/freeze.js",
+    "scripts/layout/paths.js",
+    "scripts/packaging/sea/breakpoints.js",
+    "test/ledger/execution-ledger-transaction-fences.test.js",
+    "test/scripts/check-layout.test.js",
+    "test/scripts/layout-breakpoints.test.js"
   ]
 }

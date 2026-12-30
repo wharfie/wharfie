@@ -20,6 +20,8 @@
     "src/cli/**/*.js",
     "examples/**/*.js",
     "packages/aws/**/*.js",
+    "scripts/check-layout.js",
+    "scripts/layout/**/*.js",
     "scripts/aws-host-retained-storage-host-preflight.js",
     "scripts/aws-host-retained-storage-host-preflight-sea-artifact-record.js",
     "scripts/aws-host-retained-storage-host-preflight-sea-build.js",
