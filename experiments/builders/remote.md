@@ -175,8 +175,10 @@ before its staged source is. Only then may the second ID run in the slot.
 [`ssh_fault_host.py`](ssh_fault_host.py) adds these pauses and the counter
 around the real supervisor entry point; never use it to serve a host.
 
-The two-slot proof stops the daemon during two live attempts. It cancels
-one while the daemon is down and simulates a lost removal reply for the
+The two-slot proof pauses a compiler tree and verifies that the same
+Cargo process retains a write lock in `/proc/locks` while the other
+worktree finishes its check. It then stops the daemon during two live
+attempts, cancels one and simulates a lost removal reply for the
 other. It then restarts the daemon to reconcile both attempts, links a
 binary, and restarts again before retrieving the original winner.
 

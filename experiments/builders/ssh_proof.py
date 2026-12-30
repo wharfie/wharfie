@@ -218,6 +218,13 @@ def cargo_of(tree):
     return [process for process, comm in tree.items() if comm == 'cargo']
 
 
+def cargo_locks(tree):
+    """Linux reports locks by host PID, the same namespace as docker top."""
+    (pid, _), = cargo_of(tree)
+    return {fields[5] for line in Path('/proc/locks').read_text().splitlines()
+            if (fields := line.split())[3:5] == ['WRITE', str(pid)]}
+
+
 def compiler(name):
     """The sandbox's live processes, once its one Cargo has a rustc child."""
     top = subprocess.run(['docker', 'top', name, '-eo', 'pid,ppid,comm'], text=True,
@@ -234,18 +241,22 @@ def compiler(name):
 
 
 @contextmanager
-def frozen(name):
+def frozen(name, *, require_lock=False):
     """Hold a real compiler tree still, so it cannot finish during the refusals."""
     def capture():
         tree = compiler(name)
         if not tree:
             return None
+        keep = False
         subprocess.check_call(['docker', 'pause', name], timeout=30)
-        tree = live(tree)
-        if {'cargo', 'rustc'} <= set(tree.values()):
-            return tree
-        subprocess.check_call(['docker', 'unpause', name], timeout=30)
-        return None
+        try:
+            tree = live(tree)
+            if {'cargo', 'rustc'} <= set(tree.values()) and (not require_lock or cargo_locks(tree)):
+                keep = True
+                return tree
+        finally:
+            if not keep:
+                subprocess.check_call(['docker', 'unpause', name], timeout=30)
 
     tree = until(capture)
     try:
@@ -432,8 +443,8 @@ def prove(root, client, image, seed):
             first = Host(state, 'lost').request('inspect')
             held = running(first)
             require(lost.request('submit')['attempt'] == first['attempt'], 'duplicate launch')
-            subprocess.check_call(['docker', 'pause', held])
-            try:
+            with frozen(held, require_lock=True) as tree:
+                locks = cargo_locks(tree)
                 broken = record('broken', broken=True)
                 before = time.monotonic()
                 submitted = broken.request('submit')
@@ -444,8 +455,9 @@ def prove(root, client, image, seed):
                     event['path'] == 'src/main.rs' and event['code'] == 'E0599'
                     for event in result['diagnostics']), 'missing broken edit diagnostic')
                 print('loopback cold error completion seconds:', time.monotonic() - before, flush=True)
-            finally:
-                subprocess.check_call(['docker', 'unpause', held])
+                require(live(tree) == tree and locks & cargo_locks(tree),
+                        'first worktree did not retain its Cargo lock')
+                print('second check completed while the first Cargo lock was held', flush=True)
             fixed = settled(lost)
             check_receipt(lost.plan, fixed)
             require(fixed['outcome'] == 'success', 'fixed edit failed')
