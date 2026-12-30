@@ -78,7 +78,7 @@ impl Output {
         self.bytes.len() < MAX_REPLY
     }
 
-    pub fn send(&mut self, id: &Value, mut reply: Value) -> Result<()> {
+    pub fn send(&mut self, id: &Value, mut reply: Value) -> Result<usize> {
         reply["jsonrpc"] = json!("2.0");
         reply["id"] = id.clone();
         let line = serde_json::to_vec(&reply)?;
@@ -86,9 +86,10 @@ impl Output {
             self.bytes.len() + line.len() < self.max,
             "MCP output backlog exceeded"
         );
+        let size = line.len();
         self.bytes.extend(line);
         self.bytes.push_back(b'\n');
-        Ok(())
+        Ok(size)
     }
 
     // Bypass the process-wide line buffer: no pending flush at process exit.

@@ -10,7 +10,7 @@ pub(crate) mod manifest;
 mod mcp;
 mod program;
 #[cfg(feature = "mcp")]
-pub use mcp::RunningProgram;
+pub use mcp::{RunningProgram, usage};
 pub(crate) mod prune;
 mod tools;
 pub use tools::{Tool, ToolHealth, ToolStatus};
@@ -220,12 +220,21 @@ impl<'a> Resident<'a> {
             println!("{}", tools::USAGE);
         }
         #[cfg(feature = "mcp")]
+        if let [cmd, args @ ..] = args.as_slice()
+            && cmd == "usage"
+        {
+            return usage::operate(&host, args);
+        }
+        #[cfg(feature = "mcp")]
         if let [cmd] = args.as_slice() {
             if cmd == "mcp" {
                 return mcp::serve(&host, app.mcp_tools());
             }
-            if matches!(cmd.as_str(), "--help" | "-h" | "help") && host.manifest.mcp().is_some() {
-                println!("<app> wharfie mcp");
+            if matches!(cmd.as_str(), "--help" | "-h" | "help") {
+                if host.manifest.mcp().is_some() {
+                    println!("<app> wharfie mcp");
+                }
+                println!("{}", usage::USAGE);
             }
         }
         operate(&host, &args)

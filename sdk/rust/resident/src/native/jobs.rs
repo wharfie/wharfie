@@ -49,6 +49,19 @@ fn registration() -> Result<&'static Registration> {
     app.context("expected a resident CLI or activity")
 }
 
+#[cfg(feature = "mcp")]
+pub(super) fn usage_identity() -> Result<(crate::Identity, PathBuf)> {
+    let app = registration()?;
+    ensure!(!app.activity, "expected a resident CLI");
+    let root = data_root::resolve(|| app.default_data_root.as_ref().map(|f| f()).transpose())?;
+    let host = Native::registered(
+        &app.manifest,
+        app.activities.iter().map(String::as_str),
+        app.managed.iter().map(String::as_str),
+    )?;
+    Ok((host.identity(), absolute(root)?))
+}
+
 /// A client for this executable's runtime jobs. Use [`Jobs::open`] in the
 /// ordinary CLI or [`Jobs::for_activity`] in a durable writer activity. With
 /// the `mcp` feature, use `Jobs::for_mcp` in an in-process tool.

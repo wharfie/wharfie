@@ -6,6 +6,7 @@ mod schema;
 mod stdio;
 #[cfg(test)]
 mod tests;
+pub mod usage;
 
 use super::Native;
 use crate::{Host, ledger, warning};
@@ -27,7 +28,9 @@ use std::{
         mpsc::{self, SyncSender, sync_channel},
     },
     thread,
+    time::Instant,
 };
+use usage::{Outcome, Recorder, Sample};
 use wharfie_app::host::{MAX_BYTES, McpTools, decode};
 
 const STATELESS: &str = "2026-07-28";
@@ -131,9 +134,9 @@ struct Session<'a> {
 // One writer owns the connection, including errors and cancellation. Bound
 // read-ahead even when a client is slow to consume replies.
 enum Message {
-    Request(Value),
+    Request(Value, usize),
     Rejected(Option<Value>),
-    Completed(Value, Value),
+    Completed(Value, Value, Outcome),
     Crashed,
     Closed(io::Result<()>),
 }
@@ -143,7 +146,7 @@ fn request(line: &[u8]) -> Message {
         return Message::Rejected(None);
     }
     if let Some(message) = decode(line) {
-        return Message::Request(message);
+        return Message::Request(message, line.len());
     }
     // A syntactically valid request can contain arguments the host cannot
     // represent (e.g. -0). Recover only the ID for an error, never a request
@@ -193,29 +196,57 @@ struct Call<'a> {
     name: &'a str,
     tool: &'a Tool,
     params: Value,
+    observation: Option<Observation<'a>>,
+}
+
+// Owned only by the connection thread. Move from queue to active slot;
+// take on the first terminal event, even if a worker completes later.
+struct Observation<'a> {
+    recorder: &'a Recorder,
+    name: &'a str,
+    received: Instant,
+    started: Option<Instant>,
+    bytes: usize,
+}
+
+impl Observation<'_> {
+    fn finish(self, outcome: Outcome, output: Option<usize>) {
+        let now = Instant::now();
+        self.recorder.record(
+            self.name,
+            Sample {
+                input_bytes: Some(self.bytes),
+                output_bytes: output,
+                queue: Some(self.started.unwrap_or(now) - self.received),
+                service: self.started.map(|start| now - start),
+                ..Sample::new(outcome)
+            },
+        );
+    }
+}
+
+struct Active<'a> {
+    id: Value,
+    cancelled: Arc<AtomicBool>,
+    observation: Option<Observation<'a>>,
 }
 
 // Every admitted call, so that no ID can name two of them. Only an active call
 // has a thread. Even if cancelled, it keeps its slot until the handler returns.
 struct Calls<'a> {
     limits: &'a Tools,
-    active: Vec<(Value, Arc<AtomicBool>)>,
+    active: Vec<Active<'a>>,
     queued: VecDeque<Call<'a>>,
 }
 
 impl<'a> Calls<'a> {
     fn contains(&self, id: &Value) -> bool {
-        self.active.iter().any(|(key, _)| key == id) || self.queued.iter().any(|c| c.id == *id)
+        self.active.iter().any(|c| c.id == *id) || self.queued.iter().any(|c| c.id == *id)
     }
 
-    /// Admit a call to the queue, unless it and all active slots are full.
-    fn push(&mut self, call: Call<'a>) -> bool {
+    fn full(&self) -> bool {
         let room = self.limits.concurrency + self.limits.queue;
-        let admitted = self.active.len() + self.queued.len() < room;
-        if admitted {
-            self.queued.push_back(call);
-        }
-        admitted
+        self.active.len() + self.queued.len() >= room
     }
 
     fn ready(&self) -> bool {
@@ -227,36 +258,58 @@ impl<'a> Calls<'a> {
         if !self.ready() {
             return None;
         }
-        let call = self.queued.pop_front()?;
+        let mut call = self.queued.pop_front()?;
         let cancelled = Arc::<AtomicBool>::default();
-        self.active.push((call.id.clone(), cancelled.clone()));
+        let mut observation = call.observation.take();
+        if let Some(obs) = &mut observation {
+            obs.started = Some(Instant::now());
+        }
+        self.active.push(Active {
+            id: call.id.clone(),
+            cancelled: cancelled.clone(),
+            observation,
+        });
         Some((call, cancelled))
     }
 
     /// Forget a queued call, which has had no effects, or signal an active one.
     fn cancel(&mut self, id: &Value) {
-        self.queued.retain(|call| call.id != *id);
-        for (key, flag) in &self.active {
-            if key == id {
-                flag.store(true, Ordering::Release);
+        if let Some(index) = self.queued.iter().position(|call| call.id == *id) {
+            if let Some(obs) = self.queued.remove(index).unwrap().observation {
+                obs.finish(Outcome::Cancelled, None);
+            }
+        } else if let Some(call) = self.active.iter_mut().find(|call| call.id == *id) {
+            call.cancelled.store(true, Ordering::Release);
+            if let Some(obs) = call.observation.take() {
+                obs.finish(Outcome::Cancelled, None);
             }
         }
     }
 
-    fn finish(&mut self, id: &Value) -> bool {
-        let Some(index) = self.active.iter().position(|(key, _)| key == id) else {
-            return false;
-        };
-        let (_, cancelled) = self.active.swap_remove(index);
-        !cancelled.load(Ordering::Acquire)
+    fn finish(&mut self, id: &Value) -> Option<Active<'a>> {
+        let index = self.active.iter().position(|call| call.id == *id)?;
+        let call = self.active.swap_remove(index);
+        (!call.cancelled.load(Ordering::Acquire)).then_some(call)
+    }
+
+    fn stop(&mut self, outcome: Outcome) {
+        for call in &self.active {
+            call.cancelled.store(true, Ordering::Release);
+        }
+        for obs in self
+            .active
+            .drain(..)
+            .filter_map(|c| c.observation)
+            .chain(self.queued.drain(..).filter_map(|c| c.observation))
+        {
+            obs.finish(outcome, None);
+        }
     }
 }
 
 impl Drop for Calls<'_> {
     fn drop(&mut self) {
-        for (_, flag) in &self.active {
-            flag.store(true, Ordering::Release);
-        }
+        self.stop(Outcome::Disconnected);
     }
 }
 
@@ -309,7 +362,8 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
     }
     // Resolve once, before any handler can change the working directory.
     // A missing root only disables calls that actually need a store.
-    let needs_root = !host.tools.is_empty()
+    let needs_root = usage::enabled()
+        || !host.tools.is_empty()
         || tools
             .tools
             .values()
@@ -336,6 +390,7 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
     };
     // Keep the reply pipe open until all outstanding calls have stopped.
     let (stdin, mut output) = stdio::take(tools.concurrency)?;
+    let recorder = Recorder::stdio(host, session.root.clone(), tools);
     let crashed = OnceLock::new();
     let status = thread::scope(|scope| {
         let (tx, rx) = sync_channel(1);
@@ -365,8 +420,9 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                     // Never silently lose a slot or keep serving with
                     // possibly corrupted state after a handler panic.
                     let message = panic::catch_unwind(AssertUnwindSafe(|| {
-                        let reply = session.call(call.name, call.tool, call.params, &cancelled);
-                        Message::Completed(call.id, call.protocol.response(session, reply))
+                        let (reply, outcome) =
+                            session.dispatch(call.name, call.tool, call.params, &cancelled);
+                        Message::Completed(call.id, call.protocol.response(session, reply), outcome)
                     }))
                     .unwrap_or_else(|_| {
                         Crash::record(crashed, call.name);
@@ -378,7 +434,7 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
             let Some(message) = output.recv(&rx, calls.ready())? else {
                 continue;
             };
-            let mut message = match message {
+            let (mut message, bytes) = match message {
                 Message::Crashed => break,
                 // A request or reply may already have been queued when a
                 // sibling panicked. Discard it along with all pending calls.
@@ -387,9 +443,16 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                     result?;
                     break;
                 }
-                Message::Completed(id, reply) => {
-                    if calls.finish(&id) {
-                        output.send(&id, reply)?;
+                Message::Completed(id, reply, outcome) => {
+                    if let Some(call) = calls.finish(&id) {
+                        let sent = output.send(&id, reply);
+                        if let Some(obs) = call.observation {
+                            match &sent {
+                                Ok(n) => obs.finish(outcome, Some(*n)),
+                                Err(_) => obs.finish(Outcome::Disconnected, None),
+                            }
+                        }
+                        sent?;
                     }
                     continue;
                 }
@@ -401,7 +464,7 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                     output.send(&Value::Null, error(-32700, "Invalid or oversized JSON."))?;
                     continue;
                 }
-                Message::Request(message) => message,
+                Message::Request(message, bytes) => (message, bytes),
             };
             if message["jsonrpc"] != "2.0"
                 || !message["method"].is_string()
@@ -436,6 +499,18 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                 }
                 continue;
             };
+            let tool = params["name"]
+                .as_str()
+                .and_then(|name| tools.tools.get_key_value(name));
+            let observation =
+                (method == "tools/call" && recorder.is_enabled()).then(|| Observation {
+                    recorder: &recorder,
+                    name: tool.map_or("", |(name, _)| name),
+                    received: Instant::now(),
+                    started: None,
+                    bytes,
+                });
+            let mut outcome = Outcome::Validation;
             let reply = if calls.contains(id) {
                 error(-32600, "Duplicate request ID.")
             } else if !params.is_object() {
@@ -444,7 +519,10 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                 let protocol = match Protocol::request(method, &params) {
                     Ok(protocol) => protocol,
                     Err(reply) => {
-                        output.send(id, reply)?;
+                        let size = output.send(id, reply)?;
+                        if let Some(obs) = observation {
+                            obs.finish(outcome, Some(size));
+                        }
                         continue;
                     }
                 };
@@ -472,35 +550,41 @@ pub(super) fn serve(host: &Native, handlers: &McpTools) -> Result<ExitCode> {
                         let list: Vec<_> = tools.tools.values().map(|tool| &tool.public).collect();
                         protocol.cacheable(json!({"tools":list}))
                     }
-                    (_, "tools/call") => {
-                        let Some(name) = params["name"].as_str() else {
-                            output.send(id, error(-32602, "Expected a tool name."))?;
-                            continue;
-                        };
-                        let Some((name, tool)) = tools.tools.get_key_value(name) else {
-                            output.send(id, error(-32602, "Unknown MCP tool."))?;
-                            continue;
-                        };
-                        let call = Call {
-                            id: id.clone(),
-                            protocol,
-                            name,
-                            tool,
-                            params,
-                        };
-                        if !calls.push(call) {
-                            output.send(id, error(-32000, "Too many active and queued calls."))?;
+                    (_, "tools/call") => match tool {
+                        None if !params["name"].is_string() => {
+                            error(-32602, "Expected a tool name.")
                         }
-                        continue;
-                    }
+                        None => error(-32602, "Unknown MCP tool."),
+                        Some(_) if calls.full() => {
+                            outcome = Outcome::Overload;
+                            error(-32000, "Too many active and queued calls.")
+                        }
+                        Some((name, tool)) => {
+                            calls.queued.push_back(Call {
+                                id: id.clone(),
+                                protocol,
+                                name,
+                                tool,
+                                params,
+                                observation,
+                            });
+                            continue;
+                        }
+                    },
                     _ => error(-32601, "Method not found."),
                 };
                 protocol.response(&session, reply)
             };
-            output.send(id, reply)?;
+            let size = output.send(id, reply)?;
+            if let Some(obs) = observation {
+                obs.finish(outcome, Some(size));
+            }
         }
         // Cancel before even a bounded drain, and unblock completing calls.
         // Queued calls never start.
+        if crashed.get().is_some() {
+            calls.stop(Outcome::ServerError);
+        }
         drop(calls);
         drop(rx);
         if crashed.get().is_none() {

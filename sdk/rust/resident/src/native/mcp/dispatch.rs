@@ -9,6 +9,7 @@ use super::{
     authority::{self, Authority, PROGRAM_CHANGED},
     error, result,
     schema::{Tool, reserved},
+    usage::Outcome,
 };
 use crate::{
     ledger::{self, Event, Ledger, McpCaller, Phase, Run, Step},
@@ -147,43 +148,57 @@ fn receipt(run: &Run) -> Result<Value> {
 }
 
 impl Session<'_> {
-    pub(super) fn call(
+    #[cfg(test)]
+    fn call(&self, name: &str, tool: &Tool, params: Value, cancelled: &AtomicBool) -> Value {
+        self.dispatch(name, tool, params, cancelled).0
+    }
+
+    pub(super) fn dispatch(
         &self,
         name: &str,
         tool: &Tool,
         mut params: Value,
         cancelled: &AtomicBool,
-    ) -> Value {
+    ) -> (Value, Outcome) {
         if cancelled.load(Ordering::Acquire) {
-            return failure("Tool failed.");
+            return (failure("Tool failed."), Outcome::Cancelled);
         }
         let mut args = params
             .get_mut("arguments")
             .map(Value::take)
             .unwrap_or_else(|| json!({}));
         if reserved(&args) {
-            return error(-32602, "Unsupported MCP argument name: __proto__.");
+            return (
+                error(-32602, "Unsupported MCP argument name: __proto__."),
+                Outcome::Validation,
+            );
         }
         if !args.is_object() {
-            return error(-32602, "Expected an arguments object.");
+            return (
+                error(-32602, "Expected an arguments object."),
+                Outcome::Validation,
+            );
         }
         const INVALID: &str = "Invalid or oversized tool arguments.";
         if ledger::normalize_payload(&mut args).is_err() {
-            return failure(INVALID);
+            return (failure(INVALID), Outcome::Validation);
         }
         let Ok(caller) = tool.caller(name, params.get("_meta")) else {
-            return error(-32602, "Invalid or oversized caller metadata.");
+            return (
+                error(-32602, "Invalid or oversized caller metadata."),
+                Outcome::Validation,
+            );
         };
         if matches!(tool.target, Target::Activity(_) | Target::InProcess) {
             if !encode(&args).is_some_and(|b| b.len() <= MAX_INPUT) {
-                return failure(INVALID);
+                return (failure(INVALID), Outcome::Validation);
             }
             if let Err(error) = tool.validator.validate(&args) {
-                return invalid_arguments(&error);
+                return (invalid_arguments(&error), Outcome::Validation);
             }
         }
         const NO_ID: &str = "Could not allocate a call ID.";
-        match &tool.target {
+        let reply = match &tool.target {
             Target::InProcess => {
                 let metadata = caller.metadata();
                 let metadata = metadata.as_object().unwrap();
@@ -199,13 +214,13 @@ impl Session<'_> {
             }
             Target::Activity(id) => {
                 let Some(key) = call_id() else {
-                    return failure(NO_ID);
+                    return (failure(NO_ID), Outcome::ToolError);
                 };
                 activity_reply(tool, invoke(self, &caller, id, args, &key, cancelled))
             }
             Target::Workflow(id) => {
                 let Some(key) = call_id() else {
-                    return failure(NO_ID);
+                    return (failure(NO_ID), Outcome::ToolError);
                 };
                 let Ok(request) = self.host.manifest.workflow_request(
                     &self.host.revision_id,
@@ -214,13 +229,16 @@ impl Session<'_> {
                     args,
                     Some(caller),
                 ) else {
-                    return failure(INVALID);
+                    return (failure(INVALID), Outcome::Validation);
                 };
                 if let Err(error) = tool.validator.validate(&request.input) {
-                    return invalid_arguments(&error);
+                    return (invalid_arguments(&error), Outcome::Validation);
                 }
                 let Some(root) = &self.root else {
-                    return failure("Set WHARFIE_DATA_ROOT for workflow tools.");
+                    return (
+                        failure("Set WHARFIE_DATA_ROOT for workflow tools."),
+                        Outcome::ToolError,
+                    );
                 };
                 let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
                 let run_id = request.run_id.clone();
@@ -236,7 +254,13 @@ impl Session<'_> {
                     )),
                 }
             }
-        }
+        };
+        let outcome = if reply["result"]["isError"] == true {
+            Outcome::ToolError
+        } else {
+            Outcome::Success
+        };
+        (reply, outcome)
     }
 }
 
