@@ -5,6 +5,7 @@ on:
     paths:
       - 'experiments/builders/latency/**'
       - 'experiments/builders/benchmark.py'
+      - 'experiments/builders/benchmark_test.py'
       - 'experiments/builders/macos-arm64.jsonl'
       - 'test/fixtures/apps/builder-count-words/**'
       - '.github/workflows/builder-latency.yml'
@@ -22,6 +23,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - run: python3 -B experiments/builders/benchmark_test.py
       - run: python3 -B experiments/builders/latency/decide_test.py
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - run: python3 -B experiments/builders/latency/parity_test.py
