@@ -41,9 +41,9 @@ const SAFE_ROOT_NPMRC =
   '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\nregistry=https://registry.npmjs.org/\n';
 const COMMIT = 'a'.repeat(40);
 const ARM_DIGEST =
-  'sha256:cafa1a965b591b7c4184b484ffd8e625981a79d48f9b4ae8a4adf7b4c5ade927';
+  'sha256:ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7';
 const X86_DIGEST =
-  'sha256:5fa5b05e5ec239858c4531485d6023b0896448c2df7c63b34f8dae6ea6051a44';
+  'sha256:ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2';
 /** @type {Array<() => void>} */
 const cleanups = [];
 
