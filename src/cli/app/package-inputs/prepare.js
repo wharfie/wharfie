@@ -56,8 +56,8 @@ function lowerApp(inputs) {
   }
 
   const cli = select(manifest.cli?.entrypoint, 'app main', 'cli', 'main');
-  // `app package` calls a CLI function as a method of its module. Reading the
-  // namespace from `app` avoids resolving a promise with an exported `then`.
+  // Keep the module receiver inside the lazy bridge so a promise never
+  // resolves with an application export named `then`.
   cli.receiver = 'receiver';
   const lines = [
     'export async function main(argv) {',

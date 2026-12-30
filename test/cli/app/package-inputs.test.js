@@ -490,6 +490,24 @@ describe('application modules', () => {
     expect(runStaged('')).toBe(expected);
   });
 
+  test('inventory the declared file behind a suffixed import', async () => {
+    project.write('src/helper.js', 'export const value = "declared";');
+    project.write(
+      'src/cli.ts',
+      `import { value } from './helper.js#one';
+       export const main = () => console.log(value);`,
+    );
+    project.declaration.assets = {};
+    project.declaration.sources.push('src/helper.js');
+    project.save();
+    const receipt = await prepare('prepared');
+    expect(receipt.embedded.sources).toContainEqual({
+      name: 'src/helper.js',
+      sha256: digest(project.read('src/helper.js')),
+    });
+    expect(runStaged('')).toBe('declared\n');
+  });
+
   test('select default exports of compiled CommonJS entrypoints as app package does', async () => {
     // A package type above the private build directory must not matter.
     const parent = path.join(project.root, 'module-parent');
@@ -501,7 +519,10 @@ describe('application modules', () => {
       `exports.__esModule = true;
        exports.prefix = 'Hello';
        exports.then = () => { throw new Error('then called'); };
-       exports.default = function (argv) { console.log(this.prefix, argv[2]); };`,
+       exports.default = function (argv) {
+         if (this !== module.exports) throw new Error('wrong receiver');
+         console.log(this.prefix, argv[2]);
+       };`,
     );
     project.write(
       'src/work.cjs',
@@ -546,12 +567,36 @@ describe('application modules', () => {
     ).toBe('Work: Ada\n');
   });
 
+  test('keep the original CommonJS instance as the CLI receiver', async () => {
+    project.write(
+      'src/cli.cjs',
+      `class Command {
+         #prefix = 'Hello';
+         get prefix() { return this.#prefix; }
+         get then() { throw new Error('then read'); }
+         main(argv) { console.log(this.prefix, this.label, argv[2]); }
+       }
+       module.exports = new Command();
+       Object.defineProperty(module.exports, 'label', { value: 'from' });`,
+    );
+    project.declaration.app.main = './src/cli.cjs';
+    project.declaration.sources = ['src/cli.cjs'];
+    project.declaration.assets = {};
+    project.save();
+    await prepare('prepared');
+    expect(runStaged('Ada')).toBe('Hello from Ada\n');
+  });
+
   test('call a CLI function as a method of its module', async () => {
     project.write(
       'src/cli.ts',
-      `export const prefix = 'Hello';
+      `import * as self from './cli.ts';
+       export const prefix = 'Hello';
        export function then() { throw new Error('then called'); }
-       export function main(this: any, argv: string[]) { console.log(this.prefix, argv[2]); }`,
+       export function main(this: any, argv: string[]) {
+         if (this !== self) throw new Error('wrong receiver');
+         console.log(this.prefix, argv[2]);
+       }`,
     );
     project.declaration.assets = {};
     project.save();

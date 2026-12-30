@@ -204,6 +204,18 @@ test.each([
     /uses __dirname to find its own files/u,
   ],
   [
+    'a dependency that reads its own location through a suffixed import',
+    {
+      zip: {
+        files: {
+          'index.js': `module.exports = require('./read.js?variant');`,
+          'read.js': `module.exports = () => __dirname;`,
+        },
+      },
+    },
+    /node_modules\/zip\/read\.js:1 uses __dirname/u,
+  ],
+  [
     'an optional package missing from the lock',
     {
       zip: {

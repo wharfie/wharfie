@@ -9,6 +9,7 @@ import { build } from '../../../core/lib/esbuild.js';
 import { portableSource } from './source-files.js';
 
 /** @typedef {{file: string, lines: string[], app: {file: string, exports: Record<string, string>, receiver?: string}}} Wrapper */
+/** @typedef {{files: Map<string, string>, edges: Set<string>}} Resolutions */
 
 const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const APP_SPECIFIER = '@wharfie/wharfie/app';
@@ -37,9 +38,10 @@ function isWithin(root, target) {
  * Keep every esbuild resolution and file read inside the staged inputs before
  * any undeclared host file can be opened, parsed, or named in an error.
  * @param {string} work - Canonical private staging root.
+ * @param {Resolutions} checked - Approved graph paths and importer-specific edges.
  * @returns {import('esbuild').Plugin} - Confinement plugin.
  */
-function createConfinementPlugin(work) {
+function createConfinementPlugin(work, checked) {
   const workRoot = realpathSync.native(work);
   const entryDir = path.join(workRoot, 'entry');
   const appDir = path.join(workRoot, 'app');
@@ -47,6 +49,8 @@ function createConfinementPlugin(work) {
   const assetsDir = path.join(workRoot, 'assets');
   const nodeModulesDir = path.join(workRoot, 'node_modules');
   const allAllowed = [entryDir, appDir, assetsDir, nodeModulesDir];
+  const logical = (/** @type {string} */ file) =>
+    path.relative(workRoot, file).split(path.sep).join('/');
 
   /**
    * @param {string} target - Candidate path from esbuild.
@@ -98,7 +102,10 @@ function createConfinementPlugin(work) {
     name: 'wharfie-package-inputs-confinement',
     setup(buildContext) {
       buildContext.onResolve({ filter: /.*/u }, async (args) => {
-        if (args.pluginData?.confined || args.kind === 'entry-point') {
+        if (args.pluginData?.confined) return null;
+        if (args.kind === 'entry-point') {
+          const entry = logical(path.resolve(args.resolveDir, args.path));
+          checked.files.set(entry, entry);
           return null;
         }
         const inEntry = isWithin(entryDir, args.importer);
@@ -178,15 +185,24 @@ function createConfinementPlugin(work) {
           'Cannot resolve outside declared inputs.',
         );
         if (pathError) return pathError;
-        // A path returned from a plugin loses its package's "type", which
-        // decides how a default import reads CommonJS. Let esbuild repeat the
-        // same resolution itself. onLoad still checks each file it opens, and
-        // auditGraph checks the finished graph.
+        // Returning the path loses the package type. Let esbuild resolve it
+        // natively, but require the exact checked edge in the final graph.
+        const file = logical(resolved.path);
+        const importer = logical(args.importer);
+        const target = file + resolved.suffix;
+        checked.files.set(target, file);
+        checked.edges.add(
+          JSON.stringify([importer, args.kind, args.path, target]),
+        );
         return null;
       });
 
       buildContext.onLoad({ filter: /.*/u }, (args) => {
-        if (args.namespace && args.namespace !== 'file') {
+        const file = logical(args.path);
+        if (
+          (args.namespace && args.namespace !== 'file') ||
+          checked.files.get(file + args.suffix) !== file
+        ) {
           return {
             errors: [{ text: 'Cannot read outside declared inputs.' }],
           };
@@ -238,6 +254,7 @@ function stripSourceMapComments(code) {
  * in the project, so nothing undeclared can be found.
  * @param {string} work - Private directory.
  * @param {{type: string, sources: Map<string, Buffer>, assets: Map<string, {file: string, bytes: Buffer}>}} inputs - Stable declared bytes.
+ * @returns {Promise<Set<string>>} - Sources with ES module exports.
  */
 async function writeInputs(work, { type, sources, assets }) {
   const write = async (
@@ -252,16 +269,21 @@ async function writeInputs(work, { type, sources, assets }) {
   // Only the module type affects how a source is read. Everything else in
   // package.json, and any tsconfig.json, stays out of the build.
   await write('app/package.json', JSON.stringify({ type }));
+  /** @type {Set<string>} */
+  const esm = new Set();
   for (const [file, bytes] of sources) {
+    if (!isScript(file)) {
+      await write(`app/${file}`, bytes);
+      continue;
+    }
     const directory = path.posix.dirname(`app/${file}`);
+    const embed = (/** @type {string} */ asset) => {
+      const name = names.get(asset);
+      return name && path.posix.relative(directory, `assets/${name}.cjs`);
+    };
     await write(
       `app/${file}`,
-      isScript(file)
-        ? portableSource(bytes.toString('utf8'), file, (asset) => {
-            const name = names.get(asset);
-            return name && path.posix.relative(directory, `assets/${name}.cjs`);
-          })
-        : bytes,
+      portableSource(bytes.toString('utf8'), file, embed, esm),
     );
   }
   for (const [name, { bytes }] of assets) {
@@ -273,6 +295,7 @@ async function writeInputs(work, { type, sources, assets }) {
       `module.exports = Buffer.from(${value});\n`,
     );
   }
+  return esm;
 }
 
 /**
@@ -309,18 +332,33 @@ function describeFailure(error) {
  * that remain outside the bundle.
  * @param {string} work - Private directory.
  * @param {import('esbuild').Metafile} metafile - Complete module graph.
+ * @param {Resolutions} checked - Paths approved by the confinement plugin.
  * @returns {Promise<Set<string>>} - Inputs with bytes in at least one output.
  */
-async function auditGraph(work, metafile) {
+async function auditGraph(work, metafile, checked) {
+  // esbuild includes query strings and fragments in graph identities. Audit
+  // and inventory the underlying file, including its actual script extension.
+  const physical = (/** @type {string} */ id) => {
+    const file = checked.files.get(id);
+    if (!file || !/^(?:app|assets|entry|node_modules)\//u.test(file)) {
+      throw new Error('A bundled module resolved outside the declared inputs.');
+    }
+    return file;
+  };
   const used = new Set();
   for (const output of Object.values(metafile.outputs)) {
     for (const [file, { bytesInOutput }] of Object.entries(output.inputs)) {
-      if (bytesInOutput > 0) used.add(file);
+      if (bytesInOutput > 0) used.add(physical(file));
     }
   }
-  for (const [file, { imports }] of Object.entries(metafile.inputs)) {
-    if (!/^(?:app|assets|entry|node_modules)\//u.test(file)) {
-      throw new Error('A bundled module resolved outside the declared inputs.');
+  for (const [id, { imports }] of Object.entries(metafile.inputs)) {
+    const file = physical(id);
+    for (const item of imports) {
+      if (item.external) continue;
+      const edge = JSON.stringify([file, item.kind, item.original, item.path]);
+      if (!checked.edges.has(edge)) {
+        throw new Error('A bundled import differs from its audited resolution.');
+      }
     }
     const label = file.replace(/^app\//u, '');
     const outside = imports.find(
@@ -362,7 +400,7 @@ async function auditGraph(work, metafile) {
  * @returns {Promise<{modules: Map<string, string>, used: Set<string>}>} - Self-contained modules and contributing inputs.
  */
 export async function bundleInputs(work, inputs, wrappers) {
-  await writeInputs(work, inputs);
+  const esm = await writeInputs(work, inputs);
   await fs.mkdir(path.join(work, 'entry'), { mode: 0o700 });
   await fs.copyFile(
     new URL('../../../core/runtime/package-input-helpers.js', import.meta.url),
@@ -379,12 +417,15 @@ export async function bundleInputs(work, inputs, wrappers) {
     const specifiers = Object.entries(app.exports)
       .map(([alias, authored]) => `${authored} as ${alias}`)
       .join(', ');
-    await fs.writeFile(
-      path.join(work, `entry/${file}.app.js`),
-      `export { ${specifiers} } from ${source};\n${
-        app.receiver ? `export * as ${app.receiver} from ${source};\n` : ''
-      }`,
-    );
+    let bridge = `export { ${specifiers} } from ${source};\n`;
+    if (app.receiver) {
+      // Namespace imports wrap CommonJS exports. A literal require inside
+      // this lazy bridge keeps the original object (including private state).
+      bridge += esm.has(app.file)
+        ? `export * as ${app.receiver} from ${source};\n`
+        : `export const ${app.receiver} = require(${source});\n`;
+    }
+    await fs.writeFile(path.join(work, `entry/${file}.app.js`), bridge);
     await fs.writeFile(
       path.join(work, `entry/${file}.mjs`),
       `import inputs from './package-inputs.receipt.json';\n${lines.join('\n')}\n`,
@@ -392,6 +433,8 @@ export async function bundleInputs(work, inputs, wrappers) {
   }
 
   const workRoot = realpathSync.native(work);
+  /** @type {Resolutions} */
+  const checked = { files: new Map(), edges: new Set() };
   let result;
   try {
     result = await build({
@@ -408,7 +451,7 @@ export async function bundleInputs(work, inputs, wrappers) {
       target: 'node24',
       tsconfigRaw: '{}',
       nodePaths: [],
-      plugins: [createConfinementPlugin(workRoot)],
+      plugins: [createConfinementPlugin(workRoot, checked)],
       external: ['./package-inputs.receipt.json', APP_SPECIFIER],
       define: { 'import.meta.main': 'false' },
       legalComments: 'inline',
@@ -420,7 +463,7 @@ export async function bundleInputs(work, inputs, wrappers) {
   }
   const { metafile, outputFiles = [] } = result;
   if (!metafile) throw new Error('The bundler returned no module graph.');
-  const used = await auditGraph(work, metafile);
+  const used = await auditGraph(workRoot, metafile, checked);
   const modules = new Map(
     outputFiles.map(({ path: file, text }) => [
       path.basename(file),

@@ -229,9 +229,10 @@ function resultType(args) {
  * @param {string} text - Exact module text.
  * @param {string} file - Logical path reported in errors.
  * @param {(asset: string) => string | undefined} [embed] - Module specifier for a project-relative asset. Omitted for dependencies.
+ * @param {Set<string>} [esmFiles] - Collect modules with ES value exports for CLI receiver selection.
  * @returns {string} - Text to bundle.
  */
-export function portableSource(text, file, embed) {
+export function portableSource(text, file, embed, esmFiles) {
   const ast = auditPortableJavaScriptText(text, file, true);
   const bindings = embed ? indexAssetBindings(ast) : undefined;
   const resolve = bindings?.resolve;
@@ -254,6 +255,19 @@ export function portableSource(text, file, embed) {
    */
   function visit(node, ancestors) {
     const [parent, grandparent] = ancestors;
+    if (
+      esmFiles &&
+      parent?.type === 'Program' &&
+      node.type.startsWith('Export') &&
+      node.exportKind !== 'type' &&
+      (node.type !== 'ExportNamedDeclaration' ||
+        node.declaration ||
+        node.specifiers.some(
+          (/** @type {AstNode} */ item) => item.exportKind !== 'type',
+        ))
+    ) {
+      esmFiles.add(file);
+    }
     if (
       resolve &&
       node.type === 'VariableDeclarator' &&
