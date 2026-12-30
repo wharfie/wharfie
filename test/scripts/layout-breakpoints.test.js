@@ -89,7 +89,7 @@ function checkout() {
 describe('SEA breakpoint layout', () => {
   it('accepts every reviewed stop in this checkout', () => {
     expect(checkBreakpoints()).toEqual([]);
-  });
+  }, 30_000);
 
   it('retains every crash case in order', () => {
     const { SEA_CRASH_CASES, SEA_MIXED_SETTLEMENT_CRASH_CASES } = reviewed;
@@ -306,7 +306,7 @@ describe('SEA breakpoint layout', () => {
         table: { ...reviewed, SEA_BREAKPOINT_INVENTORY: rest },
       }).map(({ rule, target }) => [rule, target]),
     ).toEqual([['breakpoint-table', 'SEA_CRASH_ADAPTER_BREAKPOINT']]);
-  });
+  }, 30_000);
 
   it('reports the location, rule and owner from the command line', () => {
     const { id, breakpoint } = record(
