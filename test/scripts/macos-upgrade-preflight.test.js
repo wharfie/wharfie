@@ -1777,7 +1777,7 @@ describeAsUser('macOS upgrade preflight', () => {
                 ...d.candidate.record.provenance,
                 builder: {
                   ...d.candidate.record.provenance.builder,
-                  version: '0.0.20',
+                  version: '0.0.21',
                 },
               },
             });
