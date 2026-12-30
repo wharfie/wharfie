@@ -16,7 +16,11 @@ use crate::wire::{self, EffectWait};
 /// `docs/architecture/decisions/0022-durable-activity-log-append.md`). Stop
 /// first, so that the handler sees an error instead of losing its attempt.
 const MAX_LOGS: u64 = 256;
-const MAX_LOG_BYTES: usize = 8 * json::MAX_BYTES;
+/// Payload budget shared by logs, managed requests and their replies. The
+/// terminal has its own frame; length prefixes are counted separately.
+pub const MAX_NONTERMINAL_BYTES: usize = 8 * json::MAX_BYTES;
+/// The write may commit before the size of the reply is known.
+pub const MAX_BEFORE_REPLY_BYTES: usize = MAX_NONTERMINAL_BYTES - json::MAX_BYTES;
 const MAX_EFFECTS: u64 = 16;
 const MAX_EFFECT_INPUT_BYTES: usize = 256 * 1024;
 const MAX_EFFECT_DEPTH: usize = 64;
@@ -230,6 +234,8 @@ impl Effects<'_> {
     /// be unique within this attempt, and `value` must serialize as exact JSON
     /// within 64 levels of nesting so that `{"key": key, "value": value}` fits
     /// in 256 KiB. Up to 16 managed writes are allowed per direct attempt.
+    /// Requests and replies share the 8 MiB log budget. A request must leave
+    /// room for a 1 MiB reply; only the actual reply counts afterwards.
     ///
     /// When managed effects are unavailable or validation fails before sending,
     /// this returns an `ActivityError` without emitting any wire output.
@@ -306,7 +312,9 @@ impl Effects<'_> {
                 )
             })?;
         let total = self.ctx.transcript_bytes.get() + bytes.len();
-        if total > MAX_LOG_BYTES {
+        // Reserve a full reply, including the evidence and escaped IDs,
+        // before dispatch. The terminal still has its own frame.
+        if total > MAX_BEFORE_REPLY_BYTES {
             return Err(ActivityError::new(
                 "effect-limit",
                 "Activity transcript byte limit exceeded.",
@@ -580,7 +588,7 @@ impl Context {
             })
             .ok_or_else(|| ActivityError::new("invalid-log", "Invalid activity log."))?;
         let total = self.transcript_bytes.get() + bytes.len();
-        if self.log_count.get() >= MAX_LOGS || total > MAX_LOG_BYTES {
+        if self.log_count.get() >= MAX_LOGS || total > MAX_NONTERMINAL_BYTES {
             return Err(ActivityError::new("log-limit", "Too many activity logs."));
         }
         wire::send(&self.output, &bytes).map_err(|_| {

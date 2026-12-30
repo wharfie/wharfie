@@ -68,6 +68,7 @@ use protocol::Outcome;
 /// What a host written in Rust shares with this crate. Not a stable API.
 #[doc(hidden)]
 pub mod host {
+    pub use crate::context::{MAX_BEFORE_REPLY_BYTES, MAX_NONTERMINAL_BYTES};
     pub use crate::json::{MAX_BYTES, decode, encode};
     pub use crate::mcp::{McpOutcome, McpTools, TOOL_NAME_RULE, public_text, tool_name};
     pub use crate::protocol::logical_id;

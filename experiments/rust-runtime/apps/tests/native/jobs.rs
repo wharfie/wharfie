@@ -13,7 +13,7 @@ impl Sandbox {
             .output()?)
     }
 
-    fn submit(&self, args: &[&str]) -> Result<Value> {
+    pub(super) fn submit(&self, args: &[&str]) -> Result<Value> {
         let reply = self.cli(args)?;
         ensure!(reply.status.success(), "{args:?}: {reply:?}");
         Ok(serde_json::from_slice(&reply.stdout)?)
