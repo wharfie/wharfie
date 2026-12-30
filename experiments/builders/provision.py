@@ -25,10 +25,10 @@ MAX_PAGES = 200
 GATE = dict(two_provider_proof=None, capability_decision=None)
 BLOCKERS = [
     'passing two-provider proof and explicit capability decision (ROADMAP.md#not-now)',
-    'reviewed supervisor image with /opt/wharfie/codebuild-supervisor and the embedded worker image',
+    'a supervisor image built from serverless/Supervisorfile, reviewed and pushed by digest',
     'live proof that the nested worker cannot reach the role or network',
-    'a bounded result channel: the role can only read inputs',
-    'a live submission port with independent stop and private inventory evidence',
+    'live proof of the submission port, result permission, stop receipt and cleanup',
+    'a decision on what settles a build that ended without a stop receipt',
 ]
 
 
@@ -60,10 +60,15 @@ class Aws:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('AWS_')}
         self.env.update(AWS_MAX_ATTEMPTS='1', AWS_IGNORE_CONFIGURED_ENDPOINT_URLS='true')
 
-    def __call__(self, service, operation, **params):
+    def __call__(self, service, operation, *, body=None, outfile=None, **params):
+        """Object bytes travel by private file, never as an argument another process could list."""
         command = ['aws', service, operation, *self.options]
         if params:
             command += ['--cli-input-json', encode(params).decode()]
+        if body is not None:
+            command += ['--body', str(body)]
+        if outfile is not None:
+            command.append(str(outfile))
         try:
             reply = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
                                    text=True, timeout=60, env=self.env)
@@ -143,7 +148,7 @@ class Setup:
                                   sha256=sha(encode(self.plan['template']))),
                     resources=[r['Type'] for r in self.plan['template']['Resources'].values()],
                     compute='on-demand BUILD_GENERAL1_MEDIUM; privileged supervisor for nested Docker',
-                    retention='inputs expire after one day; S3 removes them asynchronously',
+                    retention='inputs and results expire after one day; S3 removes them asynchronously',
                     excludedCosts=['storage', 'transfer', 'requests', 'image registry'],
                     blockers=BLOCKERS)
 
@@ -311,6 +316,32 @@ class Setup:
                              project.get('buildBatchConfig'), project.get('secondarySources'),
                              project.get('secondaryArtifacts'))))
 
+    def render(self, value):
+        """Resolve the few substitutions that the template's role uses."""
+        names = {'Bucket': self.plan['bucket'], 'ProjectName': self.plan['project'],
+                 'AWS::Region': self.region, 'AWS::AccountId': self.account}
+        if isinstance(value, list):
+            return [self.render(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        if set(value) == {'Ref'}:
+            return names.get(value['Ref'], value)
+        if set(value) == {'Fn::Sub'}:
+            return re.sub(r'\$\{([^}]+)\}', lambda m: names[m[1]], value['Fn::Sub'])
+        return {k: self.render(v) for k, v in value.items()}
+
+    def retained(self):
+        """Private objects must still expire, and a delete must not leave an older version."""
+        bucket = dict(Bucket=self.plan['bucket'], ExpectedBucketOwner=self.account)
+        reply = self.optional('NoSuchLifecycleConfiguration', 's3api',
+                              'get-bucket-lifecycle-configuration', **bucket)
+        rules = (reply or {}).get('Rules', [])
+        return (len(rules) == 1 and rules[0]['Status'] == 'Enabled'
+                and rules[0].get('Expiration') == dict(Days=1)
+                and rules[0].get('AbortIncompleteMultipartUpload') == dict(DaysAfterInitiation=1)
+                and not rules[0].get('Prefix') and rules[0].get('Filter', {}) in ({}, dict(Prefix=''))
+                and not self.port('s3api', 'get-bucket-versioning', **bucket).get('Status'))
+
     def problems(self, stack, live):
         found = [name + ' is absent' for name, value in live.items() if value is None]
         if not stack or stack['StackStatus'] != 'CREATE_COMPLETE':
@@ -326,6 +357,15 @@ class Setup:
             if (inline['PolicyNames'] != ['supervisor'] or attached['AttachedPolicies']
                     or inline.get('IsTruncated') or attached.get('IsTruncated')):
                 found.append('role policies differ')
+            else:
+                wanted = self.render(self.plan['template']['Resources']['Role']['Properties'])
+                policy = self.port('iam', 'get-role-policy', PolicyName='supervisor', **role)
+                if (policy['PolicyDocument'] != wanted['Policies'][0]['PolicyDocument']
+                        or live['role'].get('Role', {}).get('AssumeRolePolicyDocument')
+                        != wanted['AssumeRolePolicyDocument']):
+                    found.append('role permissions differ')
+        if live['bucket'] is not None and not self.retained():
+            found.append('bucket retention differs')
         return found
 
     def inventory(self):

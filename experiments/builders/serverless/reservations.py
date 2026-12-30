@@ -30,6 +30,8 @@ class Reservations:
         self.db.execute('''CREATE TABLE IF NOT EXISTS jobs (
             submission TEXT PRIMARY KEY, digest TEXT NOT NULL, status TEXT NOT NULL,
             micros INTEGER NOT NULL, build TEXT UNIQUE, dispatch TEXT UNIQUE NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS results (
+            dispatch TEXT PRIMARY KEY, data BLOB NOT NULL)''')
         limits = [destination, slots, allowance, quantum, minimum, rate]
         config = json.dumps(limits if scope is None else limits + [scope], sort_keys=True)
         with self.db:
@@ -92,13 +94,42 @@ class Reservations:
         build = start(dispatch, digest)
         return self.reconcile(submission, dispatch, digest, build)
 
+    def begin(self, dispatch):
+        """Record launch intent before the provider call. After this only a build ID resolves it."""
+        self.move(dispatch, 'unknown', 'launching')
+
+    def withdraw(self, dispatch):
+        """Fence a launch that never recorded its intent. The slot stays held until release."""
+        self.move(dispatch, 'unknown', 'withdrawn')
+
+    def release(self, dispatch):
+        """Free a proven non-start after its private inputs are confirmed absent."""
+        self.move(dispatch, 'withdrawn', 'expired', refund=True)
+
+    def move(self, dispatch, before, after, refund=False):
+        with self.db:
+            if self.db.execute('''UPDATE jobs SET status=?, micros=CASE WHEN ? THEN 0 ELSE micros END
+                                  WHERE dispatch=? AND status=?''',
+                               (after, refund, dispatch, before)).rowcount != 1:
+                raise ValueError(f'reservation is no longer {before}')
+
+    def result(self, dispatch, data=None):
+        """Keep the first verified reply. It must be durable here before its object is deleted."""
+        with self.db:
+            if data is not None:
+                self.db.execute('INSERT OR IGNORE INTO results VALUES(?,?)', (dispatch, data))
+            row = self.db.execute('SELECT data FROM results WHERE dispatch=?', (dispatch,)).fetchone()
+        if data is not None and row[0] != data:
+            raise ValueError('another result is recorded')
+        return row[0] if row else None
+
     def reconcile(self, submission, dispatch, digest, build):
         """A trusted observation must bind all three identities, even after token expiry."""
         if not isinstance(build, str) or not build:
             raise ValueError('missing launch identity')
         with self.db:
-            self.db.execute("""UPDATE jobs SET build=?,status='accepted'
-                               WHERE submission=? AND dispatch=? AND digest=? AND status='unknown'""",
+            self.db.execute("""UPDATE jobs SET build=?,status='accepted' WHERE submission=?
+                               AND dispatch=? AND digest=? AND status IN ('unknown','launching')""",
                             (build, submission, dispatch, digest))
             record = self.inspect(submission)
             if not record or (record['build'], record['dispatch'], record['digest']) != (

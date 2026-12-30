@@ -1,6 +1,7 @@
 """Provider-free setup and teardown faults. Every provider reply here is a fake."""
 
 from contextlib import closing
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,14 @@ STACK = f'arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{NAME}/00000000-0000-
 OPEN = dict(two_provider_proof='ROADMAP.md', capability_decision='PROJECT.md')
 
 
+def resolved(fields):
+    """CloudFormation's own substitution, applied while decoding the template."""
+    if set(fields) == {'Fn::Sub'}:
+        return (fields['Fn::Sub'].replace('${ProjectName}', NAME).replace('${AWS::Region}', 'us-east-1')
+                .replace('${AWS::AccountId}', ACCOUNT))
+    return {'AWS::AccountId': ACCOUNT}.get(fields['Ref'], fields['Ref']) if set(fields) == {'Ref'} else fields
+
+
 class Fake:
     """Minimal provider state. `lose` applies an operation, then drops its reply."""
 
@@ -32,6 +41,10 @@ class Fake:
         self.found, self.live, self.runs, self.pages = None, {}, {}, None
         self.versions, self.uploads, self.attached = [], [], []
         self.leftover = {}
+        self.policy, self.versioning = {}, {}
+        self.lifecycle = dict(Rules=[dict(ID='expire-private-inputs', Status='Enabled', Filter=dict(Prefix=''),
+                                          Expiration=dict(Days=1),
+                                          AbortIncompleteMultipartUpload=dict(DaysAfterInitiation=1))])
 
     def count(self, operation):
         return sum(name == operation for name, _ in self.calls)
@@ -63,7 +76,12 @@ class Fake:
         source = decode(self.template)['Resources']['Project']['Properties']['Source']
         tag = dict(Key='wharfie:stack-id', Value=STACK)
         digest = 'a' * 64
-        self.live = dict(role=dict(Role=dict(Tags=[tag])), bucket=dict(TagSet=[tag]), project=dict(
+        bucket = {p['ParameterKey']: p['ParameterValue'] for p in params['Parameters']}.get('BucketName', '')
+        role = json.loads(self.template.replace('${Bucket}', bucket),
+                          object_hook=resolved)['Resources']['Role']['Properties']
+        self.policy = dict(PolicyDocument=role['Policies'][0]['PolicyDocument'])
+        role = dict(Tags=[tag], AssumeRolePolicyDocument=role['AssumeRolePolicyDocument'])
+        self.live = dict(role=dict(Role=role), bucket=dict(TagSet=[tag]), project=dict(
             tags=[dict(key=tag['Key'], value=STACK)],
             name=NAME, serviceRole=f'arn:aws:iam::{ACCOUNT}:role/{NAME}-supervisor',
             timeoutInMinutes=5, queuedTimeoutInMinutes=5, concurrentBuildLimit=1, autoRetryLimit=0,
@@ -110,6 +128,15 @@ class Fake:
 
     def list_attached_role_policies(self, _):
         return dict(AttachedPolicies=self.attached)
+
+    def get_role_policy(self, _):
+        return self.policy
+
+    def get_bucket_lifecycle_configuration(self, _):
+        return self.lifecycle
+
+    def get_bucket_versioning(self, _):
+        return self.versioning
 
     def describe_images(self, params):
         return dict(imageDetails=[dict(params['imageIds'][0])])
@@ -224,9 +251,14 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse({'Triggers', 'VpcConfig'} & set(project) or 'Fleet' in project['Environment'])
         policy, = resources['Role']['Properties']['Policies']
         grants = {s['Sid']: (s['Action'], s['Resource']) for s in policy['PolicyDocument']['Statement']}
-        self.assertEqual(set(grants), {'ReadInputs', 'PullSupervisor', 'RegistryLogin'})
-        self.assertEqual(grants['ReadInputs'],
-                         ('s3:GetObject', {'Fn::Sub': 'arn:aws:s3:::${Bucket}/*/input'}))
+        self.assertEqual(set(grants), {'ReadInputs', 'CreateResult', 'PullSupervisor', 'RegistryLogin'})
+        self.assertEqual(grants['ReadInputs'], ('s3:GetObject', [
+            {'Fn::Sub': 'arn:aws:s3:::${Bucket}/*/input'}, {'Fn::Sub': 'arn:aws:s3:::${Bucket}/*/cancel'}]))
+        self.assertEqual(grants['CreateResult'],
+                         ('s3:PutObject', {'Fn::Sub': 'arn:aws:s3:::${Bucket}/*/result'}))
+        conditions = {s['Sid']: s['Condition'] for s in policy['PolicyDocument']['Statement']
+                      if 'Condition' in s}
+        self.assertEqual(conditions, {'CreateResult': {'Null': {'s3:if-none-match': 'false'}}})
         self.assertEqual([k for k, (_, resource) in grants.items() if resource == '*'], ['RegistryLogin'])
         rule, = resources['Bucket']['Properties']['LifecycleConfiguration']['Rules']
         self.assertEqual((rule['ExpirationInDays'], rule['AbortIncompleteMultipartUpload']),
@@ -302,6 +334,21 @@ class Lifecycle(unittest.TestCase):
         result = tool.inventory()
         self.assertFalse(result['ready'])
         self.assertEqual(result['problems'], ['project configuration differs', 'role policies differ'])
+
+    def test_changed_permission_text_or_retention_is_not_ready(self):
+        tool = self.created()
+        rule, = self.port.lifecycle['Rules']
+        wider = json.loads(json.dumps(self.port.policy).replace('/*/result', '/*'))
+        for state, change, problem in [
+                (self.port.policy, wider, 'role permissions differ'),
+                (self.port.live['role']['Role'], dict(AssumeRolePolicyDocument={}), 'role permissions differ'),
+                (self.port.versioning, dict(Status='Suspended'), 'bucket retention differs'),
+                (self.port.lifecycle, dict(Rules=[]), 'bucket retention differs'),
+                (rule, dict(Expiration=dict(Days=30)), 'bucket retention differs'),
+                (rule, dict(Filter=dict(Prefix='elsewhere/')), 'bucket retention differs')]:
+            with self.subTest(change), patch.dict(state, change):
+                self.assertEqual(tool.inventory()['problems'], [problem])
+        self.assertTrue(tool.inventory()['ready'])
 
     def test_teardown_waits_for_builds_inputs_and_reservations(self):
         tool = self.created()
