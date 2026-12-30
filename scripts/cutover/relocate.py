@@ -275,7 +275,7 @@ Public app and single-node deployment entry points remain at this directory's ro
                       "  const domains = "+repr(ROOTS+['cli'])+";\n", text)
         text = text.replace('...coreFiles,\n    ...cliFiles,',
                             "...domains.flatMap((domain) => listFiles(path.join(REPO_ROOT, 'src', domain), `src/${domain}`)),")
-        text = text.replace("!['apps/',", "!['quarantine/', 'src/core/', 'apps/',")
+        text = text.replace("!['apps/',", "!packedPath.startsWith('src/core/') &&\n      !['quarantine/', 'apps/',")
     if old == 'test/cli/docs-command-surface.test.js':
         text = text.replace("expect(packageJson.files).toContain('src/core/**');",
                             "expect(packageJson.files).not.toContain('src/core/**');\n    for (const root of "

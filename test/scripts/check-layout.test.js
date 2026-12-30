@@ -366,7 +366,7 @@ describe('checkout references', () => {
         ],
         [
           'scripts/package-verification.js',
-          `!['quarantine/', 'src/core/'].some(isPacked);\nload('src/core/runtime/a.js');`,
+          `!packedPath.startsWith('src/core/') && !['quarantine/', 'apps/'].some(isPacked);\nload('src/core/runtime/a.js');\nload('src/core/');\nload('src/core/lib/duckdb-client.js');`,
         ],
         [
           'sdk/rust/src/example.rs',
@@ -383,6 +383,8 @@ describe('checkout references', () => {
       ['scripts/helper.py', 1, 'stale-path', 'test/runtime'],
       ['scripts/layout/freeze.js', 2, 'stale-path', 'src/core'],
       ['scripts/package-verification.js', 2, 'stale-path', 'src/core'],
+      ['scripts/package-verification.js', 3, 'stale-path', 'src/core'],
+      ['scripts/package-verification.js', 4, 'stale-path', 'src/core'],
       [
         'sdk/rust/src/example.rs',
         1,

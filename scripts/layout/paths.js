@@ -673,9 +673,11 @@ export function references(files, report) {
           continue;
         if (
           file === 'scripts/package-verification.js' &&
-          /^src\/core\/(?:['"]|lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)/u.test(
-            normalized.slice(last),
-          )
+          ((prefix.endsWith("!packedPath.startsWith('") &&
+            normalized.startsWith("src/core/')", last)) ||
+            /^src\/core\/(?:lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)(?=['"/])/u.test(
+              normalized.slice(last),
+            ))
         )
           continue;
         if (
