@@ -26,7 +26,7 @@ const shorthandApp = defineApp({
   durable: 'greet-later',
   activityModule: './src/activities.ts',
   activities: {
-    prepare: { uncertainty: 'read-only' },
+    prepare: {},
     'say-hello': { export: 'sayHello' },
     finish: { path: './src/finish.ts' },
   },
@@ -55,12 +55,47 @@ const shorthandApp = defineApp({
   },
 });
 const mcpActivity: 'say-hello' = shorthandApp.mcp.tools.hello.activity;
-const uncertainty: 'read-only' = shorthandApp.activities.prepare.uncertainty;
-void uncertainty;
 const mcpWorkflow: 'greet-later' = shorthandApp.mcp.tools.later.workflow;
 void mcpActivity;
 void mcpWorkflow;
+// @ts-expect-error An omitted policy stays absent from the expanded activity.
+void shorthandApp.activities.prepare.uncertainty;
 defineApp(shorthandApp);
+
+// The manifest requires a policy for every activity once one declares it.
+const uncertaintyApp = defineApp({
+  id: 'uncertainty-app',
+  main: './src/cli.ts',
+  activityModule: './src/activities.ts',
+  activities: {
+    inspect: { uncertainty: 'read-only' },
+    record: { uncertainty: { writerGroup: 'ledger' } },
+    publish: {
+      path: './src/publish.ts',
+      export: 'publishReport',
+      uncertainty: { writerGroup: 'reports' },
+      externalPackages: [{ name: 'example-package', version: '1.2.3' }],
+    },
+  },
+});
+const { inspect, record, publish } = uncertaintyApp.activities;
+const readOnlyPolicy: 'read-only' = inspect.uncertainty;
+const recordWriterGroup: 'ledger' = record.uncertainty.writerGroup;
+const publishWriterGroup: 'reports' = publish.uncertainty.writerGroup;
+const publishPackage: 'example-package' = publish.externalPackages[0].name;
+const publishExport: 'publishReport' = publish.entrypoint.export;
+void readOnlyPolicy;
+void recordWriterGroup;
+void publishWriterGroup;
+void publishPackage;
+void publishExport;
+// @ts-expect-error The expanded policy is readonly.
+inspect.uncertainty = 'read-only';
+// @ts-expect-error The expanded writer group is readonly.
+record.uncertainty.writerGroup = 'ledger';
+// @ts-expect-error A policy does not add undeclared external packages.
+void inspect.externalPackages;
+defineApp(uncertaintyApp);
 
 const explicitMcpApp = defineApp({
   schemaVersion: 4,

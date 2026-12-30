@@ -157,6 +157,76 @@ describeOnUnix('a bounded command that times out', () => {
     expect(existsSync(staging)).toBe(false);
   });
 
+  test('keeps macOS frames that merge several addresses and drops malformed lists', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'wharfie-timeout-sample-'));
+    roots.push(root);
+    const directory = path.join(root, 'validation-failures', 'samples');
+    const sampler = startTimeoutSampler(60_000, {
+      directory,
+      stagingParent: root,
+    });
+    const staging = path.join(root, readdirSync(root)[0]);
+    const file = path.join(staging, '42');
+    const many = Array.from(
+      { length: 40 },
+      (_, index) => `0x${(0x104a00000 + index * 4).toString(16)}`,
+    );
+    const merged = '(in libsystem_kernel.dylib) + 8,4';
+    writeFileSync(file, 'state\n');
+    writeFileSync(
+      `${file}.stack`,
+      [
+        'Analysis of sampling node (pid 42) every 1 millisecond',
+        'Process:         node [42]',
+        'Path:            /private/bin/node',
+        '',
+        'Call graph:',
+        '    1702 Thread_8812345   DispatchQueue_1: com.apple.main-thread  (serial)',
+        '    + 1702 start  (in dyld) + 6992  [0x195e1ab98]',
+        '    +   1702 private::Run(char const*)  (in node) + 408,392  [0x1049ffbb8,0x1049ffba8]',
+        '    +     1700 uv__io_poll  (in node) + 1004,960,...  [0x104a1c3ec,0x104a1c3c0,...]',
+        `    +     ! 1700 kevent  ${merged}  [0x19636f760,0x19636f75c]`,
+        `    +     2 private_many  (in node) + 0,4,...  [${many.join(',')}]`,
+        `    +     3 read  ${merged}  [0x1,private-address]`,
+        `    +     3 read  ${merged}  [0x1,/private/file.js]`,
+        `    +     3 read  ${merged}  [0x1,0x12345678901234567]`,
+        `    +     3 read  ${merged}  [0x1,0xprivate]`,
+        `    +     3 read  ${merged}  [0x1, 0x2]`,
+        `    +     3 read  ${merged}  [0x1,,0x2]`,
+        `    +     3 read  ${merged}  [0x1,]`,
+        `    +     3 read  ${merged}  [0x1,..]`,
+        `    +     3 read  ${merged}  [0x1,...,0x2]`,
+        `    +     3 read  ${merged}  [...]`,
+        `    +     3 read  ${merged}  []`,
+        `    +     3 read  ${merged}  [0x1,0x2`,
+        `    +     3 read  ${merged}  [0x1,0x2] private-suffix`,
+        '    +     private_uncounted  (in node) + 8,4  [0x1,0x2]',
+        '',
+        'Total number in stack (recursive counted multiple, when >=5):',
+        '        5 private_total  (in node) + 8,4  [0x3,0x4]',
+        'Binary Images:',
+        '       0x1048f0000 -        0x108000000 +node (0) /private/bin/node',
+      ].join('\n'),
+    );
+    writeFileSync(`${file}.done`, '');
+    const sample = sampler?.settle(42);
+    const text = readFileSync(path.join(directory, String(sample)), 'utf8');
+    expect(text).toBe(
+      [
+        'state',
+        '=== sample of pid 42',
+        '    1702 Thread_8812345',
+        '    + 1702 [0x195e1ab98]',
+        '    +   1702 [0x1049ffbb8,0x1049ffba8]',
+        '    +     1700 uv__io_poll [0x104a1c3ec,0x104a1c3c0,...]',
+        '    +     ! 1700 kevent [0x19636f760,0x19636f75c]',
+        `    +     2 [${many.slice(0, 16).join(',')},...]`,
+        '',
+      ].join('\n'),
+    );
+    expect(text).not.toMatch(/private|dylib|node/);
+  });
+
   test('keeps a late stack and ignores another PID’s completion marker', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'wharfie-timeout-sample-'));
     roots.push(root);

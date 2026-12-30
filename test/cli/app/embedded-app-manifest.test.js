@@ -291,6 +291,41 @@ describe('embedded app manifest asset helpers', () => {
     });
   });
 
+  it.each([false, true])(
+    'keeps the original error after a partial manifest write (cleanup fails: %s)',
+    async (cleanupFails) => {
+      const mod =
+        await import('../../../src/core/resources/builds/lib/app-manifest-asset.js');
+      const { writeFile } = fsp;
+      const failure = Object.assign(new Error('no space left on device'), {
+        code: 'ENOSPC',
+      });
+      let assetPath = '';
+      jest.spyOn(fsp, 'writeFile').mockImplementationOnce(async (...args) => {
+        assetPath = String(args[0]);
+        await writeFile(assetPath, '{"partial":', args[2]);
+        throw failure;
+      });
+      if (cleanupFails) {
+        jest.spyOn(fsp, 'rm').mockRejectedValueOnce(new Error('rm failed'));
+      }
+
+      await expect(
+        mod.createEmbeddedAppManifestAsset(embeddedManifest),
+      ).rejects.toBe(failure);
+
+      const assetDir = path.dirname(assetPath);
+      expect(path.basename(assetDir)).toMatch(/^wharfie-app-manifest-/);
+      if (cleanupFails) {
+        expect(fsp.rm).toHaveBeenCalledTimes(1);
+        await fsp.rm(assetDir, { force: true, recursive: true });
+      }
+      await expect(fsp.stat(assetDir)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    },
+  );
+
   it('prints a provided manifest without requiring SEA assets', async () => {
     /** @type {string[]} */
     const writes = [];

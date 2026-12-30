@@ -340,12 +340,17 @@ async function createSourceExcludedPaths(appDir, options = {}) {
     if (!isWithin(realRoot, realOutput)) {
       // An explicitly selected in-app link to an external output directory
       // is generated state. Skip just that name, never traverse the link.
+      // Resolve only its parent, so an alias of the app still names the link.
+      const link = path.join(
+        await fsp.realpath(path.dirname(destination)),
+        path.basename(destination),
+      );
       if (
-        isWithin(root, destination) &&
-        (await fsp.lstat(destination)).isSymbolicLink() &&
+        isWithin(realRoot, link) &&
+        (await fsp.lstat(link)).isSymbolicLink() &&
         (await fsp.lstat(realOutput)).isDirectory()
       ) {
-        candidates.push(destination);
+        excludedPaths.add(toLogicalPath(path.relative(realRoot, link)));
       }
       continue;
     }

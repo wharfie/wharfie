@@ -144,6 +144,11 @@ const MAC_STACK_LABELS = new Set([
   'semaphore_wait_trap',
   'mach_msg2_trap',
 ]);
+// sample merges call sites into one frame and can end their list with "...".
+const MAC_FRAME_ADDRESSES =
+  / \[(0x[0-9a-fA-F]{1,16}(?:,0x[0-9a-fA-F]{1,16})*(?:,\.\.\.)?)\]$/;
+/** Keeps each retained frame short however many addresses sample merged. */
+const MAX_FRAME_ADDRESSES = 16;
 
 /**
  * Project the private macOS sample into numeric threads and stack frames.
@@ -177,10 +182,13 @@ function appendMacStack(file, pid) {
         continue;
       }
       const frame = /^([ +!:|]{1,512}\d+) +(\S+)/.exec(line);
-      const address = / \[(0x[0-9a-fA-F]{1,16})\]$/.exec(line);
-      if (!stack.length || !frame || !address) continue;
+      const list = MAC_FRAME_ADDRESSES.exec(line);
+      if (!stack.length || !frame || !list) continue;
       const label = MAC_STACK_LABELS.has(frame[2]) ? `${frame[2]} ` : '';
-      stack.push(`${frame[1]} ${label}[${address[1]}]`);
+      let addresses = list[1].split(',');
+      if (addresses.length > MAX_FRAME_ADDRESSES)
+        addresses = [...addresses.slice(0, MAX_FRAME_ADDRESSES), '...'];
+      stack.push(`${frame[1]} ${label}[${addresses.join(',')}]`);
     }
     if (stack.length)
       appendFileSync(file, `=== sample of pid ${pid}\n${stack.join('\n')}\n`);

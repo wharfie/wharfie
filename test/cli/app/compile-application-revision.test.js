@@ -605,6 +605,42 @@ export function greet(input) {
     ).rejects.toThrow(/'other' must not be a symbolic link/);
   });
 
+  it('excludes an external output link selected through an alias of the app', async () => {
+    const appDir = await makeAppFixture();
+    const runtimeRoot = await makeRuntimeFixture();
+    const options = { appDir, runtimeRoot, manifest: makeManifest() };
+    const baseline = await compileApplicationRevision(options);
+    const external = await makeDirectory('wharfie-output-external-');
+    await fsp.writeFile(path.join(external, 'previous'), 'prior artifact');
+    const link = path.join(appDir, 'out');
+    await fsp.symlink(external, link, 'dir');
+    const alias = await makeDirectory('wharfie-output-alias-');
+    const parent = path.join(alias, 'link-to-parent');
+    await fsp.symlink(path.dirname(appDir), parent, 'dir');
+    const aliasedApp = path.join(parent, path.basename(appDir));
+    const outputDir = path.join(aliasedApp, 'out');
+
+    for (const output of [{ outputDir }, { operatorOutputDir: outputDir }]) {
+      expect(
+        await compileApplicationRevision({ ...options, ...output }),
+      ).toEqual(baseline);
+    }
+    // The app can also be the aliased side.
+    expect(
+      await createSourceTreeInput(aliasedApp, { outputDir: link }),
+    ).toEqual(baseline.inputs.source);
+
+    // The same name elsewhere and other links to the same target still fail.
+    for (const other of ['src/out', 'other']) {
+      const otherPath = path.join(appDir, other);
+      await fsp.symlink(external, otherPath, 'dir');
+      await expect(
+        compileApplicationRevision({ ...options, outputDir }),
+      ).rejects.toThrow(`'${other}' must not be a symbolic link`);
+      await fsp.unlink(otherPath);
+    }
+  });
+
   it('refuses to exclude the app root or follow an output link into source', async () => {
     const appDir = await makeAppFixture();
     const link = path.join(appDir, 'dist');
