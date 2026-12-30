@@ -325,7 +325,8 @@ class Cloud(Fake):
                               logStreamNamePrefix=self.build['id'].split(':')[1])
         if self.streams is None:
             raise ProviderError('ResourceNotFoundException', 'missing')
-        return dict(logStreams=self.streams)
+        return dict(logStreams=[s for s in self.streams
+                                if s['logStreamName'].startswith(params['logStreamNamePrefix'])])
 
     def run(self, output=SUCCESS, **kwargs):
         env = {v['name']: v['value'] for v in self.build['environment']['environmentVariables']}
@@ -376,6 +377,12 @@ class Offline(Connected):
             controller.submit(self.port)
         self.assertIsNone(controller.ledger.inspect('first'))
         self.assertEqual((self.cloud.count('put-object'), self.cloud.count('start-build')), (0, 0))
+        # The rejected plan must not pin an empty budget. Once a reservation exists,
+        # even an already-open ledger with a different plan must refuse it.
+        self.assertEqual(self.controller().submit(self.port)['status'], 'accepted')
+        with self.assertRaisesRegex(ValueError, 'policy differs'):
+            controller.recover(self.port)
+        self.assertEqual(self.cloud.count('start-build'), 1)
 
     def test_stale_port_cannot_clean_another_bucket(self):
         controller = self.controller()
@@ -467,6 +474,28 @@ class Offline(Connected):
                     self.assertRaisesRegex(ValueError, 'unverified CodeBuild identity'):
                 controller.recover(self.port, cancel=True, force=True)
         self.assertEqual((self.cloud.count('stop-build'), self.cloud.count('delete-object')), (0, 0))
+
+    def test_default_log_inventory_cannot_clear_an_alternate_log_destination(self):
+        controller = self.controller()
+        logs = self.cloud.live['project']['logsConfig']
+        with patch.dict(logs['cloudWatchLogs'], streamName='other'), \
+                self.assertRaisesRegex(ValueError, 'not ready'):
+            controller.submit(self.port)
+        controller.submit(self.port)
+        self.cloud.run()
+        logs = self.cloud.build['logs']
+        for change in (dict(groupName='other-group'), dict(streamName='different-prefix'),
+                       dict(s3LogsArn='arn:aws:s3:::other')):
+            with self.subTest(change), patch.dict(logs, change), \
+                    self.assertRaisesRegex(ValueError, 'unverified CodeBuild identity'):
+                controller.recover(self.port)
+        self.assertEqual(controller.ledger.inspect('first')['status'], 'accepted')
+        self.assertEqual(self.cloud.count('delete-object'), 0)
+        logs.update(groupName='/aws/codebuild/' + NAME, streamName=self.cloud.build['id'].split(':')[1])
+        self.cloud.streams = [dict(logStreamName=logs['streamName'])]
+        self.assertEqual(controller.recover(self.port)['pending'], ['logs'])
+        self.cloud.streams = [dict(logStreamName='unrelated')]
+        self.assertEqual(controller.recover(self.port)['status'], 'stopped')
 
 
 class Vertical(Connected):
@@ -633,7 +662,7 @@ class Vertical(Connected):
         controller = self.controller()
         controller.submit(self.port)
         self.cloud.run()
-        self.cloud.streams = [dict(logStreamName='leak')]
+        self.cloud.streams = [dict(logStreamName=self.cloud.build['id'].split(':')[1])]
         self.cloud.uploads = [dict(UploadId='partial')]
         pending = controller.recover(self.port)
         self.assertEqual(pending['pending'], ['uploads', 'logs'])

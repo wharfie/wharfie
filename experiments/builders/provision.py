@@ -146,6 +146,19 @@ def setup_plan(profile, config):
                 template=decode(regular(TEMPLATE, 51200)))
 
 
+def disabled_logs(logs, project, build_id=None):
+    """The only stream inventory we can verify is the default project group and build ID prefix."""
+    cloud = logs.get('cloudWatchLogs', {})
+    storage = logs.get('s3Logs', {})
+    group = '/aws/codebuild/' + project
+    stream = logs.get('streamName')
+    return (cloud.get('status') == storage.get('status') == 'DISABLED'
+            and not storage.get('location') and not logs.get('s3LogsArn')
+            and not cloud.get('streamName')
+            and all(not item.get('groupName') or item['groupName'] == group for item in (logs, cloud))
+            and (not stream or (build_id is not None and stream.startswith(build_id.rpartition(':')[2]))))
+
+
 class Setup:
     """One recorded stack. Only its exact ID is ever deleted; names alone prove nothing."""
 
@@ -346,13 +359,13 @@ class Setup:
                     env.get('image'), env.get('type'), env.get('computeType'),
                     env.get('imagePullCredentialsType'), env.get('privilegedMode'),
                     project.get('source', {}).get('type'), project.get('source', {}).get('buildspec'),
-                    project.get('artifacts', {}).get('type'),
-                    logs.get('cloudWatchLogs', {}).get('status'), logs.get('s3Logs', {}).get('status')]
+                    project.get('artifacts', {}).get('type')]
         return (observed == [f"arn:aws:iam::{self.account}:role/{self.plan['role']}",
                              int(limits['TimeoutMinutes']), 5, int(limits['MaxBuilds']),
                              self.plan['supervisor'], 'LINUX_CONTAINER', 'BUILD_GENERAL1_MEDIUM',
                              'SERVICE_ROLE', True, 'NO_SOURCE', properties['Source']['BuildSpec'],
-                             'NO_ARTIFACTS', 'DISABLED', 'DISABLED']
+                             'NO_ARTIFACTS']
+                and disabled_logs(logs, self.plan['project'])
                 and project.get('cache', {}).get('type') == 'NO_CACHE'
                 and project.get('projectVisibility') == 'PRIVATE'
                 and not project.get('vpcConfig', {}).get('vpcId')

@@ -11,10 +11,10 @@ import sys
 import time
 
 from codebuild_port import Port, checksum
-from codebuild_supervisor import REASONS, RESULT
+from codebuild_supervisor import BUILD_ARN, REASONS, RESULT
 from dispatch import (CHECK, MAX_REPLY, check_receipt, decode, encode, identity, pack, recording,
                       regular, require, sha, unpack)
-from provision import TEMPLATE, controller_lock, gate, setup_plan
+from provision import TEMPLATE, controller_lock, disabled_logs, gate, setup_plan
 from serverless.reservations import Reservations
 from worker import OUTCOMES
 
@@ -116,7 +116,8 @@ class CodeBuild:
         source = build['source']
         spec = decode(regular(TEMPLATE, 51200))['Resources']['Project']['Properties']['Source']['BuildSpec']
         require(build['projectName'] == self.project and build['arn'] == self.arn(build['id'])
-                and build['id'].startswith(self.project + ':') and env['image'] == self.image
+                and BUILD_ARN.fullmatch(build['arn']) and build['id'].startswith(self.project + ':')
+                and env['image'] == self.image
                 and env['type'] == expected['environmentTypeOverride']
                 and env['computeType'] == expected['computeTypeOverride']
                 and env['privilegedMode'] is True
@@ -129,7 +130,7 @@ class CodeBuild:
                 and not build.get('vpcConfig', {}).get('vpcId')
                 and not any(build.get(k) for k in ('secondarySources', 'secondaryArtifacts',
                                                    'fileSystemLocations'))
-                and all(build['logs'][k]['status'] == 'DISABLED' for k in ('cloudWatchLogs', 's3Logs'))
+                and disabled_logs(build['logs'], self.project, build['id'])
                 and build['timeoutInMinutes'] == self.seconds // 60
                 and build['queuedTimeoutInMinutes'] == 5
                 and not env.get('fleet') and not build.get('buildBatchArn')
