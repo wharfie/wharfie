@@ -11,7 +11,7 @@ import subprocess as sp
 import sys
 import unicodedata
 
-BASE = '8ff96b76ff917e7ffc2496e4b346b7ad3b1f986e'
+BASE = 'cd3ffffc00c7112be61e9d9c9c3e8e827b03037d'
 MANIFEST = Path('docs/plans/agent-reorg-map.json')
 ROOTS = ['application-state', 'contracts', 'deployment', 'execution', 'host',
          'ledger', 'operator', 'packaging', 'service', 'storage']

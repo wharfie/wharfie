@@ -1,5 +1,5 @@
 {
-  "base": "8ff96b76ff917e7ffc2496e4b346b7ad3b1f986e",
+  "base": "cd3ffffc00c7112be61e9d9c9c3e8e827b03037d",
   "files": [
     {
       "old": ".editorconfig",
@@ -76,7 +76,7 @@
     {
       "old": ".github/workflows/ci.yml",
       "mode": "100644",
-      "blob": "3b36d1e4242879ac66a986e032fd130beb0a5e31",
+      "blob": "0508b1f92297c76bf975d8c6ee584fb686d821ff",
       "destinations": [".github/workflows/ci.yml"],
       "disposition": "keep",
       "writer": "integrator",
@@ -232,7 +232,7 @@
     {
       "old": "README.md",
       "mode": "100644",
-      "blob": "a3023813d51af3ab597dab33c9cdd96cec0ed7c8",
+      "blob": "886c60cbe39cf66abdbc529f7103da79c479af88",
       "destinations": ["README.md"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1354,7 +1354,7 @@
     {
       "old": "docs/guides/preview-release.md",
       "mode": "100644",
-      "blob": "d1c45a016c6d3b3ce58c3afb0681bd6185822605",
+      "blob": "37720eb045684fd16c442a6c46c38d7931b42ce4",
       "destinations": ["docs/guides/preview-release.md"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1570,7 +1570,7 @@
     {
       "old": "examples/README.md",
       "mode": "100644",
-      "blob": "92eb405747665bc947c602f2e234db84bb4e00dd",
+      "blob": "89b326cb7b35e8cc17db34e2a197ed2d9abbf29a",
       "destinations": ["examples/README.md"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1582,7 +1582,7 @@
     {
       "old": "examples/hello-world/README.md",
       "mode": "100644",
-      "blob": "6cc9f468f72ad345d62cdc81576a1d41301e61bf",
+      "blob": "fc9d7adb193eb883f4b140dfed994ca37b5f80ff",
       "destinations": ["examples/hello-world/README.md"],
       "disposition": "keep",
       "writer": "integrator",
@@ -1630,7 +1630,7 @@
     {
       "old": "examples/hello-world/package.json",
       "mode": "100644",
-      "blob": "ec3067a3a930e5e3ad97ca8e6002112d574965b2",
+      "blob": "a12d06b5c09d921a43f51663ee8c9c61ac7837fb",
       "destinations": ["examples/hello-world/package.json"],
       "disposition": "keep",
       "writer": "integrator",
@@ -6122,7 +6122,7 @@
     {
       "old": "package-lock.json",
       "mode": "100644",
-      "blob": "829d1d610b7a5f86480d709261824a3576e4283c",
+      "blob": "c1b9ea8949a425cbde8d6d3c169b9fcb00eb9b78",
       "destinations": ["package-lock.json"],
       "disposition": "keep",
       "writer": "integrator",
@@ -6134,7 +6134,7 @@
     {
       "old": "package.json",
       "mode": "100644",
-      "blob": "4cd1638a43fbd3a8c8d609b9ff06de879d7728da",
+      "blob": "74bf01352638668d36444d2441eb8801da806271",
       "destinations": ["package.json"],
       "disposition": "keep",
       "writer": "integrator",
@@ -6163,7 +6163,7 @@
     {
       "old": "packages/aws/README.md",
       "mode": "100644",
-      "blob": "3319b3258ec406e4c8e6508c92a759fec77b58ea",
+      "blob": "30794e472986f808dce37eee513152299bcae566",
       "destinations": ["packages/aws/README.md"],
       "disposition": "keep",
       "writer": "integrator",
@@ -6175,7 +6175,7 @@
     {
       "old": "packages/aws/package.json",
       "mode": "100644",
-      "blob": "0ebf7a093bf7e71a8fce348be9777c4095df254b",
+      "blob": "9497d9134504ab8dda73001a557c90028eaf4517",
       "destinations": ["packages/aws/package.json"],
       "disposition": "keep",
       "writer": "integrator",
@@ -8845,6 +8845,30 @@
       "mode": "100644",
       "blob": "7fb6f5cc7249d9f9b7542a2ea9821ae23e2f12a9",
       "destinations": ["sdk/rust/tests/consumer.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "sdk/rust/tests/git_consumers.py",
+      "mode": "100644",
+      "blob": "07ce7e6fc446fb833c2784e1afaa9fae9fae283d",
+      "destinations": ["sdk/rust/tests/git_consumers.py"],
+      "disposition": "keep",
+      "writer": "integrator",
+      "pack": null,
+      "typePrograms": [],
+      "suites": [],
+      "faultIds": []
+    },
+    {
+      "old": "sdk/rust/tests/git_consumers_test.py",
+      "mode": "100644",
+      "blob": "55c0bc74bd5df7d27b4b0b8a18105139f0414c51",
+      "destinations": ["sdk/rust/tests/git_consumers_test.py"],
       "disposition": "keep",
       "writer": "integrator",
       "pack": null,
@@ -15559,7 +15583,7 @@
     {
       "old": "test/cli/docs-command-surface.test.js",
       "mode": "100644",
-      "blob": "bd041cd381151f6d00e55b2b36fab7dcdff1c1f7",
+      "blob": "83434fae65b9e0c1059d19daad0b2ea468fc6d3f",
       "destinations": ["test/cli/docs-command-surface.test.js"],
       "disposition": "keep",
       "writer": "integrator",
@@ -16685,7 +16709,7 @@
     {
       "old": "test/helpers/macos-upgrade.js",
       "mode": "100644",
-      "blob": "7478f236e0759a636b1023a9f0590f029d2d6de5",
+      "blob": "8743cfb336f8fbea8b298def307a53198fd714df",
       "destinations": ["test/helpers/macos-upgrade.js"],
       "disposition": "keep",
       "writer": "integrator",
@@ -17087,7 +17111,7 @@
     {
       "old": "test/runtime/aws-provider-embedding.test.js",
       "mode": "100644",
-      "blob": "88d8534e0d87abd720bb71b3351dddc053cd32a5",
+      "blob": "cdfc5fe581ce554ef4f5d913a1af0fe50d7819bd",
       "destinations": ["test/packaging/bundle/aws-provider-embedding.test.js"],
       "disposition": "move",
       "writer": "integrator",
@@ -17099,7 +17123,7 @@
     {
       "old": "test/runtime/aws-provider-module.test.js",
       "mode": "100644",
-      "blob": "b9ffde5222efdf6cdd017860b561401ec3539a51",
+      "blob": "fc3409bf6e3189a6a29e2474c9e271fefc41b90b",
       "destinations": ["test/host/aws-provider-module.test.js"],
       "disposition": "move",
       "writer": "integrator",
@@ -17111,7 +17135,7 @@
     {
       "old": "test/runtime/aws-provider-seal.test.js",
       "mode": "100644",
-      "blob": "92d73317dc822392109ae883e52fc2934ce0e64e",
+      "blob": "011559d94078ec0f25f8c54701df28494d2dd0cd",
       "destinations": ["test/host/aws-provider-seal.test.js"],
       "disposition": "move",
       "writer": "integrator",
@@ -21311,7 +21335,7 @@
     {
       "old": "test/scripts/assert-preview-publish.test.js",
       "mode": "100644",
-      "blob": "46a87c334f28999282fea753776a00969776e7d1",
+      "blob": "9a3d985a9229168733b083b44d1d56c9b0592cff",
       "destinations": ["test/scripts/assert-preview-publish.test.js"],
       "disposition": "keep",
       "writer": "integrator",
@@ -21737,7 +21761,7 @@
     {
       "old": "test/scripts/macos-upgrade-preflight.test.js",
       "mode": "100644",
-      "blob": "6e9e4f7abadb0914a3f9a711a16ddbfa44c688c8",
+      "blob": "e80f8ca235b621a10db708c378c9a3cd92abd990",
       "destinations": ["test/scripts/macos-upgrade-preflight.test.js"],
       "disposition": "keep",
       "writer": "integrator",
@@ -21873,7 +21897,7 @@
     {
       "old": "test/scripts/publish-preview-release.test.js",
       "mode": "100644",
-      "blob": "cffe08607a074b7de8a8b33ea83a1298dd3a6a95",
+      "blob": "dba384b81e9cab95e02dbea95540ee8486ad9489",
       "destinations": ["test/scripts/publish-preview-release.test.js"],
       "disposition": "keep",
       "writer": "integrator",
