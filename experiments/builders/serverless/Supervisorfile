@@ -1,0 +1,15 @@
+# Trusted CodeBuild supervisor with one embedded worker. Build only a context
+# staged by codebuild_image.py. Package versions float: approve the pushed digest.
+ARG BASE
+FROM ${BASE}
+ARG BASE
+RUN case "$BASE" in ubuntu@sha256:*) ;; *) echo 'pin the Ubuntu 24.04 base by digest' >&2; exit 1 ;; esac
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates docker.io python3 && \
+    (command -v docker || apt-get install -y --no-install-recommends docker-cli) && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -f docker && useradd --uid 10001 --user-group --no-create-home \
+      --home-dir /nonexistent --shell /usr/sbin/nologin wharfie
+COPY wharfie /opt/wharfie
+# The nested engine needs a real filesystem under overlay2, not another overlay.
+VOLUME /var/lib/docker

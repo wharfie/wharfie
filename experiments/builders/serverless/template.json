@@ -153,8 +153,26 @@
                   "Sid": "ReadInputs",
                   "Effect": "Allow",
                   "Action": "s3:GetObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:aws:s3:::${Bucket}/*/input"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:s3:::${Bucket}/*/cancel"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "CreateResult",
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
                   "Resource": {
-                    "Fn::Sub": "arn:aws:s3:::${Bucket}/*/input"
+                    "Fn::Sub": "arn:aws:s3:::${Bucket}/*/result"
+                  },
+                  "Condition": {
+                    "Null": {
+                      "s3:if-none-match": "false"
+                    }
                   }
                 },
                 {

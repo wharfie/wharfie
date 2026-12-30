@@ -48,14 +48,15 @@ alone proves nothing. The prototype has no automatic orphan collector.
   Linux supervisor, and a pinned capability greeting on each SSH connection.
   The supervisor reconciles known full container IDs on restart. A lost
   creation or removal reply still needs operator reconciliation.
-- `serverless/reservations.py` uses a fake submission port. A single private
-  controller commits the rounded maximum compute charge and dispatch ID
-  before calling it. An ambiguous response retains the slot even past token
+- The [CodeBuild controller](serverless/README.md) uses
+  `serverless/reservations.py` to commit the rounded maximum compute charge
+  and dispatch ID on a single private controller before staging. An
+  ambiguous response retains the slot even past token
   expiry. Bind an independently verified build ID before marking it stopped;
   the compute allowance never refunds cancellations. Storage, logs and
   network charges are excluded. This is not an account-wide billing limit.
-  CodeBuild remains blocked on independent stop evidence, a durable lookup
-  after token expiry, service-role separation and verified cleanup.
+  Provider-free tests cannot establish live launch recovery, independent
+  stop evidence, service-role separation or verified cleanup.
 
 Run `python3 -B experiments/builders/worker_test.py` on a CI runner for the
 provider-free fault cases. The Docker proof drops requests and replies on
