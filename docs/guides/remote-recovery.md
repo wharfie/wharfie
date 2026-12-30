@@ -5,10 +5,10 @@ the service does not replace that authority automatically. Use the packaged
 application's remote coordinator commands to inspect it and explicitly authorize
 replacement, then reconverge the deployment.
 
-v0.0.19 includes [recovery during a pending drain](#recover-a-source-killed-during-a-pending-drain)
-and [deployment rollback](#roll-back-a-settled-deployment). Its
-[hosted checks](recipient-preview.md#release-evidence) did not exercise live
-AWS or Hetzner deployments.
+v0.0.19 and later include [recovery during a pending drain](#recover-a-source-killed-during-a-pending-drain)
+and [deployment rollback](#roll-back-a-settled-deployment). The
+[hosted checks](recipient-preview.md#release-evidence) for v0.0.19 and v0.0.20
+did not exercise live AWS or Hetzner deployments.
 
 If `deployment recover` finds the selected service `starting` after takeover,
 it waits up to 60 seconds for the resident to prove readiness. A process that

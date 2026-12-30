@@ -6,12 +6,12 @@ Node. You don't need a cloud account.
 
 ## 1. Run the starter
 
-Copy the starter out of the v0.0.19 checkout. Its `package.json` pins
-`@wharfie/wharfie@0.0.19` from npm's `preview` channel. Start in an empty
+Copy the starter out of the v0.0.20 checkout. Its `package.json` pins
+`@wharfie/wharfie@0.0.20` from npm's `preview` channel. Start in an empty
 directory and run `npm install` in the copy:
 
 ```sh
-git clone --depth 1 --branch v0.0.19 https://github.com/wharfie/wharfie.git
+git clone --depth 1 --branch v0.0.20 https://github.com/wharfie/wharfie.git
 cp -R wharfie/examples/hello-world ./hello-world
 cd hello-world
 npm install

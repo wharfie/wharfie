@@ -1,23 +1,23 @@
 # Installation
 
-Wharfie **v0.0.19** is published for evaluation on npm's `preview` channel and
-as a [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.19).
+Wharfie **v0.0.20** is published for evaluation on npm's `preview` channel and
+as a [GitHub prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.20).
 It is experimental and not ready for production use. Start with the
 [quickstart](quickstart.md) or install the exact Node-hosted builder in your
 own npm project:
 
 ```bash
-npm install --save-dev @wharfie/wharfie@0.0.19 --save-exact
+npm install --save-dev @wharfie/wharfie@0.0.20 --save-exact
 ./node_modules/.bin/wharfie --help
 ```
 
-The READMEs bundled with v0.0.19 still show v0.0.17 examples. Use the
-v0.0.19 command above or, for AWS, install the [matching pair](#aws-deployment-companion).
-Rebuild existing executables to get the [operator read fix](https://github.com/wharfie/wharfie/issues/183).
+The READMEs bundled with v0.0.20 still show v0.0.19 examples. Use the
+v0.0.20 command above or, for AWS, install the [matching pair](#aws-deployment-companion).
+Rebuild v0.0.17 and older executables to get the [operator read fix](https://github.com/wharfie/wharfie/issues/183).
 
-Use a fresh data root or new deployment. v0.0.19 had
+Use a fresh data root or new deployment. v0.0.20 had
 [hosted checks only](recipient-preview.md#release-evidence):
-no in-place upgrade from v0.0.17, live AWS or Hetzner checks, or operational soak.
+no in-place upgrade from v0.0.19, live AWS or Hetzner checks, or operational soak.
 
 Use `@wharfie/wharfie@preview` when you deliberately want the current preview
 channel instead of a pinned version. The channel moves only after matching
@@ -26,8 +26,8 @@ promotion. Preview publication does not move npm's `latest` tag.
 
 The exact preview package and provider-free Linux x64 glibc standalone builder
 binary release contract is documented in
-[Preview releases](./preview-release.md). v0.0.19 records source commit
-`f1c396428850b2c00190f431dba2e8acb0d7d942`; later changes on `master` are not
+[Preview releases](./preview-release.md). v0.0.20 records source commit
+`84bd9bc39e03fbf713055a4a59081c3283abb229`; later changes on `master` are not
 part of those published bytes.
 For development against current source instead:
 
@@ -79,12 +79,12 @@ operations use the one version-matched `@wharfie/aws` companion. A source
 checkout receives it through `npm ci`; a clean consumer installs the matching
 companion tarball next to core. The default preview publishes core on npm and
 attaches the checksummed companion to the matching GitHub prerelease; it does
-not publish the companion to npm. For v0.0.19, download and verify
-[wharfie-aws-0.0.19.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.19/wharfie-aws-0.0.19.tgz)
+not publish the companion to npm. For v0.0.20, download and verify
+[wharfie-aws-0.0.20.tgz](https://github.com/wharfie/wharfie/releases/download/v0.0.20/wharfie-aws-0.0.20.tgz)
 using that release's manifest and checksums, then install the exact pair:
 
 ```bash
-npm install --save-dev @wharfie/wharfie@0.0.19 /absolute/handoff/wharfie-aws-0.0.19.tgz --save-exact
+npm install --save-dev @wharfie/wharfie@0.0.20 /absolute/handoff/wharfie-aws-0.0.20.tgz --save-exact
 ```
 
 For a future [paired npm release](preview-release.md#opt-in-one-future-tag-to-paired-npm-publication),
@@ -120,7 +120,7 @@ exercises both clean installs, keeps the canonical core install within its
 dependency and 85 MiB limits, and runs a provider-enabled SEA after hiding its
 source install and clearing `PATH`.
 
-With v0.0.19, `wharfie app package --self-deployable`
+With v0.0.20, `wharfie app package --self-deployable`
 creates an application SEA with [deployment preview and apply](cli-reference.md#try-the-experimental-deployment-lifecycle)
 and the commands below, including
 [managed drain](graceful-updates.md) and

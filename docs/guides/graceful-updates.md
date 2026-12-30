@@ -1,7 +1,8 @@
 # Upgrade an installed service under load
 
-v0.0.19 includes `--drain`. v0.0.17 can't drain and an in-place upgrade
-from it is unverified. Start with a fresh data root or new deployment.
+v0.0.19 and later include `--drain`. v0.0.17 can't drain. In-place upgrades
+from v0.0.17 or v0.0.19 are unverified. Start with a fresh data root or new
+deployment.
 
 Use two packaged releases of the same app, both built with managed drain
 support. Keep both executables. On the Linux systemd user host use the same

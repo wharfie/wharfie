@@ -1,10 +1,10 @@
 # Preview releases
 
-The published [v0.0.19 preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.19)
+The published [v0.0.20 preview](https://github.com/wharfie/wharfie/releases/tag/v0.0.20)
 is available on npm's `preview` channel. Its manifest records source commit
-[`f1c396428850b2c00190f431dba2e8acb0d7d942`](https://github.com/wharfie/wharfie/commit/f1c396428850b2c00190f431dba2e8acb0d7d942).
+[`84bd9bc39e03fbf713055a4a59081c3283abb229`](https://github.com/wharfie/wharfie/commit/84bd9bc39e03fbf713055a4a59081c3283abb229).
 Use the [recipient handoff](recipient-preview.md) to build, share, keep work
-running on Linux, reconnect, and clean up with that exact release. v0.0.19
+running on Linux, reconnect, and clean up with that exact release. v0.0.20
 includes the [fix for operator reads during writes](https://github.com/wharfie/wharfie/issues/183).
 The [v0.0.18 tag](../../ROADMAP.md#release-state) was never published.
 
@@ -17,7 +17,7 @@ not Wharfie CLI release downloads.
 Install the exact Node-hosted preview version with:
 
 ```bash
-npm install --save-dev @wharfie/wharfie@0.0.19 --save-exact
+npm install --save-dev @wharfie/wharfie@0.0.20 --save-exact
 ./node_modules/.bin/wharfie --help
 ```
 
@@ -25,28 +25,28 @@ Use `@wharfie/wharfie@preview` to follow the moving evaluation channel instead.
 Do not omit a version or channel: preview publication does not move `latest`.
 For a Node-free Linux x64 glibc installation, download the versioned binary, its
 artifact record, `preview-release.json`, and `SHA256SUMS` from the matching
-[v0.0.19 prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.19).
+[v0.0.20 prerelease](https://github.com/wharfie/wharfie/releases/tag/v0.0.20).
 Verify the checksums before running the binary:
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS
-chmod +x wharfie-v0.0.19-linux-x64
-./wharfie-v0.0.19-linux-x64 --version
+chmod +x wharfie-v0.0.20-linux-x64
+./wharfie-v0.0.20-linux-x64 --version
 ```
 
-Expect version `0.0.19`. The recipient of a generated application likewise needs
+Expect version `0.0.20`. The recipient of a generated application likewise needs
 no separate Node installation, while the Node-hosted author/build recipe uses
 Node 24.13.1 and npm 11.12.0.
 
-**v0.0.19 had hosted checks only.** No live AWS or Hetzner checks, operational
-soak or in-place upgrade from v0.0.17. Use a fresh data root or new deployment.
+**v0.0.20 had hosted checks only.** No live AWS or Hetzner checks, operational
+soak or in-place upgrade from v0.0.19. Use a fresh data root or new deployment.
 See the [versioned evidence](recipient-preview.md#release-evidence).
 
 GitHub also records build-provenance attestations for every release asset.
 With a current GitHub CLI, verify a downloaded asset against this repository:
 
 ```bash
-gh attestation verify wharfie-v0.0.19-linux-x64 \
+gh attestation verify wharfie-v0.0.20-linux-x64 \
   --repo wharfie/wharfie
 ```
 
@@ -59,7 +59,7 @@ sizes, and SHA-256 digests.
 Every release also carries a checksummed and attested
 `wharfie-aws-<version>.tgz` companion. Its exact package name, version, npm
 integrity, npm shasum, size, and SHA-256 are recorded in
-`preview-release.json`. By default, including for v0.0.19, this is a
+`preview-release.json`. By default, including for v0.0.20, this is a
 GitHub-release handoff. A
 provider-enabled evaluator must download and checksum the matching companion
 tarball, then install that exact local tarball alongside the matching core
@@ -103,7 +103,7 @@ For example, after downloading the matching companion asset and
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS
-npm install --save-dev @wharfie/wharfie@0.0.19 ./wharfie-aws-0.0.19.tgz --save-exact
+npm install --save-dev @wharfie/wharfie@0.0.20 ./wharfie-aws-0.0.20.tgz --save-exact
 ```
 
 `--ignore-missing` verifies the subset downloaded into the current directory;
@@ -291,7 +291,7 @@ the full source commit recorded in its release manifest:
 
 ```bash
 gh workflow run recover-preview-release.yml --repo wharfie/wharfie \
-  --ref master -f tag=v0.0.19 -f source_commit=f1c396428850b2c00190f431dba2e8acb0d7d942
+  --ref master -f tag=v0.0.20 -f source_commit=84bd9bc39e03fbf713055a4a59081c3283abb229
 ```
 
 The recovery workflow checks out the exact dispatch commit. A job with draft

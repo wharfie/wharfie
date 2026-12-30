@@ -1,7 +1,7 @@
 # Recover a packaged app after losing its machine
 
-v0.0.19 includes `backup` and `restore`. The executable already running
-your app must include them: a newer build can't export its data.
+v0.0.19 and later include `backup` and `restore`. The executable already
+running your app must include them: a newer build can't export its data.
 
 Make a **cold backup while the machine is healthy**. Recovery needs three
 things kept off that machine: the checkpoint file, the trusted manifest digest

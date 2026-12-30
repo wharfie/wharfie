@@ -6,7 +6,7 @@ names the programs that each host must install. `wharfie app prepare-inputs`
 turns the list into an ordinary v4 app for `wharfie app package`, without a
 custom staging script.
 
-This command is in the [v0.0.19 preview](installation.md). Apps
+This command is in the [v0.0.20 preview](installation.md). Apps
 without `wharfie.inputs.json` package exactly as before.
 
 ## Declare the inputs

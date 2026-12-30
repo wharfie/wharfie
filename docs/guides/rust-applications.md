@@ -4,7 +4,7 @@ The Rust SDK in [`sdk/rust`](../../sdk/rust) turns one ordinary program into a
 Wharfie application. The program is the CLI, it maps CLI arguments to workflow
 input, and it runs the workflow's activities. You write no JavaScript.
 
-Cargo fetches the SDK from the `v0.0.19` Git tag, so your project doesn't need
+Cargo fetches the SDK from the `v0.0.20` Git tag, so your project doesn't need
 a checkout of Wharfie. The crates aren't on crates.io.
 Build on the target platform: macOS on Apple silicon or glibc Linux on x64
 or arm64. CI uses Rust 1.100.1.
@@ -35,12 +35,12 @@ the same Git tag and add Serde for your own types:
 ```toml
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
-wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19" }
+wharfie-app = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.20" }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.20" }
 ```
 
-This guide can be ahead of the tag. To try a feature **not in v0.0.19**,
-replace `tag = "v0.0.19"` on both lines with `rev = "FULL_COMMIT_SHA"`,
+This guide can be ahead of the tag. To try a feature **not in v0.0.20**,
+replace `tag = "v0.0.20"` on both lines with `rev = "FULL_COMMIT_SHA"`,
 using the same commit containing the feature for both crates.
 
 To change the SDK itself, use a local checkout and replace just the two
@@ -590,7 +590,7 @@ impl From<ActivityError> for Error {
 ```
 
 Add structured data with `error.details.insert("limit".into(), 3.into())`.
-**Not in v0.0.19:** `details` is a `Box<Map<String, Value>>` instead of a plain
+Since v0.0.20, `details` is a `Box<Map<String, Value>>` instead of a plain
 `Map`. Inserting, reading and the JSON that the host receives are unchanged. If
 you assign a whole map, write `error.details = map.into()`. If you take it out,
 write `*error.details`. The box keeps the error under 128 bytes. With v0.0.19,
@@ -634,9 +634,9 @@ empty one. A mapper's stdin isn't, so don't read it there.
 
 ### Check that a result fits
 
-**Not in v0.0.19.** A result that is too large ends the attempt as
-`protocol-failed` after the work is done. `ctx.result_fits(&result)` tells you
-first, so that you can return less:
+A result that is too large ends the attempt as `protocol-failed` after the work
+is done. Since v0.0.20, `ctx.result_fits(&result)` tells you first, so that you
+can return less:
 
 ```rust
 fn list(mut rows: Vec<String>, ctx: &Context) -> Result<Vec<String>, ActivityError> {
@@ -812,7 +812,7 @@ in `Cargo.toml`. Keep both crates on the same tag or local checkout.
 For the tagged example above, the resident line becomes:
 
 ```toml
-wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.19", features = ["mcp"] }
+wharfie-resident = { git = "https://github.com/wharfie/wharfie.git", tag = "v0.0.20", features = ["mcp"] }
 ```
 
 Add an `mcp.tools` object to your embedded manifest. Each tool selects one
@@ -889,6 +889,9 @@ versions, including `2025-03-26` (which requires batch support), it offers
 `2025-11-25`.
 
 ### Measure calls locally
+
+**Not in v0.0.20.** To try this, [pin both crates to a newer commit](#write-the-program)
+or use a local checkout.
 
 Set `WHARFIE_USAGE=1` in the server environment to collect
 [local usage aggregates](rust-operations.md#inspect-local-mcp-usage).
