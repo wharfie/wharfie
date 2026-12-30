@@ -1,0 +1,406 @@
+"""Preview, create, inspect and remove one disposable CodeBuild proof. Never launches a build."""
+
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+
+from dispatch import decode, encode, private, regular, require, sha
+from serverless.reservations import Reservations
+
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+TEMPLATE = Path(__file__).resolve().parent / 'serverless/template.json'
+TAG = 'wharfie:setup'
+MAX_PAGES = 200
+# AWS rejects a signed request long before this. An unanswered create that is
+# still invisible after an hour can no longer be admitted.
+ADMISSION_SECONDS = 3600
+# ROADMAP.md#not-now: a reviewed commit must name both records (repository paths)
+# before any provider call is possible. There is deliberately no flag or variable.
+GATE = dict(two_provider_proof=None, capability_decision=None)
+BLOCKERS = [
+    'passing two-provider proof and explicit capability decision (ROADMAP.md#not-now)',
+    'reviewed supervisor image with /opt/wharfie/codebuild-supervisor and the embedded worker image',
+    'live proof that the nested worker cannot reach the role or network',
+    'a bounded result channel: the role can only read inputs',
+    'a live submission port with independent stop and private inventory evidence',
+]
+
+
+class ProviderError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(f'{code}: {message}')
+        self.code, self.message = code, message
+
+
+def gate():
+    records = [GATE['two_provider_proof'], GATE['capability_decision']]
+    require(all(type(r) is str and (REPOSITORY / r).is_file() for r in records)
+            and records[0] != records[1],
+            'live operations are disabled by ROADMAP.md#not-now: need the passing '
+            'two-provider proof and an explicit capability decision')
+
+
+class Aws:
+    """The operator's AWS CLI v2 with one profile and region, a single attempt and no paging."""
+
+    def __init__(self, profile, region):
+        gate()
+        require(profile and re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}', profile),
+                'name an AWS profile explicitly')
+        self.options = ['--profile', profile, '--region', region, '--output', 'json',
+                        '--no-paginate', '--no-cli-pager', '--no-cli-auto-prompt',
+                        '--cli-connect-timeout', '10', '--cli-read-timeout', '30']
+        # No ambient credentials, endpoint, region or retry policy.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('AWS_')}
+        self.env.update(AWS_MAX_ATTEMPTS='1', AWS_IGNORE_CONFIGURED_ENDPOINT_URLS='true')
+
+    def __call__(self, service, operation, **params):
+        command = ['aws', service, operation, *self.options]
+        if params:
+            command += ['--cli-input-json', encode(params).decode()]
+        reply = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=60, env=self.env)
+        if reply.returncode:
+            error = re.search(r'An error occurred \(([^)]+)\) when calling the \w+ operation'
+                              r'(?: \([^)]*\))?: ([^\n]*)', reply.stderr)
+            raise ProviderError(*(error.groups() if error else
+                                  ('Unknown', 'provider result unverified; run inventory')))
+        return decode(reply.stdout.strip() or '{}')
+
+
+def configured(root):
+    """Use the submission controller's own files, so both sides name the same project."""
+    private(root)
+    profile = decode(regular(root / 'serverless.json', 8192))
+    config = decode(regular(root / 'codebuild.json', 8192))
+    seconds = profile['max_seconds']
+    require(set(config) - {'seed'} == {'project', 'supervisor', 'bucket', 'slots', 'allowance',
+                                       'quantum', 'minimum'}
+            and re.fullmatch('wharfie-[a-z0-9][a-z0-9-]{0,30}', config['project'])
+            and re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', config['bucket'])
+            and re.fullmatch('[0-9a-f]{64}', config['supervisor'])
+            and re.fullmatch('[0-9a-f]{64}', profile['image'])
+            and type(config['slots']) is int and 1 <= config['slots'] <= 2
+            and type(seconds) is int and 300 <= seconds <= 900 and seconds % 60 == 0,
+            'need a wharfie- project, pinned images, 1-2 slots and whole 5-15 minutes')
+    limits = Reservations(':memory:', profile['destination'], config['slots'], config['allowance'],
+                          config['quantum'], config['minimum'], profile['micros_per_second'])
+    with closing(limits.db):
+        charge = limits.charge(seconds)
+    account, region = profile['destination'].split('/')
+    require(not region.startswith(('cn-', 'us-gov-', 'us-iso')), 'unsupported AWS partition')
+    return dict(kind='wharfie.builder.codebuild-setup.v1', destination=profile['destination'],
+                project=config['project'], role=config['project'] + '-supervisor',
+                bucket=config['bucket'], worker=profile['image'],
+                supervisor=f"{account}.dkr.ecr.{region}.amazonaws.com/"
+                           f"wharfie-supervisor@sha256:{config['supervisor']}",
+                maxBuildMicros=charge, submissionAllowanceMicros=config['allowance'],
+                parameters=dict(ProjectName=config['project'], BucketName=config['bucket'],
+                                SupervisorDigest=config['supervisor'],
+                                MaxBuilds=str(config['slots']), TimeoutMinutes=str(seconds // 60)),
+                template=decode(regular(TEMPLATE, 51200)))
+
+
+class Setup:
+    """One recorded stack. Only its exact ID is ever deleted; names alone prove nothing."""
+
+    def __init__(self, root, port=None):
+        self.root, self.port = root, port
+        self.plan = configured(root)
+        self.digest = sha(encode(self.plan))
+        self.account, self.region = self.plan['destination'].split('/')
+        if port is None:
+            return
+        self.db = sqlite3.connect(root / 'provision.sqlite')
+        self.db.row_factory = sqlite3.Row
+        with self.db:
+            self.db.execute('''CREATE TABLE IF NOT EXISTS setups (
+                project TEXT PRIMARY KEY, plan TEXT NOT NULL, digest TEXT NOT NULL,
+                token TEXT UNIQUE NOT NULL, created REAL NOT NULL, stack TEXT UNIQUE,
+                state TEXT NOT NULL, builds TEXT NOT NULL)''')
+
+    def preview(self):
+        plan = {k: v for k, v in self.plan.items() if k != 'template'}
+        return dict(plan, digest=self.digest, live=False, launches=0, idleFleet=0,
+                    template=dict(path=str(TEMPLATE.relative_to(REPOSITORY)),
+                                  sha256=sha(encode(self.plan['template']))),
+                    resources=[r['Type'] for r in self.plan['template']['Resources'].values()],
+                    compute='on-demand BUILD_GENERAL1_MEDIUM; privileged supervisor for nested Docker',
+                    retention='inputs expire after one day; S3 removes them asynchronously',
+                    excludedCosts=['storage', 'transfer', 'requests', 'image registry'],
+                    blockers=BLOCKERS)
+
+    def record(self):
+        row = self.db.execute('SELECT * FROM setups WHERE project=?',
+                              (self.plan['project'],)).fetchone()
+        if not row:
+            return None
+        plan = decode(row['plan'])
+        require(sha(row['plan'].encode()) == row['digest']
+                and plan['destination'] == self.plan['destination'], 'record is for another destination')
+        # Later configuration or template edits must not redirect inventory or teardown.
+        self.plan, self.digest = plan, row['digest']
+        return dict(row)
+
+    def identity(self):
+        caller = self.port('sts', 'get-caller-identity')
+        require(caller['Account'] == self.account and caller['Arn'].startswith('arn:aws:'),
+                'wrong AWS account or partition')
+
+    def describe(self, name):
+        try:
+            stacks = self.port('cloudformation', 'describe-stacks', StackName=name)['Stacks']
+        except ProviderError as error:
+            if (error.code == 'ValidationError'
+                    and f'Stack with id {name} does not exist' in error.message):
+                return None
+            raise
+        require(len(stacks) == 1, 'ambiguous stack')
+        return stacks[0]
+
+    def bind(self, token, stack):
+        prefix = f"arn:aws:cloudformation:{self.region}:{self.account}:stack/{self.plan['project']}/"
+        require(isinstance(stack, str) and stack.startswith(prefix)
+                and re.fullmatch('[0-9a-f-]{36}', stack[len(prefix):]), 'unexpected stack identity')
+        with self.db:
+            require(self.db.execute('''UPDATE setups SET stack=? WHERE token=?
+                                       AND (stack IS NULL OR stack=?)''',
+                                    (stack, token, stack)).rowcount == 1, 'another stack is recorded')
+
+    def stack(self):
+        """Read the recorded stack, or adopt one by this setup's random token after a lost reply."""
+        row = self.record()
+        found = self.describe(row['stack'] or self.plan['project'])
+        if found:
+            tags = {t['Key']: t['Value'] for t in found.get('Tags', [])}
+            require(row['stack'] or tags.get(TAG) == row['token'], 'stack is not owned by this setup')
+            self.bind(row['token'], found['StackId'])
+        return found
+
+    def optional(self, absent, service, operation, **params):
+        try:
+            return self.port(service, operation, **params)
+        except ProviderError as error:
+            if error.code == absent:
+                return None
+            raise
+
+    def resources(self):
+        """Read each service directly; CloudFormation's own account is not cleanup evidence."""
+        name = self.plan['project']
+        reply = self.port('codebuild', 'batch-get-projects', names=[name])
+        projects = reply.get('projects', [])
+        require([p['name'] for p in projects] + reply.get('projectsNotFound', []) == [name],
+                'ambiguous project inventory')
+        return dict(project=projects[0] if projects else None,
+                    role=self.optional('NoSuchEntity', 'iam', 'get-role', RoleName=self.plan['role']),
+                    bucket=self.optional('404', 's3api', 'head-bucket', Bucket=self.plan['bucket'],
+                                         ExpectedBucketOwner=self.account))
+
+    def builds(self):
+        """Read every page account-wide: builds can outlive their deleted project."""
+        found, seen, args = {}, set(), {}
+        for _ in range(MAX_PAGES):
+            page = self.port('codebuild', 'list-builds', **args)
+            ids = [i for i in page['ids'] if i.startswith(self.plan['project'] + ':')]
+            if ids:
+                reply = self.port('codebuild', 'batch-get-builds', ids=ids)
+                require(not reply.get('buildsNotFound')
+                        and sorted(b['id'] for b in reply['builds']) == sorted(ids),
+                        'partial build inventory')
+                found.update((b['id'], b['buildComplete'] is True) for b in reply['builds'])
+            token = page.get('nextToken')
+            if not token:
+                return found
+            require(token not in seen, 'incomplete build inventory')
+            seen.add(token)
+            args = dict(nextToken=token)
+        raise ValueError('incomplete build inventory')
+
+    def stored(self):
+        args = dict(Bucket=self.plan['bucket'], ExpectedBucketOwner=self.account)
+        objects = self.port('s3api', 'list-object-versions', **args)
+        uploads = self.port('s3api', 'list-multipart-uploads', **args)
+        kinds = dict(objects=(objects, ('Versions', 'DeleteMarkers', 'IsTruncated')),
+                     uploads=(uploads, ('Uploads', 'IsTruncated')))
+        return [kind for kind, (page, keys) in kinds.items() if any(page.get(k) for k in keys)]
+
+    def unsettled(self):
+        """Recovery needs the project to exist, so look for reservations it still holds."""
+        path = self.root / 'codebuild.sqlite'
+        if not os.path.lexists(path):
+            return []
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+            return [r[0] for r in db.execute(
+                "SELECT submission FROM jobs WHERE status NOT IN ('stopped','expired')")]
+
+    def conforms(self, project):
+        env = project.get('environment', {})
+        logs = project.get('logsConfig', {})
+        limits = self.plan['parameters']
+        properties = self.plan['template']['Resources']['Project']['Properties']
+        observed = [project.get('serviceRole'), project.get('timeoutInMinutes'),
+                    project.get('queuedTimeoutInMinutes'), project.get('concurrentBuildLimit'),
+                    env.get('image'), env.get('type'), env.get('computeType'),
+                    env.get('imagePullCredentialsType'), env.get('privilegedMode'),
+                    project.get('source', {}).get('type'), project.get('source', {}).get('buildspec'),
+                    project.get('artifacts', {}).get('type'),
+                    logs.get('cloudWatchLogs', {}).get('status'), logs.get('s3Logs', {}).get('status')]
+        return (observed == [f"arn:aws:iam::{self.account}:role/{self.plan['role']}",
+                             int(limits['TimeoutMinutes']), 5, int(limits['MaxBuilds']),
+                             self.plan['supervisor'], 'LINUX_CONTAINER', 'BUILD_GENERAL1_MEDIUM',
+                             'SERVICE_ROLE', True, 'NO_SOURCE', properties['Source']['BuildSpec'],
+                             'NO_ARTIFACTS', 'DISABLED', 'DISABLED']
+                and not any((env.get('fleet'), env.get('environmentVariables'), project.get('webhook'),
+                             project.get('vpcConfig', {}).get('vpcId'), project.get('autoRetryLimit'),
+                             project.get('secondarySources'), project.get('secondaryArtifacts'))))
+
+    def problems(self, stack, live):
+        found = [name + ' is absent' for name, value in live.items() if value is None]
+        if not stack or stack['StackStatus'] != 'CREATE_COMPLETE':
+            found.append('stack is not complete')
+        elif ('LastUpdatedTime' in stack or self.plan['parameters'] != {
+                p['ParameterKey']: p['ParameterValue'] for p in stack.get('Parameters', [])}):
+            found.append('stack was changed')
+        if live['project'] is not None and not self.conforms(live['project']):
+            found.append('project configuration differs')
+        if live['role'] is not None:
+            role = dict(RoleName=self.plan['role'])
+            inline = self.port('iam', 'list-role-policies', **role)
+            attached = self.port('iam', 'list-attached-role-policies', **role)
+            if (inline['PolicyNames'] != ['supervisor'] or attached['AttachedPolicies']
+                    or inline.get('IsTruncated') or attached.get('IsTruncated')):
+                found.append('role policies differ')
+        return found
+
+    def inventory(self):
+        require(self.record(), 'no setup is recorded for this project')
+        self.identity()
+        stack = self.stack()
+        live = self.resources()
+        builds = self.builds()
+        problems = self.problems(stack, live)
+        stored = self.stored() if live['bucket'] is not None else []
+        row = self.record()
+        return dict(kind='wharfie.builder.codebuild-inventory.v1', project=self.plan['project'],
+                    destination=self.plan['destination'], digest=self.digest, state=row['state'],
+                    ready=row['state'] == 'requested' and not problems, problems=problems,
+                    stack=row['stack'], stackStatus=stack['StackStatus'] if stack else 'not visible',
+                    resources={k: 'absent' if v is None else 'present' for k, v in live.items()},
+                    stored=stored, activeBuilds=sorted(k for k, done in builds.items() if not done),
+                    recordedBuilds=decode(row['builds']))
+
+    def setup(self, approved):
+        """Request the stack at most once. Every replay is an inventory."""
+        row = self.record()
+        require(approved == self.digest, 'approve the exact digest from preview')
+        require(row is None or row['state'] == 'requested', 'retired project; choose a new name')
+        self.identity()
+        if row is None:
+            name = self.plan['project']
+            require(self.describe(name) is None
+                    and all(v is None for v in self.resources().values()),
+                    'a stack or resource name is already in use; nothing was created')
+            image = 'sha256:' + self.plan['parameters']['SupervisorDigest']
+            images = self.port('ecr', 'describe-images', registryId=self.account,
+                               repositoryName='wharfie-supervisor', imageIds=[dict(imageDigest=image)])
+            require([i['imageDigest'] for i in images['imageDetails']] == [image],
+                    'supervisor image is missing')
+            token = uuid.uuid4().hex
+            with self.db:
+                self.db.execute("INSERT INTO setups VALUES(?,?,?,?,?,NULL,'requested','[]')",
+                                (name, encode(self.plan).decode(), self.digest, token, time.time()))
+            reply = self.port('cloudformation', 'create-stack', StackName=name,
+                              TemplateBody=encode(self.plan['template']).decode(),
+                              Parameters=[dict(ParameterKey=k, ParameterValue=v)
+                                          for k, v in self.plan['parameters'].items()],
+                              Capabilities=['CAPABILITY_NAMED_IAM'], OnFailure='DO_NOTHING',
+                              TimeoutInMinutes=15, ClientRequestToken=token,
+                              Tags=[dict(Key=TAG, Value=token)])
+            self.bind(token, reply['StackId'])
+        return self.inventory()
+
+    def teardown(self, approved, *, retain_unsettled=False):
+        """Delete one idle, empty stack by ID. Close only on separate evidence of absence."""
+        row = self.record()
+        require(row, 'no setup is recorded for this project')
+        require(approved == self.digest, 'approve the recorded digest from inventory')
+        if row['state'] == 'closed':
+            return self.inventory()
+        self.identity()
+        stack = self.stack()
+        status = stack['StackStatus'] if stack else None
+        if status not in (None, 'DELETE_IN_PROGRESS', 'DELETE_COMPLETE'):
+            require(not status.endswith('_IN_PROGRESS'), 'stack is still changing; run inventory')
+            require(retain_unsettled or not self.unsettled(),
+                    'reservations are unsettled; recover them while the project exists')
+            builds = self.builds()
+            require(all(builds.values()), 'builds are still active; stop them by submission')
+            require(self.resources()['bucket'] is None or not self.stored(),
+                    'private inputs or uploads remain; remove them or wait for expiry')
+            known = sorted(set(decode(row['builds'])) | set(builds))
+            with self.db:
+                self.db.execute("UPDATE setups SET state='deleting', builds=? WHERE token=?",
+                                (encode(known).decode(), row['token']))
+            self.port('cloudformation', 'delete-stack', StackName=stack['StackId'])
+        if self.gone():
+            with self.db:
+                self.db.execute("UPDATE setups SET state='closed' WHERE token=?", (row['token'],))
+        return self.inventory()
+
+    def gone(self):
+        row, stack = self.record(), self.stack()
+        if stack is None:
+            # A stack once seen must be seen deleted. One never seen needs its
+            # create request to be past any possible admission.
+            if row['stack'] or time.time() - row['created'] < ADMISSION_SECONDS:
+                return False
+        elif stack['StackStatus'] != 'DELETE_COMPLETE':
+            return False
+        # With the project absent nothing new can start; then look for late builds.
+        if any(v is not None for v in self.resources().values()):
+            return False
+        builds = self.builds()
+        return all(builds.values()) and set(decode(row['builds'])) <= set(builds)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('op', choices=('preview', 'setup', 'inventory', 'teardown'))
+    parser.add_argument('--profile', help='AWS CLI profile; required for live operations')
+    parser.add_argument('--approve', metavar='DIGEST', help='exact digest for setup or teardown')
+    parser.add_argument('--retain-unsettled', action='store_true',
+                        help='teardown: accept that unsettled reservations can never be recovered')
+    args = parser.parse_args()
+    root = Path.home() / '.wharfie-builder'
+    if args.op == 'preview':
+        print(json.dumps(Setup(root).preview(), indent=2))
+        return 0
+    gate()
+    tool = Setup(root, Aws(args.profile, Setup(root).region))
+    if args.op == 'setup':
+        result = tool.setup(args.approve)
+    elif args.op == 'teardown':
+        result = tool.teardown(args.approve, retain_unsettled=args.retain_unsettled)
+    else:
+        result = tool.inventory()
+    print(json.dumps(result, indent=2))
+    done = result['state'] == 'closed' or (args.op != 'teardown' and result['ready'])
+    return 0 if done else 3
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        sys.exit(f'refused or unresolved: {str(exc)[:480]}')
