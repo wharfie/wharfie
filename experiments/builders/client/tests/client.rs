@@ -669,3 +669,141 @@ fn ordinary_recordings_keep_accepting_dotted_source_names() {
     assert!(files.get("src/words.generated.rs").is_some());
     f.ok(&["check", "--remote", "--submission", "ordinary"]);
 }
+
+fn import_native(f: &Fixture) {
+    let home = f.temp.path();
+    let key = home.join("controller");
+    let profile = home.join("forge.json");
+    write(home, "controller", "not a real identity");
+    write(home, "forge.json", include_str!("forge.json"));
+    let args = [
+        "host", "import", "forge", "--profile", profile.to_str().unwrap(),
+        "--identity", key.to_str().unwrap(),
+    ];
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    f.refuse(&args);
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let imported = f.ok(&args);
+    assert_eq!(imported["sourceTransferred"], false);
+    assert_eq!(imported, f.ok(&args));
+    let changed = include_str!("forge.json").replace("2222", "2223");
+    write(home, "forge.json", &changed);
+    f.refuse(&args);
+}
+
+#[test]
+fn importing_a_host_never_promotes_legacy_plans_or_spools() {
+    let f = Fixture::new();
+    for arg in ["--help", "--version"] {
+        let out = f.command(&[arg]).env_remove("HOME").output().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("wharfie-builder"));
+    }
+    let old = f.ok(&["plan", "check", "--host", "forge", "--for-dispatch"]);
+    import_native(&f);
+    let live = f.state.join("ssh-v1");
+    for args in [
+        &["check", "--host", "forge", "--submission", "local"][..],
+        &["check", "--host", "forge", "--submission", "dispatch", "--for-dispatch",
+            "--plan", old["digest"].as_str().unwrap()],
+        &["check", "--remote", "--submission", "remote"],
+        &["build", "--remote", "--for-dispatch", "--submission", "build"],
+    ] {
+        let receipt = f.ok(args);
+        assert_eq!(receipt["state"], "recorded");
+        let id = receipt["submission"].as_str().unwrap();
+        assert_eq!(f.ok(&["inspect", "--submission", id]), receipt);
+        f.refuse(&["ssh", "inspect", "--submission", id]);
+        f.refuse(&["ssh", "cancel", "--submission", id]);
+    }
+    assert_eq!(f.ok(&["cancel", "--submission", "local"])["state"], "cancelled");
+    f.refuse(&["cancel", "--submission", "dispatch"]);
+    f.refuse(&["ssh", "check", "--host", "forge", "--submission", "copy",
+        "--plan", old["digest"].as_str().unwrap()]);
+    f.refuse(&["ssh", "check", "--remote", "--submission", "copy"]);
+    f.refuse(&["ssh", "build", "--host", "forge", "--submission", "copy"]);
+    assert_eq!(f.ok(&["ssh", "list", "--json"])["jobs"], json!([]));
+    assert_eq!(fs::read_dir(live).unwrap().count(), 1);
+}
+
+#[test]
+fn ssh_planning_is_offline_and_binds_the_exact_fixture_and_exclusions() {
+    let f = Fixture::new();
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../test/fixtures/apps/builder-count-words");
+    for file in ["Cargo.lock", "Cargo.toml"] {
+        fs::copy(sample.join(file), f.app.join(file)).unwrap();
+    }
+    fs::remove_dir_all(&f.state).unwrap();
+    import_native(&f);
+    write(&f.app, ".gitignore", "ignore.rs\n");
+    write(&f.app, "src/ignore.rs", "private");
+    write(&f.app, "src/new.rs", "pub fn f() {}");
+    let plan = ["ssh", "plan", "check", "--host", "forge"];
+    let preview = f.ok(&plan);
+    assert_eq!(preview["kind"], "wharfie.builder.ssh.plan");
+    assert_eq!(preview["computeMicros"], 75000);
+    assert!(preview["localExclusions"].to_string().contains("ignore.rs"));
+    assert!(!preview["plan"].to_string().contains("ignore.rs"));
+    assert_eq!(preview["plan"]["manifest"]["files"].as_object().unwrap().len(), 5);
+    f.refuse(&["plan", "check", "--host", "forge"]);
+    write(&f.app, ".env", "private");
+    f.refuse(&["ssh", "check", "--host", "forge", "--submission", "drift",
+        "--plan", preview["digest"].as_str().unwrap()]);
+    symlink("new.rs", f.app.join("src/link.rs")).unwrap();
+    f.refuse(&plan);
+    fs::remove_file(f.app.join("src/link.rs")).unwrap();
+    for invalid in [
+        r#"{"app":{"id":1,"id":2}}"#,
+        r#"{"target":["linux","x64","glibc"]}"#,
+    ] {
+        write(&f.app, "src/app.json", invalid);
+        f.refuse(&plan);
+    }
+    write(&f.app, "src/app.json", "{}");
+    for file in ["Cargo.lock", "Cargo.toml"] {
+        let original = fs::read_to_string(sample.join(file)).unwrap();
+        write(&f.app, file, &format!("{original}\n"));
+        f.refuse(&plan);
+        write(&f.app, file, &original);
+    }
+    assert_eq!(f.ok(&["ssh", "list"])["jobs"], json!([]));
+}
+
+#[test]
+fn json_recovery_after_preflight_refusal_preserves_the_id_and_cancel_fence() {
+    let f = Fixture::new();
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../test/fixtures/apps/builder-count-words");
+    for file in ["Cargo.lock", "Cargo.toml"] {
+        fs::copy(sample.join(file), f.app.join(file)).unwrap();
+    }
+    import_native(&f);
+    // SSH must reject this known_hosts path locally, before spawning a process.
+    let home = f.temp.path().join("unsafe%home");
+    fs::create_dir(&home).unwrap();
+    fs::rename(&f.state, home.join(".wharfie-builder")).unwrap();
+    let run = |args: &[&str], code| {
+        let out = f.command(args).env("HOME", &home).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap()).collect::<Vec<_>>()
+    };
+    let events = run(&["ssh", "check", "--host", "forge", "--submission", "Job"], 1);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "recorded");
+    assert_eq!(events[0]["retry"], false);
+    assert_eq!(events[1]["event"], "result");
+    assert_eq!(events[1]["exitCode"], 1);
+    assert_eq!(events[1]["submission"], "Job");
+    assert_eq!(events[1]["digest"], events[0]["digest"]);
+    assert_eq!(events[1]["certified"], false);
+    assert_eq!(events[1]["error"], "unsafe known_hosts path");
+    fs::remove_file(f.temp.path().join("controller")).unwrap();
+    fs::remove_file(f.app.join("Cargo.toml")).unwrap();
+    let failed = run(&["ssh", "cancel", "--submission", "Job"], 3);
+    assert_eq!(failed[0]["recovery"], "wharfie-builder ssh cancel --submission Job");
+    let jobs = run(&["ssh", "list"], 0);
+    assert_eq!(jobs[0]["jobs"][0]["cancelRequested"], true);
+    assert_eq!(jobs[0]["jobs"][0]["digest"], events[0]["digest"]);
+}
