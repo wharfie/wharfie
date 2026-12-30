@@ -13,6 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import benchmark as bench  # noqa: E402
+from worker import CHECK, DISPATCH  # noqa: E402
 
 
 # The gate in ../README.md. Compare exact values, never rounded ones.
@@ -76,8 +77,8 @@ def check_edits(rows, name):
              and r.get('broken') is (r['edit'] % 2 == 0), f'{where}: wrong phase or edit')
         elapsed = number(r.get('elapsed_s'), f'{where}: missing elapsed_s')
         cpu = number(r.get('cpu_s'), f'{where}: missing cpu_s')
-        number(r.get('max_rss_bytes'), f'{where}: missing max_rss_bytes', integer=True)
-        need(elapsed > 0 and cpu > 0, f'{where}: zero is not a measurement')
+        rss = number(r.get('max_rss_bytes'), f'{where}: missing max_rss_bytes', integer=True)
+        need(elapsed > 0 and cpu > 0 and rss > 0, f'{where}: zero is not a measurement')
         if r['broken']:
             diagnostic = number(r.get('diagnostic_s'), f'{where}: missing diagnostic_s')
             need(0 < diagnostic <= elapsed, f'{where}: diagnostic after completion')
@@ -154,21 +155,23 @@ def load_trial(path, baseline):
         where = f"{path}: {r['worker']} edit {r['edit']}"
         try:
             plan = json.loads(r['request'], object_pairs_hook=unique)
-            request_seed = plan.get('seed')
-            manifest = plan['manifest']
+            need(set(plan) - {'seed'} == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
+                 and type(plan['expires']) is int and plan['expires'] > 0, 'invalid request')
+            has_seed = 'seed' in plan
+            request_seed = plan.pop('seed', None)
+            plan.pop('expires')  # Different deadlines are expected across submissions.
+            manifest = plan.pop('manifest')
             files = {name: entry['sha256'] for name, entry in manifest['files'].items()}
-            plan = {key: plan[key] for key in ('recipe', 'policy', 'placement', 'profile')}
             profile = plan['profile']
             image, destination = profile['image'], profile['destination']
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             raise ValueError(f'{where}: missing or invalid request') from error
-        need(plan['recipe'] == 'count-words/resident-check-v1', f'{where}: wrong recipe')
-        need(request_seed == seed, f'{where}: recorded seed differs from trial')
+        need(plan['recipe'] == CHECK, f'{where}: wrong recipe')
+        need(has_seed == (mode == 'seeded') and request_seed == seed, f'{where}: recorded seed differs from trial')
         serverless = plan['placement'] == 'serverless'
         need(isinstance(plan['placement'], str) and (serverless or re.fullmatch(
              'host-[a-z0-9][a-z0-9-]{0,79}', plan['placement'])), f'{where}: unknown placement')
-        need(isinstance(plan['policy'], str) and plan['policy'].strip()
-             and not plan['policy'].startswith('local-recording-only'), f'{where}: recorded but never executed')
+        need(plan['policy'] == DISPATCH, f'{where}: recorded but never executed under the dispatch policy')
         need(hex_digest(image) and len(set(image)) > 1 and not str(destination).startswith('111111111111/'),
              f'{where}: example profile')
         pattern = (r'[0-9]{12}/[a-z]{2}-(?:[a-z]+-)+[0-9]+' if serverless
@@ -176,11 +179,19 @@ def load_trial(path, baseline):
         need(isinstance(destination, str) and re.fullmatch(pattern, destination)
              and profile.get('target') == TARGET, f'{where}: wrong destination or target')
         # Compare complete client profiles, including the limits and rate.
-        need(all(type(profile.get(k)) is int for k in ('max_seconds', 'max_bytes', 'micros_per_second'))
-             and 0 < profile['max_seconds'] < 2**32 and 0 <= profile['micros_per_second'] < 2**32
+        need(set(profile) == {'destination', 'image', 'target', 'max_seconds', 'max_bytes', 'micros_per_second'}
+             and all(type(profile.get(k)) is int for k in ('max_seconds', 'max_bytes', 'micros_per_second'))
+             and 0 < profile['max_seconds'] <= 900 and 0 <= profile['micros_per_second'] < 2**32
              and source_bytes <= profile['max_bytes'] <= 16 * 1024 * 1024, f'{where}: invalid profile limits or rate')
-        need(files == expected[r['broken']] and manifest.get('bytes') == source_bytes
-             and all(manifest['files'][name].get('size') == size for name, size in sizes.items()),
+        excluded = manifest.get('excluded')
+        need(set(manifest) == {'bytes', 'files', 'excluded'}
+             and isinstance(excluded, list) and len(excluded) == 1 and hex_digest(excluded[0])
+             and files == expected[r['broken']] and list(files) == sorted(files)
+             and type(manifest['bytes']) is int and manifest['bytes'] == source_bytes
+             and all(set(entry) == {'size', 'mode', 'sha256'}
+                     and type(entry['size']) is int and entry['size'] == sizes[name]
+                     and type(entry['mode']) is int and 0 <= entry['mode'] <= 0o777
+                     for name, entry in manifest['files'].items()),
              f'{where}: request is not this edit')
         need(r.get('digest') == hashlib.sha256(r['request'].encode()).hexdigest(),
              f'{where}: result for another request')
@@ -190,11 +201,25 @@ def load_trial(path, baseline):
         # A seed holding the fixed outputs passes the fix without compiling it.
         need('fresh' in r and r['fresh'] is (None if r['broken'] else False),
              f'{where}: the fix must rebuild count-words')
-        need(isinstance(r.get('submission'), str) and r['submission'], f'{where}: missing submission')
-        number(r.get('transfer_bytes'), f'{where}: missing transfer_bytes', integer=True)
+        need(isinstance(r.get('submission'), str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9-]{0,79}', r['submission']),
+             f'{where}: missing or invalid submission')
+        need(number(r.get('transfer_bytes'), f'{where}: missing transfer_bytes', integer=True) > 0,
+             f'{where}: zero transfer_bytes')
         number(r.get('compute_micros'), f'{where}: missing compute_micros', integer=True)
         plans.append(plan)
     need(all(plan == plans[0] for plan in plans), f'{path}: mixed placements or profiles')
+
+    pairs = len(warm) // (2 * len(WORKERS))
+    capture = header.get('capture')
+    if plans[0]['placement'].startswith('host-'):
+        # SSH measurements come from measure.py bind, including both evidence references.
+        need(hex_digest(header.get('raw')) and hex_digest(header.get('billing'))
+             and isinstance(capture, dict) and hex_digest(capture.get('client_sha256'))
+             and isinstance(capture.get('python'), str) and capture['python'].strip()
+             and type(capture.get('wait_s')) is int and 60 <= capture['wait_s'] <= 1800
+             and type(capture.get('poll_s')) in (int, float) and 0.1 <= capture['poll_s'] <= 30
+             and type(capture.get('pairs')) is int and capture['pairs'] == pairs <= 50,
+             f'{path}: missing or inconsistent SSH capture')
 
     charges = {}
     for group, names in (('waste_micros', WASTE), ('other_micros', OTHER)):
@@ -212,7 +237,7 @@ def load_trial(path, baseline):
         ('elapsed_p90', measured['elapsed_s']['p90'] > ELAPSED_P90_S),
         ('compute_spend', compute > MICROS_PER_USEFUL_EDIT * len(edits)),
         ('laptop_cpu', cpu * LAPTOP_CPU_FACTOR > baseline['cpu_s'])) if bad]
-    return dict(mode=mode, plan=plans[0], jobs=edits[0]['jobs'], capture=header.get('capture'),
+    return dict(mode=mode, plan=plans[0], jobs=edits[0]['jobs'], capture=capture, pairs=pairs,
                 submissions=[r['submission'] for r in edits],
                 report=dict(sha256=digest, missed=missed, warm=measured,
                             laptop_cpu_reduction=float(1 - cpu / baseline['cpu_s']),
@@ -232,7 +257,7 @@ def decide(baseline_path, trial_paths):
         trial = load_trial(path, baseline)
         modes = placements.setdefault(trial['plan']['placement'], {})
         need(trial['mode'] not in modes, f'{path}: second {trial["mode"]} trial for one placement')
-        need(all(other[key] == trial[key] for other in modes.values() for key in ('plan', 'jobs', 'capture')),
+        need(all(other[key] == trial[key] for other in modes.values() for key in ('plan', 'jobs', 'capture', 'pairs')),
               f'{path}: cold and seeded trials used different setups')
         need(submissions.isdisjoint(trial['submissions'])
              and len(set(trial['submissions'])) == len(trial['submissions']), f'{path}: reused submission')

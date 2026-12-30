@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import decide
+from worker import DISPATCH
 
 
 HERE = Path(__file__).resolve().parent
@@ -33,14 +34,15 @@ class DecisionTests(unittest.TestCase):
 
     def request(self, placement, broken):
         plan = json.loads(RECORDED)
-        plan.update(policy='test-execution/v1', placement=placement)
+        plan.update(policy=DISPATCH, placement=placement)
+        plan['manifest']['excluded'] = ['0' * 64]
         plan['profile'].update(destination=DESTINATIONS[placement], image='0123456789abcdef' * 4)
         for name, digest in self.hashes[broken].items():
             plan['manifest']['files'][name]['sha256'] = digest
         return json.dumps(plan, separators=(',', ':'))
 
     def trial(self, placement='serverless', mode='cold', diagnostic=3.0, elapsed=7.0, cpu=0.01,
-              micros=1000, idle=0):
+              micros=1000, idle=0, pairs=5):
         self.count += 1
         rows = [dict(kind='wharfie.builder.latency-trial', schemaVersion=1, evidence='measured', mode=mode,
                      seed='5e' * 32 if mode == 'seeded' else None,
@@ -48,7 +50,10 @@ class DecisionTests(unittest.TestCase):
                      system='macOS-26.6-arm64-arm-64bit',
                      rust='rustc 1.100.1\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\n',
                      gcc='13.3.0', glibc='2.39')]
-        for edit in range(12):
+        if placement.startswith('host-'):
+            rows[0].update(raw='ab' * 32, billing='cd' * 32, capture=dict(
+                poll_s=0.5, wait_s=960, client_sha256='ef' * 32, python='3.13.0', pairs=pairs))
+        for edit in range(2 * pairs + 2):
             for worker in decide.WORKERS:
                 broken = edit % 2 == 0
                 request = self.request(placement, broken)
@@ -101,9 +106,21 @@ class DecisionTests(unittest.TestCase):
 
     def test_different_polling_intervals_cannot_support_a_comparison(self):
         cold, seeded = self.trial('host-forge'), self.trial('host-forge', 'seeded')
-        cold[0]['capture'] = dict(poll_s=0.5)
-        seeded[0]['capture'] = dict(poll_s=5)
+        seeded[0]['capture']['poll_s'] = 5
         self.refuse('different setups', cold, seeded)
+
+    def test_pair_counts_must_match_the_capture_and_the_other_mode(self):
+        self.refuse('different setups', self.trial(), self.trial(mode='seeded', pairs=6))
+        longer = self.trial('host-forge', 'seeded', pairs=6)
+        longer[0]['capture']['pairs'] = 5
+        self.refuse('capture', self.trial('host-forge'), longer)
+
+    def test_host_evidence_requires_the_bound_capture(self):
+        for key in ('capture', 'billing', 'raw'):
+            with self.subTest(key=key):
+                rows = self.trial('host-forge')
+                del rows[0][key]
+                self.refuse('capture', rows)
 
     def test_each_placement_needs_both_modes_and_gets_its_own_decision(self):
         slow = [self.trial(mode=mode, diagnostic=6) for mode in ('cold', 'seeded')]
@@ -167,12 +184,19 @@ class DecisionTests(unittest.TestCase):
         self.assertIn('No decision', err)
         for change, message in ((lambda plan: plan.update(policy=json.loads(RECORDED)['policy']), 'never executed'),
                                 (lambda plan: plan.update(policy=None), 'never executed'),
+                                (lambda plan: plan.update(policy='test-execution/v1'), 'never executed'),
+                                (lambda plan: plan.update(seed=None), 'recorded seed differs'),
+                                (lambda plan: plan.update(extra='warm'), 'invalid request'),
+                                (lambda plan: plan.pop('expires'), 'invalid request'),
+                                (lambda plan: plan['manifest'].update(excluded=['.gitignore']), 'not this edit'),
+                                (lambda plan: plan['manifest']['files']['Cargo.lock'].pop('mode'), 'not this edit'),
                                 (lambda plan: plan['profile'].update(target='arm64'), 'wrong destination or target'),
                                 (lambda plan: plan.update(placement='host-forge'), 'wrong destination or target'),
                                 (lambda plan: plan.update(placement='laptop'), 'unknown placement'),
                                 (lambda plan: plan['profile'].pop('micros_per_second'), 'invalid profile'),
                                 (lambda plan: plan['profile'].update(max_bytes=1), 'invalid profile'),
                                 (lambda plan: plan['profile'].update(max_seconds=0), 'invalid profile'),
+                                (lambda plan: plan['profile'].update(max_seconds=901), 'invalid profile'),
                                 (lambda plan: plan['manifest'].update(bytes=1), 'not this edit'),
                                 (lambda plan: plan['profile'].update(image='a' * 64), 'example profile'),
                                 (lambda plan: plan['profile'].update(destination='111111111111/us-east-1'),
@@ -191,7 +215,8 @@ class DecisionTests(unittest.TestCase):
                 (1, 'cpu_s', 0, 'zero is not'), (1, 'diagnostic_s', 7.1, 'after completion'),
                 (3, 'diagnostic_s', 1, 'on the fix'), (1, 'worktrees', 1, 'mixed setup'),
                 (5, 'jobs', 2, 'mixed setup'), (3, 'phase', 'cold', 'wrong phase'),
-                (1, 'transfer_bytes', None, 'transfer_bytes'), (1, 'compute_micros', 0.5, 'compute_micros'),
+                (1, 'transfer_bytes', None, 'transfer_bytes'), (1, 'transfer_bytes', 0, 'transfer_bytes'),
+                (1, 'max_rss_bytes', 0, 'zero is not'), (1, 'compute_micros', 0.5, 'compute_micros'),
                 (0, 'glibc', '2.35', 'toolchain'), (0, 'mode', 'warm', 'before a warm lease'),
                 (0, 'seed', '5e' * 32, 'seed'), (0, 'system', 'other', 'different baseline'),
                 (0, 'baseline', '0' * 64, 'different baseline'),

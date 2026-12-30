@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import decide
 import measure
-from dispatch import encode, identity, job_path, pack
+from dispatch import capabilities, encode, identity, job_path, pack
 from remote import Host
 from supervisor import Supervisor
 from worker import CHECK, DISPATCH, MIB, TARGET, sha
@@ -56,6 +56,9 @@ if fault == 'hang':
 if fault == 'lost':
     emit(event='error', message='uncertain SSH result; inspect by ID')
     sys.exit(1)
+if fault == 'replace-client':
+    with open(spec['client'], 'w') as client:
+        client.write('rebuilt')
 subprocess.run([sys.executable, '-c', 'import time\\nwhile time.process_time() < 0.2: pass'], check=True)
 emit(event='exchange', op='inspect', releases=1)
 emit(event='done')
@@ -160,6 +163,7 @@ class MeasureCheckTests(Case):
 
     def check(self):
         measure.check(self.spec, lambda event, **fields: self.events.append(dict(event=event, **fields)))
+        self.assertEqual(measure.check_exchanges(self.events, self.spec['wait_s']), self.events[1]['request'])
         return self.events[-1]
 
     def test_first_diagnostic_is_timed_before_completion_and_bytes_are_counted(self):
@@ -216,7 +220,7 @@ class MeasureCheckTests(Case):
 class MeasureTrialTests(Case):
     """Real processes and wait4 with a stub in place of each check."""
 
-    def trial(self, faults=None, wait=60, command=None):
+    def trial(self, faults=None, wait=60, command=None, client=None):
         stub = self.root / 'stub.py'
         stub.write_text(STUB)
         directory = self.root / 'trees'
@@ -227,8 +231,10 @@ class MeasureTrialTests(Case):
         header = dict(kind=measure.RAW, schemaVersion=1, evidence='synthetic', run='0123456789ab',
                       mode='cold', seed=None, placement='host-forge', profile=faults or {}, pairs=5,
                       wait_s=wait, poll_s=0.1)
-        result = measure.measure(raw, header, str(self.root / 'missing-client'), directory,
-                                 command or (sys.executable, '-B', str(stub)))
+        if client:
+            header['client_sha256'] = sha(client.read_bytes())
+        result = measure.measure(raw, header, str(client or self.root / 'missing-client'), directory,
+                                  command or (sys.executable, '-B', str(stub)))
         rows, _ = measure.load_raw(self.path)
         return result, rows
 
@@ -260,6 +266,33 @@ class MeasureTrialTests(Case):
         self.assertEqual([r['passed'] for r in rows if r['record'] == 'check'], [True] * 5 + [False])
         self.assertEqual([r['record'] for r in rows[-2:]], ['cancel', 'end'])
         self.assertFalse(measure.complete(rows))
+
+    def test_changed_client_stops_before_another_edit(self):
+        client = self.root / 'client'
+        client.write_text('first version')
+        result, rows = self.trial({'0-0': 'replace-client'}, client=client)
+        self.assertEqual(result, ('incomplete', 'recorder changed during trial', []))
+        self.assertEqual(len(measure.submissions(rows)), 2)
+
+    def test_failed_raw_write_cannot_prevent_fencing_a_lost_reply(self):
+        write = measure.Raw.__call__
+
+        def fail_checks(raw, record, **fields):
+            if record == 'check':
+                raise OSError('disk full')
+            write(raw, record, **fields)
+
+        with patch.object(measure.Raw, '__call__', fail_checks), self.fenced('unresolved') as fence, \
+                patch('sys.stderr'):
+            result, rows = self.trial({'0-0': 'lost', '1-0': 'lost'})
+        self.assertEqual(result[:2], ('incomplete', 'disk full'))
+        self.assertEqual(result[2], measure.submissions(rows))
+        self.assertEqual(fence.call_count, 2)
+
+    def test_missing_spool_does_not_disprove_a_logged_submission(self):
+        with self.fenced('not-recorded'):
+            result, rows = self.trial({'0-0': 'lost', '1-0': 'lost'})
+        self.assertEqual(result[2], measure.submissions(rows))
 
     def test_hung_check_is_killed_recorded_and_reported_when_unresolved(self):
         with patch('measure.GRACE_S', 0), self.fenced('unresolved'):
@@ -307,7 +340,7 @@ class MeasureTrialTests(Case):
         (self.state / 'host-forge.json').write_text('{}')
 
         def refuse(message, slots=2, **changes):
-            (self.state / 'host-forge.ssh.json').write_bytes(encode(dict(slots=slots)))
+            (self.state / 'host-forge.ssh.json').write_bytes(encode(dict(slots=slots, host='example.invalid')))
             args = dict(host='forge', mode='seeded', client=Path(sys.executable), baseline=BASELINE,
                         output=output, pairs=5, wait=960, poll=0.5)
             with self.assertRaisesRegex(ValueError, message):
@@ -316,12 +349,26 @@ class MeasureTrialTests(Case):
 
         with patch('measure.platform.platform', return_value='another laptop'):
             refuse('same laptop')
-        with patch('measure.platform.platform', return_value=SYSTEM):
+        with patch('measure.platform.platform', return_value=SYSTEM), patch.dict(os.environ, GITHUB_ACTIONS=''):
             refuse('two slots', slots=1)
             refuse('no dependency seed')
             refuse('5 to 50', pairs=4)
             refuse('--poll', poll=0)
             refuse('raw.jsonl', output=self.root / 'new.jsonl')
+
+    def test_laptop_trial_refuses_local_numeric_addresses_before_collecting(self):
+        (self.state / 'host-forge.json').write_text('{}')
+        for host in ('0.0.0.0', '2130706433', '0177.0.0.1', 'forge.localhost.'):
+            (self.state / 'host-forge.ssh.json').write_bytes(encode(dict(host=host, slots=2)))
+            args = argparse.Namespace(host='forge', mode='cold', client=Path(sys.executable),
+                                      baseline=BASELINE, output=self.root / f'{host}.raw.jsonl',
+                                      pairs=5, wait=960, poll=0.5)
+            with self.subTest(host=host), patch('measure.platform.platform', return_value=SYSTEM), \
+                    patch.dict(os.environ, GITHUB_ACTIONS=''), patch('measure.signal.signal'), \
+                    patch('measure.measure', return_value=('incomplete', None, [])) as collect, \
+                    self.assertRaisesRegex(ValueError, 'loopback'):
+                measure.run(args)
+            collect.assert_not_called()
 
 
 class MeasureBindTests(Case):
@@ -343,11 +390,15 @@ class MeasureBindTests(Case):
             broken = edit % 2 == 0
             plan = json.loads((HERE / 'recorded-request').read_text())
             plan.update(policy=DISPATCH, placement='host-forge', **({'seed': seed} if seed else {}))
+            plan['manifest']['excluded'] = ['0' * 64]
             plan['profile'].update(destination='SHA256:' + 'A' * 43, image='0123456789abcdef' * 4)
             rows[0]['profile'] = plan['profile']
+            cap = capabilities(dict(placement='host-forge', profile=plan['profile'], slots=2,
+                                    seed=SEED, builds=True), 'accepting')
             for name, digest in self.hashes[broken].items():
                 plan['manifest']['files'][name]['sha256'] = digest
             request = json.dumps(plan)
+            planned, checked = [], []
             for worker in decide.WORKERS:
                 where = dict(submission=f'latency-{run}-{worker}-{edit}', worker=worker, edit=edit,
                              broken=broken)
@@ -356,22 +407,31 @@ class MeasureBindTests(Case):
                 proof = receipt(plan, key, attempt, digest, broken)
                 diagnostic = dict(self.diagnostic, column=20, sourceDigest=proof['source'],
                                   attempt=attempt, submission=key, digest=digest)
-                rows.append(dict(record='planned', **where))
-                rows.append(dict(record='check', passed=True, cpu_s=0.01, max_rss_bytes=9_000_000, events=[
-                    dict(event='recorded', request=request),
+                planned.append(dict(record='planned', **where))
+                outcome = 'compile-error' if broken else 'success'
+                checked.append(dict(record='check', passed=True, exit_status=0, overdue=False,
+                    cpu_s=0.01, max_rss_bytes=9_000_000, events=[
+                    dict(event='start', monotonic_s=100 + 10 * edit, startup_cpu_s=0.005),
+                    dict(event='recorded', at_s=0.1, request=request, digest=digest),
+                    dict(event='exchange', op='submit', attempt=attempt, state='queued', releases=0,
+                         outcome=None, at_s=1, sent_bytes=26000, received_bytes=1000, diagnostics=[]),
+                    dict(event='exchange', op='inspect', attempt=attempt, state='claimed', releases=0,
+                         outcome=None, at_s=3, sent_bytes=26500, received_bytes=2000,
+                         diagnostics=[self.diagnostic] if broken else []),
+                    dict(event='exchange', op='inspect', attempt=attempt, state='complete', releases=1,
+                         outcome=outcome, at_s=7, sent_bytes=27000, received_bytes=3000,
+                         diagnostics=[self.diagnostic] if broken else []),
                     dict(event='done', elapsed_s=7.0, diagnostic_s=3.0 if broken else None,
-                         transfer_bytes=30_000,
-                          capability=dict(rust='1.100.1', target=TARGET, gcc='13.3.0', glibc='2.39',
-                                          placement=plan['placement'], profile=plan['profile']),
-                          reply=dict(digest=digest, attempt=attempt, check=proof, releases=1,
-                                     state='complete', submission=key, placement=plan['placement'],
-                                     outcome='compile-error' if broken else 'success',
-                                     diagnostics=[diagnostic] if broken else []))],
+                         transfer_bytes=30_000, capability=cap,
+                         reply=dict(digest=digest, attempt=attempt, check=proof, releases=1,
+                                    state='complete', submission=key, placement=plan['placement'],
+                                    outcome=outcome, diagnostics=[diagnostic] if broken else []))],
                     **where))
+            rows.extend(planned + checked)
         whole = edits == 12
         if not whole:
             rows.append(dict(record='cancel', submission=rows[-1]['submission'], state='cancelled'))
-        rows.append(dict(record='end', status='complete' if whole else 'incomplete'))
+        rows.append(dict(record='end', status='complete' if whole else 'incomplete', unresolved=[]))
         path = self.root / f'{run}.raw.jsonl'
         path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         return path
@@ -407,12 +467,22 @@ class MeasureBindTests(Case):
         with self.assertRaises(FileExistsError):
             self.bind(self.bill())
 
+    def test_cold_run_can_omit_the_hosts_registered_seed(self):
+        self.raw = self.write(mode='cold')
+        self.assertEqual(self.bind(self.bill())['missing'], ['seeded'])
+
     def test_incomplete_runs_beside_it_must_be_charged_as_waste(self):
         failed = self.write('b' * 12, edits=1)
         self.write('c' * 12, mode='cold', edits=1)  # Belongs to the other trial.
         self.refuse('compute_micros is missing', self.bill())
         report = self.bind(self.bill(failed))['trials']['seeded']
         self.assertEqual(report['waste_micros'], dict(idle=5, cancelled=1000, failed_launches=1000))
+
+    def test_missing_plans_cannot_hide_waste_from_an_incomplete_run(self):
+        failed = self.write('b' * 12, edits=1)
+        rows, _ = measure.load_raw(failed)
+        failed.write_text(''.join(json.dumps(r) + '\n' for r in rows if r['record'] != 'planned'))
+        self.refuse('missing planned submission', self.bill())
 
     def test_a_second_complete_run_cannot_be_ignored(self):
         self.write('b' * 12)
@@ -424,6 +494,46 @@ class MeasureBindTests(Case):
         checks[0]['events'][-1]['reply']['check'] = checks[1]['events'][-1]['reply']['check']
         self.raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         self.refuse('wrong check identity', self.bill())
+
+    def test_binding_requires_matching_host_and_dispatch_profile(self):
+        for change in ('profile', 'seed', 'cargo', 'slots'):
+            with self.subTest(change=change):
+                self.output = self.root / f'{change}.jsonl'
+                rows, _ = measure.load_raw(self.write())
+                if change == 'profile':
+                    rows[0]['profile']['max_seconds'] = 777
+                for row in rows:
+                    if row['record'] == 'check':
+                        host = row['events'][-1]['capability']
+                        host[change] = dict(profile=rows[0]['profile'], seed='ab' * 32,
+                                            cargo='1.99.0', slots=1)[change]
+                self.raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                self.refuse('host', self.bill())
+
+    def test_binding_cannot_override_the_exchange_history(self):
+        for change in (lambda r: r.update(overdue=True), lambda r: r.update(exit_status=1),
+                       lambda r: r['events'][1].update(digest='1' * 64),
+                       lambda r: r['events'][2].update(attempt='b' * 32),
+                       lambda r: r['events'].pop(3),
+                       lambda r: r['events'][-1].update(diagnostic_s=1),
+                       lambda r: r['events'][-1].update(elapsed_s=4),
+                       lambda r: r['events'][-1].update(transfer_bytes=1)):
+            rows, _ = measure.load_raw(self.write())
+            change(next(r for r in rows if r['record'] == 'check'))
+            self.raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            self.refuse('checks|exchange', self.bill())
+
+    def test_planned_worktrees_and_edits_must_match_the_checks(self):
+        rows, _ = measure.load_raw(self.raw)
+        rows[1]['worker'] = rows[2]['worker']
+        self.raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.refuse('missing or failed checks', self.bill())
+        rows, _ = measure.load_raw(self.write())
+        for row in rows:
+            if row.get('edit') in (0, 2):  # Exchange a warm sample with one outside the latency gate.
+                row['edit'] = 2 - row['edit']
+        self.raw.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.refuse('missing or failed checks', self.bill())
 
     def test_charges_must_be_observed_for_this_run(self):
         compute = dict(json.loads(self.bill().read_text())['compute_micros'])
