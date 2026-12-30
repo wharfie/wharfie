@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from artifact.receive import HEADER, LOADER, PROGRAM
 from dispatch import BUILD, check_receipt, decode, encode, identity, job_path, pack, recording
+from host.placement import preflight, probe
 from remote import Host
 from supervisor import Supervisor
 from worker import CHECK, DISPATCH, FIXTURE, MIB, TARGET, sha, snapshot
@@ -194,6 +195,23 @@ class Dispatch(unittest.TestCase):
         (self.state / 'serverless.json').write_bytes(encode(profile))
         with self.assertRaisesRegex(ValueError, 'no fallback'):
             self.record('other', placement=('--remote',))
+
+    def test_forced_command_probe_returns_only_the_greeting(self):
+        def forced_command(argv, **options):
+            self.assertEqual(options['stdin'], subprocess.DEVNULL)
+            reply = io.BytesIO()
+            with patch.dict(os.environ, SSH_ORIGINAL_COMMAND=argv[-1]):
+                self.service.exchange(io.BytesIO(), reply)
+            return subprocess.CompletedProcess(argv, 0, reply.getvalue())
+
+        cfg = decode((self.state / 'host-forge.ssh.json').read_bytes())
+        pin, greeting = probe(cfg['host'], cfg['user'], Path(cfg['identity']), cfg['public_key'],
+                              call=forced_command)
+        request = dict(placement='host-forge', profile=self.config['profile'], recipe=CHECK)
+        self.assertFalse(preflight('forge', request, pin, greeting)['sourceTransferred'])
+        with self.assertRaisesRegex(ValueError, 'incomplete request'):
+            self.service.exchange(io.BytesIO(), io.BytesIO())
+        self.assertEqual(self.service.tick(), [])
 
     def test_policy_drift_and_revocation_block_before_source(self):
         host = self.record()

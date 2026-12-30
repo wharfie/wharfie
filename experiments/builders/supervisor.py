@@ -16,6 +16,7 @@ import uuid
 
 from dispatch import (BUILD, MAX_PACKET, capabilities, decode, encode, identity,
                       job_path, private, unpack)
+from host.placement import PROBE
 from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha
 
 
@@ -232,6 +233,8 @@ class Supervisor:
     def exchange(self, reader, writer):
         writer.write(encode(self.status()) + b'\n')
         writer.flush()
+        if os.environ.get('SSH_ORIGINAL_COMMAND') == PROBE:
+            return  # The forced command serves the source-free probe with no request body.
         line = reader.readline(MAX_PACKET + 2)
         require(line.endswith(b'\n') and len(line) <= MAX_PACKET + 1, 'incomplete request')
         command = decode(line)

@@ -614,12 +614,15 @@ class WorkerTests(unittest.TestCase):
 
     def test_host_requires_pinned_identity_and_capabilities(self):
         cap = dict(protocol=1, state='accepting', slots=2, architecture='x86_64', system='Linux',
+                   placement='host-forge', profile=PROFILE, recipes=[CHECK], cargo='1.100.1',
                    target=TARGET, image=PROFILE['image'], recipe=CHECK, isolation='private-no-network-v1',
                    rust='1.100.1', gcc='13.3.0', glibc='2.39')
         pin = bytes.fromhex('b' * 64)
         self.assertFalse(preflight('forge', self.plan, pin, cap)['sourceTransferred'])
         for wrong in [dict(protocol=True), dict(architecture='arm64'), dict(state='draining'),
-                      dict(state='revoked'), dict(slots=0), dict(image='1' * 64)]:
+                      dict(state='revoked'), dict(slots=0), dict(image='1' * 64), dict(cargo='old'),
+                      dict(placement='host-other'), dict(profile=dict(PROFILE, max_seconds=2)),
+                      dict(profile=dict(PROFILE, micros_per_second=True)), dict(recipes=[])]:
             with self.assertRaises(ValueError):
                 preflight('forge', self.plan, pin, cap | wrong)
         with self.assertRaises(ValueError):
@@ -629,6 +632,9 @@ class WorkerTests(unittest.TestCase):
         blob = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(32)
         key = 'ssh-ed25519 ' + base64.b64encode(blob).decode()
         args = ('builder.invalid', 'worker', self.root / 'identity', key)
+        fingerprint = base64.b64encode(bytes.fromhex(sha(blob))).decode().rstrip('=')
+        plan = dict(self.plan, profile=dict(PROFILE, destination='SHA256:' + fingerprint))
+        cap['profile'] = plan['profile']
         port = Mock(return_value=Mock(stdout=json.dumps(cap).encode()))
         observed, answer = probe(*args, call=port)
         command = port.call_args.args[0]
@@ -636,8 +642,6 @@ class WorkerTests(unittest.TestCase):
                        'StrictHostKeyChecking=yes'):
             self.assertIn(option, command)
         self.assertEqual(command[-1], 'wharfie-builder-host capabilities --json')
-        fingerprint = base64.b64encode(bytes.fromhex(sha(blob))).decode().rstrip('=')
-        plan = dict(self.plan, profile=dict(PROFILE, destination='SHA256:' + fingerprint))
         self.assertFalse(preflight('forge', plan, observed, answer)['sourceTransferred'])
         port.return_value.stdout = b' ' * 4097
         with self.assertRaisesRegex(ValueError, 'oversized'):

@@ -11,6 +11,9 @@ import subprocess
 import tempfile
 
 
+PROBE = 'wharfie-builder-host capabilities --json'
+
+
 @contextmanager
 def connection(host, user, identity, public_key, port=22):
     """Use an operator-provisioned host key, never an observed key on first use."""
@@ -45,7 +48,7 @@ def connection(host, user, identity, public_key, port=22):
 
 def probe(host, user, identity, public_key, call=subprocess.run):
     with connection(host, user, identity, public_key) as (pin, command):
-        result = call(command + ['wharfie-builder-host capabilities --json'],
+        result = call(command + [PROBE],
                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                       check=True, timeout=15)
     if len(result.stdout) > 4096:
@@ -59,7 +62,8 @@ def preflight(name, request, pin, capabilities, *, control=False):
                     'SHA256:' + base64.b64encode(pin).decode().rstrip('=')}
     expected = {'protocol': 1, 'state': 'accepting', 'architecture': 'x86_64',
                 'system': 'Linux', 'target': 'x86_64-unknown-linux-gnu',
-                'image': profile['image'], 'recipe': 'count-words/resident-check-v1',
+                'placement': request['placement'], 'profile': profile, 'image': profile['image'],
+                'recipe': 'count-words/resident-check-v1', 'cargo': '1.100.1',
                 'isolation': 'private-no-network-v1', 'rust': '1.100.1',
                 'gcc': '13.3.0', 'glibc': '2.39'}
     if control and capabilities.get('state') in ('offline', 'draining', 'revoked'):
@@ -69,11 +73,15 @@ def preflight(name, request, pin, capabilities, *, control=False):
             or profile['destination'] not in fingerprints
             or not re.fullmatch('[a-f0-9]{64}', profile['image'])
             or profile['target'] != expected['target']
-            or request['recipe'] not in capabilities.get('recipes', [expected['recipe']])
+            or not isinstance(capabilities.get('recipes'), list)
+            or request['recipe'] not in capabilities['recipes']
             or any(type(capabilities.get(k)) is not type(value) or capabilities[k] != value
                    for k, value in expected.items())
+            or any(type(value) is not type(capabilities['profile'][k]) for k, value in profile.items())
             or type(capabilities.get('slots')) is not int or capabilities['slots'] < 1):
         raise ValueError('ineligible host or placement')
+    if 'seed' in request and request['seed'] != capabilities.get('seed'):
+        raise ValueError('seed changed')
     return {'name': name, 'slots': capabilities['slots'], 'state': 'compatible',
             'sourceTransferred': False}
 
