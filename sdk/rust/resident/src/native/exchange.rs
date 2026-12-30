@@ -344,7 +344,7 @@ mod tests {
         request["capability"] = json!("application-state");
         request["operation"] = json!("put-if-absent");
         request["input"] = json!({"key":"k","value":true});
-        request["requestedReplayProperties"] = json!(["idempotent","transactional"]);
+        request["requestedReplayProperties"] = json!(["idempotent", "transactional"]);
         let mut reply = envelope("effect-result");
         reply["effectId"] = json!(id);
         reply["ok"] = json!(true);

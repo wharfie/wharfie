@@ -719,7 +719,10 @@ test('a managed write leaves room for a full reply and terminal before dispatch'
   assert.equal(spare.logs.at(-1)?.message, 'after');
 
   // One byte over, and the former boundary of 8 MiB through the request.
-  for (const logs of [[...prefix, last + 1], [...prefix, log, last]]) {
+  for (const logs of [
+    [...prefix, last + 1],
+    [...prefix, log, last],
+  ]) {
     const over = await run(logs, result);
     assert.deepEqual(over.requests, []);
     assert.equal(over.terminal.sequence, logs.length + 1);

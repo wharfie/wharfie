@@ -637,14 +637,14 @@ describe('workflow ledger activity runner', () => {
           invocation: { status: InvocationStatus.COMPLETED },
           attempt: { status: AttemptStatus.COMPLETED },
         });
-        await expect(
-          runWorkflowLedgerActivity(options),
-        ).resolves.toMatchObject({
-          disposition: 'failed',
-          reused: true,
-          dispatched: false,
-          run: failed.run,
-        });
+        await expect(runWorkflowLedgerActivity(options)).resolves.toMatchObject(
+          {
+            disposition: 'failed',
+            reused: true,
+            dispatched: false,
+            run: failed.run,
+          },
+        );
         expect(executeAttempt).toHaveBeenCalledTimes(1);
         await expect(
           requestWorkflowLedgerRunCancellation({
