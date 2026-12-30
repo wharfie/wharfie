@@ -1,0 +1,181 @@
+# Check an edit on a named Linux host
+
+Use this contributor experiment for **one trusted operator** and the locked
+[count-words](../../test/fixtures/apps/builder-count-words) app only. Run the
+controller and host scripts from a trusted copy of this repository, separate
+from the edited app. Both need Python 3.9+ and the reference fixture.
+The laptop needs the [native recorder](client/README.md) and OpenSSH,
+but no Node, Cargo, Docker or cloud credentials. A host is always explicit.
+
+## Register `forge`
+
+1. Use a dedicated non-root account on a native Linux x86-64 host with a
+   **local** Docker engine. Engine access is privileged; do not share the
+   account, engine or ledger with untrusted projects. Allow two CPUs, 5 GiB
+   of memory and a 3 GiB tmpfs limit per slot. Keep the service directory
+   private, persistent and outside all source trees. Protect and back up its
+   ledger; never start a fresh ledger for an existing identity.
+2. Select and verify a local image by its full image ID (64 lowercase hex
+   digits without `sha256:`). See the [disposable CI recipe](Workerfile)
+   and [toolchain contract](README.md). The immutable image contains the
+   locked public Cargo sources. For optional seeded checks it also includes
+   `/dependencies.tar`: offline dev dependencies with the application outputs
+   removed. Record its SHA-256 separately. The service verifies the selected
+   seed before accepting jobs. CI images are not approved for deployment.
+3. Verify the machine's Ed25519 host public key **out of band**. Use the
+   `SHA256:…` fingerprint from `ssh-keygen -lf /trusted/host.pub` in the
+   profile. Prepare a dedicated SSH client key for this controller.
+4. Put this `config.json` in a new mode-0700 service directory on the host.
+   Substitute actual values. Omit `seed` on both ends for cold-only checks.
+
+```json
+{
+  "placement": "host-forge", "slots": 2, "builds": true, "seed": "SEED_SHA256",
+  "profile": {
+    "destination": "SHA256:HOST_FINGERPRINT", "image": "IMAGE_ID",
+    "target": "x86_64-unknown-linux-gnu", "max_seconds": 900,
+    "max_bytes": 1048576, "micros_per_second": 0
+  }
+}
+```
+
+Use stable absolute paths. Initialize once, then run `serve` under the
+account's service manager with restart enabled, independently of SSH:
+
+```sh
+python3 -B /opt/wharfie/experiments/builders/supervisor.py /srv/forge init
+python3 -B /opt/wharfie/experiments/builders/supervisor.py /srv/forge serve
+```
+
+Restrict the controller's entry in the account's `authorized_keys` to the
+exchange command. Disable user-controlled SSH startup scripts and alternate
+login methods for the account. No forwarded agent, environment or shell
+access is required. Example single line:
+
+```text
+restrict,command="/usr/bin/python3 -B /opt/wharfie/experiments/builders/supervisor.py /srv/forge exchange" ssh-ed25519 CONTROLLER_PUBLIC_KEY
+```
+
+On the laptop create `~/.wharfie-builder` mode 0700. Copy **only the profile
+object** into `host-forge.json` and put this in `host-forge.ssh.json` there:
+
+```json
+{
+  "host": "forge.example.org", "port": 22, "user": "builder",
+  "identity": "/absolute/path/to/controller-key",
+  "public_key": "ssh-ed25519 HOST_PUBLIC_KEY_WITHOUT_COMMENT",
+  "slots": 2, "builds": true, "seed": "SEED_SHA256"
+}
+```
+
+## Submit and reconnect
+
+From a standalone copy of the app, with `builder` the absolute recorder
+path and `tools` the absolute trusted `experiments/builders` directory:
+
+```sh
+"$builder" plan check --for-dispatch --host forge
+"$builder" check --for-dispatch --host forge --plan DIGEST --submission edit-1
+python3 -B "$tools/remote.py" submit edit-1
+python3 -B "$tools/remote.py" inspect edit-1
+python3 -B "$tools/remote.py" cancel edit-1
+```
+
+The optional plan expires after ten minutes. Omitting `--plan` records a
+fresh request. To try seeded dependencies add `--seed SEED_SHA256` to both
+recorder commands. A seeded result requires Cargo to report a fresh
+`wharfie_app` dependency and still rebuild the application. Only the `submit`
+step transfers source. Exclusions stay
+local except for a hash of their names. The controller checks host key,
+profile, protocol, toolchain, isolation, slots, enabled recipes and seed in
+the same SSH connection **before** sending a bounded request. The host
+revalidates every blob and checks capacity during admission. Full capacity
+refuses a new job; there is no overflow placement.
+
+An interrupted reply leaves the result uncertain. Use `inspect` with the
+same ID and private spool after reconnect. The original SSH connection
+does not own the job. Never use a new ID to recover one. `unknown` does
+not establish a non-start. `cancel` also fences delayed uploads; if the
+acknowledgement is lost, repeat it. A controller command's success means
+the exchange succeeded. Check `state` and `outcome` in its JSON:
+
+- Only `complete` + `success` passes. `compile-error` includes mapped
+  diagnostics bound to this source, request and attempt.
+- `queued` can expire before launch. `claimed` and `stopping` still hold a
+  slot. A confirmed cancellation reports `cancelled`; a late cancellation
+  returns the existing winner. No release on uncertain teardown.
+- Host-local `status`, `drain` and `revoke` replace `serve` in the command
+  above (run separately). Drain retires admission and cancels the queue.
+  Revoke also requests running stops and withdraws downloads. Remove the
+  authorized key to cut off inspection. Keep the service running through
+  cleanup. Retirement is permanent for this ledger.
+
+After a restart the daemon removes **only** recorded full container IDs
+and their staged sources, then settles interrupted work as cancelled or
+`worker-error`. A lost removal reply can be reconciled by confirming absence
+of the full container ID on its original Docker engine. If creation or removal
+cannot be confirmed, retain the claim and investigate on the original engine.
+Never infer a stop from an empty name lookup. Active work is bounded by the
+in-container timeout. Finished downloads remain available through drain
+or a daemon restart until expiry or revocation.
+Released jobs discard the packet; the daemon expires linked files after
+15 minutes and prunes diagnostics a day after the start deadline. Keep the
+small submission records for replay. Protect the database and its backups.
+
+## Retrieve a release binary
+
+```sh
+"$builder" build --for-dispatch --host forge --submission link-1
+python3 -B "$tools/remote.py" submit link-1
+python3 -B "$tools/remote.py" inspect link-1
+# After complete/success with a live artifact:
+mkdir -m 700 "$HOME/received"
+python3 -B "$tools/remote.py" download link-1 --output "$HOME/received/count-words"
+```
+
+`count-words/resident-build-v1` uses the [check selectors](README.md)
+with `cargo build`, `--profile release`, two jobs and no writable cache
+reuse. The only output is the newly linked `count-words` at the specified
+target. The supervisor publishes the receipt and bytes in the winning
+settlement transaction. The [receiver](artifact/README.md) rechecks the
+winner and verifies the digest, ELF and loader before atomic placement.
+It never replaces a file, rebuilds or runs it. A build receipt is not a
+resident revision, signature, deployment or proof that the app runs.
+
+## Serverless preview
+
+`--remote` selects serverless. **Only offline planning and injected
+provider fixtures are available.** Use [serverless.json](client/README.md)
+with a whole 5–15 minute timeout and positive rate, plus `codebuild.json`
+in the same private directory (illustrative limits, not a quote):
+
+```json
+{
+  "project": "wharfie-proof", "supervisor": "SUPERVISOR_IMAGE_DIGEST",
+  "bucket": "private-fixture-bucket", "slots": 2, "allowance": 1000000,
+  "quantum": 60, "minimum": 60
+}
+```
+
+```sh
+"$builder" check --remote --for-dispatch --submission preview-1
+python3 -B "$tools/codebuild.py" preview-1
+```
+
+To preview seeded execution add `seed` to `codebuild.json` and pass the
+same SHA-256 via `--seed` to the recorder. This validates the packet locally.
+The preview shows account, region,
+supervisor and nested worker images, proposed project, storage, networking,
+retention, quota and rounded maximum compute charge in millionths of USD.
+`minimum` and `quantum` are seconds. The private controller reserves this
+allowance before staging and retains the charge on cancellation. It is
+not an account-wide billing cap. The fixture tests follow all inventory
+pages after a lost launch reply, never repeat StartBuild, and require
+separate matched stop and cleanup evidence even after a terminal response.
+An interrupted staging call with no matching build remains unresolved.
+
+There is no live setup, teardown or provider port. The [roadmap gate](README.md#gate-before-remote-work),
+credential separation inside CodeBuild, independent stop and private
+inventory evidence, and real two-worktree [measurements](latency/README.md)
+remain prerequisites. The SSH proof uses loopback; it cannot measure a
+laptop-to-host network or settle a warm lease decision.

@@ -1,0 +1,249 @@
+"""Single-principal builder service. SSH only exchanges messages, never owns a worker."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+from dispatch import (BUILD, MAX_PACKET, capabilities, decode, encode, identity,
+                      job_path, private, unpack)
+from worker import Ledger, TARGET, qualify, reconcile, regular, require, run, sha
+
+
+class Supervisor:
+    def __init__(self, root, *, initialize=False):
+        self.root = private(root)
+        config = self.config = decode(regular(root / 'config.json', 8192))
+        self.profile = config['profile']
+        self.placement = config['placement']
+        require(re.fullmatch('host-[a-z0-9][a-z0-9-]{0,79}', self.placement)
+                and self.profile['target'] == TARGET and type(config['builds']) is bool
+                and type(config['slots']) is int and 1 <= config['slots'] <= 32,
+                'bad host policy')
+        path = root / 'jobs.sqlite'
+        if initialize:
+            path.touch(mode=0o600, exist_ok=False)
+        else:
+            require(path.is_file() and path.stat().st_size > 0, 'missing service ledger')
+        self.ledger = Ledger(path, config['slots'])
+        self.db = self.ledger.db
+        # Per connection: every process that discards source or output must erase it.
+        self.db.execute('PRAGMA secure_delete=ON')
+        if not initialize:
+            stored = self.db.execute('SELECT config FROM service').fetchone()
+            require(stored and stored[0] == encode(config), 'wrong service policy')
+            return
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS service (
+              id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, heartbeat REAL NOT NULL,
+              engine TEXT);
+            CREATE TABLE IF NOT EXISTS payloads (
+              attempt TEXT PRIMARY KEY, packet BLOB, container TEXT, artifact BLOB,
+              receipt BLOB, expires INTEGER, engine TEXT);
+            CREATE TABLE IF NOT EXISTS diagnostics (attempt TEXT, event BLOB);
+            CREATE TRIGGER IF NOT EXISTS discard AFTER UPDATE OF releases ON jobs
+              WHEN NEW.releases=1 BEGIN
+              UPDATE payloads SET packet=NULL WHERE attempt=NEW.attempt;
+            END;
+        ''')
+        with self.ledger.write():
+            self.db.execute('INSERT INTO service VALUES(1,?,0,NULL)', (encode(config),))
+
+    def status(self):
+        state, last = self.db.execute('SELECT state,heartbeat FROM policy,service').fetchone()
+        if state == 'accepting' and not 0 <= time.time() - last <= 15:
+            state = 'offline'
+        return capabilities(self.config, state)
+
+    def admit(self, payload):
+        _, _, receipt, plan = unpack(self.root, payload, self.profile, self.placement)
+
+        def persist(db, row):
+            cap = self.status()
+            require(cap['state'] == 'accepting' and plan['recipe'] in cap['recipes'],
+                    'inactive placement or recipe')
+            require('seed' not in plan or cap['seed'] == plan['seed'], 'wrong dependency seed')
+            db.execute('INSERT INTO payloads(attempt,packet) VALUES(?,?)', (row['attempt'], payload))
+
+        return self.ledger.reserve(receipt, plan['expires'], persist)
+
+    def inspect(self, key, digest, cancel=False):
+        job_path(self.root, key)
+        require(re.fullmatch('[0-9a-f]{64}', digest), 'invalid digest')
+        with self.ledger.write():
+            row = reconcile(self.ledger, key, digest)
+            if cancel and row['state'] == 'unknown':
+                # A concurrent SSH upload may still be in flight. Fence it even
+                # if no bytes have arrived; never turn absence into a retry.
+                self.db.execute("""INSERT INTO jobs VALUES(?,?,?,?,0,'cancelled',NULL,1)""",
+                                (key, digest, self.placement, uuid.uuid4().hex))
+                row = self.ledger.inspect(key)
+            if row['state'] == 'unknown':
+                return row
+            attempt = row['attempt']
+            if cancel:
+                row = self.ledger.cancel_locked(key, attempt)
+            row['diagnostics'] = [decode(r[0]) for r in self.db.execute(
+                'SELECT event FROM diagnostics WHERE attempt=? ORDER BY rowid', (attempt,))]
+            if (row['state'] == 'complete' and row['outcome'] == 'success'
+                    and self.status()['state'] != 'revoked'):
+                found = self.db.execute('SELECT receipt FROM payloads WHERE attempt=? AND expires>?',
+                                        (attempt, time.time())).fetchone()
+                if found:
+                    row['artifact'] = decode(found[0])
+            return row
+
+    def execute(self, attempt):
+        row = self.db.execute('SELECT packet FROM payloads WHERE attempt=?', (attempt,)).fetchone()
+        if not row or not row[0]:
+            return
+        job, packet, receipt, plan = unpack(self.root, row[0], self.profile, self.placement)
+
+        def created(container):
+            self.db.execute('''UPDATE payloads SET container=?,engine=(SELECT engine FROM service)
+                               WHERE attempt=?''', (container, attempt))
+
+        def emit(event):
+            self.db.execute('INSERT INTO diagnostics VALUES(?,?)', (attempt, encode(event)))
+
+        def publish(db, winner, evidence):
+            data = evidence.binary.getvalue()
+            expires = int(time.time()) + 900
+            result = dict(identity(plan, winner['submission'], attempt),
+                          kind='wharfie.builder.executable.v1', sha256=sha(data),
+                          expires=expires, size=len(data))
+            db.execute('UPDATE payloads SET artifact=?,receipt=?,expires=? WHERE attempt=?',
+                       (data, encode(result), expires, attempt))
+
+        return run(self.ledger, job, receipt, self.profile, self.placement, attempt, emit,
+                   packet=packet, workspace=self.root, created=created,
+                   publish=publish if plan['recipe'] == BUILD else None)
+
+    def remove(self, container, same_engine):
+        try:
+            removed = subprocess.check_output(['docker', 'rm', '-f', container],
+                                              text=True, timeout=30).strip()
+        except subprocess.CalledProcessError:
+            removed = ''
+        if removed != container:
+            # A crash can lose the reply to a removal that worked. IDs are never
+            # reused, so absence of this exact ID on its own engine proves the stop.
+            require(same_engine and subprocess.check_output(
+                ['docker', 'ps', '-aq', '--no-trunc', '--filter', 'id=' + container],
+                text=True, timeout=30).strip() == '', 'unconfirmed removal')
+
+    def recover(self, engine=None):
+        # Exclusive daemon lock acquired; no old supervisor may still start a container.
+        for key, attempt, container, origin in self.db.execute('''
+                SELECT submission,attempt,container,engine
+                FROM jobs JOIN payloads USING(attempt) WHERE state IN ('claimed','stopping')''').fetchall():
+            if not container:
+                continue  # lost create reply: never infer a stop from a name lookup
+            try:
+                require(origin == engine, 'wrong Docker engine')
+                self.remove(container, bool(engine) and engine == origin)
+                for path in self.root.glob('source-' + attempt + '-*'):
+                    shutil.rmtree(path)
+                self.ledger.settle(key, attempt, 'worker-error', stopped=True)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                print('unresolved attempt', attempt, file=sys.stderr)
+
+    def tick(self):
+        now = time.time()
+        with self.ledger.write():
+            self.db.execute('UPDATE service SET heartbeat=?', (now,))
+            self.db.execute("""UPDATE jobs SET state='expired',releases=1
+                               WHERE state='queued' AND deadline<=?""", (now,))
+            self.db.execute('DELETE FROM payloads WHERE packet IS NULL AND (expires IS NULL OR expires<=?)',
+                            (now,))
+            self.db.execute('''DELETE FROM diagnostics WHERE attempt IN
+                (SELECT attempt FROM jobs WHERE releases=1 AND deadline<?)''', (now - 86400,))
+            return [r[0] for r in self.db.execute("SELECT attempt FROM jobs WHERE state='queued'")]
+
+    def serve(self):
+        require(platform.system() == 'Linux' and platform.machine() == 'x86_64'
+                and os.getuid() != 0, 'need unprivileged Linux x64')
+        with (self.root / 'daemon.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.serve_locked()
+
+    def serve_locked(self):
+        self.db.execute('UPDATE service SET heartbeat=0')
+        engine = subprocess.check_output(['docker', 'info', '--format', '{{.ID}}'],
+                                         text=True, timeout=30).strip()
+        self.recover(engine)
+        qualify(self.profile['image'], self.config.get('seed'))
+        self.db.execute('UPDATE service SET engine=?', (engine,))
+        active = {}
+
+        def launch(attempt):
+            child = Supervisor(self.root)
+            try:
+                return child.execute(attempt)
+            finally:
+                child.db.close()
+
+        with ThreadPoolExecutor(self.config['slots']) as pool:
+            while True:
+                for attempt, task in list(active.items()):
+                    if task.done():
+                        if task.exception():
+                            print('inspect unresolved attempt', attempt, file=sys.stderr)
+                        del active[attempt]
+                for attempt in self.tick():
+                    if attempt not in active:
+                        active[attempt] = pool.submit(launch, attempt)
+                time.sleep(0.25)
+
+    def exchange(self, reader, writer):
+        writer.write(encode(self.status()) + b'\n')
+        writer.flush()
+        line = reader.readline(MAX_PACKET + 2)
+        require(line.endswith(b'\n') and len(line) <= MAX_PACKET + 1, 'incomplete request')
+        command = decode(line)
+        op = command.get('op')
+        if op is None:
+            result = self.admit(line[:-1])
+        else:
+            require(op in ('inspect', 'cancel', 'download'), 'unsupported action')
+            result = self.inspect(command['submission'], command['digest'], op == 'cancel')
+            if op == 'download':
+                require('artifact' in result and result['attempt'] == command['attempt'],
+                        'artifact unavailable')
+                data = self.db.execute('SELECT artifact FROM payloads WHERE attempt=? AND expires>?',
+                                       (result['attempt'], time.time())).fetchone()
+                require(data, 'artifact expired')
+                writer.write(data[0])
+                return
+        writer.write(encode(result) + b'\n')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('operation', choices=('init', 'serve', 'exchange', 'status', 'drain', 'revoke'))
+    args = parser.parse_args()
+    os.umask(0o077)
+    service = Supervisor(args.root.resolve(strict=True), initialize=args.operation == 'init')
+    if args.operation == 'serve':
+        service.serve()
+    elif args.operation == 'exchange':
+        signal.alarm(120)
+        try:
+            service.exchange(sys.stdin.buffer, sys.stdout.buffer)
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            # Do not echo an untrusted request, filesystem path or traceback.
+            sys.exit('builder request refused; inspect by submission ID')
+    else:
+        if args.operation in ('drain', 'revoke'):
+            service.ledger.retire(args.operation == 'revoke')
+        print(encode(service.status()).decode())

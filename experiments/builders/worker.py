@@ -1,6 +1,8 @@
-"""Single-operator local conformance worker. No remote transport or credentials."""
+"""Single-operator worker. Only the supervisor handles transport or credentials."""
 
 from contextlib import contextmanager
+import base64
+import io
 import hashlib
 import json
 import os
@@ -15,10 +17,13 @@ import time
 import uuid
 
 from benchmark import FIXTURE, RECIPE
+from artifact.receive import MAX_BYTES, RECIPE as BUILD, native
 
 
 TARGET = 'x86_64-unknown-linux-gnu'
 CHECK = 'count-words/resident-check-v1'
+DISPATCH = 'operator-dispatch/locked-source-v1'
+LOCAL = 'local-recording-only/locked-source-v1'
 MIB = 1024 * 1024
 OUTCOMES = {'success', 'compile-error', 'unavailable-input', 'stale-lock',
             'unsupported-toolchain', 'output-limit', 'timeout', 'worker-error'}
@@ -64,16 +69,20 @@ def check_receipt(job, receipt, placement, data, *, withdrawn=False):
                                 digest=sha(data), state=state), 'wrong receipt')
 
 
-def snapshot(job, receipt, profile, placement):
+def snapshot(job, receipt, profile, placement, *, policy=LOCAL, packet=None):
     """The private local spool is trusted; the serialized plan and blobs are not."""
-    data = regular(job / 'request', 4 * MIB)
+    data = regular(job / 'request', 4 * MIB) if packet is None else packet['request'].encode()
     check_receipt(job, receipt, placement, data)
     plan = json.loads(data, object_pairs_hook=unique)
     require(profile['target'] == TARGET and plan['profile']['target'] == TARGET,
             'unsupported target')
-    require(set(plan) == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
-            and plan['policy'] == 'local-recording-only/locked-source-v1'
-            and plan['recipe'] == CHECK and plan['placement'] == placement
+    if 'seed' in plan:
+        require(policy == DISPATCH and plan['recipe'] == CHECK
+                and re.fullmatch('[0-9a-f]{64}', plan['seed']), 'invalid check seed')
+    require(set(plan) - {'seed'} == {'recipe', 'policy', 'placement', 'profile', 'manifest', 'expires'}
+            and plan['policy'] == policy
+            and (plan['recipe'] == CHECK or (policy == DISPATCH and plan['recipe'] == BUILD))
+            and plan['placement'] == placement
             and plan['profile'] == profile
             and re.fullmatch('[a-f0-9]{64}', profile['image'])
             and type(plan['expires']) is int, 'wrong recipe or placement')
@@ -93,6 +102,13 @@ def snapshot(job, receipt, profile, placement):
             'invalid manifest')
     source = {}
     total = 0
+    if policy == DISPATCH:
+        require(isinstance(manifest['excluded'], list) and len(manifest['excluded']) == 1
+                and re.fullmatch('[0-9a-f]{64}', manifest['excluded'][0]), 'unredacted exclusions')
+    if packet is not None:
+        require(set(packet) == {'request', 'blobs', 'receipt'}
+                and {entry['sha256'] for entry in files.values()} == packet['blobs'].keys(),
+                'unexpected payload')
     for name, entry in files.items():
         require(name in ('Cargo.toml', 'Cargo.lock', 'src/app.json') or
                 (len(name.rpartition('/')[0]) < 512 and name.count('/') < 32 and
@@ -102,7 +118,10 @@ def snapshot(job, receipt, profile, placement):
                 and re.fullmatch('[a-f0-9]{64}', entry['sha256'])
                 and type(entry['size']) is int and type(entry['mode']) is int
                 and 0 <= entry['mode'] <= 0o777, 'invalid entry')
-        blob = regular(job / 'blobs' / entry['sha256'], min(4 * MIB, profile['max_bytes'] - total))
+        limit = min(4 * MIB, profile['max_bytes'] - total)
+        require(0 <= entry['size'] <= limit, 'oversized input')
+        blob = (regular(job / 'blobs' / entry['sha256'], limit) if packet is None else
+                base64.b64decode(packet['blobs'][entry['sha256']], validate=True))
         require(len(blob) == entry['size'] and sha(blob) == entry['sha256'], 'wrong blob')
         total += len(blob)
         source[name] = blob
@@ -143,7 +162,7 @@ class Ledger:
         row = self.db.execute('SELECT * FROM jobs WHERE submission=?', (key,)).fetchone()
         return dict(row) if row else None
 
-    def reserve(self, receipt, expires):
+    def reserve(self, receipt, expires, persist=None):
         key = receipt['submission']
         with self.write():
             # An unclaimed expired job can never start, so it must not hold a slot.
@@ -160,6 +179,8 @@ class Ledger:
             require(time.time() < expires, 'expired')
             self.db.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,'queued',NULL,0)""",
                             (key, receipt['digest'], receipt['placement'], uuid.uuid4().hex, expires))
+            if persist:
+                persist(self.db, self.inspect(key))
             return self.inspect(key)
 
     def claim(self, key, attempt):
@@ -176,12 +197,15 @@ class Ledger:
 
     def cancel(self, key, attempt):
         with self.write():
-            self.db.execute("""UPDATE jobs SET
-                state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'stopping' END,
-                releases=CASE state WHEN 'queued' THEN 1 ELSE 0 END
-                WHERE submission=? AND attempt=? AND state IN ('queued','claimed')""",
-                            (key, attempt))
-            return self.inspect(key)
+            return self.cancel_locked(key, attempt)
+
+    def cancel_locked(self, key, attempt):
+        self.db.execute("""UPDATE jobs SET
+            state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'stopping' END,
+            releases=CASE state WHEN 'queued' THEN 1 ELSE 0 END
+            WHERE submission=? AND attempt=? AND state IN ('queued','claimed')""",
+                        (key, attempt))
+        return self.inspect(key)
 
     def retire(self, revoke=False):
         with self.write():
@@ -191,7 +215,7 @@ class Ledger:
             if revoke:
                 self.db.execute("UPDATE jobs SET state='stopping' WHERE state='claimed'")
 
-    def settle(self, key, attempt, outcome, *, stopped, withdrawal=None, expired=False):
+    def settle(self, key, attempt, outcome, *, stopped, withdrawal=None, expired=False, publish=None):
         require(stopped is True and outcome in OUTCOMES, 'stop or result unverified')
         with self.write():
             row = self.inspect(key)
@@ -205,13 +229,15 @@ class Ledger:
                 state, outcome = 'expired', None
             self.db.execute("UPDATE jobs SET state=?, outcome=?, releases=1 WHERE attempt=?",
                             (state, outcome, attempt))
+            if publish and outcome == 'success':
+                publish(self.db, self.inspect(key))
             return self.inspect(key)
 
 
 class Evidence:
     """Accept only the selected, newly checked binary. Never return arbitrary worker output."""
 
-    def __init__(self, record, manifest, emit):
+    def __init__(self, record, manifest, emit, linked=False, seeded=False):
         self.record = record
         self.paths = manifest['files']
         self.source_digest = sha(json.dumps(manifest, separators=(',', ':'),
@@ -221,8 +247,20 @@ class Evidence:
         self.artifact = False
         self.failed = False
         self.mapped = 0
+        self.linked = linked
+        self.binary = None
+        self.seeded = seeded
+        self.reused_dependency = False
 
     def observe(self, line):
+        if self.linked and self.finished is True and self.artifact:
+            if self.binary is None:
+                require(line == b'wharfie-executable-v1', 'missing executable')
+                self.binary = io.BytesIO()
+            else:
+                self.binary.write(base64.b64decode(line, validate=True))
+                require(self.binary.tell() <= MAX_BYTES, 'oversized executable')
+            return
         event = json.loads(line, object_pairs_hook=unique)
         require(self.finished is None, 'output after finish')
         unit = event.get('target', {})
@@ -232,11 +270,18 @@ class Evidence:
             require(type(event['success']) is bool, 'invalid finish')
             self.finished = event['success']
         elif binary and event['reason'] == 'compiler-artifact':
+            directory = f'/work/target/{TARGET}/' + ('release/' if self.linked else 'debug/')
             require(not self.artifact and unit.get('crate_types') == ['bin']
                     and event['features'] == ['resident'] and event['fresh'] is False
-                    and any(f.startswith(f'/work/target/{TARGET}/debug/') and '..' not in Path(f).parts
+                    and (not self.linked or (event.get('executable') == directory + 'count-words'
+                                             and event['executable'] in event['filenames']))
+                    and any(f.startswith(directory) and '..' not in Path(f).parts
                             for f in event['filenames']), 'wrong output')
             self.artifact = True
+        elif (self.seeded and event['reason'] == 'compiler-artifact'
+              and unit.get('kind') == ['lib'] and unit.get('name') == 'wharfie_app'
+              and event.get('fresh') is True):
+            self.reused_dependency = True
         elif event['reason'] == 'compiler-message':
             message = event['message']
             if message['level'] != 'error':
@@ -260,7 +305,12 @@ class Evidence:
                     break
 
     def result(self, status):
+        if self.seeded and status in (0, 101) and not self.reused_dependency:
+            return 'worker-error'
         if status == 0 and self.finished is True and self.artifact and not self.failed:
+            if self.linked:
+                require(self.binary is not None, 'no executable')
+                native(self.binary, self.binary.tell())
             return 'success'
         if status == 101 and self.finished is False and self.mapped and not self.artifact:
             return 'compile-error'
@@ -278,10 +328,13 @@ rustc -vV | grep -qx 'host: x86_64-unknown-linux-gnu' || exit 78
 '''
 
 
-def qualify(image):
+def qualify(image, seed=None):
     """Check the operator-selected local image before admitting any requests."""
     require(re.fullmatch('[0-9a-f]{64}', image), 'expected local image digest')
     check = TOOLCHAIN + 'test -r /seed/git && test -r /seed/registry || exit 66'
+    if seed is not None:
+        require(re.fullmatch('[0-9a-f]{64}', seed), 'invalid dependency seed')
+        check += '\necho "' + seed + '  /dependencies.tar" | sha256sum -c - || exit 66'
     result = subprocess.run(['docker', 'run', '--rm', '--pull=never', '--network=none',
                              '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                              '--pids-limit=64', '--cpus=1', '--memory=512m', '--log-driver=none',
@@ -299,6 +352,14 @@ cargo metadata --frozen --format-version 1 --filter-platform x86_64-unknown-linu
 exec "$@"
 '''
 
+# No writable host mount. Only the fixed executable can follow Cargo's JSON
+# stream, and only after a successful link. Both streams have separate limits.
+LINK = PREPARE.replace('exec "$@"', '''"$@" || exit $?
+file=/work/target/x86_64-unknown-linux-gnu/release/count-words
+test -f "$file" && test ! -L "$file" || exit 1
+printf 'wharfie-executable-v1\\n'
+exec base64 -w 65536 "$file"''')
+
 
 def consume(process, evidence, stopping, seconds):
     deadline = time.monotonic() + seconds + 10
@@ -315,10 +376,13 @@ def consume(process, evidence, stopping, seconds):
             if not data:
                 require(not pending, 'truncated output')
                 return evidence.result(process.wait(timeout=5))
-            remaining -= len(data)
+            if not isinstance(evidence.binary, io.BytesIO):
+                remaining -= len(data)
             if remaining < 0:
                 return 'output-limit'
             *lines, pending = (pending + data).split(b'\n')
+            require(len(pending) <= (65536 if isinstance(evidence.binary, io.BytesIO) else 4 * MIB),
+                    'oversized output frame')
             for line in lines:
                 evidence.observe(line)
     return 'timeout'
@@ -355,7 +419,8 @@ def reconcile(ledger, key, digest, attempt=None):
     return row
 
 
-def run(ledger, job, receipt, profile, placement, attempt, emit):
+def run(ledger, job, receipt, profile, placement, attempt, emit, *, packet=None,
+        workspace=None, created=None, publish=None):
     """The trusted supervisor alone invokes Docker and confirms teardown by exact ID."""
     require(attempt is not None, 'missing attempt')
     record = reconcile(ledger, receipt['submission'], receipt['digest'], attempt)
@@ -365,7 +430,10 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
     withdrawn = withdraw(ledger, job, receipt, placement)
     if withdrawn:
         return withdrawn
-    plan, source = snapshot(job, receipt, profile, placement)
+    plan, source = snapshot(job, receipt, profile, placement, packet=packet,
+                            policy=DISPATCH if packet is not None else LOCAL)
+    linked = plan['recipe'] == BUILD
+    require(not linked or publish is not None, 'build not enabled')
     require(record['placement'] == placement and record['deadline'] == plan['expires'],
             'conflicting admission')
     if record['state'] != 'queued':
@@ -383,7 +451,18 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
         # No container exists yet, so there is nothing left to stop.
         return ledger.settle(key, attempt, 'worker-error', stopped=True)
     seconds = profile['max_seconds']
-    with tempfile.TemporaryDirectory() as directory:
+    recipe = list(RECIPE)
+    prepare = PREPARE
+    if linked:
+        recipe[0] = 'build'
+        recipe[recipe.index('--profile') + 1] = 'release'
+        prepare = LINK
+    elif 'seed' in plan:
+        # This exact immutable image/seed pair passed qualification. Extract
+        # into private scratch; never commit outputs back to the seed.
+        prepare = PREPARE.replace('exec "$@"', '''tar -xf /dependencies.tar -C /work || exit 66
+exec "$@"''')
+    with tempfile.TemporaryDirectory(dir=workspace, prefix='source-' + attempt + '-') as directory:
         root = Path(directory)
         for name, blob in source.items():
             dest = root / name
@@ -400,14 +479,17 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
                    '--workdir=/source', '--env=HOME=/work/home', '--env=TMPDIR=/work/tmp',
                    '--env=CARGO_HOME=/work/cargo', '--env=CARGO_TARGET_DIR=/work/target',
                    '--entrypoint=/usr/bin/timeout', 'sha256:' + profile['image'],
-                   '-k', '3s', f'{seconds}s', '/bin/sh', '-c', PREPARE, 'prepare',
-                   'cargo', *RECIPE, '--target', TARGET, '--jobs', '2']
+                   '-k', '3s', f'{seconds}s', '/bin/sh', '-c', prepare, 'prepare',
+                   'cargo', *recipe, '--target', TARGET, '--jobs', '2']
         container = subprocess.check_output(command, text=True, timeout=30).strip()
         require(re.fullmatch('[0-9a-f]{64}', container), 'unknown container')
         outcome = 'worker-error'
         failure = None
         expired = False
+        evidence = Evidence(record, plan['manifest'], emit, linked, seeded='seed' in plan)
         try:
+            if created:
+                created(container)
             # Creation can outlast the approval. Do not expire a running check.
             cancelled = stopping()
             expired = time.time() >= record['deadline']
@@ -415,7 +497,6 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
                 with subprocess.Popen(['docker', 'start', '-a', container], stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
                     try:
-                        evidence = Evidence(record, plan['manifest'], emit)
                         outcome = consume(proc, evidence, stopping, seconds)
                     finally:
                         if proc.poll() is None:
@@ -431,7 +512,8 @@ def run(ledger, job, receipt, profile, placement, attempt, emit):
             require(removed == container, 'unknown physical stop')
     # Both exact container removal and disposal of the staged source must succeed.
     result = ledger.settle(key, attempt, outcome, stopped=True,
-                           withdrawal=job / 'cancelled', expired=expired)
+                           withdrawal=job / 'cancelled', expired=expired,
+                           publish=(lambda db, row: publish(db, row, evidence)) if publish else None)
     if failure is not None:
         raise failure
     return result

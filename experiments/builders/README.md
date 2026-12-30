@@ -1,4 +1,11 @@
-# Remote check experiment: local baseline
+# Remote check experiment
+
+For a trusted Linux machine you already own, see
+[check, cancel and retrieve a linked build over SSH](remote.md).
+For the default `--remote` placement, [preview CodeBuild offline](remote.md#serverless-preview).
+The [latency gate](latency/README.md) needs laptop trials before a warm lease decision.
+
+## Local baseline
 
 Start with [the standalone fixture](../../test/fixtures/apps/builder-count-words)
 for #360. It consumes both crates from the v0.0.19 Git tag, resolved to

@@ -2,9 +2,10 @@
 
 The [worker proof](../../.github/workflows/builder-worker.yml) runs the native
 [recording client](client/README.md) and worker together on one GitHub runner.
-Only use operator-trusted projects. The fixture's host name and key are dummy
-values. The proof does not contact a host, submit to AWS, or grant permission
-to transfer a recording.
+Only use operator-trusted projects. `worker_proof.py` uses a dummy host
+identity. The separate [SSH proof](ssh_proof.py) generates disposable keys
+and sends explicitly authorized fixture recordings over loopback on that
+runner. Neither test submits to AWS.
 
 1. Build a disposable image from a native toolchain and the fixed public
    fixture. Only the seed stage can fetch. Use the resulting local image ID,
@@ -43,12 +44,10 @@ alone proves nothing. The prototype has no automatic orphan collector.
 
 ## Placement boundaries
 
-- `host/placement.py` performs a source-free, authenticated capability
-  probe. Configure a dedicated client key and externally verified Ed25519
-  public host key (two fields without a comment). The fixed command expects
-  the operator's capability endpoint; no agent or forwarding is used.
-  Registration, a detached remote supervisor and a real two-client trial
-  remain open. Neither a local plan nor a compatible answer starts a job.
+- [Named hosts](remote.md) use a private ledger per principal, an independent
+  Linux supervisor, and a pinned capability greeting on each SSH connection.
+  The supervisor reconciles known full container IDs on restart. A lost
+  creation or removal reply still needs operator reconciliation.
 - `serverless/reservations.py` uses a fake submission port. A single private
   controller commits the rounded maximum compute charge and dispatch ID
   before calling it. An ambiguous response retains the slot even past token

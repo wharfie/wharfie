@@ -1,6 +1,8 @@
 # Receiving a linked fixture
 
-This is the local receiving boundary for #367. The [hosted proof](../../../.github/workflows/builder-artifact.yml)
+This is the receiving boundary for #367. [Named builds](../remote.md) supply
+an actual supervisor receipt and stream over pinned SSH. Separately, the
+[local hosted proof](../../../.github/workflows/builder-artifact.yml)
 builds a Linux x64 glibc 2.39 fixture with Rust/Cargo 1.100.1 and GCC
 13.3.0. It models an immutable supervisor receipt with an in-memory stream
 and a synthetic image identifier derived from the runner version. No
