@@ -4,9 +4,11 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  globSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -216,9 +218,10 @@ function createAwsProviderTarball(directory) {
  * Prove the same narrow generated-entry transform omits or embeds the provider
  * solely according to peer resolution beside the installed core package.
  * @param {string} installedCoreRoot - Provider-free installed core root.
+ * @param {string} root - Private verifier workspace.
  * @returns {Promise<void>}
  */
-async function verifyGeneratedEntryBoundary(installedCoreRoot) {
+async function verifyGeneratedEntryBoundary(installedCoreRoot, root) {
   const embedded = await withEmbeddedAwsProvider(
     {
       stdin: { contents: GENERATED_ENTRY_FIXTURE, resolveDir: REPO_ROOT },
@@ -272,6 +275,51 @@ async function verifyGeneratedEntryBoundary(installedCoreRoot) {
     providerFree.stdin.contents,
     'provider-free entry preparation must be idempotent',
   );
+
+  // Discover the physical layout independently of the plugin's suffix.
+  // A snapshot copy must bind the sealed instance; neither a changed file
+  // nor a matching basename elsewhere in authored code may be redirected.
+  const loaders = globSync('src/**/aws-provider-module.js', {
+    cwd: installedCoreRoot,
+  });
+  assert.equal(loaders.length, 1);
+  const [loader] = loaders;
+  const copies = path.join(realpathSync(root), 'loader-copies');
+  const original = realpathSync(path.join(installedCoreRoot, loader));
+  const same = path.join(copies, 'snapshot', loader);
+  const changed = path.join(copies, 'changed', loader);
+  const other = path.join(copies, 'authored', path.relative('src', loader));
+  for (const file of [same, changed, other]) {
+    mkdirSync(path.dirname(file), { recursive: true });
+    copyFileSync(original, file);
+  }
+  writeFileSync(changed, 'export const authored = true;\n');
+  const entry = await installedWrapper.withEmbeddedAwsProvider({
+    stdin: {
+      contents:
+        [same, changed, other]
+          .map((file) => `import ${JSON.stringify(file)};\n`)
+          .join('') + GENERATED_ENTRY_FIXTURE,
+      resolveDir: copies,
+      sourcefile: 'index.js',
+    },
+  });
+  const { metafile } = await build({
+    ...entry,
+    absWorkingDir: copies,
+    bundle: true,
+    write: false,
+    metafile: true,
+    platform: 'node',
+    format: 'esm',
+    external: ['./operator.js', '*/version.js'],
+  });
+  assert.ok(metafile);
+  const inputs = new Set(
+    Object.keys(metafile.inputs).map((file) => path.resolve(copies, file)),
+  );
+  assert.ok(inputs.has(original) && !inputs.has(same));
+  assert.ok(inputs.has(changed) && inputs.has(other));
 }
 
 /**
@@ -594,7 +642,7 @@ try {
     { cwd: consumerDirectory, env: runtimeEnvironment },
   );
   assert.equal(existsSync(runtimeDirectory), false);
-  await verifyGeneratedEntryBoundary(installedRoot);
+  await verifyGeneratedEntryBoundary(installedRoot, packaged.directory);
   const relocatedProviderFreeSeaBytes = await verifyRelocatedProviderFreeSea({
     coreConsumerDirectory: consumerDirectory,
     installedCoreRoot: installedRoot,

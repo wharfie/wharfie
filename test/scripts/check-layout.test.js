@@ -334,6 +334,14 @@ describe('checkout references', () => {
         ],
         ['scripts/helper.py', `root / "test" / "runtime" / "a.test.js"`],
         [
+          'scripts/layout/freeze.js',
+          `assert.deepEqual(retired, ['src/core/README.md']);\nimport 'src/core/anything.js';`,
+        ],
+        [
+          'scripts/package-verification.js',
+          `!['quarantine/', 'src/core/'].some(isPacked);\nload('src/core/runtime/a.js');`,
+        ],
+        [
           'sdk/rust/src/example.rs',
           `root.join("experiments").join("rust-runtime").join("apps")`,
         ],
@@ -346,6 +354,8 @@ describe('checkout references', () => {
       ['docs/guides/example.md', 2, 'stale-path', 'src/core'],
       ['test/fixtures/entry.js', 2, 'stale-path', 'src/core'],
       ['scripts/helper.py', 1, 'stale-path', 'test/runtime'],
+      ['scripts/layout/freeze.js', 2, 'stale-path', 'src/core'],
+      ['scripts/package-verification.js', 2, 'stale-path', 'src/core'],
       [
         'sdk/rust/src/example.rs',
         1,

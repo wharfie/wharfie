@@ -637,9 +637,15 @@ export function references(files, report) {
           continue;
         if (
           file === 'scripts/package-verification.js' &&
-          /^src\/core\/(?:lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)/u.test(
+          /^src\/core\/(?:['"]|lib\/(?:aws\/athena|duckdb)|resources\/aws\/athena-workgroup\.js)/u.test(
             normalized.slice(last),
           )
+        )
+          continue;
+        if (
+          file === 'scripts/layout/freeze.js' &&
+          prefix.endsWith("assert.deepEqual(retired, ['") &&
+          normalized.startsWith("src/core/README.md']", last)
         )
           continue;
         if (
