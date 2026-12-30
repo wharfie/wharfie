@@ -228,12 +228,21 @@ impl Ledger {
 
     /// Whether this worker may claim an activity now.
     pub fn has_ready_work(&self, epoch: i64) -> Result<bool> {
-        Ok(writers::ready(&self.0, epoch, &self.1.revision_id)?.is_some())
+        Ok(writers::ready(&self.0, epoch, &self.1.revision_id, &self.3)?.is_some())
     }
 
     // Advance at most one due timer and claim at most one activity per turn.
     // Neither backlog can starve the other, even with a single slot.
     pub fn next_work(&mut self, epoch: i64, capacity: bool) -> Result<Work> {
+        self.next_work_with_clock(epoch, capacity, crate::now_ms)
+    }
+
+    pub(super) fn next_work_with_clock(
+        &mut self,
+        epoch: i64,
+        capacity: bool,
+        clock: impl Fn() -> Result<u64>,
+    ) -> Result<Work> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let mode: String = tx
             .query_row(
@@ -246,7 +255,7 @@ impl Ledger {
         if mode == "DRAINING" {
             return Ok(Work::Draining);
         }
-        let now = crate::now_ms()?;
+        let now = clock()?;
         let timer: Option<(String, u64)> = tx
             .query_row(
                 "SELECT name, due_ms FROM pending
@@ -267,7 +276,7 @@ impl Ledger {
         }
         if capacity {
             // Each successor goes to the back of the ready queue.
-            let name = writers::ready(&tx, epoch, &self.1.revision_id)?;
+            let name = writers::ready(&tx, epoch, &self.1.revision_id, &self.3)?;
             if let Some(name) = name {
                 let mut session = Box::new(Session {
                     run: load_for_app(&tx, &name, &self.1.app_id)?.context("missing ready run")?,
@@ -276,6 +285,9 @@ impl Ledger {
                     session.run.request.revision_id == self.1.revision_id,
                     "nonterminal run belongs to a different application revision"
                 );
+                // The timer check can predate a wake or a long replay.
+                // Charge only from the claim, after the power check.
+                let now = clock()?;
                 append(&tx, &mut session.run, started(&tx)?, now)?;
                 let frame = session.run.start_frame()?;
                 publish(&tx, &mut session.run, now)?;

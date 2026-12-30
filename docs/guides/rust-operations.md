@@ -117,6 +117,19 @@ A cooperative stop yields `CANCELLED` or `FAILED` with
 the process group. A forced stop without a verified reply leaves `UNCERTAIN`
 and retains any writer hold. Cancellation does not undo committed writes.
 
+For `deadline-exceeded`, `wharfie inspect --name NAME` also shows
+`deadlineSleep.status`. `overlap` includes the last known `sleepUnixMs`,
+`wakeUnixMs`, the `overlapMs` inside this attempt's wall-clock budget and
+`coveredDeadline` (whether the Mac was still asleep at the deadline).
+`none` means the last known sleep ended by the start of the attempt.
+`unknown` means there isn't enough evidence, including old records,
+unavailable data, inconsistent times or a newer sleep after the deadline.
+The resident samples macOS `kern.sleeptime` and `kern.waketime` when
+committing the reported timeout. It saves that observation with the run;
+inspection doesn't substitute a newer interval. Only the last pair is
+available, clock changes can mislead, and overlap doesn't prove the cause
+of a timeout or whether a write happened. A missing reply remains `UNCERTAIN`.
+
 If the coordinator dies, a guard can still pass on a cancellation and enforce
 the deadline. An untimed activity can continue until it finishes or you cancel
 it. A service manager may kill the entire group first. After takeover,
@@ -158,7 +171,46 @@ If more than 366 days are outstanding, the worker refuses to guess. Inspect
 skip all outstanding minutes, run `wharfie reset-schedule --schedule ID` and
 restart the worker.
 
-**Webhooks.** For the `count-words` example, set `app` to the built executable
+### Wait for full wake on macOS
+
+For an activity that needs time to collect a receipt after a write, put
+`"waitForFullWake": true` on its Rust schedule alongside `"missed": "latest"`
+and `"overlap": "coalesce"`. Omission lets work start during maintenance.
+Changing this policy requires the normal schedule reset at revision handoff.
+
+The worker binds the calendar even during a maintenance wake. It leaves the
+minutes and any login undecided until a full wake, then admits at most the
+usual latest catch-up. A due minute can still satisfy a login. An already
+queued run keeps its place across restart: each activity, including a
+successor or an explicitly permitted retry, must pass the wake check before
+claim. No attempt deadline starts while deferred. Other schedules, manual
+work and webhooks can still run. A running attempt keeps its hard deadline
+and normal recovery rules. The worker neither holds the Mac awake nor
+repeats a write because it observed sleep.
+
+For opted-in schedules `wharfie trigger-status` shows `waitForFullWake`
+and `wakeGate`. Its `state` is a **live sample on the inspecting host**.
+`blockedReason` is
+`maintenance-wake`, `wake-state-unavailable`, or `null` for `full`.
+`lastClosed` retains the most recent transition the worker observed to a
+closed gate for this definition (`reason`, `epoch`, `atUnixMs`), or `null`.
+It can explain a delay after you open the lid. It doesn't imply a slot was due.
+Use `horizon` and `latest` to see progress. The worker checks again on its
+regular turns; it doesn't request a wake.
+
+The signal is a best-effort snapshot of the IOKit root power domain's
+`System Capabilities`: CPU with system graphics indicates full wake;
+CPU without graphics indicates maintenance. This doesn't measure screen
+power, user activity or login. Public registry APIs expose the property,
+but its availability and meaning can vary by hardware and OS release.
+A transition can race dispatch and a full wake guarantees no minimum
+awake time. Missing or unusable data (including on non-Mac Rust workers)
+means `unknown`: the schedule waits, potentially indefinitely. The Node
+resident refuses this policy. Omit it for portable work.
+
+### Webhook delivery
+
+For the `count-words` example, set `app` to the built executable
 and supply a private random bearer token in `WHARFIE_WEBHOOK_TOKEN_COUNT`.
 Start the worker with `WHARFIE_WEBHOOK_PORT=8080 "$app" wharfie worker`.
 Without a port there is no listener. Provide the variables to the actual

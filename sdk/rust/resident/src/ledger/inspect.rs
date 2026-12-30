@@ -466,7 +466,7 @@ pub(crate) fn open_read_only_app_for(root: &Path, expected: &Identity) -> Result
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     check_schema_version(&db)?;
     let _ = read_authority(&db)?;
-    Ok(Some(Ledger(db, expected.clone(), None)))
+    Ok(Some(Ledger(db, expected.clone(), None, Default::default())))
 }
 
 pub(super) fn worker_alive(db: &Connection, authority: &AuthoritySnapshot) -> Result<bool> {

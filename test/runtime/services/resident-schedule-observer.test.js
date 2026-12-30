@@ -238,7 +238,7 @@ function digest(value) {
 
 /**
  * @param {string} [cron]
- * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true}} [changes]
+ * @param {{overlap?: 'allow'|'coalesce', source?: string, second?: boolean, input?: string, extraSchedules?: string[], timeZone?: string, runAtLogin?: true, waitForFullWake?: true}} [changes]
  * @returns {{binding: import('../../../src/core/runtime/manifest-schedule-binding.js').ManifestScheduleBinding, execution: EmbeddedExecution}}
  */
 function createExecutionContext(cron = '* * * * *', changes = {}) {
@@ -246,6 +246,7 @@ function createExecutionContext(cron = '* * * * *', changes = {}) {
     cron,
     ...(changes.timeZone ? { timeZone: changes.timeZone } : {}),
     ...(changes.runAtLogin ? { runAtLogin: true } : {}),
+    ...(changes.waitForFullWake ? { waitForFullWake: true } : {}),
     workflow: WORKFLOW_ID,
     input: Object.freeze({ requestedBy: changes.input ?? 'schedule' }),
     missed: 'latest',
@@ -470,6 +471,16 @@ async function selectResident(harness, execution, predecessor, loginSessionId) {
 }
 
 describe('resident schedule observer', () => {
+  test('refuses a policy only the Rust worker can enforce', async () => {
+    const { execution } = createExecutionContext('* * * * *', {
+      waitForFullWake: true,
+      overlap: 'coalesce',
+    });
+    await expect(selectResident(createHarness(), execution)).rejects.toThrow(
+      /waitForFullWake requires the Rust resident/,
+    );
+  });
+
   test('admits a login only once, coalesces missed cron slots, and keeps the session across an upgrade', async () => {
     const harness = createHarness();
     const calendar = {

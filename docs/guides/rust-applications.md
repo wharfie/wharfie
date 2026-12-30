@@ -262,6 +262,11 @@ On macOS, add `"runAtLogin": true` to the `morning` schedule to also
 [run once per GUI login](rust-operations.md#run-at-login-on-macos).
 Keep `overlap` set to `coalesce`. Omit `runAtLogin` for a portable calendar.
 
+For a Rust worker on a Mac, add `"waitForFullWake": true` to that same
+schedule to [defer during maintenance wakes](rust-operations.md#wait-for-full-wake-on-macos).
+It requires `"overlap": "coalesce"` and works with or without `runAtLogin`.
+Omit it for the default behavior, including when targeting other platforms.
+
 ## Queue a job from Rust
 
 With `wharfie_resident::run`, your ordinary CLI can submit work without

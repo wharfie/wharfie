@@ -314,7 +314,7 @@ mod tests {
             files.push(path);
             db.abandon(&mut session, now)?;
             now += 2000;
-            let claimed = db.repeat(&host, root.path(), epoch, now, true)?;
+            let claimed = db.repeat(&host, root.path(), epoch, || Ok(now), true)?;
             let Repeat::Claimed(next, start) = claimed else {
                 anyhow::bail!("expected a retry");
             };

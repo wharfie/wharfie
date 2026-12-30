@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, pa
 use serde_json::{Value, json};
 
 pub(crate) mod handoff;
+pub(super) mod wake;
 
 // Tables that a v4 store gets when the first worker with triggers starts, or
 // when it is handed to another revision. The binding lists each schedule of
@@ -379,6 +380,8 @@ impl Ledger {
                 handoff::begin(&tx, schedule, (revision, epoch), now)?;
             }
             handoff::bind(&tx, revision, schedules)?;
+        } else {
+            wake::bind(&tx, revision, schedules)?;
         }
         tx.commit()?;
         Ok(Bind::Bound)
@@ -662,6 +665,7 @@ impl Ledger {
             }))
         })?;
         let mut schedules = schedules.collect::<rusqlite::Result<Vec<_>>>()?;
+        wake::describe(&tx, &self.3, &mut schedules)?;
         for schedule in &mut schedules {
             let id = schedule["scheduleId"].as_str().unwrap_or_default();
             let Some(login) = last_login(&tx, id)? else {
@@ -688,6 +692,8 @@ impl Ledger {
 
 #[cfg(test)]
 mod tests {
+    mod wake;
+
     use super::*;
     use crate::{
         Identity, Runner, Start, Triggers,

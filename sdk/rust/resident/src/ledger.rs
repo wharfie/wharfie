@@ -1,5 +1,6 @@
 pub(crate) mod admission;
 mod cancel;
+mod deadline;
 pub(crate) mod destination;
 mod effects;
 pub(crate) mod inspect;
@@ -327,6 +328,7 @@ pub struct Run {
     /// When the current attempt has to end, if its step has a limit.
     deadline_ms: Option<u64>,
     deadline_exceeded: bool,
+    deadline_sleep: Option<crate::power::Sleep>,
     cancellation: Option<cancel::Cancellation>,
     seq: usize,
     cursor: usize,
@@ -459,6 +461,7 @@ impl Run {
             attempt_fence: None,
             deadline_ms: None,
             deadline_exceeded: false,
+            deadline_sleep: None,
             cancellation: None,
             seq: 0,
             cursor: 0,
@@ -813,6 +816,7 @@ impl Run {
         }
         if self.deadline_exceeded {
             summary["terminalType"] = json!("deadline-exceeded");
+            summary["deadlineSleep"] = self.sleep_evidence();
         }
         if let Some(cancellation) = &self.cancellation {
             summary["cancellationRequest"] = cancellation.summary();
@@ -861,6 +865,7 @@ pub struct Ledger(
     pub(crate) Connection,
     pub(crate) Identity,
     Option<crate::service::Presence>,
+    pub(crate) crate::power::Source,
 );
 
 pub(crate) fn database_path_for(root: &Path, app: &str) -> Result<std::path::PathBuf> {
@@ -949,6 +954,7 @@ fn replay(
     ensure!(pending == expected, "queue disagrees with retained events");
     run.verify_writer(db)?;
     run.verify_retry(db)?;
+    run.load_sleep(db)?;
     ensure!(
         run.cancellation.is_none() || !run.idle(),
         "a cancelled run is still waiting"
@@ -1098,7 +1104,7 @@ impl Ledger {
         check_store(&db, &expected, require_revision)?;
         writers::ensure_schema(&mut db)?;
         db.execute_batch(cancel::SCHEMA)?;
-        Ok(Self(db, expected, None))
+        Ok(Self(db, expected, None, Default::default()))
     }
 
     pub fn open(root: &Path, create: bool) -> Result<Self> {
@@ -1342,6 +1348,9 @@ impl Ledger {
         run.cancellation = cancel::Cancellation::find(&tx, &run.request.run_id)?;
         let event = create_event(&tx, &run)?;
         append(&tx, &mut run, event, now)?;
+        if run.deadline_exceeded {
+            run.record_sleep(&tx, (self.3.last_sleep)())?;
+        }
         publish(&tx, &mut run, now)?;
         tx.commit()?;
         session.run = run;

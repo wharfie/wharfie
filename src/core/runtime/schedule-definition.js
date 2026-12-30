@@ -28,7 +28,7 @@ const OCCURRENCE_SEARCH_OPTION_KEYS = [
  * @typedef {{name: UtcCronFieldName, minimum: number, maximum: number}} UtcCronFieldSpec
  * @typedef {{wildcard: boolean, values: Set<number>}} ParsedUtcCronField
  * @typedef {{minute: ParsedUtcCronField, hour: ParsedUtcCronField, dayOfMonth: ParsedUtcCronField, month: ParsedUtcCronField, dayOfWeek: ParsedUtcCronField}} ParsedUtcCronExpression
- * @typedef {{cron: string, timeZone?: string, runAtLogin?: true, workflow: string, input: any, missed: 'latest', overlap: 'allow'|'coalesce'}} ScheduleDefinition
+ * @typedef {{cron: string, timeZone?: string, runAtLogin?: true, waitForFullWake?: true, workflow: string, input: any, missed: 'latest', overlap: 'allow'|'coalesce'}} ScheduleDefinition
  * @typedef {{count: number, firstScheduledAtMs: number, lastScheduledAtMs: number}} SkippedScheduleOccurrences
  * @typedef {{occurrences: readonly number[], skipped: Readonly<SkippedScheduleOccurrences> | null, scannedMinuteCount: number}} DueScheduleOccurrenceResult
  */
@@ -200,12 +200,14 @@ export function validateScheduleDefinition(
   );
   const zoned = Object.hasOwn(definition, 'timeZone');
   const login = Object.hasOwn(definition, 'runAtLogin');
+  const wake = Object.hasOwn(definition, 'waitForFullWake');
   assertExactKeys(
     definition,
     [
       ...SCHEDULE_DEFINITION_KEYS,
       ...(zoned ? ['timeZone'] : []),
       ...(login ? ['runAtLogin'] : []),
+      ...(wake ? ['waitForFullWake'] : []),
     ],
     valuePath,
   );
@@ -219,6 +221,14 @@ export function validateScheduleDefinition(
     );
   }
 
+  if (
+    wake &&
+    (definition.waitForFullWake !== true || definition.overlap !== 'coalesce')
+  ) {
+    throw new TypeError(
+      `${valuePath}.waitForFullWake requires true and overlap 'coalesce'.`,
+    );
+  }
   const cron = validateUtcCronExpression(definition.cron, `${valuePath}.cron`);
   assertLogicalId(definition.workflow, `${valuePath}.workflow`);
   if (definition.missed !== 'latest') {
@@ -232,6 +242,7 @@ export function validateScheduleDefinition(
     cron,
     ...(zoned ? { timeZone: definition.timeZone } : {}),
     ...(login ? { runAtLogin: /** @type {const} */ (true) } : {}),
+    ...(wake ? { waitForFullWake: /** @type {const} */ (true) } : {}),
     workflow: definition.workflow,
     input: cloneBoundedJsonValue(
       definition.input,

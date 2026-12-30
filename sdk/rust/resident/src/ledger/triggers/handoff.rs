@@ -191,6 +191,7 @@ fn place(
 /// Record which schedules this revision has. A schedule that is gone leaves
 /// its progress behind, as the earliest minute at which it could come back.
 pub(super) fn bind(db: &Connection, revision: &str, schedules: &[Schedule]) -> Result<()> {
+    super::wake::bind(db, revision, schedules)?;
     let declared: BTreeMap<_, _> = schedules.iter().map(|s| (&s.id, &s.policy_id)).collect();
     db.execute(
         "INSERT OR REPLACE INTO schedule_binding(slot, revision, schedules) VALUES (1, ?1, ?2)",

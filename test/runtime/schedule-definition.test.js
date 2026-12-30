@@ -1,6 +1,7 @@
 /* eslint-env jest */
 /* eslint-disable jsdoc/require-jsdoc */
 
+import { createCanonicalJsonSha256Id } from '../../src/core/runtime/content-id.js';
 import {
   SCHEDULE_DEFINITIONS_MAX_BYTES,
   SCHEDULE_INPUT_MAX_BYTES,
@@ -36,6 +37,35 @@ function occurrenceOptions(overrides = {}) {
 }
 
 describe('static schedule definition codec', () => {
+  it('preserves the Rust full-wake policy and its identity', () => {
+    const base = schedule({
+      workflow: 'report',
+      input: null,
+      overlap: 'coalesce',
+    });
+    /** @param {unknown} value */
+    const policy = (value) =>
+      createCanonicalJsonSha256Id({
+        prefix: 'wap1',
+        domain: 'wharfie:local-schedule-policy:v1',
+        value: validateScheduleDefinition(value),
+      });
+    expect(policy(base)).toBe(
+      'wap1__nAr6CE6rUeZzM3D8efB-IbKGAZFW8dmMt_NvawbVA4',
+    );
+    expect(policy({ ...base, waitForFullWake: true })).toBe(
+      'wap1_7cqwveKbvqOCzJ1YI2pnJVtEYWznDd6w5WmGYUzIWsk',
+    );
+    for (const waitForFullWake of [false, 'true', 1, null]) {
+      expect(() => policy({ ...base, waitForFullWake })).toThrow(
+        /waitForFullWake/,
+      );
+    }
+    expect(() => policy(schedule({ waitForFullWake: true }))).toThrow(
+      /coalesce/,
+    );
+  });
+
   it('requires explicit login coalescing and preserves the default definition', () => {
     expect(validateScheduleDefinition(schedule())).not.toHaveProperty(
       'runAtLogin',

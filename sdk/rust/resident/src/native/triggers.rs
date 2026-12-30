@@ -33,6 +33,8 @@ pub struct DeclaredSchedule {
     time_zone: Option<String>,
     #[serde(default, deserialize_with = "present")]
     run_at_login: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    wait_for_full_wake: Option<bool>,
     workflow: String,
     input: Value,
     missed: String,
@@ -66,6 +68,11 @@ impl DeclaredSchedule {
             "runAtLogin must be true, and needs overlap coalesce"
         );
         ensure!(self.missed == "latest", "missed must be latest");
+        ensure!(
+            self.wait_for_full_wake
+                .is_none_or(|enabled| enabled && self.overlap == Overlap::Coalesce),
+            "waitForFullWake must be true, and needs overlap coalesce"
+        );
         ensure!(
             encode(&self.input).is_some_and(|bytes| bytes.len() <= MAX_SCHEDULE_INPUT),
             "the input exceeds {MAX_SCHEDULE_INPUT} bytes"
@@ -168,6 +175,7 @@ pub fn bind_schedules(
             input: schedule.input.clone(),
             coalesce: schedule.overlap == Overlap::Coalesce,
             run_at_login: schedule.run_at_login.is_some(),
+            wait_for_full_wake: schedule.wait_for_full_wake.is_some(),
             calendar: schedule.calendar()?,
         })
     });
@@ -181,4 +189,43 @@ pub fn bind_webhooks(webhooks: &Section<DeclaredWebhook>) -> Vec<Webhook> {
         delivery_id_field: webhook.delivery_id_field.clone(),
     });
     webhooks.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn waiting_for_full_wake_is_an_explicit_calendar_policy() -> Result<()> {
+        let mut definition = json!({
+            "cron":"* * * * *", "workflow":"report", "input":null,
+            "missed":"latest", "overlap":"coalesce"
+        });
+        let parse = |value: &Value| -> Result<()> {
+            serde_json::from_value::<DeclaredSchedule>(value.clone())?.check()
+        };
+        parse(&definition)?;
+        let default_policy = ids::schedule_policy(&definition);
+        definition["waitForFullWake"] = json!(true);
+        parse(&definition)?;
+        assert_ne!(ids::schedule_policy(&definition), default_policy);
+        // Same vectors as the JavaScript schedule codec, including omission.
+        assert_eq!(
+            default_policy,
+            "wap1__nAr6CE6rUeZzM3D8efB-IbKGAZFW8dmMt_NvawbVA4"
+        );
+        assert_eq!(
+            ids::schedule_policy(&definition),
+            "wap1_7cqwveKbvqOCzJ1YI2pnJVtEYWznDd6w5WmGYUzIWsk"
+        );
+        definition["overlap"] = json!("allow");
+        assert!(parse(&definition).is_err());
+        definition["overlap"] = json!("coalesce");
+        for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
+            definition["waitForFullWake"] = invalid;
+            assert!(parse(&definition).is_err());
+        }
+        Ok(())
+    }
 }
